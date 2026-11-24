@@ -4,6 +4,7 @@
 #include <cute/arch/mma_sm75.hpp>
 #include <cute/arch/mma_sm80.hpp>
 #include <cute/arch/mma_sm89.hpp>
+#include <cute/arch/mma_sm90.hpp>
 #ifndef __CUDACC_RTC__
 #include <type_traits>
 #include <utility>
@@ -263,6 +264,14 @@ TL_DEFINE_MMA_DISPATCHER(kTensorFloat32, kTensorFloat32, kFloat32, 16, 8, 8,
 // FP64 inputs (DMMA: m8n8k4, TN layout)
 TL_DEFINE_MMA_DISPATCHER(kFloat64, kFloat64, kFloat64, 8, 8, 4, false, true,
                          false, cute::SM80_8x8x4_F64F64F64F64_TN)
+
+// FP64 inputs on SM90+ (DMMA: m16n8k4 / m16n8k8 / m16n8k16, TN layout)
+TL_DEFINE_MMA_DISPATCHER(kFloat64, kFloat64, kFloat64, 16, 8, 4, false, true,
+                         false, cute::SM90::MMA_16x8x4_F64F64F64F64_TN)
+TL_DEFINE_MMA_DISPATCHER(kFloat64, kFloat64, kFloat64, 16, 8, 8, false, true,
+                         false, cute::SM90::MMA_16x8x8_F64F64F64F64_TN)
+TL_DEFINE_MMA_DISPATCHER(kFloat64, kFloat64, kFloat64, 16, 8, 16, false, true,
+                         false, cute::SM90::MMA_16x8x16_F64F64F64F64_TN)
 
 #undef TL_DEFINE_MMA_DISPATCHER
 
