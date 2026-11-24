@@ -272,6 +272,20 @@ bool IsSupportedVectorBinaryOp(const std::string &vmi_op, DataType dtype);
 bool ContainsRuntimeValue(const PrimExpr &expr);
 bool IsFloatFamily(DataType dtype);
 
+/*! TIR calls with PTO Parallel bitwise or bit-preserving lowering. */
+enum class PtoBitOp {
+  kNone,
+  kAnd,
+  kOr,
+  kXor,
+  kNot,
+  kShiftLeft,
+  kShiftRight,
+  kReinterpret
+};
+
+PtoBitOp GetPtoBitOp(const tirx::Call &call);
+
 /*! Read-only lane-use classification of a value expression.
  * Shared by the metadata check and the operation type check so both
  * consume the same source semantics. Mirrors the structural conversion
