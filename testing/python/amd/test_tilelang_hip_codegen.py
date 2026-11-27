@@ -394,6 +394,8 @@ def test_alloc_var_zero_init_correctness():
         (0.0, "float32"),
         (1.0, "float32"),
         (-0.5, "float32"),
+        # fp32(1/6) needs 9 significant digits to round-trip.
+        (1.0 / 6.0, "float32"),
     ],
 )
 def test_alloc_var_literal_init_is_reliable(init_val, dtype_str):
