@@ -103,6 +103,55 @@ def test_fp4_copy_shared_roundtrip():
     assert torch.all(packed == out), "FP4 shared-memory copy corrupted data"
 
 
+@tilelang.testing.requires_gfx950
+@pytest.mark.parametrize("threads", [256, 128])
+def test_fp4_typed_copy_vectorized(threads):
+    """T.copy of float4_e2m1fn tiles to and from global memory.
+
+    The copies vectorize to 4 (256 threads) or 8 (128 threads) FP4 lanes. The
+    HIP codegen used to access such vectors one element per byte: with 4 lanes
+    the cast into a local FP4 buffer named an undeclared variable, and with 8
+    lanes codegen failed with "Ramp of more than 4 lanes is not allowed".
+    """
+    M = N = 64
+    block = 32
+
+    @T.prim_func
+    def store(X: T.Tensor((M, N), T.float32), Y: T.Tensor((M, N), T.float4_e2m1fn)):
+        with T.Kernel(M // block, N // block, threads=threads) as (bx, by):
+            x_shared = T.alloc_shared((block, block), T.float32)
+            y_shared = T.alloc_shared((block, block), T.float4_e2m1fn)
+            T.copy(X[bx * block, by * block], x_shared)
+            for i, j in T.Parallel(block, block):
+                y_shared[i, j] = T.cast(x_shared[i, j], T.float4_e2m1fn)
+            T.copy(y_shared, Y[bx * block, by * block])
+
+    @T.prim_func
+    def load(Y: T.Tensor((M, N), T.float4_e2m1fn), X: T.Tensor((M, N), T.float32)):
+        with T.Kernel(M // block, N // block, threads=threads) as (bx, by):
+            y_shared = T.alloc_shared((block, block), T.float4_e2m1fn)
+            x_shared = T.alloc_shared((block, block), T.float32)
+            T.copy(Y[bx * block, by * block], y_shared)
+            for i, j in T.Parallel(block, block):
+                x_shared[i, j] = T.cast(y_shared[i, j], T.float32)
+            T.copy(x_shared, X[bx * block, by * block])
+
+    # Exact E2M1 values of both signs, so the expected codes do not depend on rounding.
+    lut = torch.tensor([0.0, 0.5, 1.0, 1.5, 2.0, 3.0, 4.0, 6.0, -0.0, -0.5, -1.0, -1.5, -2.0, -3.0, -4.0, -6.0])
+    torch.manual_seed(0)
+    codes = torch.randint(0, 16, (M, N), dtype=torch.uint8)
+    values = lut[codes.long()]
+    packed = codes[:, 0::2] | (codes[:, 1::2] << 4)
+
+    y = torch.zeros(M, N // 2, dtype=torch.uint8, device="cuda")
+    tilelang.compile(store, target=_hip_target())(values.cuda(), y.view(torch.float4_e2m1fn_x2))
+    torch.testing.assert_close(y.cpu(), packed, rtol=0, atol=0)
+
+    x = torch.empty(M, N, dtype=torch.float32, device="cuda")
+    tilelang.compile(load, target=_hip_target())(packed.cuda().view(torch.float4_e2m1fn_x2), x)
+    torch.testing.assert_close(x.cpu().view(torch.int32), values.view(torch.int32), rtol=0, atol=0)
+
+
 # ---------------------------------------------------------------------------
 # Test 2: FP4 -> float16 vectorized cast
 # ---------------------------------------------------------------------------
