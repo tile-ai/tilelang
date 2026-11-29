@@ -103,6 +103,22 @@ struct float_e4m3_t {
   }
 };
 
+TL_DEVICE float_e4m3_t operator+(float_e4m3_t a, float_e4m3_t b) {
+  return float_e4m3_t(static_cast<float>(a) + static_cast<float>(b));
+}
+
+TL_DEVICE float_e4m3_t operator-(float_e4m3_t a, float_e4m3_t b) {
+  return float_e4m3_t(static_cast<float>(a) - static_cast<float>(b));
+}
+
+TL_DEVICE float_e4m3_t operator*(float_e4m3_t a, float_e4m3_t b) {
+  return float_e4m3_t(static_cast<float>(a) * static_cast<float>(b));
+}
+
+TL_DEVICE float_e4m3_t operator/(float_e4m3_t a, float_e4m3_t b) {
+  return float_e4m3_t(static_cast<float>(a) / static_cast<float>(b));
+}
+
 struct float_e5m2_t {
   uint8_t data;
 
@@ -125,6 +141,22 @@ struct float_e5m2_t {
     return detail::cast_fp8_e5m2_to_float(data);
   }
 };
+
+TL_DEVICE float_e5m2_t operator+(float_e5m2_t a, float_e5m2_t b) {
+  return float_e5m2_t(static_cast<float>(a) + static_cast<float>(b));
+}
+
+TL_DEVICE float_e5m2_t operator-(float_e5m2_t a, float_e5m2_t b) {
+  return float_e5m2_t(static_cast<float>(a) - static_cast<float>(b));
+}
+
+TL_DEVICE float_e5m2_t operator*(float_e5m2_t a, float_e5m2_t b) {
+  return float_e5m2_t(static_cast<float>(a) * static_cast<float>(b));
+}
+
+TL_DEVICE float_e5m2_t operator/(float_e5m2_t a, float_e5m2_t b) {
+  return float_e5m2_t(static_cast<float>(a) / static_cast<float>(b));
+}
 
 } // namespace tl
 
