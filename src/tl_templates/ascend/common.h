@@ -26,7 +26,7 @@ typedef unsigned short ushort;
 // produced by the codegen, so provide the scalar operation as a macro, guarded
 // against a future CANN definition.
 #ifndef hfabs
-#define hfabs(x) ((half)(((float)(x) < 0.0f) ? -(float)(x) : (float)(x)))
+#define hfabs(x) ((half)__builtin_fabsf((float)(x)))
 #endif
 
 #define TILELANG_CHECK(stmt)                                                   \

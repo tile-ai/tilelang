@@ -32,10 +32,13 @@ def abs_f16_kernel(n: int, threads: int):
 @pytest.mark.parametrize("threads", [64, 128])
 def test_abs_float16(threads):
     kernel = abs_f16_kernel(N, threads=threads)
-    x = (torch.rand(N, dtype=torch.float32) * 2.0 - 1.0).to(torch.float16).npu()
-    y = kernel(x)
+    x = (torch.rand(N, dtype=torch.float32) * 2.0 - 1.0).to(torch.float16)
+    x[:2] = torch.tensor([-0.0, 0.0], dtype=torch.float16)
+    y = kernel(x.npu())
     torch.npu.synchronize()
-    torch.testing.assert_close(y.float().cpu(), x.float().cpu().abs(), rtol=1e-3, atol=1e-3)
+    actual = y.float().cpu()
+    torch.testing.assert_close(actual, x.float().abs(), rtol=1e-3, atol=1e-3)
+    assert not torch.signbit(actual[:2]).any()
 
 
 if __name__ == "__main__":
