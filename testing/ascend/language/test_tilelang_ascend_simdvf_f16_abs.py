@@ -29,6 +29,7 @@ def abs_f16_kernel(n: int, threads: int):
     return main
 
 
+@tilelang.testing.requires_ascend
 @pytest.mark.parametrize("threads", [64, 128])
 def test_abs_float16(threads):
     kernel = abs_f16_kernel(N, threads=threads)
