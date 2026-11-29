@@ -2885,7 +2885,10 @@ void CodeGenTileLangPTO::EmitLocalVarInitialization_(const Buffer &buffer,
       // the placeholder before use, as in DeepGEMM's grouped scale transform.
       // TODO: Normalize physical mask types across assignments and control-flow
       // merges; a b8 placeholder cannot merge with a b16/b32 mask as-is.
-      stream << vid << " = pto.unspecified_value(pto.mask_type(\"b8\"))\n";
+      // Use the pset-based mask constructor: `unspecified_value` does not exist
+      // in every PTO-DSL shipped with a supported CANN install. `pto.i8` has a
+      // one-byte element width, which is what selects the b8 mask width here.
+      stream << vid << " = pto.make_mask(pto.i8, \"PAT_ALL\")\n";
     } else {
       // The first actual store overwrites the initial vector value.
       stream << vid << " = pto.vmi.vreg(" << dtype.lanes() << ", "
