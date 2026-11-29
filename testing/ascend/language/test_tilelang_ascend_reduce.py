@@ -105,7 +105,11 @@ def test_reduce(extent, scale, dtype, op):
 def test_bitwise_reduce_explicit_layout(op, extent, scale, dtype):
     kernel = compile_reduce_kernel(extent, scale, dtype, op)
     data = np.full((scale, extent), -1 if op == "bitand" else 0, dtype=dtype)
-    if extent > 2:
+    if extent == 2:
+        # Keep identity rows and require a contribution from both warps in the other rows.
+        pairs = ((-2, -3), (-5, -9)) if op == "bitand" else ((1, 2), (4, 8))
+        data[1::3], data[2::3] = pairs
+    else:
         data[:, 0] = -0x33
         data[:, -1] = 0x55
 
