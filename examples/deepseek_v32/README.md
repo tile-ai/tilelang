@@ -201,8 +201,8 @@ T.gemm(S_shared, KV_T_shared, acc_o, transpose_B=True, policy=T.GemmWarpPolicy.F
 ```
 
 On SM90, `T.transpose` of 8-bit shared tiles lowers to `ldmatrix.trans`, two byte
-permutes and `stmatrix` per 16x16 block. On H200 at S=4096, SKV=8192, H=128,
-topk=2048 the kernel takes 7.98 ms, against 9.29 ms with the earlier hand-written
+permutes and `stmatrix` per 16x16 block. At S=4096, SKV=8192, H=128, and
+topk=2048, the kernel took 7.98 ms in this run, against 9.29 ms with the earlier hand-written
 transpose through a 16x16 register staging buffer, with bitwise-identical output.
 
 The transpose only depends on `KV_shared`, so it is issued before the QK GEMM
