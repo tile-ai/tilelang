@@ -460,8 +460,8 @@ void CodeGenCHost::VisitStmt_(
           };
           const PrimExpr &expect =
               (is_const(eq->b) && !is_const(eq->a)) ? eq->b : eq->a;
-          const PrimExpr &got = (is_const(eq->b) && !is_const(eq->a)) ? eq->a
-                                                                      : eq->b;
+          const PrimExpr &got =
+              (is_const(eq->b) && !is_const(eq->a)) ? eq->a : eq->b;
           std::string lhs = PrintExpr(expect);
           std::string rhs = PrintExpr(got);
           PrintIndent();
