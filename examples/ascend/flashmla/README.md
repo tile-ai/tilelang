@@ -54,8 +54,9 @@ python -m pytest examples/ascend/flashmla/test_flashmla.py -q
 
 Use `--mode bench --rounds 3 --repeat 10` for benchmarks and `--case N` for
 one case. `--implementation` accepts `reference`, `tilelang`, or
-`both` (the default). The default `--mode` is `smoke`, which runs a single
-quick case. `run_prefill.py` additionally accepts `--nk` to restrict the
+`both` (the default). The default `--mode` is `smoke`. Without `--case`, smoke
+runs one prefill case and three decode cases (one base and one FP8 and one
+FP4 extra-cache case). `run_prefill.py` additionally accepts `--nk` to restrict the
 performance sweep to one KV length and `--detail` to also capture msprof
 pipe statistics (bench mode only); `run_decode.py` has neither switch.
 Benchmark runners check outputs before timing and write per-launch durations
