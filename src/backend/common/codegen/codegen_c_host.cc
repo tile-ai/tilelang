@@ -449,8 +449,21 @@ void CodeGenCHost::VisitStmt_(
 
         // Only print expected/got values for equality when message is available
         if (const auto *eq = op->condition.as<tvm::tirx::EQNode>()) {
-          std::string lhs = PrintExpr(eq->a);
-          std::string rhs = PrintExpr(eq->b);
+          // Canonicalisation (e.g. MoveConstantsToRight) is free to put the
+          // constant on either side of the comparison, so label the operands by
+          // shape rather than by position: the constant operand is the
+          // expectation produced by the binder, the other one is the runtime
+          // value. Without this, "expected" ends up holding the actual value.
+          auto is_const = [](const PrimExpr &e) {
+            return e.as<tirx::IntImmNode>() != nullptr ||
+                   e.as<tirx::FloatImmNode>() != nullptr;
+          };
+          const PrimExpr &expect =
+              (is_const(eq->b) && !is_const(eq->a)) ? eq->b : eq->a;
+          const PrimExpr &got = (is_const(eq->b) && !is_const(eq->a)) ? eq->a
+                                                                      : eq->b;
+          std::string lhs = PrintExpr(expect);
+          std::string rhs = PrintExpr(got);
           PrintIndent();
           stream << "char __tvm_assert_msg_buf[512];\n";
           PrintIndent();
