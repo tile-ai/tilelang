@@ -329,13 +329,11 @@ private:
         result = AscendAllReduce<Reducer, total, scale, 0>::warp_reduce(v, 0);
       }
     } else {
-      if (local < 32) {
+      if (local < scale) {
         Reducer op;
-        result = reduce_identity<U>();
-        int my_slot = lid % scale;
-        for (int w = 0; w < num_warps; ++w) {
-          int idx = partial_base + w * scale + my_slot;
-          result = (lid < scale) ? op(result, red_buf[idx]) : result;
+        result = red_buf[partial_base + local];
+        for (int w = 1; w < num_warps; ++w) {
+          result = op(result, red_buf[partial_base + w * scale + local]);
         }
       }
     }
