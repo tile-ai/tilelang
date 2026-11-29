@@ -23,6 +23,20 @@ struct MinOp {
     return x < y ? x : y;
   }
 };
+// Bitwise reducer tags: the shared reduce lowering emits tl::BitAndOp /
+// tl::BitOrOp / tl::BitXorOp for T.reduce_bitand / bitor / bitxor, so Ascend
+// needs the same functors as the CUDA and HIP templates. Without a HwReduce
+// specialization the butterfly path (ShflXor + reducer) is used, which already
+// covers int32/uint32/int64/uint64.
+struct BitAndOp {
+  template <typename T> __simt_callee__ T operator()(T x, T y) { return x & y; }
+};
+struct BitOrOp {
+  template <typename T> __simt_callee__ T operator()(T x, T y) { return x | y; }
+};
+struct BitXorOp {
+  template <typename T> __simt_callee__ T operator()(T x, T y) { return x ^ y; }
+};
 
 // ─── ShflXor: warp shuffle intrinsic, defined only for natively supported T ─
 // No primary template → substitution failure for unsupported types.
