@@ -19,6 +19,16 @@ typedef unsigned int uint;
 typedef unsigned char uchar;
 typedef unsigned short ushort;
 
+// TVM lowers `tir.fabs` on f16 to the CUDA-style intrinsic name `hfabs`, and the
+// AscendC codegen emits that name verbatim, so generated kernels using `T.abs`
+// on float16 fail with "use of undeclared identifier 'hfabs'". A function or
+// function template is not selected for the `__ubuf__` lvalue produced by the
+// codegen, so provide the scalar operation as a macro, guarded against a future
+// CANN definition.
+#ifndef hfabs
+#define hfabs(x) ((half)(((float)(x) < 0.0f) ? -(float)(x) : (float)(x)))
+#endif
+
 #define TILELANG_CHECK(stmt)                                                   \
   do {                                                                         \
     aclError __err = (stmt);                                                   \
