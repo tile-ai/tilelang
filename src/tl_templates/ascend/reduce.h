@@ -2,6 +2,8 @@
 
 #include "simt_api/asc_simt.h"
 
+#include <type_traits>
+
 #ifndef HUGE_VALF
 #define HUGE_VALF __builtin_huge_valf()
 #endif
@@ -23,11 +25,7 @@ struct MinOp {
     return x < y ? x : y;
   }
 };
-// Bitwise reducer tags: the shared reduce lowering emits tl::BitAndOp /
-// tl::BitOrOp / tl::BitXorOp for T.reduce_bitand / bitor / bitxor, so Ascend
-// needs the same functors as the CUDA and HIP templates. Without a HwReduce
-// specialization the butterfly path (ShflXor + reducer) is used, which already
-// covers int32/uint32/int64/uint64.
+// Reducer tags emitted by the shared lowering for bitwise reductions.
 struct BitAndOp {
   template <typename T> __simt_callee__ T operator()(T x, T y) { return x & y; }
 };
@@ -38,8 +36,8 @@ struct BitXorOp {
   template <typename T> __simt_callee__ T operator()(T x, T y) { return x ^ y; }
 };
 
-// ─── ShflXor: warp shuffle intrinsic, defined only for natively supported T ─
-// No primary template → substitution failure for unsupported types.
+// ─── ShflXor: warp shuffle for supported types ────────────────────────────
+// The primary template is incomplete for unsupported types.
 
 template <typename T, typename = void> struct ShflXor;
 
@@ -66,6 +64,15 @@ template <> struct ShflXor<int64_t> {
 template <> struct ShflXor<uint64_t> {
   static __simt_callee__ uint64_t call(uint64_t v, int o) {
     return asc_shfl_xor(v, o);
+  }
+};
+
+// Narrow integers can use the int32 shuffle without requiring UB scratch.
+template <typename T>
+struct ShflXor<T, std::enable_if_t<std::is_integral_v<T> &&
+                                   (sizeof(T) < sizeof(int32_t))>> {
+  static __simt_callee__ T call(T v, int o) {
+    return static_cast<T>(ShflXor<int32_t>::call(static_cast<int32_t>(v), o));
   }
 };
 
@@ -116,7 +123,7 @@ template <> struct HwReduce<MinOp, uint32_t> {
  *   - cross_warp_or_ub  tries cross_warp (which itself needs hw/shfl) else UB
  *
  * Template parameters:
- *   Reducer       - binary reduction functor (SumOp, MaxOp, MinOp).
+ *   Reducer       - binary reduction functor.
  *   threads       - number of thread positions that span the reduce dimension,
  *                   equal to extent * scale.
  *   scale         - stride of participating threads in the thread index space.
@@ -138,7 +145,7 @@ template <> struct HwReduce<MinOp, uint32_t> {
  *
  * For cross-warp reductions (threads > 32), each warp first performs an
  * intra-warp reduce, writes the result to UB (shared memory), synchronizes,
- * and then a single warp finalizes via hw_reduce.
+ * and the leader warp combines the partials.
  *
  * Example: for a 3D tensor (1,4,4) with 16 elements mapped to threads as
  *   thread = j * 4 + k, reducing along j (dim=1):
@@ -160,7 +167,11 @@ private:
 
   // ─── Identity value (per Reducer, per T) ───────────────────────────────
   template <typename T> static __simt_callee__ constexpr T reduce_identity() {
-    if constexpr (std::is_same_v<Reducer, SumOp>) {
+    if constexpr (std::is_same_v<Reducer, BitAndOp>) {
+      return T(-1);
+    } else if constexpr (std::is_same_v<Reducer, SumOp> ||
+                         std::is_same_v<Reducer, BitOrOp> ||
+                         std::is_same_v<Reducer, BitXorOp>) {
       return T(0);
     } else if constexpr (std::is_same_v<Reducer, MaxOp>) {
       if constexpr (std::is_same_v<T, float>)
@@ -265,6 +276,17 @@ private:
   }
 
   // ─── Cross-warp reduction ─────────────────────────────────────────────
+  template <typename U>
+  static __simt_callee__ auto reduce_warp_partials(U x, int)
+      -> decltype(HwReduce<Reducer, U>::call(x)) {
+    return HwReduce<Reducer, U>::call(x);
+  }
+
+  template <typename U>
+  static __simt_callee__ U reduce_warp_partials(U x, long) {
+    return butterfly<threads / 32, 1>(x);
+  }
+
   // SFINAE: available only when warp_reduce(U,int) or warp_reduce(U,long)
   //         is viable (tested via decltype in the trailing return).
   template <typename U>
@@ -293,11 +315,11 @@ private:
     // Step 3: cross-warp reduce — each group's leader warp reduces its
     // partials.
     U result;
-    if constexpr (scale == 1) {
+    if constexpr (scale == 1 && num_warps <= 32) {
       if (local < 32) {
         U v = (lid < num_warps) ? red_buf[partial_base + lid]
                                 : reduce_identity<U>();
-        result = HwReduce<Reducer, U>::call(v);
+        result = reduce_warp_partials(v, 0);
       }
     } else if constexpr (scale * num_warps <= 32) {
       if (local < 32) {

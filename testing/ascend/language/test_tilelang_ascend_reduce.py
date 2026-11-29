@@ -1,5 +1,6 @@
 """Ascend collective reductions across explicit fragment layouts."""
 
+import numpy as np
 import pytest
 import torch
 import tilelang
@@ -92,6 +93,27 @@ def _test_one(extent, scale, dtype, op):
 )
 def test_reduce(extent, scale, dtype, op):
     _test_one(extent, scale, dtype, op)
+
+
+@tilelang.testing.requires_ascend
+@pytest.mark.parametrize("op", ["bitand", "bitor", "bitxor"])
+@pytest.mark.parametrize("extent,scale,dtype", [(2, 32, "int32"), (64, 1, "int32"), (16, 1, "int16")])
+def test_bitwise_reduce_explicit_layout(op, extent, scale, dtype):
+    kernel = tilelang.compile(
+        make_reduce_kernel(extent, scale, dtype, op),
+        target="ascend",
+        out_idx=-1,
+        pass_configs={tilelang.PassConfigKey.TL_ENABLE_AUTO_SCHEDULE: False},
+    )
+    data = np.full((scale, extent), -1 if op == "bitand" else 0, dtype=dtype)
+    if extent > 2:
+        data[:, 0] = -0x33
+        data[:, -1] = 0x55
+
+    result = kernel(torch.from_numpy(data).npu())
+    torch.npu.synchronize()
+    expected = {"bitand": np.bitwise_and, "bitor": np.bitwise_or, "bitxor": np.bitwise_xor}[op].reduce(data, axis=1)
+    torch.testing.assert_close(result.cpu(), torch.from_numpy(expected))
 
 
 def make_default_layout_reduce_kernel(rows, extent, dtype, op):
