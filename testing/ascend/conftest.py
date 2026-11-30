@@ -18,7 +18,6 @@ source-only lowering tests keep running on a host without an NPU.
 
 from __future__ import annotations
 
-import pytest
 
 import tilelang.testing
 
@@ -35,11 +34,3 @@ def pytest_collection_modifyitems(config, items):
         # testing/conftest.py turns this into a one-line note instead of its
         # "No tests were collected" error, which is meant for misconfigured runs.
         config._ascend_suite_gated = True
-
-
-@pytest.fixture
-def cann_91():
-    from tilelang.contrib.bisheng import get_active_cann_version
-
-    if not get_active_cann_version().startswith("9.1."):
-        pytest.skip("This regression exercises the CANN 9.1.x compatibility path")

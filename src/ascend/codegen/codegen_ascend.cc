@@ -36,16 +36,6 @@ namespace {
 constexpr const char *kModeMerging = "MODE_MERGING";
 constexpr const char *kSimdOpPrefix = "tl.simd.";
 
-// A kernel parameter or local may have the same name as a bound SDK API.
-void ReserveCannNames(const NameSupply &supply) {
-#define TL_CANN_RESERVE(name, ...) supply->ReserveName("asc_" #name, false);
-  TL_CANN_SDK_NAMES(TL_CANN_RESERVE)
-#undef TL_CANN_RESERVE
-#define TL_CANN_RESERVE_MATH(name) supply->ReserveName(#name, false);
-  TL_CANN_SIMT_MATH_NAMES(TL_CANN_RESERVE_MATH)
-#undef TL_CANN_RESERVE_MATH
-}
-
 bool IsSimdOp(const CallNode *op, std::string *op_name = nullptr) {
   if (auto call_op = op->op.as<Op>()) {
     const std::string &name = call_op.value()->name;
@@ -584,6 +574,19 @@ void CodeGenTileLangAscend::PrintType(DataType t, std::ostream &os) {
   LOG(FATAL) << "Cannot convert scalar type " << t << " to Ascend type";
 }
 
+// A kernel parameter or local may have the same name as a bound SDK API.
+void CodeGenTileLangAscend::ReserveCannNames() {
+  if (!cann_91_)
+    return;
+#define TL_CANN_RESERVE(name, ...)                                             \
+  name_supply_->ReserveName("asc_" #name, false);
+  TL_CANN_SDK_NAMES(TL_CANN_RESERVE)
+#undef TL_CANN_RESERVE
+#define TL_CANN_RESERVE_MATH(name) name_supply_->ReserveName(#name, false);
+  TL_CANN_SIMT_MATH_NAMES(TL_CANN_RESERVE_MATH)
+#undef TL_CANN_RESERVE_MATH
+}
+
 void CodeGenTileLangAscend::AddFunction(const PrimFunc &f) {
   ICHECK(IsOutsideVF())
       << "Ascend VF mode leaked across PrimFunc code generation";
@@ -595,8 +598,7 @@ void CodeGenTileLangAscend::AddFunction(const PrimFunc &f) {
   ascend_rng_state_var_.clear();
   unroll_factor_.clear();
   ReserveKeywordsAsUnique();
-  if (cann_91_)
-    ReserveCannNames(name_supply_);
+  ReserveCannNames();
   name_supply_->ReserveName("block_idx");
 
   // Register function parameters with their storage scope for codegen
@@ -779,9 +781,23 @@ void CodeGenTileLangAscend::AddFunction(const PrimFunc &f) {
       << "Ascend VF mode leaked after PrimFunc code generation";
 }
 
+void CodeGenTileLangAscend::EmitCannBindings(std::ostream &os, VFMode mode) {
+  if (!cann_91_)
+    return;
+  os << "  TL_CANN_USE_CORE_NAMES\n";
+  if (mode == VFMode::kSimd) {
+    os << "  TL_CANN_USE_SIMD_NAMES\n";
+  } else if (mode == VFMode::kSimt) {
+    if (!has_simt_math_included_) {
+      preamble_stream_ << "#include <tl_templates/ascend/simt_math.h>\n";
+      has_simt_math_included_ = true;
+    }
+    os << "  TL_CANN_USE_SIMT_MATH_NAMES\n";
+  }
+}
+
 void CodeGenTileLangAscend::PreFunctionBody(const PrimFunc &f) {
-  if (cann_91_)
-    this->stream << "  TL_CANN_USE_CORE_NAMES\n";
+  EmitCannBindings(stream, VFMode::kNone);
   this->stream << "  asc_init();\n";
   // Emit the function-entry #line anchor after the compiler prologue, so the
   // directive's line mapping is not consumed by generated code.
@@ -829,6 +845,7 @@ void CodeGenTileLangAscend::EmitVFFunction(const SBlockNode *op,
                                            const std::string &helper_name,
                                            const std::string &func_attrs,
                                            VFMode vf_mode) {
+  ICHECK(vf_mode == VFMode::kSimd || vf_mode == VFMode::kSimt);
   for (const auto &v : captures) {
     if (v->type_annotation.as<PointerTypeNode>()) {
       alloc_storage_scope_[v.get()] = GetPtrStorageScope(v);
@@ -839,8 +856,7 @@ void CodeGenTileLangAscend::EmitVFFunction(const SBlockNode *op,
   saved_var_idmap.swap(var_idmap_);
   NameSupply saved_name_supply = name_supply_;
   name_supply_ = NameSupply();
-  if (cann_91_)
-    ReserveCannNames(name_supply_);
+  ReserveCannNames();
   for (const auto &kv : saved_var_idmap) {
     var_idmap_[kv.first] = kv.second;
   }
@@ -939,20 +955,7 @@ void CodeGenTileLangAscend::EmitVFFunction(const SBlockNode *op,
     }
   }
   decl_stream << ") {\n";
-  if (cann_91_) {
-    decl_stream << "  TL_CANN_USE_CORE_NAMES\n";
-    if (vf_mode == VFMode::kSimd) {
-      decl_stream << "  TL_CANN_USE_SIMD_NAMES\n";
-    } else if (vf_mode == VFMode::kSimt) {
-      if (!has_simt_math_included_) {
-        preamble_stream_ << "#include <tl_templates/ascend/simt_math.h>\n";
-        has_simt_math_included_ = true;
-      }
-      decl_stream << "  TL_CANN_USE_SIMT_MATH_NAMES\n";
-    } else {
-      LOG(FATAL) << "Unexpected VF helper mode: " << VFModeName(vf_mode);
-    }
-  }
+  EmitCannBindings(decl_stream, vf_mode);
   decl_stream << helper_body << "}\n\n";
 }
 

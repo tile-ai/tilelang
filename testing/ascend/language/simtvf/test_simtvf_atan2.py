@@ -3,10 +3,12 @@ import torch
 import tilelang
 import tilelang.ascend.language as T
 import tilelang.testing
+from testing.ascend._cann import requires_cann_91
 
 
 @tilelang.testing.requires_ascend
-def test_atan2_rounds_tiny_angles_with_their_sign(cann_91):
+@requires_cann_91
+def test_atan2_rounds_tiny_angles_with_their_sign():
     # Use both neighbors of 2. At x=2, |y/x| is exactly halfway between
     # two FP32 values, and atan(|y/x|) lies just below that midpoint.
     x_bits = [0x3FFFFFFF, 0x40000000, 0x40000001] * 2

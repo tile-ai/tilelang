@@ -16,6 +16,7 @@ import tilelang.testing
 import tilelang.ascend.language as T
 from tilelang import tvm
 from tilelang.engine.lower import lower
+from testing.ascend._cann import requires_cann_91
 
 
 MODES = ("MODE_ZEROING", "MODE_MERGING")
@@ -118,11 +119,15 @@ def _division_inputs(dtype):
 
 
 @tilelang.testing.requires_ascend
-@pytest.mark.parametrize("dtype", INTEGER_DTYPES)
-@pytest.mark.parametrize("mode", MODES)
-def test_integer_division_truncates_toward_zero_and_preserves_guards(dtype, mode, request):
-    if dtype.startswith("uint") and mode == "MODE_ZEROING":
-        request.getfixturevalue("cann_91")
+@pytest.mark.parametrize(
+    "mode,dtype",
+    [
+        pytest.param(mode, dtype, marks=requires_cann_91 if mode == "MODE_ZEROING" and dtype.startswith("uint") else ())
+        for mode in MODES
+        for dtype in INTEGER_DTYPES
+    ],
+)
+def test_integer_division_truncates_toward_zero_and_preserves_guards(dtype, mode):
     a, b, active = _division_inputs(dtype)
     _exercise_arithmetic(arithmetic_kernel("div", dtype, mode), a, b, active, mode, ("integer div", dtype))
 
@@ -246,11 +251,9 @@ def e8m0_broadcast_kernel(mode, pos="POS_LOWEST"):
 
 
 @tilelang.testing.requires_ascend
-@pytest.mark.parametrize("mode", MODES)
+@pytest.mark.parametrize("mode", ["MODE_ZEROING", pytest.param("MODE_MERGING", marks=requires_cann_91)])
 @pytest.mark.parametrize("pos", ["POS_LOWEST", "POS_HIGHEST"])
-def test_e8m0_broadcast_bits_including_zero_and_nan_encoding(mode, pos, request):
-    if mode == "MODE_MERGING":
-        request.getfixturevalue("cann_91")
+def test_e8m0_broadcast_bits_including_zero_and_nan_encoding(mode, pos):
     compiled = tilelang.compile(e8m0_broadcast_kernel(mode, pos), target="ascend")
     # E8M0 is an encoded scale, not a normal floating scalar. Includes its NaN
     # encoding as a bit-copy test; inactive ZEROING lanes must contain raw 0.
@@ -399,7 +402,8 @@ def test_externs_only_bind_on_the_affected_sdk(tmp_path, monkeypatch, version):
     assert ("TL_CANN_SAVE_NAMES" in source) == math_compat
 
 
-def test_native_extern_routes_follow_execution_domain(cann_91):
+@requires_cann_91
+def test_native_extern_routes_follow_execution_domain():
     @T.prim_func
     def kernel(out: T.Tensor((3,), "float32"), powf: T.float32):
         with T.Kernel(1):
@@ -452,7 +456,8 @@ def native_div_kernel():
 
 
 @tilelang.testing.requires_ascend
-def test_native_div_extern_returns_one_masked_register(cann_91):
+@requires_cann_91
+def test_native_div_extern_returns_one_masked_register():
     kernel = tilelang.compile(native_div_kernel(), target="ascend")
     lhs = torch.arange(65, 129).to(torch.uint32)
     rhs = torch.full((64,), 3, dtype=torch.uint32)

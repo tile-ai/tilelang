@@ -76,6 +76,8 @@ private:
   };
 
   enum class VFMode { kNone, kSimt, kSimd };
+  void ReserveCannNames();
+  void EmitCannBindings(std::ostream &os, VFMode mode);
   bool BindCannExtern(ffi::String &symbol, size_t arity) const;
 
   class VFModeScope {
