@@ -3887,10 +3887,10 @@ bool CodeGenTileLangAscend::BindCannExtern(ffi::String &global_symbol,
 #define TL_CANN_SIMD(name, ...)                                                \
   {"asc_" #name, "tl::cann::" #name, VFMode::kSimd},
 #define TL_CANN_MATH(name) {#name, "tl::cann::simt::" #name, VFMode::kSimt},
-  static constexpr std::initializer_list<Route> routes = {
+  static const std::initializer_list<Route> routes = {
       TL_CANN_CORE_NAMES(TL_CANN_CORE) TL_CANN_SIMD_NAMES(TL_CANN_SIMD)
           TL_CANN_SIMT_MATH_NAMES(TL_CANN_MATH)};
-  static constexpr std::initializer_list<Route> numeric_routes = {
+  static const std::initializer_list<Route> numeric_routes = {
       TL_CANN_SHARED_SIMD_NAMES(TL_CANN_SIMD)
           TL_CANN_SHARED_MATH_NAMES(TL_CANN_MATH)};
 #undef TL_CANN_MATH
