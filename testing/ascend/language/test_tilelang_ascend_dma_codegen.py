@@ -33,7 +33,7 @@ def test_mte_copy_hoists_let_bindings_before_calls():
         assert not re.search(r"\bint(?:32|64)_t\s+\w+\s*=", call), source
 
 
-def test_dma_extern_calls_with_imported_source():
+def test_dma_extern_calls_with_imported_source(cann_91):
     helper = """namespace user_dma {
 __aicore__ inline void asc_copy_gm2ub_align(__ubuf__ uint8_t* dst, __gm__ uint8_t* src) {
     ::asc_copy_gm2ub_align(dst, src, 32);

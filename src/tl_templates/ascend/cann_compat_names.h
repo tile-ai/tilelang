@@ -1,6 +1,8 @@
 #pragma once
 
-// Device templates include the SDK version header before using these checks.
+#if __has_include(<version/asc_devkit_version.h>)
+#include <version/asc_devkit_version.h>
+#endif
 #define TL_CANN_VERSION_SERIES(major, minor)                                   \
   (ASC_DEVKIT_MAJOR == (major) && ASC_DEVKIT_MINOR == (minor))
 #define TL_CANN_9_1 TL_CANN_VERSION_SERIES(9, 1)
@@ -63,8 +65,7 @@
   X(relu_pre_mode)                                                             \
   X(dual_dst_mode)
 
-// These functions use the native overloads outside CANN 9.1.
-#define TL_CANN_SIMT_MATH_9_1_ONLY_NAMES(X)                                    \
+#define TL_CANN_SIMT_MATH_NAMES(X)                                             \
   X(acosf)                                                                     \
   X(acoshf)                                                                    \
   X(asinf)                                                                     \
@@ -81,10 +82,7 @@
   X(sinhf)                                                                     \
   X(tanhf)                                                                     \
   X(hexp2)                                                                     \
-  X(hexp10)
-
-#define TL_CANN_SIMT_MATH_NAMES(X)                                             \
-  TL_CANN_SIMT_MATH_9_1_ONLY_NAMES(X)                                          \
+  X(hexp10)                                                                    \
   X(atan2f)                                                                    \
   X(powf)
 

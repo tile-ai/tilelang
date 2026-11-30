@@ -112,6 +112,18 @@ def get_cann_version(home: str) -> str:
     return ""
 
 
+def get_active_cann_version() -> str:
+    """Read the SDK selected for lowering, also when only Bisheng is on PATH."""
+    if version := get_cann_version(get_cann_home()):
+        return version
+    with contextlib.suppress(RuntimeError):
+        compiler_dir = Path(find_bisheng_path()).resolve().parent.parent
+        # Installations expose bin/bisheng or tools/bisheng_compiler/bin/bisheng.
+        root = compiler_dir.parent.parent if compiler_dir.parent.name == "tools" else compiler_dir
+        return get_cann_version(str(root))
+    return ""
+
+
 def toolchain_stamp() -> dict[str, str]:
     """Identity of the active AscendC toolchain for cache keys."""
     stamp = {"bisheng": get_bisheng_version()}

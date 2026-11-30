@@ -68,7 +68,7 @@ def test_mixed_scalar_simt_codegen_restores_execution_domain(math_op, intrinsic)
     assert source.count(intrinsic + "(") == 1
 
 
-def test_math_headers_precede_imported_source():
+def test_math_headers_precede_imported_source(cann_91):
     helper = "__aicore__ inline float scale_input(float v) { return v * 2; }"
 
     @T.prim_func

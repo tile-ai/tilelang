@@ -25,7 +25,7 @@ def _assert_compiles(source, arch="dav-3510", extra_options=()):
 
 
 @pytest.mark.parametrize("arch", ["dav-2201", "dav-3510"])
-def test_cann_compat_shared_controls_compile(arch):
+def test_cann_compat_shared_controls_compile(arch, cann_91):
     source = """
     #include "tl_templates/ascend/cann_compat.h"
     extern "C" __global__ __cube__ void shared_controls() {
@@ -40,7 +40,7 @@ def test_cann_compat_shared_controls_compile(arch):
     _assert_compiles(source, arch)
 
 
-def test_cann_dma_original_names_preserve_wide_counts():
+def test_cann_dma_original_names_preserve_wide_counts(cann_91):
     # Compile only. Calling the CANN 9.1 strided overload directly narrows
     # 65536 to zero. Check both calls and keep subsequent includes unaffected.
     source = """
@@ -75,7 +75,7 @@ def test_cann_dma_original_names_preserve_wide_counts():
     _assert_compiles(source, extra_options=("-Werror=constant-conversion",))
 
 
-def test_native_cann_register_overloads_compile():
+def test_native_cann_register_overloads_compile(cann_91):
     source = """
     #include "tl_templates/ascend/cann_compat.h"
     TL_CANN_SAVE_NAMES
@@ -127,7 +127,7 @@ def test_native_cann_register_overloads_compile():
     _assert_compiles(source)
 
 
-def test_simt_native_math_names_keep_half_overloads():
+def test_simt_native_math_names_keep_half_overloads(cann_91):
     source = """
     #include "tl_templates/ascend/common.h"
     #include "tl_templates/ascend/simt_math.h"

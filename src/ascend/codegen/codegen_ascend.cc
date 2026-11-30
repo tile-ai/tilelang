@@ -363,12 +363,20 @@ void CodeGenTileLangAscend::Init(bool output_ssa) {
       pass_ctx->GetConfig<Bool>(tl::kEnableFastMath, Bool(false)).value();
   preamble_stream_ << "#include <tl_templates/ascend/common.h>\n";
   preamble_stream_ << "#include <tl_templates/ascend/debug.h>\n";
+  // Select against the SDK used for this lowering, not the wheel build.
+  if (const auto get_version =
+          ffi::Function::GetGlobal("tilelang_callback_ascend_cann_version")) {
+    const auto version = (*get_version)().cast<std::string>();
+    cann_91_ = version.rfind("9.1.", 0) == 0;
+  }
   // Finish emits SDK headers, imported source, then these declarations.
-  decl_stream << "TL_CANN_RESTORE_NAMES\n";
+  if (cann_91_)
+    decl_stream << "TL_CANN_RESTORE_NAMES\n";
 }
 
 void CodeGenTileLangAscend::EmitPreamble_(std::ostream &os) const {
-  os << "TL_CANN_SAVE_NAMES\n";
+  if (cann_91_)
+    os << "TL_CANN_SAVE_NAMES\n";
 }
 
 void CodeGenTileLangAscend::PrintFuncPrefix(std::ostream &os) {
@@ -587,7 +595,8 @@ void CodeGenTileLangAscend::AddFunction(const PrimFunc &f) {
   ascend_rng_state_var_.clear();
   unroll_factor_.clear();
   ReserveKeywordsAsUnique();
-  ReserveCannNames(name_supply_);
+  if (cann_91_)
+    ReserveCannNames(name_supply_);
   name_supply_->ReserveName("block_idx");
 
   // Register function parameters with their storage scope for codegen
@@ -771,7 +780,9 @@ void CodeGenTileLangAscend::AddFunction(const PrimFunc &f) {
 }
 
 void CodeGenTileLangAscend::PreFunctionBody(const PrimFunc &f) {
-  this->stream << "  TL_CANN_USE_CORE_NAMES\n  asc_init();\n";
+  if (cann_91_)
+    this->stream << "  TL_CANN_USE_CORE_NAMES\n";
+  this->stream << "  asc_init();\n";
   // Emit the function-entry #line anchor after the compiler prologue, so the
   // directive's line mapping is not consumed by generated code.
   CodeGenTileLangCBase::PreFunctionBody(f);
@@ -828,7 +839,8 @@ void CodeGenTileLangAscend::EmitVFFunction(const SBlockNode *op,
   saved_var_idmap.swap(var_idmap_);
   NameSupply saved_name_supply = name_supply_;
   name_supply_ = NameSupply();
-  ReserveCannNames(name_supply_);
+  if (cann_91_)
+    ReserveCannNames(name_supply_);
   for (const auto &kv : saved_var_idmap) {
     var_idmap_[kv.first] = kv.second;
   }
@@ -926,17 +938,20 @@ void CodeGenTileLangAscend::EmitVFFunction(const SBlockNode *op,
       }
     }
   }
-  decl_stream << ") {\n  TL_CANN_USE_CORE_NAMES\n";
-  if (vf_mode == VFMode::kSimd) {
-    decl_stream << "  TL_CANN_USE_SIMD_NAMES\n";
-  } else if (vf_mode == VFMode::kSimt) {
-    if (!has_simt_math_included_) {
-      preamble_stream_ << "#include <tl_templates/ascend/simt_math.h>\n";
-      has_simt_math_included_ = true;
+  decl_stream << ") {\n";
+  if (cann_91_) {
+    decl_stream << "  TL_CANN_USE_CORE_NAMES\n";
+    if (vf_mode == VFMode::kSimd) {
+      decl_stream << "  TL_CANN_USE_SIMD_NAMES\n";
+    } else if (vf_mode == VFMode::kSimt) {
+      if (!has_simt_math_included_) {
+        preamble_stream_ << "#include <tl_templates/ascend/simt_math.h>\n";
+        has_simt_math_included_ = true;
+      }
+      decl_stream << "  TL_CANN_USE_SIMT_MATH_NAMES\n";
+    } else {
+      LOG(FATAL) << "Unexpected VF helper mode: " << VFModeName(vf_mode);
     }
-    decl_stream << "  TL_CANN_USE_SIMT_MATH_NAMES\n";
-  } else {
-    LOG(FATAL) << "Unexpected VF helper mode: " << VFModeName(vf_mode);
   }
   decl_stream << helper_body << "}\n\n";
 }
@@ -3844,11 +3859,8 @@ void CodeGenTileLangAscend::EmitSimtVectorPredicateNot(const PrimExpr &value,
   os << result;
 }
 
-void CodeGenTileLangAscend::PrintCallExtern(Type ret_type,
-                                            ffi::String global_symbol,
-                                            const ffi::Array<PrimExpr> &args,
-                                            bool skip_first_arg,
-                                            std::ostream &os) {
+bool CodeGenTileLangAscend::BindCannExtern(ffi::String &global_symbol,
+                                           size_t arity) const {
   // T.call_extern also accepts qualified SDK and compatibility spellings.
   // Emit the bare name for the execution domain that binds it.
   struct Route {
@@ -3877,28 +3889,36 @@ void CodeGenTileLangAscend::PrintCallExtern(Type ret_type,
       continue;
     // Keep global overload lookup when the wrapper has a different arity.
     if (explicit_global && symbol == route.native && route.fixed_arity &&
-        args.size() - skip_first_arg != *route.fixed_arity)
+        arity != *route.fixed_arity)
       break;
     global_symbol = std::string(route.native);
-    if (route.mode == VFMode::kSimd) {
-      // Register APIs consume and return whole registers. Generic vector
-      // externs below call a scalar function once per lane.
-      CodeGenC::PrintCallExtern(ret_type, global_symbol, args, skip_first_arg,
-                                os);
-      return;
-    }
-    break;
+    return route.mode == VFMode::kSimd;
+  }
+  return false;
+}
+
+void CodeGenTileLangAscend::PrintCallExtern(Type ret_type,
+                                            ffi::String global_symbol,
+                                            const ffi::Array<PrimExpr> &args,
+                                            bool skip_first_arg,
+                                            std::ostream &os) {
+  if (cann_91_ && BindCannExtern(global_symbol, args.size() - skip_first_arg)) {
+    // Register calls consume whole registers; do not expand them per lane.
+    CodeGenC::PrintCallExtern(ret_type, global_symbol, args, skip_first_arg,
+                              os);
+    return;
   }
   DataType ret_dtype = GetRuntimeDataType(ret_type);
   // LowerIntrin names float32 sqrt "sqrtf" in every execution domain.
   // Select the scalar-core implementation using the existing VF context.
   if (IsOutsideVF() && ret_dtype == DataType::Float(32) &&
-      (global_symbol == "sqrtf" || global_symbol == "::sqrtf")) {
+      (global_symbol == "sqrtf" || (cann_91_ && global_symbol == "::sqrtf"))) {
     global_symbol = "AscendC::Std::sqrt";
     if (!has_ascend_std_math_included_) {
       // The Std headers use AscendC annotations from kernel_operator.h.
-      preamble_stream_ << "#include <kernel_operator.h>\n";
-      preamble_stream_ << "#include <utils/std/cmath.h>\n";
+      auto &headers = cann_91_ ? preamble_stream_ : decl_stream;
+      headers << "#include <kernel_operator.h>\n";
+      headers << "#include <utils/std/cmath.h>\n";
       has_ascend_std_math_included_ = true;
     }
   }
