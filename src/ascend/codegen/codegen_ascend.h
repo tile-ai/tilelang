@@ -122,7 +122,8 @@ private:
   bool has_simd_inst_included_{false};
   bool has_gm_bypass_dcache_{false};
   bool has_gm_bypass_dcache_included_{false};
-  bool cann_91_{false};
+  enum class CannCompat { kNative, k91, kNumerics };
+  CannCompat cann_compat_{CannCompat::kNative};
   bool has_simt_math_included_{false};
   bool has_ascend_std_math_included_{false};
   bool has_philox_rng_{false};

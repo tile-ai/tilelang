@@ -3,6 +3,7 @@
 
 #include <algorithm>
 #include <cmath>
+#include <initializer_list>
 #include <optional>
 #include <sstream>
 #include <string>
@@ -37,12 +38,17 @@ constexpr const char *kModeMerging = "MODE_MERGING";
 constexpr const char *kSimdOpPrefix = "tl.simd.";
 
 // A kernel parameter or local may have the same name as a bound SDK API.
-void ReserveCannNames(const NameSupply &supply) {
+void ReserveCannNames(const NameSupply &supply, bool cann_91) {
 #define TL_CANN_RESERVE(name, ...) supply->ReserveName("asc_" #name, false);
-  TL_CANN_SDK_NAMES(TL_CANN_RESERVE)
-#undef TL_CANN_RESERVE
 #define TL_CANN_RESERVE_MATH(name) supply->ReserveName(#name, false);
-  TL_CANN_SIMT_MATH_NAMES(TL_CANN_RESERVE_MATH)
+  if (cann_91) {
+    TL_CANN_SDK_NAMES(TL_CANN_RESERVE)
+    TL_CANN_SIMT_MATH_NAMES(TL_CANN_RESERVE_MATH)
+  } else {
+    TL_CANN_SHARED_SIMD_NAMES(TL_CANN_RESERVE)
+    TL_CANN_SHARED_MATH_NAMES(TL_CANN_RESERVE_MATH)
+  }
+#undef TL_CANN_RESERVE
 #undef TL_CANN_RESERVE_MATH
 }
 
@@ -367,15 +373,19 @@ void CodeGenTileLangAscend::Init(bool output_ssa) {
   if (const auto get_version =
           ffi::Function::GetGlobal("tilelang_callback_ascend_cann_version")) {
     const auto version = (*get_version)().cast<std::string>();
-    cann_91_ = version.rfind("9.1.", 0) == 0;
+    const auto release = version.substr(0, version.find_first_of("~-+"));
+    if (release.rfind("9.1.", 0) == 0)
+      cann_compat_ = CannCompat::k91;
+    else if (release == "9.2.0" || release == "9.3.0")
+      cann_compat_ = CannCompat::kNumerics;
   }
   // Finish emits SDK headers, imported source, then these declarations.
-  if (cann_91_)
+  if (cann_compat_ != CannCompat::kNative)
     decl_stream << "TL_CANN_RESTORE_NAMES\n";
 }
 
 void CodeGenTileLangAscend::EmitPreamble_(std::ostream &os) const {
-  if (cann_91_)
+  if (cann_compat_ != CannCompat::kNative)
     os << "TL_CANN_SAVE_NAMES\n";
 }
 
@@ -595,8 +605,8 @@ void CodeGenTileLangAscend::AddFunction(const PrimFunc &f) {
   ascend_rng_state_var_.clear();
   unroll_factor_.clear();
   ReserveKeywordsAsUnique();
-  if (cann_91_)
-    ReserveCannNames(name_supply_);
+  if (cann_compat_ != CannCompat::kNative)
+    ReserveCannNames(name_supply_, cann_compat_ == CannCompat::k91);
   name_supply_->ReserveName("block_idx");
 
   // Register function parameters with their storage scope for codegen
@@ -780,7 +790,7 @@ void CodeGenTileLangAscend::AddFunction(const PrimFunc &f) {
 }
 
 void CodeGenTileLangAscend::PreFunctionBody(const PrimFunc &f) {
-  if (cann_91_)
+  if (cann_compat_ == CannCompat::k91)
     this->stream << "  TL_CANN_USE_CORE_NAMES\n";
   this->stream << "  asc_init();\n";
   // Emit the function-entry #line anchor after the compiler prologue, so the
@@ -839,8 +849,8 @@ void CodeGenTileLangAscend::EmitVFFunction(const SBlockNode *op,
   saved_var_idmap.swap(var_idmap_);
   NameSupply saved_name_supply = name_supply_;
   name_supply_ = NameSupply();
-  if (cann_91_)
-    ReserveCannNames(name_supply_);
+  if (cann_compat_ != CannCompat::kNative)
+    ReserveCannNames(name_supply_, cann_compat_ == CannCompat::k91);
   for (const auto &kv : saved_var_idmap) {
     var_idmap_[kv.first] = kv.second;
   }
@@ -939,8 +949,9 @@ void CodeGenTileLangAscend::EmitVFFunction(const SBlockNode *op,
     }
   }
   decl_stream << ") {\n";
-  if (cann_91_) {
+  if (cann_compat_ == CannCompat::k91)
     decl_stream << "  TL_CANN_USE_CORE_NAMES\n";
+  if (cann_compat_ != CannCompat::kNative) {
     if (vf_mode == VFMode::kSimd) {
       decl_stream << "  TL_CANN_USE_SIMD_NAMES\n";
     } else if (vf_mode == VFMode::kSimt) {
@@ -3873,9 +3884,12 @@ bool CodeGenTileLangAscend::BindCannExtern(ffi::String &global_symbol,
 #define TL_CANN_SIMD(name, ...)                                                \
   {"asc_" #name, "tl::cann::" #name, VFMode::kSimd},
 #define TL_CANN_MATH(name) {#name, "tl::cann::simt::" #name, VFMode::kSimt},
-  static constexpr Route routes[] = {
+  static constexpr std::initializer_list<Route> routes = {
       TL_CANN_CORE_NAMES(TL_CANN_CORE) TL_CANN_SIMD_NAMES(TL_CANN_SIMD)
           TL_CANN_SIMT_MATH_NAMES(TL_CANN_MATH)};
+  static constexpr std::initializer_list<Route> numeric_routes = {
+      TL_CANN_SHARED_SIMD_NAMES(TL_CANN_SIMD)
+          TL_CANN_SHARED_MATH_NAMES(TL_CANN_MATH)};
 #undef TL_CANN_MATH
 #undef TL_CANN_SIMD
 #undef TL_CANN_CORE
@@ -3883,7 +3897,9 @@ bool CodeGenTileLangAscend::BindCannExtern(ffi::String &global_symbol,
   const bool explicit_global = symbol.substr(0, 2) == "::";
   if (explicit_global)
     symbol.remove_prefix(2);
-  for (const auto &route : routes) {
+  const auto &active =
+      cann_compat_ == CannCompat::k91 ? routes : numeric_routes;
+  for (const auto &route : active) {
     if ((route.mode != VFMode::kNone && route.mode != vf_mode_) ||
         (symbol != route.native && symbol != route.wrapper))
       continue;
@@ -3902,7 +3918,8 @@ void CodeGenTileLangAscend::PrintCallExtern(Type ret_type,
                                             const ffi::Array<PrimExpr> &args,
                                             bool skip_first_arg,
                                             std::ostream &os) {
-  if (cann_91_ && BindCannExtern(global_symbol, args.size() - skip_first_arg)) {
+  if (cann_compat_ != CannCompat::kNative &&
+      BindCannExtern(global_symbol, args.size() - skip_first_arg)) {
     // Register calls consume whole registers; do not expand them per lane.
     CodeGenC::PrintCallExtern(ret_type, global_symbol, args, skip_first_arg,
                               os);
@@ -3912,11 +3929,13 @@ void CodeGenTileLangAscend::PrintCallExtern(Type ret_type,
   // LowerIntrin names float32 sqrt "sqrtf" in every execution domain.
   // Select the scalar-core implementation using the existing VF context.
   if (IsOutsideVF() && ret_dtype == DataType::Float(32) &&
-      (global_symbol == "sqrtf" || (cann_91_ && global_symbol == "::sqrtf"))) {
+      (global_symbol == "sqrtf" ||
+       (cann_compat_ == CannCompat::k91 && global_symbol == "::sqrtf"))) {
     global_symbol = "AscendC::Std::sqrt";
     if (!has_ascend_std_math_included_) {
       // The Std headers use AscendC annotations from kernel_operator.h.
-      auto &headers = cann_91_ ? preamble_stream_ : decl_stream;
+      auto &headers =
+          cann_compat_ == CannCompat::k91 ? preamble_stream_ : decl_stream;
       headers << "#include <kernel_operator.h>\n";
       headers << "#include <utils/std/cmath.h>\n";
       has_ascend_std_math_included_ = true;

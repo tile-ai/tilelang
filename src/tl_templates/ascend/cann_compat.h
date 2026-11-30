@@ -9,7 +9,7 @@
 #define TL_CANN_DEBUG_BLOCK_IDX block_idx
 #endif
 
-#if TL_CANN_9_1
+#if TL_CANN_9_1 || TL_CANN_9_2_0_OR_9_3_0
 #include <stdint.h>
 #include <type_traits>
 
@@ -18,6 +18,7 @@
 namespace tl {
 namespace cann {
 
+#if TL_CANN_9_1
 // HF32, atomic modes and scalar loads use the API names for this SDK.
 enum class hf32_round_mode { NEAREST_AWAY, NEAREST_EVEN };
 
@@ -164,6 +165,8 @@ __aicore__ inline void copy_ub2gm_align(Args... args) {
   }
 }
 
+#endif // TL_CANN_9_1
+
 // asc_simd.h includes reg_vector.h in 9.1 and asc_reg_vector.h in newer
 // SDKs when the target exposes register-vector operations.
 #if defined(INCLUDE_C_API_REG_COMPUTE_REG_VECTOR_H) ||                         \
@@ -180,6 +183,7 @@ __simd_callee__ inline void select(V &dst, V lhs, V rhs, vector_bool mask) {
 
 template <typename V>
 __simd_callee__ inline void div(V &dst, V lhs, V rhs, vector_bool mask) {
+#if TL_CANN_9_1
   // CANN 9.1 lacks the integer asc_div overloads.
   if constexpr (std::is_same_v<V, vector_s16> ||
                 std::is_same_v<V, vector_u16> ||
@@ -189,6 +193,9 @@ __simd_callee__ inline void div(V &dst, V lhs, V rhs, vector_bool mask) {
   } else {
     ::asc_div(dst, lhs, rhs, mask);
   }
+#else
+  ::asc_div(dst, lhs, rhs, mask);
+#endif
   // Unsigned division can leave quotient estimates in inactive lanes.
   // A masked add of zero preserves the quotient and clears those lanes.
   if constexpr (std::is_same_v<V, vector_u16>) {
@@ -198,6 +205,7 @@ __simd_callee__ inline void div(V &dst, V lhs, V rhs, vector_bool mask) {
   }
 }
 
+#if TL_CANN_9_1
 template <typename V, typename S>
 __simd_callee__ inline void min_scalar(V &dst, V src, S scalar,
                                        vector_bool mask) {
@@ -274,6 +282,8 @@ TL_CANN_RENAMED_REG_NAMES(TL_CANN_FORWARD_REG, TL_CANN_FORWARD_REG_WITH_RESULT)
 #undef TL_CANN_FORWARD_REG_WITH_RESULT
 #undef TL_CANN_FORWARD_REG
 
+#endif
+
 // Register APIs also accept value-returning calls. Use the same corrected
 // operation so the two SDK spellings agree on inactive lanes and edge types.
 template <typename V>
@@ -288,6 +298,7 @@ __simd_callee__ inline V select(V lhs, V rhs, vector_bool mask) {
   select(dst, lhs, rhs, mask);
   return dst;
 }
+#if TL_CANN_9_1
 template <typename V, typename S>
 __simd_callee__ inline V min_scalar(V src, S scalar, vector_bool mask) {
   V dst;
@@ -314,6 +325,7 @@ __simd_callee__ inline void storealign_postupdate(Args &&...args)
   ::asc_storealign_postupdate(static_cast<Args &&>(args)...);
 }
 
+#endif
 #endif // register-vector API
 
 } // namespace cann
@@ -329,20 +341,24 @@ namespace tl::cann::sdk {
   };
 #define TL_CANN_CORE(name, ...) TL_CANN_CALLABLE(__aicore__, name)
 #define TL_CANN_TYPE(name) using asc_##name = ::tl::cann::name;
+#if TL_CANN_9_1
 TL_CANN_CORE_NAMES(TL_CANN_CORE)
 TL_CANN_TYPE_NAMES(TL_CANN_TYPE)
+#endif
 #undef TL_CANN_TYPE
 #undef TL_CANN_CORE
 
 #define TL_CANN_USING(name, ...) using ::tl::cann::sdk::asc_##name;
+#if TL_CANN_9_1
 #define TL_CANN_USE_CORE_NAMES                                                 \
   TL_CANN_CORE_NAMES(TL_CANN_USING) TL_CANN_TYPE_NAMES(TL_CANN_USING)
+#endif
 #if defined(INCLUDE_C_API_REG_COMPUTE_REG_VECTOR_H) ||                         \
     defined(INCLUDE_C_API_ASC_REG_VECTOR_H)
 #define TL_CANN_SIMD(name, ...) TL_CANN_CALLABLE(__simd_callee__, name)
-TL_CANN_SIMD_NAMES(TL_CANN_SIMD)
+TL_CANN_ACTIVE_SIMD_NAMES(TL_CANN_SIMD)
 #undef TL_CANN_SIMD
-#define TL_CANN_USE_SIMD_NAMES TL_CANN_SIMD_NAMES(TL_CANN_USING)
+#define TL_CANN_USE_SIMD_NAMES TL_CANN_ACTIVE_SIMD_NAMES(TL_CANN_USING)
 #endif
 #undef TL_CANN_CALLABLE
 } // namespace tl::cann::sdk
@@ -358,8 +374,10 @@ TL_CANN_SIMD_NAMES(TL_CANN_SIMD)
 #define TL_CANN_PUSH_SDK(name, ...) TL_CANN_PUSH(asc_##name)
 #define TL_CANN_POP_SDK(name, ...) TL_CANN_POP(asc_##name)
 #define TL_CANN_SAVE_NAMES                                                     \
-  TL_CANN_SDK_NAMES(TL_CANN_PUSH_SDK) TL_CANN_SIMT_MATH_NAMES(TL_CANN_PUSH)
+  TL_CANN_ACTIVE_SDK_NAMES(TL_CANN_PUSH_SDK)                                   \
+  TL_CANN_ACTIVE_MATH_NAMES(TL_CANN_PUSH)
 #define TL_CANN_RESTORE_NAMES                                                  \
-  TL_CANN_SDK_NAMES(TL_CANN_POP_SDK) TL_CANN_SIMT_MATH_NAMES(TL_CANN_POP)
+  TL_CANN_ACTIVE_SDK_NAMES(TL_CANN_POP_SDK)                                    \
+  TL_CANN_ACTIVE_MATH_NAMES(TL_CANN_POP)
 
 #endif // supported CANN SDK

@@ -120,9 +120,7 @@ def _division_inputs(dtype):
 @tilelang.testing.requires_ascend
 @pytest.mark.parametrize("dtype", INTEGER_DTYPES)
 @pytest.mark.parametrize("mode", MODES)
-def test_integer_division_truncates_toward_zero_and_preserves_guards(dtype, mode, request):
-    if dtype.startswith("uint") and mode == "MODE_ZEROING":
-        request.getfixturevalue("cann_91")
+def test_integer_division_truncates_toward_zero_and_preserves_guards(dtype, mode):
     a, b, active = _division_inputs(dtype)
     _exercise_arithmetic(arithmetic_kernel("div", dtype, mode), a, b, active, mode, ("integer div", dtype))
 
@@ -248,9 +246,7 @@ def e8m0_broadcast_kernel(mode, pos="POS_LOWEST"):
 @tilelang.testing.requires_ascend
 @pytest.mark.parametrize("mode", MODES)
 @pytest.mark.parametrize("pos", ["POS_LOWEST", "POS_HIGHEST"])
-def test_e8m0_broadcast_bits_including_zero_and_nan_encoding(mode, pos, request):
-    if mode == "MODE_MERGING":
-        request.getfixturevalue("cann_91")
+def test_e8m0_broadcast_bits_including_zero_and_nan_encoding(mode, pos):
     compiled = tilelang.compile(e8m0_broadcast_kernel(mode, pos), target="ascend")
     # E8M0 is an encoded scale, not a normal floating scalar. Includes its NaN
     # encoding as a bit-copy test; inactive ZEROING lanes must contain raw 0.
@@ -394,7 +390,7 @@ def test_externs_only_bind_on_the_affected_sdk(tmp_path, monkeypatch, version):
     assert ("::asc_disable_hf32();" in body) == (not old_sdk)
     assert "::asc_disable_hf32(value)" in body
     assert ("::atanf(" in source) == (not old_sdk)
-    math_compat = old_sdk
+    math_compat = old_sdk or version in {"9.2.0", "9.3.0~weekly"}
     assert ("::atan2f(" in source) == (not math_compat)
     assert ("TL_CANN_SAVE_NAMES" in source) == math_compat
 
@@ -452,7 +448,7 @@ def native_div_kernel():
 
 
 @tilelang.testing.requires_ascend
-def test_native_div_extern_returns_one_masked_register(cann_91):
+def test_native_div_extern_returns_one_masked_register():
     kernel = tilelang.compile(native_div_kernel(), target="ascend")
     lhs = torch.arange(65, 129).to(torch.uint32)
     rhs = torch.full((64,), 3, dtype=torch.uint32)

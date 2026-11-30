@@ -5,7 +5,12 @@
 #endif
 #define TL_CANN_VERSION_SERIES(major, minor)                                   \
   (ASC_DEVKIT_MAJOR == (major) && ASC_DEVKIT_MINOR == (minor))
+#define TL_CANN_VERSION_EXACT(major, minor, patch)                             \
+  (TL_CANN_VERSION_SERIES(major, minor) && ASC_DEVKIT_PATCH == (patch))
+
 #define TL_CANN_9_1 TL_CANN_VERSION_SERIES(9, 1)
+#define TL_CANN_9_2_0_OR_9_3_0                                                 \
+  (TL_CANN_VERSION_EXACT(9, 2, 0) || TL_CANN_VERSION_EXACT(9, 3, 0))
 
 // Native SDK names shared by device templates and Ascend codegen.
 
@@ -46,11 +51,12 @@
   WITH_RESULT(pack_to_high, asc_pack_v2)                                       \
   FORWARD(storealign_pack_quarter, asc_storealign_pack_v2)
 
+#define TL_CANN_SHARED_SIMD_NAMES(X) X(div) X(select)
+
 #define TL_CANN_SIMD_NAMES(X)                                                  \
-  X(div)                                                                       \
+  TL_CANN_SHARED_SIMD_NAMES(X)                                                 \
   X(min_scalar)                                                                \
   X(ne)                                                                        \
-  X(select)                                                                    \
   X(duplicate)                                                                 \
   X(duplicate_highest)                                                         \
   TL_CANN_RENAMED_REG_NAMES(X, X)                                              \
@@ -65,7 +71,8 @@
   X(relu_pre_mode)                                                             \
   X(dual_dst_mode)
 
-#define TL_CANN_SIMT_MATH_NAMES(X)                                             \
+// These functions use the native overloads outside CANN 9.1.
+#define TL_CANN_SIMT_MATH_9_1_ONLY_NAMES(X)                                    \
   X(acosf)                                                                     \
   X(acoshf)                                                                    \
   X(asinf)                                                                     \
@@ -82,10 +89,24 @@
   X(sinhf)                                                                     \
   X(tanhf)                                                                     \
   X(hexp2)                                                                     \
-  X(hexp10)                                                                    \
-  X(atan2f)                                                                    \
-  X(powf)
+  X(hexp10)
+
+#define TL_CANN_SHARED_MATH_NAMES(X) X(atan2f) X(powf)
+
+#define TL_CANN_SIMT_MATH_NAMES(X)                                             \
+  TL_CANN_SIMT_MATH_9_1_ONLY_NAMES(X)                                          \
+  TL_CANN_SHARED_MATH_NAMES(X)
 
 // SDK spellings with an asc_ prefix that a caller's macro could replace.
 #define TL_CANN_SDK_NAMES(X)                                                   \
   TL_CANN_CORE_NAMES(X) TL_CANN_TYPE_NAMES(X) TL_CANN_SIMD_NAMES(X)
+
+#if TL_CANN_9_1
+#define TL_CANN_ACTIVE_SIMD_NAMES TL_CANN_SIMD_NAMES
+#define TL_CANN_ACTIVE_SDK_NAMES TL_CANN_SDK_NAMES
+#define TL_CANN_ACTIVE_MATH_NAMES TL_CANN_SIMT_MATH_NAMES
+#elif TL_CANN_9_2_0_OR_9_3_0
+#define TL_CANN_ACTIVE_SIMD_NAMES TL_CANN_SHARED_SIMD_NAMES
+#define TL_CANN_ACTIVE_SDK_NAMES TL_CANN_SHARED_SIMD_NAMES
+#define TL_CANN_ACTIVE_MATH_NAMES TL_CANN_SHARED_MATH_NAMES
+#endif
