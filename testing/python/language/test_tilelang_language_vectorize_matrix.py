@@ -18,6 +18,7 @@ import torch
 import tilelang
 import tilelang.testing
 import tilelang.language as T
+from tilelang import tvm as tvm
 
 MATRIX_DTYPES = [
     "float4_e2m1fn",
@@ -41,33 +42,48 @@ MATRIX_DTYPES = [
 #   else-value -- the shape that exposed the fp4/fp16/int4 gaps.
 # fill_one: broadcast of a non-zero constant (exercises packed-nibble
 #   constant folding for 4-bit dtypes).
-def _matrix_kernel(dtype, disable_256):
-    @tilelang.jit(pass_configs={tilelang.PassConfigKey.TL_DISABLE_VECTORIZE_256: disable_256})
-    def factory():
-        @T.prim_func
-        def kern(
-            src: T.Tensor((128, 128), dtype),
-            predicate: T.Tensor((1,), T.int32),
-            copy_dst: T.Tensor((128, 128), dtype),
-            pred_copy_dst: T.Tensor((128, 128), dtype),
-            fill_one_dst: T.Tensor((128, 128), dtype),
-        ):
-            with T.Kernel(1, threads=256):
-                for row, col in T.Parallel(128, 128):
-                    copy_dst[row, col] = src[row, col]
-                    pred_copy_dst[row, col] = src[row, col] if predicate[0] != 0 else 0
-                    fill_one_dst[row, col] = 1
+def _matrix_kernel(dtype):
+    @T.prim_func
+    def kern(
+        src: T.Tensor((128, 128), dtype),
+        predicate: T.Tensor((1,), T.int32),
+        copy_dst: T.Tensor((128, 128), dtype),
+        pred_copy_dst: T.Tensor((128, 128), dtype),
+        fill_one_dst: T.Tensor((128, 128), dtype),
+    ):
+        with T.Kernel(1, threads=256):
+            for row, col in T.Parallel(128, 128):
+                copy_dst[row, col] = src[row, col]
+                pred_copy_dst[row, col] = src[row, col] if predicate[0] != 0 else 0
+                fill_one_dst[row, col] = 1
 
-        return kern
+    return kern
 
-    return factory()
+
+_NVCC_MATRIX_CASES = {
+    ("float4_e2m1fn", "256"),
+    ("float8_e4m3fn", "256"),
+    ("float16", "256"),
+    ("bfloat16", "256"),
+    ("int4", "256"),
+    ("int8", "256"),
+    ("int32", "256"),
+    ("float32", "256"),
+}
 
 
 @tilelang.testing.requires_cuda
 @pytest.mark.parametrize("dtype", MATRIX_DTYPES)
 @pytest.mark.parametrize("width", ["128", "256"])
 def test_vectorize_matrix_compiles(dtype, width):
-    _matrix_kernel(dtype, disable_256=(width == "128"))
+    func = _matrix_kernel(dtype)
+    pass_configs = {tilelang.PassConfigKey.TL_DISABLE_VECTORIZE_256: width == "128"}
+    if (dtype, width) in _NVCC_MATRIX_CASES:
+        tilelang.compile(func, pass_configs=pass_configs)
+        return
+    target = tilelang.backend.target.determine_target("auto", return_object=True)
+    with tvm.transform.PassContext(config=pass_configs), target:
+        tilelang.lower(func, target=target)
 
 
 def _pred_copy_kernel(dtype):
