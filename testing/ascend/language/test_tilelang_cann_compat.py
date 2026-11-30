@@ -16,6 +16,7 @@ import tilelang.testing
 import tilelang.ascend.language as T
 from tilelang import tvm
 from tilelang.engine.lower import lower
+from testing.ascend._cann import requires_cann_91
 
 
 MODES = ("MODE_ZEROING", "MODE_MERGING")
@@ -395,7 +396,8 @@ def test_externs_only_bind_on_the_affected_sdk(tmp_path, monkeypatch, version):
     assert ("TL_CANN_SAVE_NAMES" in source) == math_compat
 
 
-def test_native_extern_routes_follow_execution_domain(cann_91):
+@requires_cann_91
+def test_native_extern_routes_follow_execution_domain():
     @T.prim_func
     def kernel(out: T.Tensor((3,), "float32"), powf: T.float32):
         with T.Kernel(1):
