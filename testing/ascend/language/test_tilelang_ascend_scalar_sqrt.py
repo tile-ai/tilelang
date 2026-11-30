@@ -8,7 +8,6 @@ import tilelang.ascend.language as T
 import tilelang.testing
 from tvm import tirx
 from testing.ascend._ir import nodes
-from testing.ascend._cann import requires_cann_91
 
 
 def _math_kernel(math_op):
@@ -69,7 +68,6 @@ def test_mixed_scalar_simt_codegen_restores_execution_domain(math_op, intrinsic)
     assert source.count(intrinsic + "(") == 1
 
 
-@requires_cann_91
 def test_math_headers_precede_imported_source():
     helper = "__aicore__ inline float scale_input(float v) { return v * 2; }"
 

@@ -1,16 +1,17 @@
 #pragma once
 
 #include "tl_templates/ascend/cann_compat_names.h"
-#if TL_CANN_9_1 || TL_CANN_9_2_0_OR_9_3_0
 #include <simt_api/asc_bf16.h>
 #include <simt_api/math_functions.h>
 #include <stdint.h>
+#include <version/asc_devkit_version.h>
 
 // The host pass also reads this header, but the SDK declares hexp2 and
 // hexp10 only for the device pass.
 #if defined(__NPU_ARCH__)
 namespace tl::cann::simt {
 
+#if TL_CANN_9_1 || TL_CANN_9_2_0_OR_9_3_0
 namespace detail {
 __simt_callee__ inline uint32_t bits(float x) {
   return __builtin_bit_cast(uint32_t, x);
@@ -385,6 +386,10 @@ __simt_callee__ inline float powf(float x, float y) {
 #endif
   return with_sign(exp2_split(multiply(log2_split(ax), y)), sign);
 }
+#else
+using ::atan2f;
+using ::powf;
+#endif
 
 #if TL_CANN_9_1
 __simt_callee__ inline float exp2f(float x) {
@@ -422,13 +427,16 @@ __simt_callee__ inline bfloat16_t hexp10(bfloat16_t x) {
 // The 9.1 correction above is BF16-only. Keep the native FP16 overloads.
 __simt_callee__ inline half hexp2(half x) { return ::hexp2(x); }
 __simt_callee__ inline half hexp10(half x) { return ::hexp10(x); }
+#else
+#define TL_CANN_USE_NATIVE(name) using ::name;
+TL_CANN_SIMT_MATH_9_1_ONLY_NAMES(TL_CANN_USE_NATIVE)
+#undef TL_CANN_USE_NATIVE
 #endif
 
 } // namespace tl::cann::simt
 
 #define TL_CANN_BIND_MATH(name) using ::tl::cann::simt::name;
-#define TL_CANN_USE_SIMT_MATH_NAMES TL_CANN_ACTIVE_MATH_NAMES(TL_CANN_BIND_MATH)
+#define TL_CANN_USE_SIMT_MATH_NAMES TL_CANN_SIMT_MATH_NAMES(TL_CANN_BIND_MATH)
 #else
 #define TL_CANN_USE_SIMT_MATH_NAMES
 #endif // defined(__NPU_ARCH__)
-#endif // supported CANN SDK

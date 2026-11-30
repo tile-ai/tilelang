@@ -16,7 +16,6 @@ import tilelang.testing
 import tilelang.ascend.language as T
 from tilelang import tvm
 from tilelang.engine.lower import lower
-from testing.ascend._cann import requires_cann_91
 
 
 MODES = ("MODE_ZEROING", "MODE_MERGING")
@@ -368,10 +367,7 @@ def test_int32_store_atomic_multicore_and_none_restores_plain_store(op):
         _assert_bits(plain_device.cpu(), plain_expected, ("atomic none", op, sentinel))
 
 
-@pytest.mark.parametrize("version", ["9.1.0", "9.1.1", "9.2.0", "9.3.0~weekly", "9.3.1", "9.4.0"])
-def test_externs_only_bind_on_the_affected_sdk(tmp_path, monkeypatch, version):
-    (tmp_path / "version.info").write_text(f"Version={version}\n")
-    monkeypatch.setenv("ASCEND_HOME_PATH", str(tmp_path))
+def test_global_hf32_extern_preserves_imported_overload():
     helper = "__aicore__ inline int32_t asc_disable_hf32(int32_t x) { return x + 1; }"
 
     @T.prim_func
@@ -380,23 +376,12 @@ def test_externs_only_bind_on_the_affected_sdk(tmp_path, monkeypatch, version):
             T.import_source(helper)
             T.evaluate(T.call_extern("void", "::asc_disable_hf32"))
             out[0] = T.call_extern("int32", "::asc_disable_hf32", value)
-            with T.SimtVF(threads=1):
-                x = T.Cast("float32", value)
-                out[0] = T.Cast("int32", T.call_extern("float32", "::atan2f", x, x) + T.call_extern("float32", "::atanf", x))
 
-    source = lower(kernel, target="ascend").kernel_source
-    body = source.split('extern "C" __global__', 1)[1]
-    old_sdk = version.startswith("9.1.")
-    assert ("TL_CANN_USE_CORE_NAMES" in body) == old_sdk
-    assert ("::asc_disable_hf32();" in body) == (not old_sdk)
+    body = lower(kernel, target="ascend").kernel_source.split("TL_CANN_USE_CORE_NAMES", 1)[1]
+    assert "  asc_disable_hf32();" in body
     assert "::asc_disable_hf32(value)" in body
-    assert ("::atanf(" in source) == (not old_sdk)
-    math_compat = old_sdk or version in {"9.2.0", "9.3.0~weekly"}
-    assert ("::atan2f(" in source) == (not math_compat)
-    assert ("TL_CANN_SAVE_NAMES" in source) == math_compat
 
 
-@requires_cann_91
 def test_native_extern_routes_follow_execution_domain():
     @T.prim_func
     def kernel(out: T.Tensor((3,), "float32"), powf: T.float32):

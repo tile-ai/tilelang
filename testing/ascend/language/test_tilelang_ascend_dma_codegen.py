@@ -4,7 +4,6 @@ import re
 
 import tilelang
 from tilelang.ascend import language as T
-from testing.ascend._cann import requires_cann_91
 
 
 def runtime_divisor_copy():
@@ -34,7 +33,6 @@ def test_mte_copy_hoists_let_bindings_before_calls():
         assert not re.search(r"\bint(?:32|64)_t\s+\w+\s*=", call), source
 
 
-@requires_cann_91
 def test_dma_extern_calls_with_imported_source():
     helper = """namespace user_dma {
 __aicore__ inline void asc_copy_gm2ub_align(__ubuf__ uint8_t* dst, __gm__ uint8_t* src) {

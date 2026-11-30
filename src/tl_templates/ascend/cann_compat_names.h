@@ -1,8 +1,6 @@
 #pragma once
 
-#if __has_include(<version/asc_devkit_version.h>)
-#include <version/asc_devkit_version.h>
-#endif
+// Device templates include the SDK version header before using these checks.
 #define TL_CANN_VERSION_SERIES(major, minor)                                   \
   (ASC_DEVKIT_MAJOR == (major) && ASC_DEVKIT_MINOR == (minor))
 #define TL_CANN_VERSION_EXACT(major, minor, patch)                             \
@@ -51,12 +49,11 @@
   WITH_RESULT(pack_to_high, asc_pack_v2)                                       \
   FORWARD(storealign_pack_quarter, asc_storealign_pack_v2)
 
-#define TL_CANN_SHARED_SIMD_NAMES(X) X(div) X(select)
-
 #define TL_CANN_SIMD_NAMES(X)                                                  \
-  TL_CANN_SHARED_SIMD_NAMES(X)                                                 \
+  X(div)                                                                       \
   X(min_scalar)                                                                \
   X(ne)                                                                        \
+  X(select)                                                                    \
   X(duplicate)                                                                 \
   X(duplicate_highest)                                                         \
   TL_CANN_RENAMED_REG_NAMES(X, X)                                              \
@@ -91,22 +88,11 @@
   X(hexp2)                                                                     \
   X(hexp10)
 
-#define TL_CANN_SHARED_MATH_NAMES(X) X(atan2f) X(powf)
-
 #define TL_CANN_SIMT_MATH_NAMES(X)                                             \
   TL_CANN_SIMT_MATH_9_1_ONLY_NAMES(X)                                          \
-  TL_CANN_SHARED_MATH_NAMES(X)
+  X(atan2f)                                                                    \
+  X(powf)
 
 // SDK spellings with an asc_ prefix that a caller's macro could replace.
 #define TL_CANN_SDK_NAMES(X)                                                   \
   TL_CANN_CORE_NAMES(X) TL_CANN_TYPE_NAMES(X) TL_CANN_SIMD_NAMES(X)
-
-#if TL_CANN_9_1
-#define TL_CANN_ACTIVE_SIMD_NAMES TL_CANN_SIMD_NAMES
-#define TL_CANN_ACTIVE_SDK_NAMES TL_CANN_SDK_NAMES
-#define TL_CANN_ACTIVE_MATH_NAMES TL_CANN_SIMT_MATH_NAMES
-#elif TL_CANN_9_2_0_OR_9_3_0
-#define TL_CANN_ACTIVE_SIMD_NAMES TL_CANN_SHARED_SIMD_NAMES
-#define TL_CANN_ACTIVE_SDK_NAMES TL_CANN_SHARED_SIMD_NAMES
-#define TL_CANN_ACTIVE_MATH_NAMES TL_CANN_SHARED_MATH_NAMES
-#endif

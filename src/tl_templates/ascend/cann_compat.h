@@ -2,24 +2,17 @@
 
 #include "c_api/asc_simd.h"
 #include "tl_templates/ascend/cann_compat_names.h"
-
-#if TL_CANN_9_1
-#define TL_CANN_DEBUG_BLOCK_IDX static_cast<int32_t>(block_idx)
-#else
-#define TL_CANN_DEBUG_BLOCK_IDX block_idx
-#endif
-
-#if TL_CANN_9_1 || TL_CANN_9_2_0_OR_9_3_0
 #include <stdint.h>
 #include <type_traits>
+#include <version/asc_devkit_version.h>
 
 // Stable names used by Ascend codegen. asc_simd.h selects the SDK APIs
 // available for the compilation target.
 namespace tl {
 namespace cann {
 
-#if TL_CANN_9_1
 // HF32, atomic modes and scalar loads use the API names for this SDK.
+#if TL_CANN_9_1
 enum class hf32_round_mode { NEAREST_AWAY, NEAREST_EVEN };
 
 __aicore__ inline void disable_hf32() { ::asc_set_fp32_mode(); }
@@ -44,9 +37,34 @@ using dual_dst_mode = uint8_t;
 template <typename T> __aicore__ inline T load_dev(__gm__ T *ptr) {
   return ld_dev(ptr, 0);
 }
+#else
+using hf32_round_mode = ::asc_hf32_round_mode;
+
+__aicore__ inline void disable_hf32() { ::asc_disable_hf32(); }
+
+__aicore__ inline void set_hf32_round_mode(hf32_round_mode mode) {
+  ::asc_set_hf32_round_mode(mode);
+}
+
+__aicore__ inline void set_atomic_add_int32() { ::asc_set_atomic_add_int32(); }
+__aicore__ inline void set_atomic_max_int32() { ::asc_set_atomic_max_int32(); }
+__aicore__ inline void set_atomic_min_int32() { ::asc_set_atomic_min_int32(); }
+
+using load_l2_cache_mode = ::asc_load_l2_cache_mode;
+using store_l2_cache_mode = ::asc_store_l2_cache_mode;
+using unit_flag_mode = ::asc_unit_flag_mode;
+using quant_mode = ::asc_quant_mode;
+using relu_pre_mode = ::asc_relu_pre_mode;
+using dual_dst_mode = ::asc_dual_dst_mode;
+
+template <typename T> __aicore__ inline T load_dev(__gm__ T *ptr) {
+  return ::asc_load_dev(ptr);
+}
+#endif
 
 // Some CANN 9.1 targets use a packed GM-to-L1 control word and longer
 // L0C store signatures. Keep the extra store fields at their neutral values.
+#if TL_CANN_9_1
 __aicore__ inline uint64_t pack_gm2l1_nz_para(uint16_t batches,
                                               uint16_t n_stride,
                                               uint16_t c0_stride,
@@ -82,10 +100,11 @@ copy_l0c2ub_9_1(__ubuf__ D *dst, __cc__ S *src, uint16_t n, uint16_t m,
       /*clip_relu_post=*/false, /*eltwise_op=*/0, /*eltwise_antq_en=*/false,
       /*c0_pad_en=*/false, /*broadcast_en=*/false, nz2dn);
 }
+#endif
 
 template <typename... Args>
 __aicore__ inline void set_gm2l1_nz_para(Args... args) {
-  if constexpr (!requires { asc_set_gm2l1_nz_para(args...); }) {
+  if constexpr (TL_CANN_9_1 && !requires { asc_set_gm2l1_nz_para(args...); }) {
     asc_set_gm2l1_nz_para(pack_gm2l1_nz_para(args...));
   } else {
     asc_set_gm2l1_nz_para(args...);
@@ -94,7 +113,8 @@ __aicore__ inline void set_gm2l1_nz_para(Args... args) {
 
 template <typename... Args>
 __aicore__ inline void set_l0c_copy_nz_para(Args... args) {
-  if constexpr (!requires { asc_set_l0c_copy_nz_para(args...); }) {
+  if constexpr (TL_CANN_9_1 &&
+                !requires { asc_set_l0c_copy_nz_para(args...); }) {
     asc_set_l0c2gm_nz2nd(args...);
   } else {
     asc_set_l0c_copy_nz_para(args...);
@@ -102,7 +122,7 @@ __aicore__ inline void set_l0c_copy_nz_para(Args... args) {
 }
 
 template <typename... Args> __aicore__ inline void copy_l0c2gm(Args... args) {
-  if constexpr (!requires { asc_copy_l0c2gm(args...); }) {
+  if constexpr (TL_CANN_9_1 && !requires { asc_copy_l0c2gm(args...); }) {
     copy_l0c2gm_9_1(args...);
   } else {
     asc_copy_l0c2gm(args...);
@@ -110,7 +130,7 @@ template <typename... Args> __aicore__ inline void copy_l0c2gm(Args... args) {
 }
 
 template <typename... Args> __aicore__ inline void copy_l0c2ub(Args... args) {
-  if constexpr (!requires { asc_copy_l0c2ub(args...); }) {
+  if constexpr (TL_CANN_9_1 && !requires { asc_copy_l0c2ub(args...); }) {
     copy_l0c2ub_9_1(args...);
   } else {
     asc_copy_l0c2ub(args...);
@@ -120,7 +140,7 @@ template <typename... Args> __aicore__ inline void copy_l0c2ub(Args... args) {
 // The 9.1 strided overloads narrow the burst count to uint16_t. Use the v2
 // instruction when available to keep the uint32_t count. Other overloads
 // forward to the SDK.
-#if __has_builtin(__builtin_cce_copy_gm_to_ubuf_align_v2)
+#if TL_CANN_9_1 && __has_builtin(__builtin_cce_copy_gm_to_ubuf_align_v2)
 template <typename T>
 __aicore__ inline void
 copy_gm2ub_align_wide(__ubuf__ T *dst, __gm__ T *src, uint32_t count,
@@ -143,7 +163,7 @@ __aicore__ inline void copy_gm2ub_align(Args... args) {
   }
 }
 
-#if __has_builtin(__builtin_cce_copy_ubuf_to_gm_align_v2)
+#if TL_CANN_9_1 && __has_builtin(__builtin_cce_copy_ubuf_to_gm_align_v2)
 template <typename T>
 __aicore__ inline void
 copy_ub2gm_align_wide(__gm__ T *dst, __ubuf__ T *src, uint32_t count,
@@ -164,8 +184,6 @@ __aicore__ inline void copy_ub2gm_align(Args... args) {
     asc_copy_ub2gm_align(args...);
   }
 }
-
-#endif // TL_CANN_9_1
 
 // asc_simd.h includes reg_vector.h in 9.1 and asc_reg_vector.h in newer
 // SDKs when the target exposes register-vector operations.
@@ -256,15 +274,44 @@ storealign_postupdate(__ubuf__ T *&dst, V value, uint16_t block_stride,
     }
   }
 }
+#else
+template <typename V, typename S>
+__simd_callee__ inline void min_scalar(V &dst, V src, S scalar,
+                                       vector_bool mask) {
+  ::asc_min_scalar(dst, src, scalar, mask);
+}
+template <typename V>
+__simd_callee__ inline void ne(vector_bool &dst, V lhs, V rhs,
+                               vector_bool mask) {
+  ::asc_ne(dst, lhs, rhs, mask);
+}
+template <typename V>
+__simd_callee__ inline void duplicate(V &dst, V src, vector_bool mask) {
+  ::asc_duplicate(dst, src, mask);
+}
+template <typename V>
+__simd_callee__ inline void duplicate_highest(V &dst, V src, vector_bool mask) {
+  ::asc_duplicate_highest(dst, src, mask);
+}
+
+template <typename T, typename V>
+__simd_callee__ inline void
+storealign_postupdate(__ubuf__ T *&dst, V value, uint16_t block_stride,
+                      uint16_t repeat_stride, vector_bool mask) {
+  ::asc_storealign_postupdate(dst, value, block_stride, repeat_stride, mask);
+}
+#endif
 
 // These APIs were renamed. Forward the whole overload set, including loads
 // that return a vector and post-update operations that write back a pointer.
+#if TL_CANN_9_1
 namespace detail {
 // Take Dst from the SDK's void Native(Dst &, Src) declaration.
 template <typename Src, typename Dst>
 __simd_callee__ Dst output_register_type(__simd_callee__ void (*)(Dst &, Src));
 } // namespace detail
 
+#define TL_CANN_FORWARD_REG(Name, Old) TL_CANN_FORWARD_TO(Name, Old)
 // 9.1 only provides the output-parameter form of these loads and packs.
 #define TL_CANN_FORWARD_REG_WITH_RESULT(Name, Old)                             \
   TL_CANN_FORWARD_REG(Name, Old)                                               \
@@ -273,7 +320,12 @@ __simd_callee__ Dst output_register_type(__simd_callee__ void (*)(Dst &, Src));
     ::Old(dst, src);                                                           \
     return dst;                                                                \
   }
-#define TL_CANN_FORWARD_REG(Name, Native)                                      \
+#else
+#define TL_CANN_FORWARD_REG(Name, Old) TL_CANN_FORWARD_TO(Name, asc_##Name)
+#define TL_CANN_FORWARD_REG_WITH_RESULT(Name, Old)                             \
+  TL_CANN_FORWARD_REG(Name, Old)
+#endif
+#define TL_CANN_FORWARD_TO(Name, Native)                                       \
   template <typename... Args>                                                  \
   __simd_callee__ inline decltype(auto) Name(Args &&...args) {                 \
     return ::Native(static_cast<Args &&>(args)...);                            \
@@ -281,8 +333,7 @@ __simd_callee__ Dst output_register_type(__simd_callee__ void (*)(Dst &, Src));
 TL_CANN_RENAMED_REG_NAMES(TL_CANN_FORWARD_REG, TL_CANN_FORWARD_REG_WITH_RESULT)
 #undef TL_CANN_FORWARD_REG_WITH_RESULT
 #undef TL_CANN_FORWARD_REG
-
-#endif
+#undef TL_CANN_FORWARD_TO
 
 // Register APIs also accept value-returning calls. Use the same corrected
 // operation so the two SDK spellings agree on inactive lanes and edge types.
@@ -298,7 +349,6 @@ __simd_callee__ inline V select(V lhs, V rhs, vector_bool mask) {
   select(dst, lhs, rhs, mask);
   return dst;
 }
-#if TL_CANN_9_1
 template <typename V, typename S>
 __simd_callee__ inline V min_scalar(V src, S scalar, vector_bool mask) {
   V dst;
@@ -325,7 +375,6 @@ __simd_callee__ inline void storealign_postupdate(Args &&...args)
   ::asc_storealign_postupdate(static_cast<Args &&>(args)...);
 }
 
-#endif
 #endif // register-vector API
 
 } // namespace cann
@@ -341,24 +390,20 @@ namespace tl::cann::sdk {
   };
 #define TL_CANN_CORE(name, ...) TL_CANN_CALLABLE(__aicore__, name)
 #define TL_CANN_TYPE(name) using asc_##name = ::tl::cann::name;
-#if TL_CANN_9_1
 TL_CANN_CORE_NAMES(TL_CANN_CORE)
 TL_CANN_TYPE_NAMES(TL_CANN_TYPE)
-#endif
 #undef TL_CANN_TYPE
 #undef TL_CANN_CORE
 
 #define TL_CANN_USING(name, ...) using ::tl::cann::sdk::asc_##name;
-#if TL_CANN_9_1
 #define TL_CANN_USE_CORE_NAMES                                                 \
   TL_CANN_CORE_NAMES(TL_CANN_USING) TL_CANN_TYPE_NAMES(TL_CANN_USING)
-#endif
 #if defined(INCLUDE_C_API_REG_COMPUTE_REG_VECTOR_H) ||                         \
     defined(INCLUDE_C_API_ASC_REG_VECTOR_H)
 #define TL_CANN_SIMD(name, ...) TL_CANN_CALLABLE(__simd_callee__, name)
-TL_CANN_ACTIVE_SIMD_NAMES(TL_CANN_SIMD)
+TL_CANN_SIMD_NAMES(TL_CANN_SIMD)
 #undef TL_CANN_SIMD
-#define TL_CANN_USE_SIMD_NAMES TL_CANN_ACTIVE_SIMD_NAMES(TL_CANN_USING)
+#define TL_CANN_USE_SIMD_NAMES TL_CANN_SIMD_NAMES(TL_CANN_USING)
 #endif
 #undef TL_CANN_CALLABLE
 } // namespace tl::cann::sdk
@@ -374,10 +419,6 @@ TL_CANN_ACTIVE_SIMD_NAMES(TL_CANN_SIMD)
 #define TL_CANN_PUSH_SDK(name, ...) TL_CANN_PUSH(asc_##name)
 #define TL_CANN_POP_SDK(name, ...) TL_CANN_POP(asc_##name)
 #define TL_CANN_SAVE_NAMES                                                     \
-  TL_CANN_ACTIVE_SDK_NAMES(TL_CANN_PUSH_SDK)                                   \
-  TL_CANN_ACTIVE_MATH_NAMES(TL_CANN_PUSH)
+  TL_CANN_SDK_NAMES(TL_CANN_PUSH_SDK) TL_CANN_SIMT_MATH_NAMES(TL_CANN_PUSH)
 #define TL_CANN_RESTORE_NAMES                                                  \
-  TL_CANN_ACTIVE_SDK_NAMES(TL_CANN_POP_SDK)                                    \
-  TL_CANN_ACTIVE_MATH_NAMES(TL_CANN_POP)
-
-#endif // supported CANN SDK
+  TL_CANN_SDK_NAMES(TL_CANN_POP_SDK) TL_CANN_SIMT_MATH_NAMES(TL_CANN_POP)

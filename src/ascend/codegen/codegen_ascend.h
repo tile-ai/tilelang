@@ -76,9 +76,6 @@ private:
   };
 
   enum class VFMode { kNone, kSimt, kSimd };
-  void ReserveCannNames();
-  void EmitCannBindings(std::ostream &os, VFMode mode);
-  bool BindCannExtern(ffi::String &symbol, size_t arity) const;
 
   class VFModeScope {
   public:
@@ -124,8 +121,6 @@ private:
   bool has_simd_inst_included_{false};
   bool has_gm_bypass_dcache_{false};
   bool has_gm_bypass_dcache_included_{false};
-  enum class CannCompat { kNative, k91, kNumerics };
-  CannCompat cann_compat_{CannCompat::kNative};
   bool has_simt_math_included_{false};
   bool has_ascend_std_math_included_{false};
   bool has_philox_rng_{false};

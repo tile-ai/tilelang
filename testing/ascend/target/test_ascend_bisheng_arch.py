@@ -5,7 +5,6 @@ from types import SimpleNamespace
 import pytest
 
 from tvm.target import Target
-from testing.ascend._cann import requires_cann_91
 
 from tilelang.contrib import bisheng
 from tilelang.env import TILELANG_TEMPLATE_PATH
@@ -26,7 +25,6 @@ def _assert_compiles(source, arch="dav-3510", extra_options=()):
 
 
 @pytest.mark.parametrize("arch", ["dav-2201", "dav-3510"])
-@requires_cann_91
 def test_cann_compat_shared_controls_compile(arch):
     source = """
     #include "tl_templates/ascend/cann_compat.h"
@@ -42,7 +40,6 @@ def test_cann_compat_shared_controls_compile(arch):
     _assert_compiles(source, arch)
 
 
-@requires_cann_91
 def test_cann_dma_original_names_preserve_wide_counts():
     # Compile only. Calling the CANN 9.1 strided overload directly narrows
     # 65536 to zero. Check both calls and keep subsequent includes unaffected.
@@ -78,7 +75,6 @@ def test_cann_dma_original_names_preserve_wide_counts():
     _assert_compiles(source, extra_options=("-Werror=constant-conversion",))
 
 
-@requires_cann_91
 def test_native_cann_register_overloads_compile():
     source = """
     #include "tl_templates/ascend/cann_compat.h"
@@ -131,7 +127,6 @@ def test_native_cann_register_overloads_compile():
     _assert_compiles(source)
 
 
-@requires_cann_91
 def test_simt_native_math_names_keep_half_overloads():
     source = """
     #include "tl_templates/ascend/common.h"

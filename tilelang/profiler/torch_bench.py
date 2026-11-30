@@ -18,31 +18,23 @@ _CACHE_FLUSH_ID = "tilelang::cache_flush"
 def _get_npu_l2_cache_flush():
     import ctypes
 
-    flush = ctypes.CDLL("libascendcl.so").aclrtDeviceL2CacheFlush
+    flush = getattr(ctypes.CDLL("libascendcl.so"), "aclrtDeviceL2CacheFlush", None)
+    if flush is None:
+        return None
     flush.argtypes = [ctypes.c_void_p]
     flush.restype = ctypes.c_int
     return flush
 
 
-@cache
-def _skip_npu_l2_cache_flush() -> bool:
-    from tilelang.contrib.bisheng import get_active_cann_version
-
-    if get_active_cann_version().startswith("9.1."):
-        try:
-            _get_npu_l2_cache_flush()
-        except AttributeError:
-            return True
-    return False
-
-
 def _flush_cache(cache: torch.Tensor) -> None:
     if cache.device.type == "npu":
-        if _skip_npu_l2_cache_flush():
+        flush = _get_npu_l2_cache_flush()
+        if flush is None:
+            # Older runtimes can still benchmark without flushing L2.
             return
         with torch.npu.device(cache.device):
             torch.npu.synchronize()
-            status = _get_npu_l2_cache_flush()(None)
+            status = flush(None)
             if status:
                 raise RuntimeError(f"aclrtDeviceL2CacheFlush failed: {status}")
     else:

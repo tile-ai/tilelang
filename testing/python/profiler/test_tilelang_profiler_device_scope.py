@@ -214,22 +214,14 @@ def test_npu_shared_path_and_timing_backend(monkeypatch, accelerator, backend, e
         assert msprof_calls == [(2, torch.device("npu:2"), 2, backend == "msprof_detail")]
 
 
-@pytest.mark.parametrize("version", ["9.1.0", "9.1.1", "9.2.0", "9.3.0"])
-def test_npu_flush_lookup_without_the_symbol(monkeypatch, version):
-    from tilelang.contrib import bisheng
-
-    monkeypatch.setattr(bisheng, "get_active_cann_version", lambda: version)
+def test_npu_flush_lookup_accepts_a_runtime_without_the_symbol(monkeypatch):
     monkeypatch.setattr(ctypes, "CDLL", lambda name: SimpleNamespace())
-    monkeypatch.setattr(torch_bench, "_get_npu_l2_cache_flush", torch_bench._get_npu_l2_cache_flush.__wrapped__)
-    assert torch_bench._skip_npu_l2_cache_flush.__wrapped__() == version.startswith("9.1.")
-    if not version.startswith("9.1."):
-        with pytest.raises(AttributeError, match="aclrtDeviceL2CacheFlush"):
-            torch_bench._get_npu_l2_cache_flush()
+    assert torch_bench._get_npu_l2_cache_flush.__wrapped__() is None
 
 
 def test_npu_event_without_native_flush_still_times_work(monkeypatch, accelerator):
     state = accelerator("npu")
-    monkeypatch.setattr(torch_bench, "_skip_npu_l2_cache_flush", lambda: True)
+    monkeypatch.setattr(torch_bench, "_get_npu_l2_cache_flush", lambda: None)
     assert bench.do_bench(state.function, device=torch.device("npu:2"), _n_repeat=2, _n_warmup=1, cache_size=2) == 4.0
     assert state.allocation_sizes == [0]
     assert state.flushes == 0
