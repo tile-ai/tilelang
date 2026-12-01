@@ -163,15 +163,20 @@ private:
     const auto name = f->GetAttr<ffi::String>(tvm::attr::kGlobalSymbol).value();
     cg->current_function_name_ = std::string(name) + "_sk";
     for (const char *symbol :
-         {"tl_sk_args", "tl_sk_sys", "tl_sk_block_idx", "tl_sk_num_blocks"}) {
+         {"tl_sk_args", "tl_sk_sys", "tl_op_block_idx", "tl_op_num_blocks"}) {
       cg->name_supply_->ReserveName(symbol);
     }
-    Var index("tl_sk_block_idx", DataType::Int(32));
-    Var count("tl_sk_num_blocks", DataType::Int(32));
-    cg->var_idmap_[index.get()] = "tl_sk_block_idx";
-    cg->var_idmap_[count.get()] = "tl_sk_num_blocks";
+    Var index("tl_op_block_idx", DataType::Int(32));
+    Var count("tl_op_num_blocks", DataType::Int(32));
+    cg->var_idmap_[index.get()] = "tl_op_block_idx";
+    cg->var_idmap_[count.get()] = "tl_op_num_blocks";
     using KernelMode = CodeGenTileLangAscend::AscendKernelMode;
     bool vector = cg->kernel_mode_ == KernelMode::kVector;
+    // A mixed launch always parks the physical __mix__(1, 2) group, so its SK
+    // block count is expressed in AIV sub-cores (two per block) rather than in
+    // blockIdx steps. GetBlockNum() must keep reporting the launch grid, so the
+    // sub-core count is folded back down for mixed entries only.
+    bool mix = cg->kernel_mode_ == KernelMode::kMix;
     const char *qualifier =
         vector ? "__vector__"
                : (cg->kernel_mode_ == KernelMode::kCube ? "__cube__"
@@ -193,9 +198,10 @@ private:
        << "__sk__ " << qualifier << " void " << name << "_sk(const " << name
        << "_sk_args* tl_sk_args, sk::SkSystemArgs* tl_sk_sys) {\n"
        << "  asc_init();\n  tl_sk_sys->SkInit();\n"
-       << "  const int32_t tl_sk_num_blocks = tl_sk_sys->SkGetNumBlocks();\n";
+       << "  const int32_t tl_op_num_blocks = tl_sk_sys->SkGetNumBlocks()"
+       << (mix ? " >> 1" : "") << ";\n";
     if (vector) {
-      os << "  const int32_t tl_sk_block_idx = tl_sk_sys->SkGetBlockIdx();\n";
+      os << "  const int32_t tl_op_block_idx = tl_sk_sys->SkGetBlockIdx();\n";
     }
     bool no_alias = f->HasNonzeroAttr(tirx::attr::kNoAlias);
     for (size_t i = 0; i < f->params.size(); ++i) {
