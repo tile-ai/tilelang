@@ -565,7 +565,7 @@ void CodeGenTileLangAscend::AddFunction(const PrimFunc &f) {
   unroll_factor_.clear();
   ReserveKeywordsAsUnique();
   name_supply_->ReserveName("block_idx");
-  
+   
   // Register function parameters with their storage scope for codegen
   for (const auto &param : f->params) {
     if (param->dtype.is_handle()) {
