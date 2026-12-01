@@ -41,15 +41,18 @@ def tilelang_callback_hip_compile(code, target, pass_config=None):
     """Compile generated HIP source into an HSACO binary."""
 
     cfg = pass_config or {}
+    options = [
+        "-std=c++17",
+        "-I" + TILELANG_TEMPLATE_PATH,
+        *hip_compile_flags(cfg.get(PassConfigKey.TL_DEVICE_COMPILE_FLAGS)),
+    ]
+    if bool(cfg.get(PassConfigKey.TL_ENABLE_FAST_MATH, False)):
+        options.append("-ffast-math")
     return hipcc.compile_hip(
         code,
         target_format="hsaco",
         arch=target_get_mcpu(target),
-        options=[
-            "-std=c++17",
-            "-I" + TILELANG_TEMPLATE_PATH,
-            *hip_compile_flags(cfg.get(PassConfigKey.TL_DEVICE_COMPILE_FLAGS)),
-        ],
+        options=options,
         verbose=False,
     )
 

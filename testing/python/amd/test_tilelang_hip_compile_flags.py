@@ -1,4 +1,4 @@
-"""compile_flags and tl.device_compile_flags reach hipcc on HIP."""
+"""Pass-config and explicit compile flags reach hipcc on HIP."""
 
 import pytest
 import tilelang
@@ -67,6 +67,35 @@ def test_hip_compile_flags_split_and_filter():
     assert hip_compile_flags(["-mllvm -some-option", "-DX=1"]) == ["-mllvm", "-some-option", "-DX=1"]
     with pytest.warns(UserWarning):
         assert hip_compile_flags(["--use_fast_math", "-DX=1"]) == ["-DX=1"]
+
+
+@pytest.mark.parametrize("enabled", [False, True])
+def test_fast_math_pass_config_reaches_hipcc(monkeypatch, enabled):
+    from tilelang.rocm import backend as rocm_backend
+
+    captured = {}
+
+    def fake_compile_hip(code, target_format, arch, options, verbose):
+        captured.update(code=code, target_format=target_format, arch=arch, options=options, verbose=verbose)
+        return bytearray(b"fake-hsaco")
+
+    monkeypatch.setattr(rocm_backend.hipcc, "compile_hip", fake_compile_hip)
+    monkeypatch.setattr(rocm_backend, "target_get_mcpu", lambda target: "gfx942")
+
+    result = rocm_backend.tilelang_callback_hip_compile(
+        "kernel source",
+        object(),
+        {
+            PassConfigKey.TL_DEVICE_COMPILE_FLAGS: ["-DX=1"],
+            PassConfigKey.TL_ENABLE_FAST_MATH: enabled,
+        },
+    )
+
+    assert result == bytearray(b"fake-hsaco")
+    assert captured["target_format"] == "hsaco"
+    assert captured["arch"] == "gfx942"
+    assert captured["options"][-1] == ("-ffast-math" if enabled else "-DX=1")
+    assert ("-ffast-math" in captured["options"]) is enabled
 
 
 if __name__ == "__main__":
