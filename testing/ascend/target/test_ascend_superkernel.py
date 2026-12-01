@@ -76,13 +76,16 @@ def test_task_context_by_kernel_kind(kind, qualifier):
     assert "tl_sk_sys->SkGetNumBlocks()" in body
     assert "AscendC::GetBlockNum()" not in body
     assert "tl_sk_sys->SkInit()" in body
+    # A __mix__(1, 2) group counts two AIV sub-cores per block, so only mixed
+    # entries fold the reported count back to the launch grid.
+    assert ("SkGetNumBlocks() >> 1" in body) == (kind == "mix")
     if kind == "vector":
         assert "tl_sk_sys->SkGetBlockIdx()" in body
         assert " = block_idx" not in body
         # The SIMT helper receives the SK index instead of using a physical builtin.
         helper = re.search(r"__simt_vf__.*main_kernel_sk.*?\{(.*?)\n\}", source, re.S)
         assert helper is not None
-        assert "tl_sk_block_idx" in helper.group(0)
+        assert "tl_op_block_idx" in helper.group(0)
     else:
         # Cube and MIX 1:2 keep their original block index.
         assert "tl_sk_sys->SkGetBlockIdx()" not in body
@@ -93,8 +96,8 @@ def test_task_context_by_kernel_kind(kind, qualifier):
 
 def test_simd_helper_captures_task_context():
     source = _source(_kernel(vf="simd"))
-    assert "consume_context(tl_sk_block_idx" in source
-    assert "tl_sk_num_blocks" in source
+    assert "consume_context(tl_op_block_idx" in source
+    assert "tl_op_num_blocks" in source
 
 
 def test_default_variant_count_is_one():
