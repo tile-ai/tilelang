@@ -218,6 +218,40 @@ def test_multiple_kernels_and_symbol_collision():
             device_codegen_without_compile(collision, context)
 
 
+def _metadata_bindings(path, data):
+    """Map an ``.ascend.meta`` pointer field to the symbol it binds.
+
+    A single-stage bisheng compile leaves the kernel ELF relocatable, so the
+    SK_INFO addresses are relocation placeholders that the SDK loader fills in;
+    the bound symbols are read from ``.rela.ascend.meta`` instead.  Binaries
+    that are already linked carry final addresses and are resolved through the
+    symbol table.
+    """
+    header = subprocess.check_output(["readelf", "-h", str(path)], text=True)
+    if "REL (Relocatable file)" in header:
+        targets = {}
+        in_meta = False
+        for line in subprocess.check_output(["readelf", "-rW", str(path)], text=True).splitlines():
+            if line.startswith("Relocation section"):
+                in_meta = line.split("'")[1].startswith(".rela.ascend.meta")
+                continue
+            fields = line.split()
+            if in_meta and len(fields) >= 5 and re.fullmatch(r"[0-9a-f]{16}", fields[0]):
+                targets[int(fields[0], 16)] = fields[-3]
+        names = subprocess.check_output(["c++filt"], input="\n".join(targets.values()), text=True).splitlines()
+        bound = dict(zip(targets, names))
+        return lambda field: bound[field]
+
+    symbols = subprocess.check_output(["readelf", "-Ws", str(path)], text=True)
+    symbols = subprocess.check_output(["c++filt"], input=symbols, text=True)
+    functions = {}
+    for line in symbols.splitlines():
+        fields = line.split(maxsplit=7)
+        if len(fields) == 8 and fields[3] == "FUNC":
+            functions[int(fields[1], 16)] = fields[7]
+    return lambda field: functions[struct.unpack_from("<Q", data, field)[0]]
+
+
 @pytest.mark.parametrize("kind", ["vector", "cube", "mix"])
 @pytest.mark.parametrize("num_variants", [1, 4])
 @pytest.mark.parametrize("disable_dcci", [False, True])
@@ -225,9 +259,10 @@ def test_sdk_binary_keeps_sk_binding(kind, disable_dcci, num_variants, tmp_path)
     if any(shutil.which(tool) is None for tool in ("bisheng", "readelf", "c++filt")):
         pytest.skip("CANN bisheng, readelf, and c++filt are required")
     source = _source(_kernel(kind), num_variants=num_variants, disable_dcci=disable_dcci)
+    # ``compile_ascend`` always emits an ``aibin`` ELF since compile is a single
+    # bisheng stage (``target_format`` was dropped from the wrapper).
     binary = bisheng.compile_ascend(
         source,
-        target_format="aibin",
         options=["-I" + tilelang.env.TILELANG_TEMPLATE_PATH, *bisheng.normalize_options(os.getenv("TILELANG_TEST_ASCEND_COMPILE_FLAGS"))],
     )
     path = tmp_path / "kernel.aibin"
@@ -241,33 +276,30 @@ def test_sdk_binary_keeps_sk_binding(kind, disable_dcci, num_variants, tmp_path)
         assert f"main_kernel_sk<{i}u>" in symbols
     assert f"main_kernel_sk<{num_variants}u>" not in symbols
     assert "main_kernel" in symbols
-    # Check the linked addresses, not only the existence of a metadata section.
+    # Check the bound symbols, not only the existence of a metadata section.
     dump = subprocess.check_output(["readelf", "-x", ".ascend.meta", str(path)], text=True)
     chunks = re.findall(r"^\s+0x[0-9a-f]+((?: [0-9a-f]{8}){1,4})", dump, re.M)
     data = bytes.fromhex("".join(chunks))
-    functions = {}
-    for line in symbols.splitlines():
-        fields = line.split(maxsplit=7)
-        if len(fields) == 8 and fields[3] == "FUNC":
-            functions[int(fields[1], 16)] = fields[7]
+    bind = _metadata_bindings(path, data)
     offset = 0
     records = 0
     ordinary_names = []
     while offset + 4 <= len(data):
         kind_id, size = struct.unpack_from("<HH", data, offset)
         if kind_id == 5:  # SDK B_TYPE_SK_INFO; BaseTlv + reserved uint32_t.
-            cap, ordinary, *entries = struct.unpack_from("<6Q", data, offset + 8)
+            cap = struct.unpack_from("<Q", data, offset + 8)[0]
             assert cap == (4 if disable_dcci else 0)
-            name = functions[ordinary]
+            name = bind(offset + 16)
             assert name in {"main_kernel", "main_kernel_mix_aic", "main_kernel_mix_aiv"}
             ordinary_names.append(name)
             # Only the bound entries are meaningful.
-            for i, address in enumerate(entries[:num_variants]):
-                assert f"main_kernel_sk<{i}u>" in functions[address]
+            for i in range(num_variants):
+                target = bind(offset + 24 + 8 * i)
+                assert f"main_kernel_sk<{i}u>" in target
                 if name.endswith("_mix_aic"):
-                    assert "[clone .cube]" in functions[address]
+                    assert "[clone .cube]" in target
                 elif name.endswith("_mix_aiv"):
-                    assert "[clone .vector]" in functions[address]
+                    assert "[clone .vector]" in target
             records += 1
         offset += 4 + size
     assert records > 0
