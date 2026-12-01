@@ -12,6 +12,56 @@ from tilelang import tvm
 from tvm import tirx
 
 
+def _extract_single_launch(artifact):
+    """Validate one host launch and map device arguments to public parameter slots."""
+    if len(artifact.device_mod.functions) != 1 or len(artifact.host_mod.functions) != 1:
+        raise ValueError("The MLX adapter supports exactly one device kernel and one host function.")
+    device = next(iter(artifact.device_mod.functions.values()))
+    host = next(iter(artifact.host_mod.functions.values()))
+    symbol = next(iter(artifact.device_mod.functions)).name_hint
+    bindings, launches = {}, []
+
+    def visit(node):
+        if isinstance(node, tirx.Bind):
+            bindings[node.var] = node.value
+        if isinstance(node, (tirx.For, tirx.IfThenElse, tirx.While)):
+            raise ValueError("Host-side control flow is unsupported by the MLX adapter.")
+        if isinstance(node, tirx.Call) and node.op == tvm.ir.Op.get("tirx.tvm_call_packed"):
+            if node.args[0].value == symbol:
+                launches.append(node)
+            elif node.args[0].value != "__tvm_set_device":
+                raise ValueError("Additional host runtime calls are unsupported by the MLX adapter.")
+
+    tirx.stmt_functor.post_order_visit(host.body, visit)
+    if len(launches) != 1:
+        raise ValueError("The MLX adapter requires exactly one kernel launch.")
+
+    def parameter_slot(expr):
+        slots, visited = set(), set()
+
+        def collect(node):
+            if isinstance(node, tirx.Var) and node in bindings and node not in visited:
+                visited.add(node)
+                tirx.stmt_functor.post_order_visit(bindings[node], collect)
+            if (
+                isinstance(node, tirx.Call)
+                and node.op == tvm.ir.Op.get("tirx.tvm_struct_get")
+                and node.args[0].same_as(host.params[1])
+                and int(node.args[2]) == 15
+            ):
+                slots.add(int(node.args[1]))
+
+        if not isinstance(expr, tirx.Var):
+            raise ValueError("Offset or computed launch arguments are unsupported by the MLX adapter.")
+        collect(expr)
+        if len(slots) != 1:
+            raise ValueError("Cannot bind the Metal argument to a unique PrimFunc parameter.")
+        return slots.pop()
+
+    slots = [parameter_slot(arg) for arg in launches[0].args[1 : 1 + len(device.params)]]
+    return device, symbol, slots
+
+
 class MLXKernel:
     """A static TileLang kernel evaluated lazily by MLX.
 
@@ -97,51 +147,7 @@ class MLXKernel:
         context = create_backend_context({"kind": "metal", "keys": ["metal", "gpu"]}, None, "tvm_ffi")
         with tvm.transform.PassContext(opt_level=3, config={"tirx.disable_vectorize": True}), context.target:
             artifact = lower_with_context(func, context, enable_host_codegen=False, enable_device_compile=False)
-        if len(artifact.device_mod.functions) != 1 or len(artifact.host_mod.functions) != 1:
-            raise ValueError("The MLX adapter supports exactly one device kernel and one host function.")
-        device = next(iter(artifact.device_mod.functions.values()))
-        host = next(iter(artifact.host_mod.functions.values()))
-        symbol = next(iter(artifact.device_mod.functions)).name_hint
-        bindings, launches = {}, []
-
-        def visit(node):
-            if isinstance(node, tirx.Bind):
-                bindings[node.var] = node.value
-            if isinstance(node, (tirx.For, tirx.IfThenElse, tirx.While)):
-                raise ValueError("Host-side control flow is unsupported by the MLX adapter.")
-            if isinstance(node, tirx.Call) and node.op == tvm.ir.Op.get("tirx.tvm_call_packed"):
-                if node.args[0].value == symbol:
-                    launches.append(node)
-                elif node.args[0].value != "__tvm_set_device":
-                    raise ValueError("Additional host runtime calls are unsupported by the MLX adapter.")
-
-        tirx.stmt_functor.post_order_visit(host.body, visit)
-        if len(launches) != 1:
-            raise ValueError("The MLX adapter requires exactly one kernel launch.")
-
-        def parameter_slot(expr):
-            slots, visited = set(), set()
-
-            def collect(node):
-                if isinstance(node, tirx.Var) and node in bindings and node not in visited:
-                    visited.add(node)
-                    tirx.stmt_functor.post_order_visit(bindings[node], collect)
-                if (
-                    isinstance(node, tirx.Call)
-                    and node.op == tvm.ir.Op.get("tirx.tvm_struct_get")
-                    and node.args[0].same_as(host.params[1])
-                    and int(node.args[2]) == 15
-                ):
-                    slots.add(int(node.args[1]))
-
-            if not isinstance(expr, tirx.Var):
-                raise ValueError("Offset or computed launch arguments are unsupported by the MLX adapter.")
-            collect(expr)
-            if len(slots) != 1:
-                raise ValueError("Cannot bind the Metal argument to a unique PrimFunc parameter.")
-            return slots.pop()
-
-        slots = [parameter_slot(arg) for arg in launches[0].args[1 : 1 + len(device.params)]]
+        device, symbol, slots = _extract_single_launch(artifact)
         readonly = {int(i) for i in device.attrs.get("tl.readonly_param_indices", [])}
         if any(slot in self.inputs and slot not in self.inplace and i not in readonly for i, slot in enumerate(slots)):
             raise ValueError("MLX inputs are immutable: declare writable inputs with inplace_idx or use a separate output buffer.")
