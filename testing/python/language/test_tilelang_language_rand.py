@@ -139,12 +139,16 @@ def test_rand_default_seq_is_distinct_per_thread():
 
 
 @tilelang.testing.requires_cuda
-def test_rand_init_result_can_be_bound():
-    # Binding the result of the void rng_init must not emit `void state = ;`.
+@pytest.mark.parametrize("rebind_var", [False, True])
+def test_rand_init_result_can_be_bound(rebind_var):
+    # Binding the result of the void rng_init must not emit `void state = ;`,
+    # also when the name already holds a T.alloc_var.
     @T.prim_func
     def rand_kernel(B: T.Tensor((128,), "float32")):
         with T.Kernel(1, threads=128):
             tx = T.get_thread_binding()
+            if rebind_var:
+                state = T.alloc_var("uint32")
             state = T.rng_init(42)  # noqa: F841
             B[tx] = T.rng_rand_float()
 
@@ -154,11 +158,15 @@ def test_rand_init_result_can_be_bound():
 
 
 @tilelang.testing.requires_cuda
-def test_rand_without_init_is_rejected():
+@pytest.mark.parametrize("draw_in_init_args", [False, True])
+def test_rand_without_init_is_rejected(draw_in_init_args):
+    # A draw nested in the arguments of the first rng_init has no state either.
     @T.prim_func
     def rand_kernel(A: T.Tensor((128,), "uint32")):
         with T.Kernel(1, threads=128):
             tx = T.get_thread_binding()
+            if draw_in_init_args:
+                T.rng_init(T.rng_rand())
             A[tx] = T.rng_rand()
 
     with pytest.raises(ValueError, match="requires a preceding T.rng_init"):

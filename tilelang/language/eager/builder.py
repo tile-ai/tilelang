@@ -675,6 +675,11 @@ class Builder(BaseBuilder):
         # store paths below can recognise them as assignable values.
         if isinstance(value, (EqualOp, NotEqualOp)):
             value = value.asobject()
+        # A void call (e.g. T.rng_init) has no value: emit it for its side
+        # effect, as an expression statement does, and bind the name to None.
+        if isinstance(value, PrimExpr) and value.dtype.bits == 0:
+            tirx.evaluate(value)
+            value = None
 
         if isinstance(orig_value, Ref) and isinstance(value, (int, float, PrimExpr)):
             orig_value.store(value)
@@ -757,11 +762,6 @@ class Builder(BaseBuilder):
         elif isinstance(value, (Buffer, tirx.IterVar, tirx.Var)):
             IRBuilder.name(name, value)
             return value
-        elif isinstance(value, PrimExpr) and value.dtype.bits == 0:
-            # A void call (e.g. T.rng_init) has no value to bind: emit it for its
-            # side effect, as an expression statement does.
-            tirx.evaluate(value)
-            return None
         elif isinstance(value, (PrimExpr, BufferRegion)):
             var = tirx.bind(value)
             register_let_value(var, value)
