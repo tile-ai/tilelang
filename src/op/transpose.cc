@@ -51,7 +51,9 @@ void CheckTransposeNotOverlapping(const Buffer &src,
   for (size_t i = 0; i < src_range.size() && overlaps; i++) {
     const Range &s = src_range[i];
     const Range &d = dst_range[i];
-    overlaps = analyzer.CanProve(s->min < d->min + d->extent) &&
+    overlaps = analyzer.CanProve(s->extent > 0) &&
+               analyzer.CanProve(d->extent > 0) &&
+               analyzer.CanProve(s->min < d->min + d->extent) &&
                analyzer.CanProve(d->min < s->min + s->extent);
   }
   CHECK(!overlaps, ValueError)
