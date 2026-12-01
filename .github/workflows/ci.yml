@@ -95,12 +95,18 @@ jobs:
           fi
 
   build-wheel:
-    name: Build Linux x86_64 wheel
+    name: Build Linux ${{ matrix.arch }} wheel
     needs: [lint]
     if: |
       needs.lint.outputs.run_tests == 'true' &&
       (github.event_name != 'pull_request' || !github.event.pull_request.draft)
-    runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - { arch: x86_64, runner: ubuntu-latest }
+          - { arch: aarch64, runner: ubuntu-24.04-arm }
+    runs-on: ${{ matrix.runner }}
     timeout-minutes: 120
     steps:
       - name: Checkout repository
@@ -126,7 +132,7 @@ jobs:
         uses: pypa/cibuildwheel@v4.3
         env:
           # Use the same multi-backend Linux wheel configuration as Dist.
-          CIBW_BUILD: cp310-manylinux_x86_64
+          CIBW_BUILD: cp310-manylinux_${{ matrix.arch }}
           CIBW_TEST_SKIP: "*"
           CUDA_VERSION: "13.0"
         with:
@@ -136,7 +142,7 @@ jobs:
       - name: Upload wheel
         uses: actions/upload-artifact@v7
         with:
-          name: tilelang-wheel-linux-x86_64
+          name: tilelang-wheel-linux-${{ matrix.arch }}
           path: wheelhouse/*.whl
           if-no-files-found: error
           retention-days: 7
