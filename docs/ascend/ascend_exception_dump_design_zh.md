@@ -40,12 +40,12 @@ AI Core Exception Dump 在设备异常触发后，利用 CANN 异步回调获取
 
 当前范围如下：
 
-- 编译目标为 `target="ascend"`，仅支持 `execution_backend="tvm_ffi"`。
+- 编译目标为 `target="ascend"`（AscendC）或 `target="pto"`，仅支持 `execution_backend="tvm_ffi"`。
 - 配置项为 `tl.ascend_exception_dump`，由 Ascend pass 流水线读取，默认关闭。
   使用字符串键传入 `pass_configs`，不在公共 `PassConfigKey` 中新增枚举。
-- 启用时要求运行环境提供 CANN 9.2+ 的异常回调和 dump API。
+- 启用时要求运行环境提供异常回调和 dump API；尾部记录方案已在 CANN 9.3.0 验证。
 - 复用社区仓的 host/device 拆分、参数打包、动态 shape 和缓存框架。
-- PTO 后端不在本次实现范围内；在其他后端启用该配置会报错。
+- AscendC 与 PTO 共用插桩、启动参数打包、回调及缓存元数据格式；Cython 启动器和其他设备后端不支持。
 
 ### 1.4 适用场景
 
@@ -158,10 +158,13 @@ CANN HostArgs buffer（提交和异常后拷回的完整字节）
 这样可以复用同一解码器处理不同 kernel 的参数布局，并忽略未携带有效记录的异常任务。
 记录格式和具体参数传递方式分别见第 4～6 节。
 
-在 CANN 9.3.0 上独立验证了该行为：Vector、Cube、Mix 的 kernel 仅声明 7 个普通形参，
+在 CANN 9.3.0 上，AscendC 和 PTO 均独立验证了该行为：Vector、Cube、Mix 的验证 kernel 仅声明 7 个普通形参，
 其占用范围止于偏移 56；host 提交 712 字节（56 + 656），正常执行结果正确。
 真实异常后，`aclrtGetArgsFromExceptionInfo` 返回完整的 712 字节，
-与提交的参数逐字节一致，生产回调生成的 dump 可恢复正确输入。其他 CANN 版本尚未验证该尾部保留行为。
+与提交的参数逐字节一致，生产回调生成的 dump 可恢复正确输入。
+这里的参数数量和偏移对应三个 buffer、一个 rows 标量及三个隐藏 numel；实际布局按各 kernel 签名计算。
+当前 PTO 验证产物调用 CANN 形式参数查询接口返回 107000，因此验证使用生成的 PTODSL 和降低后的 PTO IR 核对签名；
+生产启动和回调不依赖形式参数查询接口。其他 CANN 版本尚未验证该尾部保留行为。
 
 ### 2.4 Dump 生成与数据恢复
 
@@ -172,21 +175,22 @@ CANN HostArgs buffer（提交和异常后拷回的完整字节）
 
 #### 2.4.1 目录与文件名
 
-下图展示默认解析目录下的文件组织；`<dump_name>` 表示原始 dump 的完整文件名：
+下图以调用者通过 `msaicerr.py -out <PARSE_OUTPUT_DIR>` 指定解析目录为例；
+`<dump_name>` 表示原始 dump 的完整文件名：
 
 ```text
 <ASCEND_DUMP_PATH>/
-├── extra-info/
-│   └── data-dump/
-│       └── <device>/
-│           └── <dump_name>                    ← CANN 生成的原始 dump
-│                      │
-│                      └── msaicerr.py 解析 ────────────┐
-│                                                      ▼
-└── parsed/                                   ← 默认解析结果目录
-    └── exception-dump-<随机后缀>/              ← 每次解析独立创建
-        ├── <dump_name>.input.0.float32.npy    ← 第 0 个有效 buffer
-        └── <dump_name>.input.1.float32.npy    ← 第 1 个有效 buffer
+└── extra-info/
+    └── data-dump/
+        └── <device>/
+            └── <dump_name>                    ← CANN 生成的原始 dump
+                       │
+                       └── msaicerr.py 解析
+                                  │
+                                  ▼
+<PARSE_OUTPUT_DIR>/                            ← 调用者指定的解析目录
+├── <dump_name>.input.0.float32.npy             ← 第 0 个有效 buffer
+└── <dump_name>.input.1.float32.npy             ← 第 1 个有效 buffer
 
 原始 dump 文件名：
     <kernel_name>.custom.<timestamp>
@@ -200,7 +204,7 @@ CANN HostArgs buffer（提交和异常后拷回的完整字节）
         │           │         │          │        └── bin 或 npy
         │           │         │          └─────────── 数据类型，例如 float32
         │           │         └────────────────────── 同类型 tensor 的序号
-        │           └──────────────────────────────── input / output / workspace
+        │           └──────────────────────────────── 记录类别；本实现为 input
         └──────────────────────────────────────────── 原始 dump 的完整文件名
 ```
 
@@ -211,7 +215,7 @@ CANN HostArgs buffer（提交和异常后拷回的完整字节）
 
 当前回调把有效 buffer 统一标记为 `input`，其中也可能包含输出 buffer；
 序号按过滤 NULL 和空 buffer 后的顺序重新排列，不一定等于原函数参数索引。
-`output_dir` 可以修改解析结果目录，每次调用仍会创建独立子目录并保留结果。
+解析结果目录由官方命令的 `-out` 参数指定；调用者应为不同异常选择独立目录。
 
 #### 2.4.2 原始 dump 二进制格式
 
@@ -329,7 +333,7 @@ Protobuf 元数据由 `libascend_dump_parser.so` 的 `ParseDumpProtoToJson` 解�
 在本特性的常规 Python 排障和回归比对中，通常使用 `.npy` 更方便；
 若下游复现程序要求裸数据 buffer，则可使用 `.bin`，并同时记录 dtype 和 shape。
 
-读取同一个 float32 tensor 的两个文件时，可使用以下方式；路径需替换为实际解析文件：
+按实际解析文件格式选择以下一种读法；路径需替换为实际解析文件：
 
 ```python
 import numpy as np
@@ -455,7 +459,7 @@ CANN 私有 dump 接口定义保留在 runtime 的 `.cc` 内。
 | --- | --- | --- | --- |
 | `magic` | 0 | 8 | 固定值 `0x474e414c454c4954`，用于定位记录 |
 | `version` | 8 | 4 | 当前为 1 |
-| `count` | 12 | 4 | 有效描述符数量，上限为 16 |
+| `count` | 12 | 4 | 记录条目数量（过滤 NULL/空条目前），上限为 16 |
 | `kernel_name` | 16 | 128 | 以 NUL 结尾的设备 kernel 名称 |
 | `tensors` | 144 | 512 | 16 个固定大小的 tensor 描述符 |
 
@@ -480,7 +484,7 @@ TVM-FFI 调用侧的 grid extent、动态 UB 大小等启动配置是另一组�
 
 ### 5.1 元数据序列化
 
-`ExtractFuncInfo` 将函数属性编码到 `FunctionInfo.launch_param_tags` 的尾部：
+`ExtractAscendFuncInfo` 将函数属性编码到 `FunctionInfo.launch_param_tags` 的尾部：
 
 ```text
 [原有 grid/UB tags...,
@@ -533,8 +537,10 @@ TVM-FFI 的参数包因此会进入现有的大缓冲区动态分配分支；开
 
 ## 6. 执行后端限制与缓存恢复
 
-本特性只支持 Ascend 的 TVM-FFI 执行路径。Cython 和 PTO 不支持开启
-`tl.ascend_exception_dump`；关闭特性时，各执行后端沿用社区仓已有的行为。
+本特性支持 AscendC 和 PTO 的 TVM-FFI 执行路径。
+PTO 使用 `target="pto"`、`execution_backend="tvm_ffi"`；
+`execution_backend="pto"` 是原有 Cython 启动器，仍不支持开启本特性。
+关闭特性时，各执行后端沿用社区仓已有的行为。
 
 统一缓存入口在读取内存或磁盘缓存前检查目标及执行后端，避免命中旧的 Cython dump
 缓存而绕过限制。lowering 入口也做同样检查，覆盖直接调用 lowering 的场景。
@@ -548,12 +554,12 @@ host 分支、循环及表达式计算均由社区仓现有的 TVM host 编译�
 加载后，Ascend runtime 从 `launch_param_tags` 恢复 dump 元数据，
 并在实际启动时调用 C++ `EnsureExceptionDumpCallback`，无需 Python 注册桥接入口。
 尾部记录的字段、656 字节大小及版本 1 保持不变。
-此前缓存的 kernel 即使曾把记录声明为末尾形参，新 runtime 仍在同一偏移提供相同字节，
+此前缓存的 AscendC kernel 即使曾把记录声明为末尾形参，新 runtime 仍在同一偏移提供相同字节，
 因此无需修改公共缓存格式或增加缓存版本机制。
 
-PTO 已支持普通 TVM-FFI 执行，但尚未接入和验证本特性。除配置入口检查外，
-PTO codegen 也拒绝带 dump 属性的 IR，避免直接构造 IR 绕过后端范围限制。
-本次移除 Ascend 记录形参不会自动开放 PTO；关闭本特性时保持上游 PTO 行为。
+PTO 的原生构建路径使用同一个 `ExtractAscendFuncInfo` 和 `AscendModuleCreate`，
+因此复用现有的记录打包、异常回调和模块序列化逻辑。PTO 与 AscendC 一样，
+只在设备签名中携带普通指针、标量及隐藏元素数；完整记录由 host 追加到 HostArgs 尾部。
 
 缓存遵循上游多根目录规则：首根可写，其余根只读并按顺序查找。命中后直接加载
 已导出的模块，不重写缓存条目。已有条目损坏时明确报错，不删除、不自动重编译，
@@ -567,7 +573,7 @@ PTO codegen 也拒绝带 dump 属性的 IR，避免直接构造 IR 绕过后端�
 
 | API | 职责 |
 | --- | --- |
-| `aclrtExceptionInfoCallbackRegister` | 注册异常回调，采用 CANN 9.2+ 接口 |
+| `aclrtExceptionInfoCallbackRegister` | 注册进程内异常回调 |
 | `aclrtGetArgsFromExceptionInfo` | 获取故障任务的设备启动参数地址和长度 |
 | `aclrtMemcpy` | 将设备启动参数拷回主机 |
 | `acldumpSaveExceptionInfo` | 保存用户提供的 buffer 描述符及其数据 |
@@ -661,16 +667,16 @@ bfloat16 的不透明两字节 NumPy 数据可用 `ml_dtypes.bfloat16` 做 view�
 
 ### 9.1 适用范围
 
-- 当前仅支持 `target="ascend"` 和 `execution_backend="tvm_ffi"`。
-- PTO 和其他编译后端不在当前支持范围内。
+- 支持 `target="ascend"` 或 `target="pto"`，执行后端必须为 `execution_backend="tvm_ffi"`。
+- 其他设备编译后端不在当前支持范围内。
 - 设备 kernel 需要由社区仓的 Ascend 编译流程生成。外部源码 kernel 缺少插桩所需的 host buffer 信息，当前不支持开启本特性。
 - 特性默认关闭，需要在编译时通过 `tl.ascend_exception_dump` 显式启用。
-- 在 Cython 或 PTO 执行路径开启该配置会明确报错，且不会读取旧缓存或发起设备启动。
+- 在 Cython 启动器（`execution_backend="cython"` 或 `"pto"`）开启该配置会明确报错，且不会读取旧缓存或发起设备启动。
 
 ### 9.2 Tensor 数据类型与布局约束
 
 支持的 buffer 元素类型为 float16/32/64、bfloat16、bool，
-以及有符号和无符号的 8/16/32/64 位整数。
+以及有符号和无符号的 8/16/32/64 位整数。实际可编译的 dtype 还受所选后端和具体算子约束。
 未映射到 ACL dtype 的定宽标量类型（例如 fp8），只要位宽是 8 的正整数倍，
 就以 ACL_UINT8 保存原始字节；隐藏长度参数和 CANN shape 此时均按字节计数。
 不把未知类型伪装成 float32，也不进行数值转换。
@@ -703,7 +709,7 @@ fp4 等不足一字节的打包类型、向量元素和无法确定物理存储�
 
 ### 9.4 运行环境与配置约束
 
-运行环境需要提供 CANN 9.2+ 的异常回调注册、故障参数获取、设备到 Host 拷贝和自定义 dump 保存接口。
+运行环境需要提供异常回调注册、故障参数获取、设备到 Host 拷贝和自定义 dump 保存接口。
 未声明尾部数据的保留与异常回读行为已在 CANN 9.3.0 验证，其他版本尚未验证；
 仅存在这些 API 并不能证明其尾部处理行为一致。
 缺少所需接口或回调注册失败时，启用本特性的启动会报错。
@@ -744,7 +750,8 @@ fp4 等不足一字节的打包类型、向量元素和无法确定物理存储�
 
 ### 10.1 启用方式
 
-在导入 torch/torch_npu 或初始化 ACL 之前设置环境变量，随后编译已有的 `prim_func`：
+在导入 torch/torch_npu 或初始化 ACL 之前设置环境变量，随后编译已有的 `prim_func`。
+以下使用 AscendC；PTO 只需将 `target` 改为 `"pto"`，保留 `execution_backend="tvm_ffi"`：
 
 ```python
 import os
@@ -787,13 +794,17 @@ TILELANG_TEST_ASCEND_HW_EXCEPTION=1 python -m pytest \
 验证环境为 Ascend950DT_9574（A5）和 CANN 9.3.0。
 正常测试检查混合宽度标量、动态 shape、分支/循环，以及已有 TVM-FFI 磁盘缓存恢复。
 
-真实故障测试覆盖 Vector、Cube 和 Mix，每类使用动态长度 2、5，共六个独立子进程。
+真实故障用例在 AscendC 和 PTO 中分别覆盖 Vector、Cube 和 Mix，每类使用动态长度 2、5，共 12 组配置。
 每个子进程复用同一编译产物，先执行长度 1、3 的正常 kernel 并核对结果，
 再通过原生 TVM-FFI 设备入口传入 NULL 输出指针。
 生成源码同时检查不含记录形参；Cube/Mix 使用真实 GEMM，Mix 包含 Vector epilogue。
 生产异常回调自动保存 dump，父进程使用 CANN 解析器恢复 x/y，
 核对逐元素值、完整字节和 SHA-256；随后在新进程做正常执行健康检查。
-此前已撤回的 Cython 用例不计入当前支持范围和验证统计。
+PTO 独立验证及正式实现复验均检查完整 JIT 磁盘缓存：在新进程中禁止编译，恢复缓存并执行长度 1、3，
+随后在长度 5 触发真实异常，三种 kernel 的完整参数及尾部记录均逐字节匹配，
+官方工具恢复的 x/y 与参考字节及 SHA-256 一致，缓存文件内容未变化。
+本次正式实现通过 81 项回归（另排除 1 项已有 PTO 工具链问题）、6 组 PTO 及 1 组 AscendC 真实异常回归。
+Cython 启动器不计入当前支持范围。
 
 ## 11. 主要代码与维护约束
 

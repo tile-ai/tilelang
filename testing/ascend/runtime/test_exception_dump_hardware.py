@@ -28,6 +28,7 @@ from tilelang.ascend import language as T
 root = Path(os.environ["TILELANG_HW_FAULT_DIR"])
 tilelang.disable_cache()
 mode = os.environ["TILELANG_HW_FAULT_MODE"]
+backend = os.environ["TILELANG_HW_FAULT_BACKEND"]
 fault_rows = int(os.environ["TILELANG_HW_FAULT_ROWS"])
 ROWS = T.dynamic("rows")
 
@@ -69,15 +70,19 @@ def matmul_fault(mixed):
 
 kernel = tilelang.compile(
     aic_fault_e2e if mode == "vector" else matmul_fault(mode == "mix"),
-    out_idx=2, target="ascend", execution_backend="tvm_ffi",
+    out_idx=2, target=backend, execution_backend="tvm_ffi",
     pass_configs={"tl.ascend_exception_dump": True},
 )
 source = kernel.adapter.get_kernel_source()
 assert "__tl_exception_dump_info" not in source and "ExceptionDumpInfo" not in source
 if mode == "mix":
-    assert "__mix__(1, 2)" in source
+    if backend == "pto":
+        assert 'mixed_kernel_section("cube")' in source
+        assert 'mixed_kernel_section("vector")' in source
+    else:
+        assert "__mix__(1, 2)" in source
 if mode != "vector":
-    assert "ascend_gemm_l1" in source
+    assert ("PTOGemmL1Template" if backend == "pto" else "ascend_gemm_l1") in source
 
 
 def inputs(rows):
@@ -136,6 +141,7 @@ for tag in launch_tags:
 plan = {
     "kernel_name": name,
     "backend": "tvm_ffi",
+    "target": backend,
     "mode": mode,
     "fault_rows": fault_rows,
     "elements_per_tensor": x_expected.size,
@@ -192,9 +198,10 @@ os._exit(0)
     os.environ.get("TILELANG_TEST_ASCEND_HW_EXCEPTION") != "1",
     reason="set TILELANG_TEST_ASCEND_HW_EXCEPTION=1 to trigger a real AI Core exception",
 )
+@pytest.mark.parametrize("backend", ["ascend", "pto"])
 @pytest.mark.parametrize("mode", ["vector", "cube", "mix"])
 @pytest.mark.parametrize("fault_rows", [2, 5])
-def test_real_ai_core_exception_dump_roundtrip(tmp_path, mode, fault_rows):
+def test_real_ai_core_exception_dump_roundtrip(tmp_path, mode, fault_rows, backend):
     """NULL output -> real CANN callback -> custom dump -> exact input bytes."""
     root = tmp_path.resolve()
     child = root / "fault_child.py"
@@ -203,6 +210,7 @@ def test_real_ai_core_exception_dump_roundtrip(tmp_path, mode, fault_rows):
     env = os.environ.copy()
     env["TILELANG_HW_FAULT_DIR"] = str(root)
     env["TILELANG_HW_FAULT_MODE"] = mode
+    env["TILELANG_HW_FAULT_BACKEND"] = backend
     env["TILELANG_HW_FAULT_ROWS"] = str(fault_rows)
     env["ASCEND_DUMP_PATH"] = str(root / "dump")
     env["ASCEND_DUMP_SCENE"] = "aic_err_brief_dump"

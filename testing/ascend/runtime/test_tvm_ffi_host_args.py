@@ -113,8 +113,9 @@ def test_exception_dump_packs_mixed_width_scalars() -> None:
     torch.testing.assert_close(output, torch.full_like(output, (1 << 40) + 8))
 
 
+@pytest.mark.parametrize("target", ["ascend", "pto"])
 @pytest.mark.parametrize("cache_layout", ["single", "secondary", "corrupt-secondary"])
-def test_exception_dump_dynamic_shape_disk_cache(tmp_path, monkeypatch, cache_layout):
+def test_exception_dump_dynamic_shape_disk_cache(tmp_path, monkeypatch, cache_layout, target):
     """Restore dump modules from ordered roots without rewriting published entries."""
     import hashlib
     import os
@@ -130,11 +131,11 @@ def test_exception_dump_dynamic_shape_disk_cache(tmp_path, monkeypatch, cache_la
     monkeypatch.setattr(env, "TILELANG_CACHE_DIR", str(tmp_path))
     monkeypatch.setattr(env, "TILELANG_DISABLE_CACHE", "0")
     monkeypatch.setattr(CacheState, "_enabled", True)
-    cache, _, _ = _resolve_cache_dispatch("ascend", None, "tvm_ffi", False)
+    cache, _, _ = _resolve_cache_dispatch(target, None, "tvm_ffi", False)
     monkeypatch.setattr(cache, "_memory_cache", {})
     options = dict(
         out_idx=-1,
-        target="ascend",
+        target=target,
         execution_backend="tvm_ffi",
         pass_configs={"tl.ascend_exception_dump": True},
     )

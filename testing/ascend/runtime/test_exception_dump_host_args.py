@@ -94,11 +94,13 @@ acl.test_args_size.restype = ctypes.c_size_t
 acl.test_blocks.restype = acl.test_ubuf.restype = ctypes.c_uint32
 acl.test_registration_error.argtypes = [ctypes.c_int]
 
+backend = sys.argv[3]
 tvm_ffi.register_global_func(
-    "tilelang_callback_ascend_compile", f=lambda *args: "dummy device ELF", override=True
+    f"tilelang_callback_{backend}_compile", f=lambda *args: "dummy device ELF", override=True
 )
-target = tvm.target.Target("ascend")
-build = tvm_ffi.get_global_func("target.build.tilelang_ascend")
+
+target = tvm.target.Target({"kind": "ascend", "keys": ["pto", "ascend"]}) if backend == "pto" else tvm.target.Target("ascend")
+build = tvm_ffi.get_global_func(f"target.build.tilelang_{backend}")
 
 def make_module(enabled, metadata=None):
     params = [
@@ -262,8 +264,9 @@ print("Ascend native launch configuration boundary checks passed")
 """
 
 
+@pytest.mark.parametrize("backend", ["ascend", "pto"])
 @pytest.mark.parametrize("load_mode", ["local", "global"])
-def test_exception_dump_packs_launch_arguments_with_fake_acl(tmp_path, load_mode):
+def test_exception_dump_packs_launch_arguments_with_fake_acl(tmp_path, load_mode, backend):
     if sys.platform != "linux":
         pytest.skip("the Ascend runtime is Linux-only")
     compiler = shutil.which("cc") or shutil.which("gcc")
@@ -285,7 +288,7 @@ def test_exception_dump_packs_launch_arguments_with_fake_acl(tmp_path, load_mode
     root = Path(__file__).resolve().parents[3]
     env["PYTHONPATH"] = str(root) + os.pathsep + env.get("PYTHONPATH", "")
     result = subprocess.run(
-        [sys.executable, str(script), str(library), load_mode], capture_output=True, text=True, timeout=120, env=env, check=False
+        [sys.executable, str(script), str(library), load_mode, backend], capture_output=True, text=True, timeout=120, env=env, check=False
     )
     assert result.returncode == 0, result.stdout + result.stderr
     assert "Ascend exception dump host argument checks passed" in result.stdout

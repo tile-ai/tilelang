@@ -1,13 +1,14 @@
 # Ascend AI Core exception dump
 
-The Ascend backend can save kernel buffer data when an AI Core hardware
+The Ascend and PTO backends can save kernel buffer data when an AI Core hardware
 exception occurs. This helps recover inputs after illegal memory accesses and
 other device execution failures. The feature is disabled by default.
 
 For implementation details, see the [design document in Chinese](ascend_exception_dump_design_zh.md).
 
 Enable it with `pass_configs={"tl.ascend_exception_dump": True}` when compiling for
-`target="ascend"`:
+`target="ascend"` (AscendC) or `target="pto"`. Both use
+`execution_backend="tvm_ffi"`:
 
 ```python
 import os
@@ -26,9 +27,9 @@ kernel = tilelang.compile(
 )
 ```
 
-This requires **CANN 9.2 or newer**, with
-`aclrtExceptionInfoCallbackRegister`, `aclrtGetArgsFromExceptionInfo`, and
-`acldumpSaveExceptionInfo`. It applies to the Ascend backend. Enabling it adds
+The runtime must provide `aclrtExceptionInfoCallbackRegister`,
+`aclrtGetArgsFromExceptionInfo`, `aclrtMemcpy`, and `acldumpSaveExceptionInfo`.
+Enabling the feature for AscendC or PTO adds
 buffer metadata to the device launch arguments and registers an exception
 callback. The runtime appends a 656-byte record after the ordinary kernel
 arguments in CANN's HostArgs buffer; the kernel signature has no corresponding
@@ -37,18 +38,21 @@ counts remain ordinary kernel parameters. Disabled kernels keep their existing
 launch interface.
 
 The complete undeclared tail was verified with CANN **9.3.0**, including normal
-execution and real Vector, Cube and Mix exceptions. Other CANN versions have
+execution and real Vector, Cube and Mix exceptions for both AscendC and PTO. Other CANN versions have
 not been verified for this trailing-buffer behavior.
 
 Only `execution_backend="tvm_ffi"` is supported for this feature.
-Enabling dumping with Cython or PTO raises an error before cache lookup or
-lowering. With dumping disabled, execution backends keep their existing behavior.
+The Cython launchers (`execution_backend="cython"` or `"pto"`) are rejected
+before cache lookup or lowering. For PTO, select `target="pto"` with
+`execution_backend="tvm_ffi"`; the legacy `"pto"` execution backend remains
+unsupported. With dumping disabled, execution backends keep their existing behavior.
 
 The feature accepts contiguous tensor buffers, including dynamic shapes, with at
 most **16 tensor arguments per generated device kernel**. Generated kernel names
 must contain **fewer than 128 UTF-8 bytes**. Non-contiguous strides, nonzero or
 symbolic element offsets, indeterminate storage sizes and external source-code kernels
 are rejected when dumping is enabled.
+The selected backend and operation must also support the tensor dtype.
 
 Host control flow and disk-cache restore use the existing TVM-FFI framework.
 No Cython wrapper, shared expression-printer changes or extra cache-version
@@ -56,7 +60,9 @@ mechanism are required. The native Ascend runtime constructs a record for each
 actual device launch and registers the process-local exception callback.
 The record layout and serialized metadata remain at version 1, so existing
 cached modules whose kernels declared the record receive the same bytes at the
-same offset.
+same offset. PTO uses the same annotation, native packer, callback and record
+format. The 656-byte record adds no PTODSL parameters; each recorded buffer still
+adds one ordinary `uint64` count parameter (at most 16).
 
 The callback saves valid, nonempty buffer arguments, including output buffers,
 under:
@@ -133,11 +139,18 @@ TILELANG_TEST_ASCEND_HW_EXCEPTION=1 python -m pytest \
   testing/ascend/runtime/test_exception_dump_hardware.py -q -s
 ```
 
-The test covers Vector, Cube and Mix kernels, each with two dynamic fault
-lengths. Each TVM-FFI child reuses one compiled kernel for normal lengths 1 and 3,
+The test covers both AscendC and PTO Vector, Cube and Mix kernels, each with
+two dynamic fault lengths. Each TVM-FFI child reuses one compiled kernel for
+normal lengths 1 and 3,
 then intentionally passes a NULL output pointer at length 2 or 5. The parent
-parses the custom dump
-written by the production callback and compares both input tensors against
+parses the custom dump written by the production callback and compares both input tensors against
 copies saved before the fault, including exact bytes and SHA-256. Kernel source,
 exception logs, original dump, parsed arrays and `report.json` remain under the
 test's temporary directory. No Cython fault path is included.
+
+Independent PTO validation also restored the complete JIT disk cache in fresh
+processes with compilation forbidden, changed dynamic lengths, and checked real
+fault recovery for all three kernel types. The submitted and returned argument
+buffers matched exactly, including the complete 656-byte tail, and cache files
+remained unchanged. These validation kernels had seven ordinary parameters and
+a 712-byte HostArgs buffer; other signatures have their own computed offsets.

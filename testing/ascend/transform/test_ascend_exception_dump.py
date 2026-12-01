@@ -23,16 +23,20 @@ def dynamic_copy(
         T.copy(tile, destination[row, :])
 
 
-def test_exception_dump_is_opt_in():
-    ordinary = tilelang.lower(dynamic_copy, target="ascend")
+@pytest.mark.parametrize("target", ["ascend", "pto", {"kind": "ascend", "keys": ["pto", "ascend"]}])
+def test_exception_dump_is_opt_in(target):
+    ordinary = tilelang.lower(dynamic_copy, target=target)
     assert "ExceptionDumpInfo" not in ordinary.kernel_source
     with tvm.transform.PassContext(config={"tl.ascend_exception_dump": True}):
-        instrumented = tilelang.lower(dynamic_copy, target="ascend")
+        instrumented = tilelang.lower(dynamic_copy, target=target)
     assert "ExceptionDumpInfo" not in instrumented.kernel_source
     assert "__tl_exception_dump_info" not in instrumented.kernel_source
     assert "exception_dump.h" not in instrumented.kernel_source
-    assert "uint64_t __tl_dump_numel_0" in instrumented.kernel_source
-    assert "uint64_t __tl_dump_numel_1" in instrumented.kernel_source
+    for index in range(2):
+        assert any(
+            declaration in instrumented.kernel_source
+            for declaration in (f"uint64_t __tl_dump_numel_{index}", f"__tl_dump_numel_{index}: pto.ui64")
+        )
 
 
 def _split_module(dtype="float32", strides=None, tensor_count=1, elem_offset=0):
@@ -102,7 +106,7 @@ def test_exception_dump_rejects_unrepresentable_tensors(kwargs, message):
 def test_exception_dump_rejects_other_backends():
     with (
         tvm.transform.PassContext(config={"tl.ascend_exception_dump": True}),
-        pytest.raises(ValueError, match="only the Ascend backend"),
+        pytest.raises(ValueError, match="only Ascend/PTO backends"),
     ):
         tilelang.lower(dynamic_copy, target={"kind": "cuda", "arch": "sm_90a"})
 
@@ -121,18 +125,7 @@ def test_exception_dump_rejects_incompatible_kernel_metadata(attribute, value, m
         annotate_exception_dump(mod)
 
 
-@pytest.mark.parametrize("target", ["pto", {"kind": "ascend", "keys": ["pto", "ascend"]}])
-def test_exception_dump_rejects_pto_backend(target):
-    # PTO dumping is outside the supported backend scope. Reject the request
-    # before its ordinary launch or cache path can enable this feature.
-    with (
-        tvm.transform.PassContext(config={"tl.ascend_exception_dump": True}),
-        pytest.raises(ValueError, match="only the Ascend backend"),
-    ):
-        tilelang.lower(dynamic_copy, target=target)
-
-
-@pytest.mark.parametrize("target,execution_backend", [("ascend", "cython"), ("pto", "auto"), ("pto", "tvm_ffi"), ("pto", "pto")])
+@pytest.mark.parametrize("target,execution_backend", [("ascend", "cython"), ("pto", "pto")])
 @pytest.mark.parametrize("cache_case", ["disabled", "memory", "disk"])
 def test_exception_dump_rejects_unsupported_backend_before_any_cache_hit(monkeypatch, tmp_path, cache_case, target, execution_backend):
     from tilelang.cache import _resolve_cache_dispatch
@@ -169,8 +162,8 @@ def test_direct_lower_rejects_cython_exception_dump():
 
 
 @pytest.mark.parametrize("builder", ["target.build.tilelang_pto", "target.build.tilelang_pto_without_compile"])
-def test_pto_codegen_rejects_exception_dump_metadata(builder):
-    """Raw PTO IR must not bypass the exception-dump backend restriction."""
+def test_pto_codegen_preserves_exception_dump_metadata(builder):
+    """Metadata is host module state; PTODSL needs only ordinary parameters."""
     import tvm_ffi
 
     x = tirx.Var("x", tvm.ir.PointerType(tvm.ir.PrimType("float32"), "global"))
@@ -192,8 +185,14 @@ def test_pto_codegen_rejects_exception_dump_metadata(builder):
 
     tvm_ffi.register_global_func("tilelang_callback_pto_compile", dummy_compile, override=True)
     try:
-        with pytest.raises(ValueError, match="PTO does not support exception dump metadata"):
-            tvm_ffi.get_global_func(builder)(tvm.IRModule({"pto_dump_metadata": func}), target)
-        assert not compile_calls
+        module = tvm_ffi.get_global_func(builder)(tvm.IRModule({"pto_dump_metadata": func}), target)
+        source = module.inspect_source()
+        assert "n: pto.ui64" in source
+        assert "ExceptionDumpInfo" not in source and "__tl_exception_dump_info" not in source
+        assert compile_calls == ([True] if builder == "target.build.tilelang_pto" else [])
+        if compile_calls:
+            # Constructing the native launch plan validates the serialized
+            # pointer/numel mapping without loading the dummy ELF into CANN.
+            assert module.get_function("pto_dump_metadata") is not None
     finally:
         tvm_ffi.register_global_func("tilelang_callback_pto_compile", callback, override=True)
