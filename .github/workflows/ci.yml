@@ -94,6 +94,54 @@ jobs:
             exit 1
           fi
 
+  build-wheel:
+    name: Build Linux x86_64 wheel
+    needs: [lint]
+    if: |
+      needs.lint.outputs.run_tests == 'true' &&
+      (github.event_name != 'pull_request' || !github.event.pull_request.draft)
+    runs-on: ubuntu-latest
+    timeout-minutes: 120
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v7
+        with:
+          submodules: recursive
+
+      - name: Setup ccache
+        uses: hendrikmuhs/ccache-action@v1
+        with:
+          max-size: "2GB"
+          append-timestamp: false
+          key: wheel-${{ runner.os }}-${{ runner.arch }}-3.10-${{ github.sha }}
+          restore-keys: |
+            wheel-${{ runner.os }}-${{ runner.arch }}-3.10
+
+      - name: Use host ccache in the manylinux build
+        run: |
+          HOST_CCACHE_DIR="$(ccache --get-config cache_dir)"
+          echo "CIBW_BEFORE_BUILD_LINUX=dnf install -y ccache && ccache -o cache_dir=/host${HOST_CCACHE_DIR}" >> "${GITHUB_ENV}"
+
+      - name: Build wheel
+        uses: pypa/cibuildwheel@v4.3
+        env:
+          # Use the same multi-backend Linux wheel configuration as Dist.
+          CIBW_BUILD: cp310-manylinux_x86_64
+          CIBW_TEST_SKIP: "*"
+          CUDA_VERSION: "13.0"
+        with:
+          output-dir: wheelhouse
+          config-file: "{package}/pyproject.toml"
+
+      - name: Upload wheel
+        uses: actions/upload-artifact@v7
+        with:
+          name: tilelang-wheel-linux-x86_64
+          path: wheelhouse/*.whl
+          if-no-files-found: error
+          retention-days: 7
+          overwrite: true
+
   tests:
     name: Test for Python ${{ matrix.python-version }} with ${{ matrix.runner.toolkit }} (on ${{ matrix.runner.name }})
     if: |
