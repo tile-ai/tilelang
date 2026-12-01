@@ -81,7 +81,8 @@ void *TryLoadLibAscendCL() {
     // RTLD_NOLOAD prevents loading or initializing another library here.
     Dl_info origin{};
     if (dladdr(sym, &origin) != 0 && origin.dli_fname != nullptr) {
-      void *handle = dlopen(origin.dli_fname, RTLD_LAZY | RTLD_LOCAL | RTLD_NOLOAD);
+      void *handle =
+          dlopen(origin.dli_fname, RTLD_LAZY | RTLD_LOCAL | RTLD_NOLOAD);
       if (handle != nullptr) {
         return handle;
       }
