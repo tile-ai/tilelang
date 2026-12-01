@@ -187,18 +187,19 @@ def test_tilelang_transpose_in_place_is_rejected():
 
 @tilelang.testing.requires_cuda
 def test_tilelang_transpose_disjoint_regions_of_one_buffer():
-    # Disjoint regions of the same shared buffer are not in-place and stay valid.
+    # Disjoint regions of the same shared buffer are not in-place and stay
+    # valid, including when the offset depends on a launch variable.
     @T.prim_func
-    def main(A: T.Tensor((32, 32), T.float32), B: T.Tensor((32, 32), T.float32)):
-        with T.Kernel(1, threads=128):
-            S = T.alloc_shared((64, 32), T.float32)
+    def main(A: T.Tensor((32, 32), T.float32), B: T.Tensor((2, 32, 32), T.float32)):
+        with T.Kernel(2, threads=128) as bx:
+            S = T.alloc_shared((96, 32), T.float32)
             T.copy(A, S[0:32, 0:32])
-            T.transpose(S[0:32, 0:32], S[32:64, 0:32])
-            T.copy(S[32:64, 0:32], B)
+            T.transpose(S[0:32, 0:32], S[(bx + 1) * 32 : (bx + 2) * 32, 0:32])
+            T.copy(S[(bx + 1) * 32 : (bx + 2) * 32, 0:32], B[bx, 0:32, 0:32])
 
     kernel = tilelang.compile(main, out_idx=[1])
     a = torch.arange(32 * 32, device="cuda", dtype=torch.float32).reshape(32, 32)
-    torch.testing.assert_close(kernel(a), a.T)
+    torch.testing.assert_close(kernel(a), a.T.expand(2, 32, 32))
 
 
 if __name__ == "__main__":
