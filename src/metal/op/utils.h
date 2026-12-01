@@ -28,6 +28,14 @@ inline bool IsCooperativeTensorBuffer(const Buffer &buffer) {
   return buffer.defined() && buffer.scope() == "metal.cooperative_tensor";
 }
 
+// Lane-local origin of one 16x32 cooperative tensor tile, shared by partial
+// fill lowering and load/store code generation.
+inline std::pair<PrimExpr, PrimExpr>
+CooperativeTensorLaneOrigin(const PrimExpr &lane) {
+  return {((lane >> 2) & 4) | ((lane >> 1) & 3),
+          (((lane >> 2) & 2) | (lane & 1)) * 4};
+}
+
 // Matrix numbering for a compact 1D or 2D buffer owned by one complete
 // simdgroup. A 1D buffer is represented as one row of consecutive 64-element
 // tiles.

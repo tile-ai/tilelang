@@ -7,7 +7,6 @@
 #include <cstdint>
 #include <limits>
 #include <tvm/runtime/logging.h>
-#include <utility>
 
 #include "backend/common/target_utils.h"
 #include "metal/op/builtin.h"
@@ -29,14 +28,6 @@ namespace metal {
 namespace {
 
 constexpr int64_t kSIMDGroupTileSize = 8;
-
-// Lane-local origin of one 16x32 cooperative tensor tile. Keep in sync with the
-// __base_row/__base_col values emitted by CodeGenTileLangMetal.
-std::pair<PrimExpr, PrimExpr>
-CooperativeTensorLaneOrigin(const PrimExpr &lane) {
-  return {FloorDiv(lane, 16) * 4 + FloorMod(FloorDiv(lane, 2), 4),
-          (FloorMod(FloorDiv(lane, 8), 2) * 2 + FloorMod(lane, 2)) * 4};
-}
 
 Stmt LowerSIMDGroupPartialFill(const FillNode &op, const LowerArgs &lower_args,
                                arith::Analyzer *analyzer) {

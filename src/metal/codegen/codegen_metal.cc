@@ -20,6 +20,7 @@
 #include <vector>
 
 #include "metal/op/builtin.h"
+#include "metal/op/utils.h"
 #include "runtime/thread_storage_scope.h"
 #include "target/build_common.h"
 #include "target/metal/metal_fallback_module.h"
@@ -840,14 +841,15 @@ void CodeGenTileLangMetal::EnsureFragmentLaneVars() {
   this->PrintIndent();
   stream << "const ushort __lane = "
             "__metal_get_thread_index_in_simdgroup(ushort());\n";
+  Var lane("__lane", DataType::UInt(16));
+  var_idmap_[lane.get()] = "__lane";
+  const auto [base_row, base_col] =
+      tl::metal::CooperativeTensorLaneOrigin(lane);
   this->PrintIndent();
-  stream << "const ushort __qid = __lane >> 2;\n";
-  // Keep these tile coordinates in sync with the cooperative tensor fill
-  // lowering.
+  stream << "const ushort __base_row = " << PrintExpr(base_row) << ";\n";
   this->PrintIndent();
-  stream << "const ushort __base_row = (__qid & 4) | ((__lane >> 1) & 3);\n";
-  this->PrintIndent();
-  stream << "const ushort __base_col = ((__qid & 2) | (__lane & 1)) * 4;\n";
+  stream << "const ushort __base_col = " << PrintExpr(base_col) << ";\n";
+  var_idmap_.erase(lane.get());
   emitted_frag_lane_vars_ = true;
 }
 
