@@ -13,7 +13,7 @@ import sys
 import threading
 
 import torch
-from tvm_ffi import use_torch_stream
+from tvm_ffi import use_raw_stream, use_torch_stream
 from tilelang import tvm
 from tvm import runtime, tirx
 from tvm.target import Target
@@ -81,6 +81,20 @@ class TVMFFIKernelAdapter(BaseKernelAdapter):
         if device.type == "npu" and not self._torch_npu_stream_exchange_installed:
             _install_torch_stream_exchange()
             self._torch_npu_stream_exchange_installed = True
+
+    @staticmethod
+    def _call_on_device(executable: Callable[..., Any], device: torch.device | None, *args: Any) -> Any:
+        """Call `executable` with `device` current and restore the caller's device.
+
+        The host stub makes the inputs' device current (`__tvm_set_device`) and
+        never switches back, so switch here when the devices differ. Kernels
+        with host-mapped parameters execute on the current device by contract,
+        so callers pass ``device=None`` for them.
+        """
+        if device is not None and device.type == "cuda" and device.index != torch.cuda.current_device():
+            with torch.cuda.device(device):
+                return executable(*args)
+        return executable(*args)
 
     # Stream/device functors are inherited from BaseKernelAdapter
     def __init__(
@@ -353,12 +367,23 @@ class TVMFFIKernelAdapter(BaseKernelAdapter):
                 self._prepare_torch_device(out_device)
             executable = self._get_executable()
             if has_host_mapped_params and out_device is None:
-                # CPU tensors do not propagate a CUDA stream through DLPack.
-                # All-host signatures still follow Torch's stream/capture.
-                with use_torch_stream():
+                # CPU tensors do not propagate an accelerator stream through
+                # DLPack. All-host signatures still follow Torch's capture.
+                if self.target.kind.name == "ascend":
+                    if current_device_functor is None:
+                        current_device_functor = self.get_current_device_functor()
+                    device = current_device_functor()
+                    self._prepare_torch_device(device)
+                    stream = self.get_current_stream_functor(device)()
+                    stream_context = use_raw_stream(runtime.device(self.target.get_target_device_type(), device.index), stream)
+                elif self.target.kind.name == "cuda":
+                    stream_context = use_torch_stream()
+                else:
+                    raise ValueError(f"Host-mapped buffers are not supported for target {self.target.kind.name!r}")
+                with stream_context:
                     executable(*tensor_list)
             else:
-                executable(*tensor_list)
+                self._call_on_device(executable, None if has_host_mapped_params else out_device, *tensor_list)
 
             # Return outputs in the requested form
             if len(self.result_idx) == 1:
@@ -406,7 +431,7 @@ class TVMFFIKernelAdapter(BaseKernelAdapter):
                 # a zero-element anchor solely for that allocator/device state.
                 allocator_anchor = torch.empty(0, device=device)
 
-            result = self._get_executable()(*inputs, allocator_anchor)
+            result = self._call_on_device(self._get_executable(), None if has_host_mapped_params else device, *inputs, allocator_anchor)
             if len(self.result_idx) == 1:
                 return result
             return list(result)

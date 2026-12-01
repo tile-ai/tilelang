@@ -1822,8 +1822,10 @@ void CodeGenTileLangHIP::VisitExpr_(const CallNode *op, std::ostream &os) {
         {"bfloat16x4", "bfloat16x4_vec"},
         {"bfloat16x8", "bfloat16x8_vec"},
         {"float32x4", "float32x4"},
+        {"float8_e4m3x4", "fp8_e4_4_t"},
         {"float8_e4m3fnuzx4", "fp8_e4_4_t"},
         {"float8_e4m3fnx4", "fp8_e4_4_t"},
+        {"float8_e4m3x8", "long"},
         {"float8_e4m3fnuzx8", "long"},
         {"float8_e4m3fnx8", "long"},
         {"float8_e5m2fnuzx4", "fp8_e5_4_t"},
@@ -2397,6 +2399,12 @@ inline void PrintConst(const FloatImmNode *op, std::ostream &os,
   } else if (op->dtype.is_float8_e4m3fnuz() || op->dtype.is_float8_e4m3() ||
              op->dtype.is_float8_e4m3fn()) {
     os << "fp8_e4_t(";
+    FloatImm const_f32 = FloatImm(DataType::Float(32), op->value);
+    PrintConst(const_f32.get(), os, p);
+    os << ')';
+    return;
+  } else if (op->dtype.is_float8_e5m2fnuz() || op->dtype.is_float8_e5m2()) {
+    os << "fp8_e5_t(";
     FloatImm const_f32 = FloatImm(DataType::Float(32), op->value);
     PrintConst(const_f32.get(), os, p);
     os << ')';
