@@ -158,6 +158,19 @@ Stmt LowerSIMDGroupCopy(const CopyNode &op, const LowerArgs &lower_args,
       !analyzer->CanProve(!full_tile) &&
       IsThreadgroupUniform(full_tile, lower_args);
 
+  const auto make_store = [&](const Buffer &destination,
+                              const Array<PrimExpr> &indices,
+                              const PrimExpr &stride, int tile_idx) {
+    PrimExpr ptr = Call(DataType::Handle(), builtin::address_of(),
+                        {BufferLoad(destination, indices)});
+    return Evaluate(
+        Call(DataType::Handle(), builtin::simdgroup_store(),
+             {op.src->data, IntImm(DataType::Int(32), tile_idx), ptr, stride,
+              IntImm(DataType::Int(32), kMPerWarp),
+              IntImm(DataType::Int(32), kNPerWarp),
+              Cast(DataType::Bool(), IntImm(DataType::Int(32), 0))}));
+  };
+
   Buffer scratch;
   Array<Stmt> stmts;
   Array<Stmt> direct_stmts;
@@ -181,14 +194,8 @@ Stmt LowerSIMDGroupCopy(const CopyNode &op, const LowerArgs &lower_args,
             analyzer->CanProve(relative <= op.dst_range[d]->extent - 8);
       }
       if (runtime_dispatch) {
-        PrimExpr direct_ptr = Call(DataType::Handle(), builtin::address_of(),
-                                   {BufferLoad(op.dst, {row, col})});
-        direct_stmts.push_back(Evaluate(
-            Call(DataType::Handle(), builtin::simdgroup_store(),
-                 {op.src->data, IntImm(DataType::Int(32), tile_idx), direct_ptr,
-                  dst_stride, IntImm(DataType::Int(32), kMPerWarp),
-                  IntImm(DataType::Int(32), kNPerWarp),
-                  Cast(DataType::Bool(), IntImm(DataType::Int(32), 0))})));
+        direct_stmts.push_back(
+            make_store(op.dst, {row, col}, dst_stride, tile_idx));
       }
       Buffer destination = op.dst;
       Array<PrimExpr> indices{row, col};
@@ -210,14 +217,7 @@ Stmt LowerSIMDGroupCopy(const CopyNode &op, const LowerArgs &lower_args,
         indices = {warp_id * 64};
         stride = PrimExpr(8);
       }
-      PrimExpr ptr = Call(DataType::Handle(), builtin::address_of(),
-                          {BufferLoad(destination, indices)});
-      stmts.push_back(Evaluate(
-          Call(DataType::Handle(), builtin::simdgroup_store(),
-               {op.src->data, IntImm(DataType::Int(32), tile_idx), ptr, stride,
-                IntImm(DataType::Int(32), kMPerWarp),
-                IntImm(DataType::Int(32), kNPerWarp),
-                Cast(DataType::Bool(), IntImm(DataType::Int(32), 0))})));
+      stmts.push_back(make_store(destination, indices, stride, tile_idx));
       if (!direct_store) {
         Stmt sync =
             Evaluate(Call(DataType::Int(32), builtin::tvm_storage_sync(),
