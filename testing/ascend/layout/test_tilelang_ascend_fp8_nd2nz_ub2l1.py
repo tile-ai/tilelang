@@ -19,37 +19,47 @@ def _scatter_call(src, dst, rows, cols):
     )
 
 
+def _scatter_storage_rows(rows, cols):
+    # The last row ends with a full 256-byte load, even for a partial FP8 vector.
+    tail_bytes = -cols % 256
+    return rows + (tail_bytes + cols - 1) // cols
+
+
 def _make_gemm_kernel(dtype, cols, route, operand):
     rows = 32
     sids = 2 if route == "dual_copy" else 1
     part_rows = rows // sids
+    storage_rows = _scatter_storage_rows(part_rows, cols) if cols != 32 else part_rows
 
     @T.prim_func
     def kernel(a: T.Tensor((2, rows, cols), dtype), b: T.Tensor((2, rows, cols), dtype), out: T.Tensor((2, rows, rows), "float32")):
         with T.MixedKernel(1, sids=sids):
-            nd = T.alloc_shared((part_rows, cols), dtype)
+            nd = T.alloc_shared((storage_rows, cols), dtype)
             a1 = T.alloc_l1((rows, cols), dtype)
             b1 = T.alloc_l1((rows, cols), dtype)
             a0 = T.alloc_l0a((rows, cols), dtype)
             b0 = T.alloc_l0b((rows, cols), dtype)
             c0 = T.alloc_l0c((rows, rows), "float32")
             for stage in T.Pipelined(2):
+                if storage_rows > part_rows:
+                    # Any initialized bytes suffice for lanes masked off by the scatter store.
+                    T.copy(a[stage, : storage_rows - part_rows, :], nd[part_rows:, :])
                 if operand == "A":
                     T.copy(b[stage, :, :], b1)
                     if route == "dual_copy":
-                        T.dual_copy(a[stage, :, :], nd)
-                        T.dual_copy(nd, a1)
+                        T.dual_copy(a[stage, :, :], nd[:part_rows, :])
+                        T.dual_copy(nd[:part_rows, :], a1)
                     else:
-                        T.copy(a[stage, :, :], nd)
-                        T.copy(nd, a1)
+                        T.copy(a[stage, :, :], nd[:part_rows, :])
+                        T.copy(nd[:part_rows, :], a1)
                 else:
                     T.copy(a[stage, :, :], a1)
                     if route == "dual_copy":
-                        T.dual_copy(b[stage, :, :], nd)
-                        T.dual_copy(nd, b1)
+                        T.dual_copy(b[stage, :, :], nd[:part_rows, :])
+                        T.dual_copy(nd[:part_rows, :], b1)
                     else:
-                        T.copy(b[stage, :, :], nd)
-                        T.copy(nd, b1)
+                        T.copy(b[stage, :, :], nd[:part_rows, :])
+                        T.copy(nd[:part_rows, :], b1)
                 T.copy(a1, a0)
                 T.copy(b1, b0)
                 T.gemm(a0, b0, c0, transpose_B=True, clear_accum=True)
@@ -60,24 +70,31 @@ def _make_gemm_kernel(dtype, cols, route, operand):
 
 def _make_scatter_kernel(rows, cols, inside_vf):
     dtype = "float8_e4m3fn"
+    storage_rows = _scatter_storage_rows(rows, cols)
 
     @T.prim_func
-    def main(input_gm: T.Tensor((rows, cols), dtype), output_gm: T.Tensor((rows + 1, cols), dtype)):
+    def main(input_gm: T.Tensor((storage_rows, cols), dtype), output_gm: T.Tensor((rows + 1, cols), dtype)):
         with T.Kernel(1):
-            src = T.alloc_shared((rows, cols), dtype)
+            src = T.alloc_shared((storage_rows, cols), dtype)
             nz = T.alloc_shared(((rows + 1) * cols,), dtype)
             T.copy(input_gm, src)
             if inside_vf:
                 with T.SimdVF():
                     T.evaluate(
                         _scatter_call(
-                            T.access_ptr(src[0, 0], "r", extent=rows * cols), T.access_ptr(nz[0], "w", extent=(rows + 1) * cols), rows, cols
+                            T.access_ptr(src[0, 0], "r", extent=storage_rows * cols),
+                            T.access_ptr(nz[0], "w", extent=(rows + 1) * cols),
+                            rows,
+                            cols,
                         )
                     )
             else:
                 T.evaluate(
                     _scatter_call(
-                        T.access_ptr(src[0, 0], "r", extent=rows * cols), T.access_ptr(nz[0], "w", extent=(rows + 1) * cols), rows, cols
+                        T.access_ptr(src[0, 0], "r", extent=storage_rows * cols),
+                        T.access_ptr(nz[0], "w", extent=(rows + 1) * cols),
+                        rows,
+                        cols,
                     )
                 )
             T.copy(nz, output_gm)
@@ -112,7 +129,9 @@ def test_fp8_scatter_intrinsic_preserves_bits(cols, inside_vf):
     bits[:256] = torch.arange(256, dtype=torch.uint8)
     bits = bits.reshape(rows, cols)
     kernel = tilelang.compile(_make_scatter_kernel(rows, cols, inside_vf), target="ascend", out_idx=-1, execution_backend="tvm_ffi")
-    output = kernel(bits.view(torch.float8_e4m3fn).npu()).cpu().view(torch.uint8)
+    padded = torch.zeros((_scatter_storage_rows(rows, cols), cols), dtype=torch.uint8)
+    padded[:rows] = bits
+    output = kernel(padded.view(torch.float8_e4m3fn).npu()).cpu().view(torch.uint8)
     unpacked = output.reshape(cols // 32, rows + 1, 32)[:, :rows, :].permute(1, 0, 2).reshape(rows, cols)
     torch.testing.assert_close(unpacked, bits, rtol=0, atol=0)
 

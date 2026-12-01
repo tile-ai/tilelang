@@ -428,16 +428,18 @@ private:
     PrimExpr src_ptr = MakeTLAccessPtr(copy.src, copy.src_range, kAccessRead);
     int64_t rows_i = RequireStaticInt(rows, "ND->NZ rows");
     int64_t cols_i = RequireStaticInt(cols, "ND->NZ cols");
-    if (copy.src->dtype.is_float8_e4m3fn() ||
-        copy.dst->dtype.is_float8_e4m3fn()) {
-      ValidateScatterTemplate(copy.src, copy.dst, rows_i, cols_i, true);
-      if (RequireStaticInt(copy.dst->shape[dst_ndim - 2], "L1 rows") % 16 != 0)
-        TVM_FFI_THROW(ValueError) << "E4M3 NZ L1 rows must be divisible by 16";
-    }
-    if (cols_i == AscendC0(copy.dst->dtype.bits()) && same_dtype)
+    bool single_c0 = same_dtype && cols_i == AscendC0(copy.dst->dtype.bits());
+    bool e4m3 = copy.src->dtype.is_float8_e4m3fn() ||
+                copy.dst->dtype.is_float8_e4m3fn();
+    if (single_c0 && !e4m3)
       return make_post_copy(src_ptr, rows);
     auto [src_dtype, checked_dst_dtype] =
         ValidateScatterTemplate(copy.src, copy.dst, rows_i, cols_i, true);
+    if (e4m3 &&
+        RequireStaticInt(copy.dst->shape[dst_ndim - 2], "L1 rows") % 16 != 0)
+      TVM_FFI_THROW(ValueError) << "E4M3 NZ L1 rows must be divisible by 16";
+    if (single_c0)
+      return make_post_copy(src_ptr, rows);
     // A fresh scratch buffer uses one extra row per C0 group. Existing NZ
     // buffers instead retain the pitch of their complete storage layout.
     PrimExpr scratch_pitch = rows + 1;

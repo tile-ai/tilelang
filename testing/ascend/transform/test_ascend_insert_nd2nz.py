@@ -291,3 +291,43 @@ def test_fp8_automatic_l1_scatter_lowering():
     analyzer = tvm.arith.Analyzer()
     assert int(analyzer.simplify(scatter.args[0].args[1])) == 16 * 288
     assert int(analyzer.simplify(scatter.args[1].args[1])) == 17 * 288
+
+
+@pytest.mark.parametrize("dtype,cols,rows", [("bfloat16", 16, 8), ("float8_e4m3fn", 32, 16), ("float8_e4m3fn", 32, 8)])
+def test_single_c0_l1_copy(dtype, cols, rows):
+    @T.prim_func
+    def before():
+        with T.sblock("root"):
+            src = T.alloc_shared((rows, cols), dtype)
+            dst = T.alloc_l1((16, cols), dtype)
+            T.sblock_attr({"layout_map": {dst: make_ascend_nz_layout(dst)}})
+            T.copy(src, dst[:rows, :])
+
+    mod = tvm.IRModule({"main": before})
+    if dtype == "float8_e4m3fn" and rows == 8:
+        with pytest.raises(ValueError, match="rows divisible by 16"):
+            transform.InsertNd2Nz()(mod)
+    else:
+        after = transform.InsertNd2Nz()(mod)
+        assert len(calls(after, "tl.ascend_nd2nz_post_copy")) == 1
+        assert not calls(after, "tl.ascend_nd2nz_scatter")
+
+
+@pytest.mark.parametrize("cols", [32, 256])
+def test_pto_e4m3_l1_copy(cols):
+    import tilelang
+
+    @T.prim_func
+    def main(x: T.Tensor((32, cols), "float8_e4m3fn")):
+        with T.Kernel(1):
+            src = T.alloc_shared((32, cols), "float8_e4m3fn")
+            dst = T.alloc_l1((32, cols), "float8_e4m3fn")
+            T.annotate_layout({dst: make_ascend_nz_layout(dst)})
+            T.copy(x, src)
+            T.copy(src, dst)
+
+    if cols == 32:
+        assert "pto.mte_ub_l1(" in tilelang.lower(main, target="pto").kernel_source
+    else:
+        with pytest.raises(ValueError, match="PTO ND->NZ scatter does not support E4M3"):
+            tilelang.lower(main, target="pto")
