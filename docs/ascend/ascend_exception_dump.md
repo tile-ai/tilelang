@@ -17,7 +17,6 @@ os.environ["ASCEND_DUMP_PATH"] = "/tmp/tilelang_exception_dump"
 os.environ["ASCEND_DUMP_SCENE"] = "aic_err_brief_dump"
 
 import tilelang
-from tilelang.ascend.exception_dump_bin import parse_exception_dump
 
 kernel = tilelang.compile(
     prim_func,
@@ -31,7 +30,15 @@ This requires **CANN 9.2 or newer**, with
 `aclrtExceptionInfoCallbackRegister`, `aclrtGetArgsFromExceptionInfo`, and
 `acldumpSaveExceptionInfo`. It applies to the Ascend backend. Enabling it adds
 buffer metadata to the device launch arguments and registers an exception
-callback. Disabled kernels keep their existing launch interface.
+callback. The runtime appends a 656-byte record after the ordinary kernel
+arguments in CANN's HostArgs buffer; the kernel signature has no corresponding
+record parameter or dump-specific header. Hidden per-buffer `uint64` element
+counts remain ordinary kernel parameters. Disabled kernels keep their existing
+launch interface.
+
+The complete undeclared tail was verified with CANN **9.3.0**, including normal
+execution and real Vector, Cube and Mix exceptions. Other CANN versions have
+not been verified for this trailing-buffer behavior.
 
 Only `execution_backend="tvm_ffi"` is supported for this feature.
 Enabling dumping with Cython or PTO raises an error before cache lookup or
@@ -40,13 +47,16 @@ lowering. With dumping disabled, execution backends keep their existing behavior
 The feature accepts contiguous tensor buffers, including dynamic shapes, with at
 most **16 tensor arguments per generated device kernel**. Generated kernel names
 must contain **fewer than 128 UTF-8 bytes**. Non-contiguous strides, nonzero or
-symbolic element offsets, unsupported dtypes and external source-code kernels
+symbolic element offsets, indeterminate storage sizes and external source-code kernels
 are rejected when dumping is enabled.
 
 Host control flow and disk-cache restore use the existing TVM-FFI framework.
 No Cython wrapper, shared expression-printer changes or extra cache-version
 mechanism are required. The native Ascend runtime constructs a record for each
 actual device launch and registers the process-local exception callback.
+The record layout and serialized metadata remain at version 1, so existing
+cached modules whose kernels declared the record receive the same bytes at the
+same offset.
 
 The callback saves valid, nonempty buffer arguments, including output buffers,
 under:
@@ -67,42 +77,54 @@ element count, rather than its byte size. Original multidimensional shapes are
 not preserved in the dump metadata; reshape recovered arrays using the known
 input shapes.
 
-After catching a kernel execution or stream synchronization exception, parse
-the dump with CANN's `msaicerr.py`:
+Scalar types without an ACL dtype mapping, such as FP8, are saved as `uint8`
+when their storage width is a whole number of bytes. Their recorded element
+count is the byte count; keep the original dtype and shape separately to
+interpret those bits. Packed sub-byte and vector element types are rejected
+because this path cannot establish their physical storage size.
 
-```python
-tensors = parse_exception_dump(
-    dump_path="/tmp/tilelang_exception_dump",
-    kernel_name="main_kernel",  # Replace with the generated device kernel name.
-)
-for tensor in tensors:
-    print(tensor["type"], tensor["index"], tensor["dtype"], tensor["data"])
+After catching a kernel execution or stream synchronization exception, wait
+for the asynchronous callback to finish writing. Select the dump for the
+correct device, generated kernel name and execution timestamp. Parse that
+file using the matching CANN installation's official tool:
+
+```bash
+source /usr/local/Ascend/ascend-toolkit/latest/set_env.sh
+mkdir -p /tmp/tilelang_parsed
+cd /tmp/tilelang_parsed
+python "$ASCEND_HOME_PATH/tools/msaicerr/msaicerr.py" \
+  -d /tmp/tilelang_exception_dump/extra-info/data-dump/0/main_kernel.custom.TIMESTAMP \
+  -out /tmp/tilelang_parsed
 ```
 
-Set `ASCEND_HOME_PATH` to the CANN installation containing
-`tools/msaicerr/msaicerr.py`. The parser waits two seconds by default for the
-asynchronous callback, then selects the newest timestamp for the requested
-kernel across all device directories. Use `wait_seconds` to adjust the wait.
-The function raises an error when the dump or parser is missing, parsing fails,
-or no matching tensors are produced.
+Replace the example path with the actual dump file. TileLang supplies no
+separate file-discovery or parsing wrapper. The original `.custom.<timestamp>`
+file is a CANN container, not a raw tensor: do not read it with `np.fromfile`.
+The tool generates one `.bin` or `.npy` file per tensor, depending on its version.
+Use a separate output directory to keep results from different faults distinct.
 
-Both raw `.bin` and `.npy` outputs are supported; CANN 9.2 produces `.npy` files.
-Each result contains `data` (a NumPy array), `type`, `index`, `dtype` (the dtype
-in the filename), and `file` (the parsed file path). Raw data is flat and may be
-reshaped by the caller. NumPy files preserve their stored shape and dtype.
-Raw float16/32/64, signed and unsigned 8/16/32/64-bit integers, bool, and bfloat16
-are supported. Bfloat16 uses `ml-dtypes`. Unsupported raw types, including
-packed sub-byte formats, raise `ValueError` instead of being decoded as float32.
+For a parsed float32 tensor, for example:
 
-Every parse creates a fresh subdirectory under `output_dir`, defaulting to
-`<dump_path>/parsed`. Parsed files are retained, and existing files are never
-deleted. To read a raw file directly, use
-`read_msaicerr_bin(file_path, dtype, shape=None, header_size=0)` from the same
-module.
+```python
+import numpy as np
+
+# Use the actual per-tensor filename produced by msaicerr.py.
+data = np.load("tensor.npy", allow_pickle=False)
+# Alternatively, for a raw float32 .bin (no dtype or shape header):
+data = np.fromfile("tensor.bin", dtype="<f4")
+```
+
+Use `.npy` for convenient numerical analysis with its stored dtype and shape;
+use `.bin` for byte comparisons, replay tools or readers that require raw data.
+Read `.bin` using the dtype and byte order of that tensor, not an assumed
+float32 type. For a raw fallback tensor, read `uint8` and reinterpret its bits
+using the original dtype; numerical conversion would change the data.
+The dump describes flat storage, so restore original dimensions using known
+input shapes. Opaque bfloat16 NumPy arrays may require an explicit
+`ml_dtypes.bfloat16` view to recover their numerical interpretation.
 
 Hardware exceptions can leave the device context unusable. Run intentional
-fault-injection tests in a separate process; ordinary parser tests require no
-NPU or CANN installation.
+fault-injection tests in a separate process.
 
 A real fault regression is available as an explicit opt-in:
 
@@ -111,8 +133,10 @@ TILELANG_TEST_ASCEND_HW_EXCEPTION=1 python -m pytest \
   testing/ascend/runtime/test_exception_dump_hardware.py -q -s
 ```
 
-The test uses TVM-FFI in a child process, checks one normal execution, then
-intentionally passes a NULL output pointer. The parent parses the custom dump
+The test covers Vector, Cube and Mix kernels, each with two dynamic fault
+lengths. Each TVM-FFI child reuses one compiled kernel for normal lengths 1 and 3,
+then intentionally passes a NULL output pointer at length 2 or 5. The parent
+parses the custom dump
 written by the production callback and compares both input tensors against
 copies saved before the fault, including exact bytes and SHA-256. Kernel source,
 exception logs, original dump, parsed arrays and `report.json` remain under the

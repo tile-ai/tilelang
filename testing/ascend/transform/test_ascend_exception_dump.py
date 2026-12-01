@@ -28,8 +28,9 @@ def test_exception_dump_is_opt_in():
     assert "ExceptionDumpInfo" not in ordinary.kernel_source
     with tvm.transform.PassContext(config={"tl.ascend_exception_dump": True}):
         instrumented = tilelang.lower(dynamic_copy, target="ascend")
-    assert instrumented.kernel_source.count("#include <tl_templates/ascend/exception_dump.h>") == 1
-    assert "tl::ascend::ExceptionDumpInfo __tl_exception_dump_info" in instrumented.kernel_source
+    assert "ExceptionDumpInfo" not in instrumented.kernel_source
+    assert "__tl_exception_dump_info" not in instrumented.kernel_source
+    assert "exception_dump.h" not in instrumented.kernel_source
     assert "uint64_t __tl_dump_numel_0" in instrumented.kernel_source
     assert "uint64_t __tl_dump_numel_1" in instrumented.kernel_source
 
@@ -62,6 +63,16 @@ def test_exception_dump_accepts_explicit_dense_strides():
     assert len(mod["copy_kernel"].attrs[EXCEPTION_DUMP_ATTR]) == 1
 
 
+@pytest.mark.parametrize("dtype", ["float8_e4m3fn", "float8_e5m2", "float8_e8m0fnu"])
+def test_exception_dump_preserves_unmapped_scalar_storage_as_uint8(dtype):
+    mod = annotate_exception_dump(_split_module(dtype=dtype))
+    assert [list(map(int, entry)) for entry in mod["copy_kernel"].attrs[EXCEPTION_DUMP_ATTR]] == [[0, 2, 4, 8]]
+    call = mod["main"].body.value
+    n = mod["main"].params[-1]
+    size = tirx.stmt_functor.substitute(call.args[-1], {n: tirx.const(7, "int32")})
+    assert int(tvm.arith.Analyzer().simplify(size)) == 56
+
+
 @pytest.mark.parametrize("offset", [1, tirx.Var("offset", "int32")])
 def test_exception_dump_rejects_nonzero_or_unknown_offsets(offset):
     with pytest.raises(ValueError, match="zero tensor element offset"):
@@ -78,6 +89,7 @@ def test_exception_dump_empty_tensor_list_still_has_marker():
     "kwargs, message",
     [
         ({"dtype": "float4_e2m1fn"}, "does not support tensor dtype"),
+        ({"dtype": "float16x4"}, "storage byte size is unknown"),
         ({"strides": (16, 1)}, "requires contiguous"),
         ({"tensor_count": 17}, "at most 16"),
     ],
@@ -111,8 +123,8 @@ def test_exception_dump_rejects_incompatible_kernel_metadata(attribute, value, m
 
 @pytest.mark.parametrize("target", ["pto", {"kind": "ascend", "keys": ["pto", "ascend"]}])
 def test_exception_dump_rejects_pto_backend(target):
-    # Until PTODSL has a by-value aggregate ABI, fail before emitting a kernel
-    # whose launch metadata cannot follow the shared Ascend record format.
+    # PTO dumping is outside the supported backend scope. Reject the request
+    # before its ordinary launch or cache path can enable this feature.
     with (
         tvm.transform.PassContext(config={"tl.ascend_exception_dump": True}),
         pytest.raises(ValueError, match="only the Ascend backend"),
@@ -158,7 +170,7 @@ def test_direct_lower_rejects_cython_exception_dump():
 
 @pytest.mark.parametrize("builder", ["target.build.tilelang_pto", "target.build.tilelang_pto_without_compile"])
 def test_pto_codegen_rejects_exception_dump_metadata(builder):
-    """Shared FunctionInfo must not add a record absent from the PTO entry ABI."""
+    """Raw PTO IR must not bypass the exception-dump backend restriction."""
     import tvm_ffi
 
     x = tirx.Var("x", tvm.ir.PointerType(tvm.ir.PrimType("float32"), "global"))

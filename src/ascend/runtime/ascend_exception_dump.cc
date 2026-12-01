@@ -11,13 +11,12 @@
 #include <cstring>
 #include <limits>
 #include <mutex>
+#include <sstream>
 #include <stdexcept>
 #include <string>
 #include <vector>
 
-#if !TILELANG_ASCEND_USE_STUBS
 #include <dlfcn.h>
-#endif
 
 namespace tvm {
 namespace ascend {
@@ -38,28 +37,60 @@ constexpr int32_t kAclFormatND = 2;
 // case a broken runtime returns corrupt argument metadata.
 constexpr size_t kMaxExceptionArgsBytes = 16 * 1024 * 1024;
 
-const tl::ascendcl::AscendCLAPI *GetExceptionDumpAPI() {
-#if TILELANG_ASCEND_USE_STUBS
-  return tl::ascendcl::AscendCLAPI::get_or_null();
-#else
-  // Direct-link builds must remain usable with older CANN when dumping is off.
-  // Resolve these optional APIs lazily instead of adding new DT_NEEDED symbols.
-  // libascendcl is already linked for ordinary launches; its dependency
-  // libascend_dump provides acldumpSaveExceptionInfo.
+// ABI of acldumpTensorInfo from CANN 9.2+ acl/acl_dump.h. Keep the enums as
+// int32_t and the fixed-size shape arrays intact; no SDK headers are needed.
+struct DumpTensorInfo {
+  int32_t type;
+  size_t tensor_size;
+  int32_t format;
+  int32_t data_type;
+  int64_t *tensor_addr;
+  int32_t addr_type;
+  int32_t placement;
+  uint32_t args_offset;
+  uint32_t shape_num;
+  uint32_t origin_shape_num;
+  uint64_t shape[25];
+  uint64_t origin_shape[25];
+};
+static_assert(sizeof(DumpTensorInfo) == 456, "CANN dump tensor ABI");
+static_assert(offsetof(DumpTensorInfo, shape) == 56, "CANN dump shape ABI");
+
+// These APIs are optional for ordinary Ascend launches. Keep their CANN ABI
+// and lazy resolution local to exception dumping, including direct-link builds.
+struct ExceptionDumpAPI {
+  int32_t (*register_callback)(void (*)(void *));
+  int32_t (*get_args)(const void *, void **, uint32_t *);
+  int32_t (*memcpy)(void *, size_t, const void *, size_t, int32_t);
+  int32_t (*save)(const char *, const char *, const DumpTensorInfo *, size_t);
+};
+
+const ExceptionDumpAPI *GetExceptionDumpAPI() {
   static const auto api = []() {
-    tl::ascendcl::AscendCLAPI result{};
-#define LOOKUP_EXCEPTION_API(symbol)                                           \
-  result.symbol##_ = reinterpret_cast<decltype(result.symbol##_)>(             \
-      dlsym(RTLD_DEFAULT, #symbol))
-    LOOKUP_EXCEPTION_API(aclrtExceptionInfoCallbackRegister);
-    LOOKUP_EXCEPTION_API(aclrtGetArgsFromExceptionInfo);
-    LOOKUP_EXCEPTION_API(aclrtMemcpy);
-    LOOKUP_EXCEPTION_API(acldumpSaveExceptionInfo);
-#undef LOOKUP_EXCEPTION_API
+    ExceptionDumpAPI result{};
+#if TILELANG_ASCEND_USE_STUBS
+    // Use the stub's actual library handle: torch_npu may have loaded CANN
+    // locally, where RTLD_DEFAULT cannot see its symbols.
+    void *handle = tl::ascendcl::AscendCLAPI::get_handle();
+    if (handle == nullptr)
+      return result;
+#else
+    // libascendcl is already linked for ordinary launches. Its dependency
+    // libascend_dump supplies acldumpSaveExceptionInfo.
+    void *handle = RTLD_DEFAULT;
+#endif
+    result.register_callback =
+        reinterpret_cast<decltype(result.register_callback)>(
+            dlsym(handle, "aclrtExceptionInfoCallbackRegister"));
+    result.get_args = reinterpret_cast<decltype(result.get_args)>(
+        dlsym(handle, "aclrtGetArgsFromExceptionInfo"));
+    result.memcpy =
+        reinterpret_cast<decltype(result.memcpy)>(dlsym(handle, "aclrtMemcpy"));
+    result.save = reinterpret_cast<decltype(result.save)>(
+        dlsym(handle, "acldumpSaveExceptionInfo"));
     return result;
   }();
   return &api;
-#endif
 }
 
 void ExceptionDumpCallback(void *exception_info) noexcept {
@@ -70,8 +101,8 @@ void ExceptionDumpCallback(void *exception_info) noexcept {
     void *device_args = nullptr;
     uint32_t args_size = 0;
     const auto *api = GetExceptionDumpAPI();
-    const int32_t result = api->aclrtGetArgsFromExceptionInfo_(
-        exception_info, &device_args, &args_size);
+    const int32_t result =
+        api->get_args(exception_info, &device_args, &args_size);
     if (result != 0 || device_args == nullptr ||
         args_size < sizeof(ExceptionDumpInfo) ||
         args_size > kMaxExceptionArgsBytes) {
@@ -80,8 +111,8 @@ void ExceptionDumpCallback(void *exception_info) noexcept {
     std::vector<uint8_t> host_args(args_size);
     // CANN supplies device memory, not a host argument-array pointer. Copy it
     // first; the decoder only reads this bounded host-owned snapshot.
-    if (api->aclrtMemcpy_(host_args.data(), host_args.size(), device_args,
-                          args_size, kAclMemcpyDeviceToHost) != 0) {
+    if (api->memcpy(host_args.data(), host_args.size(), device_args, args_size,
+                    kAclMemcpyDeviceToHost) != 0) {
       std::fprintf(stderr,
                    "TileLang: failed to copy AI Core exception arguments\n");
       return;
@@ -101,6 +132,94 @@ void ExceptionDumpCallback(void *exception_info) noexcept {
 }
 
 } // namespace
+
+ExceptionDumpPlan MakeExceptionDumpPlan(
+    const std::vector<DLDataType> &arg_types, const std::string &function_name,
+    const std::vector<std::string> &extra_tags, size_t *buffer_size) {
+  ExceptionDumpPlan plan;
+  if (extra_tags.empty())
+    return plan;
+  if (extra_tags[0] != "tl.ascend_exception_dump.v1") {
+    throw std::runtime_error(
+        "Ascend runtime does not support extra kernel argument tag " +
+        extra_tags[0]);
+  }
+  if (extra_tags.size() - 1 > kMaxExceptionDumpTensors) {
+    throw std::runtime_error("Ascend exception dump supports at most " +
+                             std::to_string(kMaxExceptionDumpTensors) +
+                             " tensors");
+  }
+  if (function_name.size() >= sizeof(ExceptionDumpInfo::kernel_name)) {
+    throw std::runtime_error("Ascend exception dump kernel name is too long: " +
+                             function_name);
+  }
+  for (size_t i = 1; i < extra_tags.size(); ++i) {
+    std::istringstream fields(extra_tags[i]);
+    ExceptionDumpPlan::Tensor tensor{};
+    char sep1 = 0, sep2 = 0, sep3 = 0;
+    fields >> tensor.pointer_index >> sep1 >> tensor.elements_index >> sep2 >>
+        tensor.dtype >> sep3 >> tensor.element_bits;
+    const auto bytes = ::tl::ascend::ExceptionDumpElementBytes(tensor.dtype);
+    if (fields.fail() || fields.peek() != EOF || sep1 != ':' || sep2 != ':' ||
+        sep3 != ':' || tensor.pointer_index >= arg_types.size() ||
+        tensor.elements_index >= arg_types.size() || bytes == 0 ||
+        tensor.element_bits != bytes * 8) {
+      throw std::runtime_error(
+          "Invalid Ascend exception dump tensor metadata: " + extra_tags[i]);
+    }
+    const auto pointer = arg_types[tensor.pointer_index];
+    const auto elements = arg_types[tensor.elements_index];
+    if (pointer.code != kDLOpaqueHandle || pointer.lanes != 1 ||
+        elements.code != kDLUInt || elements.bits != 64 ||
+        elements.lanes != 1) {
+      throw std::runtime_error(
+          "Ascend exception dump expects a pointer and a uint64 element count");
+    }
+    plan.tensors.push_back(tensor);
+  }
+  // The ordinary layout already includes uint64 lengths and is 8-byte aligned.
+  // CANN's HostArgs path copies the supplied byte count. Append the record
+  // after the formal arguments; no extra kernel parameter or host pointer is
+  // needed. Preserve the v1 layout for existing serialized modules.
+  plan.enabled = true;
+  plan.kernel_name = function_name;
+  plan.offset = *buffer_size;
+  *buffer_size += sizeof(ExceptionDumpInfo);
+  return plan;
+}
+
+void PackExceptionDumpInfo(const ExceptionDumpPlan &plan,
+                           const TVMFFIAny *raw_args, uint8_t *destination) {
+  using ::tl::ascend::ExceptionDumpInfo;
+  // Capture addresses and lengths for this launch, not for the function's first
+  // invocation: dynamic shapes and input allocations can change on every call.
+  ExceptionDumpInfo info{};
+  info.magic = ::tl::ascend::kExceptionDumpMagic;
+  info.version = ::tl::ascend::kExceptionDumpVersion;
+  info.count = static_cast<uint32_t>(plan.tensors.size());
+  std::memcpy(info.kernel_name, plan.kernel_name.c_str(),
+              plan.kernel_name.size() + 1);
+  for (size_t i = 0; i < plan.tensors.size(); ++i) {
+    const auto &metadata = plan.tensors[i];
+    const uint64_t elements =
+        static_cast<uint64_t>(raw_args[metadata.elements_index].v_int64);
+    const uint64_t element_bytes = metadata.element_bits / 8;
+    if (elements > std::numeric_limits<uint64_t>::max() / element_bytes) {
+      throw std::runtime_error(
+          "Ascend exception dump tensor byte size overflows for " +
+          plan.kernel_name);
+    }
+    auto &tensor = info.tensors[i];
+    tensor.address =
+        reinterpret_cast<uintptr_t>(raw_args[metadata.pointer_index].v_ptr);
+    tensor.elements = elements;
+    tensor.size = elements * element_bytes;
+    tensor.dtype = metadata.dtype;
+  }
+  // Copy the complete inline record; retaining a pointer to this stack object
+  // would not survive the asynchronous launch and exception-reporting delay.
+  std::memcpy(destination, &info, sizeof(info));
+}
 
 bool FindExceptionDumpInfo(const void *args, size_t size,
                            ExceptionDumpInfo *info) noexcept {
@@ -159,8 +278,7 @@ int32_t DumpExceptionHostArgs(const void *args, size_t size) noexcept {
     if (!FindExceptionDumpInfo(args, size, &info)) {
       return -1;
     }
-    std::array<tl::ascendcl::DumpTensorInfo, kMaxExceptionDumpTensors>
-        tensors{};
+    std::array<DumpTensorInfo, kMaxExceptionDumpTensors> tensors{};
     size_t count = 0;
     for (uint32_t i = 0; i < info.count; ++i) {
       const auto &source = info.tensors[i];
@@ -190,11 +308,10 @@ int32_t DumpExceptionHostArgs(const void *args, size_t size) noexcept {
       return -2;
     }
     const auto *api = GetExceptionDumpAPI();
-    if (api->acldumpSaveExceptionInfo_ == nullptr) {
+    if (api->save == nullptr) {
       return -3;
     }
-    return api->acldumpSaveExceptionInfo_(info.kernel_name, "tilelang",
-                                          tensors.data(), count);
+    return api->save(info.kernel_name, "tilelang", tensors.data(), count);
   } catch (...) {
     return -3;
   }
@@ -206,18 +323,15 @@ void EnsureExceptionDumpCallback() {
   // permanently mark the callback as installed or allow an unprotected launch.
   std::call_once(registered, []() {
     const auto *api = GetExceptionDumpAPI();
-    if (api->aclrtExceptionInfoCallbackRegister_ == nullptr ||
-        api->aclrtGetArgsFromExceptionInfo_ == nullptr ||
-        api->aclrtMemcpy_ == nullptr ||
-        api->acldumpSaveExceptionInfo_ == nullptr) {
+    if (api->register_callback == nullptr || api->get_args == nullptr ||
+        api->memcpy == nullptr || api->save == nullptr) {
       throw std::runtime_error(
           "tl.ascend_exception_dump requires CANN 9.2+ with "
           "aclrtExceptionInfoCallbackRegister, aclrtGetArgsFromExceptionInfo, "
           "aclrtMemcpy and acldumpSaveExceptionInfo; source CANN's set_env.sh "
           "before starting Python");
     }
-    const int32_t result =
-        api->aclrtExceptionInfoCallbackRegister_(ExceptionDumpCallback);
+    const int32_t result = api->register_callback(ExceptionDumpCallback);
     if (result != 0) {
       throw std::runtime_error(
           "aclrtExceptionInfoCallbackRegister failed with ACL error " +

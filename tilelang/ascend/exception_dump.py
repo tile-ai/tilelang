@@ -9,10 +9,11 @@ EXCEPTION_DUMP_TAG = "tl.ascend_exception_dump.v1"
 MAX_DUMP_TENSORS = 16
 # Each attribute entry is [pointer_arg_index, numel_arg_index, acl_dtype, bits].
 # Indices refer to the split device signature, whose order can differ from the
-# user function. The final by-value ExceptionDumpInfo is added by codegen later.
+# user function. The runtime appends the record as opaque trailing bytes;
+# kernel codegen only prints the ordinary parameters, including these lengths.
 
-# Values from aclDataType. Unsupported formats fail while compiling instead of
-# emitting a dump with a misleading dtype or an incorrect allocation size.
+# Values from aclDataType. Other byte-addressable scalar types use ACL_UINT8
+# and a byte count, preserving their storage without inventing a CANN dtype.
 _ACL_DTYPES = {
     "float32": 0,
     "float16": 1,
@@ -67,8 +68,13 @@ def annotate_exception_dump(mod: IRModule) -> IRModule:
                 if buffer is None:
                     continue
                 dtype = str(buffer.dtype)
-                if dtype not in _ACL_DTYPES:
-                    raise ValueError(f"Ascend exception dump does not support tensor dtype {dtype}")
+                storage_dtype = DataType(dtype)
+                acl_dtype = _ACL_DTYPES.get(dtype)
+                raw_bytes = acl_dtype is None
+                if raw_bytes and (storage_dtype.lanes != 1 or storage_dtype.bits == 0 or storage_dtype.bits % 8):
+                    # Packed/scalable/vector storage needs a proven physical
+                    # layout; rounding logical bits can overread an allocation.
+                    raise ValueError(f"Ascend exception dump does not support tensor dtype {dtype}: storage byte size is unknown")
                 # Canonical lowering may materialize dense strides explicitly.
                 # Only reject layouts with holes or an unknown starting offset.
                 if buffer.strides:
@@ -84,9 +90,11 @@ def annotate_exception_dump(mod: IRModule) -> IRModule:
                     # Widen each factor before multiplying; casting only the
                     # product would preserve an earlier int32 overflow.
                     elements = elements * tirx.Cast("uint64", dimension)
+                if raw_bytes:
+                    elements = elements * (storage_dtype.bits // 8)
                 elements = analyzer.simplify(elements)
-                bits = 8 if dtype == "bool" else DataType(dtype).bits
-                metadata.append((pointer_index, len(callee.params) + len(lengths), _ACL_DTYPES[dtype], bits))
+                bits = 8 if raw_bytes or dtype == "bool" else storage_dtype.bits
+                metadata.append((pointer_index, len(callee.params) + len(lengths), 4 if raw_bytes else acl_dtype, bits))
                 lengths.append(elements)
             if len(metadata) > MAX_DUMP_TENSORS:
                 raise ValueError(f"Ascend exception dump supports at most {MAX_DUMP_TENSORS} tensors per kernel")

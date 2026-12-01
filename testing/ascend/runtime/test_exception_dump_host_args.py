@@ -141,7 +141,9 @@ assert struct.unpack_from("<Q", ordinary_bytes, 32)[0] == y.value
 
 module = make_module(True)
 launch = module["packing_kernel"]
-assert "ExceptionDumpInfo" in module.inspect_source("asc")
+# The real native packer appends 656 bytes even though codegen adds no formal.
+assert "ExceptionDumpInfo" not in module.inspect_source("asc")
+assert "__tl_exception_dump_info" not in module.inspect_source("asc")
 assert acl.test_registrations() == 0  # Build and function lookup are side-effect-free.
 
 # Arity checks must precede raw argument reads and callback registration.
@@ -202,6 +204,13 @@ assert bytes_captured() == expected
 assert len(expected) == 56 + 656
 assert struct.unpack_from("<QQQii", expected, 56 + 144) == (x.value, 62, 31, 1, 0)
 assert struct.unpack_from("<QQQii", expected, 56 + 176) == (y.value, 76, 19, 0, 0)
+# A restored module must rebuild metadata for every launch, including lengths
+# that differ from both the pre-export and first post-import invocations.
+restored_launch(*ordinary_args, 5, 3, *launch_args)
+updated = bytes_captured()
+assert struct.unpack_from("<QQ", updated, 40) == (5, 3)
+assert struct.unpack_from("<QQQii", updated, 56 + 144) == (x.value, 10, 5, 1, 0)
+assert struct.unpack_from("<QQQii", updated, 56 + 176) == (y.value, 12, 3, 0, 0)
 assert acl.test_blocks() == 6
 assert acl.test_ubuf() == 128
 assert acl.test_registrations() == 2

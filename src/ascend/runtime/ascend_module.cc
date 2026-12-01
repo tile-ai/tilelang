@@ -11,7 +11,6 @@
  */
 #include "ascend/stubs/ascendcl.h"
 #include "ascend_exception_dump.h"
-#include "tl_templates/ascend/exception_dump.h"
 
 #include <tvm/ffi/extra/c_env_api.h>
 #include <tvm/ffi/extra/module.h>
@@ -25,10 +24,8 @@
 #include <atomic>
 #include <cstdint>
 #include <cstring>
-#include <limits>
 #include <memory>
 #include <mutex>
-#include <sstream>
 #include <string>
 #include <unordered_map>
 #include <utility>
@@ -88,16 +85,7 @@ struct AclArgPackPlan {
   std::vector<AclArgLayout> args;
   size_t buffer_size{0};
   size_t expected_arity{0};
-  struct DumpTensor {
-    size_t pointer_index;
-    size_t elements_index;
-    int32_t dtype;
-    uint32_t element_bits;
-  };
-  std::vector<DumpTensor> dump_tensors;
-  size_t dump_offset{0};
-  bool exception_dump{false};
-  std::string kernel_name;
+  ExceptionDumpPlan exception_dump;
 };
 
 AclArgKind GetAclArgKind(DLDataType dtype, size_t index,
@@ -221,56 +209,6 @@ size_t GetAclArgAlignment(AclArgKind kind) {
   return std::max(alignment, kAclArgMinAlignment);
 }
 
-// Extend the ordinary argument layout with the optional exception-dump record.
-void AddExceptionDumpToArgPackPlan(AclArgPackPlan &plan,
-                                   const std::string &function_name,
-                                   const ffi::Array<ffi::String> &extra_tags) {
-  if (extra_tags.empty()) {
-    return;
-  }
-  TVM_FFI_CHECK(extra_tags[0] == "tl.ascend_exception_dump.v1", RuntimeError)
-      << "Ascend runtime does not support extra kernel argument tag "
-      << extra_tags[0];
-  using ::tl::ascend::ExceptionDumpInfo;
-  TVM_FFI_CHECK(extra_tags.size() - 1 <= ::tl::ascend::kMaxExceptionDumpTensors,
-                RuntimeError)
-      << "Ascend exception dump supports at most "
-      << ::tl::ascend::kMaxExceptionDumpTensors << " tensors";
-  TVM_FFI_CHECK(function_name.size() < sizeof(ExceptionDumpInfo::kernel_name),
-                RuntimeError)
-      << "Ascend exception dump kernel name is too long: " << function_name;
-  plan.exception_dump = true;
-  plan.kernel_name = function_name;
-  // Ordinary arguments already include the hidden uint64 element counts.
-  // Append the shared struct on an 8-byte boundary, matching the generated
-  // device signature. Grid/UB launch values never enter this byte buffer.
-  plan.dump_offset = plan.buffer_size;
-  plan.buffer_size += sizeof(ExceptionDumpInfo);
-  for (size_t i = 1; i < extra_tags.size(); ++i) {
-    std::istringstream fields(static_cast<std::string>(extra_tags[i]));
-    AclArgPackPlan::DumpTensor tensor{};
-    char sep1 = 0, sep2 = 0, sep3 = 0;
-    fields >> tensor.pointer_index >> sep1 >> tensor.elements_index >> sep2 >>
-        tensor.dtype >> sep3 >> tensor.element_bits;
-    TVM_FFI_CHECK(
-        !fields.fail() && fields.peek() == EOF && sep1 == ':' && sep2 == ':' &&
-            sep3 == ':' && tensor.pointer_index < plan.args.size() &&
-            tensor.elements_index < plan.args.size() &&
-            ::tl::ascend::ExceptionDumpElementBytes(tensor.dtype) != 0 &&
-            tensor.element_bits ==
-                ::tl::ascend::ExceptionDumpElementBytes(tensor.dtype) * 8,
-        RuntimeError)
-        << "Invalid Ascend exception dump tensor metadata: " << extra_tags[i];
-    TVM_FFI_CHECK(plan.args[tensor.pointer_index].kind == AclArgKind::kHandle &&
-                      plan.args[tensor.elements_index].kind ==
-                          AclArgKind::kUInt64,
-                  RuntimeError)
-        << "Ascend exception dump expects a pointer and a uint64 element "
-           "count";
-    plan.dump_tensors.push_back(tensor);
-  }
-}
-
 AclArgPackPlan MakeAclArgPackPlan(const ffi::Array<DLDataType> &arg_types,
                                   const std::string &function_name,
                                   const ffi::Array<ffi::String> &extra_tags,
@@ -286,41 +224,12 @@ AclArgPackPlan MakeAclArgPackPlan(const ffi::Array<DLDataType> &arg_types,
     offset += GetAclArgSize(kind);
   }
   plan.buffer_size = AlignUp(offset, kAclArgBufferAlignment);
-  AddExceptionDumpToArgPackPlan(plan, function_name, extra_tags);
-  return plan;
-}
-
-void PackExceptionDumpInfo(const AclArgPackPlan &plan,
-                           const TVMFFIAny *raw_args, uint8_t *destination) {
-  using ::tl::ascend::ExceptionDumpInfo;
-  // Capture addresses and lengths for this launch, not for the function's first
-  // invocation: dynamic shapes and input allocations can change on every call.
-  ExceptionDumpInfo info{};
-  info.magic = ::tl::ascend::kExceptionDumpMagic;
-  info.version = ::tl::ascend::kExceptionDumpVersion;
-  info.count = static_cast<uint32_t>(plan.dump_tensors.size());
-  std::memcpy(info.kernel_name, plan.kernel_name.c_str(),
-              plan.kernel_name.size() + 1);
-  for (size_t i = 0; i < plan.dump_tensors.size(); ++i) {
-    const auto &metadata = plan.dump_tensors[i];
-    const uint64_t elements =
-        static_cast<uint64_t>(raw_args[metadata.elements_index].v_int64);
-    const uint64_t element_bytes = metadata.element_bits / 8;
-    TVM_FFI_CHECK(elements <=
-                      std::numeric_limits<uint64_t>::max() / element_bytes,
-                  RuntimeError)
-        << "Ascend exception dump tensor byte size overflows for "
-        << plan.kernel_name;
-    auto &tensor = info.tensors[i];
-    tensor.address =
-        reinterpret_cast<uintptr_t>(raw_args[metadata.pointer_index].v_ptr);
-    tensor.elements = elements;
-    tensor.size = elements * element_bytes;
-    tensor.dtype = metadata.dtype;
+  if (!extra_tags.empty()) {
+    plan.exception_dump = MakeExceptionDumpPlan(
+        {arg_types.begin(), arg_types.end()}, function_name,
+        {extra_tags.begin(), extra_tags.end()}, &plan.buffer_size);
   }
-  // Copy the complete inline record; retaining a pointer to this stack object
-  // would not survive the asynchronous launch and exception-reporting delay.
-  std::memcpy(destination, &info, sizeof(info));
+  return plan;
 }
 
 template <typename T, typename U>
@@ -397,9 +306,10 @@ ffi::Function PackFuncAclHostArgs_(F function, AclArgPackPlan plan) {
       const AclArgLayout &layout = plan.args[i];
       PackAclArg(raw_args[i], layout.kind, buffer.data() + layout.offset);
     }
-    if (plan.exception_dump) {
+    if (plan.exception_dump.enabled) {
       EnsureExceptionDumpCallback();
-      PackExceptionDumpInfo(plan, raw_args, buffer.data() + plan.dump_offset);
+      PackExceptionDumpInfo(plan.exception_dump, raw_args,
+                            buffer.data() + plan.exception_dump.offset);
     }
     function(args, return_value, buffer.data(), plan.buffer_size);
   };

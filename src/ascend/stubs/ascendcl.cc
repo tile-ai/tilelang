@@ -77,10 +77,11 @@ void *TryLoadLibAscendCL() {
   void *sym = dlsym(RTLD_DEFAULT, "aclrtGetDevice");
   if (sym != nullptr && sym != reinterpret_cast<void *>(&aclrtGetDevice)) {
     // RTLD_DEFAULT is nullptr on glibc, whereas get_handle() uses nullptr for
-    // an unavailable runtime. Acquire a real handle to the symbol's DSO.
+    // an unavailable runtime. Acquire a real handle to the existing DSO only;
+    // RTLD_NOLOAD prevents loading or initializing another library here.
     Dl_info origin{};
     if (dladdr(sym, &origin) != 0 && origin.dli_fname != nullptr) {
-      void *handle = dlopen(origin.dli_fname, RTLD_LAZY | RTLD_LOCAL);
+      void *handle = dlopen(origin.dli_fname, RTLD_LAZY | RTLD_LOCAL | RTLD_NOLOAD);
       if (handle != nullptr) {
         return handle;
       }
@@ -138,17 +139,6 @@ AscendCLAPI CreateAscendCLAPI() {
   api.aclrtGetLogicDevIdByUserDevId_ =
       GetSymbol<decltype(api.aclrtGetLogicDevIdByUserDevId_)>(
           handle, "aclrtGetLogicDevIdByUserDevId");
-  api.aclrtExceptionInfoCallbackRegister_ =
-      GetSymbol<decltype(api.aclrtExceptionInfoCallbackRegister_)>(
-          handle, "aclrtExceptionInfoCallbackRegister");
-  api.aclrtGetArgsFromExceptionInfo_ =
-      GetSymbol<decltype(api.aclrtGetArgsFromExceptionInfo_)>(
-          handle, "aclrtGetArgsFromExceptionInfo");
-  api.aclrtMemcpy_ =
-      GetSymbol<decltype(api.aclrtMemcpy_)>(handle, "aclrtMemcpy");
-  api.acldumpSaveExceptionInfo_ =
-      GetSymbol<decltype(api.acldumpSaveExceptionInfo_)>(
-          handle, "acldumpSaveExceptionInfo");
   return api;
 }
 

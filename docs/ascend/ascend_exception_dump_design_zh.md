@@ -13,7 +13,7 @@
 访问范围是否正确，以及输出执行到了什么状态。
 
 AI Core Exception Dump 在设备异常触发后，利用 CANN 异步回调获取故障任务的参数，
-把其中可读取的 tensor buffer 保存到文件，再通过 Python 工具恢复为 NumPy 数组。
+把其中可读取的 tensor buffer 保存到文件，再通过 CANN 官方工具解析，并按实际类型读取为 NumPy 数组。
 开发者可以据此核对输入、分析部分输出，并结合 kernel 源码定位问题。
 
 ### 1.2 核心能力
@@ -24,7 +24,7 @@ AI Core Exception Dump 在设备异常触发后，利用 CANN 异步回调获取
 - **按 kernel 查找**：自定义 dump 以设备 kernel 名称为前缀，并带有时间戳，
   便于在多 kernel 或重复执行场景中查找对应记录。
 - **编译配置控制**：通过 `"tl.ascend_exception_dump"` 字符串配置显式开启，默认保留原有启动 ABI。
-- **端到端解析**：封装 dump 文件查找、CANN `msaicerr` 调用和 `.bin` / `.npy` 数据读取。
+- **官方工具解析**：使用 CANN `msaicerr.py` 解析原始文件，再读取单 tensor 的 `.bin` / `.npy` 数据。
 
 特性保存的是异常发生后仍可读取的 buffer 内容，并非 kernel 入口时的快照。
 原地写入、部分执行或故障引起的内存变化可能已经改变输入和输出。
@@ -93,11 +93,11 @@ AI Core Exception Dump 在设备异常触发后，利用 CANN 异步回调获取
                    msaicerr.py 解析 → per-tensor .bin / .npy 文件
                                           │
                                           ▼
-                 parse_exception_dump() → tensor 列表（NumPy 数组）
+                 NumPy 按存储类型读取 → tensor 数据
 ```
 
-设备侧不需要主动执行 dump 指令。设备代码只增加参数声明，
-元数据的构建、回调注册和文件保存均由主机侧完成。
+设备侧不需要主动执行 dump 指令，也不声明 dump 记录参数或包含专用头文件。
+仅隐藏元素数保留为普通设备参数；记录的构建、回调注册和文件保存均由主机侧完成。
 
 ### 2.2 CANN 异常回调机制
 
@@ -112,17 +112,21 @@ AI Core Exception Dump 在设备异常触发后，利用 CANN 异步回调获取
 ### 2.3 启动参数中的元数据与 MAGIC 定位
 
 异常参数缓冲区含有指针和标量，但指针本身不能告诉回调 buffer 的大小与数据类型。
-实现因此在编译时扩展设备函数签名，并在每次启动时追加一份按值传递的
-`ExceptionDumpInfo`，记录 MAGIC、版本、kernel 名称，以及各 buffer 的设备地址、
+实现因此在每次启动时，由 host runtime 在 CANN HostArgs 缓冲区末尾追加
+`ExceptionDumpInfo` 的完整字节，不在 kernel 签名中声明该记录。记录包含 MAGIC、
+版本、kernel 名称，以及各 buffer 的设备地址、
 字节数、展平元素数和 ACL dtype。
 
 对于动态 shape，编译阶段从 host buffer map 构建元素数表达式，
-通过隐藏的 `uint64` 参数传递实际大小。TVM-FFI 据此构造共享的主机/设备记录。
+通过隐藏的 `uint64` 参数传递实际大小。它们仍是普通 kernel 形参，
+TVM-FFI runtime 据此构造尾部记录；kernel codegen 只处理已有的普通 IR 参数。
 
 下图展示元数据在启动参数中的位置，以及回调识别记录后获得的信息：
 
 ```text
-kernel args buffer（从 Device 拷回 Host 后）
+kernel 形参：原始指针/标量、隐藏 numel（无 ExceptionDumpInfo）
+
+CANN HostArgs buffer（提交和异常后拷回的完整字节）
 低地址 ───────────────────────────────────────────────────────────→ 高地址
 +------------------+--------------------+----------+------------------------+
 | 原始指针/标量    | 隐藏 numel 参数    | 对齐填充 | ExceptionDumpInfo      |
@@ -134,7 +138,7 @@ kernel args buffer（从 Device 拷回 Host 后）
                                     校验版本、长度、数量与名称
                                                   │
                                                   ▼
-                            ExceptionDumpInfo（末尾按值嵌入的记录）
+                            ExceptionDumpInfo（末尾内嵌的字节记录）
                               ├─ magic
                               ├─ version / count / kernel_name
                               └─ tensors[i]
@@ -152,7 +156,12 @@ kernel args buffer（从 Device 拷回 Host 后）
 
 回调拷回参数后，按 8 字节步长搜索 MAGIC，再验证版本、记录长度、tensor 数量和名称。
 这样可以复用同一解码器处理不同 kernel 的参数布局，并忽略未携带有效记录的异常任务。
-共享 ABI 和具体参数传递方式分别见第 4～6 节。
+记录格式和具体参数传递方式分别见第 4～6 节。
+
+在 CANN 9.3.0 上独立验证了该行为：Vector、Cube、Mix 的 kernel 仅声明 7 个普通形参，
+其占用范围止于偏移 56；host 提交 712 字节（56 + 656），正常执行结果正确。
+真实异常后，`aclrtGetArgsFromExceptionInfo` 返回完整的 712 字节，
+与提交的参数逐字节一致，生产回调生成的 dump 可恢复正确输入。其他 CANN 版本尚未验证该尾部保留行为。
 
 ### 2.4 Dump 生成与数据恢复
 
@@ -339,24 +348,23 @@ from_npy = np.load("tensor.input.0.float32.npy", allow_pickle=False)
 
 CANN 9.3 的解析器会优先为能用 NumPy 表示的 dtype 生成 `.npy`，
 无法表示时保留 `.bin`；实际输出也取决于 CANN 工具版本和已安装的 dtype 扩展。
-TileLang 的 `parse_exception_dump` 同时处理这两类文件，并统一返回 `data` 数组，
-一般无需调用侧手动分支选择读取函数。
-对于 bfloat16，优先使用该封装完成 dtype 恢复；未支持的 raw dtype 会明确报错。
+调用侧按实际文件格式选择读取函数。对于 bfloat16 的不透明两字节数组，
+可用 `ml_dtypes.bfloat16` 做 view；对于 uint8 raw 兜底数据，需保留原始类型信息。
 
 例如，128 个 float32 元素的数据区占 512 字节；`.npy` 文件还包含 NumPy 文件头。
 当前 dump 元数据只记录展平元素数，因此 `.npy` 中的 shape 也对应展平后的维度，
 原始多维 shape 需要调用侧结合已知信息恢复。
 
-事后调用 `parse_exception_dump`，完成“查找对应 dump → 调用 `msaicerr.py` →
-读取每个 tensor 的 `.bin` 或 `.npy` → 返回 NumPy 数组”的流程。
+事后按设备、kernel 名称和时间戳选择 dump，调用官方 `msaicerr.py`，
+再按实际格式读取每个 tensor 的 `.bin` 或 `.npy` 为 NumPy 数组。
 恢复后的数组可与故障前保存的参考数据比对，也可按已知 shape 重排后进行数值分析。
 
 ### 2.5 配置开关与兼容性
 
 配置经 `pass_configs` 进入 TVM `PassContext`，由 Ascend pipeline 决定是否插桩，
-并由设备 codegen、host 启动路径和 runtime 配合传递元数据。
+由 host IR 插桩传递元素数，Ascend runtime 负责打包尾部记录；设备 codegen 无需感知 dump。
 
-默认关闭时，不添加隐藏元素数参数、共享结构体参数或生成代码中的专用头文件，
+默认关闭时，不添加隐藏元素数参数或尾部记录，
 也不因本特性注册回调。原有 kernel 启动 ABI 保持不变。
 开启后会增加参数传递和 host 侧元数据构建开销，并要求运行环境提供对应的 CANN API，
 因此配置需要在编译前确定；运行环境中的 dump 路径与场景应在 ACL 初始化前设置。
@@ -416,10 +424,11 @@ numel = product(uint64(shape[i]))
 插桩还验证连续布局、零元素偏移、dtype、tensor 数量和 kernel 名称长度。
 不满足支持条件时在编译阶段报错。
 
-## 4. 共享主机/设备 ABI
+## 4. 启动缓冲区尾部记录格式
 
-共享定义位于 `src/tl_templates/ascend/exception_dump.h`，仅依赖标准整数类型，
-不依赖 CANN SDK 头文件。
+记录与主机启动计划定义在 `src/ascend/runtime/ascend_exception_dump.h`，
+不依赖 CANN SDK 头文件。设备源码不包含该文件，也不声明记录形参。
+CANN 私有 dump 接口定义保留在 runtime 的 `.cc` 内。
 
 ### 4.1 单个 tensor 描述符
 
@@ -435,6 +444,8 @@ numel = product(uint64(shape[i]))
 
 `size` 和 `elements` 的语义必须区分。例如 128 个 float32 元素对应
 `size=512`、`elements=128`，不能把字节数写入 CANN shape。
+对于 raw 兜底，dtype 为 ACL_UINT8，`size` 与 `elements` 都是存储字节数；
+原始 dtype 和多维 shape 由调用侧另行保留。
 
 ### 4.2 完整记录
 
@@ -449,11 +460,13 @@ numel = product(uint64(shape[i]))
 | `tensors` | 144 | 512 | 16 个固定大小的 tensor 描述符 |
 
 结构体采用固定宽度字段，并用 `static_assert` 约束大小和关键偏移。
-两个启动路径均先清零结构体，再填写本次启动的数据。
+TVM-FFI 启动路径先清零结构体，再填写本次启动的数据。
 
-设备 codegen 在插桩后的签名末尾追加按值传递的 `ExceptionDumpInfo`。
+Ascend runtime 在普通参数打包完毕后，将 `ExceptionDumpInfo` 的完整内容
+拷入 HostArgs 缓冲区尾部，并把完整长度传给 `aclrtLaunchKernelWithHostArgs`。
+CANN 9.3.0 保留这段未声明为 kernel 形参的尾部数据，异常时一并返回。
 这里不能传主机描述符的指针：设备异常异步报告时，该主机栈对象可能已经失效，
-也不属于 CANN 返回的完整设备启动参数记录。
+其内容也不属于 CANN 返回的设备启动参数记录。
 
 ```text
 实际设备参数缓冲区：
@@ -488,9 +501,11 @@ TVM-FFI 调用侧的 grid extent、动态 UB 大小等启动配置是另一组�
 参数缺失或多余时立即报错，避免越界读取，也不会为错误调用注册回调或发起 kernel 启动。
 
 `AscendModuleNode::GetFunction` 按版本标记分离普通 launch tags 与 dump tags。
-普通 tags 交给 `LaunchParamConfig`；dump tags 用于建立 `AclArgPackPlan`。
+普通 tags 交给 `LaunchParamConfig`；dump tags 由 dump 模块中的
+`MakeExceptionDumpPlan` 校验并建立 `ExceptionDumpPlan`。
+通用 `AclArgPackPlan` 只保存该计划，并沿用原有参数打包与启动逻辑。
 
-打包计划验证字段格式、数量、参数索引和类型，并确定普通参数及结构体的偏移。
+打包计划验证字段格式、数量、参数索引和类型，并确定普通参数及尾部记录的偏移。
 普通参数遵循现有 ACL ABI：标量至少按 4 字节对齐，指针和 uint64 按 8 字节对齐，
 尾部结构体从 8 字节边界开始。
 
@@ -505,7 +520,8 @@ TVM-FFI 调用侧的 grid extent、动态 UB 大小等启动配置是另一组�
 ### 5.3 开销与生命周期
 
 若一个设备函数有 N 个被记录的 buffer，忽略对齐 padding 后，
-新增设备参数占 `8 * N + 656` 字节，分别来自隐藏元素数和完整记录。
+HostArgs 新增 `8 * N + 656` 字节，分别来自隐藏元素数和完整记录。
+其中只有 N 个隐藏元素数属于设备形参，656 字节记录不增加设备形参数量。
 每次 host 调用还需要构建 O(N) 的描述信息。
 TVM-FFI 的参数包因此会进入现有的大缓冲区动态分配分支；开启本特性有正常启动开销。
 正常执行期间不为本特性复制 tensor 的数据内容，实际参数拷回和 tensor 文件保存发生在异常路径。
@@ -531,11 +547,13 @@ host 分支、循环及表达式计算均由社区仓现有的 TVM host 编译�
 磁盘缓存沿用既有 TVM-FFI 模块导出、加载和 FunctionInfo 序列化流程。
 加载后，Ascend runtime 从 `launch_param_tags` 恢复 dump 元数据，
 并在实际启动时调用 C++ `EnsureExceptionDumpCallback`，无需 Python 注册桥接入口。
-共享记录的字段、656 字节大小及版本 1 保持不变。
+尾部记录的字段、656 字节大小及版本 1 保持不变。
+此前缓存的 kernel 即使曾把记录声明为末尾形参，新 runtime 仍在同一偏移提供相同字节，
+因此无需修改公共缓存格式或增加缓存版本机制。
 
-PTO 已支持普通 TVM-FFI 执行，但不支持本特性的按值聚合记录。除配置入口检查外，
-PTO codegen 也拒绝带 dump 属性的 IR，避免共享 FunctionInfo 为没有该参数的 PTO
-设备函数错误追加 656 字节启动记录。关闭本特性时保持上游 PTO 行为。
+PTO 已支持普通 TVM-FFI 执行，但尚未接入和验证本特性。除配置入口检查外，
+PTO codegen 也拒绝带 dump 属性的 IR，避免直接构造 IR 绕过后端范围限制。
+本次移除 Ascend 记录形参不会自动开放 PTO；关闭本特性时保持上游 PTO 行为。
 
 缓存遵循上游多根目录规则：首根可写，其余根只读并按顺序查找。命中后直接加载
 已导出的模块，不重写缓存条目。已有条目损坏时明确报错，不删除、不自动重编译，
@@ -554,7 +572,10 @@ PTO codegen 也拒绝带 dump 属性的 IR，避免共享 FunctionInfo 为没有
 | `aclrtMemcpy` | 将设备启动参数拷回主机 |
 | `acldumpSaveExceptionInfo` | 保存用户提供的 buffer 描述符及其数据 |
 
-默认 stub 构建把这些符号作为可选成员加载；直接链接构建也在本特性使用时延迟解析。
+这些可选接口及 `acldumpTensorInfo` 的 ABI 定义集中在
+`ascend_exception_dump.cc` 内，通用 CANN stub 不保存 dump 专用函数指针。
+stub 构建复用已加载 CANN 的实际句柄，兼容 LOCAL/GLOBAL 加载；
+直接链接构建使用现有链接依赖。两种构建均在本特性使用时延迟解析可选接口。
 关闭本特性时，不因缺少这些可选接口而阻断原有启动。
 启用且接口缺失时，注册步骤报错，阻止缺少回调保护的启动。
 
@@ -608,22 +629,31 @@ PTO codegen 也拒绝带 dump 属性的 IR，避免共享 FunctionInfo 为没有
 
 ## 8. 数据解析
 
-`parse_exception_dump` 负责查找、调用 CANN 工具和恢复 NumPy 数组：
+原始 `.custom.<timestamp>` 文件由 CANN 管理其封装格式，使用与运行环境匹配的
+官方工具解析；TileLang 不提供额外的解析模块或 dtype 解码表。
+文件格式图示及 `.bin` / `.npy` 的用途见 2.4 节。
 
-1. 默认等待 2 秒，为异步回调写文件留出时间；这不是文件完成写入的严格保证。
-2. 在所有设备目录中查找指定 kernel 的 `.custom.<数字时间戳>` 文件，按时间戳数值选择最新文件。
-3. 从 `ASCEND_HOME_PATH/tools/msaicerr/msaicerr.py` 找到解析器，用当前 Python 解释器调用，超时为 60 秒。
-4. 每次新建独立解析子目录，并把它设为解析器工作目录，保存解析结果和工具日志，避免污染调用目录。
-5. 只接收与本次 dump 文件名匹配的 `.bin` / `.npy` tensor 文件，按类型和数字索引排序。
+```bash
+source /usr/local/Ascend/ascend-toolkit/latest/set_env.sh
+mkdir -p /tmp/tilelang_parsed
+cd /tmp/tilelang_parsed
+python "$ASCEND_HOME_PATH/tools/msaicerr/msaicerr.py" \
+  -d /tmp/tilelang_exception_dump/extra-info/data-dump/0/main_kernel.custom.TIMESTAMP \
+  -out /tmp/tilelang_parsed
+```
 
-`.bin` 按文件名中的 dtype 读取，不为未知类型静默假设 float32。
-`.npy` 使用 `allow_pickle=False`，保留已存储的形状和数据类型。
-bfloat16 使用 `ml-dtypes`；对于 NumPy 将其保存为两字节不透明类型的情况，以 view 恢复原始位模式。
+把示例路径替换为实际设备、kernel 和时间戳对应的完整 dump 文件名。
+应等待异步回调完成文件写入，并为不同异常使用独立解析目录，避免混用旧结果。
 
-返回列表中每个条目包含 `data`、`type`、`index`、`dtype` 和 `file`。
-当前回调只记录展平后的元素数，原始多维 shape 和参数名称不在元数据中；
-调用侧应按已知 shape 和参数对应关系解释数据。
-解析工具不会删除已有的 dump 或解析文件。
+解析后的 `.npy` 用 `np.load(path, allow_pickle=False)` 读取。
+解析后的原始 `.bin` 没有 dtype/shape 头，需要结合文件名和实际存储类型使用
+`np.fromfile(path, dtype=...)`；例如 float32 对应小端 `"<f4"`，raw 兜底对应 `np.uint8`。
+不能把包含 CANN 头和描述信息的原始 custom 文件直接当作 tensor `.bin` 读取。
+
+raw 兜底保存的是原始位模式；需要用原始 dtype 做 view 或按其编码解释，
+不能把 uint8 数值转换为原始 dtype 来代替位模式恢复。
+bfloat16 的不透明两字节 NumPy 数据可用 `ml_dtypes.bfloat16` 做 view。
+当前回调记录展平元素数；原始 dtype（raw 场景）、多维 shape 和参数名称需由调用侧保留。
 
 ## 9. 限制和约束说明
 
@@ -633,7 +663,7 @@ bfloat16 使用 `ml-dtypes`；对于 NumPy 将其保存为两字节不透明类�
 
 - 当前仅支持 `target="ascend"` 和 `execution_backend="tvm_ffi"`。
 - PTO 和其他编译后端不在当前支持范围内。
-- 设备 kernel 需要由社区仓的 Ascend 编译流程生成。外部源码 kernel 无法保证与追加后的参数 ABI 一致，当前不支持开启本特性。
+- 设备 kernel 需要由社区仓的 Ascend 编译流程生成。外部源码 kernel 缺少插桩所需的 host buffer 信息，当前不支持开启本特性。
 - 特性默认关闭，需要在编译时通过 `tl.ascend_exception_dump` 显式启用。
 - 在 Cython 或 PTO 执行路径开启该配置会明确报错，且不会读取旧缓存或发起设备启动。
 
@@ -641,7 +671,11 @@ bfloat16 使用 `ml-dtypes`；对于 NumPy 将其保存为两字节不透明类�
 
 支持的 buffer 元素类型为 float16/32/64、bfloat16、bool，
 以及有符号和无符号的 8/16/32/64 位整数。
-fp8、fp4、向量元素类型和其他未加入 dtype 映射的类型当前不支持。
+未映射到 ACL dtype 的定宽标量类型（例如 fp8），只要位宽是 8 的正整数倍，
+就以 ACL_UINT8 保存原始字节；隐藏长度参数和 CANN shape 此时均按字节计数。
+不把未知类型伪装成 float32，也不进行数值转换。
+fp4 等不足一字节的打包类型、向量元素和无法确定物理存储大小的类型仍在编译期拒绝，
+避免按逻辑位数估算长度导致越界读取。
 
 参与记录的 buffer 必须满足以下条件：
 
@@ -660,16 +694,18 @@ fp8、fp4、向量元素类型和其他未加入 dtype 映射的类型当前不�
 | --- | --- |
 | 记录数量 | 每个生成的设备 kernel 最多记录 16 个 tensor buffer |
 | Kernel 名称 | 设备 kernel 名称必须少于 128 个 UTF-8 字节，为固定字段中的 NUL 结尾预留空间 |
-| 共享记录 | `ExceptionDumpInfo` 当前固定为 656 字节，按 8 字节对齐，采用按值传递 |
-| 启动一致性 | 设备签名、host 侧参数打包和回调解码必须遵循同一版本的共享 ABI |
+| 尾部记录 | `ExceptionDumpInfo` 固定为 656 字节，按 8 字节对齐，完整内嵌在 HostArgs 尾部，不是 kernel 形参 |
+| 启动一致性 | 普通参数打包须匹配设备签名；host 记录打包与回调解码须遵循同一版本的尾部协议 |
 
-开启配置后的 kernel 会增加隐藏元素数和共享结构体参数，
+开启配置后的 kernel 会增加隐藏元素数参数，HostArgs 另外追加完整记录，
 其启动方式必须与生成该 kernel 时的配置一致。
 缓存恢复也需要保留相应元数据和回调注册逻辑，不能混用开启与关闭特性的启动 ABI。
 
 ### 9.4 运行环境与配置约束
 
-运行环境需要 CANN 9.2+，并提供异常回调注册、故障参数获取、设备到 Host 拷贝和自定义 dump 保存接口。
+运行环境需要提供 CANN 9.2+ 的异常回调注册、故障参数获取、设备到 Host 拷贝和自定义 dump 保存接口。
+未声明尾部数据的保留与异常回读行为已在 CANN 9.3.0 验证，其他版本尚未验证；
+仅存在这些 API 并不能证明其尾部处理行为一致。
 缺少所需接口或回调注册失败时，启用本特性的启动会报错。
 
 `ASCEND_DUMP_PATH` 和 `ASCEND_DUMP_SCENE=aic_err_brief_dump`
@@ -699,10 +735,10 @@ fp8、fp4、向量元素类型和其他未加入 dtype 映射的类型当前不�
 再读取生成的 `.bin` 或 `.npy` 单 tensor 文件。
 `.bin` 需要按正确 dtype 和字节序解释；当前不支持的 raw dtype 不会被自动猜测为 float32。
 
-回调写文件是异步过程，解析器的默认等待时间不代表文件一定已经写完。
-调用侧需要确认目标 dump 已可供读取，并选择正确的设备 kernel 名称。
-当 dump 缺失、工具失败或超时、dtype 不支持，或没有匹配 tensor 文件时，
-Python 解析器会明确报错。
+回调写文件是异步过程，调用侧需要确认目标 dump 已写完，
+并选择正确的设备、kernel 名称和时间戳。
+解析失败时检查官方工具的退出码和日志；读取 `.bin` 时由调用侧明确 dtype，
+对 raw 兜底数据另行保留原始类型和 shape。
 
 ## 10. 使用与验证
 
@@ -726,8 +762,8 @@ kernel = tilelang.compile(
 )
 ```
 
-捕获设备执行或同步异常后，用生成的设备 kernel 名称调用
-`parse_exception_dump`。它不一定与 Python 函数名相同。
+捕获设备执行或同步异常后，按生成的设备 kernel 名称查找 dump，并使用第 8 节中的
+CANN 官方命令解析。设备 kernel 名称不一定与 Python 函数名相同。
 
 ### 10.2 自动化测试
 
@@ -735,9 +771,8 @@ kernel = tilelang.compile(
 | --- | --- |
 | `testing/ascend/transform/test_ascend_exception_dump.py` | 默认关闭、隐藏参数、动态 shape、连续 strides、偏移及 dtype 等限制 |
 | `testing/ascend/runtime/test_exception_dump_callback.py` | 回调参数边界、记录过滤、CANN 描述符、注册重试与并发 |
-| `testing/ascend/runtime/test_exception_dump_host_args.py` | fake ACL 的 LOCAL/GLOBAL 加载、混合宽度参数、grid/UB、溢出、元数据拒绝及模块导出/加载 |
+| `testing/ascend/runtime/test_exception_dump_host_args.py` | fake ACL 的 LOCAL/GLOBAL 加载、混合宽度参数、grid/UB、溢出、元数据拒绝及模块导出/加载及恢复后重复改变动态长度 |
 | `testing/ascend/runtime/test_tvm_ffi_host_args.py` | TVM-FFI 正常执行、混合宽度标量、现有 host 控制流和动态 shape 磁盘缓存恢复 |
-| `testing/ascend/runtime/test_exception_dump_parser.py` | bin/npy、bfloat16、时间戳、相对路径、目录隔离及错误处理 |
 | `testing/ascend/runtime/test_exception_dump_hardware.py` | 独立子进程中的真实故障、生产回调保存及父进程精确数据恢复 |
 
 真实硬件故障用例默认跳过，只通过以下命令显式开启：
@@ -752,8 +787,11 @@ TILELANG_TEST_ASCEND_HW_EXCEPTION=1 python -m pytest \
 验证环境为 Ascend950DT_9574（A5）和 CANN 9.3.0。
 正常测试检查混合宽度标量、动态 shape、分支/循环，以及已有 TVM-FFI 磁盘缓存恢复。
 
-真实故障测试在独立子进程中先执行一次正常 kernel，再通过原生 TVM-FFI 设备入口传入
-NULL 输出指针。生产异常回调自动保存 dump，父进程使用 CANN 解析器恢复 x/y，
+真实故障测试覆盖 Vector、Cube 和 Mix，每类使用动态长度 2、5，共六个独立子进程。
+每个子进程复用同一编译产物，先执行长度 1、3 的正常 kernel 并核对结果，
+再通过原生 TVM-FFI 设备入口传入 NULL 输出指针。
+生成源码同时检查不含记录形参；Cube/Mix 使用真实 GEMM，Mix 包含 Vector epilogue。
+生产异常回调自动保存 dump，父进程使用 CANN 解析器恢复 x/y，
 核对逐元素值、完整字节和 SHA-256；随后在新进程做正常执行健康检查。
 此前已撤回的 Cython 用例不计入当前支持范围和验证统计。
 
@@ -765,17 +803,16 @@ NULL 输出指针。生产异常回调自动保存 dump，父进程使用 CANN �
 | [`tilelang/engine/lower.py`](../../tilelang/engine/lower.py) | 编译目标范围校验 |
 | [`tilelang/ascend/exception_dump.py`](../../tilelang/ascend/exception_dump.py) | 从 host 信息构建隐藏参数与设备属性 |
 | [`tilelang/ascend/pipeline.py`](../../tilelang/ascend/pipeline.py) | 读取 Ascend 配置、默认关闭并选择插桩阶段 |
-| [`src/ascend/codegen/codegen_ascend.cc`](../../src/ascend/codegen/codegen_ascend.cc) | 追加共享结构体参数和头文件 |
 | [`src/ascend/codegen/rt_mod_ascend.cc`](../../src/ascend/codegen/rt_mod_ascend.cc) | 提取可序列化的函数信息 |
-| [`src/ascend/runtime/ascend_module.cc`](../../src/ascend/runtime/ascend_module.cc) | TVM-FFI 参数打包、元数据恢复与原有 ACL 启动 |
+| [`src/ascend/runtime/ascend_module.cc`](../../src/ascend/runtime/ascend_module.cc) | TVM-FFI 普通参数打包与原有 ACL 启动 |
 | [`tilelang/cache/kernel_cache.py`](../../tilelang/cache/kernel_cache.py) | 在缓存读取前校验本特性的目标及执行后端 |
-| [`src/tl_templates/ascend/exception_dump.h`](../../src/tl_templates/ascend/exception_dump.h) | 固定宽度、固定大小的共享 ABI |
-| [`src/ascend/runtime/ascend_exception_dump.cc`](../../src/ascend/runtime/ascend_exception_dump.cc) | 注册、异常参数解码与 CANN 保存 |
-| [`src/ascend/stubs/ascendcl.h`](../../src/ascend/stubs/ascendcl.h) / [`.cc`](../../src/ascend/stubs/ascendcl.cc) | CANN 描述符 ABI 及可选符号加载 |
-| [`tilelang/ascend/exception_dump_bin.py`](../../tilelang/ascend/exception_dump_bin.py) | 文件选择、CANN 工具调用和数组恢复 |
+| [`src/ascend/runtime/ascend_exception_dump.h`](../../src/ascend/runtime/ascend_exception_dump.h) | 固定宽度尾部记录和主机启动计划 |
+| [`src/ascend/runtime/ascend_exception_dump.cc`](../../src/ascend/runtime/ascend_exception_dump.cc) | dump 启动计划、元数据打包、CANN 定义与加载、回调注册及保存 |
+| [`src/ascend/stubs/ascendcl.h`](../../src/ascend/stubs/ascendcl.h) / [`.cc`](../../src/ascend/stubs/ascendcl.cc) | 通用 CANN 符号加载，复用已映射的动态库 |
 
-维护时须保持三个约定一致：设备函数签名、TVM-FFI 启动路径写出的记录、回调解码器读取的记录。
+维护时须分别保持普通设备形参与其打包方式一致、尾部记录的打包与解码一致。
+设备 codegen 不应增加 dump 专用形参、头文件或属性分支。
 修改结构体布局、tensor 上限或字段语义时，必须同时考虑 ABI 版本、
 `tl.ascend_exception_dump.v1` 标记、旧缓存的处理策略和 TVM-FFI 启动、缓存恢复的回归验证。
-扩展 dtype 时需要同时明确实际存储字节数、CANN 编码和 Python 解析方式。
+扩展 dtype 时需要同时明确实际存储字节数、CANN 编码和官方解析结果的解释方式。
 扩展多维 shape 或输入/输出分类时，也应相应调整共享记录和缓存兼容方案。

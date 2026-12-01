@@ -56,13 +56,33 @@ class Descriptor(ctypes.Structure):
 ACL_SHIM = r"""
 #include "ascend/runtime/ascend_exception_dump.h"
 #include "ascend/stubs/ascendcl.h"
+#include <dlfcn.h>
 #include <cstring>
 #include <string>
 #include <thread>
 #include <vector>
 
-using tvm::tl::ascendcl::DumpTensorInfo;
-static tvm::tl::ascendcl::ExceptionInfoCallback callback = nullptr;
+// Independent CANN ABI declaration checks the production descriptor layout.
+// ABI of acldumpTensorInfo from CANN 9.2+ acl/acl_dump.h. Keep the enums as
+// int32_t and the fixed-size shape arrays intact; no SDK headers are needed.
+struct DumpTensorInfo {
+  int32_t type;
+  size_t tensor_size;
+  int32_t format;
+  int32_t data_type;
+  int64_t *tensor_addr;
+  int32_t addr_type;
+  int32_t placement;
+  uint32_t args_offset;
+  uint32_t shape_num;
+  uint32_t origin_shape_num;
+  uint64_t shape[25];
+  uint64_t origin_shape[25];
+};
+static_assert(sizeof(DumpTensorInfo) == 456, "CANN dump tensor ABI");
+static_assert(offsetof(DumpTensorInfo, shape) == 56, "CANN dump shape ABI");
+
+static void (*callback)(void *) = nullptr;
 static std::vector<DumpTensorInfo> saved;
 static std::string kernel;
 static int register_count = 0, register_result = 0, save_result = 0;
@@ -71,7 +91,7 @@ struct Exception { void *args; uint32_t size; int32_t error; };
 
 extern "C" {
 int32_t aclrtExceptionInfoCallbackRegister(
-    tvm::tl::ascendcl::ExceptionInfoCallback value) {
+    void (*value)(void *)) {
   ++register_count;
   if (register_result == 0) callback = value;
   return register_result;
@@ -132,16 +152,11 @@ void invoke_callback(void *args, uint32_t size, int32_t error) {
 }
 
 namespace tvm { namespace tl { namespace ascendcl {
-AscendCLAPI *AscendCLAPI::get_or_null() {
-  static AscendCLAPI api = []() {
-    AscendCLAPI value{};
-    value.aclrtExceptionInfoCallbackRegister_ = &aclrtExceptionInfoCallbackRegister;
-    value.aclrtGetArgsFromExceptionInfo_ = &aclrtGetArgsFromExceptionInfo;
-    value.aclrtMemcpy_ = &aclrtMemcpy;
-    value.acldumpSaveExceptionInfo_ = &acldumpSaveExceptionInfo;
-    return value;
-  }();
-  return &api;
+void *AscendCLAPI::get_handle() {
+  // Resolve only this shim, even if the test process imported torch_npu first.
+  Dl_info origin{};
+  dladdr(reinterpret_cast<void *>(&aclrtExceptionInfoCallbackRegister), &origin);
+  return dlopen(origin.dli_fname, RTLD_LAZY | RTLD_NOLOAD);
 }
 }}}
 """
@@ -169,6 +184,8 @@ def api(tmp_path_factory):
             "-DTILELANG_ASCEND_USE_STUBS=1",
             "-Wl,-Bsymbolic",
             f"-I{root / 'src'}",
+            f"-I{root / '3rdparty/tvm/3rdparty/tvm-ffi/include'}",
+            f"-I{root / '3rdparty/tvm/3rdparty/tvm-ffi/3rdparty/dlpack/include'}",
             str(root / "src/ascend/runtime/ascend_exception_dump.cc"),
             str(shim),
             "-ldl",
