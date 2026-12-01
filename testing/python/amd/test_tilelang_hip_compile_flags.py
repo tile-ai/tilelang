@@ -94,8 +94,12 @@ def test_fast_math_pass_config_reaches_hipcc(monkeypatch, enabled):
     assert result == bytearray(b"fake-hsaco")
     assert captured["target_format"] == "hsaco"
     assert captured["arch"] == "gfx942"
-    assert captured["options"][-1] == ("-ffast-math" if enabled else "-DX=1")
-    assert ("-ffast-math" in captured["options"]) is enabled
+    expected_fast_math_flags = ["-ffast-math", "-fno-finite-math-only"]
+    if enabled:
+        assert captured["options"][-len(expected_fast_math_flags) :] == expected_fast_math_flags
+    else:
+        assert captured["options"][-1] == "-DX=1"
+    assert all((flag in captured["options"]) is enabled for flag in expected_fast_math_flags)
 
 
 if __name__ == "__main__":
