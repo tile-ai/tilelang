@@ -26,6 +26,8 @@ def _extract_single_launch(artifact):
             bindings[node.var] = node.value
         if isinstance(node, (tirx.For, tirx.IfThenElse, tirx.While)):
             raise ValueError("Host-side control flow is unsupported by the MLX adapter.")
+        if isinstance(node, tirx.Call) and node.op == tvm.ir.Op.get("tirx.call_extern"):
+            raise ValueError("Host-side extern calls are unsupported by the MLX adapter.")
         if isinstance(node, tirx.Call) and node.op == tvm.ir.Op.get("tirx.tvm_call_packed"):
             if node.args[0].value == symbol:
                 launches.append(node)

@@ -173,6 +173,26 @@ def test_mlx_reject_multiple_launches_and_scalar_parameters():
         compile_mlx(scalar, out_idx=1)
 
 
+@tilelang.testing.requires_metal
+@pytest.mark.parametrize("host_call", [True, False])
+def test_mlx_extern_call_scope(host_call):
+    @T.prim_func
+    def extern(a: T.Tensor((32,), T.float32), b: T.Tensor((32,), T.float32)):
+        if host_call:
+            T.evaluate(T.call_extern("int32", "tilelang_mlx_host_side_effect"))
+        with T.Kernel(1, threads=32):
+            for i in T.Parallel(32):
+                b[i] = T.call_extern("float32", "fabs", a[i])
+
+    if host_call:
+        with pytest.raises(ValueError, match="Host-side extern calls are unsupported"):
+            compile_mlx(extern, out_idx=1)
+    else:
+        kernel = compile_mlx(extern, out_idx=1)
+        result = kernel(-mx.arange(32).astype(mx.float32))
+        np.testing.assert_array_equal(np.array(result), np.arange(32))
+
+
 # Mirrors vLLM-metal's GDN scatter contract: distinct valid destination slots,
 # negative/padding slots ignored, and the returned state alias carries the write.
 def make_state_scatter(dtype="float32"):
