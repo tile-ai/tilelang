@@ -21,7 +21,7 @@ from tvm.tirx import Buffer
 from tvm.script.ir_builder import tirx, IRBuilder
 
 from tvm.tirx.expr import BufferLoad, CallEffectKind, EqualOp, FloatImm, IntImm, NotEqualOp, PrimExpr, StringImm, Var
-from typing import TYPE_CHECKING, Any, Generic, NamedTuple, TypeVar, ForwardRef, Literal, get_origin, ParamSpec
+from typing import TYPE_CHECKING, Any, Generic, TypeVar, ForwardRef, Literal, get_origin, ParamSpec
 from collections.abc import Callable
 from typing_extensions import Self
 from collections.abc import Hashable
@@ -1271,18 +1271,6 @@ def _patch_prim_func_attrs(pf: PrimFunc, builder: Builder) -> PrimFunc:
     return pf
 
 
-class _ConstExprRule(NamedTuple):
-    """Precompiled rule extracting one T.const value without crossing TVM FFI at call time."""
-
-    const_name: str
-    param_name: str
-    param_slot: int
-    const_slot: int
-    is_stride: bool
-    dim: int
-    packed_bits: int
-
-
 @dataclass
 class TirTemplate(Generic[_P, _T]):
     """
@@ -1295,46 +1283,10 @@ class TirTemplate(Generic[_P, _T]):
 
     name: str
     prim_func: PrimFunc[_P, _T]
-    matcher: dict[Var, tuple[tvm.tirx.Var, str, int, str]] | None = None
+    matcher: dict[Var, tuple[str, str, int, str, int]] | None = None
     constexprs: set[Var] = None
     is_lazy_style: bool = False  # True if from lazy-style (returns PrimFunc directly)
     ir_gen: IRGenerator[_P, _T] | None = None
-
-    def __post_init__(self):
-        self._rules: tuple[_ConstExprRule, ...] = ()
-        self._plain_shape_slots: tuple[tuple[int, int], ...] | None = ()
-        if self.matcher:
-            buffers = {param.name: buffer for param, buffer in self.prim_func.buffer_map.items()}
-            self._compile_rules(buffers, {}, {})
-
-    def _compile_rules(
-        self,
-        buffers: dict[str, Buffer],
-        param_index: dict[str, int],
-        compile_param_index: dict[str, int],
-    ) -> None:
-        if not self.matcher:
-            self._rules = ()
-            self._plain_shape_slots = ()
-            return
-        rules: list[_ConstExprRule] = []
-        plain_shape_only = True
-        for param_name, ty, dim, const_name in self.matcher.values():
-            buffer = buffers[param_name]
-            is_stride = ty == "stride"
-            logical_bits = _dtype_total_bits(buffer.dtype)
-            if logical_bits < 8:
-                needs_pack = (dim != len(buffer.strides) - 1) if is_stride else (dim == len(buffer.shape) - 1)
-                packed_bits = logical_bits if needs_pack else 0
-            else:
-                packed_bits = 0
-            param_slot = param_index.get(param_name, -1)
-            const_slot = compile_param_index.get(const_name, -1)
-            if param_slot < 0 or const_slot >= 0 or is_stride or packed_bits:
-                plain_shape_only = False
-            rules.append(_ConstExprRule(const_name, param_name, param_slot, const_slot, is_stride, dim, packed_bits))
-        self._rules = tuple(rules)
-        self._plain_shape_slots = tuple((r.param_slot, r.dim) for r in rules) if plain_shape_only else None
 
     @staticmethod
     def _missing_constexpr_error(const_name: str, param_name: str) -> ValueError:
@@ -1346,26 +1298,19 @@ class TirTemplate(Generic[_P, _T]):
 
     @classmethod
     def create(
-        cls,
-        name: str,
-        prim_func: PrimFunc[_P, _T],
-        constexpr: set[Var],
-        ir_gen: IRGenerator[_P, _T] | None = None,
-        *,
-        param_index: dict[str, int] | None = None,
-        compile_param_index: dict[str, int] | None = None,
+        cls, name: str, prim_func: PrimFunc[_P, _T], constexpr: set[Var], ir_gen: IRGenerator[_P, _T] | None = None
     ) -> TirTemplate[_P, _T]:
         matcher = {}
-        buffers = {}
         for k, v in prim_func.buffer_map.items():
-            param_name = k.name
-            buffers[param_name] = v
+            logical_bits = _dtype_total_bits(v.dtype)
             for i, s in enumerate(v.shape):
                 if s in constexpr and s not in matcher:
-                    matcher[s] = (param_name, "shape", i, s.name)
+                    packed_bits = logical_bits if (logical_bits < 8 and i == len(v.shape) - 1) else 0
+                    matcher[s] = (k.name, "shape", i, s.name, packed_bits)
             for i, s in enumerate(v.strides):
                 if s in constexpr and s not in matcher:
-                    matcher[s] = (param_name, "stride", i, s.name)
+                    packed_bits = logical_bits if (logical_bits < 8 and i != len(v.strides) - 1) else 0
+                    matcher[s] = (k.name, "stride", i, s.name, packed_bits)
         for s in constexpr:
             if s not in matcher:
                 shapes = {k: v.shape for k, v in prim_func.buffer_map.items()}
@@ -1379,48 +1324,24 @@ class TirTemplate(Generic[_P, _T]):
                     f"Buffer strides: {strides}"
                 )
         matcher = {k: matcher[k] for k in constexpr}
-        instance = cls(name=name, prim_func=prim_func, matcher=None, constexprs=constexpr, is_lazy_style=False, ir_gen=ir_gen)
-        instance.matcher = matcher
-        instance._compile_rules(buffers, param_index or {}, compile_param_index or {})
-        return instance
+        return cls(name=name, prim_func=prim_func, matcher=matcher, constexprs=constexpr, is_lazy_style=False, ir_gen=ir_gen)
 
     @classmethod
     def from_lazy_style(cls, name: str, prim_func: PrimFunc[_P, _T]) -> TirTemplate[_P, _T]:
         """Create template from lazy-style function that returns PrimFunc directly."""
         return cls(name=name, prim_func=prim_func, is_lazy_style=True)
 
-    def match_slots(self, slots: Sequence[Any], extra_kwargs: dict[str, Any] | None = None) -> tuple[Any, ...]:
-        if not self._rules:
-            return ()
-        if extra_kwargs is None and self._plain_shape_slots is not None:
-            try:
-                return tuple([slots[s].shape[d] for s, d in self._plain_shape_slots])
-            except AttributeError:
-                if all(slots[s] is not _MISSING_ARG for s, _ in self._plain_shape_slots):
-                    raise
-        result = []
-        for const_name, param_name, param_slot, const_slot, is_stride, dim, packed_bits in self._rules:
-            if extra_kwargs is not None and const_name in extra_kwargs:
-                result.append(extra_kwargs[const_name])
-            elif const_slot >= 0:
-                result.append(slots[const_slot])
-            elif param_slot >= 0 and slots[param_slot] is not _MISSING_ARG:
-                result.append(_read_buffer_axis(slots[param_slot], is_stride, dim, packed_bits))
-            else:
-                raise self._missing_constexpr_error(const_name, param_name)
-        return tuple(result)
-
     def _parse_phase2_key(self, **kwargs):
-        if not self._rules:
+        if not self.matcher:
             return ()
         result = []
-        for const_name, param_name, _, _, is_stride, dim, packed_bits in self._rules:
-            if const_name in kwargs:
-                result.append(kwargs[const_name])
-            elif param_name in kwargs:
-                result.append(_read_buffer_axis(kwargs[param_name], is_stride, dim, packed_bits))
+        for k, ty, i, name, packed_bits in self.matcher.values():
+            if name in kwargs:
+                result.append(kwargs[name])
+            elif k in kwargs:
+                result.append(_read_buffer_axis(kwargs[k], ty == "stride", i, packed_bits))
             else:
-                raise self._missing_constexpr_error(const_name, param_name)
+                raise self._missing_constexpr_error(name, k)
         return tuple(result)
 
     def get_tir(self, tensor_args, given_tensor_args, kwargs):
@@ -1658,6 +1579,54 @@ class _JITArgumentBinder:
             compile_kwargs.update(extra_kwargs)
         return tensor_args, compile_kwargs
 
+    def make_phase2_matcher(
+        self,
+        matcher: dict[Var, tuple[str, str, int, str, int]] | None,
+    ) -> Callable[[Sequence[Any], dict[str, Any] | None], tuple[Any, ...]]:
+        """Bind a TirTemplate's parameter-name matcher onto signature slot indices."""
+        if not matcher:
+            return lambda slots, extra_kwargs: ()
+
+        entries = tuple(
+            (name, k, self.param_index.get(k, -1), self.compile_param_index.get(name, -1), ty == "stride", i, packed_bits)
+            for k, ty, i, name, packed_bits in matcher.values()
+        )
+        plain_shape_slots = (
+            tuple((param_slot, dim) for _, _, param_slot, _, _, dim, _ in entries)
+            if all(
+                param_slot >= 0 and const_slot < 0 and not is_stride and not packed_bits
+                for _, _, param_slot, const_slot, is_stride, _, packed_bits in entries
+            )
+            else None
+        )
+
+        def match_general(slots: Sequence[Any], extra_kwargs: dict[str, Any] | None) -> tuple[Any, ...]:
+            result = []
+            for const_name, param_name, param_slot, const_slot, is_stride, dim, packed_bits in entries:
+                if extra_kwargs is not None and const_name in extra_kwargs:
+                    result.append(extra_kwargs[const_name])
+                elif const_slot >= 0:
+                    result.append(slots[const_slot])
+                elif param_slot >= 0 and slots[param_slot] is not _MISSING_ARG:
+                    result.append(_read_buffer_axis(slots[param_slot], is_stride, dim, packed_bits))
+                else:
+                    raise TirTemplate._missing_constexpr_error(const_name, param_name)
+            return tuple(result)
+
+        if plain_shape_slots is None:
+            return match_general
+
+        def match_plain_shapes(slots: Sequence[Any], extra_kwargs: dict[str, Any] | None) -> tuple[Any, ...]:
+            if extra_kwargs is None:
+                try:
+                    return tuple([slots[s].shape[d] for s, d in plain_shape_slots])
+                except AttributeError:
+                    if all(slots[s] is not _MISSING_ARG for s, _ in plain_shape_slots):
+                        raise
+            return match_general(slots, extra_kwargs)
+
+        return match_plain_shapes
+
 
 @dataclass
 class JITFunc(Generic[_P, _T]):
@@ -1688,6 +1657,7 @@ class JITFunc(Generic[_P, _T]):
     def __post_init__(self):
         # we don't want it to show up in the constructor
         self.p1_cache: dict[Any, TirTemplate[_P, _T]] = {}
+        self._p2_matchers: dict[Any, Callable[[Sequence[Any], dict[str, Any] | None], tuple[Any, ...]]] = {}
         self._argument_binder = _JITArgumentBinder(self.signature, set(self.tensor_args))
 
     def _parse_phase1_key(self, *args, **kwargs):
@@ -1747,14 +1717,7 @@ class JITFunc(Generic[_P, _T]):
                 self.ir_gen.gen(builder)(**self.tensor_args, **kwargs)
             pf = builder.get()
             pf.orig_func = self.orig_func
-            return TirTemplate.create(
-                self.orig_func.__name__,
-                pf,
-                builder.constexpr_var,
-                self.ir_gen,
-                param_index=self._argument_binder.param_index,
-                compile_param_index=self._argument_binder.compile_param_index,
-            )
+            return TirTemplate.create(self.orig_func.__name__, pf, builder.constexpr_var, self.ir_gen)
         else:
             raise ValueError(f"Invalid jit mode: {self.mode}, expected 'lazy' or 'eager'")
 
@@ -1764,13 +1727,17 @@ class JITFunc(Generic[_P, _T]):
         slots: Sequence[Any],
         extra_kwargs: dict[str, Any] | None,
     ) -> tuple[Any, ...]:
-        tir_temp = self.p1_cache.get(p1_key)
-        if tir_temp is None:
-            # mode should be set by JITImpl before calling parse_args / resolve_call
-            _, compile_kwargs = self._argument_binder.materialize_dicts(slots, extra_kwargs)
-            tir_temp = self._build_tir_template(**compile_kwargs)
-            self.p1_cache[p1_key] = tir_temp
-        return tir_temp.match_slots(slots, extra_kwargs)
+        p2_matcher = self._p2_matchers.get(p1_key)
+        if p2_matcher is None:
+            tir_temp = self.p1_cache.get(p1_key)
+            if tir_temp is None:
+                # mode should be set by JITImpl before calling parse_args / resolve_call
+                _, compile_kwargs = self._argument_binder.materialize_dicts(slots, extra_kwargs)
+                tir_temp = self._build_tir_template(**compile_kwargs)
+                self.p1_cache[p1_key] = tir_temp
+            p2_matcher = self._argument_binder.make_phase2_matcher(tir_temp.matcher)
+            self._p2_matchers[p1_key] = p2_matcher
+        return p2_matcher(slots, extra_kwargs)
 
     def resolve_call(self, args: tuple[Any, ...], kwargs: dict[str, Any]) -> tuple[tuple[Any, Any], Sequence[Any]]:
         """Parse a JIT call into (cache_key, positional_runtime_args) without allocating dicts."""
