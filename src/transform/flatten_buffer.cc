@@ -255,9 +255,18 @@ private:
     // ElemOffset folds constant terms in the index dtype, so a constant offset
     // past e.g. INT32_MAX has already wrapped here, and promoting the wrapped
     // result keeps the wrong value. Flatten the int64-promoted indices as well
-    // and use them when the real offset does not fit in the index dtype. The
-    // buffer's own shape, strides and elem_offset are promoted as well, so no
-    // narrow product is computed first and widened afterwards.
+    // and use them when the real offset does not fit in the dtype ElemOffset
+    // multiplies in (the widest of the indices and shape/strides; elem_offset
+    // is only added and may be wider). The buffer's own shape, strides and
+    // elem_offset are promoted as well, so no narrow product is computed first
+    // and widened afterwards.
+    int arith_bits = 0;
+    for (const auto &exprs :
+         {indices, buffer->strides.empty() ? buffer->shape : buffer->strides}) {
+      for (const PrimExpr &expr : exprs) {
+        arith_bits = std::max(arith_bits, expr.dtype().bits());
+      }
+    }
     auto promote = [&](const PrimExpr &expr) { return promoter(expr); };
     Buffer wide_buffer = buffer;
     BufferNode *wide_node = wide_buffer.CopyOnWrite();
@@ -270,7 +279,9 @@ private:
         wide_buffer->ElemOffset(indices.Map(promote));
     for (size_t i = 0; i < flattened_indices.size(); i++) {
       const PrimExpr &index = flattened_indices[i];
-      if (NeedsInt64Promotion(wide_indices[i], index.dtype())) {
+      DataType arith_dtype =
+          arith_bits ? index.dtype().with_bits(arith_bits) : index.dtype();
+      if (NeedsInt64Promotion(wide_indices[i], arith_dtype)) {
         safe_indices.push_back(wide_indices[i]);
       } else if (NeedsInt64Promotion(index)) {
         safe_indices.push_back(promoter(index));

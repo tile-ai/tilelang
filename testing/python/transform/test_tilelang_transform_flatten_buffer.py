@@ -109,6 +109,20 @@ def test_flatten_buffer_constant_index_wrapping_to_int32_max():
     assert int(idx) == 6442450943
 
 
+def test_flatten_buffer_constant_index_with_int64_elem_offset():
+    # The index product is computed in int32 even though elem_offset is int64.
+    @T.prim_func
+    def before(A: T.Buffer((70000, 70000), "int8")):
+        B = T.decl_buffer((70000, 70000), "int8", data=A.data, elem_offset=T.int64(1))
+        B[69999, 69999] = T.int8(1)
+
+    mod = tvm.IRModule.from_expr(before.with_attr("global_symbol", "main"))
+    mod = tilelang.transform.FlattenBuffer()(mod)
+    (idx,) = _collect_buffer_store_indices(mod["main"])
+    assert str(idx.dtype) == "int64"
+    assert int(idx) == 4900000000
+
+
 def test_flatten_buffer_promotes_int32_elem_offset():
     @T.prim_func
     def before(A: T.Buffer((70000, 70000), "int8"), row: T.int32):
