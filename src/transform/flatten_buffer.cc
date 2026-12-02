@@ -255,9 +255,19 @@ private:
     // ElemOffset folds constant terms in the index dtype, so a constant offset
     // past e.g. INT32_MAX has already wrapped here, and promoting the wrapped
     // result keeps the wrong value. Flatten the int64-promoted indices as well
-    // and use them when the real offset does not fit in the index dtype.
-    Array<PrimExpr> wide_indices = buffer->ElemOffset(
-        indices.Map([&](const PrimExpr &index) { return promoter(index); }));
+    // and use them when the real offset does not fit in the index dtype. The
+    // buffer's own shape, strides and elem_offset are promoted as well, so no
+    // narrow product is computed first and widened afterwards.
+    auto promote = [&](const PrimExpr &expr) { return promoter(expr); };
+    Buffer wide_buffer = buffer;
+    BufferNode *wide_node = wide_buffer.CopyOnWrite();
+    wide_node->shape = buffer->shape.Map(promote);
+    wide_node->strides = buffer->strides.Map(promote);
+    if (buffer->elem_offset.defined()) {
+      wide_node->elem_offset = promoter(buffer->elem_offset);
+    }
+    Array<PrimExpr> wide_indices =
+        wide_buffer->ElemOffset(indices.Map(promote));
     for (size_t i = 0; i < flattened_indices.size(); i++) {
       const PrimExpr &index = flattened_indices[i];
       if (NeedsInt64Promotion(wide_indices[i], index.dtype())) {
