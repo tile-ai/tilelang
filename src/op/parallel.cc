@@ -282,16 +282,27 @@ ParallelOpNode::GetAccessInfo(const Buffer &buffer) const {
   return it->second;
 }
 
+// Whether all indices are constant, i.e. the access names a single element such
+// as fragment[0]. A constant index next to non-constant ones, e.g. the version
+// index of a fragment multi-buffered by the software pipeline (constant in the
+// prologue and epilogue), does not.
+static bool IsConstantAccess(const Array<PrimExpr> &indices) {
+  return std::all_of(indices.begin(), indices.end(), [](const PrimExpr &index) {
+    return index.as<IntImmNode>() != nullptr;
+  });
+}
+
 bool ParallelOpNode::IsBufferCompletelyReplicated(
     const Buffer &buffer, const LayoutMap &layout_map) const {
   if (!IsFragmentBuffer(buffer))
     return false;
   auto frag = layout_map[buffer].as<Fragment>().value();
   // buffer indices should be IntImm
+  if (!IsConstantAccess(GetAccessInfo(buffer).indices)) {
+    return false;
+  }
   for (const auto &index : GetAccessInfo(buffer).indices) {
-    if (!index.as<IntImmNode>()) {
-      return false;
-    } else if (index.as<IntImmNode>()->value != 0) {
+    if (index.as<IntImmNode>()->value != 0) {
       LOG(FATAL) << "buffer " << buffer << " is not completed replicated";
     }
   }
@@ -368,6 +379,11 @@ LayoutMap ParallelOpNode::InferLayout(const LayoutInferArgs &layout_args,
       }
       if (!IsFragmentBuffer(buffer))
         continue;
+      // Only a constant access is handled here; others are left to the
+      // inference below.
+      if (!IsConstantAccess(access.indices)) {
+        continue;
+      }
 
       // Check if all indices are zero
       bool all_indices_zero = true;

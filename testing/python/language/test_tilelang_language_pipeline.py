@@ -116,6 +116,35 @@ def test_pipeline_order_stage():
     run_gemm(order=[1, 2, 0], stage=[0, 0, 1])
 
 
+def fragment_staged_sum(num_tiles, order, stage):
+    @T.prim_func
+    def main(X: T.Tensor((num_tiles * 16, 32), T.float32), O: T.Tensor((16, 32), T.float32)):
+        with T.Kernel(1, threads=128):
+            xs = T.alloc_fragment((16, 32), T.float32)
+            acc = T.alloc_fragment((16, 32), T.float32)
+            T.clear(acc)
+            for t in T.Pipelined(num_tiles, order=order, stage=stage):
+                T.copy(X[t * 16, 0], xs)
+                for i, j in T.Parallel(16, 32):
+                    acc[i, j] = acc[i, j] + xs[i, j]
+            T.copy(acc, O)
+
+    return main
+
+
+def test_pipeline_order_stage_fragment():
+    # The pipeline multi-buffers `xs`; its version index is constant in the
+    # epilogue and must not be rejected as a user-written fragment index.
+    import torch
+
+    num_tiles = 6
+    kernel = tilelang.compile(fragment_staged_sum(num_tiles, order=[0, 1], stage=[0, 1]))
+    x = torch.randn(num_tiles * 16, 32, device="cuda")
+    o = torch.empty(16, 32, device="cuda")
+    kernel(x, o)
+    torch.testing.assert_close(o, x.view(num_tiles, 16, 32).sum(0), atol=1e-4, rtol=1e-4)
+
+
 @tilelang.jit(
     out_idx=[-1],
     pass_configs={tilelang.PassConfigKey.TL_DISABLE_WARP_SPECIALIZED: True},
