@@ -255,16 +255,18 @@ private:
     // ElemOffset folds constant terms in the index dtype, so a constant offset
     // past e.g. INT32_MAX has already wrapped here, and promoting the wrapped
     // result keeps the wrong value. Flatten the int64-promoted indices as well
-    // and use them when the real offset does not fit in the dtype ElemOffset
-    // multiplies in (the widest of the indices and shape/strides; elem_offset
-    // is only added and may be wider). The buffer's own shape, strides and
-    // elem_offset are promoted as well, so no narrow product is computed first
-    // and widened afterwards.
+    // and use them when the real offset does not fit in the narrowest dtype
+    // ElemOffset multiplies in (of the indices and shape/strides; elem_offset
+    // is only added and may be wider): any partial product of that dtype may
+    // have wrapped. The buffer's own shape, strides and elem_offset are
+    // promoted as well, so no narrow product is computed first and widened
+    // afterwards.
     int arith_bits = 0;
     for (const auto &exprs :
          {indices, buffer->strides.empty() ? buffer->shape : buffer->strides}) {
       for (const PrimExpr &expr : exprs) {
-        arith_bits = std::max(arith_bits, expr.dtype().bits());
+        int bits = expr.dtype().bits();
+        arith_bits = arith_bits ? std::min(arith_bits, bits) : bits;
       }
     }
     auto promote = [&](const PrimExpr &expr) { return promoter(expr); };

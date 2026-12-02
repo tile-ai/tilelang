@@ -123,6 +123,20 @@ def test_flatten_buffer_constant_index_with_int64_elem_offset():
     assert int(idx) == 4900000000
 
 
+def test_flatten_buffer_constant_index_with_mixed_dtype_shape():
+    # The leading int32 dims are multiplied in int32 before the int64 dim.
+    @T.prim_func
+    def before(A: T.Buffer((70000 * 70000 * 2,), "int8")):
+        B = T.decl_buffer((T.int32(70000), T.int32(70000), T.int64(2)), "int8", data=A.data)
+        B[69999, 69999, 1] = T.int8(1)
+
+    mod = tvm.IRModule.from_expr(before.with_attr("global_symbol", "main"))
+    mod = tilelang.transform.FlattenBuffer()(mod)
+    (idx,) = _collect_buffer_store_indices(mod["main"])
+    assert str(idx.dtype) == "int64"
+    assert int(idx) == 2 * 70000 * 70000 - 1
+
+
 def test_flatten_buffer_promotes_int32_elem_offset():
     @T.prim_func
     def before(A: T.Buffer((70000, 70000), "int8"), row: T.int32):
