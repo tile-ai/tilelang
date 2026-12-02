@@ -129,7 +129,11 @@ def alloc_var(dtype: DType, *args, scope: str = "local.var", init: PrimExpr | in
 
     if len(args) == 1:
         arg = args[0]
-        if isinstance(arg, str) and parsed_init is None and scope == "local.var":
+        if isinstance(arg, str):
+            # A single positional string is always the scope, regardless of
+            # whether ``init`` was passed by keyword.
+            if scope != "local.var":
+                raise TypeError("Scope specified multiple times in alloc_var.")
             parsed_scope = arg
         else:
             if parsed_init is not None:
