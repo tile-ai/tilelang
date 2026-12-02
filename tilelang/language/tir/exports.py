@@ -24,6 +24,7 @@ CUDA_ONLY_TIR_EXPORTS = frozenset(
 ROCM_ONLY_TIR_EXPORTS = frozenset(
     {
         "tvm_mfma",
+        "tvm_mfma_scale",
         "tvm_mfma_store",
         "tvm_rdna_wmma",
         "tvm_rdna_wmma_store",

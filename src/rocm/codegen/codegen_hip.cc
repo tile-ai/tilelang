@@ -19,6 +19,7 @@
 #include <utility>
 #include <vector>
 
+#include "arith/pattern_match.h"
 #include "backend/common/target_utils.h"
 #include "rocm/op/builtin.h"
 
@@ -31,6 +32,13 @@ namespace {
 
 bool IsValidCPAsyncTransferBytes(int64_t bytes) {
   return bytes == 4 || bytes == 8 || bytes == 16;
+}
+
+bool IsProvablyDivisible(const PrimExpr &expr, int64_t divisor) {
+  ICHECK_GT(divisor, 0);
+  arith::Analyzer analyzer;
+  arith::ModularSet modular_set = analyzer.modular_set(expr);
+  return modular_set->coeff % divisor == 0 && modular_set->base % divisor == 0;
 }
 
 std::optional<DataType> GetAccessPtrElementType(const PrimExpr &expr) {
@@ -1414,6 +1422,10 @@ std::string CodeGenTileLangHIP::GetBufferRef(DataType t,
   const VarNode *buffer_var_node = buffer_var.get();
   std::ostringstream os;
   std::string vid = GetVarID(buffer_var_node);
+  auto packed_it = fp4_packed_buffers_.find(buffer_var);
+  if (packed_it != fp4_packed_buffers_.end()) {
+    vid = packed_it->second;
+  }
   std::string scope;
   if (alloc_storage_scope_.count(buffer_var_node)) {
     scope = alloc_storage_scope_.at(buffer_var_node);
@@ -1424,11 +1436,9 @@ std::string CodeGenTileLangHIP::GetBufferRef(DataType t,
   // types fp4_e2_4_t etc. are directly addressable as structs).
   if (t.is_float4() && t.is_scalar()) {
     std::string idx_str = PrintExpr(index);
-    auto packed_it = fp4_packed_buffers_.find(buffer_var);
     if (packed_it != fp4_packed_buffers_.end()) {
       // Packed local buffer: use the pre-allocated fp4_e2_2_t array.
-      os << "tl_fp4_packed_load(" << packed_it->second << ", " << idx_str
-         << ")";
+      os << "tl_fp4_packed_load(" << vid << ", " << idx_str << ")";
     } else {
       // Non-packed (e.g. shared) buffer: reinterpret as fp4_e2_2_t*.
       os << "tl_fp4_packed_load((fp4_e2_2_t*)" << vid << ", " << idx_str << ")";
@@ -1491,6 +1501,37 @@ std::string CodeGenTileLangHIP::GetBufferRef(DataType t,
   }
 
   return os.str();
+}
+
+void CodeGenTileLangHIP::VisitExpr_(const BufferLoadNode *op,
+                                    std::ostream &os) { // NOLINT(*)
+  ICHECK_EQ(op->indices.size(), 1)
+      << "Load from non-flat memory not supported.";
+  ICHECK(!op->predicate.defined())
+      << "Predicated buffer load is not supported.";
+
+  DataType value_dtype = op->dtype;
+  DataType element_dtype = op->buffer->dtype;
+  const bool is_packed_fp4_vector =
+      element_dtype.is_float4_e2m1fn() && element_dtype.is_scalar() &&
+      value_dtype.lanes() > 1 && value_dtype.element_of() == element_dtype;
+  if (!is_packed_fp4_vector) {
+    CodeGenC::VisitExpr_(op, os);
+    return;
+  }
+
+  arith::PVar<PrimExpr> base;
+  const int lanes = value_dtype.lanes();
+  const bool is_aligned_unit_stride =
+      arith::ramp(base, 1, lanes).Match(op->indices[0]) &&
+      IsProvablyDivisible(base.Eval(), lanes);
+  ICHECK(is_aligned_unit_stride)
+      << "Packed FP4 vector loads require a unit-stride ramp with a logical "
+         "base provably divisible by the vector lane count, but got "
+      << op->indices[0];
+
+  std::string ref = GetVecLoad(value_dtype, op->buffer.get(), base.Eval());
+  HandleVolatileLoads(ref, op, os);
 }
 
 void CodeGenTileLangHIP::VisitExpr_(const CallNode *op, std::ostream &os) {
@@ -1854,6 +1895,76 @@ void CodeGenTileLangHIP::VisitExpr_(const CallNode *op, std::ostream &os) {
     replacer.register_rule("{c_ref}", c_ref);
     replacer.register_rule("{c_bias}", c_bias);
     os << replacer.rewrite(call_mfma_code);
+  } else if (op->op.same_as(tl::tvm_mfma_scale())) {
+    // gfx950 __builtin_amdgcn_mfma_scale_f32_*_f8f6f4:
+    //   i32x8 A, i32x8 B, accumulator, format A/B,
+    //   scale-byte selector A, packed E8M0 A scale,
+    //   scale-byte selector B, packed E8M0 B scale.
+    ICHECK_EQ(op->args.size(), 18U)
+        << "Invalid number of arguments for tvm_mfma_scale";
+    std::string shape = Downcast<StringImm>(op->args[0])->value;
+    std::string A_layout = Downcast<StringImm>(op->args[1])->value;
+    std::string B_layout = Downcast<StringImm>(op->args[2])->value;
+    std::string A_dtype = Downcast<StringImm>(op->args[3])->value;
+    std::string B_dtype = Downcast<StringImm>(op->args[4])->value;
+    std::string C_dtype = Downcast<StringImm>(op->args[5])->value;
+    ICHECK_EQ(shape, "f32_16x16x128_f8f6f4")
+        << "Unsupported scaled MFMA shape: " << shape;
+    ICHECK(A_layout == "row" && B_layout == "row")
+        << "Matrix core only supports row major";
+    ICHECK_EQ(C_dtype, "float32x4")
+        << "gfx950 16x16x128 scaled MFMA requires float32x4 accumulator";
+
+    auto is_fp4 = [](const std::string &dtype) {
+      return dtype == "float4_e2m1fnx32";
+    };
+    auto is_fp8 = [](const std::string &dtype) {
+      return dtype == "float8_e4m3x32" || dtype == "float8_e4m3fnx32" ||
+             dtype == "float8_e5m2x32";
+    };
+    ICHECK(is_fp4(A_dtype) || is_fp8(A_dtype))
+        << "Unsupported scaled MFMA A dtype: " << A_dtype;
+    ICHECK(is_fp4(B_dtype) || is_fp8(B_dtype))
+        << "Unsupported scaled MFMA B dtype: " << B_dtype;
+    enable_fp4_ = enable_fp4_ || is_fp4(A_dtype) || is_fp4(B_dtype);
+    enable_fp8_ = enable_fp8_ || is_fp8(A_dtype) || is_fp8(B_dtype);
+
+    auto operand_base = [this](const PrimExpr &arg,
+                               bool packed_fp4) -> std::string {
+      if (packed_fp4) {
+        if (const auto *var = arg.as<VarNode>()) {
+          Var var_ref = ffi::GetRef<Var>(var);
+          auto it = fp4_packed_buffers_.find(var_ref);
+          if (it != fp4_packed_buffers_.end()) {
+            return it->second;
+          }
+        }
+      }
+      return this->PrintExpr(arg);
+    };
+    auto operand_expr = [&](const PrimExpr &arg, const PrimExpr &index,
+                            const std::string &dtype) {
+      const bool packed_fp4 = is_fp4(dtype);
+      std::string base = operand_base(arg, packed_fp4);
+      std::string bias = this->PrintExpr(index);
+      if (packed_fp4) {
+        return "tl_mfma_fp4_operand((const unsigned char*)(" + base +
+               ") + 16 * (" + bias + "))";
+      }
+      return "*((const int32x8*)(" + base + ") + (" + bias + "))";
+    };
+
+    std::string a = operand_expr(op->args[8], op->args[9], A_dtype);
+    std::string b = operand_expr(op->args[10], op->args[11], B_dtype);
+    std::string c_ref = this->PrintExpr(op->args[12]);
+    std::string c_bias = this->PrintExpr(op->args[13]);
+    os << "({ *((float32x4*)(" << c_ref << ") + (" << c_bias << ")) = "
+       << "__builtin_amdgcn_mfma_scale_" << shape << "(" << a << ", " << b
+       << ", *((float32x4*)(" << c_ref << ") + (" << c_bias << ")), "
+       << this->PrintExpr(op->args[6]) << ", " << this->PrintExpr(op->args[7])
+       << ", " << this->PrintExpr(op->args[14]) << ", "
+       << this->PrintExpr(op->args[15]) << ", " << this->PrintExpr(op->args[16])
+       << ", " << this->PrintExpr(op->args[17]) << "); })";
   } else if (op->op.same_as(tl::tvm_rdna_wmma())) {
     // arg 0: shape string, e.g. "f32_16x16x16_f16_w32"
     // arg 1: A layout: "row"/"col"
@@ -2199,6 +2310,25 @@ void CodeGenTileLangHIP::VisitStmt_(const BufferStoreNode *op) {
   DataType value_dtype = op->value.dtype();
   DataType element_dtype = op->buffer->dtype;
   Var buffer_var = op->buffer->data;
+
+  const bool is_packed_fp4_vector =
+      element_dtype.is_float4_e2m1fn() && element_dtype.is_scalar() &&
+      value_dtype.lanes() > 1 && value_dtype.element_of() == element_dtype;
+  if (is_packed_fp4_vector) {
+    arith::PVar<PrimExpr> base;
+    const int lanes = value_dtype.lanes();
+    const bool is_aligned_unit_stride =
+        arith::ramp(base, 1, lanes).Match(op->indices[0]) &&
+        IsProvablyDivisible(base.Eval(), lanes);
+    ICHECK(is_aligned_unit_stride)
+        << "Packed FP4 vector stores require a unit-stride ramp with a "
+           "logical base provably divisible by the vector lane count, but "
+           "got "
+        << op->indices[0];
+    std::string value = this->PrintExpr(op->value);
+    this->PrintVecStore(op->buffer.get(), value_dtype, base.Eval(), value);
+    return;
+  }
 
   // FP4 scalar store: use tl_fp4_packed_store to correctly handle nibble-level
   // writes without corrupting the neighbouring nibble.

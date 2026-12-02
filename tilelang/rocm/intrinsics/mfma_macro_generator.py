@@ -26,6 +26,10 @@ from .mfma_layout import (
     shared_16x32_to_local_64x8_layout_B,
     shared_16x64_to_local_64x16_layout_A,
     shared_16x64_to_local_64x16_layout_B,
+    shared_16x128_to_local_64x32_layout_A,
+    shared_16x128_to_local_64x32_layout_A_fp4,
+    shared_128x16_to_local_64x32_layout_B,
+    shared_128x16_to_local_64x32_layout_B_fp4,
     shared_32x32_to_local_64x16_layout_A,
     shared_32x32_to_local_64x16_layout_B,
     thread_id_shared_access_64x1_to_16x4_layout_A,
@@ -36,6 +40,10 @@ from .mfma_layout import (
     thread_id_shared_access_64x8_to_16x32_layout_B,
     thread_id_shared_access_64x16_to_16x64_layout_A,
     thread_id_shared_access_64x16_to_16x64_layout_B,
+    thread_id_shared_access_64x32_to_16x128_layout_A,
+    thread_id_shared_access_64x32_to_16x128_layout_A_fp4,
+    thread_id_shared_access_64x32_to_128x16_layout_B,
+    thread_id_shared_access_64x32_to_128x16_layout_B_fp4,
     thread_id_shared_access_64x16_to_32x32_layout_A,
     thread_id_shared_access_64x16_to_32x32_layout_B,
 )
@@ -288,8 +296,28 @@ class MatrixCoreIntrinEmitter:
                 reverse_index_map = (
                     thread_id_shared_access_64x16_to_16x64_layout_A if transposed else thread_id_shared_access_64x16_to_16x64_layout_B
                 )
+        elif k_dim == 128:
+            operand_dtype = self.b_dtype if is_b else self.a_dtype
+            is_fp4 = DataType(operand_dtype).is_float4_e2m1fn()
+            if is_fp4:
+                index_map_a = shared_16x128_to_local_64x32_layout_A_fp4
+                reverse_map_a = thread_id_shared_access_64x32_to_16x128_layout_A_fp4
+                index_map_b = shared_128x16_to_local_64x32_layout_B_fp4
+                reverse_map_b = thread_id_shared_access_64x32_to_128x16_layout_B_fp4
+            else:
+                index_map_a = shared_16x128_to_local_64x32_layout_A
+                reverse_map_a = thread_id_shared_access_64x32_to_16x128_layout_A
+                index_map_b = shared_128x16_to_local_64x32_layout_B
+                reverse_map_b = thread_id_shared_access_64x32_to_128x16_layout_B
+
+            if is_b:
+                index_map = index_map_a if transposed else index_map_b
+                reverse_index_map = reverse_map_a if transposed else reverse_map_b
+            else:
+                index_map = index_map_b if transposed else index_map_a
+                reverse_index_map = reverse_map_b if transposed else reverse_map_a
         else:
-            raise ValueError("k_dim must be 4 or 16 or 32 or 64 currently")
+            raise ValueError("k_dim must be 4, 16, 32, 64, or 128 currently")
 
         return index_map, reverse_index_map
 
@@ -625,8 +653,13 @@ class MatrixCoreIntrinEmitter:
         elif k_dim == 64:
             transform_func_sr_a = shared_16x64_to_local_64x16_layout_A
             transform_func_sr_b = shared_16x64_to_local_64x16_layout_A
+        elif k_dim == 128:
+            operand_dtype = self.a_dtype if matrix_is_a else self.b_dtype
+            is_fp4 = DataType(operand_dtype).is_float4_e2m1fn()
+            transform_func_sr_a = shared_16x128_to_local_64x32_layout_A_fp4 if is_fp4 else shared_16x128_to_local_64x32_layout_A
+            transform_func_sr_b = transform_func_sr_a
         else:
-            raise ValueError("k_dim must be 4 or 16 or 32 or 64 currently")
+            raise ValueError("k_dim must be 4, 16, 32, 64, or 128 currently")
 
         is_sr_conditions = [False]
         is_sr_conditions.append(matrix_is_a and not transposed)
@@ -797,6 +830,170 @@ class MatrixCoreIntrinEmitter:
             ranges = [Range.from_min_extent(m, e) for m, e in zip(mins, ones)]
             return BufferRegion(obj.buffer, ranges)
         raise ValueError(f"Unsupported argument type for BufferRegion: {type(obj)}")
+
+
+class MatrixCoreScaledIntrinEmitter(MatrixCoreIntrinEmitter):
+    """gfx950 ``v_mfma_scale_f32_16x16x128_f8f6f4`` emitter.
+
+    Data operands use the native 256-bit per-lane carrier.  Scale operands are
+    row-major uint8 E8M0 values with one byte per 32 K elements; each lane
+    loads the byte for its ``lane // 16`` K group and replicates it across the
+    packed dword.  Replication keeps K=128 tails safe while retaining the ISA
+    selector contract (16-tile parity plus 128-K-half parity).
+    """
+
+    MFMA_SHAPE = (16, 16, 128)
+    MFMA_SUFFIX = "f32_16x16x128_f8f6f4"
+    SCALE_GRANULARITY_K = 32
+
+    _FORMAT_CODES = {
+        "float8_e4m3": 0,
+        "float8_e4m3fn": 0,
+        "float8_e5m2": 1,
+        "float4_e2m1fn": 4,
+    }
+
+    def __init__(self, *args, mfma_shape=None, k_pack=1, **kwargs):
+        if mfma_shape is not None and tuple(mfma_shape) != self.MFMA_SHAPE:
+            raise ValueError(f"gfx950 block-scaled MFMA requires shape {self.MFMA_SHAPE}, got {mfma_shape}")
+        if k_pack != 1:
+            raise ValueError("gfx950 block-scaled MFMA requires k_pack=1")
+        super().__init__(*args, mfma_shape=self.MFMA_SHAPE, k_pack=1, **kwargs)
+
+    def _initialize_abbrev(self, a_dtype, b_dtype, accum_dtype):
+        # The scaled instruction uses explicit ISA format codes rather than
+        # the dense MFMA suffix's dtype abbreviations.
+        self.a_dtype_abbrv = str(a_dtype)
+        self.b_dtype_abbrv = str(b_dtype)
+        self.accum_dtype_abbrv = str(accum_dtype)
+
+    def _initialize_mfma_prefix(self, k_dim=128):
+        self.mfma_suffix = self.MFMA_SUFFIX
+
+    @classmethod
+    def format_code(cls, dtype) -> int:
+        dtype_name = str(dtype)
+        try:
+            return cls._FORMAT_CODES[dtype_name]
+        except KeyError as err:
+            raise ValueError(
+                f"gfx950 block-scaled MFMA supports float8_e4m3[fn], float8_e5m2, and float4_e2m1fn operands; got {dtype_name}"
+            ) from err
+
+    @staticmethod
+    def _scale_region_parts(scale_buf: Buffer | BufferRegion):
+        scale_region = MatrixCoreIntrinEmitter._legalize_to_buffer_region(scale_buf)
+        if len(scale_region.region) < 2:
+            raise ValueError("gfx950 block-scaled MFMA scale buffers must be at least 2D")
+        return (
+            scale_region.buffer,
+            [r.min for r in scale_region.region[:-2]],
+            scale_region.region[-2].min,
+            scale_region.region[-1].min,
+        )
+
+    def ldscale(
+        self,
+        SFA_local_buf,
+        SFB_local_buf,
+        SFA_buf: Buffer | BufferRegion,
+        SFB_buf: Buffer | BufferRegion,
+        ki: PrimExpr = 0,
+    ):
+        """Load one packed E8M0 dword per 16x16 output atom.
+
+        ``SFA_buf`` and ``SFB_buf`` are physical staged scale windows.  Their
+        region K minima locate the first scale for the current A/B tile, so
+        logical global K offsets must not be added to these addresses.
+        """
+
+        thread_binding = self.get_thread_binding()
+        warp_row_tiles = self.warp_row_tiles
+        warp_col_tiles = self.warp_col_tiles
+        warp_rows = self.warp_rows
+        warp_cols = self.warp_cols
+        SFA_data, SFA_other, SFA_base_m, SFA_base_k = self._scale_region_parts(SFA_buf)
+        SFB_data, SFB_other, SFB_base_n, SFB_base_k = self._scale_region_parts(SFB_buf)
+
+        @T.macro
+        def _warp_ldscale(SFA_local_buf, SFB_local_buf, SFA_data, SFB_data, thread_binding):
+            tx, warp_n, warp_m = self.extract_thread_binding(thread_binding)
+            lane_mn = tx % 16
+            lane_k = tx // 16
+            scale_k = ki * (self.micro_size_k // self.SCALE_GRANULARITY_K) + lane_k
+            for i in T.unroll(warp_rows, explicit=True):
+                scale_m = warp_m * warp_row_tiles + i * self.micro_size_x + lane_mn
+                scale = T.cast(
+                    SFA_data[tuple(SFA_other) + (SFA_base_m + scale_m, SFA_base_k + scale_k)],
+                    "uint32",
+                )
+                SFA_local_buf[i] = scale * 0x01010101
+            for j in T.unroll(warp_cols, explicit=True):
+                scale_n = warp_n * warp_col_tiles + j * self.micro_size_y + lane_mn
+                scale = T.cast(
+                    SFB_data[tuple(SFB_other) + (SFB_base_n + scale_n, SFB_base_k + scale_k)],
+                    "uint32",
+                )
+                SFB_local_buf[j] = scale * 0x01010101
+
+        return _warp_ldscale(SFA_local_buf, SFB_local_buf, SFA_data, SFB_data, thread_binding)
+
+    def mfma_scale(
+        self,
+        A_local_buf: Buffer,
+        B_local_buf: Buffer,
+        C_local_buf: Buffer,
+        SFA_local_buf: Buffer,
+        SFB_local_buf: Buffer,
+        k_inner: PrimExpr = 0,
+        k_start: PrimExpr = 0,
+    ):
+        from tilelang.rocm.language.tir import tvm_mfma_scale
+
+        warp_rows = self.warp_rows
+        warp_cols = self.warp_cols
+        local_size_a = self.local_size_a
+        local_size_b = self.local_size_b
+        local_size_out = self.local_size_out
+        a_dtype = str(self.a_dtype)
+        b_dtype = str(self.b_dtype)
+        out_dtype = str(self.accum_dtype)
+        compute_a_dtype = f"{a_dtype}x{local_size_a}"
+        compute_b_dtype = f"{b_dtype}x{local_size_b}"
+        compute_out_dtype = f"{out_dtype}x{local_size_out}"
+        format_a = self.format_code(a_dtype)
+        format_b = self.format_code(b_dtype)
+        k_half = (k_start // self.micro_size_k + k_inner) % 2
+
+        @T.macro
+        def _warp_mfma_scale(A_local_buf, B_local_buf, C_local_buf, SFA_local_buf, SFB_local_buf):
+            for i in T.unroll(warp_rows, explicit=True):
+                for j in T.unroll(warp_cols, explicit=True):
+                    # Match the dense ROCm emitter's B/A operand order so the
+                    # existing fragment-C layout and store mapping stay valid.
+                    tvm_mfma_scale(
+                        self.mfma_suffix,
+                        "row",
+                        "row",
+                        compute_b_dtype,
+                        compute_a_dtype,
+                        compute_out_dtype,
+                        format_b,
+                        format_a,
+                        B_local_buf.data,
+                        j,
+                        A_local_buf.data,
+                        i,
+                        C_local_buf.data,
+                        i * warp_cols + j,
+                        j % 2 + 2 * k_half,
+                        SFB_local_buf[j],
+                        i % 2 + 2 * k_half,
+                        SFA_local_buf[i],
+                        dtype=compute_out_dtype,
+                    )
+
+        return _warp_mfma_scale(A_local_buf, B_local_buf, C_local_buf, SFA_local_buf, SFB_local_buf)
 
 
 class MatrixCorePreshuffleIntrinEmitter(MatrixCoreIntrinEmitter):
