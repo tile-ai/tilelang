@@ -1194,7 +1194,7 @@ def test_atomic_max_scalar_fp16():
 
 
 @tilelang.testing.requires_cuda
-@tilelang.testing.requires_cuda_compute_version_ge(8, 0)
+@tilelang.testing.requires_cuda_compute_version_ge(7, 0)
 def test_atomic_max_scalar_bf16():
     run_atomic_max_scalar_literal("bfloat16")
 
@@ -1205,9 +1205,36 @@ def test_atomic_min_scalar_fp16():
 
 
 @tilelang.testing.requires_cuda
-@tilelang.testing.requires_cuda_compute_version_ge(8, 0)
+@tilelang.testing.requires_cuda_compute_version_ge(7, 0)
 def test_atomic_min_scalar_bf16():
     run_atomic_min_scalar_literal("bfloat16")
+
+
+@tilelang.testing.requires_cuda
+@tilelang.testing.requires_cuda_compute_version_ge(7, 0)
+@pytest.mark.parametrize("op", ["max", "min"])
+def test_atomic_extremum_bf16_return_prev(op):
+    atomic = getattr(T, f"atomic_{op}")
+
+    @T.prim_func
+    def main(Values: T.Tensor((32,), T.bfloat16), Dst: T.Tensor((1,), T.bfloat16), Prev: T.Tensor((32,), T.bfloat16)):
+        with T.Kernel(1, threads=32):
+            i = T.get_thread_binding()
+            Prev[i] = atomic(Dst[0], Values[i], memory_order="acq_rel", return_prev=True)
+
+    kernel = tilelang.compile(main, target="cuda")
+    initial, value = (-3.5, -1.5) if op == "max" else (-1.5, -3.5)
+    values = torch.full((32,), value, dtype=torch.bfloat16, device="cuda")
+    dst = torch.full_like(values[:1], initial)
+    prev = torch.full_like(values, float("nan"))
+    kernel(values, dst, prev)
+    assert dst.item() == value
+    assert sorted(prev.tolist()) == sorted([initial] + [value] * 31)
+
+    values.fill_(initial)
+    kernel(values, dst, prev)
+    assert dst.item() == value
+    assert prev.tolist() == [value] * 32
 
 
 def test_atomic_load_store():
