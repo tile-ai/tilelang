@@ -589,8 +589,12 @@ def test_size80_backend_lowering_covers_second_physical_chunk():
     %src = pto.castptr %base : i64 -> !pto.ptr<f32, ub>
     %dst = pto.castptr %dest : i64 -> !pto.ptr<f32, ub>
     pto.vecscope {
-      %v = pto.vmi.vload %src[%start], %stride {group = 1 : i64} : !pto.ptr<f32, ub> -> !pto.vmi.vreg<80xf32>
-      pto.vmi.vstore %v, %dst[%start], %stride {group = 1 : i64} : !pto.vmi.vreg<80xf32>, !pto.ptr<f32, ub>
+      %v = "pto.vmi.vload"(%src, %start, %stride)
+          <{group = 1 : i64, operandSegmentSizes = array<i32: 1, 1, 1, 0>}>
+          : (!pto.ptr<f32, ub>, index, index) -> !pto.vmi.vreg<80xf32>
+      "pto.vmi.vstore"(%v, %dst, %start, %stride)
+          <{group = 1 : i64, operandSegmentSizes = array<i32: 1, 1, 1, 1, 0, 0>}>
+          : (!pto.vmi.vreg<80xf32>, !pto.ptr<f32, ub>, index, index) -> ()
     }
     return
   }
