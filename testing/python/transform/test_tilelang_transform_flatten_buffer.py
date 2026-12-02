@@ -65,5 +65,36 @@ def test_flatten_buffer_keeps_safe_tvm_access_ptr_offset_int32():
     assert str(after_offsets[0].dtype) == "int32"
 
 
+def _collect_buffer_store_indices(func: tvm.tirx.PrimFunc):
+    indices = []
+
+    def _visit(node):
+        if isinstance(node, tvm.tirx.BufferStore):
+            indices.append(node.indices[0])
+
+    tvm.tirx.stmt_functor.post_order_visit(func.body, _visit)
+    return indices
+
+
+def test_flatten_buffer_constant_index_above_int32_is_not_wrapped():
+    # (70000 - 1) * 70000 + (70000 - 1) = 4899999999 does not fit in int32.
+    @T.prim_func
+    def before(B: T.Buffer((70000, 70000), "int8")):
+        B[69999, 69999] = T.int8(1)
+        for j in T.serial(4):
+            B[69999, j] = T.int8(1)
+        B[1, 1] = T.int8(1)
+
+    mod = tvm.IRModule.from_expr(before.with_attr("global_symbol", "main"))
+    mod = tilelang.transform.FlattenBuffer()(mod)
+    const_idx, loop_idx, small_idx = _collect_buffer_store_indices(mod["main"])
+    assert str(const_idx.dtype) == "int64"
+    assert int(const_idx) == 4899999999
+    assert str(loop_idx.dtype) == "int64"
+    assert "4899930000" in str(loop_idx)
+    assert str(small_idx.dtype) == "int32"
+    assert int(small_idx) == 70001
+
+
 if __name__ == "__main__":
     tilelang.testing.main()
