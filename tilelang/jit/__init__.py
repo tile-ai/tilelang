@@ -26,7 +26,7 @@ from collections.abc import Iterable
 
 from tilelang import tvm as tvm
 from tilelang.language.eager import PrimFunc, prim_func, JITFunc
-from tilelang.language.eager.builder import _make_jit_key
+from tilelang.language.eager.builder import _EAGER_FAST_MISS, _make_jit_key
 from tvm.target import Target
 from contextlib import nullcontext
 
@@ -740,24 +740,37 @@ class JITImpl(Generic[_P, _KP, _T, _Ret]):
         return not has_tune_params and isinstance(self.func, JITFunc) and not self.func.tensor_args
 
     def __call__(self, *args: _P.args, **kwargs: _P.kwargs) -> _Ret:
-        # Separate out the tuning parameters from the user's kwargs
-        # Whether to return the compile arguments (out_idx, target, target_host, etc.) for autotuner cache
-        return_compile_arguments = kwargs.pop("__return_compile_arguments", False)
-        if return_compile_arguments:
-            logger.warning("`__return_compile_arguments` is deprecated and will be removed in future versions.")
-            compile_args = {
-                "out_idx": self.out_idx,
-                "execution_backend": self.execution_backend,
-                "target": self.target,
-                "target_host": self.target_host,
-                "verbose": self.verbose,
-                "pass_configs": self.pass_configs,
-                "compile_flags": self.compile_flags,
-            }
-            return compile_args
-
-        has_tune_params = "__tune_params" in kwargs
-        kwargs.update(kwargs.pop("__tune_params", {}))
+        if not kwargs:
+            if self.mode == "eager" and isinstance(self.func, JITFunc):
+                result = self.func._try_eager_positional(args, self._kernel_cache)
+                if result is not _EAGER_FAST_MISS:
+                    return result
+            has_tune_params = False
+        else:
+            # Separate out the tuning parameters from the user's kwargs
+            # Whether to return the compile arguments (out_idx, target, target_host, etc.) for autotuner cache
+            if "__return_compile_arguments" in kwargs:
+                return_compile_arguments = kwargs.pop("__return_compile_arguments")
+                if return_compile_arguments:
+                    logger.warning("`__return_compile_arguments` is deprecated and will be removed in future versions.")
+                    return {
+                        "out_idx": self.out_idx,
+                        "execution_backend": self.execution_backend,
+                        "target": self.target,
+                        "target_host": self.target_host,
+                        "verbose": self.verbose,
+                        "pass_configs": self.pass_configs,
+                        "compile_flags": self.compile_flags,
+                    }
+            if "__tune_params" in kwargs:
+                has_tune_params = True
+                kwargs.update(kwargs.pop("__tune_params"))
+            else:
+                has_tune_params = False
+                if self.mode == "eager" and isinstance(self.func, JITFunc):
+                    result = self.func._try_eager_kwargs(args, kwargs, self._kernel_cache)
+                    if result is not _EAGER_FAST_MISS:
+                        return result
 
         # infer mode early, before parse_args needs it
         if self.mode == "auto":
