@@ -273,6 +273,11 @@ def _par_compile_process(
         try:
             fn_out_idx, fn_pass_configs, fn_compile_flags = _merge_func_compile_args(func, out_idx, pass_configs, compile_flags)
             normalized_pc = normalize_pass_configs(fn_pass_configs)
+            # Match cached() validation before the process path probes caches.
+            if normalized_pc.get("tl.ascend_exception_dump", False) and (
+                backend_context.module.name not in ("ascend", "pto") or backend_context.execution_backend.name != "tvm_ffi"
+            ):
+                raise ValueError("tl.ascend_exception_dump supports only Ascend/PTO backends with execution_backend='tvm_ffi'")
             key, cached_kernel = cache.lookup(
                 func=func,
                 out_idx=fn_out_idx,

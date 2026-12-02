@@ -27,6 +27,7 @@ def dynamic_copy(
 def test_exception_dump_is_opt_in(target):
     ordinary = tilelang.lower(dynamic_copy, target=target)
     assert "ExceptionDumpInfo" not in ordinary.kernel_source
+    assert "__tl_dump_numel_" not in ordinary.kernel_source
     with tvm.transform.PassContext(config={"tl.ascend_exception_dump": True}):
         instrumented = tilelang.lower(dynamic_copy, target=target)
     assert "ExceptionDumpInfo" not in instrumented.kernel_source
@@ -39,10 +40,13 @@ def test_exception_dump_is_opt_in(target):
         )
 
 
-def _split_module(dtype="float32", strides=None, tensor_count=1, elem_offset=0):
+def _split_module(dtype="float32", strides=None, tensor_count=1, elem_offset=0, shape=None):
     n = tirx.Var("n", "int32")
     kernel = tvm.ir.GlobalVar("copy_kernel")
-    buffers = [tirx.decl_buffer((n, 8), dtype, name=f"buffer_{i}", strides=strides, elem_offset=elem_offset) for i in range(tensor_count)]
+    buffers = [
+        tirx.decl_buffer((n, 8) if shape is None else shape, dtype, name=f"buffer_{i}", strides=strides, elem_offset=elem_offset)
+        for i in range(tensor_count)
+    ]
     handles = [tirx.Var(f"handle_{i}", "handle") for i in range(tensor_count)]
     device_params = [tirx.Var(f"device_{i}", "handle") for i in range(tensor_count)]
     callee = tirx.PrimFunc([*device_params, n], tirx.Evaluate(0)).with_attr("target", tvm.target.Target("ascend"))
@@ -62,9 +66,25 @@ def test_host_shapes_survive_without_device_buffer_accesses():
     assert int(tvm.arith.Analyzer().simplify(value)) == 56
 
 
-def test_exception_dump_accepts_explicit_dense_strides():
-    mod = annotate_exception_dump(_split_module(strides=(8, 1)))
+@pytest.mark.parametrize("shape,strides", [(None, (8, 1)), ((1, 8), (64, 1)), ((8, 1), (1, 64))])
+def test_exception_dump_accepts_explicit_dense_strides(shape, strides):
+    mod = annotate_exception_dump(_split_module(shape=shape, strides=strides))
     assert len(mod["copy_kernel"].attrs[EXCEPTION_DUMP_ATTR]) == 1
+
+
+@pytest.mark.parametrize("allocation_kind", ["block", "alloc_buffer"])
+def test_exception_dump_rejects_host_allocated_workspace_by_name(allocation_kind):
+    mod = _split_module()
+    host = mod["main"]
+    workspace = next(iter(host.buffer_map.values()))
+    if allocation_kind == "block":
+        block = tirx.SBlock([], [], [], "root", host.body, alloc_buffers=[workspace])
+        body = tirx.SBlockRealize([], True, block)
+    else:
+        body = tirx.SeqStmt([tirx.AllocBuffer(workspace), host.body])
+    mod.update_func(mod.get_global_var("main"), tirx.PrimFunc([host.params[-1]], body))
+    with pytest.raises(ValueError, match="host-allocated workspace 'buffer_0'"):
+        annotate_exception_dump(mod)
 
 
 @pytest.mark.parametrize("dtype", ["float8_e4m3fn", "float8_e5m2", "float8_e8m0fnu"])
@@ -147,6 +167,40 @@ def test_exception_dump_rejects_unsupported_backend_before_any_cache_hit(monkeyp
     monkeypatch.setattr(JITKernel, "_compile_and_create_adapter", fail_compile)
     with pytest.raises(ValueError, match="execution_backend='tvm_ffi'"):
         tilelang.compile(dynamic_copy, target=target, execution_backend=execution_backend, pass_configs={"tl.ascend_exception_dump": True})
+
+
+@pytest.mark.parametrize("target,execution_backend", [("ascend", "cython"), ("pto", "pto")])
+@pytest.mark.parametrize("ignore_error", [False, True])
+def test_process_exception_dump_rejects_unsupported_backend_before_cache_lookup(
+    monkeypatch, tmp_path, target, execution_backend, ignore_error
+):
+    import concurrent.futures
+
+    from tilelang.cache import _resolve_cache_dispatch
+    from tilelang.env import CacheState, env
+
+    monkeypatch.setattr(env, "TILELANG_CACHE_DIR", str(tmp_path))
+    monkeypatch.setattr(env, "TILELANG_DISABLE_CACHE", "0")
+    monkeypatch.setattr(CacheState, "_enabled", True)
+    cache, _, _ = _resolve_cache_dispatch(target, None, execution_backend, False)
+
+    def unexpected_lookup_or_worker(*args, **kwargs):
+        pytest.fail("unsupported dump backend must fail before cache lookup or worker creation")
+
+    monkeypatch.setattr(cache, "lookup", unexpected_lookup_or_worker)
+    monkeypatch.setattr(concurrent.futures, "ProcessPoolExecutor", unexpected_lookup_or_worker)
+    kwargs = dict(
+        target=target,
+        execution_backend=execution_backend,
+        pass_configs={"tl.ascend_exception_dump": True},
+        executor="process",
+        ignore_error=ignore_error,
+    )
+    if ignore_error:
+        assert tilelang.par_compile([dynamic_copy], **kwargs) == [None]
+    else:
+        with pytest.raises(ValueError, match="execution_backend='tvm_ffi'"):
+            tilelang.par_compile([dynamic_copy], **kwargs)
 
 
 def test_direct_lower_rejects_cython_exception_dump():

@@ -1,8 +1,10 @@
 # Ascend AI Core exception dump
 
 The Ascend and PTO backends can save kernel buffer data when an AI Core hardware
-exception occurs. This helps recover inputs after illegal memory accesses and
-other device execution failures. The feature is disabled by default.
+exception occurs. Dumps capture readable buffer memory after illegal memory
+accesses and other device execution failures. Inputs and outputs, including
+in-place inputs, may already be partially updated when the fault occurs.
+The feature is disabled by default.
 
 For implementation details, see the [design document in Chinese](ascend_exception_dump_design_zh.md).
 
@@ -51,7 +53,9 @@ The feature accepts contiguous tensor buffers, including dynamic shapes, with at
 most **16 tensor arguments per generated device kernel**. Generated kernel names
 must contain **fewer than 128 UTF-8 bytes**. Non-contiguous strides, nonzero or
 symbolic element offsets, indeterminate storage sizes and external source-code kernels
-are rejected when dumping is enabled.
+are rejected when dumping is enabled. Host-allocated workspaces passed to device
+kernels (for example, `T.alloc_global`) are also rejected by name; the current
+Ascend TVM-FFI runtime does not allocate device memory for them.
 The selected backend and operation must also support the tensor dtype.
 
 Host control flow and disk-cache restore use the existing TVM-FFI framework.

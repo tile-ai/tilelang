@@ -50,7 +50,20 @@ def annotate_exception_dump(mod: IRModule) -> IRModule:
         # may already have lost Buffer nodes, while the host map still has shape.
         buffers = {buffer.data: buffer for buffer in func.buffer_map.values()}
 
-        def rewrite_call(node, buffers=buffers):
+        workspaces = {}
+
+        def collect_allocations(node, workspaces=workspaces):
+            # AscendDeviceAPI cannot allocate host workspaces. Detect both IR
+            # forms so dump mode reports them instead of silently omitting them.
+            if isinstance(node, tirx.AllocBuffer):
+                workspaces[node.buffer.data] = node.buffer
+            elif isinstance(node, tirx.SBlock):
+                for buffer in node.alloc_buffers:
+                    workspaces[buffer.data] = buffer
+
+        tirx.stmt_functor.post_order_visit(func.body, collect_allocations)
+
+        def rewrite_call(node, buffers=buffers, workspaces=workspaces):
             if not isinstance(node, tirx.Call) or not isinstance(node.op, ir.GlobalVar):
                 return None
             callee = mod[node.op]
@@ -66,6 +79,9 @@ def annotate_exception_dump(mod: IRModule) -> IRModule:
             for pointer_index, argument in enumerate(node.args):
                 buffer = buffers.get(argument) if isinstance(argument, tirx.Var) else None
                 if buffer is None:
+                    workspace = workspaces.get(argument) if isinstance(argument, tirx.Var) else None
+                    if workspace is not None:
+                        raise ValueError(f"Ascend exception dump does not support host-allocated workspace '{workspace.name}'")
                     continue
                 dtype = str(buffer.dtype)
                 storage_dtype = DataType(dtype)
@@ -80,6 +96,9 @@ def annotate_exception_dump(mod: IRModule) -> IRModule:
                 if buffer.strides:
                     expected_stride = tirx.const(1, "int64")
                     for stride, extent in zip(reversed(buffer.strides), reversed(buffer.shape)):
+                        # A singleton axis never changes the addressed offset.
+                        if analyzer.can_prove_equal(extent, 1):
+                            continue
                         if not analyzer.can_prove_equal(stride, expected_stride):
                             raise ValueError("Ascend exception dump requires contiguous tensor buffers")
                         expected_stride = expected_stride * tirx.Cast("int64", extent)

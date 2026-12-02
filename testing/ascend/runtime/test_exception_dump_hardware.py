@@ -203,6 +203,11 @@ os._exit(0)
 @pytest.mark.parametrize("fault_rows", [2, 5])
 def test_real_ai_core_exception_dump_roundtrip(tmp_path, mode, fault_rows, backend):
     """NULL output -> real CANN callback -> custom dump -> exact input bytes."""
+    # Check recovery prerequisites before launching a faulting child process.
+    ascend_home = os.environ.get("ASCEND_HOME_PATH")
+    assert ascend_home, "CANN parser requires ASCEND_HOME_PATH to be set"
+    parser = (Path(ascend_home) / "tools/msaicerr/msaicerr.py").resolve()
+    assert parser.is_file(), f"CANN parser is missing: {parser}"
     root = tmp_path.resolve()
     child = root / "fault_child.py"
     child.write_text(_CHILD)
@@ -242,7 +247,6 @@ def test_real_ai_core_exception_dump_roundtrip(tmp_path, mode, fault_rows, backe
     # dump; no production file-discovery or dtype-decoding wrapper is needed.
     assert len(fault["dump_files"]) == 1, fault["dump_files"]
     dump_file = Path(fault["dump_files"][0])
-    parser = Path(env["ASCEND_HOME_PATH"]) / "tools/msaicerr/msaicerr.py"
     parsed_dir = root / "parsed"
     parsed_dir.mkdir()
     parsed = subprocess.run(
@@ -290,3 +294,18 @@ def test_real_ai_core_exception_dump_roundtrip(tmp_path, mode, fault_rows, backe
     report = {"passed": True, "plan": plan, "fault": fault, "checks": checks}
     (root / "report.json").write_text(json.dumps(report, indent=2))
     print("REAL_AI_CORE_DUMP_ROUNDTRIP_PASSED", root, flush=True)
+
+
+@pytest.mark.parametrize("ascend_home", [None, "missing-cann"])
+def test_missing_cann_parser_fails_before_fault_launch(monkeypatch, tmp_path, ascend_home):
+    if ascend_home is None:
+        monkeypatch.delenv("ASCEND_HOME_PATH", raising=False)
+    else:
+        monkeypatch.setenv("ASCEND_HOME_PATH", str(tmp_path / ascend_home))
+
+    def unexpected_child(*args, **kwargs):
+        pytest.fail("a hardware fault must not be launched without the CANN parser")
+
+    monkeypatch.setattr(subprocess, "run", unexpected_child)
+    with pytest.raises(AssertionError, match="CANN parser"):
+        test_real_ai_core_exception_dump_roundtrip(tmp_path, "vector", 2, "ascend")

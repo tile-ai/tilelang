@@ -383,6 +383,9 @@ CANN 9.3 的解析器会优先为能用 NumPy 表示的 dtype 生成 `.npy`，
 
 此时既能看到 host 对设备函数的调用，也能从 host `PrimFunc.buffer_map`
 获得 buffer 的 dtype、shape、strides 和元素偏移。
+当前 Ascend TVM-FFI runtime 不负责设备内存分配，因此不支持传给设备函数的
+`T.alloc_global` 等 host 工作区。插桩检查 `AllocBuffer` 和 `SBlock.alloc_buffers`，
+发现这类实参时按工作区名称报错，避免静默跳过。
 不能仅依赖设备函数体：`LowerAccessPtr` 等变换可能已将搬运操作降低成指针访问，
 纯 DMA kernel 的函数体中也可能没有可用于恢复完整 shape 的 Buffer 节点。
 
@@ -585,7 +588,9 @@ stub 构建复用已加载 CANN 的实际句柄，兼容 LOCAL/GLOBAL 加载；
 关闭本特性时，不因缺少这些可选接口而阻断原有启动。
 启用且接口缺失时，注册步骤报错，阻止缺少回调保护的启动。
 
-注册使用 `std::call_once`。成功注册后复用已有回调；注册失败抛出异常，允许后续重试。
+注册使用 `std::call_once`。成功注册后复用已有回调；注册接口调用失败会抛出异常，允许后续重试。
+API 符号表只在首次使用时解析一次：如果首次发现缺少必需符号，后续注册尝试仍复用该表，
+不会重新发现后来才加载的符号。此时需修正 CANN 环境后重启进程。
 回调在进程内共享，可能收到未插桩 kernel 的异常通知，因此解码器必须能够忽略外来参数。
 
 ### 7.2 读取和识别参数
