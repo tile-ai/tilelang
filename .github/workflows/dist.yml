@@ -484,15 +484,10 @@ jobs:
           fetch-depth: 1
 
       - name: Set environment (self-hosted runners)
-        run: |
-          # Hide sensitive data in logs for self-hosted runners
-          if [[ -n "${{ secrets.SECRET_PATH_PREFIXES }}" ]]; then
-            echo "::add-mask::${{ secrets.SECRET_PATH_PREFIXES }}"
-            # Colon separated list of secrets to mask
-            for secret in $(echo "${{ secrets.SECRET_PATH_PREFIXES }}" | tr ':' '\n'); do
-              echo "::add-mask::${secret}"
-            done
-          fi
+        env:
+          RUNNER_TOOL_CACHE: ${{ runner.tool_cache }}
+          SECRET_PATH_PREFIXES: ${{ secrets.SECRET_PATH_PREFIXES }}
+        run: bash .github/scripts/self-hosted-runner.sh setup
 
       - name: Set environment (CUDA)
         if: contains(matrix.target.toolkit, 'CUDA')
@@ -558,6 +553,9 @@ jobs:
           cache-local-path: ${{ env.UV_CACHE_DIR }}
           ignore-nothing-to-cache: true
 
+      - name: Prune stale uv cache entries (self-hosted runners)
+        run: bash .github/scripts/self-hosted-runner.sh prune-uv
+
       - name: Download built wheels
         uses: actions/download-artifact@v8
         with:
@@ -597,6 +595,13 @@ jobs:
               rm -rf test-venv
             )
           done
+
+      - name: Clean up job workspace and caches (self-hosted runners)
+        if: always()
+        run: |
+          SCRIPT="${RUNNER_TEMP}/self-hosted-runner.sh"
+          [[ -f "${SCRIPT}" ]] || SCRIPT=".github/scripts/self-hosted-runner.sh"
+          [[ -f "${SCRIPT}" ]] && bash "${SCRIPT}" cleanup test-venv wheelhouse || true
 
   test-wheels-ascend:
     name: Test built wheels on Ascend NPU (CANN ${{ matrix.cann }}, Python ${{ matrix.python }})
@@ -659,10 +664,13 @@ jobs:
             fi
           done
           export LD_LIBRARY_PATH="/usr/local/Ascend/lib64:/usr/local/Ascend/driver/lib64:/usr/local/Ascend/driver/lib64/common:/usr/local/Ascend/driver/lib64/driver:/usr/local/Ascend/driver_libs:${LD_LIBRARY_PATH:-}"
-          # Persist the CANN environment for subsequent test steps.
+          export TMPDIR="${RUNNER_TEMP}/tmp"
+          export TILELANG_CACHE_DIR="${RUNNER_TEMP}/tilelang-cache"
+          mkdir -p "${TMPDIR}" "${TILELANG_CACHE_DIR}"
+          # Persist the CANN environment and per-job cache directories for subsequent test steps.
           for ENV_NAME in PATH LD_LIBRARY_PATH PYTHONPATH BISHENG_HOME TOOLCHAIN_HOME \
             ASCEND_HOME_PATH ASCEND_TOOLKIT_HOME ASCEND_OPP_PATH ASCEND_AICPU_PATH \
-            ASCEND_CUSTOM_OPP_PATH; do
+            ASCEND_CUSTOM_OPP_PATH TMPDIR TILELANG_CACHE_DIR; do
             if [[ -v "${ENV_NAME}" ]]; then
               echo "${ENV_NAME}=${!ENV_NAME}" >> "${GITHUB_ENV}"
             fi
@@ -770,6 +778,17 @@ jobs:
             echo "| AscendC examples | ${EXAMPLES_RESULT} |"
             echo "| AscendC unit tests | ${UNIT_RESULT} |"
           } >> "${GITHUB_STEP_SUMMARY}"
+
+      - name: Clean up Ascend workspace and per-job caches
+        if: ${{ always() }}
+        shell: bash
+        run: |
+          if [[ -d tilelang.src-hidden && ! -e tilelang ]]; then
+            mv tilelang.src-hidden tilelang || true
+          fi
+          SCRIPT="${RUNNER_TEMP}/self-hosted-runner.sh"
+          [[ -f "${SCRIPT}" ]] || SCRIPT=".github/scripts/self-hosted-runner.sh"
+          [[ -f "${SCRIPT}" ]] && bash "${SCRIPT}" cleanup .venv wheelhouse tilelang.src-hidden || true
 
   list-artifacts:
     name: List artifacts

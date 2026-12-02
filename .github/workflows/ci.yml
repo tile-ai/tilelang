@@ -133,30 +133,10 @@ jobs:
 
       - name: Set environment (self-hosted runners)
         if: startsWith(matrix.runner.name, 'self-hosted')
-        run: |
-          # Hide sensitive data in logs for self-hosted runners
-          if [[ -n "${{ secrets.SECRET_PATH_PREFIXES }}" ]]; then
-            echo "::add-mask::${{ secrets.SECRET_PATH_PREFIXES }}"
-            # Colon separated list of secrets to mask
-            for secret in $(echo "${{ secrets.SECRET_PATH_PREFIXES }}" | tr ':' '\n'); do
-              echo "::add-mask::${secret}"
-            done
-          fi
-
-          # Use runner tool_cache as cache root for self-hosted runners to avoid internet connection
-          # issues and to share cache between jobs.
-          export XDG_CACHE_HOME="${{ runner.tool_cache }}/.ci-cache-${{ github.workflow }}"
-          echo "XDG_CACHE_HOME=${XDG_CACHE_HOME}" | tee -a "${GITHUB_ENV}"
-          echo "PIP_CACHE_DIR=${XDG_CACHE_HOME}/pip" | tee -a "${GITHUB_ENV}"
-          echo "UV_CACHE_DIR=${XDG_CACHE_HOME}/uv" | tee -a "${GITHUB_ENV}"
-          echo "PRE_COMMIT_HOME=${XDG_CACHE_HOME}/pip/.pre-commit" | tee -a "${GITHUB_ENV}"
-
-          # Isolate JIT temporary artifacts per job under RUNNER_TEMP so concurrent
-          # runners never collide in /tmp or exhaust a small /tmp tmpfs, and GitHub
-          # Actions cleans them up automatically when the job finishes.
-          export TMPDIR="${RUNNER_TEMP}/tmp"
-          mkdir -p "${TMPDIR}"
-          echo "TMPDIR=${TMPDIR}" | tee -a "${GITHUB_ENV}"
+        env:
+          RUNNER_TOOL_CACHE: ${{ runner.tool_cache }}
+          SECRET_PATH_PREFIXES: ${{ secrets.SECRET_PATH_PREFIXES }}
+        run: bash .github/scripts/self-hosted-runner.sh setup
 
       # Use the ccache action only on GitHub-hosted runners, where it manages
       # remote cache restore/save. Self-hosted runners use a local cache below.
@@ -330,6 +310,10 @@ jobs:
             requirements*.txt
             .pre-commit-config.yaml
 
+      - name: Prune stale uv cache entries (self-hosted runners)
+        if: startsWith(matrix.runner.name, 'self-hosted')
+        run: bash .github/scripts/self-hosted-runner.sh prune-uv
+
       - name: Setup venv
         id: setup-venv
         run: |
@@ -491,6 +475,13 @@ jobs:
             ls -alh $(git status --ignored --porcelain | grep -vE '/$' | grep -oE '\S+$')
           fi
 
+      - name: Clean up job workspace and caches (self-hosted runners)
+        if: ${{ always() && startsWith(matrix.runner.name, 'self-hosted') }}
+        run: |
+          SCRIPT="${RUNNER_TEMP}/self-hosted-runner.sh"
+          [[ -f "${SCRIPT}" ]] || SCRIPT=".github/scripts/self-hosted-runner.sh"
+          [[ -f "${SCRIPT}" ]] && bash "${SCRIPT}" cleanup .venv build || true
+
   ascend:
     name: Test for ${{ matrix.backend.name }}
     if: |
@@ -548,10 +539,13 @@ jobs:
             fi
           done
           export LD_LIBRARY_PATH="/usr/local/Ascend/lib64:/usr/local/Ascend/driver/lib64:/usr/local/Ascend/driver/lib64/common:/usr/local/Ascend/driver/lib64/driver:/usr/local/Ascend/driver_libs:${LD_LIBRARY_PATH:-}"
-          # Persist the CANN environment for subsequent test steps.
+          export TMPDIR="${RUNNER_TEMP}/tmp"
+          export TILELANG_CACHE_DIR="${RUNNER_TEMP}/tilelang-cache"
+          mkdir -p "${TMPDIR}" "${TILELANG_CACHE_DIR}"
+          # Persist the CANN environment and per-job cache directories for subsequent test steps.
           for ENV_NAME in PATH LD_LIBRARY_PATH PYTHONPATH BISHENG_HOME TOOLCHAIN_HOME \
             ASCEND_HOME_PATH ASCEND_TOOLKIT_HOME ASCEND_OPP_PATH ASCEND_AICPU_PATH \
-            ASCEND_CUSTOM_OPP_PATH; do
+            ASCEND_CUSTOM_OPP_PATH TMPDIR TILELANG_CACHE_DIR; do
             if [[ -v "${ENV_NAME}" ]]; then
               echo "${ENV_NAME}=${!ENV_NAME}" >> "${GITHUB_ENV}"
             fi
@@ -684,6 +678,14 @@ jobs:
             echo "| Unit tests | ${UNIT_RESULT} |"
           } >> "${GITHUB_STEP_SUMMARY}"
 
+      - name: Clean up Ascend workspace and per-job caches
+        if: ${{ always() }}
+        shell: bash
+        run: |
+          SCRIPT="${RUNNER_TEMP}/self-hosted-runner.sh"
+          [[ -f "${SCRIPT}" ]] || SCRIPT=".github/scripts/self-hosted-runner.sh"
+          [[ -f "${SCRIPT}" ]] && bash "${SCRIPT}" cleanup .venv build || true
+
   cutedsl:
     name: Test for CuTeDSL with Python 3.12 and CUDA-auto (on self-hosted-nvidia)
     if: |
@@ -702,30 +704,10 @@ jobs:
           submodules: recursive
 
       - name: Set environment (self-hosted runners)
-        run: |
-          # Hide sensitive data in logs for self-hosted runners
-          if [[ -n "${{ secrets.SECRET_PATH_PREFIXES }}" ]]; then
-            echo "::add-mask::${{ secrets.SECRET_PATH_PREFIXES }}"
-            # Colon separated list of secrets to mask
-            for secret in $(echo "${{ secrets.SECRET_PATH_PREFIXES }}" | tr ':' '\n'); do
-              echo "::add-mask::${secret}"
-            done
-          fi
-
-          # Use runner tool_cache as cache root for self-hosted runners to avoid internet connection
-          # issues and to share cache between jobs.
-          export XDG_CACHE_HOME="${{ runner.tool_cache }}/.ci-cache-${{ github.workflow }}"
-          echo "XDG_CACHE_HOME=${XDG_CACHE_HOME}" | tee -a "${GITHUB_ENV}"
-          echo "PIP_CACHE_DIR=${XDG_CACHE_HOME}/pip" | tee -a "${GITHUB_ENV}"
-          echo "UV_CACHE_DIR=${XDG_CACHE_HOME}/uv" | tee -a "${GITHUB_ENV}"
-          echo "PRE_COMMIT_HOME=${XDG_CACHE_HOME}/pip/.pre-commit" | tee -a "${GITHUB_ENV}"
-
-          # Isolate JIT temporary artifacts per job under RUNNER_TEMP so concurrent
-          # runners never collide in /tmp or exhaust a small /tmp tmpfs, and GitHub
-          # Actions cleans them up automatically when the job finishes.
-          export TMPDIR="${RUNNER_TEMP}/tmp"
-          mkdir -p "${TMPDIR}"
-          echo "TMPDIR=${TMPDIR}" | tee -a "${GITHUB_ENV}"
+        env:
+          RUNNER_TOOL_CACHE: ${{ runner.tool_cache }}
+          SECRET_PATH_PREFIXES: ${{ secrets.SECRET_PATH_PREFIXES }}
+        run: bash .github/scripts/self-hosted-runner.sh setup
 
       - name: Setup ccache (self-hosted runners)
         run: |
@@ -801,6 +783,9 @@ jobs:
             requirements*.txt
             .pre-commit-config.yaml
 
+      - name: Prune stale uv cache entries (self-hosted runners)
+        run: bash .github/scripts/self-hosted-runner.sh prune-uv
+
       - name: Setup venv
         id: setup-venv
         run: |
@@ -869,3 +854,10 @@ jobs:
           if git status --ignored --porcelain | grep -qvE '/$'; then
             ls -alh $(git status --ignored --porcelain | grep -vE '/$' | grep -oE '\S+$')
           fi
+
+      - name: Clean up job workspace and caches (self-hosted runners)
+        if: always()
+        run: |
+          SCRIPT="${RUNNER_TEMP}/self-hosted-runner.sh"
+          [[ -f "${SCRIPT}" ]] || SCRIPT=".github/scripts/self-hosted-runner.sh"
+          [[ -f "${SCRIPT}" ]] && bash "${SCRIPT}" cleanup .venv build || true

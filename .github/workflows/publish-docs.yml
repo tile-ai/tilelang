@@ -30,6 +30,12 @@ jobs:
           fetch-depth: 0
           submodules: recursive
 
+      - name: Set environment (self-hosted runners)
+        env:
+          RUNNER_TOOL_CACHE: ${{ runner.tool_cache }}
+          SECRET_PATH_PREFIXES: ${{ secrets.SECRET_PATH_PREFIXES }}
+        run: bash .github/scripts/self-hosted-runner.sh setup
+
       - name: Setup Python
         uses: actions/setup-python@v7
         with:
@@ -60,3 +66,10 @@ jobs:
           else
             echo "No changes detected, skipping commit and push."
           fi
+
+      - name: Clean up job workspace and caches (self-hosted runners)
+        if: always()
+        run: |
+          SCRIPT="${RUNNER_TEMP}/self-hosted-runner.sh"
+          [[ -f "${SCRIPT}" ]] || SCRIPT=".github/scripts/self-hosted-runner.sh"
+          [[ -f "${SCRIPT}" ]] && bash "${SCRIPT}" cleanup .venv docs/_build target_repo || true

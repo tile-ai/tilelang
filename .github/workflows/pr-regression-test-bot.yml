@@ -93,23 +93,10 @@ jobs:
 
       - name: Set environment (self-hosted runners)
         if: startsWith(matrix.runner.name, 'self-hosted')
-        run: |
-          # Hide sensitive data in logs for self-hosted runners
-          if [[ -n "${{ secrets.SECRET_PATH_PREFIXES }}" ]]; then
-            echo "::add-mask::${{ secrets.SECRET_PATH_PREFIXES }}"
-            # Colon separated list of secrets to mask
-            for secret in $(echo "${{ secrets.SECRET_PATH_PREFIXES }}" | tr ':' '\n'); do
-              echo "::add-mask::${secret}"
-            done
-          fi
-
-          # Use runner tool_cache as cache root for self-hosted runners to avoid internet connection
-          # issues and to share cache between jobs.
-          export XDG_CACHE_HOME="${{ runner.tool_cache }}/.ci-cache-${{ github.workflow }}"
-          echo "XDG_CACHE_HOME=${XDG_CACHE_HOME}" | tee -a "${GITHUB_ENV}"
-          echo "PIP_CACHE_DIR=${XDG_CACHE_HOME}/pip" | tee -a "${GITHUB_ENV}"
-          echo "UV_CACHE_DIR=${XDG_CACHE_HOME}/uv" | tee -a "${GITHUB_ENV}"
-          echo "PRE_COMMIT_HOME=${XDG_CACHE_HOME}/pip/.pre-commit" | tee -a "${GITHUB_ENV}"
+        env:
+          RUNNER_TOOL_CACHE: ${{ runner.tool_cache }}
+          SECRET_PATH_PREFIXES: ${{ secrets.SECRET_PATH_PREFIXES }}
+        run: bash .github/scripts/self-hosted-runner.sh setup
 
       # Use the ccache action only on GitHub-hosted runners, where it manages
       # remote cache restore/save. Self-hosted runners use a local cache below.
@@ -226,6 +213,10 @@ jobs:
             pyproject.toml
             requirements*.txt
 
+      - name: Prune stale uv cache entries (self-hosted runners)
+        if: startsWith(matrix.runner.name, 'self-hosted')
+        run: bash .github/scripts/self-hosted-runner.sh prune-uv
+
       - name: Setup environments
         id: setup-venv
         run: |
@@ -337,3 +328,10 @@ jobs:
               issue_number: context.issue.number,
               body
             });
+
+      - name: Clean up job workspace and caches (self-hosted runners)
+        if: ${{ always() && startsWith(matrix.runner.name, 'self-hosted') }}
+        run: |
+          SCRIPT="${RUNNER_TEMP}/self-hosted-runner.sh"
+          [[ -f "${SCRIPT}" ]] || SCRIPT=".github/scripts/self-hosted-runner.sh"
+          [[ -f "${SCRIPT}" ]] && bash "${SCRIPT}" cleanup new old test_regression build || true
