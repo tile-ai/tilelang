@@ -2836,12 +2836,13 @@ void CodeGenTileLangAscend::VisitStmt_(const BufferStoreNode *op) {
         std::string buf_name = GetVarID(buf_var);
         std::string value = PrintExpr(op->value);
 
-        // ((__ubuf__ uint8_t*)buf)[off] = value.data;
+        // Round arithmetic results to FP8 while preserving FP8 copies.
         PrintIndent();
         stream << "((";
         PrintStorageScope(scope, stream);
         stream << "uint8_t*)" << buf_name << ")[" << PrintExpr(index_expr)
-               << "] = " << value << ".data;\n";
+               << "] = " << GetAscendFP8ScalarValueType(value_dtype) << "("
+               << value << ").data;\n";
         return;
       }
     }

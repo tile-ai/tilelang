@@ -3,7 +3,7 @@
 Unlike the packed-carrier path exercised by ``simtvf/test_simtvf_arithmetic.py``,
 elementwise FP8 arithmetic written directly against shared buffers lowers to a
 scalar expression whose result is stored through its ``.data`` byte.  That only
-works when the arithmetic operators return the FP8 type instead of ``float``.
+works when the scalar UB store converts the expression to FP8 before writing it.
 """
 
 import pytest
