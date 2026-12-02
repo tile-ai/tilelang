@@ -253,17 +253,17 @@ private:
     Array<PrimExpr> safe_indices;
     Int64Promoter promoter;
     // ElemOffset folds constant terms in the index dtype, so a constant offset
-    // past e.g. INT32_MAX has already wrapped into range here and the bound
-    // check cannot see it. Flatten the int64-promoted indices as well and use
-    // them when the real offset does not fit in the index dtype.
+    // past e.g. INT32_MAX has already wrapped here, and promoting the wrapped
+    // result keeps the wrong value. Flatten the int64-promoted indices as well
+    // and use them when the real offset does not fit in the index dtype.
     Array<PrimExpr> wide_indices = buffer->ElemOffset(
         indices.Map([&](const PrimExpr &index) { return promoter(index); }));
     for (size_t i = 0; i < flattened_indices.size(); i++) {
       const PrimExpr &index = flattened_indices[i];
-      if (NeedsInt64Promotion(index)) {
-        safe_indices.push_back(promoter(index));
-      } else if (NeedsInt64Promotion(wide_indices[i], index.dtype())) {
+      if (NeedsInt64Promotion(wide_indices[i], index.dtype())) {
         safe_indices.push_back(wide_indices[i]);
+      } else if (NeedsInt64Promotion(index)) {
+        safe_indices.push_back(promoter(index));
       } else {
         safe_indices.push_back(index);
       }

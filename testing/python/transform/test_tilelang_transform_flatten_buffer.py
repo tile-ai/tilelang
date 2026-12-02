@@ -96,5 +96,18 @@ def test_flatten_buffer_constant_index_above_int32_is_not_wrapped():
     assert int(small_idx) == 70001
 
 
+def test_flatten_buffer_constant_index_wrapping_to_int32_max():
+    # 49151 * 131072 + 131071 = 6442450943 wraps to exactly INT32_MAX in int32.
+    @T.prim_func
+    def before(B: T.Buffer((65536, 131072), "int8")):
+        B[49151, 131071] = T.int8(1)
+
+    mod = tvm.IRModule.from_expr(before.with_attr("global_symbol", "main"))
+    mod = tilelang.transform.FlattenBuffer()(mod)
+    (idx,) = _collect_buffer_store_indices(mod["main"])
+    assert str(idx.dtype) == "int64"
+    assert int(idx) == 6442450943
+
+
 if __name__ == "__main__":
     tilelang.testing.main()
