@@ -46,10 +46,10 @@ PrimExpr FP4VectorBase(const PrimExpr &index, int lanes) {
   return base.Eval();
 }
 
-bool IsProvablyDivisible(const PrimExpr &expr, int64_t divisor) {
+bool IsProvablyDivisible(const PrimExpr &expr, int64_t divisor,
+                         arith::Analyzer *analyzer) {
   ICHECK_GT(divisor, 0);
-  arith::Analyzer analyzer;
-  arith::ModularSet modular_set = analyzer.modular_set(expr);
+  arith::ModularSet modular_set = analyzer->modular_set(expr);
   return modular_set->coeff % divisor == 0 && modular_set->base % divisor == 0;
 }
 
@@ -1541,6 +1541,28 @@ void CodeGenTileLangHIP::VisitExpr_(const CallNode *op, std::ostream &os) {
     os << ", ";
     this->PrintExpr(op->args[0], os);
     os << ")";
+  } else if (op->op.same_as(builtin::address_of()) &&
+             op->args[0].as<BufferLoadNode>() &&
+             op->args[0]
+                 .as<BufferLoadNode>()
+                 ->buffer->dtype.is_float4_e2m1fn() &&
+             op->args[0].as<BufferLoadNode>()->buffer->dtype.is_scalar() &&
+             op->args[0].as<BufferLoadNode>()->dtype.is_scalar()) {
+    // Scalar FP4 elements are nibbles, so `&buf[i]` cannot go through
+    // GetBufferRef (tl_fp4_packed_load returns by value).  Return the byte
+    // that holds element i; callers (cp.async) only use it as a pointer to
+    // byte-aligned data.
+    const auto *load = op->args[0].as<BufferLoadNode>();
+    ICHECK_EQ(load->indices.size(), 1)
+        << "Load from non-flat memory not supported.";
+    Var buffer_var = load->buffer->data;
+    auto packed_it = fp4_packed_buffers_.find(buffer_var);
+    std::string vid = packed_it != fp4_packed_buffers_.end()
+                          ? packed_it->second
+                          : GetVarID(buffer_var.get());
+    os << "((void*)((unsigned char*)" << vid << " + "
+       << PrintExpr(arith::Analyzer().Simplify(truncdiv(load->indices[0], 2)))
+       << "))";
   } else if (op->op.same_as(builtin::ptx_cp_async())) {
     // args[0] = dst_access_ptr, args[1] = src_access_ptr, args[2] = bytes,
     // args[3] = predicate (optional)
@@ -1879,6 +1901,77 @@ void CodeGenTileLangHIP::VisitExpr_(const CallNode *op, std::ostream &os) {
     replacer.register_rule("{c_ref}", c_ref);
     replacer.register_rule("{c_bias}", c_bias);
     os << replacer.rewrite(call_mfma_code);
+  } else if (op->op.same_as(tl::tvm_mfma_scale())) {
+    // gfx950 __builtin_amdgcn_mfma_scale_f32_*_f8f6f4:
+    //   i32x8 A, i32x8 B, accumulator, format A/B,
+    //   scale-byte selector A, packed E8M0 A scale,
+    //   scale-byte selector B, packed E8M0 B scale.
+    ICHECK_EQ(op->args.size(), 18U)
+        << "Invalid number of arguments for tvm_mfma_scale";
+    std::string shape = Downcast<StringImm>(op->args[0])->value;
+    std::string A_layout = Downcast<StringImm>(op->args[1])->value;
+    std::string B_layout = Downcast<StringImm>(op->args[2])->value;
+    std::string A_dtype = Downcast<StringImm>(op->args[3])->value;
+    std::string B_dtype = Downcast<StringImm>(op->args[4])->value;
+    std::string C_dtype = Downcast<StringImm>(op->args[5])->value;
+    ICHECK_EQ(shape, "f32_16x16x128_f8f6f4")
+        << "Unsupported scaled MFMA shape: " << shape;
+    ICHECK(A_layout == "row" && B_layout == "row")
+        << "Matrix core only supports row major";
+    ICHECK_EQ(C_dtype, "float32x4")
+        << "gfx950 16x16x128 scaled MFMA requires float32x4 accumulator";
+
+    auto is_fp4 = [](const std::string &dtype) {
+      return dtype == "float4_e2m1fnx32";
+    };
+    auto is_fp8 = [](const std::string &dtype) {
+      return dtype == "float8_e4m3x32" || dtype == "float8_e4m3fnx32" ||
+             dtype == "float8_e5m2x32";
+    };
+    ICHECK(is_fp4(A_dtype) || is_fp8(A_dtype))
+        << "Unsupported scaled MFMA A dtype: " << A_dtype;
+    ICHECK(is_fp4(B_dtype) || is_fp8(B_dtype))
+        << "Unsupported scaled MFMA B dtype: " << B_dtype;
+    enable_fp4_ = enable_fp4_ || is_fp4(A_dtype) || is_fp4(B_dtype);
+    enable_fp8_ = enable_fp8_ || is_fp8(A_dtype) || is_fp8(B_dtype);
+
+    auto operand_base = [this](const PrimExpr &arg,
+                               bool packed_fp4) -> std::string {
+      if (packed_fp4) {
+        if (const auto *var = arg.as<VarNode>()) {
+          Var var_ref = ffi::GetRef<Var>(var);
+          auto it = fp4_packed_buffers_.find(var_ref);
+          if (it != fp4_packed_buffers_.end()) {
+            return it->second;
+          }
+        }
+      }
+      return this->PrintExpr(arg);
+    };
+    auto operand_expr = [&](const PrimExpr &arg, const PrimExpr &index,
+                            const std::string &dtype) {
+      const bool packed_fp4 = is_fp4(dtype);
+      std::string base = operand_base(arg, packed_fp4);
+      std::string bias = this->PrintExpr(index);
+      if (packed_fp4) {
+        return "tl_mfma_fp4_operand((const unsigned char*)(" + base +
+               ") + 16 * (" + bias + "))";
+      }
+      return "tl_mfma_fp8_operand((const unsigned char*)(" + base +
+             ") + 32 * (" + bias + "))";
+    };
+
+    std::string a = operand_expr(op->args[8], op->args[9], A_dtype);
+    std::string b = operand_expr(op->args[10], op->args[11], B_dtype);
+    std::string c_ref = this->PrintExpr(op->args[12]);
+    std::string c_bias = this->PrintExpr(op->args[13]);
+    os << "({ *((float32x4*)(" << c_ref << ") + (" << c_bias << ")) = "
+       << "__builtin_amdgcn_mfma_scale_" << shape << "(" << a << ", " << b
+       << ", *((float32x4*)(" << c_ref << ") + (" << c_bias << ")), "
+       << this->PrintExpr(op->args[6]) << ", " << this->PrintExpr(op->args[7])
+       << ", " << this->PrintExpr(op->args[14]) << ", "
+       << this->PrintExpr(op->args[15]) << ", " << this->PrintExpr(op->args[16])
+       << ", " << this->PrintExpr(op->args[17]) << "); })";
   } else if (op->op.same_as(tl::tvm_rdna_wmma())) {
     // arg 0: shape string, e.g. "f32_16x16x16_f16_w32"
     // arg 1: A layout: "row"/"col"
@@ -2106,6 +2199,13 @@ void CodeGenTileLangHIP::VisitExpr_(const CallNode *op, std::ostream &os) {
 }
 
 void CodeGenTileLangHIP::VisitStmt_(const AttrStmtNode *op) {
+  // A T.assume of the function (SplitHostDevice re-wraps the device body in
+  // them) holds for everything below it: the FP4 vector checks prove the
+  // alignment of e.g. a dynamic K with T.assume(K % 128 == 0) from it.
+  std::optional<With<arith::ConstraintContext>> assume;
+  if (op->attr_key == tirx::attr::tilelang_assume) {
+    assume.emplace(&assume_analyzer_, Downcast<PrimExpr>(op->node));
+  }
   if (op->attr_key == tl::attr::kLexicalAllocScope) {
     PrintIndent();
     stream << "{\n";
@@ -2256,7 +2356,7 @@ void CodeGenTileLangHIP::VisitStmt_(const BufferStoreNode *op) {
   // packed int4 vector stores are in the CUDA codegen.
   if (element_dtype.is_float4_e2m1fn() && element_dtype.is_scalar()) {
     PrimExpr base = FP4VectorBase(op->indices[0], value_dtype.lanes());
-    ICHECK(IsProvablyDivisible(base, value_dtype.lanes()))
+    ICHECK(IsProvablyDivisible(base, value_dtype.lanes(), &assume_analyzer_))
         << "FP4 vector stores need a base provably divisible by the lane count "
         << value_dtype.lanes() << ", but got " << op->indices[0];
     std::string value = this->PrintExpr(op->value);
@@ -2287,7 +2387,7 @@ void CodeGenTileLangHIP::VisitExpr_(const BufferLoadNode *op,
   // one element at a time, as packed int4 vectors are in the CUDA codegen.
   int lanes = value_dtype.lanes();
   PrimExpr base = FP4VectorBase(op->indices[0], lanes);
-  if (IsProvablyDivisible(base, lanes)) {
+  if (IsProvablyDivisible(base, lanes, &assume_analyzer_)) {
     os << GetVecLoad(value_dtype, op->buffer.get(), base);
     return;
   }
