@@ -26,7 +26,7 @@ from collections.abc import Iterable
 
 from tilelang import tvm as tvm
 from tilelang.language.eager import PrimFunc, prim_func, JITFunc
-from tilelang.language.eager.builder import _EAGER_FAST_MISS, _make_jit_key
+from tilelang.language.eager.builder import _make_jit_key
 from tvm.target import Target
 from contextlib import nullcontext
 
@@ -740,39 +740,26 @@ class JITImpl(Generic[_P, _KP, _T, _Ret]):
         return not has_tune_params and isinstance(self.func, JITFunc) and not self.func.tensor_args
 
     def __call__(self, *args: _P.args, **kwargs: _P.kwargs) -> _Ret:
-        if not kwargs:
-            if self.mode == "eager" and isinstance(self.func, JITFunc):
-                result = self.func._try_eager_positional(args, self._kernel_cache)
-                if result is not _EAGER_FAST_MISS:
-                    return result
-            has_tune_params = False
-        else:
+        has_tune_params = False
+        if kwargs:
             # Separate out the tuning parameters from the user's kwargs
             # Whether to return the compile arguments (out_idx, target, target_host, etc.) for autotuner cache
-            if "__return_compile_arguments" in kwargs:
-                return_compile_arguments = kwargs.pop("__return_compile_arguments")
-                if return_compile_arguments:
-                    logger.warning("`__return_compile_arguments` is deprecated and will be removed in future versions.")
-                    return {
-                        "out_idx": self.out_idx,
-                        "execution_backend": self.execution_backend,
-                        "target": self.target,
-                        "target_host": self.target_host,
-                        "verbose": self.verbose,
-                        "pass_configs": self.pass_configs,
-                        "compile_flags": self.compile_flags,
-                    }
+            if "__return_compile_arguments" in kwargs and kwargs.pop("__return_compile_arguments"):
+                logger.warning("`__return_compile_arguments` is deprecated and will be removed in future versions.")
+                return {
+                    "out_idx": self.out_idx,
+                    "execution_backend": self.execution_backend,
+                    "target": self.target,
+                    "target_host": self.target_host,
+                    "verbose": self.verbose,
+                    "pass_configs": self.pass_configs,
+                    "compile_flags": self.compile_flags,
+                }
             if "__tune_params" in kwargs:
                 has_tune_params = True
                 kwargs.update(kwargs.pop("__tune_params"))
-            else:
-                has_tune_params = False
-                if self.mode == "eager" and isinstance(self.func, JITFunc):
-                    result = self.func._try_eager_kwargs(args, kwargs, self._kernel_cache)
-                    if result is not _EAGER_FAST_MISS:
-                        return result
 
-        # infer mode early, before parse_args needs it
+        # infer mode early, before argument resolution needs it
         if self.mode == "auto":
             self.mode = self._infer_jit_mode(*args, **kwargs)
             self.func.set_mode(self.mode)
@@ -783,19 +770,24 @@ class JITImpl(Generic[_P, _KP, _T, _Ret]):
             if kernel is not _CALL_FORM_CACHE_MISS:
                 return kernel
 
-        key, kernel_args = self.func.parse_args(*args, **kwargs)
-        kernel = self._kernel_cache.get(key, None)
+        if isinstance(self.func, JITFunc):
+            key, runtime_args = self.func.resolve_call(args, kwargs)
+        else:
+            key, kernel_args = self.func.parse_args(*args, **kwargs)
+            runtime_args = tuple(kernel_args.values())
+
+        kernel = self._kernel_cache.get(key)
         if kernel is None:
             kernel = self.compile(*args, **kwargs)
             self._kernel_cache[key] = kernel
 
-        if call_form_key is not None and self.is_lazy_mode() and not kernel_args:
+        if call_form_key is not None and self.is_lazy_mode() and not runtime_args:
             self._call_form_cache.store(call_form_key, kernel)
 
         # eager mode: execute kernel immediately and return result
         # lazy mode: return kernel object for manual invocation
         if self.mode == "eager":
-            return kernel(*kernel_args.values())
+            return kernel(*runtime_args)
         else:
             return kernel
 
