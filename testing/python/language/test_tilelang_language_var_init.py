@@ -68,9 +68,18 @@ def test_alloc_var_scope_and_init_forms() -> None:
         assert stores[0].value.value == 1
 
 
-def test_alloc_var_rejects_duplicate_scope() -> None:
+@pytest.mark.parametrize(
+    ("args", "kwargs"),
+    [
+        (("local.var",), {"scope": "shared"}),
+        (("shared",), {"scope": "local.var"}),
+        (("shared",), {"scope": "local.var", "init": 1}),
+        ((1, "shared"), {"scope": "local.var"}),
+    ],
+)
+def test_alloc_var_rejects_duplicate_scope(args, kwargs) -> None:
     with pytest.raises(TypeError, match="Scope specified multiple times"):
-        T.alloc_var(T.int32, "local.var", scope="shared")
+        T.alloc_var(T.int32, *args, **kwargs)
 
 
 def test_var_assign() -> None:

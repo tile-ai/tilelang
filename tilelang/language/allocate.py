@@ -100,7 +100,11 @@ def alloc_var(dtype: DType, init: PrimExpr | int | float, scope: str = "local.va
 def alloc_var(dtype: DType, scope: str = "local.var", *, init: PrimExpr | int | float | None = None) -> Buffer: ...
 
 
-def alloc_var(dtype: DType, *args, scope: str = "local.var", init: PrimExpr | int | float | None = None) -> Buffer:
+# Distinguishes an omitted ``scope`` keyword from an explicit ``scope="local.var"``.
+_scope_unset = object()
+
+
+def alloc_var(dtype: DType, *args, scope: str | object = _scope_unset, init: PrimExpr | int | float | None = None) -> Buffer:
     """Allocate a single-element variable buffer.
 
     Args:
@@ -124,7 +128,8 @@ def alloc_var(dtype: DType, *args, scope: str = "local.var", init: PrimExpr | in
     Returns:
         T.Buffer: A TVM buffer object allocated as a single-element variable
     """
-    parsed_scope = scope
+    scope_given = scope is not _scope_unset
+    parsed_scope = scope if scope_given else "local.var"
     parsed_init = init
 
     if len(args) == 1:
@@ -132,7 +137,7 @@ def alloc_var(dtype: DType, *args, scope: str = "local.var", init: PrimExpr | in
         if isinstance(arg, str):
             # A single positional string is always the scope, regardless of
             # whether ``init`` was passed by keyword.
-            if scope != "local.var":
+            if scope_given:
                 raise TypeError("Scope specified multiple times in alloc_var.")
             parsed_scope = arg
         else:
@@ -145,6 +150,8 @@ def alloc_var(dtype: DType, *args, scope: str = "local.var", init: PrimExpr | in
         parsed_init, parsed_scope_arg = args
         if not isinstance(parsed_scope_arg, str):
             raise TypeError("Scope must be provided as a string in alloc_var.")
+        if scope_given:
+            raise TypeError("Scope specified multiple times in alloc_var.")
         parsed_scope = parsed_scope_arg
     elif len(args) > 2:
         raise TypeError(f"alloc_var expected at most 3 positional arguments but got {len(args) + 1}.")
