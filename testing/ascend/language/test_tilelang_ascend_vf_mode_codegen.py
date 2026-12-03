@@ -141,6 +141,42 @@ def test_simtvf_preserves_legacy_broadcast_carriers(dtype, expected):
     assert expected in source
 
 
+@pytest.mark.parametrize(
+    ("dtype", "carrier_decl", "lane_write"),
+    [
+        ("float8_e4m3fnx4", "fp8_e4_4_t ", "tl::float_e4m3_t("),
+        ("float8_e5m2x8", "fp8_e5_8_t ", "tl::float_e5m2_t("),
+    ],
+)
+def test_simtvf_packed_fp8_broadcast_materializes_lanes(dtype, carrier_decl, lane_write):
+    source = lower(_simt_broadcast_kernel(dtype), target="ascend").kernel_source
+
+    assert carrier_decl in source
+    assert lane_write in source
+    assert "make_fp8_" not in source
+
+
+@pytest.mark.parametrize(
+    ("elem_dtype", "lanes", "carrier_decl", "forbidden"),
+    [
+        ("float16", 4, "uint2 ", "make_uint2("),
+        ("bfloat16", 4, "uint2 ", "make_uint2("),
+        ("float8_e4m3fn", 4, "fp8_e4_4_t ", "make_fp8_e4_4_t("),
+    ],
+)
+def test_simtvf_packed_ramp_materializes_lanes(elem_dtype, lanes, carrier_decl, forbidden):
+    @T.prim_func
+    def main():
+        with T.Kernel(1), T.SimtVF(threads=1):
+            value = tirx.Ramp(tirx.const(0, elem_dtype), tirx.const(1, elem_dtype), lanes)
+            T.evaluate(tirx.call_extern("int32", "consume", value))
+
+    source = lower(main, target="ascend").kernel_source
+
+    assert carrier_decl in source
+    assert forbidden not in source
+
+
 def test_simtvf_capture_signature_uses_kernel_abi_type():
     @T.prim_func
     def main(data: T.Tensor((1,), "float8_e4m3fn")):
