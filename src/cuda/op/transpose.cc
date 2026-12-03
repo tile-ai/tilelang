@@ -154,7 +154,7 @@ Stmt LowerWarpMatrixTranspose(const TransposeNode &op,
 
   // A 16-byte row segment holds `tile` elements; a tile is tile x tile.
   const int tile = bits == 8 ? 16 : 8;
-  if (rows % tile != 0 || cols % tile != 0)
+  if (rows <= 0 || cols <= 0 || rows % tile != 0 || cols % tile != 0)
     return Stmt();
 
   if (!lower_args.thread_bounds.defined())
