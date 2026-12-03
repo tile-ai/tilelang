@@ -2101,5 +2101,165 @@ def test_full_sync_after_possibly_empty_thread_loop():
     _assert_stmt_order(lowered, shared_write, _sync_stmt(lowered, syncs[0]), output_write)
 
 
+@pytest.mark.parametrize(
+    "guard_kind, expected_threads",
+    [
+        ("even_warps", 96),
+        ("odd_warps", 96),
+        ("mod64", 96),
+        ("bookend_warps", 64),
+    ],
+)
+def test_partial_sync_sparse_full_extent_guards_do_not_emit_full_barrier(guard_kind, expected_threads):
+    """Sparse warp-uniform guards whose conservative bounds span the whole block
+    must lower to partial barriers rather than block-wide __syncthreads()."""
+
+    @T.prim_func(private=True)
+    def func():
+        S = T.alloc_buffer((192,), dtype="float32", scope="shared")
+        acc = T.alloc_buffer((1,), dtype="float32", scope="local")
+        bx = T.launch_thread("blockIdx.x", 1)
+        tx = T.launch_thread("threadIdx.x", 192)
+        ty = T.launch_thread("threadIdx.y", 1)
+        tz = T.launch_thread("threadIdx.z", 1)
+        if tx < 192:
+            for i in range(2):
+                S[tx] = T.float32(1)
+                acc[0] = S[tx ^ 1]
+
+    tx = _thread_var(func)
+    conditions = {
+        "even_warps": tirx.floormod(tirx.floordiv(tx, 32), 2) == 0,
+        "odd_warps": tirx.floormod(tirx.floordiv(tx, 32), 2) == 1,
+        "mod64": tirx.floormod(tx, 64) < 32,
+        "bookend_warps": tirx.Or(tx < 32, tx >= 160),
+    }
+    cond = conditions[guard_kind]
+
+    def replace_guard(node):
+        if isinstance(node, tirx.IfThenElse):
+            return tirx.IfThenElse(cond, node.then_case, node.else_case)
+        return None
+
+    func = func.with_body(tirx.stmt_functor.ir_transform(func.body, None, replace_guard, ["tirx.IfThenElse"]))
+    lowered = tilelang.transform.ThreadSync("shared")(tvm.IRModule({"main": func}))["main"]
+    assert not _storage_syncs(lowered), "Sparse guard must not emit a full-block barrier"
+    partial_syncs = _storage_syncs(lowered, "shared", arg_count=3)
+    _assert_partial_sync_params(partial_syncs, expected_threads)
+
+
+def test_partial_sync_same_scope_disjoint_and_equivalent_sparse_groups():
+    """Disjoint sparse warp sets in the same scope need distinct barrier IDs,
+    while equivalent encodings of the same warp set share one ID."""
+
+    @T.prim_func(private=True)
+    def disjoint_same_bounds():
+        S = T.alloc_buffer((160,), dtype="float32", scope="shared")
+        acc = T.alloc_buffer((1,), dtype="float32", scope="local")
+        bx = T.launch_thread("blockIdx.x", 1)
+        tx = T.launch_thread("threadIdx.x", 192)
+        ty = T.launch_thread("threadIdx.y", 1)
+        tz = T.launch_thread("threadIdx.z", 1)
+        # Warps {0, 2, 4} and {0, 3, 4} share bounds [0, 159], count 96, and scope "shared".
+        if tx < 160 and tx // 32 % 2 == 0:
+            for i in range(2):
+                S[tx] = T.float32(1)
+                acc[0] = S[tx ^ 1]
+        if tx < 160 and (tx < 32 or tx >= 96):
+            for i in range(2):
+                S[tx] = T.float32(2)
+                acc[0] = S[tx ^ 1]
+
+    lowered = tilelang.transform.ThreadSync("shared")(tvm.IRModule({"main": disjoint_same_bounds}))["main"]
+    syncs = _storage_syncs(lowered, "shared", arg_count=3)
+    _assert_partial_sync_params(syncs, 96)
+    assert len({int(call.args[1]) for call in syncs}) == 2
+
+    @T.prim_func(private=True)
+    def equivalent_and_complement():
+        S = T.alloc_buffer((192,), dtype="float32", scope="shared")
+        acc = T.alloc_buffer((1,), dtype="float32", scope="local")
+        bx = T.launch_thread("blockIdx.x", 1)
+        tx = T.launch_thread("threadIdx.x", 192)
+        ty = T.launch_thread("threadIdx.y", 1)
+        tz = T.launch_thread("threadIdx.z", 1)
+        if tx // 32 % 2 == 0:
+            for i in range(2):
+                S[tx] = T.float32(1)
+                acc[0] = S[tx ^ 1]
+        if tx < 160 and tx % 64 < 32:
+            for i in range(2):
+                S[tx] = T.float32(2)
+                acc[0] = S[tx ^ 1]
+        if tx // 32 % 2 == 1:
+            for i in range(2):
+                S[tx] = T.float32(3)
+                acc[0] = S[tx ^ 1]
+
+    lowered2 = tilelang.transform.ThreadSync("shared")(tvm.IRModule({"main": equivalent_and_complement}))["main"]
+    assert not _storage_syncs(lowered2)
+    tx2 = _thread_var(lowered2)
+    even_a = _storage_syncs(_guard(lowered2, tirx.floormod(tirx.floordiv(tx2, 32), 2) == 0), "shared", arg_count=3)
+    even_b = _storage_syncs(_guard(lowered2, tirx.And(tx2 < 160, tirx.floormod(tx2, 64) < 32)), "shared", arg_count=3)
+    odd = _storage_syncs(_guard(lowered2, tirx.floormod(tirx.floordiv(tx2, 32), 2) == 1), "shared", arg_count=3)
+    _assert_partial_sync_params(even_a + even_b + odd, 96)
+    even_ids = {int(call.args[1]) for call in even_a}
+    assert even_ids == {int(call.args[1]) for call in even_b}
+    assert even_ids.isdisjoint({int(call.args[1]) for call in odd})
+
+
+def test_partial_sync_2d_coupled_warp_guard_and_split_warp_rejection():
+    """2D warp-uniform guards compute exact warp counts; explicit split-warp guards fail."""
+
+    @T.prim_func(private=True)
+    def coupled_2d():
+        S = T.alloc_buffer((128,), dtype="float32", scope="shared")
+        acc = T.alloc_buffer((1,), dtype="float32", scope="local")
+        bx = T.launch_thread("blockIdx.x", 1)
+        tx = T.launch_thread("threadIdx.x", 64)
+        ty = T.launch_thread("threadIdx.y", 2)
+        tz = T.launch_thread("threadIdx.z", 1)
+        if (tx // 32 + ty) % 2 == 0:
+            for i in range(2):
+                S[ty * 64 + tx] = T.float32(1)
+                acc[0] = S[ty * 64 + (tx ^ 1)]
+
+    lowered = tilelang.transform.ThreadSync("shared")(tvm.IRModule({"main": coupled_2d}))["main"]
+    assert not _storage_syncs(lowered)
+    _assert_partial_sync_params(_storage_syncs(lowered, "shared", arg_count=3), 64)
+
+    @T.prim_func(private=True)
+    def memory_guarded_sparse(gate: T.Buffer((1,), "int32")):
+        S = T.alloc_buffer((192,), dtype="float32", scope="shared")
+        acc = T.alloc_buffer((1,), dtype="float32", scope="local")
+        bx = T.launch_thread("blockIdx.x", 1)
+        tx = T.launch_thread("threadIdx.x", 192)
+        ty = T.launch_thread("threadIdx.y", 1)
+        tz = T.launch_thread("threadIdx.z", 1)
+        if gate[0] > 0:
+            if tx // 32 % 2 == 0:
+                for i in range(2):
+                    S[tx] = T.float32(1)
+                    acc[0] = S[tx ^ 1]
+
+    lowered_guarded = tilelang.transform.ThreadSync("shared")(tvm.IRModule({"main": memory_guarded_sparse}))["main"]
+    assert not _storage_syncs(lowered_guarded)
+    _assert_partial_sync_params(_storage_syncs(lowered_guarded, "shared", arg_count=3), 96)
+
+    @T.prim_func(private=True)
+    def split_warp_explicit():
+        S = T.alloc_buffer((128,), dtype="float32", scope="shared")
+        bx = T.launch_thread("blockIdx.x", 1)
+        tx = T.launch_thread("threadIdx.x", 128)
+        ty = T.launch_thread("threadIdx.y", 1)
+        tz = T.launch_thread("threadIdx.z", 1)
+        if tx % 2 == 0:
+            S[tx] = T.float32(1)
+            T.evaluate(T.tvm_storage_sync("shared"))
+
+    with pytest.raises(Exception, match="not warp-uniform"):
+        tilelang.transform.ThreadSync("shared")(tvm.IRModule({"main": split_warp_explicit}))
+
+
 if __name__ == "__main__":
     tilelang.testing.main()

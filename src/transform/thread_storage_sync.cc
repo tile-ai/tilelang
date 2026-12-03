@@ -326,9 +326,19 @@ public:
   }
 
 private:
-  // Thread bounds, participant count, and scope identify a barrier. Proven
-  // dense groups use an empty scope to allow reuse across storage scopes.
-  using BarrierKey = std::tuple<std::array<int64_t, 6>, size_t, std::string>;
+  // Thread bounds, participant count, scope, and optional exact warp mask
+  // identify a barrier. Proven pure dense or warp-mask groups use an empty
+  // scope to allow reuse across storage scopes; warp-mask groups canonicalize
+  // their bounds so equivalent sparse predicates share one ID while disjoint
+  // groups with identical bounds and counts stay isolated.
+  using BarrierKey = std::tuple<std::array<int64_t, 6>, size_t, std::string,
+                                std::optional<uint64_t>>;
+
+  struct BlockDomain {
+    std::array<int64_t, 3> mins;
+    std::array<int64_t, 3> extents;
+    size_t total_threads;
+  };
 
   explicit ThreadPartialSyncRewriter(arith::Analyzer *analyzer, int warp_size)
       : IRMutatorWithAnalyzer(analyzer), warp_size_(warp_size) {}
@@ -354,33 +364,477 @@ private:
     return IRMutatorWithAnalyzer::VisitStmt_(op);
   }
 
+  static bool IsPureValueBuiltin_(const CallNode *call) {
+    return call->op.same_as(builtin::likely()) ||
+           call->op.same_as(builtin::if_then_else()) ||
+           call->op.same_as(builtin::bitwise_and()) ||
+           call->op.same_as(builtin::bitwise_or()) ||
+           call->op.same_as(builtin::bitwise_xor()) ||
+           call->op.same_as(builtin::bitwise_not()) ||
+           call->op.same_as(builtin::shift_left()) ||
+           call->op.same_as(builtin::shift_right());
+  }
+
+  static bool HasOpaqueCall_(const PrimExpr &expr) {
+    bool has_opaque = false;
+    PostOrderVisit(expr, [&](const ObjectRef &node) {
+      if (const auto *call = node.as<CallNode>()) {
+        if (!IsPureValueBuiltin_(call)) {
+          has_opaque = true;
+        }
+      }
+    });
+    return has_opaque;
+  }
+
+  static bool MentionsAnyVar_(
+      const PrimExpr &expr,
+      const std::unordered_set<Var, ObjectPtrHash, ObjectPtrEqual> &vars) {
+    bool found = false;
+    PostOrderVisit(expr, [&](const ObjectRef &node) {
+      if (const auto *var = node.as<VarNode>()) {
+        if (vars.count(GetRef<Var>(var))) {
+          found = true;
+        }
+      }
+    });
+    return found;
+  }
+
+  std::optional<BlockDomain> TryGetBlockDomain_() const {
+    std::array<IterVar, 3> thread_vars{tx_, ty_, tz_};
+    BlockDomain domain{{0, 0, 0}, {1, 1, 1}, 1};
+    for (size_t i = 0; i < thread_vars.size(); ++i) {
+      const IterVar &iv = thread_vars[i];
+      if (!analyzer_->const_int_bound.IsBound(iv->var) || !iv->dom.defined()) {
+        continue;
+      }
+      const auto *min_node = iv->dom->min.as<IntImmNode>();
+      const auto *ext_node = iv->dom->extent.as<IntImmNode>();
+      if (min_node == nullptr || ext_node == nullptr || ext_node->value <= 0) {
+        return std::nullopt;
+      }
+      domain.mins[i] = min_node->value;
+      domain.extents[i] = ext_node->value;
+      domain.total_threads *= static_cast<size_t>(ext_node->value);
+    }
+    return domain;
+  }
+
+  std::optional<uint64_t>
+  TryComputeDenseWarpMask_(const std::array<arith::ConstIntBound, 3> &bounds,
+                           const BlockDomain &domain) const {
+    if (warp_size_ <= 0 || domain.total_threads % warp_size_ != 0) {
+      return std::nullopt;
+    }
+    size_t num_warps = domain.total_threads / warp_size_;
+    if (num_warps == 0 || num_warps > 64) {
+      return std::nullopt;
+    }
+    std::array<IterVar, 3> thread_vars{tx_, ty_, tz_};
+    std::array<int64_t, 3> box_min{0, 0, 0};
+    std::array<int64_t, 3> box_max{0, 0, 0};
+    for (size_t i = 0; i < 3; ++i) {
+      if (analyzer_->const_int_bound.IsBound(thread_vars[i]->var)) {
+        if (bounds[i]->min_value < domain.mins[i] ||
+            bounds[i]->max_value >= domain.mins[i] + domain.extents[i] ||
+            bounds[i]->min_value > bounds[i]->max_value) {
+          return std::nullopt;
+        }
+        box_min[i] = bounds[i]->min_value - domain.mins[i];
+        box_max[i] = bounds[i]->max_value - domain.mins[i];
+      }
+    }
+    std::array<int, 64> warp_counts{};
+    for (int64_t z = box_min[2]; z <= box_max[2]; ++z) {
+      for (int64_t y = box_min[1]; y <= box_max[1]; ++y) {
+        for (int64_t x = box_min[0]; x <= box_max[0]; ++x) {
+          size_t tid = static_cast<size_t>(x + domain.extents[0] *
+                                                   (y + domain.extents[1] * z));
+          warp_counts[tid / warp_size_]++;
+        }
+      }
+    }
+    uint64_t mask = 0;
+    for (size_t w = 0; w < num_warps; ++w) {
+      if (warp_counts[w] == warp_size_) {
+        mask |= (uint64_t{1} << w);
+      } else if (warp_counts[w] != 0) {
+        return std::nullopt;
+      }
+    }
+    return mask;
+  }
+
+  static PrimExpr ConjoinExprs_(const Array<PrimExpr> &exprs) {
+    ICHECK(!exprs.empty());
+    PrimExpr conj = exprs[0];
+    for (size_t i = 1; i < exprs.size(); ++i) {
+      conj = tirx::And(conj, exprs[i]);
+    }
+    return conj;
+  }
+
+  Map<Var, PrimExpr> MakeThreadSub_(size_t tid,
+                                    const BlockDomain &domain) const {
+    int64_t x = domain.mins[0] + static_cast<int64_t>(tid % domain.extents[0]);
+    int64_t y =
+        domain.mins[1] +
+        static_cast<int64_t>((tid / domain.extents[0]) % domain.extents[1]);
+    int64_t z =
+        domain.mins[2] +
+        static_cast<int64_t>(tid / (domain.extents[0] * domain.extents[1]));
+    return Map<Var, PrimExpr>{
+        {tx_->var, make_const(tx_->var.dtype(), x)},
+        {ty_->var, make_const(ty_->var.dtype(), y)},
+        {tz_->var, make_const(tz_->var.dtype(), z)},
+    };
+  }
+
+  bool ProveConditionUniformity_(const PrimExpr &conj,
+                                 const std::vector<Constr> &uniform_ranges,
+                                 const Array<PrimExpr> &uniform_preds,
+                                 const BlockDomain &domain,
+                                 bool same_warp_only) const {
+    arith::Analyzer proof;
+    for (const Constr &r : uniform_ranges) {
+      r.Populate(proof);
+    }
+    for (const PrimExpr &pred : uniform_preds) {
+      proof.EnterConstraint(pred);
+    }
+
+    std::array<IterVar, 3> thread_vars{tx_, ty_, tz_};
+    Map<Var, PrimExpr> sub1, sub2;
+    PrimExpr linear1 = make_const(DataType::Int(64), 0);
+    PrimExpr linear2 = make_const(DataType::Int(64), 0);
+    int64_t stride = 1;
+    for (size_t i = 0; i < 3; ++i) {
+      const Var &tv = thread_vars[i]->var;
+      Range dom =
+          Range::FromMinExtent(make_const(tv.dtype(), domain.mins[i]),
+                               make_const(tv.dtype(), domain.extents[i]));
+      Var v1(tv->name_hint + "<T1>", tv.dtype());
+      Var v2(tv->name_hint + "<T2>", tv.dtype());
+      proof.Bind(v1, dom);
+      proof.Bind(v2, dom);
+      sub1.Set(tv, v1);
+      sub2.Set(tv, v2);
+      if (same_warp_only) {
+        PrimExpr off1 = Cast(DataType::Int(64),
+                             v1 - make_const(tv.dtype(), domain.mins[i]));
+        PrimExpr off2 = Cast(DataType::Int(64),
+                             v2 - make_const(tv.dtype(), domain.mins[i]));
+        linear1 = linear1 + off1 * make_const(DataType::Int(64), stride);
+        linear2 = linear2 + off2 * make_const(DataType::Int(64), stride);
+        stride *= domain.extents[i];
+      }
+    }
+
+    PrimExpr lhs = Substitute(conj, sub1);
+    PrimExpr rhs = Substitute(conj, sub2);
+    PrimExpr agree = tirx::Or(tirx::And(lhs, rhs),
+                              tirx::And(tirx::Not(lhs), tirx::Not(rhs)));
+    if (!same_warp_only) {
+      return proof.CanProve(agree);
+    }
+    PrimExpr ws = make_const(DataType::Int(64), warp_size_);
+    PrimExpr same_warp = FloorDiv(linear1, ws) == FloorDiv(linear2, ws);
+    return proof.CanProve(tirx::Or(tirx::Not(same_warp), agree));
+  }
+
+  struct ParsedSyncContext {
+    std::vector<Constr> uniform_ranges;
+    Array<PrimExpr> uniform_preds;
+    Array<PrimExpr> thread_preds;
+    bool has_memory_guard = false;
+  };
+
+  struct WarpMaskResult {
+    uint64_t mask;
+    bool is_pure;
+  };
+
+  std::optional<ParsedSyncContext>
+  ParseSyncContext_(const ConstrSet &context) const {
+    ParsedSyncContext parsed;
+    std::unordered_set<Var, ObjectPtrHash, ObjectPtrEqual> thread_dependent{
+        tx_->var, ty_->var, tz_->var};
+    std::unordered_set<Var, ObjectPtrHash, ObjectPtrEqual> non_uniform_opaque;
+    std::unordered_set<Var, ObjectPtrHash, ObjectPtrEqual> memory_bound_vars;
+    Map<Var, PrimExpr> bind_subs;
+
+    auto is_syntactically_uniform = [&](const PrimExpr &expr) {
+      if (MentionsAnyVar_(expr, thread_dependent)) {
+        return false;
+      }
+      bool uniform = true;
+      PostOrderVisit(expr, [&](const ObjectRef &node) {
+        if (const auto *load = node.as<BufferLoadNode>()) {
+          std::string scope = load->buffer.scope();
+          if (scope.rfind("local", 0) == 0 || scope == "warp") {
+            uniform = false;
+          }
+        } else if (const auto *c = node.as<CallNode>()) {
+          if (!IsPureValueBuiltin_(c) &&
+              !c->op.same_as(builtin::tvm_access_ptr()) &&
+              !c->op.same_as(builtin::address_of())) {
+            uniform = false;
+          }
+        }
+      });
+      return uniform;
+    };
+
+    auto is_pure_scalar = [&](const PrimExpr &expr) {
+      return expr.dtype().is_scalar() &&
+             SideEffect(expr) <= CallEffectKind::kPure &&
+             !HasOpaqueCall_(expr) &&
+             !MentionsAnyVar_(expr, non_uniform_opaque);
+    };
+
+    for (const Constr &c : context.constrs_) {
+      if (c.kind == Constr::kBindValue) {
+        bool uniform = is_syntactically_uniform(c.value);
+        if (!uniform) {
+          thread_dependent.insert(c.var);
+        }
+        if (is_pure_scalar(c.value)) {
+          if (MentionsAnyVar_(c.value, memory_bound_vars)) {
+            memory_bound_vars.insert(c.var);
+          }
+          bind_subs.Set(c.var, Substitute(c.value, bind_subs));
+        } else if (!uniform) {
+          non_uniform_opaque.insert(c.var);
+        } else {
+          memory_bound_vars.insert(c.var);
+        }
+      } else if (c.kind == Constr::kBindRange) {
+        if (c.var.same_as(tx_->var) || c.var.same_as(ty_->var) ||
+            c.var.same_as(tz_->var)) {
+          continue;
+        }
+        // Thread-dependent loop bounds can give threads different trip counts,
+        // so an enclosed barrier is neither block-uniform nor statically
+        // warp-masked.
+        if (!is_syntactically_uniform(c.range->min) ||
+            !is_syntactically_uniform(c.range->extent)) {
+          return std::nullopt;
+        }
+        if (is_pure_scalar(c.range->min) && is_pure_scalar(c.range->extent)) {
+          parsed.uniform_ranges.emplace_back(
+              c.var,
+              Range::FromMinExtent(Substitute(c.range->min, bind_subs),
+                                   Substitute(c.range->extent, bind_subs)));
+        }
+      } else if (c.kind == Constr::kConstr) {
+        if (is_syntactically_uniform(c.value)) {
+          if (is_pure_scalar(c.value) &&
+              !MentionsAnyVar_(c.value, memory_bound_vars)) {
+            parsed.uniform_preds.push_back(Substitute(c.value, bind_subs));
+          } else {
+            parsed.has_memory_guard = true;
+          }
+          continue;
+        }
+        if (!is_pure_scalar(c.value)) {
+          return std::nullopt;
+        }
+        parsed.thread_preds.push_back(Substitute(c.value, bind_subs));
+      }
+    }
+    return parsed;
+  }
+
+  bool IsBlockUniformSync_(const Call &call,
+                           const std::optional<BlockDomain> &domain) const {
+    auto it = sync_constraints_.find(call);
+    if (it == sync_constraints_.end() || it->second.empty()) {
+      return true;
+    }
+    for (const ConstrSet &context : it->second) {
+      auto parsed = ParseSyncContext_(context);
+      if (!parsed.has_value()) {
+        return false;
+      }
+      if (parsed->thread_preds.empty()) {
+        continue;
+      }
+      if (!domain.has_value() ||
+          !ProveConditionUniformity_(ConjoinExprs_(parsed->thread_preds),
+                                     parsed->uniform_ranges,
+                                     parsed->uniform_preds, *domain,
+                                     /*same_warp_only=*/false)) {
+        return false;
+      }
+    }
+    return true;
+  }
+
+  std::optional<WarpMaskResult>
+  TryGetExactWarpMask_(const Call &call, const BlockDomain &domain) const {
+    if (warp_size_ <= 0 || domain.total_threads % warp_size_ != 0) {
+      return std::nullopt;
+    }
+    size_t num_warps = domain.total_threads / warp_size_;
+    if (num_warps == 0 || num_warps > 64) {
+      return std::nullopt;
+    }
+    auto it = sync_constraints_.find(call);
+    if (it == sync_constraints_.end() || it->second.empty()) {
+      return std::nullopt;
+    }
+
+    std::unordered_set<Var, ObjectPtrHash, ObjectPtrEqual> thread_var_set{
+        tx_->var, ty_->var, tz_->var};
+    uint64_t full_mask =
+        (num_warps == 64) ? ~uint64_t{0} : ((uint64_t{1} << num_warps) - 1);
+    std::optional<uint64_t> common_mask;
+    bool all_pure = true;
+
+    for (const ConstrSet &context : it->second) {
+      auto parsed = ParseSyncContext_(context);
+      if (!parsed.has_value()) {
+        return std::nullopt;
+      }
+      all_pure &= !parsed->has_memory_guard;
+
+      uint64_t mask = full_mask;
+      if (!parsed->thread_preds.empty()) {
+        PrimExpr conj = ConjoinExprs_(parsed->thread_preds);
+        arith::Analyzer proof;
+        for (const Constr &r : parsed->uniform_ranges) {
+          r.Populate(proof);
+        }
+        for (const PrimExpr &pred : parsed->uniform_preds) {
+          proof.EnterConstraint(pred);
+        }
+
+        if (!ProveConditionUniformity_(conj, parsed->uniform_ranges,
+                                       parsed->uniform_preds, domain,
+                                       /*same_warp_only=*/true)) {
+          // If the predicate depends only on thread indices and demonstrably
+          // splits a hardware warp, reject immediately instead of lowering an
+          // invalid barrier.
+          bool only_thread_vars = true;
+          PostOrderVisit(conj, [&](const ObjectRef &node) {
+            if (const auto *v = node.as<VarNode>()) {
+              if (!thread_var_set.count(GetRef<Var>(v))) {
+                only_thread_vars = false;
+              }
+            }
+          });
+          if (only_thread_vars) {
+            for (size_t w = 0; w < num_warps; ++w) {
+              bool saw_true = false;
+              bool saw_false = false;
+              for (int lane = 0; lane < warp_size_; ++lane) {
+                PrimExpr val = proof.Simplify(Substitute(
+                    conj, MakeThreadSub_(w * warp_size_ + lane, domain)));
+                if (is_one(val)) {
+                  saw_true = true;
+                } else if (is_zero(val)) {
+                  saw_false = true;
+                }
+                if (saw_true && saw_false) {
+                  LOG(FATAL)
+                      << "[ThreadSync] Cannot lower a required shared-memory "
+                         "sync inside a divergent region whose participating "
+                         "threads are not warp-uniform (warp "
+                      << w << " is split). Condition: " << conj;
+                }
+              }
+            }
+          }
+          return std::nullopt;
+        }
+
+        mask = 0;
+        for (size_t w = 0; w < num_warps; ++w) {
+          PrimExpr conj_w = proof.Simplify(
+              Substitute(conj, MakeThreadSub_(w * warp_size_, domain)));
+          if (is_one(conj_w) || proof.CanProve(conj_w)) {
+            mask |= (uint64_t{1} << w);
+          } else if (!is_zero(conj_w) && !proof.CanProve(tirx::Not(conj_w))) {
+            return std::nullopt;
+          }
+        }
+      }
+
+      if (!common_mask.has_value()) {
+        common_mask = mask;
+      } else if (*common_mask != mask) {
+        return std::nullopt;
+      }
+    }
+    if (!common_mask.has_value()) {
+      return std::nullopt;
+    }
+    return WarpMaskResult{*common_mask, all_pure};
+  }
+
   Stmt ProcessSharedSync_(const Call &call, const std::string &scope) {
     // Get thread bounds
     auto bound_tx = analyzer_->const_int_bound(tx_);
     auto bound_ty = analyzer_->const_int_bound(ty_);
     auto bound_tz = analyzer_->const_int_bound(tz_);
+    std::array<arith::ConstIntBound, 3> bounds{bound_tx, bound_ty, bound_tz};
 
-    // Check if all threads are participating (full extent)
-    if (IsFullThreadExtent(tx_, bound_tx) &&
-        IsFullThreadExtent(ty_, bound_ty) &&
-        IsFullThreadExtent(tz_, bound_tz)) {
+    bool full_bounds = IsFullThreadExtent(tx_, bound_tx) &&
+                       IsFullThreadExtent(ty_, bound_ty) &&
+                       IsFullThreadExtent(tz_, bound_tz);
+    auto domain = TryGetBlockDomain_();
+    // Prove that every thread in the bounding box participates before sharing
+    // an ID across scopes or trusting conservative full-block bounds.
+    auto dense_count = TryGetDenseThreadCount_(call, bounds);
+
+    if (full_bounds &&
+        (dense_count.has_value() || IsBlockUniformSync_(call, domain))) {
       return Evaluate(IRMutatorWithAnalyzer::VisitExpr_(call.get()));
     }
 
-    // Prove that every thread in the bounding box participates before sharing
-    // an ID across scopes. A successful proof also avoids enumeration.
-    auto dense_count =
-        TryGetDenseThreadCount_(call, {bound_tx, bound_ty, bound_tz});
-    size_t thread_count = dense_count
-                              ? *dense_count
-                              : CalculateThreadExtent(tx_, bound_tx) *
-                                    CalculateThreadExtent(ty_, bound_ty) *
-                                    CalculateThreadExtent(tz_, bound_tz);
-    BarrierKey key{{bound_tx->min_value, bound_tx->max_value,
-                    bound_ty->min_value, bound_ty->max_value,
-                    bound_tz->min_value, bound_tz->max_value},
-                   thread_count,
-                   dense_count ? "" : scope};
+    std::optional<uint64_t> warp_mask;
+    bool warp_mask_is_pure = false;
+    size_t thread_count = 0;
+    if (dense_count.has_value()) {
+      thread_count = *dense_count;
+      if (domain.has_value()) {
+        warp_mask = TryComputeDenseWarpMask_(bounds, *domain);
+        warp_mask_is_pure = warp_mask.has_value();
+      }
+    } else {
+      if (domain.has_value()) {
+        if (auto exact = TryGetExactWarpMask_(call, *domain)) {
+          warp_mask = exact->mask;
+          warp_mask_is_pure = exact->is_pure;
+        }
+      }
+      if (warp_mask.has_value()) {
+        size_t num_warps = domain->total_threads / warp_size_;
+        uint64_t full_mask =
+            (num_warps == 64) ? ~uint64_t{0} : ((uint64_t{1} << num_warps) - 1);
+        if (*warp_mask == 0) {
+          return Evaluate(0);
+        }
+        if (*warp_mask == full_mask) {
+          return Evaluate(IRMutatorWithAnalyzer::VisitExpr_(call.get()));
+        }
+        size_t active_warps = 0;
+        for (uint64_t m = *warp_mask; m != 0; m &= m - 1) {
+          ++active_warps;
+        }
+        thread_count = active_warps * static_cast<size_t>(warp_size_);
+      } else {
+        thread_count = CalculateThreadExtent(tx_, bound_tx) *
+                       CalculateThreadExtent(ty_, bound_ty) *
+                       CalculateThreadExtent(tz_, bound_tz);
+        if (full_bounds && domain.has_value() &&
+            thread_count == domain->total_threads) {
+          return Evaluate(IRMutatorWithAnalyzer::VisitExpr_(call.get()));
+        }
+      }
+    }
+
     if (thread_count % warp_size_ != 0) {
       // TODO(lei): This is a workaround for the case where the thread count is
       // not a multiple of the warp size. we should enhance the pass to analysis
@@ -393,6 +847,19 @@ private:
                  << "). "
                  << "Make the guarded thread range a warp multiple.";
     }
+
+    BarrierKey key =
+        warp_mask.has_value()
+            ? BarrierKey{{0, 0, 0, 0, 0, 0},
+                         thread_count,
+                         warp_mask_is_pure ? "" : scope,
+                         *warp_mask}
+            : BarrierKey{{bound_tx->min_value, bound_tx->max_value,
+                          bound_ty->min_value, bound_ty->max_value,
+                          bound_tz->min_value, bound_tz->max_value},
+                         thread_count,
+                         dense_count ? "" : scope,
+                         std::nullopt};
 
     // Create new sync call with barrier info
     size_t barrier_id = GetOrCreateBarrierId_(key);
