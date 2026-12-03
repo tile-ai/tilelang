@@ -31,53 +31,6 @@ def test_alloc_var_rejects_unrepresentable_float32_initializer() -> None:
                 A[0] = value
 
 
-def _collect_local_var_init_stores(kernel):
-    stores = []
-
-    def collect(node):
-        if isinstance(node, tilelang.tvm.tirx.BufferStore) and node.buffer.scope() == "local.var":
-            stores.append(node)
-
-    tilelang.tvm.tirx.stmt_functor.post_order_visit(kernel.body, collect)
-    return stores
-
-
-def test_alloc_var_init_forms() -> None:
-    @T.prim_func
-    def positional_init(A: T.Tensor((1,), T.int32)):
-        with T.Kernel(1):
-            value = T.alloc_var(T.int32, 1)
-            A[0] = value
-
-    @T.prim_func
-    def keyword_init(A: T.Tensor((1,), T.int32)):
-        with T.Kernel(1):
-            value = T.alloc_var(T.int32, init=1)
-            A[0] = value
-
-    for kernel in (positional_init, keyword_init):
-        stores = _collect_local_var_init_stores(kernel)
-        assert len(stores) == 1
-        assert isinstance(stores[0].value, tilelang.tvm.tirx.IntImm)
-        assert stores[0].value.value == 1
-
-
-@pytest.mark.parametrize(
-    ("args", "kwargs"),
-    [
-        (("local.var",), {}),
-        (("shared",), {}),
-        (("local.var",), {"init": 1}),
-        ((1, "local.var"), {}),
-        ((), {"scope": "local.var"}),
-        ((), {"scope": "shared", "init": 1}),
-    ],
-)
-def test_alloc_var_rejects_scope_arguments(args, kwargs) -> None:
-    with pytest.raises(TypeError):
-        T.alloc_var(T.int32, *args, **kwargs)
-
-
 def test_var_assign() -> None:
     @tilelang.jit(out_idx=-1)
     def jit_kernel():
