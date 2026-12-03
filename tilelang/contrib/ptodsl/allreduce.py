@@ -279,11 +279,19 @@ def _combine_warp_partials(lid, scratch, *, partial_base, num_warps: int, scale:
     ``num_warps``/``scale``/``reducer`` dispatch is resolved at trace time.
     """
     if scale == 1:
+        combine = _REDUCER_COMBINE[reducer]
         loaded = scalar.select(
             lid < num_warps,
             scalar.load(scratch, partial_base + lid),
             identity,
         )
+        for base in range(32, num_warps, 32):
+            extra = scalar.select(
+                (base + lid) < num_warps,
+                scalar.load(scratch, partial_base + base + lid),
+                identity,
+            )
+            loaded = combine(loaded, extra)
         return _REDUCER_REDUX[reducer](loaded)
 
     total = scale * num_warps
