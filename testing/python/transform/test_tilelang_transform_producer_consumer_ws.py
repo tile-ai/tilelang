@@ -939,10 +939,22 @@ def _extract_producer_branch(src, producer_threads=128):
 
 
 def _assert_proxy_fence_between_store_and_release(producer, store_symbol, expect_tma=True):
-    store_pos = producer.rindex(store_symbol)
+    store_matches = list(re.finditer(rf"[^;{{}}]*\b{re.escape(store_symbol)}\b[^;=]*=(?!=)", producer))
+    assert store_matches, f"Expected a shared store to {store_symbol} in:\n{producer}"
+    store_match = store_matches[-1]
     fence_pos = producer.index("tl::fence_proxy_async();")
     arrive_pos = producer.index(".arrive();")
-    assert store_pos < fence_pos < arrive_pos, producer
+    assert store_match.end() < fence_pos < arrive_pos, producer
+    # Confirm the fence is not tucked inside a stricter inner `if (...)` block
+    # after the store statement (which could skip some writing lanes).
+    between = producer[store_match.end() : fence_pos]
+    open_inner_ifs = 0
+    for token in re.findall(r"\bif\s*\(|\{|\}", between):
+        if token == "{":
+            open_inner_ifs += 1
+        elif token == "}":
+            open_inner_ifs = max(0, open_inner_ifs - 1)
+    assert open_inner_ifs == 0, f"Fence appears inside an inner predicate block:\n{between}"
     if expect_tma:
         elect_pos = producer.index("tl_shuffle_elect")
         assert fence_pos < elect_pos, producer
@@ -1042,7 +1054,7 @@ def test_tiled_ws_simt_cast_producer_uses_regular_arrive_and_proxy_fence():
 
     src = _lower_cuda_arch(func, "sm_90").kernel_source
     producer = _extract_producer_branch(src, 128)
-    assert "wgmma" in src
+    assert re.search(r"tl::wgmma_ss\s*[<(]", src), src
     assert re.findall(r"mbarrier\[\d+\]\.init\((\d+)\);", src) == ["128"] * 4, src
     assert "cp_async_gs" not in producer
     assert "cp_async_commit" not in producer
@@ -1058,7 +1070,7 @@ def test_tiled_ws_reconciles_simt_gather_fallback_after_lower_tile_op():
     generic writes before release for WGMMA (sm_90) and TCGEN05 (sm_100a)."""
     src_sm90 = _lower_cuda_arch(_conv1d_simt_gather_gemm(), "sm_90").kernel_source
     producer_sm90 = _extract_producer_branch(src_sm90, 128)
-    assert "wgmma" in src_sm90
+    assert re.search(r"tl::wgmma_ss\s*[<(]", src_sm90), src_sm90
     assert re.findall(r"mbarrier\[\d+\]\.init\((\d+)\);", src_sm90) == ["128"] * 4, src_sm90
     assert "cp_async_gs" not in producer_sm90
     assert "cp_async_commit" not in producer_sm90
@@ -1093,7 +1105,7 @@ def test_tiled_ws_reconciles_simt_gather_fallback_after_lower_tile_op():
 
     src_sm100 = _lower_cuda_arch(conv1d_tmem, "sm_100a").kernel_source
     producer_sm100 = _extract_producer_branch(src_sm100, 128)
-    assert "tcgen05" in src_sm100
+    assert re.search(r"tl::tcgen05mma_ss\s*[<(]", src_sm100), src_sm100
     assert "cp_async_gs" not in producer_sm100
     assert "cp_async_commit" not in producer_sm100
     assert "mbarrier_cp_async_arrive_noinc" not in producer_sm100
@@ -1193,7 +1205,7 @@ def test_tiled_ws_guarded_loop_reconciles_simt_fallback_and_proxy_fence():
 
     src_conv = _lower_cuda_arch(guarded_conv1d, "sm_90").kernel_source
     prod_conv = _extract_producer_branch(src_conv, 128)
-    assert "wgmma" in src_conv
+    assert re.search(r"tl::wgmma_ss\s*[<(]", src_conv), src_conv
     assert re.findall(r"mbarrier\[\d+\]\.init\((\d+)\);", src_conv) == ["128"] * 4, src_conv
     assert "cp_async_gs" not in prod_conv
     assert "cp_async_commit" not in prod_conv
@@ -1225,7 +1237,7 @@ def test_tiled_ws_guarded_loop_reconciles_simt_fallback_and_proxy_fence():
 
     src_mask = _lower_cuda_arch(guarded_mask_fp8, "sm_90").kernel_source
     prod_mask = _extract_producer_branch(src_mask, 128)
-    assert "wgmma" in src_mask
+    assert re.search(r"tl::wgmma_ss\s*[<(]", src_mask), src_mask
     assert "cp_async_commit" not in prod_mask
     assert "mbarrier_cp_async_arrive_noinc" not in prod_mask
     assert prod_mask.count(".arrive();") == 1, prod_mask
@@ -1304,6 +1316,103 @@ def test_reconcile_ws_async_barriers_detects_value_returning_shared_write():
     assert producer_ir.index("custom_atomic_xchg") < producer_ir.index("fence_proxy_async") < producer_ir.index("ptx_arrive_barrier"), (
         script
     )
+
+
+@tilelang.testing.requires_cuda
+def test_tiled_ws_zero_fill_simt_store_and_reconcile_guard_edge_cases():
+    """Cover three corner cases:
+    1. Zero-filled SIMT producer store (`if_then_else(cond, G[i], 0)`) analyzed
+       by `AnalyzeAsyncCopyCandidates` / `MatchZeroFillGlobalLoad` without
+       dereferencing a null predicate pointer.
+    2. Disjunctive guards (`threadIdx.x == 0 || enable`) must not be classified
+       as leader-only by `ReconcileWSAsyncBarriers`.
+    3. Dropping an empty `ptx_commit_group()` must preserve evaluation of a
+       side-effectful guard condition.
+    """
+    from tvm import tirx
+    from tvm.script import tirx as tir_script
+
+    # 1. Zero-filled SIMT store in ProducerConsumerWarpSpecialized
+    @T.prim_func
+    def zero_fill_simt_gemm(
+        A: T.Tensor((128, 128), T.float16),
+        B: T.Tensor((128, 64), T.float16),
+        C: T.Tensor((128, 64), T.float16),
+        valid_k: T.int32,
+    ):
+        with T.Kernel(1, 2, threads=128) as (bx, by):
+            A_shared = T.alloc_shared((64, 32), T.float16)
+            B_shared = T.alloc_shared((32, 64), T.float16)
+            C_local = T.alloc_fragment((64, 64), T.float32)
+            T.clear(C_local)
+            for k in T.Pipelined(4, num_stages=2):
+                T.copy(A[by * 64, k * 32], A_shared)
+                for i, j in T.Parallel(32, 64):
+                    B_shared[i, j] = T.if_then_else(k * 32 + i < valid_k, B[k * 32 + i, bx * 64 + j], T.float16(0))
+                T.gemm(A_shared, B_shared, C_local)
+            T.copy(C_local, C[by * 64, bx * 64])
+
+    target = determine_target({"kind": "cuda", "arch": "sm_90"}, return_object=True)
+    ws_mod = tvm.IRModule.from_expr(zero_fill_simt_gemm.with_attr("global_symbol", "main"))
+    ws_mod = tirx.transform.BindTarget(target)(ws_mod)
+    ws_mod = tilelang.transform.MaterializeKernelLaunch()(ws_mod)
+    ws_mod = tilelang.cuda.transform.ProducerConsumerWarpSpecialized()(ws_mod)
+    ws_script = ws_mod["main"].script()
+    assert "tl_tiled_ws_applied" in ws_script
+    assert "ptx_cp_async_barrier_noinc" in ws_script.split("else:", 1)[0]
+
+    # 2. Disjunctive leader guard + side-effectful commit guard in ReconcileWSAsyncBarriers
+    noinc_op = tvm.ir.Op.get("tl.ptx_cp_async_barrier_noinc")
+    tma_store_op = tvm.ir.Op.get("tl.tma_store")
+
+    @tir_script.prim_func
+    def disjunctive_and_effectful_guards(
+        enable: tir_script.int32,
+        counter: tir_script.Buffer((1,), "int32"),
+    ):
+        tx = tir_script.launch_thread("threadIdx.x", 256)
+        smem = tir_script.alloc_buffer((256,), "int32", scope="shared.dyn")
+        mbar = tir_script.alloc_buffer((1,), "uint64", scope="shared.barrier")
+        with tir_script.attr(0, "kWarpSpecializationScope", 0):
+            if tx < 128:
+                if (tx == 0) or (enable > 0):
+                    smem[tx] = tir_script.int32(1)
+                    if tir_script.call_extern("int32", "tick_and_test", tir_script.address_of(counter[0])) != 0:
+                        tir_script.ptx_commit_group()
+                    tir_script.call_intrin("handle", noinc_op, mbar[0])
+            else:
+                tir_script.call_intrin("handle", tma_store_op, tir_script.address_of(smem[0]))
+
+    mod = tvm.IRModule.from_expr(disjunctive_and_effectful_guards.with_attr("global_symbol", "main"))
+    mod = tirx.transform.BindTarget(target)(mod)
+    mod = tilelang.cuda.transform.ReconcileWSAsyncBarriers()(mod)
+    script = mod["main"].script()
+    producer_ir = script.split("else:", 1)[0]
+    assert "ptx_commit_group" not in producer_ir, script
+    assert "ptx_cp_async_barrier_noinc" not in producer_ir, script
+    assert "tick_and_test" in producer_ir, script
+    assert "fence_proxy_async" in producer_ir, script
+    assert "ptx_arrive_barrier" in producer_ir, script
+    assert producer_ir.index("fence_proxy_async") < producer_ir.index("ptx_arrive_barrier"), script
+
+    # Also test standalone IfThenElse visitor path (not inside SeqStmt) for effectful guard
+    @tir_script.prim_func
+    def standalone_effectful_commit(counter: tir_script.Buffer((1,), "int32")):
+        tx = tir_script.launch_thread("threadIdx.x", 256)
+        with tir_script.attr(0, "kWarpSpecializationScope", 0):
+            if tx < 128:
+                if tir_script.call_extern("int32", "tick_and_test", tir_script.address_of(counter[0])) != 0:
+                    tir_script.ptx_commit_group()
+            else:
+                tir_script.evaluate(0)
+
+    mod2 = tvm.IRModule.from_expr(standalone_effectful_commit.with_attr("global_symbol", "main"))
+    mod2 = tirx.transform.BindTarget(target)(mod2)
+    mod2 = tilelang.cuda.transform.ReconcileWSAsyncBarriers()(mod2)
+    script2 = mod2["main"].script()
+    producer_ir2 = script2.split("else:", 1)[0]
+    assert "ptx_commit_group" not in producer_ir2, script2
+    assert "tick_and_test" in producer_ir2, script2
 
 
 @tilelang.testing.requires_cuda

@@ -38,7 +38,8 @@ public:
 
   static const BufferLoadNode *MatchZeroFillGlobalLoad(const PrimExpr &value,
                                                        DataType store_dtype) {
-    const BufferLoadNode *load = MatchZeroFillBufferLoad(value, nullptr);
+    Optional<PrimExpr> predicate = std::nullopt;
+    const BufferLoadNode *load = MatchZeroFillBufferLoad(value, &predicate);
     if (load == nullptr || !IsGlobalBuffer(load->buffer) ||
         load->buffer->dtype != store_dtype) {
       return nullptr;
@@ -324,10 +325,12 @@ private:
       return nullptr;
     }
 
-    *predicate =
-        predicate->defined()
-            ? Optional<PrimExpr>(And(call->args[0], predicate->value()))
-            : Optional<PrimExpr>(call->args[0]);
+    if (predicate != nullptr) {
+      *predicate =
+          predicate->defined()
+              ? Optional<PrimExpr>(And(call->args[0], predicate->value()))
+              : Optional<PrimExpr>(call->args[0]);
+    }
     return load;
   }
 

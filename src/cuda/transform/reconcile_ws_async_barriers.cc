@@ -112,37 +112,55 @@ bool IsThreadIdxVar(const PrimExpr &expr) {
 }
 
 // Elected-lane-only TMA guards (`tl_shuffle_elect<N>()` or `threadIdx.x == 0`,
-// including modulo variants). Does NOT match whole-warp/role predicates such
-// as `threadIdx.x < 32` or `threadIdx.x < 128`.
+// including modulo variants). Only descends through conjunctions (`&&`) so
+// disjunctive guards (e.g. `threadIdx.x == 0 || enable`) and negations are
+// treated conservatively as all-lane predicates. Does NOT match whole-warp/role
+// predicates such as `threadIdx.x < 32` or `threadIdx.x < 128`.
 bool IsLeaderOnlyCondition(const PrimExpr &cond) {
-  bool is_leader = false;
-  PostOrderVisit(cond, [&](const ObjectRef &node) {
-    if (is_leader) {
-      return;
-    }
-    if (const auto *call = node.as<CallNode>()) {
-      if (call->op.same_as(tl_shuffle_elect())) {
-        is_leader = true;
+  if (const auto *and_op = cond.as<AndNode>()) {
+    return IsLeaderOnlyCondition(and_op->a) || IsLeaderOnlyCondition(and_op->b);
+  }
+  if (const auto *call = cond.as<CallNode>()) {
+    return call->op.same_as(tl_shuffle_elect());
+  }
+  if (const auto *eq = cond.as<EQNode>()) {
+    auto is_thread_lane_expr = [](const PrimExpr &e) {
+      if (IsThreadIdxVar(e)) {
+        return true;
       }
-      return;
-    }
-    if (const auto *eq = node.as<EQNode>()) {
-      auto is_thread_lane_expr = [](const PrimExpr &e) {
-        if (IsThreadIdxVar(e)) {
-          return true;
-        }
-        if (const auto *mod = e.as<FloorModNode>()) {
-          return IsThreadIdxVar(mod->a);
-        }
-        return false;
-      };
-      if ((is_thread_lane_expr(eq->a) && is_zero(eq->b)) ||
-          (is_zero(eq->a) && is_thread_lane_expr(eq->b))) {
-        is_leader = true;
+      if (const auto *mod = e.as<FloorModNode>()) {
+        return IsThreadIdxVar(mod->a);
       }
+      return false;
+    };
+    return (is_thread_lane_expr(eq->a) && is_zero(eq->b)) ||
+           (is_zero(eq->a) && is_thread_lane_expr(eq->b));
+  }
+  return false;
+}
+
+bool HasSideEffect(const PrimExpr &expr) {
+  return SideEffect(expr) > CallEffectKind::kReadState;
+}
+
+// When dropping a dead control leaf inside `if (g0) { if (g1) { ... leaf; } }`,
+// elide pure/read-only trailing guards, but preserve evaluation of any guard
+// with side effects under its outer short-circuiting guards.
+Optional<Stmt> PreserveEffectfulGuards(const std::vector<PrimExpr> &guards) {
+  int last_effect = -1;
+  for (int i = 0; i < static_cast<int>(guards.size()); ++i) {
+    if (HasSideEffect(guards[i])) {
+      last_effect = i;
     }
-  });
-  return is_leader;
+  }
+  if (last_effect < 0) {
+    return Optional<Stmt>();
+  }
+  Stmt body = Evaluate(guards[last_effect]);
+  for (int i = last_effect - 1; i >= 0; --i) {
+    body = IfThenElse(guards[i], std::move(body));
+  }
+  return body;
 }
 
 bool SameBarrierArg(const CallNode *ca, const CallNode *cb) {
@@ -542,6 +560,9 @@ private:
 
     if (IsCommitGroupCall(call)) {
       if (!state_.may_have_cp_async) {
+        if (Optional<Stmt> kept = PreserveEffectfulGuards(cur.guards)) {
+          return kept.value();
+        }
         *dropped_out = true;
         return Evaluate(0);
       }
@@ -606,6 +627,9 @@ private:
         body.push_back(Evaluate(GetRef<Call>(call)));
       }
       if (body.empty()) {
+        if (Optional<Stmt> kept = PreserveEffectfulGuards(cur.guards)) {
+          return kept.value();
+        }
         *dropped_out = true;
         return Evaluate(0);
       }
@@ -798,7 +822,8 @@ private:
 
     if (!op->else_case.defined() && IsNoOpStmt(then_res.stmt) &&
         !IsNoOpStmt(op->then_case)) {
-      return Evaluate(0);
+      return HasSideEffect(op->condition) ? Evaluate(op->condition)
+                                          : Evaluate(0);
     }
     if (then_res.stmt.same_as(op->then_case) &&
         (!new_else.defined() ||

@@ -7,6 +7,8 @@ BindTarget and MaterializeKernelLaunch. The target is pinned so the tests
 are independent of the machine and of the production pipeline.
 """
 
+import re
+
 import pytest
 
 import tilelang
@@ -3448,7 +3450,8 @@ def test_cp_async_fallback_reconciles_deferred_arrive_after_lower_tile_op():
     assert "buf_full[0].init(32);" in src, src
     assert "cp_async_gs" not in producer_src, src
     assert "cp_async_commit" not in producer_src, src
-    assert "mbarrier_cp_async_arrive_noinc" not in producer_src, src
+    assert "mbarrier_cp_async_arrive" not in producer_src, src
+    assert len(re.findall(r"buf_full\[[^\]]+\]\.arrive\(\);", producer_src)) == 1, producer_src
     assert producer_src.count(".arrive();") == 1, producer_src
 
 
@@ -3533,12 +3536,25 @@ def test_cp_async_fallback_reconciles_stage_shifted_prologue_and_multipipeline()
     assert "buf_full[0].init(32);" in src_stage, src_stage
     assert "cp_async_gs" not in prod_stage, prod_stage
     assert "cp_async_commit" not in prod_stage, prod_stage
-    assert "mbarrier_cp_async_arrive_noinc" not in prod_stage, prod_stage
-    # Both iteration-0 prologue and steady-state loop must arrive & proxy-fence.
-    assert prod_stage.count("buf_full[0].arrive();") == 1, prod_stage
+    assert "mbarrier_cp_async_arrive" not in prod_stage, prod_stage
+    # Both iteration-0 prologue and steady-state loop must independently fence
+    # between their A_shared write and buf_full release.
+    loop_match = re.search(r"for \(int \w+ = 1;", prod_stage)
+    assert loop_match is not None, prod_stage
+    prologue_src = prod_stage[: loop_match.start()]
+    steady_src = prod_stage[loop_match.start() :]
+    for region, arrive_pattern in (
+        (prologue_src, r"buf_full\[0\]\.arrive\(\);"),
+        (steady_src, r"buf_full\[[^\]]+\]\.arrive\(\);"),
+    ):
+        store_m = re.search(r"[^;{}]*\bA_shared\b[^;=]*=(?!=)", region)
+        fence_m = re.search(r"tl::fence_proxy_async\(\);", region)
+        arrive_m = re.search(arrive_pattern, region)
+        assert store_m and fence_m and arrive_m, region
+        assert store_m.end() < fence_m.start() < arrive_m.start(), region
+        assert region.count("tl::fence_proxy_async();") == 1, region
     assert prod_stage.count(".arrive();") == 2, prod_stage
     assert prod_stage.count("tl::fence_proxy_async();") == 2, prod_stage
-    assert prod_stage.index("A_shared") < prod_stage.index("tl::fence_proxy_async();") < prod_stage.index("buf_full[0].arrive();")
 
     # 2. Two pipelines in one role with guarded scope (phase-counter updates between commits)
     @T.prim_func
@@ -3610,7 +3626,14 @@ def test_cp_async_fallback_reconciles_stage_shifted_prologue_and_multipipeline()
     assert "mbarrier_cp_async_arrive_noinc" not in prod_two, prod_two
     assert prod_two.count("mbarrier_cp_async_arrive(") == 2, prod_two
     assert prod_two.count(".arrive();") == 2, prod_two
-    assert prod_two.index("mbarrier_cp_async_arrive(p2_full") < prod_two.index("p2_full[(p2_phase[0] & 1)].arrive();"), prod_two
+    do_run_body = _extract_branch_balanced(prod_two, "if (0 < do_run) {")
+    for pipe in ("p1_full", "p2_full"):
+        pair = re.search(
+            rf"tl::mbarrier_cp_async_arrive\({pipe}\[([^;]+?)\]\);\s*{pipe}\[([^;]+?)\]\.arrive\(\);",
+            do_run_body,
+        )
+        assert pair is not None, f"Missing paired cp.async + regular arrival for {pipe} in:\n{do_run_body}"
+        assert pair.group(1) == pair.group(2), f"Mismatched barrier slots for {pipe}: {pair.groups()}"
 
     # 3. Cross-segment unfenced fallback write before guarded TMA commit + fallback commit with TMA store consumer
     @T.prim_func
