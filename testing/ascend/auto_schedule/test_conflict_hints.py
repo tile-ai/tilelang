@@ -156,5 +156,37 @@ def test_forward_loop_carried_dependency_without_hint():
     assert _event_count(after, "wait", "MTE2_MTE3")
 
 
+def test_region_conflict_hints_survive_subcore_projection():
+    @T.prim_func
+    def projected_conflict(A: T.Tensor((2, 64), "float32"), C: T.Tensor((2, 64), "float32")):
+        with T.MixedKernel(1) as (_, sid):
+            prod_ub = T.alloc_shared((64,), "float32")
+            cons_ub = T.alloc_shared((64,), "float32")
+            for i in T.serial(2):
+                if sid == i % 2:
+                    T.assume_conflict(prod_ub[0:64], cons_ub[0:64], cross=False)
+                    T.copy(A[sid, :], prod_ub)
+                    T.copy(cons_ub, C[sid, :])
+
+    after_conflict = _insert_sync(projected_conflict)
+    assert _event_count(after_conflict, "set", "MTE2_MTE3") == 2
+    assert _event_count(after_conflict, "wait", "MTE2_MTE3") == 2
+
+    @T.prim_func
+    def projected_no_conflict(A: T.Tensor((2, 4, 16), "float32"), C: T.Tensor((2, 64), "float32")):
+        with T.MixedKernel(1) as (_, sid):
+            ub = T.alloc_shared((64,), "float32")
+            alias = T.reshape(ub, (4, 16))
+            for i in T.serial(2):
+                if sid == i % 2:
+                    T.assume_no_conflict(alias[0:4, 0:16], ub[0:64])
+                    T.copy(A[sid, :, :], alias)
+                    T.copy(ub, C[sid, :])
+
+    after_no_conflict = _insert_sync(projected_no_conflict)
+    assert _event_count(after_no_conflict, "set", "MTE2_MTE3") == 0
+    assert _event_count(after_no_conflict, "wait", "MTE2_MTE3") == 0
+
+
 if __name__ == "__main__":
     tilelang.testing.main()
