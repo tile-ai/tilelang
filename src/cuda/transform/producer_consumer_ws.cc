@@ -1399,14 +1399,17 @@ private:
       }
       bool all_movable = true;
       LocalLiveSet movable_probe_live = producer_body_live;
-      for (int ci = compute_cursor; ci < wait_pos; ++ci) {
+      for (int ci = wait_pos - 1; ci >= compute_cursor; --ci) {
         if (consumer_accesses_producer[ci]) {
           all_movable = false;
           break;
         }
         const LocalAccessSummary &summary = consumer_compute_summaries[ci];
-        if (consumer_compute_stmts[ci].as<BindNode>()) {
-          if (!movable_probe_live.NeedsAnyDef(summary)) {
+        if (const auto *bind = consumer_compute_stmts[ci].as<BindNode>()) {
+          // Do not move or duplicate bindings that may update state across
+          // warp-specialized partitions.
+          if (SideEffect(bind->value) > CallEffectKind::kReadState ||
+              !movable_probe_live.NeedsAnyDef(summary)) {
             all_movable = false;
             break;
           }
@@ -1463,13 +1466,26 @@ private:
       compute_cursor = wait_pos;
     }
 
+    // Track prefix bindings and mark any used by an earlier TMA producer.
     VarSet prefix_binding_vars;
-    for (const auto &prefix : producer_loop_prefix_stmts) {
-      for (const auto &stmt : prefix) {
+    VarSet early_prefix_binding_vars;
+    LocalLiveSet earlier_tma_live;
+    int tma_group = 0;
+    for (size_t i = 0; i < flat_stmts.size(); ++i) {
+      if (kinds[i] != TileStmtKind::kTmaProducer) {
+        continue;
+      }
+      for (const auto &stmt : producer_loop_prefix_stmts[tma_group]) {
         if (const auto *bind = stmt.as<BindNode>()) {
           prefix_binding_vars.insert(bind->var);
+          if (earlier_tma_live.vars.count(bind->var)) {
+            early_prefix_binding_vars.insert(bind->var);
+          }
         }
       }
+      earlier_tma_live.AddUses(
+          LocalAccessCollector::Collect(flat_stmts[i], buffer_data_to_buffer_));
+      ++tma_group;
     }
     // Async producers are issued before the first loop prefix.
     LocalLiveSet hoisted_binding_live;
@@ -1492,15 +1508,17 @@ private:
         continue;
       }
       producer_binding_live.AddUses(consumer_compute_summaries[ci]);
+      bool needs_hoist = !prefix_binding_vars.count(bind->var) ||
+                         hoisted_binding_live.vars.count(bind->var) ||
+                         early_prefix_binding_vars.count(bind->var);
+      if (!needs_hoist) {
+        // Keep the binding in its loop prefix when no earlier producer or
+        // hoisted binding depends on it.
+        continue;
+      }
       if (SideEffect(bind->value) > CallEffectKind::kPure) {
         // Hoisting a stateful value could cross its original synchronization.
-        // A loop prefix keeps it in order unless an async producer or a
-        // hoisted binding needs it first.
-        if (!prefix_binding_vars.count(bind->var) ||
-            hoisted_binding_live.vars.count(bind->var)) {
-          return StmtExprMutator::VisitStmt_(orig_realize);
-        }
-        continue;
+        return StmtExprMutator::VisitStmt_(orig_realize);
       }
       producer_binding_vars.insert(bind->var);
       producer_bindings.push_back(stmt);
