@@ -1,12 +1,18 @@
 #pragma once
 
+// Guard half.hpp behind TL_ENABLE_FP16 to avoid its compile-time cost when
+// unused.
+#if TL_ENABLE_FP16
 #include "half.hpp"
+#endif
 #include <math.h>
 #include <stdbool.h>
 #include <stdint.h>
 #include <string.h>
 
+#if TL_ENABLE_FP16
 using half_float::half;
+#endif
 
 // Vector types for CPU codegen.
 // The C codegen emits vector pointer casts like *(float4*)(ptr + offset)
@@ -74,7 +80,9 @@ template <typename T, int N> struct vec_type {
 
 TL_DEFINE_VEC(float)
 TL_DEFINE_VEC(double)
+#if TL_ENABLE_FP16
 TL_DEFINE_VEC(half)
+#endif
 TL_DEFINE_VEC(int8_t)
 TL_DEFINE_VEC(int16_t)
 TL_DEFINE_VEC(int32_t)
