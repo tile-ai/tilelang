@@ -2171,9 +2171,16 @@ def test_partial_sync_same_scope_disjoint_and_equivalent_sparse_groups():
                 acc[0] = S[tx ^ 1]
 
     lowered = tilelang.transform.ThreadSync("shared")(tvm.IRModule({"main": disjoint_same_bounds}))["main"]
-    syncs = _storage_syncs(lowered, "shared", arg_count=3)
-    _assert_partial_sync_params(syncs, 96)
-    assert len({int(call.args[1]) for call in syncs}) == 2
+    assert not _storage_syncs(lowered)
+    tx1 = _thread_var(lowered)
+    group_a = _storage_syncs(_guard(lowered, tirx.And(tx1 < 160, tirx.floormod(tirx.floordiv(tx1, 32), 2) == 0)), "shared", arg_count=3)
+    group_b = _storage_syncs(_guard(lowered, tirx.And(tx1 < 160, tirx.Or(tx1 < 32, tx1 >= 96))), "shared", arg_count=3)
+    _assert_partial_sync_params(group_a, 96)
+    _assert_partial_sync_params(group_b, 96)
+    ids_a = {int(call.args[1]) for call in group_a}
+    ids_b = {int(call.args[1]) for call in group_b}
+    assert len(ids_a) == len(ids_b) == 1
+    assert ids_a.isdisjoint(ids_b)
 
     @T.prim_func(private=True)
     def equivalent_and_complement():
@@ -2202,14 +2209,19 @@ def test_partial_sync_same_scope_disjoint_and_equivalent_sparse_groups():
     even_a = _storage_syncs(_guard(lowered2, tirx.floormod(tirx.floordiv(tx2, 32), 2) == 0), "shared", arg_count=3)
     even_b = _storage_syncs(_guard(lowered2, tirx.And(tx2 < 160, tirx.floormod(tx2, 64) < 32)), "shared", arg_count=3)
     odd = _storage_syncs(_guard(lowered2, tirx.floormod(tirx.floordiv(tx2, 32), 2) == 1), "shared", arg_count=3)
-    _assert_partial_sync_params(even_a + even_b + odd, 96)
-    even_ids = {int(call.args[1]) for call in even_a}
-    assert even_ids == {int(call.args[1]) for call in even_b}
-    assert even_ids.isdisjoint({int(call.args[1]) for call in odd})
+    _assert_partial_sync_params(even_a, 96)
+    _assert_partial_sync_params(even_b, 96)
+    _assert_partial_sync_params(odd, 96)
+    even_a_ids = {int(call.args[1]) for call in even_a}
+    even_b_ids = {int(call.args[1]) for call in even_b}
+    odd_ids = {int(call.args[1]) for call in odd}
+    assert len(even_a_ids) == len(even_b_ids) == len(odd_ids) == 1
+    assert even_a_ids == even_b_ids
+    assert even_a_ids.isdisjoint(odd_ids)
 
 
 def test_partial_sync_2d_coupled_warp_guard_and_split_warp_rejection():
-    """2D warp-uniform guards compute exact warp counts; explicit split-warp guards fail."""
+    """2D warp-uniform guards compute exact warp counts; unaligned/dynamic split guards fail."""
 
     @T.prim_func(private=True)
     def coupled_2d():
@@ -2259,6 +2271,34 @@ def test_partial_sync_2d_coupled_warp_guard_and_split_warp_rejection():
 
     with pytest.raises(Exception, match="not warp-uniform"):
         tilelang.transform.ThreadSync("shared")(tvm.IRModule({"main": split_warp_explicit}))
+
+    @T.prim_func(private=True)
+    def unaligned_dense_box():
+        S = T.alloc_buffer((64,), dtype="float32", scope="shared")
+        bx = T.launch_thread("blockIdx.x", 1)
+        tx = T.launch_thread("threadIdx.x", 64)
+        ty = T.launch_thread("threadIdx.y", 1)
+        tz = T.launch_thread("threadIdx.z", 1)
+        if tx > 0 and tx < 33:
+            S[tx] = T.float32(1)
+            T.evaluate(T.tvm_storage_sync("shared"))
+
+    with pytest.raises(Exception, match="not warp-uniform"):
+        tilelang.transform.ThreadSync("shared")(tvm.IRModule({"main": unaligned_dense_box}))
+
+    @T.prim_func(private=True)
+    def dynamic_sparse_2d(k: T.int32):
+        S = T.alloc_buffer((128,), dtype="float32", scope="shared")
+        bx = T.launch_thread("blockIdx.x", 1)
+        tx = T.launch_thread("threadIdx.x", 64)
+        ty = T.launch_thread("threadIdx.y", 2)
+        tz = T.launch_thread("threadIdx.z", 1)
+        if (tx // 32 + ty) % 2 == k:
+            S[ty * 64 + tx] = T.float32(1)
+            T.evaluate(T.tvm_storage_sync("shared"))
+
+    with pytest.raises(Exception, match="cannot cover the full block"):
+        tilelang.transform.ThreadSync("shared")(tvm.IRModule({"main": dynamic_sparse_2d}))
 
 
 if __name__ == "__main__":

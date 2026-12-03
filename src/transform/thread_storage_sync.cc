@@ -421,15 +421,21 @@ private:
     return domain;
   }
 
-  std::optional<uint64_t>
+  struct DenseWarpMaskResult {
+    enum class Status { kExactMask, kUnavailable, kSplitsWarp } status;
+    uint64_t mask = 0;
+    size_t split_warp = 0;
+  };
+
+  DenseWarpMaskResult
   TryComputeDenseWarpMask_(const std::array<arith::ConstIntBound, 3> &bounds,
                            const BlockDomain &domain) const {
     if (warp_size_ <= 0 || domain.total_threads % warp_size_ != 0) {
-      return std::nullopt;
+      return {DenseWarpMaskResult::Status::kUnavailable};
     }
     size_t num_warps = domain.total_threads / warp_size_;
     if (num_warps == 0 || num_warps > 64) {
-      return std::nullopt;
+      return {DenseWarpMaskResult::Status::kUnavailable};
     }
     std::array<IterVar, 3> thread_vars{tx_, ty_, tz_};
     std::array<int64_t, 3> box_min{0, 0, 0};
@@ -439,7 +445,7 @@ private:
         if (bounds[i]->min_value < domain.mins[i] ||
             bounds[i]->max_value >= domain.mins[i] + domain.extents[i] ||
             bounds[i]->min_value > bounds[i]->max_value) {
-          return std::nullopt;
+          return {DenseWarpMaskResult::Status::kUnavailable};
         }
         box_min[i] = bounds[i]->min_value - domain.mins[i];
         box_max[i] = bounds[i]->max_value - domain.mins[i];
@@ -460,10 +466,10 @@ private:
       if (warp_counts[w] == warp_size_) {
         mask |= (uint64_t{1} << w);
       } else if (warp_counts[w] != 0) {
-        return std::nullopt;
+        return {DenseWarpMaskResult::Status::kSplitsWarp, 0, w};
       }
     }
-    return mask;
+    return {DenseWarpMaskResult::Status::kExactMask, mask, 0};
   }
 
   static PrimExpr ConjoinExprs_(const Array<PrimExpr> &exprs) {
@@ -750,14 +756,32 @@ private:
         }
 
         mask = 0;
+        bool has_unknown_warp = false;
+        Array<PrimExpr> warp_conds;
+        warp_conds.reserve(num_warps);
         for (size_t w = 0; w < num_warps; ++w) {
           PrimExpr conj_w = proof.Simplify(
               Substitute(conj, MakeThreadSub_(w * warp_size_, domain)));
+          warp_conds.push_back(conj_w);
           if (is_one(conj_w) || proof.CanProve(conj_w)) {
             mask |= (uint64_t{1} << w);
           } else if (!is_zero(conj_w) && !proof.CanProve(tirx::Not(conj_w))) {
-            return std::nullopt;
+            has_unknown_warp = true;
           }
+        }
+        if (has_unknown_warp) {
+          // A dynamic warp-uniform guard whose warps cannot all participate
+          // simultaneously (e.g. `(tx // 32 + ty) % 2 == k`) must not fall back
+          // to a full-block barrier.
+          if (proof.CanProve(tirx::Not(ConjoinExprs_(warp_conds)))) {
+            LOG(FATAL)
+                << "[ThreadSync] Cannot lower a required shared-memory sync "
+                   "inside a divergent region with dynamic warp-level "
+                   "participation that cannot cover the full block. "
+                   "Condition: "
+                << conj;
+          }
+          return std::nullopt;
         }
       }
 
@@ -799,8 +823,18 @@ private:
     if (dense_count.has_value()) {
       thread_count = *dense_count;
       if (domain.has_value()) {
-        warp_mask = TryComputeDenseWarpMask_(bounds, *domain);
-        warp_mask_is_pure = warp_mask.has_value();
+        DenseWarpMaskResult dense_mask =
+            TryComputeDenseWarpMask_(bounds, *domain);
+        if (dense_mask.status == DenseWarpMaskResult::Status::kSplitsWarp) {
+          LOG(FATAL) << "[ThreadSync] Cannot lower a required shared-memory "
+                        "sync inside a divergent region whose participating "
+                        "threads are not warp-uniform (warp "
+                     << dense_mask.split_warp << " is split).";
+        }
+        if (dense_mask.status == DenseWarpMaskResult::Status::kExactMask) {
+          warp_mask = dense_mask.mask;
+          warp_mask_is_pure = true;
+        }
       }
     } else {
       if (domain.has_value()) {
