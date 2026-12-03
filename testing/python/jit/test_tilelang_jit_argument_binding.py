@@ -245,6 +245,38 @@ def test_lazy_jit_call_form_cache_checks_hashability_before_equality(monkeypatch
         make_kernel(UnhashableInt(1))
 
 
+def test_lazy_jit_call_form_cache_lookup_survives_an_interleaved_call(monkeypatch):
+    class Config:
+        def __init__(self, value, on_compare=None):
+            self.value = value
+            self.on_compare = on_compare
+
+        def __hash__(self):
+            return hash(self.value)
+
+        def __eq__(self, other):
+            # Stands in for another thread calling the factory mid-lookup.
+            on_compare, self.on_compare = self.on_compare, None
+            if on_compare is not None:
+                on_compare()
+            return self.value == other.value
+
+    @tilelang.jit
+    def make_kernel(config):
+        value = config.value
+
+        @T.prim_func
+        def kernel():
+            T.evaluate(value)
+
+        return kernel
+
+    monkeypatch.setattr(make_kernel, "compile", make_kernel.get_tir)
+    make_kernel(Config(1))
+    interrupted = Config(1, on_compare=lambda: make_kernel(Config(2)))
+    assert make_kernel(interrupted).body.value.value == 1
+
+
 @dataclass(frozen=True)
 class _HashableConfig:
     value: int
