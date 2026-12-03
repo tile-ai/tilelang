@@ -1124,7 +1124,16 @@ def test_tiled_ws_mixed_cp_async_and_sync_simt_producer_uses_paired_arrive():
     assert "cp_async_gs" in producer
     assert "cp_async_commit" in producer
     assert "mbarrier_cp_async_arrive_noinc" not in producer
-    assert producer.index("mbarrier_cp_async_arrive(") < producer.index(".arrive();")
+    pair = re.search(
+        r"tl::mbarrier_cp_async_arrive\(mbarrier\[([^;]+?)\]\);\s*mbarrier\[([^;]+?)\]\.arrive\(\);",
+        producer,
+    )
+    assert pair is not None, producer
+    assert pair.group(1) == pair.group(2), f"Mismatched mixed arrival slots: {pair.groups()}"
+    # Full barrier slot is `(k & 1)` (not the empty barrier `((k & 1) + 2)`),
+    # matching the consumer's `mbarrier[(k_1 & 1)].wait(...)`.
+    assert "+ 2" not in pair.group(1), pair.group(1)
+    assert re.search(r"mbarrier\[\(\w+ & 1\)\]\.wait\(", src), src
     assert producer.count(".arrive();") == 1, producer
     _assert_proxy_fence_between_store_and_release(producer, "S_shared")
 
@@ -1390,10 +1399,27 @@ def test_tiled_ws_zero_fill_simt_store_and_reconcile_guard_edge_cases():
     producer_ir = script.split("else:", 1)[0]
     assert "ptx_commit_group" not in producer_ir, script
     assert "ptx_cp_async_barrier_noinc" not in producer_ir, script
-    assert "tick_and_test" in producer_ir, script
-    assert "fence_proxy_async" in producer_ir, script
-    assert "ptx_arrive_barrier" in producer_ir, script
-    assert producer_ir.index("fence_proxy_async") < producer_ir.index("ptx_arrive_barrier"), script
+    assert producer_ir.count("tick_and_test") == 1, script
+
+    # Inspect the lowered TIR AST directly so we verify tick_and_test,
+    # fence_proxy_async, and ptx_arrive_barrier all remain directly inside the
+    # disjunctive writer block (not hoisted above it or nested under tx == 0).
+    disj_ifs = []
+
+    def _find_disj(node):
+        if isinstance(node, tirx.IfThenElse) and isinstance(node.condition, tirx.Or):
+            disj_ifs.append(node)
+
+    tirx.stmt_functor.post_order_visit(mod["main"].body, _find_disj)
+    assert len(disj_ifs) == 1, script
+    disj_body = disj_ifs[0].then_case
+    assert isinstance(disj_body, tirx.SeqStmt), disj_body
+    body_stmts = [s.script() for s in disj_body.seq]
+    assert any("smem[" in s for s in body_stmts), body_stmts
+    assert sum("tick_and_test" in s for s in body_stmts) == 1, body_stmts
+    fence_idx = [i for i, s in enumerate(body_stmts) if "fence_proxy_async" in s and "if " not in s]
+    arrive_idx = [i for i, s in enumerate(body_stmts) if "ptx_arrive_barrier" in s and "if " not in s]
+    assert len(fence_idx) == 1 and len(arrive_idx) == 1 and fence_idx[0] < arrive_idx[0], body_stmts
 
     # Also test standalone IfThenElse visitor path (not inside SeqStmt) for effectful guard
     @tir_script.prim_func
@@ -1412,7 +1438,84 @@ def test_tiled_ws_zero_fill_simt_store_and_reconcile_guard_edge_cases():
     script2 = mod2["main"].script()
     producer_ir2 = script2.split("else:", 1)[0]
     assert "ptx_commit_group" not in producer_ir2, script2
-    assert "tick_and_test" in producer_ir2, script2
+    assert producer_ir2.count("tick_and_test") == 1, script2
+
+    # 3. Modulo guard (`tx % 2 == 0`) must NOT be treated as leader-only
+    @tir_script.prim_func
+    def modulo_guard_producer():
+        tx = tir_script.launch_thread("threadIdx.x", 256)
+        smem = tir_script.alloc_buffer((256,), "int32", scope="shared.dyn")
+        mbar = tir_script.alloc_buffer((1,), "uint64", scope="shared.barrier")
+        with tir_script.attr(0, "kWarpSpecializationScope", 0):
+            if tx < 128:
+                if tx % 2 == 0:
+                    smem[tx] = tir_script.int32(1)
+                    tir_script.ptx_commit_group()
+                    tir_script.call_intrin("handle", noinc_op, mbar[0])
+            else:
+                tir_script.call_intrin("handle", tma_store_op, tir_script.address_of(smem[0]))
+
+    mod3 = tvm.IRModule.from_expr(modulo_guard_producer.with_attr("global_symbol", "main"))
+    mod3 = tirx.transform.BindTarget(target)(mod3)
+    mod3 = tilelang.cuda.transform.ReconcileWSAsyncBarriers()(mod3)
+    script3 = mod3["main"].script()
+    prod3 = script3.split("else:", 1)[0]
+    assert "ptx_commit_group" not in prod3, script3
+    assert "ptx_cp_async_barrier_noinc" not in prod3, script3
+    assert prod3.index("fence_proxy_async") < prod3.index("ptx_arrive_barrier"), script3
+
+    # 4. Shared write inside an `if` predicate must fence outside the `if` so
+    #    the fall-through path is also fenced before a later leader TMA + arrive
+    elect_op = tvm.ir.Op.get("tl.tl_shuffle_elect")
+
+    @tir_script.prim_func
+    def predicate_shared_write_fallthrough():
+        tx = tir_script.launch_thread("threadIdx.x", 256)
+        smem = tir_script.alloc_buffer((256,), "int32", scope="shared.dyn")
+        mbar = tir_script.alloc_buffer((1,), "uint64", scope="shared.barrier")
+        with tir_script.attr(0, "kWarpSpecializationScope", 0):
+            if tx < 128:
+                if tir_script.call_extern("int32", "pred_writes_smem", tir_script.address_of(smem[0])) != 0:
+                    smem[tx] = tir_script.int32(1)
+                if tir_script.call_intrin("bool", elect_op, tir_script.int32(128)):
+                    tir_script.evaluate(0)
+                tir_script.ptx_arrive_barrier(mbar[0])
+            else:
+                tir_script.call_intrin("handle", tma_store_op, tir_script.address_of(smem[0]))
+
+    mod4 = tvm.IRModule.from_expr(predicate_shared_write_fallthrough.with_attr("global_symbol", "main"))
+    mod4 = tirx.transform.BindTarget(target)(mod4)
+    mod4 = tilelang.cuda.transform.ReconcileWSAsyncBarriers()(mod4)
+    pred_ifs = []
+
+    def _find_pred_if(node):
+        if isinstance(node, tirx.IfThenElse) and "pred_writes_smem" in node.condition.script():
+            pred_ifs.append(node)
+
+    tirx.stmt_functor.post_order_visit(mod4["main"].body, _find_pred_if)
+    assert len(pred_ifs) == 1, mod4["main"].script()
+    assert "fence_proxy_async" not in pred_ifs[0].then_case.script(), mod4["main"].script()
+    prod4 = mod4["main"].script().split("else:", 1)[0]
+    assert prod4.index("pred_writes_smem") < prod4.index("fence_proxy_async") < prod4.index("ptx_arrive_barrier"), prod4
+
+    # 5. Pre-role `cp.async` before `kCustomWarpSpecialization` must preserve
+    #    `ptx_commit_group()` inside a custom role arm
+    @tir_script.prim_func
+    def pre_role_cp_async_custom_ws(G: tir_script.Buffer((64,), "int32")):
+        tx = tir_script.launch_thread("threadIdx.x", 64)
+        smem = tir_script.alloc_buffer((64,), "int32", scope="shared.dyn")
+        tir_script.ptx_cp_async("int32", smem.data, tx, G.data, tx, 4)
+        with tir_script.attr(0, "kCustomWarpSpecialization", 1):
+            if tx < 32:
+                tir_script.ptx_commit_group()
+                tir_script.ptx_wait_group(0)
+            else:
+                tir_script.evaluate(0)
+
+    mod5 = tvm.IRModule.from_expr(pre_role_cp_async_custom_ws.with_attr("global_symbol", "main"))
+    mod5 = tirx.transform.BindTarget(target)(mod5)
+    mod5 = tilelang.cuda.transform.ReconcileWSAsyncBarriers()(mod5)
+    assert "ptx_commit_group" in mod5["main"].script(), mod5["main"].script()
 
 
 @tilelang.testing.requires_cuda
@@ -1462,10 +1565,17 @@ def test_tiled_ws_simt_fallback_runtime():
 
     # 3. Mixed cp.async + generic SIMT gather
     mixed_kernel = _compile_tvm_ffi(_mixed_cp_async_and_gather_gemm(M=256, N=128, K=256), {})
-    mixed_producer = _extract_producer_branch(mixed_kernel.get_kernel_source(), 128)
+    mixed_src = mixed_kernel.get_kernel_source()
+    mixed_producer = _extract_producer_branch(mixed_src, 128)
     assert "cp_async_gs" in mixed_producer
     assert "mbarrier_cp_async_arrive_noinc" not in mixed_producer
-    assert mixed_producer.index("mbarrier_cp_async_arrive(") < mixed_producer.index(".arrive();")
+    mixed_pair = re.search(
+        r"tl::mbarrier_cp_async_arrive\(mbarrier\[([^;]+?)\]\);\s*mbarrier\[([^;]+?)\]\.arrive\(\);",
+        mixed_producer,
+    )
+    assert mixed_pair is not None and mixed_pair.group(1) == mixed_pair.group(2), mixed_producer
+    assert "+ 2" not in mixed_pair.group(1), mixed_pair.group(1)
+    assert re.search(r"mbarrier\[\(\w+ & 1\)\]\.wait\(", mixed_src), mixed_src
 
     a = torch.randn(256, 256, device="cuda", dtype=torch.float16)
     b = torch.randn(256, 128, device="cuda", dtype=torch.float16)
@@ -1499,7 +1609,9 @@ def test_tiled_ws_simt_fallback_runtime():
     tma_store_kernel = _compile_tvm_ffi(simt_cast_to_tma_store, {})
     tma_store_src = tma_store_kernel.get_kernel_source()
     tma_store_prod = _extract_producer_branch(tma_store_src, 128)
-    assert "tl::tma_store(" in tma_store_src
+    assert re.search(r"tl::tma_store\(\s*OutW_desc\b[^;]*\bW_shared\b", tma_store_src), (
+        f"Expected TMA store reading W_shared into OutW_desc in:\n{tma_store_src}"
+    )
     assert "mbarrier_cp_async_arrive_noinc" not in tma_store_prod
     _assert_proxy_fence_between_store_and_release(tma_store_prod, "W_shared")
 
@@ -1517,28 +1629,4 @@ def test_tiled_ws_simt_fallback_runtime():
 
 
 if __name__ == "__main__":
-    test_tiled_ws_skips_device_bound_tma_descriptor_base()
-    test_tiled_ws_places_producer_in_first_warp_group()
-    test_tiled_ws_accepts_int64_pipeline_indices()
-    test_tiled_ws_stage1_dynamic_loop_start()
-    test_tiled_ws_correctness()
-    test_tiled_ws_stage3()
-    test_tiled_ws_dual_gemm_shared_accumulator_correctness()
-    test_tiled_ws_dual_gemm_shared_accumulator_disable_wgmma()
-    test_tiled_ws_swizzled_layout_allows_ws()
-    test_tiled_ws_incompatible_layout_blocks_ws()
-    test_tiled_ws_sinks_preloop_tma_waits_into_consumer()
-    test_tiled_ws_explicit_cp_async_wait_precedes_first_consumer_read()
-    test_tiled_ws_keeps_shared_prelude_local_vars_for_grouped_gemm()
-    test_tiled_ws_does_not_clone_local_var_into_producer_branch()
-    test_tiled_ws_multi_versioned_wide_linear_smem_keeps_tma()
-    test_tiled_ws_wide_linear_smem_multi_way_box_split()
-    test_tiled_ws_wide_linear_smem_three_stages()
-    test_tiled_ws_simt_cast_producer_uses_regular_arrive_and_proxy_fence()
-    test_tiled_ws_reconciles_simt_gather_fallback_after_lower_tile_op()
-    test_tiled_ws_mixed_cp_async_and_sync_simt_producer_uses_paired_arrive()
-    test_tiled_ws_disabled_async_copy_reconciles_to_regular_arrive()
-    test_tiled_ws_guarded_loop_reconciles_simt_fallback_and_proxy_fence()
-    test_tiled_ws_kcpasync_producer_fallback_reconciles_to_regular_arrive()
-    test_reconcile_ws_async_barriers_detects_value_returning_shared_write()
-    test_tiled_ws_simt_fallback_runtime()
+    tilelang.testing.main()

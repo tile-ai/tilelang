@@ -111,11 +111,11 @@ bool IsThreadIdxVar(const PrimExpr &expr) {
   return false;
 }
 
-// Elected-lane-only TMA guards (`tl_shuffle_elect<N>()` or `threadIdx.x == 0`,
-// including modulo variants). Only descends through conjunctions (`&&`) so
-// disjunctive guards (e.g. `threadIdx.x == 0 || enable`) and negations are
-// treated conservatively as all-lane predicates. Does NOT match whole-warp/role
-// predicates such as `threadIdx.x < 32` or `threadIdx.x < 128`.
+// Elected-lane-only TMA guards (`tl_shuffle_elect<N>()` or `threadIdx.* == 0`).
+// Only descends through conjunctions (`&&`) so disjunctive guards (e.g.
+// `threadIdx.x == 0 || enable`), negations, and modulo predicates (e.g.
+// `threadIdx.x % 2 == 0`) are treated conservatively as all-lane predicates.
+// Does NOT match whole-warp/role predicates such as `threadIdx.x < 32`.
 bool IsLeaderOnlyCondition(const PrimExpr &cond) {
   if (const auto *and_op = cond.as<AndNode>()) {
     return IsLeaderOnlyCondition(and_op->a) || IsLeaderOnlyCondition(and_op->b);
@@ -124,17 +124,8 @@ bool IsLeaderOnlyCondition(const PrimExpr &cond) {
     return call->op.same_as(tl_shuffle_elect());
   }
   if (const auto *eq = cond.as<EQNode>()) {
-    auto is_thread_lane_expr = [](const PrimExpr &e) {
-      if (IsThreadIdxVar(e)) {
-        return true;
-      }
-      if (const auto *mod = e.as<FloorModNode>()) {
-        return IsThreadIdxVar(mod->a);
-      }
-      return false;
-    };
-    return (is_thread_lane_expr(eq->a) && is_zero(eq->b)) ||
-           (is_zero(eq->a) && is_thread_lane_expr(eq->b));
+    return (IsThreadIdxVar(eq->a) && is_zero(eq->b)) ||
+           (is_zero(eq->a) && IsThreadIdxVar(eq->b));
   }
   return false;
 }
@@ -233,14 +224,29 @@ Stmt AppendStmt(const Stmt &head, const Stmt &tail) {
   return SeqStmt({head, tail});
 }
 
-// Append `tail` inside nested else-less non-leader IfThenElse guards so the
-// fence runs under the exact same predicate as the guarded write, allowing
-// InjectFenceProxy to see ProxyStateSet::None() on both taken and fall-through
-// paths after the guarded statement.
+bool ExprMayWriteGenericShared(const PrimExpr &expr) {
+  bool may_write = false;
+  PostOrderVisit(expr, [&](const ObjectRef &node) {
+    if (!may_write) {
+      if (const auto *call = node.as<CallNode>()) {
+        if (CallMayWriteGenericShared(call)) {
+          may_write = true;
+        }
+      }
+    }
+  });
+  return may_write;
+}
+
+// Append `tail` inside nested else-less non-leader IfThenElse guards whose
+// conditions do not themselves write generic shared memory. When a guard
+// condition may write shared memory, keep `tail` outside that guard so the
+// fall-through path is fenced too.
 Stmt AppendInsideGuards(const Stmt &stmt, const Stmt &tail,
                         bool *was_guarded = nullptr) {
   if (const auto *ite = stmt.as<IfThenElseNode>()) {
-    if (!ite->else_case.defined() && !IsLeaderOnlyCondition(ite->condition)) {
+    if (!ite->else_case.defined() && !IsLeaderOnlyCondition(ite->condition) &&
+        !ExprMayWriteGenericShared(ite->condition)) {
       if (was_guarded != nullptr) {
         *was_guarded = true;
       }
@@ -405,6 +411,19 @@ private:
     return body_res;
   }
 
+  void RecordPreWsCpAsync(const PrimExpr &expr) {
+    if (pre_ws_may_have_cp_async_) {
+      return;
+    }
+    PostOrderVisit(expr, [&](const ObjectRef &node) {
+      if (const auto *call = node.as<CallNode>()) {
+        if (IsPtxCpAsyncCall(call)) {
+          pre_ws_may_have_cp_async_ = true;
+        }
+      }
+    });
+  }
+
   void RecordExprEffects(const PrimExpr &expr) {
     PostOrderVisit(expr, [&](const ObjectRef &node) {
       const auto *call = node.as<CallNode>();
@@ -476,10 +495,13 @@ private:
         bool consumer_async =
             TargetHasBulkCopy(target_) &&
             ContainsAsyncProxySharedReader(ite->else_case.value());
+        ProducerTransferState role_entry = ProducerTransferState::Empty();
+        role_entry.may_have_cp_async =
+            saved_state.may_have_cp_async || pre_ws_may_have_cp_async_;
         in_ws_producer_ = true;
         in_auto_ws_ = true;
         consumer_uses_async_proxy_ = consumer_async;
-        state_ = ProducerTransferState::Empty();
+        state_ = role_entry;
         Stmt new_producer = VisitStmt(ite->then_case);
 
         in_ws_producer_ = saved_in_ws;
@@ -506,7 +528,11 @@ private:
 
       bool has_async_reader = TargetHasBulkCopy(target_) &&
                               ContainsAsyncProxySharedReader(op->body);
-      Stmt new_body = ReconcileCustomRoleBranches(op->body, has_async_reader);
+      ProducerTransferState role_entry = ProducerTransferState::Empty();
+      role_entry.may_have_cp_async =
+          saved_state.may_have_cp_async || pre_ws_may_have_cp_async_;
+      Stmt new_body =
+          ReconcileCustomRoleBranches(op->body, has_async_reader, role_entry);
 
       in_ws_producer_ = saved_in_ws;
       in_auto_ws_ = saved_in_auto_ws;
@@ -523,20 +549,22 @@ private:
   }
 
   // MaterializeWSSchedule structures roles as a chain of top-level IfThenElse
-  // arms under kCustomWarpSpecialization. Start each role arm from Empty()
-  // state so independent roles never pollute each other.
-  Stmt ReconcileCustomRoleBranches(const Stmt &stmt, bool has_async_reader) {
+  // arms under kCustomWarpSpecialization. Seed each role arm from `role_entry`
+  // so independent roles never pollute each other while still preserving any
+  // thread-local cp.async issued before entering the WS split.
+  Stmt ReconcileCustomRoleBranches(const Stmt &stmt, bool has_async_reader,
+                                   ProducerTransferState role_entry) {
     if (const auto *ite = stmt.as<IfThenElseNode>()) {
       in_ws_producer_ = true;
       in_auto_ws_ = false;
       consumer_uses_async_proxy_ = has_async_reader;
-      state_ = ProducerTransferState::Empty();
+      state_ = role_entry;
       Stmt new_then = VisitStmt(ite->then_case);
 
       Optional<Stmt> new_else;
       if (ite->else_case.defined()) {
         new_else = ReconcileCustomRoleBranches(ite->else_case.value(),
-                                               has_async_reader);
+                                               has_async_reader, role_entry);
       }
       if (new_then.same_as(ite->then_case) &&
           (!new_else.defined() ||
@@ -548,7 +576,7 @@ private:
     in_ws_producer_ = true;
     in_auto_ws_ = false;
     consumer_uses_async_proxy_ = has_async_reader;
-    state_ = ProducerTransferState::Empty();
+    state_ = role_entry;
     return VisitStmt(stmt);
   }
 
@@ -740,6 +768,7 @@ private:
 
   Stmt VisitStmt_(const EvaluateNode *op) final {
     if (!in_ws_producer_) {
+      RecordPreWsCpAsync(op->value);
       return StmtMutator::VisitStmt_(op);
     }
     const CallNode *call = op->value.as<CallNode>();
@@ -756,6 +785,7 @@ private:
 
   Stmt VisitStmt_(const BufferStoreNode *op) final {
     if (!in_ws_producer_) {
+      RecordPreWsCpAsync(op->value);
       return StmtMutator::VisitStmt_(op);
     }
     if (IsSharedDataStorageScope(GetPtrStorageScope(op->buffer->data))) {
@@ -774,6 +804,7 @@ private:
 
   Stmt VisitStmt_(const BindNode *op) final {
     if (!in_ws_producer_) {
+      RecordPreWsCpAsync(op->value);
       return StmtMutator::VisitStmt_(op);
     }
     RecordExprEffects(op->value);
@@ -782,6 +813,7 @@ private:
 
   Stmt VisitStmt_(const IfThenElseNode *op) final {
     if (!in_ws_producer_) {
+      RecordPreWsCpAsync(op->condition);
       return StmtMutator::VisitStmt_(op);
     }
     RecordExprEffects(op->condition);
@@ -911,6 +943,7 @@ private:
   bool in_ws_producer_{false};
   bool in_auto_ws_{false};
   bool consumer_uses_async_proxy_{false};
+  bool pre_ws_may_have_cp_async_{false};
   ProducerTransferState state_{ProducerTransferState::Empty()};
 };
 

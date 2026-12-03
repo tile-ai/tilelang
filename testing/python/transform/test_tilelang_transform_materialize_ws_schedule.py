@@ -3552,6 +3552,13 @@ def test_cp_async_fallback_reconciles_stage_shifted_prologue_and_multipipeline()
         arrive_m = re.search(arrive_pattern, region)
         assert store_m and fence_m and arrive_m, region
         assert store_m.end() < fence_m.start() < arrive_m.start(), region
+        # Confirm the fence is not tucked inside an extra inner predicate block
+        # after the store (e.g. `if (i == 1)` skipping later iterations).
+        between = region[store_m.end() : fence_m.start()]
+        open_inner = 0
+        for tok in re.findall(r"\{|\}", between):
+            open_inner = open_inner + 1 if tok == "{" else max(0, open_inner - 1)
+        assert open_inner == 0, f"Fence nested inside an inner block:\n{between}"
         assert region.count("tl::fence_proxy_async();") == 1, region
     assert prod_stage.count(".arrive();") == 2, prod_stage
     assert prod_stage.count("tl::fence_proxy_async();") == 2, prod_stage
@@ -3627,13 +3634,17 @@ def test_cp_async_fallback_reconciles_stage_shifted_prologue_and_multipipeline()
     assert prod_two.count("mbarrier_cp_async_arrive(") == 2, prod_two
     assert prod_two.count(".arrive();") == 2, prod_two
     do_run_body = _extract_branch_balanced(prod_two, "if (0 < do_run) {")
-    for pipe in ("p1_full", "p2_full"):
+    for pipe, phase_prefix in (("p1_full", "p1_phase"), ("p2_full", "p2_phase")):
         pair = re.search(
             rf"tl::mbarrier_cp_async_arrive\({pipe}\[([^;]+?)\]\);\s*{pipe}\[([^;]+?)\]\.arrive\(\);",
             do_run_body,
         )
         assert pair is not None, f"Missing paired cp.async + regular arrival for {pipe} in:\n{do_run_body}"
         assert pair.group(1) == pair.group(2), f"Mismatched barrier slots for {pipe}: {pair.groups()}"
+        # Verify the slot alternates via the pipeline's phase counter and matches
+        # the consumer's `wait` slot expression.
+        assert re.fullmatch(rf"\({phase_prefix}\[0\] & 1\)", pair.group(1)), pair.group(1)
+        assert re.search(rf"{pipe}\[\({phase_prefix}(?:_\d+)?\[0\] & 1\)\]\.wait\(", src_two), src_two
 
     # 3. Cross-segment unfenced fallback write before guarded TMA commit + fallback commit with TMA store consumer
     @T.prim_func
