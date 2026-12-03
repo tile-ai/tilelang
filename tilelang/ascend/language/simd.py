@@ -237,7 +237,7 @@ def alloc_var(dtype: DType):
     Uses ``local.var`` scope and behaves as one vector register value. For an
     addressable array of registers (``v[i]``), use :func:`alloc_local`.
     """
-    return _alloc_var(_vec_dtype(dtype), scope="local.var")
+    return _alloc_var(_vec_dtype(dtype))
 
 
 def alloc_local(shape: ShapeType, dtype: DType):
@@ -561,7 +561,7 @@ def make_ubuf_ptr(buf_access, dtype):
     dtype = tvm.DataType(dtype)
     if dtype.lanes != 1 or str(dtype) not in _ELEM_BITS:
         raise ValueError("make_ubuf_ptr requires a scalar numeric element dtype")
-    pointer = _alloc_var("handle", buf_access, scope="local.var")
+    pointer = _alloc_var("handle", buf_access)
     sblock_attr({"tl.simd_pointer_dtypes": {pointer.data: str(dtype)}})
     return pointer
 
