@@ -37,18 +37,35 @@ remove_under_root() {
   esac
 }
 
-cmd_setup() {
-  # Hide sensitive data in logs for self-hosted runners.
-  if [[ -n "${SECRET_PATH_PREFIXES:-}" ]]; then
-    echo "::add-mask::${SECRET_PATH_PREFIXES}"
-    IFS=':' read -ra _secret_prefixes <<< "${SECRET_PATH_PREFIXES}"
-    for _secret in "${_secret_prefixes[@]}"; do
-      if [[ -n "${_secret}" ]]; then
-        echo "::add-mask::${_secret}"
-      fi
-    done
+is_subtree_stale() {
+  local target="$1"
+  local stale_minutes="$2"
+  # Treat unreadable/vanished paths or any entry modified within `stale_minutes`
+  # anywhere in the subtree as active so concurrent jobs are never disturbed.
+  local recent
+  if ! recent="$(find "${target}" -mmin "-${stale_minutes}" -print -quit 2>/dev/null)"; then
+    return 1
+  fi
+  [[ -z "${recent}" ]]
+}
+
+prune_stale_children() {
+  local root="$1"
+  local stale_minutes="$2"
+  shift 2
+  if [[ -z "${root}" || ! -d "${root}" ]]; then
+    return 0
   fi
 
+  local entry
+  while IFS= read -r -d '' entry; do
+    if is_subtree_stale "${entry}" "${stale_minutes}"; then
+      remove_under_root "${root}" "${entry}"
+    fi
+  done < <(find "${root}" -mindepth 1 -maxdepth 1 "$@" -print0 2>/dev/null || true)
+}
+
+cmd_setup() {
   : "${RUNNER_TOOL_CACHE:?RUNNER_TOOL_CACHE must be set}"
   : "${RUNNER_TEMP:?RUNNER_TEMP must be set}"
   : "${GITHUB_WORKSPACE:?GITHUB_WORKSPACE must be set}"
@@ -98,42 +115,34 @@ cmd_setup() {
   fi
 
   echo "Disk usage before pruning stale legacy caches:"
-  df -h "${GITHUB_WORKSPACE}" "${RUNNER_TEMP}" || true
+  df -h "${GITHUB_WORKSPACE}" "${RUNNER_TEMP}" "${HOME:-/}" || true
 
   # Reclaim legacy caches leaked onto persistent host paths before per-job
-  # isolation. Age threshold (240 min) exceeds the 120-min CI job timeout so
-  # any concurrent job from an older branch sharing $HOME or /tmp is untouched.
+  # isolation. Require the entire subtree to have no modifications within
+  # 240 min (2x the 120-min CI job timeout), since deep writes do not update
+  # the top-level directory's mtime.
   local stale_minutes=240
-  if [[ -d "${RUNNER_TOOL_CACHE}" ]]; then
-    find "${RUNNER_TOOL_CACHE}" -mindepth 1 -maxdepth 1 -type d \
-      -name '.ci-cache-*' ! -name '.ci-cache-CI' -mmin "+${stale_minutes}" \
-      -exec rm -rf {} + 2>/dev/null || true
-  fi
+  prune_stale_children "${RUNNER_TOOL_CACHE}" "${stale_minutes}" \
+    -type d -name '.ci-cache-*' ! -name '.ci-cache-CI'
 
   if [[ -n "${HOME:-}" && -d "${HOME}/.tilelang/cache" ]]; then
-    if [[ -d "${HOME}/.tilelang/cache/torch_extension" ]]; then
-      find "${HOME}/.tilelang/cache/torch_extension" -mindepth 1 -maxdepth 1 \
-        -mmin "+${stale_minutes}" -exec rm -rf {} + 2>/dev/null || true
-      rmdir "${HOME}/.tilelang/cache/torch_extension" 2>/dev/null || true
-    fi
-    find "${HOME}/.tilelang/cache" -mindepth 1 -maxdepth 1 \
-      ! -name 'torch_extension' -mmin "+${stale_minutes}" \
-      -exec rm -rf {} + 2>/dev/null || true
+    prune_stale_children "${HOME}/.tilelang/cache/torch_extension" "${stale_minutes}"
+    rmdir "${HOME}/.tilelang/cache/torch_extension" 2>/dev/null || true
+    prune_stale_children "${HOME}/.tilelang/cache" "${stale_minutes}" \
+      ! -name 'torch_extension'
   fi
 
-  if [[ -n "${HOME:-}" && -d "${HOME}/.triton/cache" ]]; then
-    find "${HOME}/.triton/cache" -mindepth 1 -maxdepth 1 \
-      -mmin "+${stale_minutes}" -exec rm -rf {} + 2>/dev/null || true
+  if [[ -n "${HOME:-}" ]]; then
+    prune_stale_children "${HOME}/.triton/cache" "${stale_minutes}"
   fi
 
   local runner_user="${USER:-$(id -un 2>/dev/null || true)}"
-  if [[ -n "${runner_user}" && -d "/tmp/torchinductor_${runner_user}" ]]; then
-    find "/tmp/torchinductor_${runner_user}" -mindepth 1 -maxdepth 1 \
-      -mmin "+${stale_minutes}" -exec rm -rf {} + 2>/dev/null || true
+  if [[ -n "${runner_user}" ]]; then
+    prune_stale_children "/tmp/torchinductor_${runner_user}" "${stale_minutes}"
   fi
 
   echo "Disk usage after pruning stale legacy caches:"
-  df -h "${GITHUB_WORKSPACE}" "${RUNNER_TEMP}" || true
+  df -h "${GITHUB_WORKSPACE}" "${RUNNER_TEMP}" "${HOME:-/}" || true
 }
 
 cmd_cleanup() {

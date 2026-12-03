@@ -484,10 +484,21 @@ jobs:
           fetch-depth: 1
 
       - name: Set environment (self-hosted runners)
+        shell: bash
         env:
           RUNNER_TOOL_CACHE: ${{ runner.tool_cache }}
-          SECRET_PATH_PREFIXES: ${{ secrets.SECRET_PATH_PREFIXES }}
-        run: bash .github/scripts/self-hosted-runner.sh setup
+        run: |
+          if [[ -n "${{ secrets.SECRET_PATH_PREFIXES }}" ]]; then
+            echo "::add-mask::${{ secrets.SECRET_PATH_PREFIXES }}"
+            IFS=':' read -r -a prefixes <<< "${{ secrets.SECRET_PATH_PREFIXES }}"
+            for prefix in "${prefixes[@]}"; do
+              if [[ -n "${prefix}" ]]; then
+                echo "::add-mask::${prefix}"
+              fi
+            done
+          fi
+
+          bash .github/scripts/self-hosted-runner.sh setup
 
       - name: Set environment (CUDA)
         if: contains(matrix.target.toolkit, 'CUDA')

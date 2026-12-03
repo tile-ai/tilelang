@@ -133,10 +133,21 @@ jobs:
 
       - name: Set environment (self-hosted runners)
         if: startsWith(matrix.runner.name, 'self-hosted')
+        shell: bash
         env:
           RUNNER_TOOL_CACHE: ${{ runner.tool_cache }}
-          SECRET_PATH_PREFIXES: ${{ secrets.SECRET_PATH_PREFIXES }}
-        run: bash .github/scripts/self-hosted-runner.sh setup
+        run: |
+          if [[ -n "${{ secrets.SECRET_PATH_PREFIXES }}" ]]; then
+            echo "::add-mask::${{ secrets.SECRET_PATH_PREFIXES }}"
+            IFS=':' read -r -a prefixes <<< "${{ secrets.SECRET_PATH_PREFIXES }}"
+            for prefix in "${prefixes[@]}"; do
+              if [[ -n "${prefix}" ]]; then
+                echo "::add-mask::${prefix}"
+              fi
+            done
+          fi
+
+          bash .github/scripts/self-hosted-runner.sh setup
 
       # Use the ccache action only on GitHub-hosted runners, where it manages
       # remote cache restore/save. Self-hosted runners use a local cache below.
@@ -704,10 +715,21 @@ jobs:
           submodules: recursive
 
       - name: Set environment (self-hosted runners)
+        shell: bash
         env:
           RUNNER_TOOL_CACHE: ${{ runner.tool_cache }}
-          SECRET_PATH_PREFIXES: ${{ secrets.SECRET_PATH_PREFIXES }}
-        run: bash .github/scripts/self-hosted-runner.sh setup
+        run: |
+          if [[ -n "${{ secrets.SECRET_PATH_PREFIXES }}" ]]; then
+            echo "::add-mask::${{ secrets.SECRET_PATH_PREFIXES }}"
+            IFS=':' read -r -a prefixes <<< "${{ secrets.SECRET_PATH_PREFIXES }}"
+            for prefix in "${prefixes[@]}"; do
+              if [[ -n "${prefix}" ]]; then
+                echo "::add-mask::${prefix}"
+              fi
+            done
+          fi
+
+          bash .github/scripts/self-hosted-runner.sh setup
 
       - name: Setup ccache (self-hosted runners)
         run: |

@@ -93,10 +93,29 @@ jobs:
 
       - name: Set environment (self-hosted runners)
         if: startsWith(matrix.runner.name, 'self-hosted')
+        shell: bash
         env:
           RUNNER_TOOL_CACHE: ${{ runner.tool_cache }}
-          SECRET_PATH_PREFIXES: ${{ secrets.SECRET_PATH_PREFIXES }}
-        run: bash .github/scripts/self-hosted-runner.sh setup
+        run: |
+          if [[ -n "${{ secrets.SECRET_PATH_PREFIXES }}" ]]; then
+            echo "::add-mask::${{ secrets.SECRET_PATH_PREFIXES }}"
+            IFS=':' read -r -a prefixes <<< "${{ secrets.SECRET_PATH_PREFIXES }}"
+            for prefix in "${prefixes[@]}"; do
+              if [[ -n "${prefix}" ]]; then
+                echo "::add-mask::${prefix}"
+              fi
+            done
+          fi
+
+          # Load the helper from the trusted workflow revision rather than the
+          # checked-out PR merge ref, since this step's temporary script holds
+          # expanded secret values.
+          if ! git cat-file -e "${GITHUB_SHA}:.github/scripts/self-hosted-runner.sh" 2>/dev/null; then
+            git fetch --no-tags --depth=1 origin "${GITHUB_SHA}"
+          fi
+          git show "${GITHUB_SHA}:.github/scripts/self-hosted-runner.sh" > "${RUNNER_TEMP}/self-hosted-runner.sh"
+          chmod +x "${RUNNER_TEMP}/self-hosted-runner.sh"
+          bash "${RUNNER_TEMP}/self-hosted-runner.sh" setup
 
       # Use the ccache action only on GitHub-hosted runners, where it manages
       # remote cache restore/save. Self-hosted runners use a local cache below.
@@ -215,7 +234,7 @@ jobs:
 
       - name: Prune stale uv cache entries (self-hosted runners)
         if: startsWith(matrix.runner.name, 'self-hosted')
-        run: bash .github/scripts/self-hosted-runner.sh prune-uv
+        run: bash "${RUNNER_TEMP}/self-hosted-runner.sh" prune-uv
 
       - name: Setup environments
         id: setup-venv
@@ -332,6 +351,6 @@ jobs:
       - name: Clean up job workspace and caches (self-hosted runners)
         if: ${{ always() && startsWith(matrix.runner.name, 'self-hosted') }}
         run: |
-          SCRIPT="${RUNNER_TEMP}/self-hosted-runner.sh"
-          [[ -f "${SCRIPT}" ]] || SCRIPT=".github/scripts/self-hosted-runner.sh"
-          [[ -f "${SCRIPT}" ]] && bash "${SCRIPT}" cleanup new old test_regression build || true
+          if [[ -f "${RUNNER_TEMP}/self-hosted-runner.sh" ]]; then
+            bash "${RUNNER_TEMP}/self-hosted-runner.sh" cleanup new old test_regression build || true
+          fi
