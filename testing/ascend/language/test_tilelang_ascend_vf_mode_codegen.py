@@ -177,6 +177,16 @@ def test_simtvf_packed_ramp_materializes_lanes(elem_dtype, lanes, carrier_decl, 
     assert forbidden not in source
 
 
+def test_direct_codegen_packed_bool_ramp_materializes_lanes():
+    build_ascend = tvm.ffi.get_global_func("target.build.tilelang_ascend_without_compile")
+    ramp = tirx.Ramp(tirx.const(0, "bool"), tirx.const(1, "bool"), 8)
+    body = tirx.Evaluate(tirx.call_extern("int32", "consume", ramp))
+    func = tirx.PrimFunc([], body).with_attr("global_symbol", "bool_ramp_kernel").with_attr("tirx.is_global_func", True)
+    source = build_ascend(tvm.IRModule({"bool_ramp_kernel": func}), tvm.target.Target("ascend")).inspect_source()
+    assert "uint4 " in source
+    assert "make_uint4(" not in source
+
+
 def test_simtvf_capture_signature_uses_kernel_abi_type():
     @T.prim_func
     def main(data: T.Tensor((1,), "float8_e4m3fn")):

@@ -1235,10 +1235,20 @@ void CodeGenTileLangAscend::VisitExpr_(const RampNode *op,
     PrintType(op->dtype, stream);
     stream << ' ' << result << ";\n";
     SSAOperationScope ssa_scope(this);
-    for (int i = 0; i < lanes; ++i) {
-      PrimExpr lane_expr = analyzer_.Simplify(
-          op->base + op->stride * make_const(op->stride.dtype(), i));
-      PrintVecElemStore(result, op->dtype, i, PrintExpr(lane_expr));
+    if (op->dtype.is_vector_bool()) {
+      std::string base = SSAGetID(PrintExpr(op->base), op->base.dtype());
+      std::string stride = SSAGetID(PrintExpr(op->stride), op->stride.dtype());
+      for (int i = 0; i < lanes; ++i) {
+        std::string lane_str =
+            i == 0 ? base : "((" + base + ") || (" + stride + "))";
+        PrintVecElemStore(result, op->dtype, i, lane_str);
+      }
+    } else {
+      for (int i = 0; i < lanes; ++i) {
+        PrimExpr lane_expr = analyzer_.Simplify(
+            op->base + op->stride * make_const(op->stride.dtype(), i));
+        PrintVecElemStore(result, op->dtype, i, PrintExpr(lane_expr));
+      }
     }
     os << result;
     return;
