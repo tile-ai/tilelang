@@ -158,6 +158,9 @@ def CUDAPassPipelineBodyPrologue(mod: IRModule, target: Target) -> IRModule:
     mod = tilelang.transform.VerifyReducerConsumed()(mod)
 
     # @CUDA specific
+    # Reconcile warp-specialized producer mbarrier arrivals and SM90+
+    # cross-proxy fences against lowered cp.async / generic shared stores.
+    mod = tilelang.cuda.transform.ReconcileWSAsyncBarriers()(mod)
     # Lower l2 persistent map
     mod = tilelang.cuda.transform.LowerL2Persistent()(mod)
     # Decouple type cast vectorization constraints before vectorization

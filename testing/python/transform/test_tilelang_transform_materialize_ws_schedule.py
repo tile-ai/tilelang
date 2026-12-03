@@ -3365,5 +3365,324 @@ def test_scope_body_role_never_entering_rejected():
         _materialize(kernel)
 
 
+def _extract_branch_balanced(src, marker):
+    flat_src = " ".join(src.split())
+    start = flat_src.find(marker)
+    assert start >= 0, src
+    idx = start + len(marker)
+    depth = 1
+    i = idx
+    while i < len(flat_src) and depth > 0:
+        if flat_src[i] == "{":
+            depth += 1
+        elif flat_src[i] == "}":
+            depth -= 1
+        i += 1
+    assert depth == 0, src
+    return flat_src[idx : i - 1]
+
+
+@tilelang.testing.requires_cuda
+def test_cp_async_fallback_reconciles_deferred_arrive_after_lower_tile_op():
+    """When a cp.async-planned copy falls back to ordinary shared stores inside
+    LowerTileOp (e.g. a sub-4-byte row width), post-lowering reconciliation
+    must replace the deferred cp.async barrier arrival with regular
+    mbarrier.arrive and drop the dead commit_group."""
+
+    @T.prim_func
+    def kernel(A: T.Tensor((256, 4), T.int8), B: T.Tensor((256, 2), T.int8)):
+        with T.Kernel(1, threads=128) as _:
+            A_shared = T.alloc_shared((64, 2), T.int8)
+            A_frag = T.alloc_fragment((64, 2), T.int8)
+            T.annotate_ws_schedule(
+                T.WSSchedule(
+                    num_warps=8,
+                    roles=[
+                        T.WSRole("Producer", warps_lo=0, warps_hi=1, max_nreg=40),
+                        T.WSRole("Consumer", warps_lo=4, warps_hi=8, max_nreg=224),
+                    ],
+                    pipelines=[T.WSPipeline("buf", [A_shared], depth=2)],
+                    scopes=[
+                        T.WSScope(
+                            "loop_k",
+                            {
+                                "Producer": [
+                                    T.WSSync.producer_acquire("buf"),
+                                    "copy_in",
+                                    T.WSSync.producer_commit("buf"),
+                                ],
+                                "Consumer": [
+                                    T.WSSync.consumer_wait("buf"),
+                                    "copy_frag",
+                                    T.WSSync.consumer_release("buf"),
+                                    "copy_out",
+                                ],
+                            },
+                        ),
+                        T.WSScope(T.WSScope.ROOT, {"Producer": ["loop_k"], "Consumer": ["loop_k"]}),
+                    ],
+                )
+            )
+            for i in T.Pipelined(4, num_stages=2, annotations={T.WSID: "loop_k"}):
+                T.copy(
+                    A[i * 64 : (i + 1) * 64, 0:2],
+                    A_shared,
+                    prefer_instruction="cp_async",
+                    annotations={T.WSID: "copy_in"},
+                )
+                T.copy(A_shared, A_frag, annotations={T.WSID: "copy_frag"})
+                T.copy(A_frag, B[i * 64, 0], annotations={T.WSID: "copy_out"})
+
+    # Before LowerTileOp, MaterializeWSSchedule plans a deferred cp.async arrive.
+    func = _materialize(kernel)
+    producer = _role_body(func, 0)
+    full = _barrier(func, "buf_full", [32, 32])
+    assert len(_barrier_calls(producer, "tl.ptx_cp_async_barrier_noinc", full)) == 1
+
+    # After full lowering, the 2-byte row falls back from cp.async to generic
+    # shared stores, so the producer must arrive synchronously without commit.
+    target = tvm.target.Target({"kind": "cuda", "arch": "sm_90"})
+    with target:
+        src = tilelang.lower(kernel, target=target).kernel_source
+    producer_src = _extract_branch_balanced(src, "if (((int)threadIdx.x) < 32) {")
+    assert "buf_full[0].init(32);" in src, src
+    assert "cp_async_gs" not in producer_src, src
+    assert "cp_async_commit" not in producer_src, src
+    assert "mbarrier_cp_async_arrive_noinc" not in producer_src, src
+    assert producer_src.count(".arrive();") == 1, producer_src
+
+
+@tilelang.testing.requires_cuda
+def test_cp_async_fallback_reconciles_stage_shifted_prologue_and_multipipeline():
+    """Post-lowering reconciliation must cover MaterializeWSSchedule dynamic
+    stage-shifted prologues, multi-pipeline phase-counter commits, and
+    cross-segment unfenced writes before async-proxy consumers."""
+    target = tvm.target.Target({"kind": "cuda", "arch": "sm_90"})
+
+    # 1. Dynamic stage-shifted loop with iteration-0 prologue split by IfStmtBinding
+    @T.prim_func
+    def stage_shift_dynamic(
+        A: T.Tensor((256, 4), T.int8),
+        B: T.Tensor((256, 2), T.int8),
+        X: T.Tensor((256, 64), T.float16),
+        W: T.Tensor((64, 64), T.float16),
+        Y: T.Tensor((256, 64), T.float16),
+        num_iters: T.int32,
+    ):
+        with T.Kernel(1, threads=128) as _:
+            A_shared = T.alloc_shared((64, 2), T.int8)
+            A_frag = T.alloc_fragment((64, 2), T.int8)
+            X_shared = T.alloc_shared((64, 64), T.float16)
+            W_shared = T.alloc_shared((64, 64), T.float16)
+            Y_frag = T.alloc_fragment((64, 64), T.float32)
+            T.annotate_ws_schedule(
+                T.WSSchedule(
+                    num_warps=8,
+                    roles=[
+                        T.WSRole("Producer", warps_lo=0, warps_hi=1, max_nreg=40),
+                        T.WSRole("Consumer", warps_lo=4, warps_hi=8, max_nreg=224),
+                    ],
+                    pipelines=[
+                        T.WSPipeline("buf", [A_shared], depth=2),
+                        T.WSPipeline("xw", [X_shared, W_shared], depth=2),
+                    ],
+                    scopes=[
+                        T.WSScope(
+                            "loop_k",
+                            {
+                                "Producer": [
+                                    T.WSSync.producer_acquire("buf", stage=0),
+                                    "copy_in",
+                                    T.WSSync.producer_commit("buf", stage=0),
+                                    T.WSSync.producer_acquire("xw", stage=1),
+                                    "copy_x",
+                                    "copy_w",
+                                    T.WSSync.producer_commit("xw", stage=1),
+                                ],
+                                "Consumer": [
+                                    T.WSSync.consumer_wait("buf", stage=0),
+                                    "copy_frag",
+                                    T.WSSync.consumer_release("buf", stage=0),
+                                    "copy_out",
+                                    T.WSSync.consumer_wait("xw", stage=1),
+                                    "gemm",
+                                    T.WSSync.consumer_release("xw", stage=1),
+                                ],
+                            },
+                        ),
+                        T.WSScope(
+                            T.WSScope.ROOT,
+                            {"Producer": ["loop_k"], "Consumer": ["clear_y", "loop_k", "store_y"]},
+                        ),
+                    ],
+                )
+            )
+            T.clear(Y_frag, annotations={T.WSID: "clear_y"})
+            for i in T.Pipelined(num_iters, num_stages=2, annotations={T.WSID: "loop_k"}):
+                T.copy(A[i * 64 : (i + 1) * 64, 0:2], A_shared, prefer_instruction="cp_async", annotations={T.WSID: "copy_in"})
+                T.copy(A_shared, A_frag, annotations={T.WSID: "copy_frag"})
+                T.copy(A_frag, B[i * 64, 0], annotations={T.WSID: "copy_out"})
+                T.copy(X[i * 64 : (i + 1) * 64, 0:64], X_shared, annotations={T.WSID: "copy_x"})
+                T.copy(W[0:64, 0:64], W_shared, annotations={T.WSID: "copy_w"})
+                T.gemm(X_shared, W_shared, Y_frag, annotations={T.WSID: "gemm"})
+            T.copy(Y_frag, Y[0, 0], annotations={T.WSID: "store_y"})
+
+    with target:
+        src_stage = tilelang.lower(stage_shift_dynamic, target=target).kernel_source
+    prod_stage = _extract_branch_balanced(src_stage, "if (((int)threadIdx.x) < 32) {")
+    assert "buf_full[0].init(32);" in src_stage, src_stage
+    assert "cp_async_gs" not in prod_stage, prod_stage
+    assert "cp_async_commit" not in prod_stage, prod_stage
+    assert "mbarrier_cp_async_arrive_noinc" not in prod_stage, prod_stage
+    # Both iteration-0 prologue and steady-state loop must arrive & proxy-fence.
+    assert prod_stage.count("buf_full[0].arrive();") == 1, prod_stage
+    assert prod_stage.count(".arrive();") == 2, prod_stage
+    assert prod_stage.count("tl::fence_proxy_async();") == 2, prod_stage
+    assert prod_stage.index("A_shared") < prod_stage.index("tl::fence_proxy_async();") < prod_stage.index("buf_full[0].arrive();")
+
+    # 2. Two pipelines in one role with guarded scope (phase-counter updates between commits)
+    @T.prim_func
+    def two_pipelines_counter(
+        A1: T.Tensor((256, 16), T.int8),
+        A2: T.Tensor((256, 4), T.int8),
+        B1: T.Tensor((256, 16), T.int8),
+        B2: T.Tensor((256, 2), T.int8),
+        do_run: T.int32,
+    ):
+        with T.Kernel(1, threads=128) as _:
+            S1 = T.alloc_shared((64, 16), T.int8)
+            S2 = T.alloc_shared((64, 2), T.int8)
+            F1 = T.alloc_fragment((64, 16), T.int8)
+            F2 = T.alloc_fragment((64, 2), T.int8)
+            T.annotate_ws_schedule(
+                T.WSSchedule(
+                    num_warps=8,
+                    roles=[
+                        T.WSRole("Producer", warps_lo=0, warps_hi=1, max_nreg=40),
+                        T.WSRole("Consumer", warps_lo=4, warps_hi=8, max_nreg=224),
+                    ],
+                    pipelines=[
+                        T.WSPipeline("p1", [S1], depth=2),
+                        T.WSPipeline("p2", [S2], depth=2),
+                    ],
+                    scopes=[
+                        T.WSScope(
+                            "loop_k",
+                            {
+                                "Producer": [
+                                    T.WSSync.producer_acquire("p1"),
+                                    T.WSSync.producer_acquire("p2"),
+                                    "copy2",
+                                    "copy1",
+                                    T.WSSync.producer_commit("p1"),
+                                    T.WSSync.producer_commit("p2"),
+                                ],
+                                "Consumer": [
+                                    T.WSSync.consumer_wait("p1"),
+                                    T.WSSync.consumer_wait("p2"),
+                                    "frag1",
+                                    "frag2",
+                                    T.WSSync.consumer_release("p1"),
+                                    T.WSSync.consumer_release("p2"),
+                                    "out1",
+                                    "out2",
+                                ],
+                            },
+                        ),
+                        T.WSScope(T.WSScope.ROOT, {"Producer": ["loop_k"], "Consumer": ["loop_k"]}),
+                    ],
+                )
+            )
+            if do_run > 0:
+                for i in T.Pipelined(4, num_stages=2, annotations={T.WSID: "loop_k"}):
+                    T.copy(A2[i * 64 : (i + 1) * 64, 0:2], S2, prefer_instruction="cp_async", annotations={T.WSID: "copy2"})
+                    T.copy(A1[i * 64 : (i + 1) * 64, 0:16], S1, prefer_instruction="cp_async", annotations={T.WSID: "copy1"})
+                    T.copy(S1, F1, annotations={T.WSID: "frag1"})
+                    T.copy(S2, F2, annotations={T.WSID: "frag2"})
+                    T.copy(F1, B1[i * 64, 0], annotations={T.WSID: "out1"})
+                    T.copy(F2, B2[i * 64, 0], annotations={T.WSID: "out2"})
+
+    with target:
+        src_two = tilelang.lower(two_pipelines_counter, target=target).kernel_source
+    prod_two = _extract_branch_balanced(src_two, "if (((int)threadIdx.x) < 32) {")
+    assert "p1_full[0].init(32);" in src_two and "p2_full[0].init(32);" in src_two, src_two
+    assert "cp_async_gs" in prod_two, prod_two
+    assert "mbarrier_cp_async_arrive_noinc" not in prod_two, prod_two
+    assert prod_two.count("mbarrier_cp_async_arrive(") == 2, prod_two
+    assert prod_two.count(".arrive();") == 2, prod_two
+    assert prod_two.index("mbarrier_cp_async_arrive(p2_full") < prod_two.index("p2_full[(p2_phase[0] & 1)].arrive();"), prod_two
+
+    # 3. Cross-segment unfenced fallback write before guarded TMA commit + fallback commit with TMA store consumer
+    @T.prim_func
+    def cross_segment_tma_store(
+        A1: T.Tensor((256, 16), T.int8),
+        A2: T.Tensor((256, 4), T.int8),
+        Out1: T.Tensor((256, 16), T.int8),
+        Out2: T.Tensor((256, 16), T.int8),
+        flag: T.int32,
+    ):
+        with T.Kernel(1, threads=128) as _:
+            S1 = T.alloc_shared((64, 16), T.int8)
+            S2 = T.alloc_shared((64, 16), T.int8)
+            F1 = T.alloc_fragment((64, 16), T.int8)
+            T.annotate_ws_schedule(
+                T.WSSchedule(
+                    num_warps=8,
+                    roles=[
+                        T.WSRole("Producer", warps_lo=0, warps_hi=1, max_nreg=40),
+                        T.WSRole("Consumer", warps_lo=4, warps_hi=8, max_nreg=224),
+                    ],
+                    pipelines=[
+                        T.WSPipeline("p1", [S1], depth=2),
+                        T.WSPipeline("p2", [S2], depth=2),
+                    ],
+                    scopes=[
+                        T.WSScope(
+                            "loop_k",
+                            {
+                                "Producer": [
+                                    T.WSSync.producer_acquire("p1"),
+                                    T.WSSync.producer_acquire("p2"),
+                                    "copy_p2",
+                                    "copy_p1",
+                                    T.WSSync.producer_commit("p1"),
+                                    T.WSSync.producer_commit("p2"),
+                                ],
+                                "Consumer": [
+                                    T.WSSync.consumer_wait("p1"),
+                                    T.WSSync.consumer_wait("p2"),
+                                    "read_p1",
+                                    "store_p2",
+                                    T.WSSync.consumer_release("p1"),
+                                    T.WSSync.consumer_release("p2"),
+                                    "out_p1",
+                                ],
+                            },
+                        ),
+                        T.WSScope(T.WSScope.ROOT, {"Producer": ["loop_k"], "Consumer": ["loop_k"]}),
+                    ],
+                )
+            )
+            for i in T.Pipelined(4, num_stages=2, annotations={T.WSID: "loop_k"}):
+                T.copy(A2[i * 64 : (i + 1) * 64, 0:2], S2[0:64, 0:2], prefer_instruction="cp_async", annotations={T.WSID: "copy_p2"})
+                if flag > 0:
+                    T.copy(A1[i * 64 : (i + 1) * 64, 0:16], S1, annotations={T.WSID: "copy_p1"})
+                T.copy(S1, F1, annotations={T.WSID: "read_p1"})
+                T.copy(S2, Out2[i * 64 : (i + 1) * 64, 0:16], annotations={T.WSID: "store_p2"})
+                T.copy(F1, Out1[i * 64 : (i + 1) * 64, 0:16], annotations={T.WSID: "out_p1"})
+
+    with target:
+        src_cross = tilelang.lower(cross_segment_tma_store, target=target).kernel_source
+    prod_cross = _extract_branch_balanced(src_cross, "if (((int)threadIdx.x) < 32) {")
+    assert "tma_store" in src_cross, src_cross
+    assert "p2_full[0].init(32);" in src_cross, src_cross
+    assert "cp_async_gs" not in prod_cross, prod_cross
+    assert "cp_async_commit" not in prod_cross, prod_cross
+    assert "mbarrier_cp_async_arrive_noinc" not in prod_cross, prod_cross
+    assert prod_cross.count("tl::fence_proxy_async();") == 1, prod_cross
+    assert prod_cross.rindex("S2") < prod_cross.index("tl::fence_proxy_async();") < prod_cross.index("if (0 < flag)"), prod_cross
+    assert prod_cross.index("tl::fence_proxy_async();") < prod_cross.index("p2_full[(i & 1)].arrive();"), prod_cross
+
+
 if __name__ == "__main__":
     tilelang.testing.main()

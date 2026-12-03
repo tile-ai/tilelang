@@ -912,6 +912,501 @@ def test_tiled_ws_wide_linear_smem_three_stages():
     _run_wide_linear_reduce(kernel, 48, 2, 768, "float32")
 
 
+def _lower_cuda_arch(func, arch, pass_configs=None):
+    target = determine_target({"kind": "cuda", "arch": arch}, return_object=True)
+    with target, tvm.transform.PassContext(config=pass_configs or {}):
+        return tilelang.lower(func, target=target)
+
+
+def _extract_producer_branch(src, producer_threads=128):
+    """Extract the brace-balanced producer branch body without truncating at
+    nested if/else statements."""
+    flat_src = " ".join(src.split())
+    marker = f"if (((int)threadIdx.x) < {producer_threads}) {{"
+    start = flat_src.find(marker)
+    assert start >= 0, src
+    idx = start + len(marker)
+    depth = 1
+    i = idx
+    while i < len(flat_src) and depth > 0:
+        if flat_src[i] == "{":
+            depth += 1
+        elif flat_src[i] == "}":
+            depth -= 1
+        i += 1
+    assert depth == 0, src
+    return flat_src[idx : i - 1]
+
+
+def _assert_proxy_fence_between_store_and_release(producer, store_symbol, expect_tma=True):
+    store_pos = producer.rindex(store_symbol)
+    fence_pos = producer.index("tl::fence_proxy_async();")
+    arrive_pos = producer.index(".arrive();")
+    assert store_pos < fence_pos < arrive_pos, producer
+    if expect_tma:
+        elect_pos = producer.index("tl_shuffle_elect")
+        assert fence_pos < elect_pos, producer
+        assert producer.count("tl::fence_proxy_async();") == 1, producer
+
+
+def _fp8_to_bf16_simt_gemm(M=128, N=64, K=128, block_M=64, block_N=64, block_K=64, num_stages=2):
+    @T.prim_func
+    def main(
+        A: T.Tensor((M, K), T.bfloat16),
+        W: T.Tensor((N, K), T.float8_e4m3fn),
+        C: T.Tensor((M, N), T.bfloat16),
+    ):
+        with T.Kernel(T.ceildiv(N, block_N), T.ceildiv(M, block_M), threads=128) as (bx, by):
+            A_shared = T.alloc_shared((block_M, block_K), T.bfloat16)
+            W_shared = T.alloc_shared((block_N, block_K), T.bfloat16)
+            C_local = T.alloc_fragment((block_M, block_N), T.float32)
+            T.clear(C_local)
+            for k in T.Pipelined(T.ceildiv(K, block_K), num_stages=num_stages):
+                T.copy(A[by * block_M, k * block_K], A_shared)
+                for i, j in T.Parallel(block_N, block_K):
+                    W_shared[i, j] = T.cast(W[bx * block_N + i, k * block_K + j], T.bfloat16)
+                T.gemm(A_shared, W_shared, C_local, transpose_B=True)
+            T.copy(C_local, C[by * block_M, bx * block_N])
+
+    return main
+
+
+def _conv1d_simt_gather_gemm(L=128, C_in=32, KS=3, C_out=64, BM=64, BN=64, BK=48, num_stages=2):
+    @T.prim_func
+    def main(
+        X: T.Tensor((1, L + KS - 1, C_in), T.float16),
+        W: T.Tensor((C_in * KS, C_out), T.float16),
+        Y: T.Tensor((1, L, C_out), T.float16),
+    ):
+        with T.Kernel(T.ceildiv(C_out, BN), T.ceildiv(L, BM), threads=128) as (bx, by):
+            X_shared = T.alloc_shared((BM, BK), T.float16)
+            W_shared = T.alloc_shared((BK, BN), T.float16)
+            Y_local = T.alloc_fragment((BM, BN), T.float32)
+            T.clear(Y_local)
+            for k in T.Pipelined(T.ceildiv(C_in * KS, BK), num_stages=num_stages):
+                for i, j in T.Parallel(BM, BK):
+                    col = k * BK + j
+                    X_shared[i, j] = X[0, by * BM + i + col % KS, col // KS]
+                T.copy(W[k * BK, bx * BN], W_shared)
+                T.gemm(X_shared, W_shared, Y_local)
+            T.copy(Y_local, Y[0, by * BM, bx * BN])
+
+    return main
+
+
+def _mixed_cp_async_and_gather_gemm(M=128, N=64, K=128, BM=64, BN=64, BK=32, num_stages=2):
+    @T.prim_func
+    def main(
+        A: T.Tensor((M, K), T.float16),
+        B: T.Tensor((K, N), T.float16),
+        S: T.Tensor((N, K), T.float16),
+        C: T.Tensor((M, N), T.float16),
+    ):
+        with T.Kernel(T.ceildiv(N, BN), T.ceildiv(M, BM), threads=128) as (bx, by):
+            A_shared = T.alloc_shared((BM, BK), T.float16)
+            B_shared = T.alloc_shared((BK, BN), T.float16)
+            S_shared = T.alloc_shared((BK, BN), T.float16)
+            C_local = T.alloc_fragment((BM, BN), T.float32)
+            T.clear(C_local)
+            for k in T.Pipelined(T.ceildiv(K, BK), num_stages=num_stages):
+                T.copy(A[by * BM, k * BK], A_shared)
+                for i, j in T.Parallel(BK, BN):
+                    B_shared[i, j] = B[k * BK + i, bx * BN + j]
+                for i, j in T.Parallel(BK, BN):
+                    S_shared[i, j] = S[bx * BN + j, k * BK + i]
+                T.gemm(A_shared, B_shared, C_local)
+                T.gemm(A_shared, S_shared, C_local)
+            T.copy(C_local, C[by * BM, bx * BN])
+
+    return main
+
+
+@tilelang.testing.requires_cuda
+def test_tiled_ws_simt_cast_producer_uses_regular_arrive_and_proxy_fence():
+    """SIMT producers with casts cannot lower to cp.async, so WS must release
+    via regular mbarrier.arrive and proxy-fence generic stores on WGMMA targets."""
+    func = _fp8_to_bf16_simt_gemm().with_attr("global_symbol", "main")
+    mod = tvm.IRModule.from_expr(func)
+    target = determine_target({"kind": "cuda", "arch": "sm_90"}, return_object=True)
+    mod = tvm.tirx.transform.BindTarget(target)(mod)
+    mod = tilelang.transform.MaterializeKernelLaunch()(mod)
+    mod = tilelang.cuda.transform.ProducerConsumerWarpSpecialized()(mod)
+    script = mod["main"].script()
+
+    assert "tl_tiled_ws_applied" in script
+    producer_ir = script.split("else:", 1)[0]
+    assert "ptx_arrive_barrier" in producer_ir
+    assert "ptx_cp_async_barrier_noinc" not in producer_ir
+    assert "ptx_commit_group" not in producer_ir
+    assert "parallel_async_without_async_commit_wait" not in producer_ir
+
+    src = _lower_cuda_arch(func, "sm_90").kernel_source
+    producer = _extract_producer_branch(src, 128)
+    assert "wgmma" in src
+    assert re.findall(r"mbarrier\[\d+\]\.init\((\d+)\);", src) == ["128"] * 4, src
+    assert "cp_async_gs" not in producer
+    assert "cp_async_commit" not in producer
+    assert "mbarrier_cp_async_arrive_noinc" not in producer
+    assert producer.count(".arrive();") == 1, producer
+    _assert_proxy_fence_between_store_and_release(producer, "W_shared")
+
+
+@tilelang.testing.requires_cuda
+def test_tiled_ws_reconciles_simt_gather_fallback_after_lower_tile_op():
+    """A SIMT global->shared gather that falls back from cp.async during
+    LowerTileOp must reconcile away dead commit/noinc arrivals and fence
+    generic writes before release for WGMMA (sm_90) and TCGEN05 (sm_100a)."""
+    src_sm90 = _lower_cuda_arch(_conv1d_simt_gather_gemm(), "sm_90").kernel_source
+    producer_sm90 = _extract_producer_branch(src_sm90, 128)
+    assert "wgmma" in src_sm90
+    assert re.findall(r"mbarrier\[\d+\]\.init\((\d+)\);", src_sm90) == ["128"] * 4, src_sm90
+    assert "cp_async_gs" not in producer_sm90
+    assert "cp_async_commit" not in producer_sm90
+    assert "mbarrier_cp_async_arrive_noinc" not in producer_sm90
+    assert producer_sm90.count(".arrive();") == 1, producer_sm90
+    _assert_proxy_fence_between_store_and_release(producer_sm90, "X_shared")
+
+    L, C_in, KS, C_out = 256, 32, 3, 128
+    BM, BN, BK = 128, 128, 48
+
+    @T.prim_func
+    def conv1d_tmem(
+        X: T.Tensor((1, L + KS - 1, C_in), T.float16),
+        W: T.Tensor((C_in * KS, C_out), T.float16),
+        Y: T.Tensor((1, L, C_out), T.float16),
+    ):
+        with T.Kernel(T.ceildiv(C_out, BN), T.ceildiv(L, BM), threads=128) as (bx, by):
+            X_shared = T.alloc_shared((BM, BK), T.float16)
+            W_shared = T.alloc_shared((BK, BN), T.float16)
+            Y_tmem = T.alloc_tmem([BM, BN], T.float32)
+            Y_local = T.alloc_fragment((BM, BN), T.float32)
+            mbar = T.alloc_barrier(1)
+            for k in T.Pipelined(T.ceildiv(C_in * KS, BK), num_stages=2):
+                for i, j in T.Parallel(BM, BK):
+                    col = k * BK + j
+                    X_shared[i, j] = X[0, by * BM + i + col % KS, col // KS]
+                T.copy(W[k * BK, bx * BN], W_shared)
+                T.gemm(X_shared, W_shared, Y_tmem, mbar=mbar, clear_accum=(k == 0))
+                T.mbarrier_wait_parity(mbar, k % 2)
+            T.copy(Y_tmem, Y_local)
+            T.copy(Y_local, Y[0, by * BM, bx * BN])
+
+    src_sm100 = _lower_cuda_arch(conv1d_tmem, "sm_100a").kernel_source
+    producer_sm100 = _extract_producer_branch(src_sm100, 128)
+    assert "tcgen05" in src_sm100
+    assert "cp_async_gs" not in producer_sm100
+    assert "cp_async_commit" not in producer_sm100
+    assert "mbarrier_cp_async_arrive_noinc" not in producer_sm100
+    assert producer_sm100.count(".arrive();") == 1, producer_sm100
+    _assert_proxy_fence_between_store_and_release(producer_sm100, "X_shared")
+
+
+@tilelang.testing.requires_cuda
+def test_tiled_ws_mixed_cp_async_and_sync_simt_producer_uses_paired_arrive():
+    """When one SIMT producer lowers to cp.async and another falls back to
+    generic shared stores, WS must pair non-noinc cp.async arrive with regular
+    mbarrier.arrive and fence generic writes before release."""
+    src = _lower_cuda_arch(_mixed_cp_async_and_gather_gemm(), "sm_90").kernel_source
+    producer = _extract_producer_branch(src, 128)
+    assert re.findall(r"mbarrier\[\d+\]\.init\((\d+)\);", src) == ["128"] * 4, src
+    assert "cp_async_gs" in producer
+    assert "cp_async_commit" in producer
+    assert "mbarrier_cp_async_arrive_noinc" not in producer
+    assert producer.index("mbarrier_cp_async_arrive(") < producer.index(".arrive();")
+    assert producer.count(".arrive();") == 1, producer
+    _assert_proxy_fence_between_store_and_release(producer, "S_shared")
+
+
+@tilelang.testing.requires_cuda
+def test_tiled_ws_disabled_async_copy_reconciles_to_regular_arrive():
+    """Disabling tl.enable_async_copy must turn SIMT global->shared copies into
+    regular mbarrier.arrive releases while keeping default cp.async intact."""
+    M, N, K = 128, 64, 128
+    BM, BN, BK = 64, 64, 32
+
+    @T.prim_func
+    def plain_simt_gemm(
+        A: T.Tensor((M, K), T.float16),
+        B: T.Tensor((K, N), T.float16),
+        C: T.Tensor((M, N), T.float16),
+    ):
+        with T.Kernel(T.ceildiv(N, BN), T.ceildiv(M, BM), threads=128) as (bx, by):
+            A_shared = T.alloc_shared((BM, BK), T.float16)
+            B_shared = T.alloc_shared((BK, BN), T.float16)
+            C_local = T.alloc_fragment((BM, BN), T.float32)
+            T.clear(C_local)
+            for k in T.Pipelined(T.ceildiv(K, BK), num_stages=2):
+                T.copy(A[by * BM, k * BK], A_shared)
+                for i, j in T.Parallel(BK, BN):
+                    B_shared[i, j] = B[k * BK + i, bx * BN + j]
+                T.gemm(A_shared, B_shared, C_local)
+            T.copy(C_local, C[by * BM, bx * BN])
+
+    src_enabled = _lower_cuda_arch(plain_simt_gemm, "sm_90").kernel_source
+    producer_enabled = _extract_producer_branch(src_enabled, 128)
+    assert "cp_async_gs" in producer_enabled
+    assert "mbarrier_cp_async_arrive_noinc" in producer_enabled
+
+    src_disabled = _lower_cuda_arch(
+        plain_simt_gemm,
+        "sm_90",
+        pass_configs={tilelang.PassConfigKey.TL_ENABLE_ASYNC_COPY: False},
+    ).kernel_source
+    producer_disabled = _extract_producer_branch(src_disabled, 128)
+    assert re.findall(r"mbarrier\[\d+\]\.init\((\d+)\);", src_disabled) == ["128"] * 4, src_disabled
+    assert "cp_async_gs" not in producer_disabled
+    assert "cp_async_commit" not in producer_disabled
+    assert "mbarrier_cp_async_arrive_noinc" not in producer_disabled
+    assert producer_disabled.count(".arrive();") == 1, producer_disabled
+    _assert_proxy_fence_between_store_and_release(producer_disabled, "B_shared")
+
+
+@tilelang.testing.requires_cuda
+def test_tiled_ws_guarded_loop_reconciles_simt_fallback_and_proxy_fence():
+    """IfStmtBinding splits guarded T.Pipelined loops into per-statement
+    IfThenElse wrappers before LowerTileOp; ReconcileWSAsyncBarriers must still
+    reconcile guarded arrivals and insert all-thread fence.proxy.async for both
+    pure and buffer-backed loop guards."""
+    L, C_in, KS, C_out = 128, 32, 3, 64
+    BM, BN, BK = 64, 64, 48
+
+    @T.prim_func
+    def guarded_conv1d(
+        X: T.Tensor((1, L + KS - 1, C_in), T.float16),
+        W: T.Tensor((C_in * KS, C_out), T.float16),
+        Y: T.Tensor((1, L, C_out), T.float16),
+        limit: T.int32,
+    ):
+        with T.Kernel(T.ceildiv(C_out, BN), T.ceildiv(L, BM), threads=128) as (bx, by):
+            X_shared = T.alloc_shared((BM, BK), T.float16)
+            W_shared = T.alloc_shared((BK, BN), T.float16)
+            Y_local = T.alloc_fragment((BM, BN), T.float32)
+            T.clear(Y_local)
+            for k in T.Pipelined(T.ceildiv(C_in * KS, BK), num_stages=2):
+                if k < limit:
+                    for i, j in T.Parallel(BM, BK):
+                        col = k * BK + j
+                        X_shared[i, j] = X[0, by * BM + i + col % KS, col // KS]
+                    T.copy(W[k * BK, bx * BN], W_shared)
+                    T.gemm(X_shared, W_shared, Y_local)
+            T.copy(Y_local, Y[0, by * BM, bx * BN])
+
+    src_conv = _lower_cuda_arch(guarded_conv1d, "sm_90").kernel_source
+    prod_conv = _extract_producer_branch(src_conv, 128)
+    assert "wgmma" in src_conv
+    assert re.findall(r"mbarrier\[\d+\]\.init\((\d+)\);", src_conv) == ["128"] * 4, src_conv
+    assert "cp_async_gs" not in prod_conv
+    assert "cp_async_commit" not in prod_conv
+    assert "mbarrier_cp_async_arrive_noinc" not in prod_conv
+    assert prod_conv.count(".arrive();") == 1, prod_conv
+    _assert_proxy_fence_between_store_and_release(prod_conv, "X_shared")
+
+    M, N, K = 128, 64, 128
+
+    @T.prim_func
+    def guarded_mask_fp8(
+        A: T.Tensor((M, K), T.bfloat16),
+        W: T.Tensor((N, K), T.float8_e4m3fn),
+        Mask: T.Tensor((2,), T.int32),
+        C: T.Tensor((M, N), T.bfloat16),
+    ):
+        with T.Kernel(T.ceildiv(N, 64), T.ceildiv(M, 64), threads=128) as (bx, by):
+            A_shared = T.alloc_shared((64, 64), T.bfloat16)
+            W_shared = T.alloc_shared((64, 64), T.bfloat16)
+            C_local = T.alloc_fragment((64, 64), T.float32)
+            T.clear(C_local)
+            for k in T.Pipelined(T.ceildiv(K, 64), num_stages=2):
+                if Mask[k] > 0:
+                    T.copy(A[by * 64, k * 64], A_shared)
+                    for i, j in T.Parallel(64, 64):
+                        W_shared[i, j] = T.cast(W[bx * 64 + i, k * 64 + j], T.bfloat16)
+                    T.gemm(A_shared, W_shared, C_local, transpose_B=True)
+            T.copy(C_local, C[by * 64, bx * 64])
+
+    src_mask = _lower_cuda_arch(guarded_mask_fp8, "sm_90").kernel_source
+    prod_mask = _extract_producer_branch(src_mask, 128)
+    assert "wgmma" in src_mask
+    assert "cp_async_commit" not in prod_mask
+    assert "mbarrier_cp_async_arrive_noinc" not in prod_mask
+    assert prod_mask.count(".arrive();") == 1, prod_mask
+    _assert_proxy_fence_between_store_and_release(prod_mask, "W_shared")
+
+
+@tilelang.testing.requires_cuda
+def test_tiled_ws_kcpasync_producer_fallback_reconciles_to_regular_arrive():
+    """An explicit prefer_instruction='cp_async' copy that falls back to
+    generic shared stores inside Copy::LowerCPAsync must reconcile to regular
+    mbarrier.arrive and drop dead cp_async_commit."""
+
+    @T.prim_func
+    def kcpasync_fallback(
+        A: T.Tensor((128, 64), T.float16),
+        S: T.Tensor((128, 4), T.int8),
+        Out: T.Tensor((64, 64), T.float16),
+    ):
+        with T.Kernel(1, threads=128):
+            A_shared = T.alloc_shared((64, 64), T.float16)
+            S_shared = T.alloc_shared((64, 2), T.int8)
+            acc = T.alloc_fragment((64, 64), T.float32)
+            T.clear(acc)
+            for k in T.Pipelined(2, num_stages=2):
+                T.copy(A[k * 64, 0], A_shared)
+                T.copy(S[k * 64 : (k + 1) * 64, 0:2], S_shared, prefer_instruction="cp_async")
+                for i, j in T.Parallel(64, 64):
+                    acc[i, j] += T.cast(A_shared[i, j], T.float32) + T.cast(S_shared[i, j % 2], T.float32)
+            T.copy(acc, Out)
+
+    src = _lower_cuda_arch(kcpasync_fallback, "sm_90").kernel_source
+    producer = _extract_producer_branch(src, 128)
+    assert re.findall(r"mbarrier\[\d+\]\.init\((\d+)\);", src) == ["128"] * 4, src
+    assert "cp_async_gs" not in producer
+    assert "cp_async_commit" not in producer
+    assert "mbarrier_cp_async_arrive_noinc" not in producer
+    assert producer.count(".arrive();") == 1, producer
+
+
+@tilelang.testing.requires_cuda
+def test_reconcile_ws_async_barriers_detects_value_returning_shared_write():
+    """Standalone ReconcileWSAsyncBarriers must treat value-returning extern
+    calls writing shared memory (e.g. atomic/bind results) as generic writes."""
+    from tvm import tirx
+    from tvm.script import tirx as tir_script
+
+    noinc_op = tvm.ir.Op.get("tl.ptx_cp_async_barrier_noinc")
+    tma_store_op = tvm.ir.Op.get("tl.tma_store")
+
+    @tir_script.prim_func
+    def raw_ws_extern_write(out: tir_script.Buffer((1,), "int32")):
+        tx = tir_script.launch_thread("threadIdx.x", 256)
+        smem = tir_script.alloc_buffer((64,), "int32", scope="shared.dyn")
+        mbar = tir_script.alloc_buffer((1,), "uint64", scope="shared.barrier")
+        with tir_script.attr(0, "kWarpSpecializationScope", 0):
+            if tx < 128:
+                prev: tir_script.int32 = tir_script.call_extern(
+                    "int32", "custom_atomic_xchg", tir_script.address_of(smem[0]), tir_script.int32(1)
+                )
+                out[0] = prev
+                tir_script.ptx_commit_group()
+                tir_script.call_intrin("handle", noinc_op, mbar[0])
+            else:
+                tir_script.call_intrin("handle", tma_store_op, tir_script.address_of(smem[0]))
+
+    target = determine_target({"kind": "cuda", "arch": "sm_90"}, return_object=True)
+    mod = tvm.IRModule.from_expr(raw_ws_extern_write.with_attr("global_symbol", "main"))
+    mod = tirx.transform.BindTarget(target)(mod)
+    mod = tilelang.cuda.transform.ReconcileWSAsyncBarriers()(mod)
+    script = mod["main"].script()
+    producer_ir = script.split("else:", 1)[0]
+    assert "ptx_commit_group" not in producer_ir, script
+    assert "ptx_cp_async_barrier_noinc" not in producer_ir, script
+    assert "ptx_arrive_barrier" in producer_ir, script
+    assert "fence_proxy_async" in producer_ir, script
+    assert producer_ir.index("custom_atomic_xchg") < producer_ir.index("fence_proxy_async") < producer_ir.index("ptx_arrive_barrier"), (
+        script
+    )
+
+
+@tilelang.testing.requires_cuda
+@tilelang.testing.requires_cuda_compute_version(9, 0)
+def test_tiled_ws_simt_fallback_runtime():
+    """End-to-end GPU replay verification for FP8->BF16 cast, Conv1d SIMT
+    gather fallback, mixed cp.async + generic SIMT, and a TMA-store consumer
+    exercising the all-thread fence.proxy.async path on hardware."""
+    import torch
+
+    torch.manual_seed(0)
+
+    # 1. FP8->BF16 GEMM (#3641)
+    M, N, K = 256, 256, 512
+    fp8_kernel = _compile_tvm_ffi(_fp8_to_bf16_simt_gemm(M=M, N=N, K=K), {})
+    fp8_producer = _extract_producer_branch(fp8_kernel.get_kernel_source(), 128)
+    assert "mbarrier_cp_async_arrive_noinc" not in fp8_producer
+    assert ".arrive();" in fp8_producer
+
+    a_bf16 = torch.randn(M, K, device="cuda", dtype=torch.bfloat16)
+    w_fp8 = torch.randn(N, K, device="cuda", dtype=torch.bfloat16).to(torch.float8_e4m3fn)
+    c_bf16 = torch.empty(M, N, device="cuda", dtype=torch.bfloat16)
+    ref_fp8 = torch.matmul(a_bf16.float(), w_fp8.to(torch.bfloat16).float().T).to(torch.bfloat16)
+    for _ in range(32):
+        c_bf16.zero_()
+        fp8_kernel(a_bf16, w_fp8, c_bf16)
+        torch.testing.assert_close(c_bf16, ref_fp8, rtol=1e-2, atol=1e-1)
+
+    # 2. Conv1d SIMT gather fallback
+    L, C_in, KS, C_out = 256, 32, 3, 128
+    conv_kernel = _compile_tvm_ffi(_conv1d_simt_gather_gemm(L=L, C_in=C_in, KS=KS, C_out=C_out), {})
+    conv_producer = _extract_producer_branch(conv_kernel.get_kernel_source(), 128)
+    assert "mbarrier_cp_async_arrive_noinc" not in conv_producer
+    assert ".arrive();" in conv_producer
+
+    x = torch.randn(1, L + KS - 1, C_in, device="cuda", dtype=torch.float16)
+    w = torch.randn(C_in * KS, C_out, device="cuda", dtype=torch.float16)
+    y = torch.empty(1, L, C_out, device="cuda", dtype=torch.float16)
+    cols = torch.arange(C_in * KS, device="cuda")
+    pos = torch.arange(L, device="cuda")[:, None] + (cols % KS)[None, :]
+    im2col = x[0, pos, (cols // KS)[None, :]]
+    ref_conv = (im2col.float() @ w.float()).to(torch.float16).unsqueeze(0)
+    for _ in range(16):
+        y.zero_()
+        conv_kernel(x, w, y)
+        torch.testing.assert_close(y, ref_conv, rtol=1e-2, atol=1e-2)
+
+    # 3. Mixed cp.async + generic SIMT gather
+    mixed_kernel = _compile_tvm_ffi(_mixed_cp_async_and_gather_gemm(M=256, N=128, K=256), {})
+    mixed_producer = _extract_producer_branch(mixed_kernel.get_kernel_source(), 128)
+    assert "cp_async_gs" in mixed_producer
+    assert "mbarrier_cp_async_arrive_noinc" not in mixed_producer
+    assert mixed_producer.index("mbarrier_cp_async_arrive(") < mixed_producer.index(".arrive();")
+
+    a = torch.randn(256, 256, device="cuda", dtype=torch.float16)
+    b = torch.randn(256, 128, device="cuda", dtype=torch.float16)
+    s = torch.randn(128, 256, device="cuda", dtype=torch.float16)
+    c = torch.empty(256, 128, device="cuda", dtype=torch.float16)
+    ref_mixed = (a.float() @ b.float() + a.float() @ s.float().T).to(torch.float16)
+    for _ in range(16):
+        c.zero_()
+        mixed_kernel(a, b, s, c)
+        torch.testing.assert_close(c, ref_mixed, rtol=1e-2, atol=1e-2)
+
+    # 4. Generic SIMT cast producer + TMA-store consumer (exercises all-thread
+    #    fence.proxy.async on hardware across SM90 / SM100 / SM120)
+    @T.prim_func
+    def simt_cast_to_tma_store(
+        A: T.Tensor((256, 64), T.bfloat16),
+        W: T.Tensor((256, 64), T.float8_e4m3fn),
+        OutA: T.Tensor((256, 64), T.bfloat16),
+        OutW: T.Tensor((256, 64), T.bfloat16),
+    ):
+        with T.Kernel(1, threads=128):
+            A_shared = T.alloc_shared((64, 64), T.bfloat16)
+            W_shared = T.alloc_shared((64, 64), T.bfloat16)
+            for k in T.Pipelined(4, num_stages=2):
+                T.copy(A[k * 64, 0], A_shared)
+                for i, j in T.Parallel(64, 64):
+                    W_shared[i, j] = T.cast(W[k * 64 + i, j], T.bfloat16)
+                T.copy(A_shared, OutA[k * 64, 0])
+                T.copy(W_shared, OutW[k * 64, 0])
+
+    tma_store_kernel = _compile_tvm_ffi(simt_cast_to_tma_store, {})
+    tma_store_src = tma_store_kernel.get_kernel_source()
+    tma_store_prod = _extract_producer_branch(tma_store_src, 128)
+    assert "tl::tma_store(" in tma_store_src
+    assert "mbarrier_cp_async_arrive_noinc" not in tma_store_prod
+    _assert_proxy_fence_between_store_and_release(tma_store_prod, "W_shared")
+
+    a_in = torch.randn(256, 64, device="cuda", dtype=torch.bfloat16)
+    w_in = torch.randn(256, 64, device="cuda", dtype=torch.bfloat16).to(torch.float8_e4m3fn)
+    out_a = torch.empty_like(a_in)
+    out_w = torch.empty_like(a_in)
+    ref_w = w_in.to(torch.bfloat16)
+    for _ in range(32):
+        out_a.zero_()
+        out_w.zero_()
+        tma_store_kernel(a_in, w_in, out_a, out_w)
+        torch.testing.assert_close(out_a, a_in, rtol=0, atol=0)
+        torch.testing.assert_close(out_w, ref_w, rtol=0, atol=0)
+
+
 if __name__ == "__main__":
     test_tiled_ws_skips_device_bound_tma_descriptor_base()
     test_tiled_ws_places_producer_in_first_warp_group()
@@ -930,3 +1425,11 @@ if __name__ == "__main__":
     test_tiled_ws_multi_versioned_wide_linear_smem_keeps_tma()
     test_tiled_ws_wide_linear_smem_multi_way_box_split()
     test_tiled_ws_wide_linear_smem_three_stages()
+    test_tiled_ws_simt_cast_producer_uses_regular_arrive_and_proxy_fence()
+    test_tiled_ws_reconciles_simt_gather_fallback_after_lower_tile_op()
+    test_tiled_ws_mixed_cp_async_and_sync_simt_producer_uses_paired_arrive()
+    test_tiled_ws_disabled_async_copy_reconciles_to_regular_arrive()
+    test_tiled_ws_guarded_loop_reconciles_simt_fallback_and_proxy_fence()
+    test_tiled_ws_kcpasync_producer_fallback_reconciles_to_regular_arrive()
+    test_reconcile_ws_async_barriers_detects_value_returning_shared_write()
+    test_tiled_ws_simt_fallback_runtime()
