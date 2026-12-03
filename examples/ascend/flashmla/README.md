@@ -7,7 +7,9 @@ at `a123d0b0191e0da7aa1e044f8644e0989cc63220`.
 | Files | Purpose |
 | --- | --- |
 | `kernel.py` | Persistent prefill and decode with `T.Stage` and compiler-managed buffer versions |
+| `kernel_bwd.py` | Fused single-`MixedKernel` backward (online preprocess + 5-GEMM loop + `SyncAll` + FP32->BF16 `dKV`) |
 | `prefill.py`, `decode.py` | Compilation entry points for BF16 prefill and packed FP8/FP4 decode |
+| `example_bwd.py`, `test_bwd.py` | Standalone correctness checks, benchmarks (`4096x4096, topk=640`), and pytest suite for backward |
 | `quantization.py` | Packed KV dequantization and NZ conversion |
 | `testing.py` | Adapt FlashMLA reference inputs to the TileLang kernels |
 | `run_prefill.py`, `run_decode.py` | Correctness checks and benchmarks against FlashMLA |
@@ -50,6 +52,9 @@ python examples/ascend/flashmla/run_prefill.py --reference "$FLASHMLA_REFERENCE"
 python examples/ascend/flashmla/run_decode.py --reference "$FLASHMLA_REFERENCE" \
   --mode correctness --output /tmp/flashmla-decode.json
 python -m pytest examples/ascend/flashmla/test_flashmla.py -q
+python examples/ascend/flashmla/example_bwd.py --no-perf
+python examples/ascend/flashmla/example_bwd.py --perf
+python -m pytest examples/ascend/flashmla/test_bwd.py -q
 ```
 
 Use `--mode bench --rounds 3 --repeat 10` for benchmarks and `--case N` for
