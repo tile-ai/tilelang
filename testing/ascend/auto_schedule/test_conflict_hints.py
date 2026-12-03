@@ -157,16 +157,23 @@ def test_forward_loop_carried_dependency_without_hint():
 
 
 def test_region_conflict_hints_survive_subcore_projection():
+    span = T.dynamic("span")
+
     @T.prim_func
     def projected_conflict(A: T.Tensor((2, 64), "float32"), C: T.Tensor((2, 64), "float32")):
+        T.assume(span > 0 and span <= 32)
         with T.MixedKernel(1) as (_, sid):
             prod_ub = T.alloc_shared((64,), "float32")
             cons_ub = T.alloc_shared((64,), "float32")
             for i in T.serial(2):
                 if sid == i % 2:
-                    T.assume_conflict(prod_ub[0:64], cons_ub[0:64], cross=False)
-                    T.copy(A[sid, :], prod_ub)
-                    T.copy(cons_ub, C[sid, :])
+                    T.assume_conflict(
+                        prod_ub[sid * 16 : sid * 16 + span],
+                        cons_ub[sid * 16 : sid * 16 + span],
+                        cross=False,
+                    )
+                    T.copy(A[sid, sid * 16 : sid * 16 + span], prod_ub[sid * 16 : sid * 16 + span])
+                    T.copy(cons_ub[sid * 16 : sid * 16 + span], C[sid, sid * 16 : sid * 16 + span])
 
     after_conflict = _insert_sync(projected_conflict)
     assert _event_count(after_conflict, "set", "MTE2_MTE3") == 2
