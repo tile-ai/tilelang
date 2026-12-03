@@ -157,14 +157,32 @@ def test_simtvf_packed_fp8_broadcast_materializes_lanes(dtype, carrier_decl, lan
 
 
 @pytest.mark.parametrize(
-    ("elem_dtype", "lanes", "carrier_decl", "forbidden"),
+    ("elem_dtype", "lanes", "carrier_decl", "forbidden", "lane_patterns"),
     [
-        ("float16", 4, "uint2 ", "make_uint2("),
-        ("bfloat16", 4, "uint2 ", "make_uint2("),
-        ("float8_e4m3fn", 4, "fp8_e4_4_t ", "make_fp8_e4_4_t("),
+        (
+            "float16",
+            4,
+            "uint2 ",
+            "make_uint2(",
+            [r"\[0\]\.x = half\(", r"\[0\]\.y = ", r"\[1\]\.x = .*2", r"\[1\]\.y = .*3"],
+        ),
+        (
+            "bfloat16",
+            4,
+            "uint2 ",
+            "make_uint2(",
+            [r"\[0\]\.x = bfloat16_t\(", r"\[0\]\.y = ", r"\[1\]\.x = .*2", r"\[1\]\.y = .*3"],
+        ),
+        (
+            "float8_e4m3fn",
+            4,
+            "fp8_e4_4_t ",
+            "make_fp8_e4_4_t(",
+            [r"\[0\] = tl::float_e4m3_t\(", r"\[1\] = tl::float_e4m3_t\(", r"\[2\] = .*2", r"\[3\] = .*3"],
+        ),
     ],
 )
-def test_simtvf_packed_ramp_materializes_lanes(elem_dtype, lanes, carrier_decl, forbidden):
+def test_simtvf_packed_ramp_materializes_lanes(elem_dtype, lanes, carrier_decl, forbidden, lane_patterns):
     @T.prim_func
     def main():
         with T.Kernel(1), T.SimtVF(threads=1):
@@ -175,6 +193,20 @@ def test_simtvf_packed_ramp_materializes_lanes(elem_dtype, lanes, carrier_decl, 
 
     assert carrier_decl in source
     assert forbidden not in source
+    for pattern in lane_patterns:
+        assert re.search(pattern, source), (pattern, source)
+
+
+def test_simtvf_packed_ramp_evaluates_call_base_once():
+    @T.prim_func
+    def main():
+        with T.Kernel(1), T.SimtVF(threads=1):
+            base = tirx.call_extern("float16", "next_base")
+            value = tirx.Ramp(base, tirx.const(1, "float16"), 4)
+            T.evaluate(tirx.call_extern("int32", "consume", value))
+
+    source = lower(main, target="ascend").kernel_source
+    assert source.count("next_base()") == 1
 
 
 def test_direct_codegen_packed_bool_ramp_materializes_lanes():
