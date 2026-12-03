@@ -1,3 +1,5 @@
+import warnings
+
 import tilelang
 import tilelang.language as T
 import tilelang.testing
@@ -43,25 +45,46 @@ def _collect_local_var_init_stores(kernel):
 
 
 def test_alloc_var_scope_and_init_forms() -> None:
-    @T.prim_func
-    def positional(A: T.Tensor((1,), T.int32)):
-        with T.Kernel(1):
-            value = T.alloc_var(T.int32, 1, "local.var")
-            A[0] = value
+    with warnings.catch_warnings():
+        warnings.simplefilter("error", DeprecationWarning)
 
-    @T.prim_func
-    def keywords(A: T.Tensor((1,), T.int32)):
-        with T.Kernel(1):
-            value = T.alloc_var(T.int32, scope="local.var", init=1)
-            A[0] = value
+        @T.prim_func
+        def canonical_positional(A: T.Tensor((1,), T.int32)):
+            with T.Kernel(1):
+                value = T.alloc_var(T.int32, 1)
+                A[0] = value
 
-    @T.prim_func
-    def positional_scope_keyword_init(A: T.Tensor((1,), T.int32)):
-        with T.Kernel(1):
-            value = T.alloc_var(T.int32, "local.var", init=1)
-            A[0] = value
+        @T.prim_func
+        def canonical_keyword(A: T.Tensor((1,), T.int32)):
+            with T.Kernel(1):
+                value = T.alloc_var(T.int32, init=1)
+                A[0] = value
 
-    for kernel in (positional, keywords, positional_scope_keyword_init):
+    with pytest.warns(DeprecationWarning, match="Passing 'scope' to T.alloc_var is deprecated"):
+
+        @T.prim_func
+        def positional(A: T.Tensor((1,), T.int32)):
+            with T.Kernel(1):
+                value = T.alloc_var(T.int32, 1, "local.var")
+                A[0] = value
+
+    with pytest.warns(DeprecationWarning, match="Passing 'scope' to T.alloc_var is deprecated"):
+
+        @T.prim_func
+        def keywords(A: T.Tensor((1,), T.int32)):
+            with T.Kernel(1):
+                value = T.alloc_var(T.int32, scope="local.var", init=1)
+                A[0] = value
+
+    with pytest.warns(DeprecationWarning, match="Passing 'scope' to T.alloc_var is deprecated"):
+
+        @T.prim_func
+        def positional_scope_keyword_init(A: T.Tensor((1,), T.int32)):
+            with T.Kernel(1):
+                value = T.alloc_var(T.int32, "local.var", init=1)
+                A[0] = value
+
+    for kernel in (canonical_positional, canonical_keyword, positional, keywords, positional_scope_keyword_init):
         stores = _collect_local_var_init_stores(kernel)
         assert len(stores) == 1
         assert isinstance(stores[0].value, tilelang.tvm.tirx.IntImm)
@@ -71,14 +94,28 @@ def test_alloc_var_scope_and_init_forms() -> None:
 @pytest.mark.parametrize(
     ("args", "kwargs"),
     [
-        (("local.var",), {"scope": "shared"}),
-        (("shared",), {"scope": "local.var"}),
-        (("shared",), {"scope": "local.var", "init": 1}),
-        ((1, "shared"), {"scope": "local.var"}),
+        (("local.var",), {"scope": "local.var"}),
+        (("local.var",), {"scope": "local.var", "init": 1}),
+        ((1, "local.var"), {"scope": "local.var"}),
     ],
 )
 def test_alloc_var_rejects_duplicate_scope(args, kwargs) -> None:
     with pytest.raises(TypeError, match="Scope specified multiple times"):
+        T.alloc_var(T.int32, *args, **kwargs)
+
+
+@pytest.mark.parametrize(
+    ("args", "kwargs"),
+    [
+        (("shared",), {}),
+        (("shared",), {"init": 1}),
+        ((1, "local"), {}),
+        ((), {"scope": "shared"}),
+        ((1,), {"scope": "local"}),
+    ],
+)
+def test_alloc_var_rejects_non_local_var_scope(args, kwargs) -> None:
+    with pytest.raises(ValueError, match="only supports scope='local.var'"):
         T.alloc_var(T.int32, *args, **kwargs)
 
 

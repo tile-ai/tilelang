@@ -93,40 +93,41 @@ def alloc_fragment(shape: ShapeType, dtype: DType, scope="local.fragment") -> Bu
 
 
 @overload
-def alloc_var(dtype: DType, init: PrimExpr | int | float, scope: str = "local.var") -> Buffer: ...
+def alloc_var(dtype: DType, init: PrimExpr | int | float | None = None) -> Buffer: ...
 
 
 @overload
-def alloc_var(dtype: DType, scope: str = "local.var", *, init: PrimExpr | int | float | None = None) -> Buffer: ...
+def alloc_var(dtype: DType, init: PrimExpr | int | float, scope: Literal["local.var"]) -> Buffer: ...
 
 
-# Distinguishes an omitted ``scope`` keyword from an explicit ``scope="local.var"``.
+@overload
+def alloc_var(dtype: DType, scope: Literal["local.var"], *, init: PrimExpr | int | float | None = None) -> Buffer: ...
+
+
+# Distinguishes an omitted ``scope`` keyword from an explicit ``scope=...``.
 _scope_unset = object()
 
 
 def alloc_var(dtype: DType, *args, scope: str | object = _scope_unset, init: PrimExpr | int | float | None = None) -> Buffer:
-    """Allocate a single-element variable buffer.
+    """Allocate a single-element variable buffer in ``local.var`` scope.
 
     Args:
-        dtype (str): The data type of the buffer (e.g., 'float32', 'int32')
-        *args: Optional positional arguments. A single positional string is treated
-            as the scope for backward compatibility. A single non-string positional
-            argument (or keyword ``init``) specifies the initializer. When two
-            positional arguments are provided, they are interpreted as
-            ``(init, scope)``.
-        scope (str, optional): The memory scope. Defaults to "local.var".
-            Use as keyword argument for clarity when also providing an initializer.
-        init (PrimExpr, optional): The optional initializer value. When provided,
-            the generated code will initialize the variable with this value instead
-            of defaulting to zero.
+        dtype (DType): The data type of the buffer (e.g., ``'float32'``, ``'int32'``).
+        init (PrimExpr | int | float, optional): Optional initializer value
+            (positional or keyword). When provided, the generated code
+            initializes the variable with this value instead of defaulting to
+            zero.
+        scope (str, optional): Deprecated. ``T.alloc_var`` always allocates in
+            ``"local.var"``; passing ``scope`` explicitly is deprecated and
+            non-``"local.var"`` scopes are rejected.
+
     Examples:
-        a = T.alloc_var('int32', 1) # var with init 1
-        a = T.alloc_var('int32', 'local.var') # var with local.var scope
-        a = T.alloc_var('int32', 1, 'local.var') # var with init 1 and local.var scope
-        a = T.alloc_var('int32', 'local.var', init=1) # var with init 1 and local.var scope
-        a = T.alloc_var('int32', init=1) # var with init 1 and local.var scope
+        a = T.alloc_var("int32")          # uninitialized scalar var
+        a = T.alloc_var("int32", 1)       # scalar var initialized to 1
+        a = T.alloc_var("int32", init=1)  # scalar var initialized to 1
+
     Returns:
-        T.Buffer: A TVM buffer object allocated as a single-element variable
+        T.Buffer: A TVM buffer object allocated as a single-element ``local.var``.
     """
     scope_given = scope is not _scope_unset
     parsed_scope = scope if scope_given else "local.var"
@@ -135,10 +136,11 @@ def alloc_var(dtype: DType, *args, scope: str | object = _scope_unset, init: Pri
     if len(args) == 1:
         arg = args[0]
         if isinstance(arg, str):
-            # A single positional string is always the scope, regardless of
-            # whether ``init`` was passed by keyword.
+            # A single positional string is always the legacy scope argument,
+            # regardless of whether ``init`` was passed by keyword.
             if scope_given:
                 raise TypeError("Scope specified multiple times in alloc_var.")
+            scope_given = True
             parsed_scope = arg
         else:
             if parsed_init is not None:
@@ -152,12 +154,29 @@ def alloc_var(dtype: DType, *args, scope: str | object = _scope_unset, init: Pri
             raise TypeError("Scope must be provided as a string in alloc_var.")
         if scope_given:
             raise TypeError("Scope specified multiple times in alloc_var.")
+        scope_given = True
         parsed_scope = parsed_scope_arg
     elif len(args) > 2:
         raise TypeError(f"alloc_var expected at most 3 positional arguments but got {len(args) + 1}.")
 
     if not isinstance(parsed_scope, str):
         raise TypeError("Scope must be a string in alloc_var.")
+
+    if parsed_scope != "local.var":
+        raise ValueError(
+            f"T.alloc_var only supports scope='local.var', got {parsed_scope!r}. "
+            "Use T.alloc_shared, T.alloc_local, or T.alloc_fragment for other memory scopes."
+        )
+
+    if scope_given:
+        import warnings
+
+        warnings.warn(
+            "Passing 'scope' to T.alloc_var is deprecated and will be removed in a future release; "
+            "T.alloc_var always allocates in 'local.var'.",
+            DeprecationWarning,
+            stacklevel=2,
+        )
 
     if dtype is _ptr_sentinel:
         dtype = _dtypes.int64
