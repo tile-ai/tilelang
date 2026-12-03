@@ -196,6 +196,11 @@ def NormalizeAscendFractalStorage():
     return _ffi_api.NormalizeAscendFractalStorage()  # type: ignore
 
 
+def VectorizeUBCopies():
+    """Select register copies for complete, dense Ascend UB allocations."""
+    return _ffi_api.VectorizeUBCopies()
+
+
 def AscendSimdVFLowerParallel():
     """Lower T.Parallel inside SIMD_VF blocks to MicroAPI register-level vector ops."""
     return _ffi_api.AscendSimdVFLowerParallel()  # type: ignore
@@ -369,6 +374,7 @@ __all__ = [
     "NormalizePTOAllocMarkers",
     "UnrollLoopSkipVF",
     "VectorizeParallelToPTO",
+    "VectorizeUBCopies",
     "VerifyParallelToPTO",
     "VerifyPTOCodegenLegality",
 ]

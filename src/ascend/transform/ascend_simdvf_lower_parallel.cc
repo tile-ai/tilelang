@@ -17,9 +17,14 @@
 
 #include "ascend/op/builtin.h"
 #include "ascend/op/copy.h"
+#include "ascend/transform/attr.h"
+#include "ascend/transform/vf_regions.h"
 #include "op/utils.h"
 
 #include <functional>
+#include <limits>
+#include <optional>
+#include <unordered_set>
 #include <vector>
 
 namespace tvm {
@@ -27,6 +32,26 @@ namespace tl {
 
 using namespace tirx;
 using ffi::Array;
+
+static int64_t ComputeVRegSize(DataType dtype) {
+  return 256 / (dtype.bits() / 8);
+}
+
+static std::optional<int64_t> FullCopyElements(const Buffer &buf,
+                                               const Array<Range> &ranges) {
+  if (ranges.size() != buf->shape.size())
+    return std::nullopt;
+  int64_t total = 1;
+  for (size_t i = 0; i < ranges.size(); ++i) {
+    const auto *extent = as_const_int(ranges[i]->extent);
+    if (!is_zero(ranges[i]->min) || !extent || *extent < 0 ||
+        !is_const_int(buf->shape[i], *extent) ||
+        (*extent && total > std::numeric_limits<int64_t>::max() / *extent))
+      return std::nullopt;
+    total *= *extent;
+  }
+  return total;
+}
 
 class AscendSimdVFLowerParallel : public StmtExprMutator {
 public:
@@ -53,10 +78,6 @@ private:
   int frag_counter_{0};
   int64_t elem_bits_{0};
   std::vector<Stmt> scalar_loads_;
-
-  static int64_t ComputeVRegSize(DataType dtype) {
-    return 8 * 32 / (dtype.bits() / 8);
-  }
 
   static PrimExpr MatchIndexDType(const PrimExpr &value, DataType dtype) {
     return value.dtype() == dtype ? value : Cast(dtype, value);
@@ -660,31 +681,14 @@ private:
     int src_elem_bits = src_dtype.bits();
     int dst_elem_bits = dst_dtype.bits();
 
-    auto is_full = [](const Array<Range> &ranges, const Array<PrimExpr> &shape,
-                      int64_t *total) -> bool {
-      *total = 1;
-      for (size_t i = 0; i < ranges.size(); i++) {
-        const auto *mi = ranges[i]->min.as<IntImmNode>();
-        const auto *ei = ranges[i]->extent.as<IntImmNode>();
-        const auto *si = shape[i].as<IntImmNode>();
-        if (!mi || !ei || !si || mi->value != 0 || ei->value != si->value) {
-          return false;
-        }
-        *total *= ei->value;
-      }
-      return true;
-    };
-
     int64_t src_total = 0, dst_total = 0;
-    ICHECK(is_full(src_ranges, src_buf->shape, &src_total) &&
-           is_full(dst_ranges, dst_buf->shape, &dst_total))
-        << "T.copy inside SimdVF requires full-buffer regions";
-    ICHECK_EQ(src_total, dst_total) << "T.copy inside SimdVF requires src and "
-                                       "dst to have same element count";
-    ICHECK_EQ(src_total % vreg_size_, 0)
-        << "T.copy inside SimdVF requires total elements divisible by VReg "
-           "size ("
-        << vreg_size_ << "), got " << src_total;
+    std::vector<int64_t> src_extents, dst_extents;
+    ICHECK(CanLowerFillRegion(src_buf, src_ranges, vreg_size_, &src_total,
+                              &src_extents) &&
+           CanLowerFillRegion(dst_buf, dst_ranges, vreg_size_, &dst_total,
+                              &dst_extents))
+        << "T.copy inside SimdVF requires contiguous register-sized regions";
+    ICHECK_EQ(src_total, dst_total);
 
     int64_t nchunks = src_total / vreg_size_;
     Var load_frag = MakeReg(src_dtype);
@@ -700,24 +704,13 @@ private:
         Call(DataType::Bool(256), simd_pset(),
              {IntImm(DataType::Int(32), mask_elem_bits), StringImm("PAT_ALL")});
 
-    auto flat_addr = [&](const Buffer &buf, int ndim, int rw_mask) -> PrimExpr {
-      PrimExpr flat_idx = chunk * IntImm(DataType::Int(32), vreg_size_);
-      Array<PrimExpr> idxs;
-      if (ndim == 1) {
-        idxs.push_back(flat_idx);
-      } else {
-        PrimExpr r = flat_idx;
-        for (int i = ndim - 1; i >= 1; i--) {
-          idxs.insert(idxs.begin(), FloorMod(r, buf->shape[i]));
-          r = FloorDiv(r, buf->shape[i]);
-        }
-        idxs.insert(idxs.begin(), r);
-      }
-      return MakeAccessPtr(buf, idxs, rw_mask);
-    };
-
-    PrimExpr src_addr = flat_addr(src_buf, src_ranges.size(), /*rw_mask=*/1);
-    PrimExpr dst_addr = flat_addr(dst_buf, dst_ranges.size(), /*rw_mask=*/2);
+    PrimExpr flat = chunk * IntImm(DataType::Int(32), vreg_size_);
+    PrimExpr src_addr =
+        MakeAccessPtr(src_buf, MakeRegionIndices(src_ranges, src_extents, flat),
+                      /*rw_mask=*/1);
+    PrimExpr dst_addr =
+        MakeAccessPtr(dst_buf, MakeRegionIndices(dst_ranges, dst_extents, flat),
+                      /*rw_mask=*/2);
     PrimExpr vld_call =
         Call(load_frag->dtype, simd_vld(), {src_addr, StringImm("NORM")});
 
@@ -980,6 +973,60 @@ private:
   }
 };
 
+// Expose the SIMD region to scheduling. LowerCopy uses the selected buffer
+// version after multi-buffering has assigned the physical regions.
+class VectorizeUBCopies : public StmtMutator {
+  Stmt VisitStmt_(const SBlockNode *op) final {
+    if (ascend::IsVFRegion(op->name_hint) || op->name_hint == "CUBE" ||
+        op->name_hint == "VECTOR")
+      return ffi::GetRef<Stmt>(op);
+    if (auto layouts = op->annotations.Get(attr::kLayoutMap)) {
+      for (auto [buf, layout] : layouts.value().cast<LayoutMap>())
+        mapped_.insert(buf->data.get());
+    }
+    for (const Buffer &buf : op->alloc_buffers) {
+      if (buf.scope() == "shared.dyn" && buf->strides.empty() &&
+          is_zero(buf->elem_offset))
+        allocations_.insert(buf.get());
+    }
+    return StmtMutator::VisitStmt_(op);
+  }
+
+  Stmt VisitStmt_(const AttrStmtNode *op) final {
+    // Explicit task groups may deliberately combine scalar operations.
+    if (op->attr_key == attr::kAscendTask ||
+        op->attr_key == attr::kAscendPerCoreTask)
+      return ffi::GetRef<Stmt>(op);
+    return StmtMutator::VisitStmt_(op);
+  }
+
+  Stmt VisitStmt_(const EvaluateNode *op) final {
+    const auto *call = op->value.as<CallNode>();
+    if (!call || !IsAscendCopyCall(call) || !call->annotations.empty())
+      return ffi::GetRef<Stmt>(op);
+    Copy copy(call->args, call->annotations);
+    const Buffer &src = copy->src, &dst = copy->dst;
+    DataType dtype = src->dtype;
+    if (!allocations_.count(src.get()) || !allocations_.count(dst.get()) ||
+        src->data.same_as(dst->data) || mapped_.count(src->data.get()) ||
+        mapped_.count(dst->data.get()) || dtype != dst->dtype ||
+        !(dtype == DataType::Float(16) || dtype == DataType::Float(32)) ||
+        !ffi::StructuralEqual()(src->shape, dst->shape))
+      return ffi::GetRef<Stmt>(op);
+    auto count = FullCopyElements(src, copy->src_range);
+    if (!count || *count <= 0 || *count > std::numeric_limits<int32_t>::max() ||
+        *count % ComputeVRegSize(dtype) ||
+        count != FullCopyElements(dst, copy->dst_range))
+      return ffi::GetRef<Stmt>(op);
+    Stmt body = AttrStmt(StringImm("simdvf"), "tl.simdvf_scope", 1,
+                         ffi::GetRef<Stmt>(op));
+    return SBlock({}, {}, {}, "SIMD_VF", body);
+  }
+
+  std::unordered_set<const BufferNode *> allocations_;
+  std::unordered_set<const VarNode *> mapped_;
+};
+
 using namespace tirx::transform;
 
 tvm::transform::Pass AscendSimdVFLowerParallel() {
@@ -991,6 +1038,15 @@ tvm::transform::Pass AscendSimdVFLowerParallel() {
 
 TVM_FFI_STATIC_INIT_BLOCK() {
   namespace refl = tvm::ffi::reflection;
+  refl::GlobalDef().def("tl.transform.VectorizeUBCopies", []() {
+    return CreatePrimFuncPass(
+        [](PrimFunc f, IRModule, PassContext) {
+          Stmt body = VectorizeUBCopies()(f->body);
+          f.CopyOnWrite()->body = std::move(body);
+          return f;
+        },
+        0, "tl.VectorizeUBCopies", {});
+  });
   refl::GlobalDef().def("tl.transform.AscendSimdVFLowerParallel",
                         AscendSimdVFLowerParallel);
 }

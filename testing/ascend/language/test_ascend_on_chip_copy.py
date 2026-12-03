@@ -1,23 +1,15 @@
-"""Runtime regression: a DMA fill followed by a scalar on-chip copy.
-
-A `T.copy` whose endpoints are both on-chip lowers to element-wise
-`BufferStores`, i.e. a scalar loop outside any VF body. The scalar reader
-must therefore be ordered against the MTE2 that filled the source buffer;
-a PIPE_V wait does not do that.
-
-Before the fix the first row was corrupted on every run.
-"""
+"""Verify DMA ordering across one or two on-chip copies."""
 
 import pytest
 import tilelang
 import tilelang.ascend.language as T
-import tilelang.testing
+from tilelang.contrib.bisheng import get_npu_arch
 import torch
 
 
 @pytest.mark.parametrize("hops", [1, 2])
 @pytest.mark.parametrize("dtype", ["float16", "float32"])
-def test_scalar_on_chip_copy_waits_for_its_dma_producer(hops, dtype):
+def test_on_chip_copy_waits_for_its_dma_producer(hops, dtype):
     pytest.importorskip("torch_npu")
     if not torch.npu.is_available():
         pytest.skip("Ascend NPU required")
@@ -54,10 +46,11 @@ def test_scalar_on_chip_copy_waits_for_its_dma_producer(hops, dtype):
 
     kernel = tilelang.compile(build(), target="ascend")
     source = kernel.get_kernel_source()
-    # The DMA that fills `first` must be ordered against the scalar pipe.
-    assert "asc_sync_notify(PIPE_MTE2, PIPE_S" in source or "asc_sync()" in source, (
-        "the DMA that fills the source buffer is not ordered against PIPE_S; the scalar copy would race it"
-    )
+    if get_npu_arch() == "dav-3510":
+        assert "vlds_norm" in source and "vsts_norm" in source
+        for producer, consumer in (("MTE2", "V"), ("V", "MTE3")):
+            for op in ("notify", "wait"):
+                assert f"asc_sync_{op}(PIPE_{producer}, PIPE_{consumer}," in source
 
     torch.manual_seed(0)
     for _ in range(4):
@@ -66,3 +59,30 @@ def test_scalar_on_chip_copy_waits_for_its_dma_producer(hops, dtype):
         kernel(A, C)
         torch.npu.synchronize()
         torch.testing.assert_close(C, A, rtol=0, atol=0)
+
+
+def test_on_chip_copy_uses_current_buffer_version():
+    pytest.importorskip("torch_npu")
+    if not torch.npu.is_available():
+        pytest.skip("Ascend NPU required")
+
+    @T.prim_func
+    def mult(A: T.Tensor((4, 128), T.float32), C: T.Tensor((4, 128), T.float32)):
+        with T.Kernel(1):
+            src = T.alloc_shared((128,), T.float32)
+            dst = T.alloc_shared((128,), T.float32)
+            T.annotate_buffer_versions({src: 2, dst: 2})
+            for t in T.serial(4):
+                T.copy(A[t, 0:128], src)
+                T.copy(src, dst)
+                T.copy(dst, C[t, 0:128])
+
+    kernel = tilelang.compile(mult, target="ascend", execution_backend="tvm_ffi")
+    if get_npu_arch() == "dav-3510":
+        source = kernel.get_kernel_source()
+        assert "vlds_norm" in source and "vsts_norm" in source
+    values = torch.arange(4 * 128, dtype=torch.float32, device="npu").reshape(4, 128)
+    out = torch.full_like(values, -1)
+    kernel(values, out)
+    torch.npu.synchronize()
+    torch.testing.assert_close(out, values, rtol=0, atol=0)

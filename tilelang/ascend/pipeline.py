@@ -13,6 +13,7 @@ from tilelang.backend.pass_pipeline.pipeline_utils import (
     should_enable_race_check,
     should_force_let_inline,
 )
+from tilelang.contrib.bisheng import get_target_npu_arch
 
 from . import transform as ascend_transform
 from .target import target_is_pto
@@ -103,6 +104,8 @@ def AscendPassPipelineBody(mod: IRModule, target: Target) -> IRModule:
     # Run VFChecker after InsertNd2Nz: the UB->L1 copies it would otherwise
     # reject (e.g. casting copies) are by now rewritten into a SIMD_VF scatter.
     tilelang.ascend.analysis.VFChecker()(mod)
+    if auto_schedule_enabled and not target_is_pto(target) and get_target_npu_arch(target) == "dav-3510":
+        mod = ascend_transform.VectorizeUBCopies()(mod)
 
     # Clamp DMA copy OOB tails and emit GM->L1 padding as semantic T.fill ops so
     # AutoSchedule sees each fill's exact L1 write region. LowerTileOp converts
