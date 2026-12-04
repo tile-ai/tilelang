@@ -231,6 +231,13 @@ def test_lazy_jit_call_form_cache_checks_hashability_before_equality(monkeypatch
     class UnhashableInt(int):
         __hash__ = None
 
+    class FailingEq:
+        def __hash__(self):
+            return hash(1)
+
+        def __eq__(self, other):
+            raise TypeError("comparison failed")
+
     @tilelang.jit
     def make_kernel(value):
         @T.prim_func
@@ -243,6 +250,39 @@ def test_lazy_jit_call_form_cache_checks_hashability_before_equality(monkeypatch
     make_kernel(1)
     with pytest.raises(TypeError, match="JIT compile-time arguments must be hashable"):
         make_kernel(UnhashableInt(1))
+    with pytest.raises(TypeError, match="comparison failed"):
+        make_kernel(FailingEq())
+
+
+def test_lazy_jit_call_form_cache_lookup_survives_interleaved_call(monkeypatch):
+    class ReentrantKey:
+        def __init__(self, value, trigger=None):
+            self.value = value
+            self.trigger = trigger
+
+        def __hash__(self):
+            return hash(self.value)
+
+        def __eq__(self, other):
+            trigger, self.trigger = self.trigger, None
+            if trigger is not None:
+                trigger()
+            return isinstance(other, ReentrantKey) and self.value == other.value
+
+    @tilelang.jit
+    def make_kernel(cfg):
+        val = cfg.value
+
+        @T.prim_func
+        def kernel():
+            T.evaluate(val)
+
+        return kernel
+
+    monkeypatch.setattr(make_kernel, "compile", make_kernel.get_tir)
+    first = make_kernel(ReentrantKey(1))
+    reentrant = ReentrantKey(1, trigger=lambda: make_kernel(ReentrantKey(2)))
+    assert make_kernel(reentrant) is first
 
 
 @dataclass(frozen=True)
