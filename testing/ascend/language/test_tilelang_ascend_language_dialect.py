@@ -56,10 +56,10 @@ def test_ascend_dialect_does_not_leak_into_common():
     # deliberately not part of the disjointness check above.
 
 
-@pytest.mark.parametrize("block_m, block_n, name", [(tirx.IntImm("int32", -1), 16, "block_m"), (16, 0, "block_n")])
-def test_tile_scheduler_rejects_nonpositive_block_sizes(block_m, block_n, name):
+@pytest.mark.parametrize("block_m, block_n, name", [(tirx.IntImm("int32", -1), 16, "block_m"), (16, 0, "block_n"), (1.5, 16, "block_m")])
+def test_tile_scheduler_rejects_invalid_block_sizes(block_m, block_n, name):
     with pytest.raises(ValueError, match=name):
-        T.AscendTileScheduler(block_m=block_m, block_n=block_n, num_cores=1, shape_m=16, shape_n=16, stateful=False)
+        T.AscendTileScheduler(block_m=block_m, block_n=block_n, num_cores=1, shape_m=16, shape_n=16)
 
 
 @pytest.mark.parametrize("leading", [(), (3,), (2, 3)])

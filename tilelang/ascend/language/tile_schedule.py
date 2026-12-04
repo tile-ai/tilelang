@@ -22,7 +22,7 @@ from __future__ import annotations
 
 from numbers import Integral
 
-from tvm import tirx
+from tvm import DataTypeCode, tirx
 
 import tilelang.ascend.language as T
 from tilelang.language.meta import inline, meta_class
@@ -92,11 +92,18 @@ class AscendBaseTileScheduler(BaseTileScheduler):
         stateful: bool = True,
         name: str | None = None,
     ):
-        super().__init__(stateful=stateful, name=name)
-        assert group_m in (4, 8), "group_m must be 4 or 8"
         for param, size in (("block_m", block_m), ("block_n", block_n)):
+            if isinstance(size, tirx.PrimExpr):
+                is_integer = size.dtype.lanes == 1 and size.dtype.type_code in (DataTypeCode.INT, DataTypeCode.UINT)
+            else:
+                is_integer = isinstance(size, Integral) and not isinstance(size, bool)
+            if not is_integer:
+                raise ValueError(f"{param} must be an integer, got {size}")
             if isinstance(size, (Integral, tirx.IntImm)) and int(size) <= 0:
                 raise ValueError(f"{param} must be positive, got {size}")
+
+        super().__init__(stateful=stateful, name=name)
+        assert group_m in (4, 8), "group_m must be 4 or 8"
 
         self._block_m = block_m
         self._block_n = block_n
