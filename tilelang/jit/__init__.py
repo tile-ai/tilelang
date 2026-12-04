@@ -58,45 +58,29 @@ class _CallFormCache:
     """Memoize lazy no-tensor kernel factories by raw Python call form."""
 
     entries: dict[_CallFormKey, Kernel] = field(default_factory=dict)
-    last_args: tuple[Any, ...] | None = None
-    last_kwargs: dict[str, Any] | None = None
-    last_kernel: Kernel | object = _CALL_FORM_CACHE_MISS
 
     def clear(self) -> None:
         self.entries.clear()
-        self.last_args = None
-        self.last_kwargs = None
-        self.last_kernel = _CALL_FORM_CACHE_MISS
 
     def __len__(self) -> int:
         return len(self.entries)
 
-    def _matches_last(self, args: tuple[Any, ...], kwargs: dict[str, Any]) -> bool:
-        if self.last_args is None or self.last_kwargs is None:
-            return False
-        return args == self.last_args and kwargs == self.last_kwargs
-
-    def _remember(self, call_form_key: _CallFormKey, kernel: Kernel) -> None:
-        args, kwargs_items = call_form_key
-        self.last_args = args
-        self.last_kwargs = dict(kwargs_items)
-        self.last_kernel = kernel
-
     def lookup(self, args: tuple[Any, ...], kwargs: dict[str, Any]) -> tuple[Kernel | object, _CallFormKey | None]:
-        # Validate even on a last-call hit: an unhashable value can compare equal
-        # to a previously cached hashable argument.
-        call_form_key = _make_jit_key((args, tuple(kwargs.items())))
-        if self._matches_last(args, kwargs):
-            return self.last_kernel, None
-
-        kernel = self.entries.get(call_form_key, _CALL_FORM_CACHE_MISS)
+        # Let dict.get() hash the call-form key once; on TypeError, validate
+        # hashability so unhashable arguments report the standard error while
+        # preserving TypeErrors raised by a hashable key's __eq__.
+        call_form_key = (args, tuple(kwargs.items())) if kwargs else (args, ())
+        try:
+            kernel = self.entries.get(call_form_key, _CALL_FORM_CACHE_MISS)
+        except TypeError:
+            _make_jit_key(call_form_key)
+            raise
         if kernel is not _CALL_FORM_CACHE_MISS:
-            self._remember(call_form_key, kernel)
-        return kernel, call_form_key
+            return kernel, None
+        return _CALL_FORM_CACHE_MISS, call_form_key
 
     def store(self, call_form_key: _CallFormKey, kernel: Kernel) -> None:
         self.entries[call_form_key] = kernel
-        self._remember(call_form_key, kernel)
 
 
 def _merge_func_compile_args(
