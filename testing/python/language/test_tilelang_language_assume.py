@@ -109,26 +109,53 @@ def test_assume_on_alloc_var():
 
 
 @tilelang.testing.requires_cuda
-def test_host_evaluable_assume_is_checked_at_runtime():
+@pytest.mark.parametrize("trailing", [False, True])
+def test_host_evaluable_assume_is_checked_at_runtime(trailing):
     @tilelang.jit
-    def kernel_with_runtime_check():
+    def kernel_with_runtime_check(trailing):
         N = T.dynamic("N")
 
         @T.prim_func
         def main(A: T.Tensor((N,), T.float32)):
             with T.Kernel(1, threads=32):
-                T.assume(N % 4 == 0)
+                if not trailing:
+                    T.assume(N % 4 == 0)
                 tx = T.get_thread_binding()
                 if tx < N:
                     A[tx] = 1.0
+                if trailing:
+                    # Ends the statement sequence (issue #5120).
+                    T.assume(N % 4 == 0)
 
         return main
 
-    jit_kernel = kernel_with_runtime_check()
+    jit_kernel = kernel_with_runtime_check(trailing)
     jit_kernel(torch.empty(4, device="cuda"))
 
     with pytest.raises(RuntimeError, match="Assume: N % 4 == 0"):
         jit_kernel(torch.empty(2, device="cuda"))
+
+
+def test_trailing_assumes_lower_and_run():
+    # Assumes at the end of a statement sequence have no statements to wrap
+    # (https://github.com/tile-ai/tilelang/issues/5120). The C target needs no
+    # GPU; the CUDA runtime check is covered by the test above.
+    @tilelang.jit(target="c")
+    def kernel_with_trailing_assumes():
+        N = T.dynamic("N")
+
+        @T.prim_func
+        def main(A: T.Tensor((N,), T.float32)):
+            with T.Kernel(1) as bx:
+                A[bx] = 1.0
+                T.assume(N > 0)
+                T.assume(N % 4 == 0)
+
+        return main
+
+    A = torch.zeros(4)
+    kernel_with_trailing_assumes()(A)
+    assert A[0] == 1.0
 
 
 if __name__ == "__main__":

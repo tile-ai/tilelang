@@ -185,13 +185,25 @@ private:
         groups.back().stmts.push_back(stmt);
       }
     }
+    // Runtime checks of assumes that end the sequence (see below).
+    std::vector<std::pair<PrimExpr, StringImm>> trailing_checks;
     for (size_t i = groups.size(); i--;) {
       auto &g = groups[i];
       if (g.e) {
-        Stmt body = g.stmts.size() == 1 ? g.stmts[0] : SeqStmt(g.stmts);
         std::stringstream ss;
         ss << "Assume: " << *(g.e);
         StringImm message(ss.str());
+        if (g.stmts.empty()) {
+          // A T.assume(...) at the end of the sequence has no statements to
+          // scope, so it gives the optimizer no fact. Its runtime check still
+          // applies, but a marker on a no-op body would be removed by
+          // RemoveNoOp before SplitHostDevice and MakePackedAPI lift it to the
+          // kernel entry. Its position inside this sequence does not change
+          // where the check runs, so mark the whole sequence instead.
+          trailing_checks.emplace_back(*g.e, message);
+          continue;
+        }
+        Stmt body = g.stmts.size() == 1 ? g.stmts[0] : SeqStmt(g.stmts);
         body = AttrStmt(*g.e, tirx::attr::tilelang_assume, message,
                         std::move(body));
         body = AttrStmt(*g.e, tl::attr::kAssumeRequiresRuntimeCheck, message,
@@ -201,8 +213,14 @@ private:
         ICHECK(i == 0) << "only the first group can have no assume";
       }
     }
-    return groups[0].stmts.size() == 1 ? groups[0].stmts[0]
-                                       : SeqStmt(groups[0].stmts);
+    Stmt result = groups[0].stmts.empty()       ? Evaluate(0)
+                  : groups[0].stmts.size() == 1 ? groups[0].stmts[0]
+                                                : SeqStmt(groups[0].stmts);
+    for (auto &[cond, message] : trailing_checks) {
+      result = AttrStmt(cond, tl::attr::kAssumeRequiresRuntimeCheck, message,
+                        std::move(result));
+    }
+    return result;
     // return SeqStmt(groups[0].stmts);
   }
 
