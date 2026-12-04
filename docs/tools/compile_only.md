@@ -49,7 +49,7 @@ python -I -m tilelang.tools.compile_only --output_file out.c example.py
 
 ```c
 // tilelang target: {"kind":"c","tag":"","keys":["cpu"],"host":{"kind":"c","tag":"","keys":["cpu"]}}
-#include <tl_templates/cpp/common.h>
+#include <tl_templates/cpu/common.h>
 
 #ifdef __cplusplus
 extern "C"
