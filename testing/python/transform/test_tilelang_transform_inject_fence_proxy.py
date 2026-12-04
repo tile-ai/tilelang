@@ -9,14 +9,14 @@ from tvm import tirx
 auto_target = tvm.target.Target(determine_target("auto"))
 
 
-def _check(original, transformed):
+def _check(original, transformed, target=auto_target):
     func = original
     mod = tvm.IRModule.from_expr(func.with_attr("global_symbol", "main"))
-    mod = tvm.tirx.transform.BindTarget(auto_target)(mod)
+    mod = tvm.tirx.transform.BindTarget(target)(mod)
     mod = tl.cuda.transform.InjectFenceProxy()(mod)
     mod = tl.transform.LowerOpaqueBlock()(mod)
     transformed = tvm.IRModule.from_expr(transformed.with_attr("global_symbol", "main"))
-    transformed = tvm.tirx.transform.BindTarget(auto_target)(transformed)
+    transformed = tvm.tirx.transform.BindTarget(target)(transformed)
     transformed = tl.transform.LowerOpaqueBlock()(transformed)
 
     tvm.ir.assert_structural_equal(mod["main"], transformed["main"], True)
@@ -1434,6 +1434,146 @@ def test_shared_load_does_not_trigger_fence_proxy():
             )
 
     _check(before, after)
+
+
+def test_cp_async_wait_before_wgmma_in_pipeline_drain_injects_fence_proxy():
+    """The copies retired by the drain's wait need a fence before the last WGMMA.
+
+    The main loop waits with N=1, so its fence runs while the newest cp.async
+    group may still be writing. See https://github.com/tile-ai/tilelang/issues/4639.
+    """
+
+    @T.prim_func
+    def before():
+        with T.Kernel(1):
+            A_shared = T.decl_buffer((2048,), T.uint8, scope="shared.dyn")
+            A_global = T.decl_buffer((4096,), T.uint8, scope="global")
+            desc_a = T.decl_buffer((1,), T.uint64, scope="local.descriptor.wgmma")
+            desc_b = T.decl_buffer((1,), T.uint64, scope="local.descriptor.wgmma")
+            C_local = T.decl_buffer((32,), T.float16, scope="local")
+            T.ptx_cp_async(
+                T.tvm_access_ptr(T.type_annotation(T.uint8), A_shared.data, 0, 16, 2),
+                T.tvm_access_ptr(T.type_annotation(T.uint8), A_global.data, 0, 16, 1),
+                16,
+            )
+            T.ptx_commit_group()
+            for k in range(2):
+                T.ptx_cp_async(
+                    T.tvm_access_ptr(T.type_annotation(T.uint8), A_shared.data, (k + 1) % 2 * 1024, 16, 2),
+                    T.tvm_access_ptr(T.type_annotation(T.uint8), A_global.data, (k + 1) * 1024, 16, 1),
+                    16,
+                )
+                T.ptx_commit_group()
+                T.ptx_wait_group(1)
+                T.tvm_storage_sync("shared")
+                T.warpgroup_arrive()
+                T.ptx_wgmma_ss(
+                    T.float16,
+                    "m64n64k16",
+                    T.bool(True),
+                    T.bool(True),
+                    "fp16",
+                    "fp16",
+                    "fp16",
+                    desc_a.data,
+                    T.int32(0),
+                    desc_b.data,
+                    T.int32(0),
+                    C_local.data,
+                    T.int32(0),
+                    T.bool(True),
+                    1,
+                    1,
+                )
+            T.ptx_wait_group(0)
+            T.tvm_storage_sync("shared")
+            T.warpgroup_arrive()
+            T.ptx_wgmma_ss(
+                T.float16,
+                "m64n64k16",
+                T.bool(True),
+                T.bool(True),
+                "fp16",
+                "fp16",
+                "fp16",
+                desc_a.data,
+                T.int32(0),
+                desc_b.data,
+                T.int32(0),
+                C_local.data,
+                T.int32(0),
+                T.bool(True),
+                1,
+                1,
+            )
+
+    @T.prim_func
+    def after():
+        with T.Kernel(1):
+            A_shared = T.decl_buffer((2048,), T.uint8, scope="shared.dyn")
+            A_global = T.decl_buffer((4096,), T.uint8, scope="global")
+            desc_a = T.decl_buffer((1,), T.uint64, scope="local.descriptor.wgmma")
+            desc_b = T.decl_buffer((1,), T.uint64, scope="local.descriptor.wgmma")
+            C_local = T.decl_buffer((32,), T.float16, scope="local")
+            T.ptx_cp_async(
+                T.tvm_access_ptr(T.type_annotation(T.uint8), A_shared.data, 0, 16, 2),
+                T.tvm_access_ptr(T.type_annotation(T.uint8), A_global.data, 0, 16, 1),
+                16,
+            )
+            T.ptx_commit_group()
+            for k in range(2):
+                T.ptx_cp_async(
+                    T.tvm_access_ptr(T.type_annotation(T.uint8), A_shared.data, (k + 1) % 2 * 1024, 16, 2),
+                    T.tvm_access_ptr(T.type_annotation(T.uint8), A_global.data, (k + 1) * 1024, 16, 1),
+                    16,
+                )
+                T.ptx_commit_group()
+                T.ptx_wait_group(1)
+                T.tvm_storage_sync("shared")
+                T.warpgroup_arrive()
+                T.fence_proxy_async()
+                T.ptx_wgmma_ss(
+                    T.float16,
+                    "m64n64k16",
+                    T.bool(True),
+                    T.bool(True),
+                    "fp16",
+                    "fp16",
+                    "fp16",
+                    desc_a.data,
+                    T.int32(0),
+                    desc_b.data,
+                    T.int32(0),
+                    C_local.data,
+                    T.int32(0),
+                    T.bool(True),
+                    1,
+                    1,
+                )
+            T.ptx_wait_group(0)
+            T.tvm_storage_sync("shared")
+            T.warpgroup_arrive()
+            T.fence_proxy_async()
+            T.ptx_wgmma_ss(
+                T.float16,
+                "m64n64k16",
+                T.bool(True),
+                T.bool(True),
+                "fp16",
+                "fp16",
+                "fp16",
+                desc_a.data,
+                T.int32(0),
+                desc_b.data,
+                T.int32(0),
+                C_local.data,
+                T.int32(0),
+                T.bool(True),
+                1,
+                1,
+            )
+
+    _check(before, after, target=tvm.target.Target({"kind": "cuda", "arch": "sm_90a"}))
 
 
 if __name__ == "__main__":

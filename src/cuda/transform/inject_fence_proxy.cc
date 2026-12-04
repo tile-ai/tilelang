@@ -219,6 +219,14 @@ ProxyEvent ClassifyCallProxyEvent(const CallNode *call) {
   if (IsAsyncIntrinsic(call)) {
     return ProxyEvent::kAsync;
   }
+  // Non-bulk cp.async writes shared memory through the generic proxy, but the
+  // writes of a group are only guaranteed to be complete once a wait retires
+  // that group. A fence issued between the copy and its wait (for example in
+  // a pipelined main loop that waits with N > 0) does not cover those writes,
+  // so treat the wait itself as generic-proxy activity.
+  if (call && call->op.same_as(builtin::ptx_wait_group())) {
+    return ProxyEvent::kGeneric;
+  }
   if (CallMayWriteSharedMemory(call)) {
     return ProxyEvent::kGeneric;
   }
