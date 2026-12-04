@@ -887,6 +887,13 @@ struct TileLangThreadSyncPlanner : public ConstrVisitor {
     LOG(FATAL) << "Thread variable " << tag << " not found";
     return IterVar();
   }
+  /*! \brief Return whether \p loop may execute zero iterations. */
+  bool LoopMayRunZeroTimes(const ForNode *loop) {
+    arith::Analyzer analyzer;
+    GetConstrSet().Populate(analyzer);
+    return !analyzer.CanProve(loop->extent > 0);
+  }
+
   /*!
    * \brief Try to prove that every thread reaches the same verdict on
    *        \p condition, using the live constraint set as premises.
@@ -1088,6 +1095,17 @@ struct TileLangThreadSyncPlanner : public ConstrVisitor {
     s.stmt = op;
     s.access = Summarize(std::move(scope_.back()), op);
     scope_.pop_back();
+    if (!s.access.empty() && LoopMayRunZeroTimes(op)) {
+      // The syncs in the body only order the enclosing sequence when the body
+      // runs. Keep the body's exposed accesses but drop its syncs, so a write
+      // before the loop is still ordered against a read after it. For example,
+      // a software-pipelined loop whose steady state runs zero times leaves
+      // the prologue's shared-memory writes unsynchronized with the epilogue.
+      s.access.erase(
+          std::remove_if(s.access.begin(), s.access.end(),
+                         [](const AccessEntry &e) { return e.type == kSync; }),
+          s.access.end());
+    }
     if (!s.access.empty()) {
       // relax the touched set to contain all ranges in the loop.
       std::unordered_map<const VarNode *, arith::IntSet> relax_map;
