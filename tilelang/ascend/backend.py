@@ -84,7 +84,10 @@ BACKEND = register_backend(
         execution_backends=execution_backend.ASCEND_EXECUTION_BACKENDS,
         toolchain_stamp=bisheng.toolchain_stamp,
         host_codegens=STANDARD_HOST_CODEGENS,
-        callbacks={"tilelang_callback_ascend_compile": tilelang_callback_ascend_compile},
+        callbacks={
+            "tilelang_callback_ascend_compile": tilelang_callback_ascend_compile,
+            "tilelang_callback_ascend_cann_version": bisheng.get_active_cann_version,
+        },
     )
 )
 
