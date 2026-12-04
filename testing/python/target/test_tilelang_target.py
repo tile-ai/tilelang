@@ -110,6 +110,24 @@ def test_auto_target_detector_falls_through_none_result():
         target_registry._TARGET_DETECTORS.update(old_detectors)
 
 
+def test_auto_target_picks_cuda_for_cuda_torch_with_rocm_installed(monkeypatch):
+    import torch
+    from tilelang.cuda import target as cuda_target
+    from tilelang.rocm import target as rocm_target
+
+    monkeypatch.setattr(torch.version, "hip", None)
+    monkeypatch.setattr(torch.version, "cuda", "12.9")
+    monkeypatch.setattr(torch.cuda, "is_available", lambda: True)
+    monkeypatch.setattr(rocm_target, "check_hip_availability", lambda: True)
+    monkeypatch.setattr(rocm_target, "_detect_rocm_arch", lambda: None)
+    monkeypatch.setattr(cuda_target, "check_cuda_availability", lambda: True)
+    monkeypatch.setattr(cuda_target, "_detect_torch_cuda_arch", lambda: "sm_89")
+
+    target = auto_detect_target()
+
+    assert Target(target).kind.name == "cuda"
+
+
 def test_backend_module_resolves_execution_policy():
     backend = get_backend("cpu")
     c_target = Target("c")
