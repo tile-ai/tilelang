@@ -96,7 +96,20 @@ def check_hip_availability() -> bool:
         return False
 
 
+def _torch_is_cuda_build() -> bool:
+    try:
+        import torch
+    except ImportError:
+        return False
+    return torch.version.hip is None and torch.version.cuda is not None
+
+
 def _detect_rocm_target() -> Target | str | None:
+    # A ROCm install alone does not make this a HIP host. With a CUDA build of
+    # torch, kernels must target CUDA, and calling the HIP runtime from that
+    # process crashes. This mirrors _detect_cuda_target, which skips HIP builds.
+    if _torch_is_cuda_build():
+        return None
     if not check_hip_availability():
         return None
 
