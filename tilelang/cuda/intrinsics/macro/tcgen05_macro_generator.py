@@ -1197,6 +1197,8 @@ class TensorCoreIntrinEmitter(MMAIntrinEmitter):
             scale_out = T.Select(ki != 0, 1, T.Select(clear_accum, 0, 1))
             # Packed A scales occupy four TMEM columns per 128 rows.
             sfa_offset = inst_m_idx * atom_m_per_cta // 128 * 4
+            # Packed B scales occupy one TMEM column per 32 logical columns.
+            sfb_offset = inst_n_idx * atom_n // 32
             T.ptx_tcgen05_mma_blockscaled_ss(
                 a_dtype_abbrv,
                 desc_a.data,
@@ -1210,7 +1212,7 @@ class TensorCoreIntrinEmitter(MMAIntrinEmitter):
                 sfa_data,
                 sfa_offset,
                 sfb_data,
-                0,
+                sfb_offset,
                 0,
                 0,
                 meta.enable_2cta,
