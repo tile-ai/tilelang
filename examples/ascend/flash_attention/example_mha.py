@@ -10,7 +10,7 @@ import tilelang.ascend.language as T
 
 from tilelang.profiler import do_bench
 
-from core import FwdTiling, flash_attention_fwd
+from core_mha import FwdTiling, flash_attention_fwd
 
 
 def mha(D_val=128, SEQ_LEN=4096):
@@ -23,7 +23,6 @@ def mha(D_val=128, SEQ_LEN=4096):
         head_dim=D_val,
         out_dtype="float32",
         tiling=FwdTiling(num_stages=2),
-        transpose_scores=True,
     )
 
 
@@ -80,7 +79,7 @@ def _merge_partials(q_len, kv_len, cores):
     return merge
 
 
-def compile_mha(q_len=None, kv_len=None, *, num_blocks=None):
+def compile_mha(q_len=None, kv_len=None, *, num_blocks=None, num_stages=2):
     """Build a launcher with a direct path and a balanced split-KV path."""
     from functools import lru_cache
     import torch
@@ -96,8 +95,7 @@ def compile_mha(q_len=None, kv_len=None, *, num_blocks=None):
             kv_dim,
             out_dtype="float32",
             num_blocks=cores,
-            tiling=FwdTiling(num_stages=2),
-            transpose_scores=True,
+            tiling=FwdTiling(num_stages=num_stages),
             split_kv=split,
         )
         forward = tilelang.compile(program, out_idx=None if split else -1, pass_configs=pass_configs)
