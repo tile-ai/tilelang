@@ -20,6 +20,10 @@ regions and L1/L0 extents in bounds.
 
 from __future__ import annotations
 
+from numbers import Integral
+
+from tvm import tirx
+
 import tilelang.ascend.language as T
 from tilelang.language.meta import inline, meta_class
 from tilelang.language.tile_schedule import BaseTileScheduler
@@ -90,6 +94,9 @@ class AscendBaseTileScheduler(BaseTileScheduler):
     ):
         super().__init__(stateful=stateful, name=name)
         assert group_m in (4, 8), "group_m must be 4 or 8"
+        for param, size in (("block_m", block_m), ("block_n", block_n)):
+            if isinstance(size, (Integral, tirx.IntImm)) and int(size) <= 0:
+                raise ValueError(f"{param} must be positive, got {size}")
 
         self._block_m = block_m
         self._block_n = block_n
