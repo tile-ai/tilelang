@@ -98,6 +98,7 @@ jobs:
     name: Build Linux ${{ matrix.arch }} wheel
     needs: [lint]
     if: |
+      github.repository_owner == 'tile-ai' &&
       needs.lint.outputs.run_tests == 'true' &&
       (github.event_name != 'pull_request' || !github.event.pull_request.draft)
     strategy:
@@ -117,6 +118,7 @@ jobs:
       - name: Setup ccache
         uses: hendrikmuhs/ccache-action@v1
         with:
+          save: false
           max-size: "2GB"
           append-timestamp: false
           key: wheel-${{ runner.os }}-${{ runner.arch }}-3.10-${{ github.sha }}
