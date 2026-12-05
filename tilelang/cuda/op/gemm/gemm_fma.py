@@ -116,6 +116,7 @@ class GemmFMA(GemmBase):
         b_dtype = self.b_dtype
         accum_dtype = self.accum_dtype
         thread_nums = thread_bounds.extent
+        thread_var = thread_var - thread_bounds.min
 
         if stage_A and stage_B:
 
