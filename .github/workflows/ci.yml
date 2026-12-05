@@ -57,6 +57,159 @@ jobs:
           fetch-depth: 0
           submodules: recursive
 
+      - name: Filter backend test paths
+        id: paths
+        if: github.event_name == 'pull_request' && !contains(github.event.pull_request.labels.*.name, 'ci:run-all')
+        uses: dorny/paths-filter@v4
+        continue-on-error: true
+        with:
+          predicate-quantifier: some-with-excludes
+          filters: |
+            run-tests: &default
+              - '**'
+              - '!**/*.md'
+              - '!**/*.rst'
+              - '!docs/**'
+              - '!images/**'
+              - '!.agents/**'
+              - '!.github/ISSUE_TEMPLATE/**'
+              - '!.github/PULL_REQUEST_TEMPLATE.md'
+              - '!.github/dependabot.yml'
+              - '!.github/scripts/**'
+              - '!.github/workflows/dist.yml'
+              - '!.github/workflows/pr-regression-test-bot.yml'
+              - '!.github/workflows/pr-reminder-bot.yml'
+              - '!.github/workflows/publish-docs.yml'
+              - '!LICENSE'
+              - '!THIRDPARTYNOTICES.txt'
+            run-cuda:
+              - *default
+              - '!examples/ascend/**'
+              - '!examples/amd/example_*.py'
+              - '!testing/ascend/**'
+              - '!testing/python/amd/**'
+              - '!testing/python/metal/**'
+              - '!src/tl_templates/ascend/**'
+              - '!src/tl_templates/hip/**'
+              - '!requirements-test-cutedsl.txt'
+              - '!requirements-test-rocm.txt'
+              - '!requirements-test-metal.txt'
+            run-cutedsl:
+              - *default
+              - '!examples/ascend/**'
+              - '!examples/amd/example_*.py'
+              - '!testing/ascend/**'
+              - '!testing/python/amd/**'
+              - '!testing/python/metal/**'
+              - '!src/tl_templates/ascend/**'
+              - '!src/tl_templates/cuda/**'
+              - '!src/tl_templates/hip/**'
+              # requirements-test-cutedsl.txt includes requirements-test-cuda.txt,
+              # so keep requirements-test-cuda.txt enabled for CuTeDSL.
+              - '!requirements-test-rocm.txt'
+              - '!requirements-test-metal.txt'
+            run-rocm:
+              - *default
+              - '!examples/!(amd|common|conftest.py|deepseek_v32|grouped_gemm|pytest.ini|seer_attention|topk)/**'
+              - '!testing/ascend/**'
+              - '!testing/python/cuda/**'
+              - '!testing/python/metal/**'
+              - '!src/tl_templates/ascend/**'
+              - '!src/tl_templates/cuda/**'
+              - '!requirements-test-cuda.txt'
+              - '!requirements-test-cutedsl.txt'
+              - '!requirements-test-metal.txt'
+            run-metal:
+              - *default
+              - '!examples/**'
+              - '!testing/ascend/**'
+              - '!testing/python/amd/**'
+              - '!testing/python/cuda/**'
+              - '!src/tl_templates/ascend/**'
+              - '!src/tl_templates/cuda/**'
+              - '!src/tl_templates/hip/**'
+              - '!requirements-test-cuda.txt'
+              - '!requirements-test-cutedsl.txt'
+              - '!requirements-test-rocm.txt'
+            run-ascend:
+              - *default
+              - '!examples/!(ascend|conftest.py|pytest.ini)/**'
+              - '!testing/python/**'
+              - '!src/tl_templates/cuda/**'
+              - '!src/tl_templates/hip/**'
+              - '!requirements-test-cuda.txt'
+              - '!requirements-test-cutedsl.txt'
+              - '!requirements-test-rocm.txt'
+              - '!requirements-test-metal.txt'
+
+      - name: Build test runner matrix
+        id: changes
+        env:
+          PATHS_OUTCOME: ${{ steps.paths.outcome }}
+          RAW_RUN_TESTS: ${{ steps.paths.outputs.run-tests }}
+          RAW_RUN_CUDA: ${{ steps.paths.outputs.run-cuda }}
+          RAW_RUN_CUTEDSL: ${{ steps.paths.outputs.run-cutedsl }}
+          RAW_RUN_ROCM: ${{ steps.paths.outputs.run-rocm }}
+          RAW_RUN_METAL: ${{ steps.paths.outputs.run-metal }}
+          RAW_RUN_ASCEND: ${{ steps.paths.outputs.run-ascend }}
+        run: |
+          # Fail open when paths-filter is skipped (workflow_dispatch, ci:run-all) or errors.
+          resolve_flag() {
+            if [[ "${PATHS_OUTCOME}" == "success" && "$1" == "false" ]]; then
+              echo "false"
+            else
+              echo "true"
+            fi
+          }
+
+          RUN_TESTS="$(resolve_flag "${RAW_RUN_TESTS}")"
+          RUN_CUDA="$(resolve_flag "${RAW_RUN_CUDA}")"
+          RUN_CUTEDSL="$(resolve_flag "${RAW_RUN_CUTEDSL}")"
+          RUN_ROCM="$(resolve_flag "${RAW_RUN_ROCM}")"
+          RUN_METAL="$(resolve_flag "${RAW_RUN_METAL}")"
+          RUN_ASCEND="$(resolve_flag "${RAW_RUN_ASCEND}")"
+
+          # Toolkit format:
+          # - CUDA: CUDA-auto or [Nightly-]CUDA-<major>.<minor>[.<patch>]
+          # - ROCm: [Nightly-]ROCm-<major>.<minor>[.<patch>]
+          # - Metal: Metal or Nightly-Metal
+          TESTS_MATRIX="$(jq -cn \
+            --arg cuda "${RUN_CUDA}" \
+            --arg rocm "${RUN_ROCM}" \
+            --arg metal "${RUN_METAL}" \
+            '[
+              (if $cuda == "true" then {"tags":["self-hosted","nvidia"],"name":"self-hosted-nvidia","toolkit":"CUDA-auto"} else empty end),
+              (if $rocm == "true" then {"tags":["self-hosted","amd","gfx942"],"name":"self-hosted-amd-gfx942","toolkit":"ROCm-7.2"} else empty end),
+              (if $metal == "true" then {"tags":["macos-latest"],"name":"macos-latest","toolkit":"Metal"} else empty end)
+            ]')"
+          RUN_TESTS_MATRIX=false
+          if [[ "${TESTS_MATRIX}" != "[]" ]]; then
+            RUN_TESTS_MATRIX=true
+          fi
+
+          {
+            echo "run_tests=${RUN_TESTS}"
+            echo "run_cuda=${RUN_CUDA}"
+            echo "run_cutedsl=${RUN_CUTEDSL}"
+            echo "run_rocm=${RUN_ROCM}"
+            echo "run_metal=${RUN_METAL}"
+            echo "run_ascend=${RUN_ASCEND}"
+            echo "run_tests_matrix=${RUN_TESTS_MATRIX}"
+            echo "tests_matrix=${TESTS_MATRIX}"
+          } >> "${GITHUB_OUTPUT}"
+
+          {
+            echo "### CI Backend Job Selection"
+            echo ""
+            echo "| Backend | Enabled |"
+            echo "| --- | --- |"
+            echo "| \`cuda\` | ${RUN_CUDA} |"
+            echo "| \`cutedsl\` | ${RUN_CUTEDSL} |"
+            echo "| \`rocm\` | ${RUN_ROCM} |"
+            echo "| \`metal\` | ${RUN_METAL} |"
+            echo "| \`ascend\` | ${RUN_ASCEND} |"
+          } >> "${GITHUB_STEP_SUMMARY}"
+
       - name: Setup Python 3.10
         id: setup-pylowest
         uses: actions/setup-python@v7
@@ -68,34 +221,6 @@ jobs:
             pyproject.toml
             requirements*.txt
             .pre-commit-config.yaml
-
-      - name: Select CI jobs
-        id: changes
-        env:
-          PYTHONDONTWRITEBYTECODE: "1"
-          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
-          PR_NUMBER: ${{ github.event.pull_request.number }}
-          BASE_SHA: ${{ github.event.pull_request.base.sha }}
-          HEAD_SHA: ${{ github.event.pull_request.head.sha }}
-          PR_LABELS: ${{ toJSON(github.event.pull_request.labels.*.name) }}
-          # Toolkit format:
-          # - CUDA: CUDA-auto or [Nightly-]CUDA-<major>.<minor>[.<patch>]
-          # - ROCm: [Nightly-]ROCm-<major>.<minor>[.<patch>]
-          # - Metal: Metal or Nightly-Metal
-          TESTS_RUNNERS_JSON: |
-            [
-              {"backend": "cuda", "tags": ["self-hosted", "nvidia"], "name": "self-hosted-nvidia", "toolkit": "CUDA-auto"},
-              {"backend": "rocm", "tags": ["self-hosted", "amd", "gfx942"], "name": "self-hosted-amd-gfx942", "toolkit": "ROCm-7.2"},
-              {"backend": "metal", "tags": ["macos-latest"], "name": "macos-latest", "toolkit": "Metal"}
-            ]
-        run: |
-          "${{ steps.setup-pylowest.outputs.python-path }}" maint/scripts/ci_select_jobs.py
-
-      - name: Verify CI job selection rules
-        env:
-          PYTHONDONTWRITEBYTECODE: "1"
-        run: |
-          "${{ steps.setup-pylowest.outputs.python-path }}" -m unittest discover -s maint/scripts -p "test_ci_select_jobs.py" -v
 
       - name: Check AST with Python 3.10
         run: |
