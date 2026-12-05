@@ -37,15 +37,9 @@ public:
   static PrimFunc Substitute(PrimFunc f) {
     auto injector = AssumeInjector(f);
     f.CopyOnWrite()->body = injector(f->body);
-    if (!injector.unattached_checks_.empty()) {
-      Stmt checks = Evaluate(0);
-      for (auto it = injector.unattached_checks_.rbegin();
-           it != injector.unattached_checks_.rend(); ++it) {
-        checks = AttrStmt(it->first, tl::attr::kAssumeRequiresRuntimeCheck,
-                          it->second, std::move(checks));
-      }
-      f = WithAttr(std::move(f), tl::attr::kUnattachedAssumeRuntimeChecks,
-                   checks);
+    if (!injector.entry_checks_.empty()) {
+      f = WithAttr(std::move(f), tl::attr::kAssumeEntryRuntimeChecks,
+                   ffi::Array<ffi::Array<PrimExpr>>(injector.entry_checks_));
     }
     return f;
   }
@@ -170,56 +164,6 @@ private:
     return SeqStmt({DeclBuffer(op->buffer, op->span), c.build(Evaluate(0))});
   }
 
-  // Loops and branches: an assume inside them is not checked at the kernel
-  // entry (SplitHostDevice and MakePackedAPI only lift unconditional checks).
-  Stmt VisitStmt_(const ForNode *op) final {
-    ++conditional_depth_;
-    Stmt stmt = Base::VisitStmt_(op);
-    --conditional_depth_;
-    return stmt;
-  }
-  Stmt VisitStmt_(const WhileNode *op) final {
-    ++conditional_depth_;
-    Stmt stmt = Base::VisitStmt_(op);
-    --conditional_depth_;
-    return stmt;
-  }
-  Stmt VisitStmt_(const IfThenElseNode *op) final {
-    ++conditional_depth_;
-    Stmt stmt = Base::VisitStmt_(op);
-    --conditional_depth_;
-    return stmt;
-  }
-
-  // True if `cond` only uses function parameters and buffer shape/stride
-  // variables, so it can be checked at the packed-function entry.
-  bool UsesOnlyFunctionLevelVars(const PrimExpr &cond) const {
-    std::unordered_set<const VarNode *> defined;
-    for (const Var &v : f->params) {
-      defined.insert(v.get());
-    }
-    auto add = [&](const PrimExpr &e) {
-      if (const auto *v = e.as<VarNode>()) {
-        defined.insert(v);
-      }
-    };
-    for (const auto &kv : f->buffer_map) {
-      for (const PrimExpr &e : kv.second->shape) {
-        add(e);
-      }
-      for (const PrimExpr &e : kv.second->strides) {
-        add(e);
-      }
-    }
-    bool ok = true;
-    PostOrderVisit(cond, [&](const ffi::ObjectRef &node) {
-      if (const auto *v = node.as<VarNode>()) {
-        ok = ok && defined.count(v);
-      }
-    });
-    return ok;
-  }
-
   Stmt VisitStmt_(const SeqStmtNode *op) final {
     struct AssumeGroup {
       std::optional<PrimExpr> e;
@@ -275,15 +219,17 @@ private:
       }
     }
     if (groups[0].stmts.empty()) {
-      // The whole sequence is T.assume calls: there is no statement to mark,
-      // and a marker on Evaluate(0) would be dropped by RemoveNoOp. Record
-      // the checks on the function instead (see Substitute). A check inside
-      // a loop or branch, or one that uses a variable bound inside the
-      // kernel, would not be lifted to the kernel entry anyway.
+      // Every statement of the sequence is a T.assume(...), so there is no
+      // statement to mark: a marker on Evaluate(0) would be removed by
+      // RemoveNoOp, and the checks would be lost. Keep the checks on the
+      // PrimFunc instead; MakePackedAPI adds them at the kernel entry, which
+      // is also where it puts the checks of marked statements. Only do this
+      // where the markers would have been lifted: outside conditional scopes,
+      // and for conditions the host can evaluate at entry.
       for (auto it = trailing_checks.rbegin(); it != trailing_checks.rend();
            ++it) {
-        if (conditional_depth_ == 0 && UsesOnlyFunctionLevelVars(it->first)) {
-          unattached_checks_.push_back(*it);
+        if (conditional_scope_depth_ == 0 && IsEntryEvaluable(it->first)) {
+          entry_checks_.push_back({it->first, it->second});
         }
       }
       return Evaluate(0);
@@ -296,6 +242,72 @@ private:
     }
     return result;
     // return SeqStmt(groups[0].stmts);
+  }
+
+  Stmt VisitStmt_(const IfThenElseNode *op) final {
+    ++conditional_scope_depth_;
+    Stmt result = Base::VisitStmt_(op);
+    --conditional_scope_depth_;
+    return result;
+  }
+
+  Stmt VisitStmt_(const ForNode *op) final {
+    // T.Kernel binds threads with thread-binding loops at this stage; they
+    // become launch attributes later and do not make a scope conditional.
+    if (op->kind == ForKind::kThreadBinding) {
+      return Base::VisitStmt_(op);
+    }
+    ++conditional_scope_depth_;
+    Stmt result = Base::VisitStmt_(op);
+    --conditional_scope_depth_;
+    return result;
+  }
+
+  Stmt VisitStmt_(const WhileNode *op) final {
+    ++conditional_scope_depth_;
+    Stmt result = Base::VisitStmt_(op);
+    --conditional_scope_depth_;
+    return result;
+  }
+
+  // Whether `cond` only reads values bound at the packed-function entry:
+  // scalar parameters and the shape, stride and offset variables of the
+  // parameter buffers. Thread/block indices, local bindings, buffer loads and
+  // calls are not available there.
+  bool IsEntryEvaluable(const PrimExpr &cond) const {
+    if (!cond->dtype.is_bool() || cond->dtype.lanes() != 1) {
+      return false;
+    }
+    std::unordered_set<const VarNode *> entry_vars;
+    auto add_vars = [&](const PrimExpr &e) {
+      PostOrderVisit(e, [&](const ffi::ObjectRef &node) {
+        if (const auto *v = node.as<VarNode>()) {
+          entry_vars.insert(v);
+        }
+      });
+    };
+    for (const Var &param : f->params) {
+      if (!param->dtype.is_handle()) {
+        entry_vars.insert(param.get());
+      }
+    }
+    for (const auto &kv : f->buffer_map) {
+      const Buffer &buf = kv.second;
+      for (const PrimExpr &e : buf->shape)
+        add_vars(e);
+      for (const PrimExpr &e : buf->strides)
+        add_vars(e);
+      add_vars(buf->elem_offset);
+    }
+    bool ok = true;
+    PostOrderVisit(cond, [&](const ffi::ObjectRef &node) {
+      if (const auto *v = node.as<VarNode>()) {
+        ok = ok && entry_vars.count(v);
+      } else if (node.as<BufferLoadNode>() || node.as<CallNode>()) {
+        ok = false;
+      }
+    });
+    return ok;
   }
 
   Stmt VisitStmt_(const SBlockNode *op) final {
@@ -325,8 +337,11 @@ private:
   }
 
   PrimFunc f;
-  int conditional_depth_{0};
-  std::vector<std::pair<PrimExpr, StringImm>> unattached_checks_;
+  // [condition, message] of runtime checks that have no statement to mark
+  // (see the SeqStmt visitor); stored on the PrimFunc as
+  // kAssumeEntryRuntimeChecks.
+  std::vector<ffi::Array<PrimExpr>> entry_checks_;
+  int conditional_scope_depth_{0};
 };
 
 using namespace tirx::transform;

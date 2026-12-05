@@ -4,6 +4,8 @@ import torch
 import tilelang
 import tilelang.language as T
 import tilelang.testing
+import tvm
+from tvm.target import Target
 
 
 def test_assume_remove_boundary_check():
@@ -179,6 +181,30 @@ def test_trailing_assumes_lower_and_run():
     A = torch.zeros(4)
     kernel_with_trailing_assumes()(A)
     assert A[0] == 1.0
+
+
+def test_assume_only_sequence_keeps_runtime_checks():
+    # A sequence made only of assumes has no statement to carry the runtime
+    # checks, and RemoveNoOp would drop markers on an empty body. The checks
+    # must still reach the host entry. Lowering without device compilation
+    # needs no GPU; the CUDA test above runs them.
+    N = T.dynamic("N")
+
+    @T.prim_func
+    def main(A: T.Tensor((N,), T.float32)):
+        with T.Kernel(1, threads=32):
+            T.assume(N > 0)
+            T.assume(N % 4 == 0)
+
+    # The recorded checks must keep the IR printable between passes.
+    mod = tilelang.transform.InjectAssumes()(tvm.IRModule({"main": main}))
+    assert "tl.assume_entry_runtime_checks" in mod.script()
+
+    target = Target({"kind": "cuda", "arch": "sm_80"})
+    artifact = tilelang.lower(main, target=target, enable_device_compile=False)
+    host = artifact.host_mod.script()
+    assert '"Assume: N > 0"' in host
+    assert '"Assume: N % 4 == 0"' in host
 
 
 if __name__ == "__main__":
