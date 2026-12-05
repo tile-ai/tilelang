@@ -1,6 +1,7 @@
 """Schedule units contracts."""
 
 import pytest
+import tvm_ffi
 import tilelang.ascend.transform as ascend_transform
 import tilelang.ascend.transform.z3_scheduler as z3_scheduler
 import tilelang.ascend.language as T
@@ -15,6 +16,67 @@ from testing.ascend.auto_schedule._task_utils import (
     _make_program,
     _materialize_schedule_units,
 )
+
+
+@pytest.mark.parametrize("arity", [2, 3, 4])
+@pytest.mark.parametrize("container", [list, tuple, tvm_ffi.Array])
+def test_scheduler_dependency_conversion_accepts_sequences(arity, container):
+    values = [0, 1, 2, 3][:arity]
+    assert z3_scheduler._convert_int_tuples([container(values)], arity) == [tuple(values)]
+
+
+@pytest.mark.parametrize("values", [None, []])
+def test_scheduler_dependency_conversion_accepts_empty(values):
+    assert z3_scheduler._convert_int_tuples(values, 3) == []
+
+
+@pytest.mark.parametrize(
+    "value, message",
+    [
+        ({"u": 0, "v": 1, "lat": 5}, "got dict"),
+        ({0: 0, 1: 1, 2: 5}, "got dict"),
+        ({0, 1, 5}, "got set"),
+        ("015", "got str"),
+        (b"015", "got bytes"),
+        (bytearray(b"015"), "got bytearray"),
+        (5, "got int"),
+        ((0, 1), "got 2"),
+        ((0, 1, 5, 7), "got 4"),
+    ],
+)
+def test_scheduler_dependency_conversion_rejects_invalid_records(value, message):
+    with pytest.raises(ValueError, match=f"Expected .*3 integers at entry 1, {message}"):
+        z3_scheduler._convert_int_tuples([(0, 1, 5), value], 3)
+
+
+@pytest.mark.parametrize("loop", [False, True], ids=["straight-line", "loop"])
+def test_scheduler_dependency_conversion_through_ffi(monkeypatch, loop):
+    calls = []
+
+    def solve(*args, **kwargs):
+        calls.append(args[4 if loop else 3])
+        return ([0, 5], [], 5) if loop else ([0, 5], [0, 1])
+
+    name = "z3_schedule_loop_python" if loop else "z3_schedule_python"
+    monkeypatch.setattr(z3_scheduler, name, solve)
+    schedule = tvm_ffi.get_global_func(f"tl.transform.{name}")
+
+    def invoke(dependencies):
+        if loop:
+            return schedule(2, [5, 1], [1, 1], [1, 2], dependencies, [], [], [], [], [])
+        return schedule([5, 1], [1, 1], [1, 2], dependencies, [])
+
+    invalid_dependency = {"u": 0, "v": 1, "lat": 5}
+    if loop:
+        invalid_dependency["distance"] = 0
+    with pytest.raises(ValueError, match="Expected a sequence of .* integers at entry 0"):
+        invoke([invalid_dependency])
+    assert calls == []
+
+    dependency = (0, 1, 0, 5) if loop else (0, 1, 5)
+    result = invoke(tvm_ffi.Array([tvm_ffi.Array(dependency)]))
+    assert calls == [[dependency]]
+    assert list(result[0] if loop else result) == [0, 5]
 
 
 def _make_guarded_program():
