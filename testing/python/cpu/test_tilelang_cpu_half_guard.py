@@ -53,21 +53,24 @@ def _compile(func, **kwargs):
         return tilelang.compile(func, out_idx=[1], target="c", target_host="c", execution_backend="cython", **kwargs)
 
 
-def _headers_reached_by_compiler(source: str) -> str:
+def _source(func) -> str:
+    with tvm.target.Target("c"):
+        return tilelang.lower(func, target="c").kernel_source
+
+
+def _run_compiler(source: str, *flags: str) -> subprocess.CompletedProcess:
     compiler = get_cplus_compiler()
     if compiler is None or TILELANG_TEMPLATE_PATH is None:
         pytest.skip("needs a C++ compiler and the tl_templates headers")
     with tempfile.TemporaryDirectory() as tmp:
         path = Path(tmp) / "kernel.cpp"
         path.write_text(source, encoding="utf-8")
-        result = subprocess.run(
-            [*shlex.split(compiler), "-std=c++17", "-E", "-H", f"-I{TILELANG_TEMPLATE_PATH}", str(path)],
+        return subprocess.run(
+            [*shlex.split(compiler), "-std=c++17", *flags, f"-I{TILELANG_TEMPLATE_PATH}", str(path)],
             capture_output=True,
             text=True,
             check=False,
         )
-    assert result.returncode == 0, result.stderr
-    return result.stderr
 
 
 @pytest.mark.skipif(sys.platform == "win32", reason="-H is a gcc/clang compiler option")
@@ -82,14 +85,22 @@ def _headers_reached_by_compiler(source: str) -> str:
     ],
 )
 def test_half_support_is_enabled_only_when_needed(kwargs, needs_half):
-    with tvm.target.Target("c"):
-        source = tilelang.lower(_kernel(**kwargs), target="c").kernel_source
+    source = _source(_kernel(**kwargs))
     define_at = source.find(HALF_DEFINE)
     assert (define_at != -1) == needs_half, source
     assert define_at < source.index(COMMON_HEADER), source
 
-    reached = _headers_reached_by_compiler(source)
-    assert (HALF_LIBRARY in reached) == needs_half, reached
+    # -H lists every header the preprocessor reaches, so it follows includes.
+    preprocessed = _run_compiler(source, "-E", "-H")
+    assert preprocessed.returncode == 0, preprocessed.stderr
+    assert (HALF_LIBRARY in preprocessed.stderr) == needs_half, preprocessed.stderr
+
+
+@pytest.mark.skipif(sys.platform == "win32", reason="-Wundef is a gcc/clang compiler option")
+def test_kernel_without_half_compiles_with_wundef_as_error():
+    # half.hpp itself is not -Wundef clean, so this covers the kernels that skip it.
+    result = _run_compiler(_source(_kernel()), "-fsyntax-only", "-Wundef", "-Werror")
+    assert result.returncode == 0, result.stderr
 
 
 @pytest.mark.parametrize("prelude", [f"{_HALF_HELPER}\n", '#include "ops.hpp"\n'], ids=["inline", "header"])

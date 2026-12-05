@@ -2,7 +2,7 @@
 
 // Guard half.hpp behind TL_ENABLE_FP16 to avoid its compile-time cost when
 // unused.
-#if TL_ENABLE_FP16
+#if defined(TL_ENABLE_FP16)
 #include "half.hpp"
 #endif
 #include <math.h>
@@ -10,7 +10,7 @@
 #include <stdint.h>
 #include <string.h>
 
-#if TL_ENABLE_FP16
+#if defined(TL_ENABLE_FP16)
 using half_float::half;
 #endif
 
@@ -80,7 +80,7 @@ template <typename T, int N> struct vec_type {
 
 TL_DEFINE_VEC(float)
 TL_DEFINE_VEC(double)
-#if TL_ENABLE_FP16
+#if defined(TL_ENABLE_FP16)
 TL_DEFINE_VEC(half)
 #endif
 TL_DEFINE_VEC(int8_t)
