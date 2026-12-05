@@ -172,7 +172,7 @@ def MaterializeWSSchedule():
 
 
 def PersistThreadblock():
-    """PersistThreadblock"""
+    """Compatibility alias for ``tilelang.transform.AnnotateCooperativeLaunch``."""
     return _ffi_api.PersistThreadblock()  # type: ignore
 
 

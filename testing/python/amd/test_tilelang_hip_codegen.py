@@ -662,6 +662,31 @@ def test_sync_grid_cooperative_groups_in_hip_source():
     assert "cooperative_groups" in src, f"T.sync_grid() should include cooperative_groups but not found:\n{src}"
 
 
+@tilelang.jit(target="hip")
+def _kernel_sync_grid_runtime():
+    """Two-block kernel whose result depends on a functioning grid barrier."""
+
+    @T.prim_func
+    def main(A: T.Tensor((2,), "int32")):
+        with T.Kernel(2, threads=64) as bx:
+            tx = T.get_thread_binding()
+            if tx == 0:
+                A[bx] = bx + 1
+            T.sync_grid()
+            if bx == 0 and tx == 0:
+                A[0] = A[0] + A[1]
+
+    return main
+
+
+@tilelang.testing.requires_rocm
+def test_sync_grid_uses_cooperative_launch_at_runtime():
+    """ROCm must launch a multi-block T.sync_grid kernel cooperatively."""
+    out = torch.empty((2,), dtype=torch.int32, device="cuda")
+    _kernel_sync_grid_runtime()(out)
+    torch.testing.assert_close(out.cpu(), torch.tensor([3, 2], dtype=torch.int32))
+
+
 # ---------------------------------------------------------------------------
 # Fix 6 — src/transform/pipeline_planning.cc
 #   Skip T.Pipelined(num_stages>1) pipeline planning on ROCM
