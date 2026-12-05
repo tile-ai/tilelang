@@ -35,7 +35,8 @@ def print(obj: Any = None, msg: str = "") -> None:  # noqa: A001
         obj: A ``tirx.Buffer`` (``local``, ``shared``, ``shared.dyn`` or
             ``global`` scope), a ``tirx.PrimExpr``, or ``None`` for a
             message-only print.
-        msg: Optional message prefix.
+        msg: Optional message prefix. A non-empty message is required when
+            ``obj`` is ``None``.
     """
     if isinstance(obj, tirx.Buffer):
         buffer = obj
@@ -64,6 +65,8 @@ def print(obj: Any = None, msg: str = "") -> None:  # noqa: A001
         print_var(obj, msg)
 
     elif obj is None:
+        if msg == "":
+            raise ValueError("T.print: a non-empty message is required when no object is supplied")
         print_msg(msg)
 
     else:
