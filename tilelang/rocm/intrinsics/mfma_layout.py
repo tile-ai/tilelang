@@ -191,12 +191,17 @@ def make_mfma_swizzle_layout(shared_buf, vecSize=8):
     bankBitWidth = 32
     SIMDWidth = 16
 
-    innerDimLength = shape[-1]
+    innerDimLength = int(shape[-1])
     typeWidthInBit = DataType(dtype).bits
 
     elemsPerOneBanksRow = (numBanks * bankBitWidth) // typeWidthInBit
     perPhase = max(1, elemsPerOneBanksRow // innerDimLength)
-    maxPhase = min(SIMDWidth // perPhase, innerDimLength // vecSize)
+    if innerDimLength % vecSize == 0 and innerDimLength >= vecSize:
+        numVecs = innerDimLength // vecSize
+        maxPhaseLimit = min(SIMDWidth // perPhase, numVecs & -numVecs)
+        maxPhase = 1 << (maxPhaseLimit.bit_length() - 1) if maxPhaseLimit > 0 else 1
+    else:
+        maxPhase = 1
 
     def transform(row, col):
         phase = (row // perPhase) % maxPhase
