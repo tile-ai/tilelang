@@ -102,6 +102,59 @@ def tvm_mfma(
 
 
 @_dtype_forward
+def tvm_mfma_scale(
+    dtype,
+    shape,
+    A_layout,
+    B_layout,
+    A_dtype,
+    B_dtype,
+    C_dtype,
+    A_format,
+    B_format,
+    multiplicand_a,
+    a_index,
+    multiplicand_b,
+    b_index,
+    accumulator,
+    c_index,
+    A_scale_selector,
+    A_scale,
+    B_scale_selector,
+    B_scale,
+):
+    """gfx950 scaled MFMA intrinsic.
+
+    ``A_scale`` and ``B_scale`` are packed E8M0 dwords.  The corresponding
+    selector is the compile-time byte index consumed by the instruction.
+    Format codes follow the ISA: 0=FP8 E4M3, 1=BF8 E5M2, 4=FP4 E2M1.
+    """
+
+    return _call_intrin(
+        dtype,
+        _tvm_op.Op.get("tl.tvm_mfma_scale"),
+        shape,
+        A_layout,
+        B_layout,
+        A_dtype,
+        B_dtype,
+        C_dtype,
+        A_format,
+        B_format,
+        multiplicand_a,
+        a_index,
+        multiplicand_b,
+        b_index,
+        accumulator,
+        c_index,
+        A_scale_selector,
+        A_scale,
+        B_scale_selector,
+        B_scale,
+    )
+
+
+@_dtype_forward
 def tvm_mfma_store(dtype, m, n, dst_ptr, src_ptr, src_offset, dst_stride):
     """TVM intrinsic for storing the result of PTX MMA into a destination pointer
 
