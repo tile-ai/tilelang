@@ -127,7 +127,7 @@ def _tensor(values, dtype):
 # ---------------------------------------------------------------------------
 # Kernels
 # ---------------------------------------------------------------------------
-def _cast_kernel(src, dst, lanes, extent=None):
+def _cast_kernel(src, dst, lanes, extent=None, *, convert=T.cast):
     n = extent if extent is not None else 2 * lanes
     storage = _storage_len(src, lanes, n)
 
@@ -139,7 +139,7 @@ def _cast_kernel(src, dst, lanes, extent=None):
             T.copy(A, a)
             with T.SimdVF(lanes=lanes):
                 for i in T.Parallel(n):
-                    c[i] = T.cast(a[i], dst)
+                    c[i] = convert(a[i], dst)
             T.copy(c, C)
 
     return main, storage
@@ -289,6 +289,54 @@ def test_integer_pair_vl_device(npu, src, dst):
         assert positions, (src, dst, source_value)
         for index in positions:
             assert int(got[index]) == expected_value, (src, dst, source_value, index, int(got[index]))
+
+
+@pytest.mark.pto
+@pytest.mark.parametrize("integer", ["int8", "uint8", "int16", "int32"])
+@pytest.mark.parametrize("to_float", [False, True])
+def test_float_integer_value_cast(npu, integer, to_float):
+    src, dst = (integer, "float32") if to_float else ("float32", integer)
+    func, storage = _cast_kernel(src, dst, 64, convert=lambda value, dtype: T.Cast(dtype, value))
+    kernel = tilelang.compile(func, target="pto", out_idx=-1)
+    limits = torch.iinfo(TORCH_DT[integer])
+    if to_float:
+        samples = [limits.min, limits.max, 0, 1, limits.max - 1, 17, 63, 99]
+        if integer == "int32":
+            samples[-2:] = [2**24 + 1, -(2**24 + 3)]
+        x = torch.tensor(samples, dtype=TORCH_DT[src]).repeat(storage // len(samples))
+        expected = x.float()
+    else:
+        samples = [-40000.0, -128.875, -1.75, 0.0, 3.875, 126.999, 254.999, 40000.0]
+        x = torch.tensor(samples).repeat(storage // len(samples))
+        expected = x.trunc().clamp(limits.min, limits.max).to(TORCH_DT[dst])
+    got = kernel(x.to(npu)).cpu()
+    assert torch.equal(got[:128], expected[:128])
+
+
+@pytest.mark.pto
+@pytest.mark.parametrize("dst", ["int8", "uint8"])
+def test_float_to_byte_rounding_without_saturation(npu, dst):
+    def convert(value, dtype):
+        return T.cast(value, dtype, round="rn", sat=False)
+
+    func, storage = _cast_kernel("float32", dst, 64, convert=convert)
+    kernel = tilelang.compile(func, target="pto", out_idx=-1)
+    values = [-40000.75, -257.0, -1.5, 2.5, 3.5, 126.5001, 255.5, 40001.0]
+    x = torch.tensor(values).repeat(storage // len(values))
+    expected = x.round().to(torch.int32).to(TORCH_DT[dst])
+    assert torch.equal(kernel(x.to(npu)).cpu()[:128], expected[:128])
+
+
+@pytest.mark.pto
+def test_float_bit_view(npu):
+    func, storage = _cast_kernel("float32", "uint32", 64, convert=T.reinterpret)
+    kernel = tilelang.compile(func, target="pto", out_idx=-1)
+    # Negative zero, subnormal, infinities and two different NaN payloads.
+    words = [0, 0x80000000, 1, 0x3F800000, 0x7F800000, 0xFF800000, 0x7FC01234, 0xFFC54321]
+    bits = torch.tensor(words, dtype=torch.uint32).repeat(storage // len(words))
+    got = kernel(bits.view(torch.float32).to(npu)).cpu()
+    assert torch.equal(got[:128], bits[:128])
+    assert "pto.vmi.vinterpret_cast(" in kernel.get_kernel_source()
 
 
 # ---------------------------------------------------------------------------
