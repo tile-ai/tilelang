@@ -224,11 +224,14 @@ def compile_ascend(
         os.makedirs(output_dir, exist_ok=True)
 
     bisheng_path = find_bisheng_path()
-    ld_lld_path = Path(bisheng_path).with_name("ld.lld")
-    if not ld_lld_path.is_file():
-        raise RuntimeError(
-            f"Cannot find ld.lld next to the bisheng compiler ({ld_lld_path.parent}). Install a complete Ascend toolkit or place ld.lld beside bisheng."
-        )
+    ld_lld_path = os.path.join(os.path.dirname(bisheng_path), "ld.lld")
+    if not os.path.isfile(ld_lld_path):
+        ld_lld_path = shutil.which("ld.lld")
+        if ld_lld_path is None:
+            raise RuntimeError(
+                f"Cannot find ld.lld next to the bisheng compiler ({os.path.dirname(bisheng_path)}) or on PATH. "
+                "Install a complete Ascend toolkit or place ld.lld beside bisheng."
+            )
 
     compile_options = get_bisheng_compile_options(npu_arch, options)
     compile_command = [
@@ -245,7 +248,7 @@ def compile_ascend(
     # ACL requires a linked executable ELF (aibin), link stage needed,
     # Skipping the link leaves global symbols unresolved.
     link_command = [
-        os.fspath(ld_lld_path),
+        ld_lld_path,
         *get_aibin_linker_options(),
         file_target,
         "-o",
