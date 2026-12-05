@@ -130,8 +130,15 @@ public:
 
     const int elemsPerOneBanksRow = (numBanks * bankBitWidth) / typeWidthInBit;
     const int perPhase = std::max(1, elemsPerOneBanksRow / innerDimLength);
-    const int maxPhase =
-        std::min(SIMDWidth / perPhase, innerDimLength / vecSize);
+    int maxPhase = 1;
+    if (innerDimLength >= vecSize && innerDimLength % vecSize == 0) {
+      const int numVecs = innerDimLength / vecSize;
+      const int lowBit = numVecs & -numVecs;
+      const int limit = std::min(SIMDWidth / perPhase, lowBit);
+      while ((maxPhase << 1) <= limit) {
+        maxPhase <<= 1;
+      }
+    }
 
     const int phase = (row / perPhase) % maxPhase;
     const int colOffSwizzled = (((col / vecSize) ^ phase) * vecSize);
