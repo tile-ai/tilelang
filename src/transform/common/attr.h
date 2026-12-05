@@ -41,6 +41,13 @@ constexpr const char *pipeline_exec_scope = "pipeline_exec_scope";
 // corresponding tl.assume remains in the IR as an optimizer fact.
 constexpr const char *kAssumeRequiresRuntimeCheck =
     "tl.assume_requires_runtime_check";
+// PrimFunc attribute: Array of [condition, message] pairs for user-authored
+// assumes that have no statement to mark, e.g. a statement sequence made only
+// of T.assume(...). RemoveNoOp would drop a kAssumeRequiresRuntimeCheck marker
+// on a no-op body, so InjectAssumes keeps these checks here and MakePackedAPI
+// turns them into entry assertions like the in-body markers.
+constexpr const char *kAssumeEntryRuntimeChecks =
+    "tl.assume_entry_runtime_checks";
 
 // Compiler-internal physical buffer version count.
 constexpr const char *kBufferVersion = "tl.buffer_version";
