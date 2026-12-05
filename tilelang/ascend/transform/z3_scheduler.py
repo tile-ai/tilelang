@@ -6,6 +6,8 @@ called from C++ via TVM FFI.
 
 from __future__ import annotations
 
+from collections.abc import Sequence
+
 import tvm_ffi
 import os
 import json
@@ -52,10 +54,11 @@ def _convert_int_tuples(values, arity: int) -> list[tuple[int, ...]]:
     if values is None:
         return []
     result = []
-    for value in values:
-        if not hasattr(value, "__len__") or len(value) != arity:
-            actual_arity = len(value) if hasattr(value, "__len__") else "non-sequence"
-            raise ValueError(f"Expected {arity} integers per tuple, got {actual_arity}")
+    for index, value in enumerate(values):
+        if not isinstance(value, Sequence) or isinstance(value, (str, bytes, bytearray)):
+            raise ValueError(f"Expected a sequence of {arity} integers at entry {index}, got {type(value).__name__}")
+        if len(value) != arity:
+            raise ValueError(f"Expected {arity} integers at entry {index}, got {len(value)}")
         result.append(tuple(int(value[i]) for i in range(arity)))
     return result
 
