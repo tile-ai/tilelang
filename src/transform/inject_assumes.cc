@@ -23,6 +23,7 @@
 #include <algorithm>
 #include <sstream>
 #include <unordered_map>
+#include <unordered_set>
 #include <vector>
 
 namespace tvm::tl {
@@ -36,6 +37,16 @@ public:
   static PrimFunc Substitute(PrimFunc f) {
     auto injector = AssumeInjector(f);
     f.CopyOnWrite()->body = injector(f->body);
+    if (!injector.unattached_checks_.empty()) {
+      Stmt checks = Evaluate(0);
+      for (auto it = injector.unattached_checks_.rbegin();
+           it != injector.unattached_checks_.rend(); ++it) {
+        checks = AttrStmt(it->first, tl::attr::kAssumeRequiresRuntimeCheck,
+                          it->second, std::move(checks));
+      }
+      f = WithAttr(std::move(f), tl::attr::kUnattachedAssumeRuntimeChecks,
+                   checks);
+    }
     return f;
   }
 
@@ -159,6 +170,56 @@ private:
     return SeqStmt({DeclBuffer(op->buffer, op->span), c.build(Evaluate(0))});
   }
 
+  // Loops and branches: an assume inside them is not checked at the kernel
+  // entry (SplitHostDevice and MakePackedAPI only lift unconditional checks).
+  Stmt VisitStmt_(const ForNode *op) final {
+    ++conditional_depth_;
+    Stmt stmt = Base::VisitStmt_(op);
+    --conditional_depth_;
+    return stmt;
+  }
+  Stmt VisitStmt_(const WhileNode *op) final {
+    ++conditional_depth_;
+    Stmt stmt = Base::VisitStmt_(op);
+    --conditional_depth_;
+    return stmt;
+  }
+  Stmt VisitStmt_(const IfThenElseNode *op) final {
+    ++conditional_depth_;
+    Stmt stmt = Base::VisitStmt_(op);
+    --conditional_depth_;
+    return stmt;
+  }
+
+  // True if `cond` only uses function parameters and buffer shape/stride
+  // variables, so it can be checked at the packed-function entry.
+  bool UsesOnlyFunctionLevelVars(const PrimExpr &cond) const {
+    std::unordered_set<const VarNode *> defined;
+    for (const Var &v : f->params) {
+      defined.insert(v.get());
+    }
+    auto add = [&](const PrimExpr &e) {
+      if (const auto *v = e.as<VarNode>()) {
+        defined.insert(v);
+      }
+    };
+    for (const auto &kv : f->buffer_map) {
+      for (const PrimExpr &e : kv.second->shape) {
+        add(e);
+      }
+      for (const PrimExpr &e : kv.second->strides) {
+        add(e);
+      }
+    }
+    bool ok = true;
+    PostOrderVisit(cond, [&](const ffi::ObjectRef &node) {
+      if (const auto *v = node.as<VarNode>()) {
+        ok = ok && defined.count(v);
+      }
+    });
+    return ok;
+  }
+
   Stmt VisitStmt_(const SeqStmtNode *op) final {
     struct AssumeGroup {
       std::optional<PrimExpr> e;
@@ -213,9 +274,22 @@ private:
         ICHECK(i == 0) << "only the first group can have no assume";
       }
     }
-    Stmt result = groups[0].stmts.empty()       ? Evaluate(0)
-                  : groups[0].stmts.size() == 1 ? groups[0].stmts[0]
-                                                : SeqStmt(groups[0].stmts);
+    if (groups[0].stmts.empty()) {
+      // The whole sequence is T.assume calls: there is no statement to mark,
+      // and a marker on Evaluate(0) would be dropped by RemoveNoOp. Record
+      // the checks on the function instead (see Substitute). A check inside
+      // a loop or branch, or one that uses a variable bound inside the
+      // kernel, would not be lifted to the kernel entry anyway.
+      for (auto it = trailing_checks.rbegin(); it != trailing_checks.rend();
+           ++it) {
+        if (conditional_depth_ == 0 && UsesOnlyFunctionLevelVars(it->first)) {
+          unattached_checks_.push_back(*it);
+        }
+      }
+      return Evaluate(0);
+    }
+    Stmt result = groups[0].stmts.size() == 1 ? groups[0].stmts[0]
+                                              : SeqStmt(groups[0].stmts);
     for (auto &[cond, message] : trailing_checks) {
       result = AttrStmt(cond, tl::attr::kAssumeRequiresRuntimeCheck, message,
                         std::move(result));
@@ -251,6 +325,8 @@ private:
   }
 
   PrimFunc f;
+  int conditional_depth_{0};
+  std::vector<std::pair<PrimExpr, StringImm>> unattached_checks_;
 };
 
 using namespace tirx::transform;

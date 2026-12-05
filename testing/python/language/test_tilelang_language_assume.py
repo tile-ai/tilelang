@@ -136,6 +136,29 @@ def test_host_evaluable_assume_is_checked_at_runtime(trailing):
         jit_kernel(torch.empty(2, device="cuda"))
 
 
+@tilelang.testing.requires_cuda
+def test_assume_only_kernel_is_checked_at_runtime():
+    # A statement sequence made only of T.assume calls has no statement to
+    # mark, but its host-evaluable checks still run at the kernel entry.
+    @tilelang.jit
+    def kernel_with_only_assumes():
+        N = T.dynamic("N")
+
+        @T.prim_func
+        def main(A: T.Tensor((N,), T.float32)):
+            with T.Kernel(1, threads=32):
+                T.assume(N > 0)
+                T.assume(N % 4 == 0)
+
+        return main
+
+    jit_kernel = kernel_with_only_assumes()
+    jit_kernel(torch.empty(4, device="cuda"))
+
+    with pytest.raises(RuntimeError, match="Assume: N % 4 == 0"):
+        jit_kernel(torch.empty(2, device="cuda"))
+
+
 def test_trailing_assumes_lower_and_run():
     # Assumes at the end of a statement sequence have no statements to wrap
     # (https://github.com/tile-ai/tilelang/issues/5120). The C target needs no
