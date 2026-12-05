@@ -65,6 +65,12 @@ const TransposeImpl &ResolveTransposeImpl(Target target) {
       matched_impl = &impl;
     }
   }
+  if (matched_impl == nullptr && target->kind->name == "ascend") {
+    TVM_FFI_THROW(ValueError)
+        << "T.transpose is not supported on the Ascend backend. For UB-to-UB "
+           "transposes, swap the indices explicitly. For transposed GM-to-L1 "
+           "loads, use T.copy(..., transpose=True).";
+  }
   ICHECK(matched_impl != nullptr)
       << "tl.transpose requires a target-specific implementation, but no "
          "transpose implementation is registered for "
