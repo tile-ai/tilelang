@@ -155,25 +155,12 @@ inline int GetPreferredVectorizedSize(DataType dt,
 
 inline bool CanProveSameFragmentIndex(const Fragment &lhs,
                                       const Fragment &rhs) {
-  // TODO:
+
   if (lhs->InputDim() != rhs->InputDim()) {
     return false;
   }
 
   arith::Analyzer analyzer;
-  auto lhs_out_shape = lhs->InputShape();
-  auto rhs_out_shape = rhs->InputShape();
-
-  if (lhs_out_shape.size() != rhs_out_shape.size()) {
-    return false;
-  }
-
-  for (size_t i = 0; i < lhs_out_shape.size(); ++i) {
-    if (!analyzer.CanProveEqual(lhs_out_shape[i], rhs_out_shape[i])) {
-      return false;
-    }
-  }
-
   Array<PrimExpr> vars;
   vars.reserve(lhs->InputDim());
 
