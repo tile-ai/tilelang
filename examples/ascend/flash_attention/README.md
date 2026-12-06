@@ -33,7 +33,7 @@ packing also uses a fixed 128x128 tile:
   layout, using a 128-column `vsstb` stride and `uint16x128` merging. This path
   hardcodes D=128, enforced by `assert head_dim == 128` in the builder. Other
   values of D are unsupported until the implementation is generalized.
-- **Tile shapes are constrained.** `block_q` must be even, and
+- **Forward tile shapes are constrained.** `block_q` must be even, and
   `block_kv == 2 * VL == 128` (64 fp32 SIMD lanes). Both
   `q_len % block_q == 0` and `kv_len % block_kv == 0` must hold.
 - **Inputs must use bfloat16**, with float32 accumulation. The output dtype is
@@ -42,11 +42,13 @@ packing also uses a fixed 128x128 tile:
   extra UB storage.
 - **No causal mask.** Dropout, attention bias, variable lengths, and padding
   masks are unsupported.
-- **Backward currently supports only the flattened GQA layout.** Inputs, `dO`,
-  and output gradients use bfloat16. dQ uses BF16 atomic adds across KV tiles.
-  Tiles are fixed at 128x128. There is no MHA backward wrapper yet, although its
-  mathematical formulation is equivalent to `G=1`.
-- **Staged backward requires at least three query tiles:** `q_len / 128 >= 3`.
+- **Backward uses the flattened GQA layout.** Inputs, `dO`, and output
+  gradients use bfloat16. dQ uses BF16 atomic adds across KV tiles. The
+  backward builders support partial final Q and KV tiles with saved O/LSE
+  computed for the logical lengths. Physical tiles are fixed at 128x128.
+  There is no MHA backward wrapper yet, although its mathematical formulation
+  is equivalent to `G=1`.
+- **Staged backward requires at least three query tiles:** `ceil(q_len / 128) >= 3`.
   Four Q/dO buffer versions do not increase the minimum input size.
 - **GQA `num_blocks` must divide `q_len / block_q`**, the number of M tiles,
   to avoid an uneven workload across cores.
