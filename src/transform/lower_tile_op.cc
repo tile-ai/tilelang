@@ -353,10 +353,24 @@ private:
         cluster_size_ = sz;
       }
     }
+    // Detect 2D/3D thread blocks from block-level launch metadata so
+    // single-slice shared staging does not alias across threadIdx.y / z.
+    bool saved_multi_dim_thread_block = has_multi_dim_thread_block_;
+    if (op->annotations.count("tl.launch_threads")) {
+      if (auto arr =
+              op->annotations.Get("tl.launch_threads")->as<Array<IntImm>>()) {
+        for (size_t i = 1; i < arr.value().size(); ++i) {
+          if (arr.value()[i]->value > 1) {
+            has_multi_dim_thread_block_ = true;
+          }
+        }
+      }
+    }
     // Begin a new workspace collection frame for this block scope
     workspace_stack_.emplace_back();
 
     auto block = Downcast<SBlock>(arith::IRMutatorWithAnalyzer::VisitStmt_(op));
+    has_multi_dim_thread_block_ = saved_multi_dim_thread_block;
     auto block_ptr = block.CopyOnWrite();
     for (size_t i = 0; i < block->alloc_buffers.size(); i++) {
       auto buffer = block->alloc_buffers[i];
@@ -1103,21 +1117,33 @@ private:
       bind_var_to_expr.Set(var, expr);
     }
 
-    AddWorkspaceCallback add_workspace_callback = [this](int num_elem,
-                                                         DataType dtype) {
-      auto workspace =
-          decl_buffer({PrimExpr(num_elem)}, dtype, "workspace", "shared.dyn");
-      // Record workspace under the innermost block scope so its lifetime
-      // covers the statements that requested it and does not sink into
-      // subsequently created inner blocks (e.g., GEMM macro blocks).
-      if (!workspace_stack_.empty()) {
-        workspace_stack_.back().push_back(workspace);
-      } else {
-        // Fallback: create a temporary frame (should be rare)
-        workspace_stack_.emplace_back(Array<Buffer>{workspace});
-      }
-      return workspace.access_ptr(kAccessReadWrite);
-    };
+    AllocSharedWorkspaceCallback alloc_shared_workspace_callback =
+        [this](Array<PrimExpr> shape, DataType dtype, std::string name) {
+          // WebGPU codegen only emits workgroupBarrier() for "shared" (not
+          // "shared.dyn"), whereas CUDA/ROCm/Metal use "shared.dyn".
+          String shared_scope = target_->GetTargetDeviceType() == kDLWebGPU
+                                    ? "shared"
+                                    : "shared.dyn";
+          auto workspace = decl_buffer(std::move(shape), dtype, std::move(name),
+                                       shared_scope);
+          // Record workspace under the innermost block scope so its lifetime
+          // covers the statements that requested it and does not sink into
+          // subsequently created inner blocks (e.g., GEMM macro blocks).
+          if (!workspace_stack_.empty()) {
+            workspace_stack_.back().push_back(workspace);
+          } else {
+            // Fallback: create a temporary frame (should be rare)
+            workspace_stack_.emplace_back(Array<Buffer>{workspace});
+          }
+          return workspace;
+        };
+
+    AddWorkspaceCallback add_workspace_callback =
+        [alloc_shared_workspace_callback](int num_elem, DataType dtype) {
+          return alloc_shared_workspace_callback({PrimExpr(num_elem)}, dtype,
+                                                 "workspace")
+              .access_ptr(kAccessReadWrite);
+        };
 
     AllocMBarrierCallback mbarrier_callback =
         [this](int arrive_count, std::optional<std::string> name) -> int {
@@ -1158,7 +1184,9 @@ private:
                                      : loop_mbar_phase_stack_.back();
     lower_args.mbarrier_buffer = &mbarrier_buffer_;
     lower_args.cluster_size = cluster_size_;
+    lower_args.has_multi_dim_thread_block = has_multi_dim_thread_block_;
     lower_args.add_workspace = add_workspace_callback;
+    lower_args.alloc_shared_workspace = alloc_shared_workspace_callback;
     lower_args.alloc_mbarrier = mbarrier_callback;
     lower_args.update_barrier_arrive = barrier_arrive_callback;
     lower_args.require_smem_alignment = require_smem_alignment_callback;
@@ -1172,6 +1200,7 @@ private:
   }
 
   Stmt VisitStmt_(const AttrStmtNode *op) final {
+    bool saved_multi_dim_thread_block = has_multi_dim_thread_block_;
     if (op->attr_key == tirx::attr::thread_extent) {
       IterVar iv = Downcast<IterVar>(op->node);
       ICHECK_NE(iv->thread_tag.length(), 0U);
@@ -1179,9 +1208,16 @@ private:
         thread_binding_ = iv;
         ICHECK(iv->dom->extent.as<IntImmNode>());
         thread_block_size_ = iv->dom->extent.as<IntImmNode>()->value;
+      } else if (iv->thread_tag == "threadIdx.y" ||
+                 iv->thread_tag == "threadIdx.z") {
+        if (!is_one(op->value)) {
+          has_multi_dim_thread_block_ = true;
+        }
       }
     }
-    return arith::IRMutatorWithAnalyzer::VisitStmt_(op);
+    Stmt res = arith::IRMutatorWithAnalyzer::VisitStmt_(op);
+    has_multi_dim_thread_block_ = saved_multi_dim_thread_block;
+    return res;
   }
 
   /**
@@ -1436,6 +1472,7 @@ private:
   // Real threadIdx.x binding of the enclosing thread_extent scope, when one
   // exists. Stays undefined for targets without thread bindings (e.g. CPU).
   IterVar thread_binding_;
+  bool has_multi_dim_thread_block_{false};
   size_t thread_block_size_ = 0;
   // Product of cluster_dims from block annotation (default 1).
   int cluster_size_ = 1;
