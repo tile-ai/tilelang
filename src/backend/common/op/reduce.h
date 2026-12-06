@@ -153,6 +153,54 @@ inline int GetPreferredVectorizedSize(DataType dt,
   return 1;
 }
 
+inline bool CanProveSameFragmentIndex(const Fragment &lhs,
+                                      const Fragment &rhs) {
+  // TODO:
+  if (lhs->InputDim() != rhs->InputDim()) {
+    return false;
+  }
+
+  arith::Analyzer analyzer;
+  auto lhs_out_shape = lhs->InputShape();
+  auto rhs_out_shape = rhs->InputShape();
+
+  if (lhs_out_shape.size() != rhs_out_shape.size()) {
+    return false;
+  }
+
+  for (size_t i = 0; i < lhs_out_shape.size(); ++i) {
+    if (!analyzer.CanProveEqual(lhs_out_shape[i], rhs_out_shape[i])) {
+      return false;
+    }
+  }
+
+  Array<PrimExpr> vars;
+  vars.reserve(lhs->InputDim());
+
+  for (size_t i = 0; i < lhs->InputDim(); ++i) {
+    if (!analyzer.CanProveEqual(lhs->InputShape()[i], rhs->InputShape()[i])) {
+      return false;
+    }
+
+    Var v("_idx_" + std::to_string(i), lhs->InputShape()[i].dtype());
+    analyzer.Bind(
+        v, Range::FromMinExtent(make_zero(v.dtype()), lhs->InputShape()[i]));
+    vars.push_back(v);
+  }
+
+  auto lhs_fwd = lhs->Forward(vars);
+  auto rhs_fwd = rhs->Forward(vars);
+  if (lhs_fwd.size() != rhs_fwd.size()) {
+    return false;
+  }
+  for (size_t i = 0; i < lhs_fwd.size(); ++i) {
+    if (!analyzer.CanProveEqual(lhs_fwd[i], rhs_fwd[i])) {
+      return false;
+    }
+  }
+  return true;
+}
+
 inline void CheckAllReduceWidth(int reducing_threads, int scale,
                                 const char *op_name) {
   ICHECK_GT(reducing_threads, 0)
@@ -571,7 +619,8 @@ MakeReduceOwnershipPlan(const Array<PrimExpr> &src_indices,
   // removed from the compressed local iterator only after proving that
   // projecting out that factor leaves the physical source index unchanged.
   // This keeps ownership from src_thread, while using src_indices as a safety
-  // check against dropping a factor that still selects different local values.
+  // check against dropping a factor that still selects different local
+  // values.
   Array<PrimExpr> local_src_indices;
   Array<IterVar> local_reduce_vars;
   for (const auto &src_index : src_indices) {
@@ -821,6 +870,12 @@ template <typename Impl> struct ReduceLowerer {
                               red_layout->ReplicateExtent())) {
         need_duplicate = true;
       }
+
+      if (!need_duplicate &&
+          !reduce::CanProveSameFragmentIndex(dst_layout, red_layout)) {
+        need_duplicate = true;
+      }
+
       ICHECK(!analyzer->CanProve(dst_layout->ReplicateExtent() >
                                  red_layout->ReplicateExtent()))
           << "Inconsistent layouts between src and dst in ReduceOp: "
