@@ -65,6 +65,9 @@ public:
                                            const Type &ret_type) override;
   ffi::Array<ffi::String> GetFunctionNames() { return function_names_; }
 
+protected:
+  void EmitPreamble_(std::ostream &os) const final;
+
 private:
   /* \brief Internal structure to store information about function calls */
   struct FunctionInfo {
@@ -85,6 +88,9 @@ private:
   /*! \brief whether to emit forward function declarations in the resulting C
    * code */
   bool emit_fwd_func_decl_;
+  /*! \brief whether a `half` type was printed, which common.h provides only
+   * under TL_ENABLE_FP16 */
+  bool uses_half_{false};
   /*! \brief For-node identities of the kParallel loops that are members of
    * the `#pragma omp parallel for [collapse(n)]` chain currently being
    * printed; they must not re-emit the pragma. Identity-based so that a
