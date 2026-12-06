@@ -121,12 +121,14 @@ def gemm_blockscaled(
       A and the packed scale words may reside in shared memory or, with
       rowmajor scales, in full fragments. This path ignores ``mbar``.
 
-    On SM120 with rowmajor scales, pass SFA and SFB starting at the current
-    K tile's first packed word. Each uint32 word holds four scales, and the
-    low byte of the first word scales the tile's first 16 K elements. For
-    example, for tile ``ko`` (``block_K=128``), pass ``k_start=ko * 128``
-    with ``[:, 2 * ko : 2 * ko + 2]`` from a full-K shared scale buffer, or
-    stage those words in a full 2D fragment.
+    On SM120 with rowmajor scales, SFA and SFB must be packed relative to
+    the current K tile: each uint32 word holds four scales, with the low
+    byte of the first word scaling the tile's first 16 K elements. When
+    ``k_start`` is a multiple of 64, a full-K shared scale buffer can be
+    sliced directly (e.g. ``k_start=ko * 128`` with
+    ``[:, 2 * ko : 2 * ko + 2]`` for ``block_K=128``); for unaligned
+    starts, a packed-word slice alone is not sufficient. For fragment
+    scales, stage the tile's packed words in a full 2D fragment.
 
     Unsupported combinations fail compilation instead of dropping scales.
     Use ``T.tcgen05_gemm_blockscaled`` for explicit asynchronous TCGEN05
