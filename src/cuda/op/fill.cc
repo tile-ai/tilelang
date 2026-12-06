@@ -63,6 +63,11 @@ std::optional<Stmt> TryLowerSharedBulkZeroFill(const FillNode &op,
   if (!op.dst->strides.empty()) {
     return std::nullopt;
   }
+  // A layout may contain padding or map the logical origin away from zero.
+  if (lower_args.layout_map.count(op.dst) ||
+      lower_args.buffer_remap.count(op.dst)) {
+    return std::nullopt;
+  }
 
   auto elements = FullRegionElements(op.dst, op.region, analyzer);
   if (!elements.has_value()) {
