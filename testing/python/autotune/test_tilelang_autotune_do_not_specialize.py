@@ -506,5 +506,278 @@ def test_autotuner_legacy_set_kernel_parameters_callable_configs_and_direct_jit(
     assert direct_calls == [{}]
 
 
+def _cpu_kernel_m_threads(M, threads=128):
+    return (M, threads)
+
+
+def test_do_not_specialize_tunable_override_order1_direct_then_autotune(_isolate_autotuner_caches):
+    """Order 1: direct-JIT override on a tunable in do_not_specialize must not poison subsequent autotuning or other overrides."""
+    jit_impl = _FakeJITImpl(
+        _cpu_kernel_with_default,
+        latency_fn=lambda resolved: 0.2 if resolved["threads"] == 256 else 1.0,
+    )
+    impl = AutoTuneImpl(
+        jit_impl=jit_impl,
+        configs=[{"threads": 64}, {"threads": 256}],
+        do_not_specialize=["N", "K", "threads"],
+        warmup=1,
+        rep=1,
+        timeout=0,
+    )
+
+    k64 = impl(512, 256, 256, threads=64)
+    assert k64.config is None
+    assert k64.bound_args["threads"] == 64
+    assert len(jit_impl.compile_calls) == 1
+
+    # Omitting threads must autotune instead of returning the cached direct-JIT threads=64 kernel.
+    k_tuned = impl(512, 256, 256)
+    assert k_tuned is not k64
+    assert k_tuned.config == {"threads": 256}
+    assert k_tuned.bound_args["threads"] == 256
+    assert len(jit_impl.compile_calls) == 3
+
+    # A different explicit tunable override must direct-JIT threads=256 instead of hitting threads=64 or tuned.
+    k256 = impl(512, 256, 256, threads=256)
+    assert k256 is not k64
+    assert k256 is not k_tuned
+    assert k256.config is None
+    assert k256.bound_args["threads"] == 256
+    assert len(jit_impl.compile_calls) == 4
+    assert len(impl._tuner_cache) == 3
+
+    # Varying non-tunable do_not_specialize params (N, K) still hits the respective cache entries.
+    assert impl(512, 999, 777) is k_tuned
+    assert impl(512, 999, 777, threads=64) is k64
+    assert len(jit_impl.compile_calls) == 4
+
+
+def test_do_not_specialize_tunable_override_order2_autotune_then_direct(_isolate_autotuner_caches):
+    """Order 2: cached autotuned result must not be returned for explicit overrides of a tunable in do_not_specialize."""
+    jit_impl = _FakeJITImpl(
+        _cpu_kernel_with_default,
+        latency_fn=lambda resolved: 0.2 if resolved["threads"] == 256 else 1.0,
+    )
+    impl = AutoTuneImpl(
+        jit_impl=jit_impl,
+        configs=[{"threads": 64}, {"threads": 256}],
+        do_not_specialize=["N", "K", "threads"],
+        warmup=1,
+        rep=1,
+        timeout=0,
+    )
+
+    k_tuned = impl(512, 256, 256)
+    assert k_tuned.config == {"threads": 256}
+    assert len(jit_impl.compile_calls) == 2
+
+    k64 = impl(512, 256, 256, threads=64)
+    assert k64 is not k_tuned
+    assert k64.config is None
+    assert k64.bound_args["threads"] == 64
+    assert len(jit_impl.compile_calls) == 3
+
+    k256 = impl(512, 256, 256, threads=256)
+    assert k256 is not k_tuned
+    assert k256 is not k64
+    assert k256.config is None
+    assert k256.bound_args["threads"] == 256
+    assert len(jit_impl.compile_calls) == 4
+
+    # Subsequent untuned call still reuses the autotuned kernel.
+    assert impl(512, 512, 512) is k_tuned
+    assert len(jit_impl.compile_calls) == 4
+    assert len(impl._tuner_cache) == 3
+
+
+def test_do_not_specialize_non_tunable_param_reuses_same_cache_entry(_isolate_autotuner_caches):
+    """Order 3: varying a non-tunable parameter in do_not_specialize (e.g. M) must still share one cache entry."""
+    jit_impl = _FakeJITImpl(
+        _cpu_kernel_m_threads,
+        latency_fn=lambda resolved: 0.2 if resolved["threads"] == 256 else 1.0,
+    )
+    impl = AutoTuneImpl(
+        jit_impl=jit_impl,
+        configs=[{"threads": 64}, {"threads": 256}],
+        do_not_specialize=["M"],
+        warmup=1,
+        rep=1,
+        timeout=0,
+    )
+
+    k1 = impl(512)
+    assert k1.config == {"threads": 256}
+    assert len(jit_impl.compile_calls) == 2
+    assert len(impl._tuner_cache) == 1
+
+    k2 = impl(1024)
+    assert k2 is k1
+    assert len(jit_impl.compile_calls) == 2
+    assert len(impl._tuner_cache) == 1
+
+
+def test_do_not_specialize_positional_tunable_override_isolation(_isolate_autotuner_caches):
+    """Order 4: positional explicit override of a tunable in do_not_specialize must stay isolated from untuned and other overrides."""
+    jit_impl = _FakeJITImpl(
+        _cpu_kernel_m_threads,
+        latency_fn=lambda resolved: 0.2 if resolved["threads"] == 256 else 1.0,
+    )
+    impl = AutoTuneImpl(
+        jit_impl=jit_impl,
+        configs=[{"threads": 64}, {"threads": 256}],
+        do_not_specialize=["threads"],
+        warmup=1,
+        rep=1,
+        timeout=0,
+    )
+
+    k64_pos = impl(512, 64)
+    assert k64_pos.config is None
+    assert k64_pos.bound_args["threads"] == 64
+    assert len(jit_impl.compile_calls) == 1
+
+    k_tuned = impl(512)
+    assert k_tuned is not k64_pos
+    assert k_tuned.config == {"threads": 256}
+    assert len(jit_impl.compile_calls) == 3
+
+    k256_pos = impl(512, 256)
+    assert k256_pos is not k64_pos
+    assert k256_pos is not k_tuned
+    assert k256_pos.config is None
+    assert k256_pos.bound_args["threads"] == 256
+    assert len(jit_impl.compile_calls) == 4
+
+    # Keyword form of the same override hits the positional override cache entry.
+    assert impl(512, threads=64) is k64_pos
+    assert len(jit_impl.compile_calls) == 4
+
+
+def test_do_not_specialize_callable_configs_with_tunable_in_do_not_specialize(_isolate_autotuner_caches):
+    """Order 5: callable configs with a tunable in do_not_specialize isolate direct-JIT vs autotune in both orders without extra calls."""
+    # Order 1: direct JIT -> autotune -> other direct JIT -> cache hits
+    seen_order1 = []
+
+    def get_configs_1(M, N, K, threads=128):
+        seen_order1.append((M, N, K, threads))
+        return [{"threads": 64}, {"threads": 256}]
+
+    jit_1 = _FakeJITImpl(
+        _cpu_kernel_with_default,
+        latency_fn=lambda resolved: 0.2 if resolved["threads"] == 256 else 1.0,
+    )
+    impl_1 = AutoTuneImpl(
+        jit_impl=jit_1,
+        configs=get_configs_1,
+        do_not_specialize=["N", "K", "threads"],
+        warmup=1,
+        rep=1,
+        timeout=0,
+    )
+
+    k64_1 = impl_1(512, 256, 128, threads=64)
+    assert k64_1.config is None
+    assert k64_1.bound_args["threads"] == 64
+    assert seen_order1 == [(512, 256, 128, 64)]
+
+    k_tuned_1 = impl_1(512, 256, 128)
+    assert k_tuned_1 is not k64_1
+    assert k_tuned_1.config == {"threads": 256}
+    assert seen_order1 == [(512, 256, 128, 64), (512, 256, 128, 128)]
+
+    k256_1 = impl_1(512, 256, 128, threads=256)
+    assert k256_1 is not k64_1
+    assert k256_1 is not k_tuned_1
+    assert k256_1.config is None
+    assert k256_1.bound_args["threads"] == 256
+    assert len(seen_order1) == 3
+
+    # Cache hits (varying N/K) must NOT re-invoke callable configs.
+    assert impl_1(512, 999, 777) is k_tuned_1
+    assert impl_1(512, 999, 777, 64) is k64_1
+    assert len(seen_order1) == 3
+
+    # Order 2: autotune -> direct JIT -> other direct JIT -> cache hit
+    seen_order2 = []
+
+    def get_configs_2(M, N, K, threads=128):
+        seen_order2.append((M, N, K, threads))
+        return [{"threads": 64}, {"threads": 256}]
+
+    jit_2 = _FakeJITImpl(
+        _cpu_kernel_with_default,
+        latency_fn=lambda resolved: 0.2 if resolved["threads"] == 256 else 1.0,
+    )
+    impl_2 = AutoTuneImpl(
+        jit_impl=jit_2,
+        configs=get_configs_2,
+        do_not_specialize=["N", "K", "threads"],
+        warmup=1,
+        rep=1,
+        timeout=0,
+    )
+
+    k_tuned_2 = impl_2(512, 256, 128)
+    assert k_tuned_2.config == {"threads": 256}
+    assert seen_order2 == [(512, 256, 128, 128)]
+
+    k64_2 = impl_2(512, 256, 128, threads=64)
+    assert k64_2 is not k_tuned_2
+    assert k64_2.config is None
+    assert k64_2.bound_args["threads"] == 64
+    assert len(seen_order2) == 2
+
+    k256_2 = impl_2(512, 256, 128, threads=256)
+    assert k256_2 is not k_tuned_2
+    assert k256_2 is not k64_2
+    assert k256_2.config is None
+    assert k256_2.bound_args["threads"] == 256
+    assert len(seen_order2) == 3
+
+    assert impl_2(512, 999, 777) is k_tuned_2
+    assert len(seen_order2) == 3
+
+
+def test_do_not_specialize_memory_cache_isolation_for_tunable_override(monkeypatch):
+    """AutoTuner._memory_cache must not collide between direct-JIT overrides and untuned runs when tunable is in do_not_specialize."""
+    import tilelang.autotuner.tuner as tuner_mod
+
+    monkeypatch.setattr(AutoTuner, "_memory_cache", {})
+    monkeypatch.setattr(tuner_mod.env, "is_cache_enabled", lambda: True)
+    monkeypatch.setattr(tuner_mod.env, "is_autotune_cache_disabled", lambda: False)
+    monkeypatch.setattr(AutoTuner, "_load_result_from_disk", lambda self, key: None)
+    monkeypatch.setattr(AutoTuner, "_save_result_to_disk", lambda self, key, result: None)
+
+    jit_impl = _FakeJITImpl(
+        _cpu_kernel_with_default,
+        latency_fn=lambda resolved: 0.2 if resolved["threads"] == 256 else 1.0,
+    )
+    impl = AutoTuneImpl(
+        jit_impl=jit_impl,
+        configs=[{"threads": 64}, {"threads": 256}],
+        do_not_specialize=["N", "K", "threads"],
+        warmup=1,
+        rep=1,
+        timeout=0,
+    )
+
+    k64 = impl(512, 256, 256, threads=64)
+    assert k64.config is None
+    assert k64.bound_args["threads"] == 64
+
+    # Clear per-instance cache to force AutoTuner._memory_cache lookup on the next call.
+    impl._tuner_cache.clear()
+    k_tuned = impl(512, 256, 256)
+    assert k_tuned is not k64
+    assert k_tuned.config == {"threads": 256}
+
+    impl._tuner_cache.clear()
+    k256 = impl(512, 256, 256, threads=256)
+    assert k256 is not k64
+    assert k256 is not k_tuned
+    assert k256.config is None
+    assert k256.bound_args["threads"] == 256
+
+
 if __name__ == "__main__":
     tilelang.testing.main()

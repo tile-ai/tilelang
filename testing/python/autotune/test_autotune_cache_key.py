@@ -96,3 +96,30 @@ def test_set_kernel_parameters_two_arg_backward_compatibility():
     tuner_other.set_kernel_parameters(((512, 256), (("K", 256),)), params)
 
     assert tuner.generate_cache_key(params, {}) != tuner_other.generate_cache_key(params, {})
+
+
+def test_cache_key_distinguishes_explicit_tunable_overrides_even_when_filtered():
+    params = inspect.signature(_matmul_kernel).parameters
+    filtered_key = ((), (("M", 512),))
+
+    tuner_untuned = AutoTuner(_matmul_kernel, configs=[{"threads": 64}, {"threads": 256}])
+    tuner_untuned.set_kernel_parameters(filtered_key, params, raw_parameters=((512, 256, 256), {}))
+
+    tuner_kw_64 = AutoTuner(_matmul_kernel, configs=[{"threads": 64}, {"threads": 256}])
+    tuner_kw_64.set_kernel_parameters(filtered_key, params, raw_parameters=((512, 256, 256), {"threads": 64}))
+
+    tuner_pos_64 = AutoTuner(_matmul_kernel, configs=[{"threads": 64}, {"threads": 256}])
+    tuner_pos_64.set_kernel_parameters(filtered_key, params, raw_parameters=((512, 512, 512, 64), {}))
+
+    tuner_kw_256 = AutoTuner(_matmul_kernel, configs=[{"threads": 64}, {"threads": 256}])
+    tuner_kw_256.set_kernel_parameters(filtered_key, params, raw_parameters=((512, 256, 256), {"threads": 256}))
+
+    key_untuned = tuner_untuned.generate_cache_key(params, {})
+    key_kw_64 = tuner_kw_64.generate_cache_key(params, {})
+    key_pos_64 = tuner_pos_64.generate_cache_key(params, {})
+    key_kw_256 = tuner_kw_256.generate_cache_key(params, {})
+
+    assert key_kw_64 == key_pos_64
+    assert key_untuned != key_kw_64
+    assert key_untuned != key_kw_256
+    assert key_kw_64 != key_kw_256
