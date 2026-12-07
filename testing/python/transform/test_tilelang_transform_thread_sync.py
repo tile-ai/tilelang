@@ -1432,6 +1432,9 @@ def test_partial_sync_let_in_enclosing_context(case, capfd):
             if case == "bind_dynamic":
                 shared[tx] = tx
                 out[0] = shared[tx ^ 1]
+            elif case == "outer_constr":
+                T.tvm_storage_sync("shared")
+                T.tvm_storage_sync("shared.dyn")
             else:
                 T.tvm_storage_sync("shared")
 
@@ -1446,21 +1449,30 @@ def test_partial_sync_let_in_enclosing_context(case, capfd):
         if case == "bind_symbolic_split":
             cond = tirx.And(tirx.And(tx < 64, k > 1), k <= 33)
             return tirx.SeqStmt([tirx.Bind(k, tirx.Let(w, tx + 1, w)), tirx.IfThenElse(cond, node.then_case, None)])
-        return tirx.IfThenElse(tirx.Let(w, tx, tirx.EQ(w, tx)), tirx.IfThenElse(tx < n_param, node.then_case, None), None)
+        return tirx.IfThenElse(
+            tirx.Let(w, tx + 1, tirx.EQ(w, tx + 1)),
+            tirx.IfThenElse(tirx.And(tx < 64, tx < n_param), node.then_case, None),
+            None,
+        )
 
     func = func.with_body(tirx.stmt_functor.ir_transform(func.body, None, rewrite, ["tirx.IfThenElse"]))
     mod = tvm.IRModule({"main": func})
     if case == "bind_symbolic_split":
         with pytest.raises(Exception, match="not warp-uniform"):
             tilelang.transform.ThreadSync("shared")(mod)
-    else:
+    elif case == "bind_dynamic":
         lowered = tilelang.transform.ThreadSync("shared")(mod)["main"]
-        if case == "bind_dynamic":
-            (guard,) = collect_nodes(lowered, tirx.IfThenElse)
-            assert "Hoisting sync out of an if" in capfd.readouterr().err
-            assert not _storage_syncs(guard.then_case)
-        else:
-            assert len(_storage_syncs(lowered)) == 1
+        (guard,) = collect_nodes(lowered, tirx.IfThenElse)
+        assert "Hoisting sync out of an if" in capfd.readouterr().err
+        assert not _storage_syncs(guard.then_case)
+    else:
+        lowered = tilelang.transform.ThreadSync(["shared", "shared.dyn"])(mod)["main"]
+        shared_syncs = _storage_syncs(lowered, "shared", arg_count=3)
+        dyn_syncs = _storage_syncs(lowered, "shared.dyn", arg_count=3)
+        assert len(shared_syncs) == 1 and len(dyn_syncs) == 1
+        _assert_partial_sync_params(shared_syncs + dyn_syncs, 64)
+        assert int(shared_syncs[0].args[1]) != int(dyn_syncs[0].args[1])
+        assert not _storage_syncs(lowered, "shared") and not _storage_syncs(lowered, "shared.dyn")
 
 
 @pytest.mark.parametrize("case", ["assume", "assert", "shifted_loop", "local_and_sparse"])
