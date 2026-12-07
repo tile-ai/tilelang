@@ -53,9 +53,6 @@ struct ProducerTransferState {
                other.may_have_unreleased_sync_write &&
            may_have_unfenced_sync_write == other.may_have_unfenced_sync_write;
   }
-  bool operator!=(const ProducerTransferState &other) const {
-    return !(*this == other);
-  }
 };
 
 const CallNode *AsEvaluateCall(const Stmt &stmt) {
@@ -198,14 +195,14 @@ GuardedEvalCall UnwrapGuardedEvalCall(const Stmt &stmt) {
   return res;
 }
 
-Stmt ToStmt(const Array<Stmt> &stmts) {
+Stmt ToStmt(const Array<Stmt> &stmts, Span span = Span()) {
   if (stmts.empty()) {
     return Evaluate(0);
   }
   if (stmts.size() == 1) {
     return stmts[0];
   }
-  return SeqStmt(stmts);
+  return SeqStmt(stmts, span);
 }
 
 Stmt RewrapGuards(Stmt body, const std::vector<PrimExpr> &guards) {
@@ -757,13 +754,7 @@ private:
     if (!changed) {
       return GetRef<Stmt>(op);
     }
-    if (out.empty()) {
-      return Evaluate(0);
-    }
-    if (out.size() == 1) {
-      return out[0];
-    }
-    return SeqStmt(std::move(out), op->span);
+    return ToStmt(out, op->span);
   }
 
   Stmt VisitStmt_(const EvaluateNode *op) final {
