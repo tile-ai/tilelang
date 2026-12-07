@@ -147,6 +147,7 @@ class AutoTuner:
     profile_args = ProfileArgs()
 
     _kernel_parameters: tuple[tuple[Any, ...], tuple[tuple[str, Any], ...]] | None = None
+    _raw_kernel_parameters: tuple[tuple[Any, ...], dict[str, Any]] | None = None
     _function_parameters: dict[str, Any] | None = None
     _lock = threading.Lock()  # For thread safety
     _memory_cache = {}  # In-memory cache dictionary
@@ -319,10 +320,26 @@ class AutoTuner:
 
         return self
 
-    def set_kernel_parameters(self, k_parameters: tuple[tuple[Any, ...], tuple[tuple[str, Any], ...]], f_parameters: dict[str, Any]):
-        # for cache key generation
+    def set_kernel_parameters(
+        self,
+        k_parameters: tuple[tuple[Any, ...], tuple[tuple[str, Any], ...]],
+        f_parameters: dict[str, Any],
+        raw_parameters: tuple[tuple[Any, ...], dict[str, Any]] | None = None,
+    ):
+        # k_parameters: normalized/filtered parameters for cache key generation
+        # raw_parameters: explicit caller (args, kwargs) for callable configs and direct-JIT checks
         self._kernel_parameters = k_parameters
         self._function_parameters = f_parameters
+        self._raw_kernel_parameters = raw_parameters
+
+    def _get_caller_parameters(self) -> tuple[tuple[Any, ...], dict[str, Any]] | None:
+        if self._raw_kernel_parameters is not None:
+            raw_args, raw_kwargs = self._raw_kernel_parameters
+            return tuple(raw_args), dict(raw_kwargs)
+        if self._kernel_parameters is not None:
+            key_args, key_kwargs = self._kernel_parameters
+            return tuple(key_args), dict(key_kwargs)
+        return None
 
     def _validate_input_supply_requirements(self, prim_func: PrimFunc, out_idx: list[int] | int | None):
         if self.profile_args.supply_prog is not None:
@@ -895,8 +912,11 @@ class AutoTuner:
                 extra_parameters[var_name] = cell.cell_contents
 
         if isinstance(self.configs, Callable):
-            kernel_args, kernel_kwargs = self._kernel_parameters
-            kernel_kwargs = dict(kernel_kwargs)
+            caller_parameters = self._get_caller_parameters()
+            if caller_parameters is not None:
+                kernel_args, kernel_kwargs = caller_parameters
+            else:
+                kernel_args, kernel_kwargs = (), {}
             self.configs = self.configs(*kernel_args, **kernel_kwargs)
 
         key = self.generate_cache_key(parameters, extra_parameters)
@@ -966,18 +986,20 @@ class AutoTuner:
         # get the back config argument
         top_config, *rest = config_args
 
-        if self._kernel_parameters is not None:
-            key_args_tuple, key_kwargs_tuple = self._kernel_parameters
-            tunable_arguments = [key for key, _ in top_config.items() if key != _PASS_CONFIGS_KEY]
+        caller_parameters = self._get_caller_parameters()
+        if caller_parameters is not None:
+            caller_args, caller_kwargs = caller_parameters
+            tunable_arguments = [param for param in top_config if param != _PASS_CONFIGS_KEY]
+            func_parameters = self._function_parameters if self._function_parameters is not None else parameters
 
-            def check_tunable_argument_value(key, parameters, key_args_tuple) -> bool:
-                params_list = list(parameters.keys())
-                assert key in params_list, f"Tunable argument {key} not found in function parameters"
-                return params_list.index(key) < len(key_args_tuple)
+            def check_tunable_argument_value(param, func_params, positional_args) -> bool:
+                params_list = list(func_params.keys())
+                assert param in params_list, f"Tunable argument {param} not found in function parameters"
+                return params_list.index(param) < len(positional_args)
 
-            # Check if all tunable arguments have been tuned by comparing config keys with key_kwargs_tuple
-            if any(key in top_config for key, _ in key_kwargs_tuple) or any(
-                check_tunable_argument_value(key, self._function_parameters, key_args_tuple) for key in tunable_arguments
+            # Check if any tunable argument was explicitly provided by the caller
+            if any(param in tunable_arguments for param in caller_kwargs) or any(
+                check_tunable_argument_value(param, func_parameters, caller_args) for param in tunable_arguments
             ):
                 logger.warning(
                     f"Tunable parameters {tunable_arguments} already provided during auto-tuning. Skipping compilation and using direct JIT"
@@ -1309,9 +1331,9 @@ class AutoTuneImpl(Generic[_P, _T]):
         # Compute the cache key, excluding do_not_specialize parameters
         # so that changing them does not trigger re-autotuning.
         if self.do_not_specialize:
-            # Bind all args to kwargs so positional vs keyword doesn't affect key
-            bound = self.jit_impl.signature.bind(*args, **kwargs)
-            bound.apply_defaults()
+            # Bind explicit caller args to parameter names so positional vs keyword
+            # passing shares the same cache key without injecting unpassed defaults.
+            bound = self.jit_impl.signature.bind_partial(*args, **kwargs)
             filtered_kwargs = {k: v for k, v in bound.arguments.items() if k not in self.do_not_specialize}
             norm_args = ()
             norm_kwargs = _normalize_value(filtered_kwargs, sort_dict_items=True)
@@ -1329,7 +1351,7 @@ class AutoTuneImpl(Generic[_P, _T]):
 
             autotuner.jit_compile = self._make_jit_compile_func(mode, args, kwargs)
             autotuner.jit_elaborate = jit_elaborate
-            autotuner.set_kernel_parameters(key, self.jit_impl.signature.parameters)
+            autotuner.set_kernel_parameters(key, self.jit_impl.signature.parameters, (args, dict(kwargs)))
 
             artifact = autotuner.run()
             self._tuner_cache[key] = artifact.kernel, artifact.config

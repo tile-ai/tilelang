@@ -5,10 +5,14 @@ should NOT trigger re-autotuning.  The best config found on the first call
 is reused regardless of the value of those parameters.
 """
 
+import inspect
+from types import SimpleNamespace
+
 import pytest
 import tilelang
 import tilelang.testing
-from tilelang.autotuner import set_autotune_inputs
+from tilelang.autotuner import AutoTuner, set_autotune_inputs
+from tilelang.autotuner.tuner import AutoTuneImpl
 import tilelang.language as T
 import torch
 
@@ -144,6 +148,362 @@ def test_do_not_specialize_all_specialized_params_same_cache():
 
     assert new1 == 1
     assert new2 == 0, f"All non-specialized params (M, threads) are same → should reuse cache, got {new2} new entries"
+
+
+# ---------------------------------------------------------------------------
+# Pure-CPU unit tests for do_not_specialize, callable configs, and direct JIT
+# ---------------------------------------------------------------------------
+
+
+def _cpu_kernel_with_default(M, N, K, threads=128):
+    return (M, N, K, threads)
+
+
+def _cpu_kernel_with_none_default(M, N, K, block_M=None):
+    return (M, N, K, block_M)
+
+
+def _cpu_kernel_without_default(M, N, K, block_M):
+    return (M, N, K, block_M)
+
+
+def _cpu_kernel_two_tunables(M, N, K, block_M=64, threads=128):
+    return (M, N, K, block_M, threads)
+
+
+class _FakeProfiler:
+    def __init__(self, latency: float):
+        self._latency = latency
+
+    def _get_params(self, with_output: bool = False):
+        return []
+
+    def _get_inputs(self, with_output: bool = False):
+        return []
+
+    def do_bench(self, *args, **kwargs) -> float:
+        return self._latency
+
+
+class _FakeCompiledKernel:
+    def __init__(self, bound_args: dict, latency: float):
+        self.bound_args = bound_args
+        self.prim_func = SimpleNamespace(params=[], buffer_map={})
+        self._latency = latency
+        self.config = None
+        self.latency = None
+        self.ref_latency = None
+
+    def get_kernel_source(self) -> str:
+        return ""
+
+    def get_profiler(self, tensor_supply_type=None):
+        return _FakeProfiler(self._latency)
+
+    def update_tuner_result(self, latency, config, ref_latency):
+        self.latency = latency
+        self.config = config
+        self.ref_latency = ref_latency
+        return self
+
+
+class _FakeJITImpl:
+    """Minimal CPU-only stand-in for JITImpl to exercise AutoTuneImpl end to end."""
+
+    def __init__(self, fn, *, reject_none_params=(), latency_fn=None):
+        self.func = fn
+        self.func._parse_phase1_key = lambda *a, **kw: ((a, tuple(sorted(kw.items()))), (), {})
+        self.signature = inspect.signature(fn)
+        self.out_idx = None
+        self.execution_backend = "auto"
+        self.target = "c"
+        self.target_host = None
+        self.verbose = False
+        self.pass_configs = None
+        self.compile_flags = None
+        self.reject_none_params = set(reject_none_params)
+        self.latency_fn = latency_fn or (lambda bound: 1.0)
+        self.compile_calls = []
+
+    def initialize_jit_mode(self, *args, **kwargs):
+        return "lazy"
+
+    def get_tir(self, *args, **kwargs):
+        return SimpleNamespace(params=[], buffer_map={})
+
+    def _compile_record(self, args, kwargs, tune_params):
+        merged = dict(kwargs)
+        merged.update(tune_params)
+        bound = self.signature.bind(*args, **merged)
+        bound.apply_defaults()
+        resolved = dict(bound.arguments)
+        for name in self.reject_none_params:
+            if resolved.get(name) is None:
+                raise TypeError(f"{name} must not be None during compilation")
+        self.compile_calls.append(
+            {
+                "args": args,
+                "kwargs": dict(kwargs),
+                "tune_params": dict(tune_params),
+                "resolved": resolved,
+            }
+        )
+        return _FakeCompiledKernel(resolved, latency=self.latency_fn(resolved))
+
+    def __call__(self, *args, **kwargs):
+        tune_params = kwargs.pop("__tune_params", None) or {}
+        return self._compile_record(args, kwargs, tune_params)
+
+    def compile(self, *args, **kwargs):
+        return self._compile_record(args, kwargs, {})
+
+
+@pytest.fixture
+def _isolate_autotuner_caches(monkeypatch):
+    import tilelang.autotuner.tuner as tuner_mod
+
+    monkeypatch.setattr(AutoTuner, "_memory_cache", {})
+    monkeypatch.setattr(tuner_mod.env, "is_autotune_cache_disabled", lambda: True)
+
+
+def test_do_not_specialize_concrete_default_autotunes_and_reuses_cache(_isolate_autotuner_caches):
+    """Omitting a tunable parameter with a concrete default must autotune instead of direct JIT."""
+    jit_impl = _FakeJITImpl(
+        _cpu_kernel_with_default,
+        latency_fn=lambda resolved: 0.2 if resolved["threads"] == 256 else 1.0,
+    )
+    impl = AutoTuneImpl(
+        jit_impl=jit_impl,
+        configs=[{"threads": 64}, {"threads": 256}],
+        do_not_specialize=["N", "K"],
+        warmup=1,
+        rep=1,
+        timeout=0,
+    )
+
+    kernel1 = impl(512, 256, 256)
+    assert sorted(call["resolved"]["threads"] for call in jit_impl.compile_calls) == [64, 256]
+    assert kernel1.config == {"threads": 256}
+    assert len(impl._tuner_cache) == 1
+
+    # Changing N/K (both in do_not_specialize) and switching to kwargs must hit the cache.
+    kernel2 = impl(M=512, N=1024, K=512)
+    assert kernel2 is kernel1
+    assert len(jit_impl.compile_calls) == 2
+    assert len(impl._tuner_cache) == 1
+
+
+def test_do_not_specialize_none_default_autotunes_without_crashing(_isolate_autotuner_caches):
+    """Tunable parameters defaulting to None must not trigger direct JIT under do_not_specialize."""
+    jit_impl = _FakeJITImpl(
+        _cpu_kernel_with_none_default,
+        reject_none_params=("block_M",),
+        latency_fn=lambda resolved: 0.3 if resolved["block_M"] == 128 else 0.9,
+    )
+    impl = AutoTuneImpl(
+        jit_impl=jit_impl,
+        configs=[{"block_M": 64}, {"block_M": 128}],
+        do_not_specialize=["N", "K"],
+        warmup=1,
+        rep=1,
+        timeout=0,
+    )
+
+    kernel = impl(512, 256, 256)
+    assert sorted(call["resolved"]["block_M"] for call in jit_impl.compile_calls) == [64, 128]
+    assert kernel.config == {"block_M": 128}
+
+
+def test_do_not_specialize_tunable_without_default_uses_bind_partial(_isolate_autotuner_caches):
+    """Tunable parameters without defaults must not raise TypeError during do_not_specialize key binding."""
+    jit_impl = _FakeJITImpl(
+        _cpu_kernel_without_default,
+        latency_fn=lambda resolved: 0.4 if resolved["block_M"] == 64 else 0.8,
+    )
+    impl = AutoTuneImpl(
+        jit_impl=jit_impl,
+        configs=[{"block_M": 64}, {"block_M": 128}],
+        do_not_specialize=["N", "K"],
+        warmup=1,
+        rep=1,
+        timeout=0,
+    )
+
+    kernel = impl(512, 256, 256)
+    assert sorted(call["resolved"]["block_M"] for call in jit_impl.compile_calls) == [64, 128]
+    assert kernel.config == {"block_M": 64}
+
+
+def test_do_not_specialize_callable_configs_receives_explicit_caller_args(_isolate_autotuner_caches):
+    """Callable configs must receive raw explicit caller (args, kwargs) including do_not_specialize params."""
+    seen_calls = []
+
+    def get_configs(M, N, K):
+        seen_calls.append((M, N, K))
+        return [{"threads": 64}, {"threads": 256}]
+
+    jit_impl = _FakeJITImpl(
+        _cpu_kernel_with_default,
+        latency_fn=lambda resolved: 0.25 if resolved["threads"] == 64 else 0.75,
+    )
+    impl = AutoTuneImpl(
+        jit_impl=jit_impl,
+        configs=get_configs,
+        do_not_specialize=["N", "K"],
+        warmup=1,
+        rep=1,
+        timeout=0,
+    )
+
+    kernel_pos = impl(512, 256, 128)
+    assert seen_calls == [(512, 256, 128)]
+    assert kernel_pos.config == {"threads": 64}
+
+    # Same M with different N/K reuses cache without re-invoking configs callable.
+    assert impl(512, 999, 777) is kernel_pos
+    assert seen_calls == [(512, 256, 128)]
+
+    # Different M invokes configs with the explicit keyword arguments.
+    kernel_kw = impl(M=1024, N=384, K=64)
+    assert seen_calls == [(512, 256, 128), (1024, 384, 64)]
+    assert kernel_kw.config == {"threads": 64}
+
+
+def test_do_not_specialize_direct_jit_respects_explicit_overrides_and_any_semantics(_isolate_autotuner_caches):
+    """Explicitly passed tunable args (even matching defaults or in do_not_specialize) trigger direct JIT."""
+    # 1. Explicit override matching default value (threads=128) must use direct JIT and
+    #    occupy a distinct cache entry from omitting threads.
+    jit_impl = _FakeJITImpl(
+        _cpu_kernel_with_default,
+        latency_fn=lambda resolved: 0.2 if resolved["threads"] == 256 else 1.0,
+    )
+    impl = AutoTuneImpl(
+        jit_impl=jit_impl,
+        configs=[{"threads": 64}, {"threads": 256}],
+        do_not_specialize=["N", "K"],
+        warmup=1,
+        rep=1,
+        timeout=0,
+    )
+    tuned_kernel = impl(512, 256, 256)
+    assert tuned_kernel.config == {"threads": 256}
+    assert len(jit_impl.compile_calls) == 2
+
+    direct_default_kernel = impl(512, 256, 256, threads=128)
+    assert direct_default_kernel is not tuned_kernel
+    assert direct_default_kernel.config is None
+    assert direct_default_kernel.bound_args["threads"] == 128
+    assert len(jit_impl.compile_calls) == 3
+    assert len(impl._tuner_cache) == 2
+
+    # 2. Explicit positional override also triggers direct JIT.
+    direct_pos_kernel = impl(512, 512, 512, 64)
+    assert direct_pos_kernel.config is None
+    assert direct_pos_kernel.bound_args["threads"] == 64
+    assert len(jit_impl.compile_calls) == 4
+
+    # 3. Partial tunable override preserves `any(...)` direct-JIT semantics.
+    jit_two = _FakeJITImpl(_cpu_kernel_two_tunables)
+    impl_two = AutoTuneImpl(
+        jit_impl=jit_two,
+        configs=[{"block_M": 64, "threads": 64}, {"block_M": 128, "threads": 256}],
+        do_not_specialize=["N", "K"],
+        warmup=1,
+        rep=1,
+        timeout=0,
+    )
+    partial_kernel = impl_two(512, 256, 256, block_M=64)
+    assert partial_kernel.config is None
+    assert len(jit_two.compile_calls) == 1
+    assert jit_two.compile_calls[0]["tune_params"] == {}
+
+    # 4. Tunable param listed in do_not_specialize still triggers direct JIT when explicitly passed
+    #    (both by keyword and positionally).
+    jit_dns_tunable = _FakeJITImpl(_cpu_kernel_with_default)
+    impl_dns_tunable = AutoTuneImpl(
+        jit_impl=jit_dns_tunable,
+        configs=[{"threads": 64}, {"threads": 256}],
+        do_not_specialize=["N", "K", "threads"],
+        warmup=1,
+        rep=1,
+        timeout=0,
+    )
+    direct_dns_kernel = impl_dns_tunable(512, 256, 256, threads=64)
+    assert direct_dns_kernel.config is None
+    assert direct_dns_kernel.bound_args["threads"] == 64
+    assert len(jit_dns_tunable.compile_calls) == 1
+
+    jit_dns_pos = _FakeJITImpl(_cpu_kernel_with_default)
+    impl_dns_pos = AutoTuneImpl(
+        jit_impl=jit_dns_pos,
+        configs=[{"threads": 64}, {"threads": 256}],
+        do_not_specialize=["N", "K", "threads"],
+        warmup=1,
+        rep=1,
+        timeout=0,
+    )
+    direct_dns_pos_kernel = impl_dns_pos(512, 512, 512, 256)
+    assert direct_dns_pos_kernel.config is None
+    assert direct_dns_pos_kernel.bound_args["threads"] == 256
+    assert len(jit_dns_pos.compile_calls) == 1
+
+
+def test_autotuner_from_kernel_callable_configs_without_kernel_parameters(_isolate_autotuner_caches):
+    """AutoTuner.from_kernel with callable configs should not crash when set_kernel_parameters was not called."""
+    compiled = []
+
+    def _compile_fn(**cfg):
+        cfg.pop("__pass_configs__", None)
+        compiled.append(dict(cfg))
+        return _FakeCompiledKernel(cfg, latency=0.1 if cfg["threads"] == 128 else 0.5)
+
+    tuner = AutoTuner.from_kernel(
+        _cpu_kernel_with_default,
+        configs=lambda: [{"threads": 64}, {"threads": 128}],
+    )
+    tuner.jit_compile = _compile_fn
+    tuner.jit_elaborate = lambda **cfg: SimpleNamespace(params=[], buffer_map={})
+
+    result = tuner.run(warmup=1, rep=1, timeout=0)
+    assert sorted(c["threads"] for c in compiled) == [64, 128]
+    assert result.config == {"threads": 128}
+
+
+def test_autotuner_legacy_set_kernel_parameters_callable_configs_and_direct_jit(_isolate_autotuner_caches):
+    """Legacy 2-arg set_kernel_parameters still feeds callable configs and direct-JIT checks."""
+    seen_args = []
+
+    def get_configs(M, N, K):
+        seen_args.append((M, N, K))
+        return [{"threads": 64}, {"threads": 128}]
+
+    params = inspect.signature(_cpu_kernel_with_default).parameters
+
+    # Callable configs path via legacy 2-arg set_kernel_parameters
+    tuner = AutoTuner.from_kernel(_cpu_kernel_with_default, configs=get_configs)
+    tuner.set_kernel_parameters(((512, 256), (("K", 128),)), params)
+    tuner.jit_compile = lambda **cfg: _FakeCompiledKernel(cfg, latency=0.2 if cfg["threads"] == 64 else 0.5)
+    tuner.jit_elaborate = lambda **cfg: SimpleNamespace(params=[], buffer_map={})
+
+    res = tuner.run(warmup=1, rep=1, timeout=0)
+    assert seen_args == [(512, 256, 128)]
+    assert res.config == {"threads": 64}
+
+    # Direct-JIT path via legacy 2-arg set_kernel_parameters
+    direct_calls = []
+    tuner_direct = AutoTuner.from_kernel(_cpu_kernel_with_default, configs=[{"threads": 64}, {"threads": 128}])
+    tuner_direct.set_kernel_parameters(((512, 256, 128), (("threads", 64),)), params)
+
+    def _direct_compile(**cfg):
+        direct_calls.append(dict(cfg))
+        return _FakeCompiledKernel({"threads": 64}, latency=0.1)
+
+    tuner_direct.jit_compile = _direct_compile
+    tuner_direct.jit_elaborate = lambda **cfg: SimpleNamespace(params=[], buffer_map={})
+
+    direct_res = tuner_direct.run(warmup=1, rep=1, timeout=0)
+    assert direct_res.config is None
+    assert direct_calls == [{}]
 
 
 if __name__ == "__main__":

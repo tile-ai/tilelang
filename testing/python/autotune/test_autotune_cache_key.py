@@ -46,3 +46,53 @@ def test_cache_key_is_disabled_for_profile_callbacks():
 
     for callback_field in ("ref_prog", "supply_prog", "manual_check_prog"):
         assert _cache_key(profile_args=ProfileArgs(**{callback_field: callback})) is None
+
+
+def _matmul_kernel(M, N, K, threads=128):
+    return (M, N, K, threads)
+
+
+def test_cache_key_uses_filtered_kernel_parameters_not_raw_caller_parameters():
+    params = inspect.signature(_matmul_kernel).parameters
+    filtered_key = ((), (("M", 512),))
+
+    tuner_a = AutoTuner(_matmul_kernel, configs=[{"threads": 64}, {"threads": 128}])
+    tuner_a.set_kernel_parameters(filtered_key, params, raw_parameters=((512, 256, 256), {}))
+
+    tuner_b = AutoTuner(_matmul_kernel, configs=[{"threads": 64}, {"threads": 128}])
+    tuner_b.set_kernel_parameters(filtered_key, params, raw_parameters=((512, 1024, 512), {}))
+
+    tuner_different_m = AutoTuner(_matmul_kernel, configs=[{"threads": 64}, {"threads": 128}])
+    tuner_different_m.set_kernel_parameters(((), (("M", 1024),)), params, raw_parameters=((1024, 256, 256), {}))
+
+    tuner_explicit_default = AutoTuner(_matmul_kernel, configs=[{"threads": 64}, {"threads": 128}])
+    tuner_explicit_default.set_kernel_parameters(
+        ((), (("M", 512), ("threads", 128))),
+        params,
+        raw_parameters=((512, 256, 256), {"threads": 128}),
+    )
+
+    key_a = tuner_a.generate_cache_key(params, {})
+    key_b = tuner_b.generate_cache_key(params, {})
+    key_different_m = tuner_different_m.generate_cache_key(params, {})
+    key_explicit_default = tuner_explicit_default.generate_cache_key(params, {})
+
+    assert key_a == key_b
+    assert key_a != key_different_m
+    assert key_a != key_explicit_default
+
+
+def test_set_kernel_parameters_two_arg_backward_compatibility():
+    params = inspect.signature(_matmul_kernel).parameters
+    legacy_key = ((512, 256), (("K", 128),))
+
+    tuner = AutoTuner(_matmul_kernel, configs=[{"threads": 64}])
+    tuner.set_kernel_parameters(legacy_key, params)
+
+    assert tuner._kernel_parameters == legacy_key
+    assert tuner._get_caller_parameters() == ((512, 256), {"K": 128})
+
+    tuner_other = AutoTuner(_matmul_kernel, configs=[{"threads": 64}])
+    tuner_other.set_kernel_parameters(((512, 256), (("K", 256),)), params)
+
+    assert tuner.generate_cache_key(params, {}) != tuner_other.generate_cache_key(params, {})
