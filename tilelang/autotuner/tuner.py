@@ -67,6 +67,64 @@ def _extract_tunable_keys(configs: Any) -> set[str]:
     return tunable_keys
 
 
+def _bind_explicit_arguments(
+    signature: inspect.Signature,
+    args: tuple[Any, ...],
+    kwargs: dict[str, Any],
+) -> tuple[dict[str, Any], dict[str, Any]]:
+    """Bind explicit caller args without applying defaults or rejecting extra T.const kwargs."""
+    var_keyword_name = next(
+        (name for name, param in signature.parameters.items() if param.kind == inspect.Parameter.VAR_KEYWORD),
+        None,
+    )
+    if var_keyword_name is not None:
+        bound = signature.bind_partial(*args, **kwargs)
+        bound_args = dict(bound.arguments)
+        extra_kwargs = dict(bound_args.pop(var_keyword_name, {}))
+        return bound_args, extra_kwargs
+
+    known_kwargs: dict[str, Any] = {}
+    extra_kwargs = {}
+    for k, v in kwargs.items():
+        if k in signature.parameters:
+            known_kwargs[k] = v
+        else:
+            extra_kwargs[k] = v
+    bound = signature.bind_partial(*args, **known_kwargs)
+    return dict(bound.arguments), extra_kwargs
+
+
+def _extract_explicit_overrides(
+    func_parameters: dict[str, Any],
+    caller_args: tuple[Any, ...],
+    caller_kwargs: dict[str, Any],
+    tunable_keys: set[str] | frozenset[str],
+) -> dict[str, Any]:
+    """Return explicitly supplied caller values whose parameter names are in tunable_keys."""
+    if not tunable_keys:
+        return {}
+    if all(isinstance(param, inspect.Parameter) for param in func_parameters.values()):
+        bound_args, extra_kwargs = _bind_explicit_arguments(
+            inspect.Signature(list(func_parameters.values())),
+            caller_args,
+            caller_kwargs,
+        )
+        overrides = {k: v for k, v in bound_args.items() if k in tunable_keys}
+        for k, v in extra_kwargs.items():
+            if k in tunable_keys:
+                overrides[k] = v
+        return overrides
+    overrides = {}
+    param_names = list(func_parameters.keys())
+    for idx, val in enumerate(caller_args):
+        if idx < len(param_names) and param_names[idx] in tunable_keys:
+            overrides[param_names[idx]] = val
+    for k, v in caller_kwargs.items():
+        if k in tunable_keys:
+            overrides[k] = v
+    return overrides
+
+
 # Configure logging for the autotuner module
 # TODO: Consider creating a common logger in utils
 logger = logging.getLogger(__name__)
@@ -362,18 +420,7 @@ class AutoTuner:
             return {}
         raw_args, raw_kwargs = self._raw_kernel_parameters
         func_parameters = self._function_parameters if self._function_parameters is not None else parameters
-        if all(isinstance(param, inspect.Parameter) for param in func_parameters.values()):
-            bound = inspect.Signature(list(func_parameters.values())).bind_partial(*raw_args, **raw_kwargs)
-            return {k: v for k, v in bound.arguments.items() if k in tunable_keys}
-        overrides: dict[str, Any] = {}
-        param_names = list(func_parameters.keys())
-        for idx, val in enumerate(raw_args):
-            if idx < len(param_names) and param_names[idx] in tunable_keys:
-                overrides[param_names[idx]] = val
-        for k, v in raw_kwargs.items():
-            if k in tunable_keys:
-                overrides[k] = v
-        return overrides
+        return _extract_explicit_overrides(func_parameters, raw_args, raw_kwargs, tunable_keys)
 
     def _validate_input_supply_requirements(self, prim_func: PrimFunc, out_idx: list[int] | int | None):
         if self.profile_args.supply_prog is not None:
@@ -473,11 +520,13 @@ class AutoTuner:
 
     def _default_compile(
         self,
+        /,
+        *args,
         **config_arg,
     ) -> tilelang.JITKernel:
         per_config_pass_configs = config_arg.pop(_PASS_CONFIGS_KEY, None)
         compile_args = self._merge_pass_configs_into_compile_args(per_config_pass_configs)
-        return compile_args.compile_program(self.fn(**config_arg))
+        return compile_args.compile_program(self.fn(*args, **config_arg))
 
     def _default_elaborate(self, **config_arg) -> PrimFunc:
         config_arg.pop(_PASS_CONFIGS_KEY, None)
@@ -988,6 +1037,10 @@ class AutoTuner:
         shared_best_latency_ref: list[float] | None = [float("inf")] if early_stop else None
 
         compile_func, elaborate_func = self._ensure_jit_functions()
+        is_default_compile = compile_func is self._default_compile or (
+            getattr(compile_func, "__func__", None) is getattr(type(self), "_default_compile", None)
+            and getattr(compile_func, "__self__", None) is self
+        )
         self.jit_compile = compile_func
         self.jit_elaborate = elaborate_func
 
@@ -1026,23 +1079,29 @@ class AutoTuner:
         caller_parameters = self._get_caller_parameters()
         if caller_parameters is not None:
             caller_args, caller_kwargs = caller_parameters
-            tunable_arguments = [param for param in top_config if param != _PASS_CONFIGS_KEY]
+            tunable_arguments = list(
+                dict.fromkeys(
+                    param for cfg in config_args for param in cfg if param != _PASS_CONFIGS_KEY and param not in _RESERVED_CONFIG_KEYS
+                )
+            )
             func_parameters = self._function_parameters if self._function_parameters is not None else parameters
-
-            def check_tunable_argument_value(param, func_params, positional_args) -> bool:
-                params_list = list(func_params.keys())
-                assert param in params_list, f"Tunable argument {param} not found in function parameters"
-                return params_list.index(param) < len(positional_args)
+            explicit_overrides = _extract_explicit_overrides(
+                func_parameters,
+                caller_args,
+                caller_kwargs,
+                set(tunable_arguments),
+            )
 
             # Check if any tunable argument was explicitly provided by the caller
-            if any(param in tunable_arguments for param in caller_kwargs) or any(
-                check_tunable_argument_value(param, func_parameters, caller_args) for param in tunable_arguments
-            ):
+            if explicit_overrides:
                 logger.warning(
                     f"Tunable parameters {tunable_arguments} already provided during auto-tuning. Skipping compilation and using direct JIT"
                 )
                 # compile the kernel with the provided parameters
-                jit_kernel = self.jit_compile()
+                if is_default_compile:
+                    jit_kernel = compile_func(*caller_args, **caller_kwargs)
+                else:
+                    jit_kernel = self.jit_compile()
                 autotuner_result = AutotuneResult(libcode=jit_kernel.get_kernel_source(), func=jit_kernel.prim_func, kernel=jit_kernel)
                 if key is not None:
                     self._memory_cache[key] = autotuner_result
@@ -1301,10 +1360,16 @@ class AutoTuneImpl(Generic[_P, _T]):
     def _build_do_not_specialize_key(
         self,
         bound_arguments: dict[str, Any],
+        extra_kwargs: dict[str, Any],
         tunable_keys: set[str],
     ) -> tuple[tuple, Any]:
-        filtered_kwargs = {k: v for k, v in bound_arguments.items() if k not in self.do_not_specialize or k in tunable_keys}
-        return (), _normalize_value(filtered_kwargs, sort_dict_items=True)
+        dns = self.do_not_specialize or ()
+        filtered_bound = {k: v for k, v in bound_arguments.items() if k not in dns or k in tunable_keys}
+        filtered_extra = {k: v for k, v in extra_kwargs.items() if k not in dns or k in tunable_keys}
+        norm_bound = _normalize_value(filtered_bound, sort_dict_items=True)
+        if not filtered_extra:
+            return (), norm_bound
+        return (), (norm_bound, ("__extra_kwargs__", _normalize_value(filtered_extra, sort_dict_items=True)))
 
     def _make_jit_compile_func(self, mode: str, args: tuple, kwargs: dict) -> Callable[..., JITKernel]:
         """Compile configurations with their own JIT pass configurations."""
@@ -1384,26 +1449,32 @@ class AutoTuneImpl(Generic[_P, _T]):
             if not self._tuner_cache:
                 self._tunable_keys_by_base_key.clear()
             # Bind explicit caller args to parameter names so positional vs keyword
-            # passing shares the same cache key without injecting unpassed defaults.
-            bound = self.jit_impl.signature.bind_partial(*args, **kwargs)
+            # passing shares the same cache key without injecting unpassed defaults
+            # or rejecting extra T.const keyword arguments.
+            bound_args, extra_kwargs = _bind_explicit_arguments(self.jit_impl.signature, args, kwargs)
             if callable(self.configs):
-                base_key = self._build_do_not_specialize_key(bound.arguments, set())
+                base_key = self._build_do_not_specialize_key(bound_args, extra_kwargs, set())
                 resolved_base_key = base_key
                 known_tunable_keys = self._tunable_keys_by_base_key.get(base_key)
                 if known_tunable_keys is None:
                     resolved_configs = self.configs(*args, **kwargs)
                     resolved_tunable_keys = _extract_tunable_keys(resolved_configs)
                     known_tunable_keys = resolved_tunable_keys
-                key = self._build_do_not_specialize_key(bound.arguments, known_tunable_keys)
-                if key not in self._tuner_cache and resolved_configs is None:
+                key = self._build_do_not_specialize_key(bound_args, extra_kwargs, known_tunable_keys)
+                dns_set = set(self.do_not_specialize)
+                dropped_dns_keys = ((bound_args.keys() | extra_kwargs.keys()) & dns_set) - known_tunable_keys
+                # Before accepting a cache hit that excluded explicitly passed
+                # do_not_specialize arguments (or on a cache miss), resolve callable
+                # configs so caller-dependent tunable keys cannot hide an override.
+                if resolved_configs is None and (key not in self._tuner_cache or dropped_dns_keys):
                     resolved_configs = self.configs(*args, **kwargs)
                     resolved_tunable_keys = _extract_tunable_keys(resolved_configs)
                     merged_tunable_keys = known_tunable_keys | resolved_tunable_keys
                     if merged_tunable_keys != known_tunable_keys:
-                        key = self._build_do_not_specialize_key(bound.arguments, merged_tunable_keys)
+                        key = self._build_do_not_specialize_key(bound_args, extra_kwargs, merged_tunable_keys)
             else:
                 tunable_keys = _extract_tunable_keys(self.configs)
-                key = self._build_do_not_specialize_key(bound.arguments, tunable_keys)
+                key = self._build_do_not_specialize_key(bound_args, extra_kwargs, tunable_keys)
         else:
             norm_args = _normalize_value(args, sort_dict_items=True)
             norm_kwargs = _normalize_value(kwargs, sort_dict_items=True)
@@ -1424,8 +1495,8 @@ class AutoTuneImpl(Generic[_P, _T]):
 
             artifact = autotuner.run()
             self._tuner_cache[key] = artifact.kernel, artifact.config
-            if resolved_base_key is not None and resolved_tunable_keys is not None:
-                self._tunable_keys_by_base_key.setdefault(resolved_base_key, set()).update(resolved_tunable_keys)
+        if resolved_base_key is not None and resolved_tunable_keys is not None:
+            self._tunable_keys_by_base_key.setdefault(resolved_base_key, set()).update(resolved_tunable_keys)
 
         best_kernel, best_config = self._tuner_cache[key]
 

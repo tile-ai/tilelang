@@ -123,3 +123,40 @@ def test_cache_key_distinguishes_explicit_tunable_overrides_even_when_filtered()
     assert key_untuned != key_kw_64
     assert key_untuned != key_kw_256
     assert key_kw_64 != key_kw_256
+
+
+def _eager_matmul_kernel(A=None, B=None, thread_num=128):
+    return (A, B, thread_num)
+
+
+def test_cache_key_handles_extra_t_const_kwargs_and_preserves_them():
+    params = inspect.signature(_eager_matmul_kernel).parameters
+    configs = [{"thread_num": 64}, {"thread_num": 128}]
+
+    tuner_m1024_direct = AutoTuner(_eager_matmul_kernel, configs=configs)
+    tuner_m1024_direct.set_kernel_parameters(
+        ((), (("K", 1024), ("M", 1024), ("N", 1024), ("thread_num", 128))),
+        params,
+        raw_parameters=((), {"M": 1024, "N": 1024, "K": 1024, "thread_num": 128}),
+    )
+
+    tuner_m2048_direct = AutoTuner(_eager_matmul_kernel, configs=configs)
+    tuner_m2048_direct.set_kernel_parameters(
+        ((), (("K", 1024), ("M", 2048), ("N", 1024), ("thread_num", 128))),
+        params,
+        raw_parameters=((), {"M": 2048, "N": 1024, "K": 1024, "thread_num": 128}),
+    )
+
+    tuner_m1024_untuned = AutoTuner(_eager_matmul_kernel, configs=configs)
+    tuner_m1024_untuned.set_kernel_parameters(
+        ((), (("K", 1024), ("M", 1024), ("N", 1024))),
+        params,
+        raw_parameters=((), {"M": 1024, "N": 1024, "K": 1024}),
+    )
+
+    key_m1024_direct = tuner_m1024_direct.generate_cache_key(params, {})
+    key_m2048_direct = tuner_m2048_direct.generate_cache_key(params, {})
+    key_m1024_untuned = tuner_m1024_untuned.generate_cache_key(params, {})
+
+    assert key_m1024_direct != key_m2048_direct
+    assert key_m1024_direct != key_m1024_untuned

@@ -133,6 +133,20 @@ def test_autotune_matmul_compile():
     run_autotune(1024, 1024, 1024, return_kernel=True)
 
 
+def test_autotune_matmul_compile_direct_jit_without_autotune_inputs():
+    import torch
+
+    a = torch.randn(1024, 1024, dtype=torch.float16).cuda()
+    b = torch.randn(1024, 1024, dtype=torch.float16).cuda()
+
+    # Passing explicit T.const kwargs (M, N, K) alongside a tunable override without
+    # `set_autotune_inputs` exercises generate_cache_key and direct-JIT override binding.
+    kernel = matmul.compile(M=1024, N=1024, K=1024, block_M=64, block_N=64, thread_num=128)
+    c = kernel(a, b)
+    ref_c = ref_program(a, b)
+    torch.testing.assert_close(c, ref_c, rtol=1e-2, atol=1e-2)
+
+
 def test_autotune_matmul_symbolic_m():
     run_autotune(T.dynamic("m"), 1024, 1024, M_value=1024)
 
