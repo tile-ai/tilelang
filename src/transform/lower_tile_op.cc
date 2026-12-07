@@ -20,6 +20,7 @@
 
 #include "../layout/layout.h"
 #include "../layout/utils.h"
+#include "../op/builtin.h"
 #include "../op/gemm.h"
 #include "../op/gemm_sp.h"
 #include "../op/operator.h"
@@ -1044,6 +1045,65 @@ private:
     return uniform;
   }
 
+  void RecordUniformBind(const BindNode *op) {
+    if (IsBlockUniform(op->value)) {
+      uniform_vars_.insert(op->var);
+    }
+  }
+
+  // A divergent break affects the rest of this iteration and the start of
+  // later iterations. Inspect the whole body before lowering its first copy.
+  class LoopExitDetector : public StmtVisitor {
+  public:
+    explicit LoopExitDetector(LowerTileOpPass &lowering)
+        : lowering_(lowering) {}
+
+    bool MayDiverge(const Stmt &body) {
+      VisitStmt(body);
+      return divergent_;
+    }
+
+  private:
+    // Exits in nested loops target the nested loop.
+    void VisitStmt_(const ForNode *) final {}
+    void VisitStmt_(const WhileNode *) final {}
+
+    void VisitStmt_(const BindNode *op) final {
+      lowering_.RecordUniformBind(op);
+    }
+
+    void VisitStmt_(const EvaluateNode *op) final {
+      if (const auto *call = op->value.as<CallNode>()) {
+        if (call->op.same_as(tl::loop_break()) ||
+            call->op.same_as(builtin::break_loop()) ||
+            call->op.same_as(builtin::continue_loop())) {
+          ++exits_;
+        }
+      }
+    }
+
+    template <typename Node>
+    void VisitGuard(const Node *op, const PrimExpr &predicate) {
+      int previous = exits_;
+      StmtVisitor::VisitStmt_(op);
+      if (exits_ != previous && !lowering_.IsBlockUniform(predicate)) {
+        divergent_ = true;
+      }
+    }
+
+    void VisitStmt_(const IfThenElseNode *op) final {
+      VisitGuard(op, op->condition);
+    }
+
+    void VisitStmt_(const SBlockRealizeNode *op) final {
+      VisitGuard(op, op->predicate);
+    }
+
+    LowerTileOpPass &lowering_;
+    int exits_{0};
+    bool divergent_{false};
+  };
+
   template <typename Node>
   Stmt VisitGuardedStmt(const Node *op, const PrimExpr &predicate) {
     bool saved = in_divergent_branch_;
@@ -1064,7 +1124,12 @@ private:
   }
 
   Stmt VisitStmt_(const WhileNode *op) final {
-    return VisitGuardedStmt(op, op->condition);
+    bool saved = in_divergent_branch_;
+    in_divergent_branch_ =
+        saved || LoopExitDetector(*this).MayDiverge(op->body);
+    Stmt result = VisitGuardedStmt(op, op->condition);
+    in_divergent_branch_ = saved;
+    return result;
   }
 
   Stmt VisitStmt_(const SBlockRealizeNode *op) final {
@@ -1072,9 +1137,7 @@ private:
   }
 
   Stmt VisitStmt_(const BindNode *op) final {
-    if (IsBlockUniform(op->value)) {
-      uniform_vars_.insert(op->var);
-    }
+    RecordUniformBind(op);
     PrimExpr value = this->VisitExpr(op->value);
     bool recorded = false;
     if (value->IsInstance<BufferLoadNode>()) {
@@ -1343,7 +1406,8 @@ private:
     // Var identities, so lowering must not reuse the original body's bindings.
     auto lowering_analyzer = analyzer_->Clone();
     bool saved = in_divergent_branch_;
-    in_divergent_branch_ = saved || !uniform_loop;
+    in_divergent_branch_ =
+        saved || !uniform_loop || LoopExitDetector(*this).MayDiverge(op->body);
     For for_node = Downcast<For>(arith::IRMutatorWithAnalyzer::VisitStmt_(op));
     in_divergent_branch_ = saved;
     if (pushed_loop_mbar_phase) {

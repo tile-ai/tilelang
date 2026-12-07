@@ -315,7 +315,7 @@ def test_sliced_fragment_copy_preserves_prefix_and_tail():
 
 
 @tilelang.testing.requires_cuda
-@pytest.mark.parametrize("operation", ["parallel", "divergent_copy", "mixed_dtype_copy"])
+@pytest.mark.parametrize("operation", ["parallel", "divergent_copy", "divergent_break", "mixed_dtype_copy"])
 def test_unsupported_layout_conflict_still_fails(operation):
     dst_dtype = "bool" if operation == "mixed_dtype_copy" else "float32"
 
@@ -339,6 +339,11 @@ def test_unsupported_layout_conflict_still_fails(operation):
                     b_p[i] = b_s[i] * 0.5
             elif operation == "divergent_copy":
                 if T.get_thread_binding() % 2 == 0:
+                    T.copy(b_s, b_p)
+            elif operation == "divergent_break":
+                for step in T.serial(3):
+                    if T.get_thread_binding() % 2 == step:
+                        T.loop_break()
                     T.copy(b_s, b_p)
             else:
                 T.copy(b_s, b_p)
