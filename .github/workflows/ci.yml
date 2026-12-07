@@ -38,8 +38,18 @@ jobs:
     name: Quick Lint
     runs-on: ubuntu-latest
     timeout-minutes: 30
+    permissions:
+      contents: read
+      pull-requests: read
     outputs:
       run_tests: ${{ steps.changes.outputs.run_tests }}
+      run_cuda: ${{ steps.changes.outputs.run_cuda }}
+      run_cutedsl: ${{ steps.changes.outputs.run_cutedsl }}
+      run_rocm: ${{ steps.changes.outputs.run_rocm }}
+      run_metal: ${{ steps.changes.outputs.run_metal }}
+      run_ascend: ${{ steps.changes.outputs.run_ascend }}
+      run_tests_matrix: ${{ steps.changes.outputs.run_tests_matrix }}
+      tests_matrix: ${{ steps.changes.outputs.tests_matrix }}
     steps:
       - name: Checkout repository
         uses: actions/checkout@v7
@@ -47,23 +57,158 @@ jobs:
           fetch-depth: 0
           submodules: recursive
 
-      - name: Detect documentation-only changes
+      - name: Filter backend test paths
+        id: paths
+        if: github.event_name == 'pull_request' && !contains(github.event.pull_request.labels.*.name, 'ci:run-all')
+        uses: dorny/paths-filter@v4
+        continue-on-error: true
+        with:
+          predicate-quantifier: some-with-excludes
+          filters: |
+            run-tests: &default
+              - '**'
+              - '!**/*.md'
+              - '!**/*.rst'
+              - '!docs/**'
+              - '!images/**'
+              - '!.agents/**'
+              - '!.github/ISSUE_TEMPLATE/**'
+              - '!.github/PULL_REQUEST_TEMPLATE.md'
+              - '!.github/dependabot.yml'
+              - '!.github/scripts/**'
+              - '!.github/workflows/dist.yml'
+              - '!.github/workflows/pr-regression-test-bot.yml'
+              - '!.github/workflows/pr-reminder-bot.yml'
+              - '!.github/workflows/publish-docs.yml'
+              - '!LICENSE'
+              - '!THIRDPARTYNOTICES.txt'
+            run-cuda:
+              - *default
+              - '!examples/ascend/**'
+              - '!examples/amd/example_*.py'
+              - '!testing/ascend/**'
+              - '!testing/python/amd/**'
+              - '!testing/python/metal/**'
+              - '!src/tl_templates/ascend/**'
+              - '!src/tl_templates/hip/**'
+              - '!requirements-test-cutedsl.txt'
+              - '!requirements-test-rocm.txt'
+              - '!requirements-test-metal.txt'
+            run-cutedsl:
+              - *default
+              - '!examples/ascend/**'
+              - '!examples/amd/example_*.py'
+              - '!testing/ascend/**'
+              - '!testing/python/amd/**'
+              - '!testing/python/metal/**'
+              - '!src/tl_templates/ascend/**'
+              - '!src/tl_templates/cuda/**'
+              - '!src/tl_templates/hip/**'
+              # requirements-test-cutedsl.txt includes requirements-test-cuda.txt,
+              # so keep requirements-test-cuda.txt enabled for CuTeDSL.
+              - '!requirements-test-rocm.txt'
+              - '!requirements-test-metal.txt'
+            run-rocm:
+              - *default
+              - '!examples/!(amd|common|conftest.py|deepseek_v32|grouped_gemm|pytest.ini|seer_attention|topk)/**'
+              - '!testing/ascend/**'
+              - '!testing/python/cuda/**'
+              - '!testing/python/metal/**'
+              - '!src/tl_templates/ascend/**'
+              - '!src/tl_templates/cuda/**'
+              - '!requirements-test-cuda.txt'
+              - '!requirements-test-cutedsl.txt'
+              - '!requirements-test-metal.txt'
+            run-metal:
+              - *default
+              - '!examples/**'
+              - '!testing/ascend/**'
+              - '!testing/python/amd/**'
+              - '!testing/python/cuda/**'
+              - '!src/tl_templates/ascend/**'
+              - '!src/tl_templates/cuda/**'
+              - '!src/tl_templates/hip/**'
+              - '!requirements-test-cuda.txt'
+              - '!requirements-test-cutedsl.txt'
+              - '!requirements-test-rocm.txt'
+            run-ascend:
+              - *default
+              - '!examples/!(ascend|conftest.py|pytest.ini)/**'
+              - '!testing/python/**'
+              - '!src/tl_templates/cuda/**'
+              - '!src/tl_templates/hip/**'
+              - '!requirements-test-cuda.txt'
+              - '!requirements-test-cutedsl.txt'
+              - '!requirements-test-rocm.txt'
+              - '!requirements-test-metal.txt'
+
+      - name: Build test runner matrix
         id: changes
         env:
-          BASE_SHA: ${{ github.event.pull_request.base.sha }}
-          HEAD_SHA: ${{ github.event.pull_request.head.sha }}
+          PATHS_OUTCOME: ${{ steps.paths.outcome }}
+          RAW_RUN_TESTS: ${{ steps.paths.outputs.run-tests }}
+          RAW_RUN_CUDA: ${{ steps.paths.outputs.run-cuda }}
+          RAW_RUN_CUTEDSL: ${{ steps.paths.outputs.run-cutedsl }}
+          RAW_RUN_ROCM: ${{ steps.paths.outputs.run-rocm }}
+          RAW_RUN_METAL: ${{ steps.paths.outputs.run-metal }}
+          RAW_RUN_ASCEND: ${{ steps.paths.outputs.run-ascend }}
         run: |
-          # Keep tests enabled for manual runs and if the diff cannot be resolved.
-          run_tests=true
-          if [[ "${GITHUB_EVENT_NAME}" == "pull_request" ]] &&
-            git diff --quiet --no-renames "${BASE_SHA}...${HEAD_SHA}" -- \
-              . \
-              ':(exclude,glob)**/*.md' \
-              ':(exclude,glob)**/*.rst' \
-              ':(exclude,glob)docs/_static/**'; then
-            run_tests=false
+          # Fail open when paths-filter is skipped (workflow_dispatch, ci:run-all) or errors.
+          resolve_flag() {
+            if [[ "${PATHS_OUTCOME}" == "success" && "$1" == "false" ]]; then
+              echo "false"
+            else
+              echo "true"
+            fi
+          }
+
+          RUN_TESTS="$(resolve_flag "${RAW_RUN_TESTS}")"
+          RUN_CUDA="$(resolve_flag "${RAW_RUN_CUDA}")"
+          RUN_CUTEDSL="$(resolve_flag "${RAW_RUN_CUTEDSL}")"
+          RUN_ROCM="$(resolve_flag "${RAW_RUN_ROCM}")"
+          RUN_METAL="$(resolve_flag "${RAW_RUN_METAL}")"
+          RUN_ASCEND="$(resolve_flag "${RAW_RUN_ASCEND}")"
+
+          # Toolkit format:
+          # - CUDA: CUDA-auto or [Nightly-]CUDA-<major>.<minor>[.<patch>]
+          # - ROCm: [Nightly-]ROCm-<major>.<minor>[.<patch>]
+          # - Metal: Metal or Nightly-Metal
+          TESTS_MATRIX="$(jq -cn \
+            --arg cuda "${RUN_CUDA}" \
+            --arg rocm "${RUN_ROCM}" \
+            --arg metal "${RUN_METAL}" \
+            '[
+              (if $cuda == "true" then {"tags":["self-hosted","nvidia"],"name":"self-hosted-nvidia","toolkit":"CUDA-auto"} else empty end),
+              (if $rocm == "true" then {"tags":["self-hosted","amd","gfx942"],"name":"self-hosted-amd-gfx942","toolkit":"ROCm-7.2"} else empty end),
+              (if $metal == "true" then {"tags":["macos-latest"],"name":"macos-latest","toolkit":"Metal"} else empty end)
+            ]')"
+          RUN_TESTS_MATRIX=false
+          if [[ "${TESTS_MATRIX}" != "[]" ]]; then
+            RUN_TESTS_MATRIX=true
           fi
-          echo "run_tests=${run_tests}" >> "${GITHUB_OUTPUT}"
+
+          {
+            echo "run_tests=${RUN_TESTS}"
+            echo "run_cuda=${RUN_CUDA}"
+            echo "run_cutedsl=${RUN_CUTEDSL}"
+            echo "run_rocm=${RUN_ROCM}"
+            echo "run_metal=${RUN_METAL}"
+            echo "run_ascend=${RUN_ASCEND}"
+            echo "run_tests_matrix=${RUN_TESTS_MATRIX}"
+            echo "tests_matrix=${TESTS_MATRIX}"
+          } >> "${GITHUB_OUTPUT}"
+
+          {
+            echo "### CI Backend Job Selection"
+            echo ""
+            echo "| Backend | Enabled |"
+            echo "| --- | --- |"
+            echo "| \`cuda\` | ${RUN_CUDA} |"
+            echo "| \`cutedsl\` | ${RUN_CUTEDSL} |"
+            echo "| \`rocm\` | ${RUN_ROCM} |"
+            echo "| \`metal\` | ${RUN_METAL} |"
+            echo "| \`ascend\` | ${RUN_ASCEND} |"
+          } >> "${GITHUB_STEP_SUMMARY}"
 
       - name: Setup Python 3.10
         id: setup-pylowest
@@ -154,27 +299,15 @@ jobs:
     name: Test for Python ${{ matrix.python-version }} with ${{ matrix.runner.toolkit }} (on ${{ matrix.runner.name }})
     if: |
       github.repository_owner == 'tile-ai' &&
-      needs.lint.outputs.run_tests == 'true' &&
+      needs.lint.outputs.run_tests_matrix == 'true' &&
+      needs.lint.outputs.tests_matrix != '[]' &&
+      needs.lint.outputs.tests_matrix != '' &&
       (github.event_name != 'pull_request' || !github.event.pull_request.draft)
     needs: [lint]
     runs-on: ${{ matrix.runner.tags }}
     strategy:
       matrix:
-        runner:
-          - tags: [self-hosted, nvidia]
-            name: self-hosted-nvidia
-            # Format: CUDA-auto or [Nightly-]CUDA-<major>.<minor>[.<patch>].
-            # E.g., "CUDA-auto", "CUDA-13.0", or "Nightly-CUDA-13.0".
-            # Use "Nightly-" prefix to use torch nightly builds.
-            toolkit: CUDA-auto
-          - tags: [self-hosted, amd, gfx942]
-            name: self-hosted-amd-gfx942
-            # Format: [Nightly-]ROCm-<major>.<minor>[.<patch>]. E.g., "ROCm-6.4" or "Nightly-ROCm-7.0".
-            # Use "Nightly-" prefix to use torch nightly builds.
-            toolkit: ROCm-7.2
-          - tags: [macos-latest]
-            name: macos-latest
-            toolkit: Metal # or Nightly-Metal
+        runner: ${{ fromJSON(needs.lint.outputs.tests_matrix) }}
         python-version:
           - "3.12"
       fail-fast: false
@@ -560,7 +693,7 @@ jobs:
     name: Test for ${{ matrix.backend.name }}
     if: |
       github.repository_owner == 'tile-ai' &&
-      needs.lint.outputs.run_tests == 'true' &&
+      needs.lint.outputs.run_ascend == 'true' &&
       (github.event_name != 'pull_request' || !github.event.pull_request.draft)
     needs: [lint]
     strategy:
@@ -753,7 +886,7 @@ jobs:
     name: Test for CuTeDSL with Python 3.12 and CUDA-auto (on self-hosted-nvidia)
     if: |
       github.repository_owner == 'tile-ai' &&
-      needs.lint.outputs.run_tests == 'true' &&
+      needs.lint.outputs.run_cutedsl == 'true' &&
       (github.event_name != 'pull_request' || !github.event.pull_request.draft)
     needs: [lint]
     runs-on: [self-hosted, nvidia]
