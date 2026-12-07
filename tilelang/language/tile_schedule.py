@@ -20,8 +20,8 @@ uniform runtime arithmetic. The store-free ``coord`` may use a compile-time
 from __future__ import annotations
 
 import tilelang.language as T
-from tilelang.carver.arch import driver
 from tilelang.language.meta import meta_class
+from tilelang.utils.device import get_num_sms
 
 
 @meta_class
@@ -132,7 +132,7 @@ class PersistentTileScheduler(BaseTileScheduler):
         Number of tiles along N (``ceildiv(N, block_N)``).
     num_workers : int | PrimExpr, optional
         Persistent stride = number of resident workers/clusters. Defaults to
-        ``driver.get_num_sms() // cluster_size`` (one block per SM, grouped into
+        ``get_num_sms() // cluster_size`` (one block per SM, grouped into
         clusters).
     swizzle_size : int
         L2 swizzle panel width (default ``1`` = no swizzle).
@@ -158,7 +158,7 @@ class PersistentTileScheduler(BaseTileScheduler):
     Plain persistent GEMM (one block per SM)::
 
         m_blocks, n_blocks = T.ceildiv(M, block_M), T.ceildiv(N, block_N)
-        with T.Kernel(driver.get_num_sms(), threads=threads) as (block_id,):
+        with T.Kernel(get_num_sms(), threads=threads) as (block_id,):
             sched = T.PersistentTileScheduler(m_blocks, n_blocks)
             sched.init(block_id)
             while sched.valid():
@@ -173,7 +173,7 @@ class PersistentTileScheduler(BaseTileScheduler):
 
     With a 2-CTA cluster along M (e.g. SM100 2-SM MMA)::
 
-        sm_num = driver.get_num_sms()
+        sm_num = get_num_sms()
         cluster_size = 2
         with T.ClusterKernel(sm_num, threads=256, cluster_dims=cluster_size) as (block_id):
             cta_rank = T.block_rank_in_cluster()
@@ -232,7 +232,7 @@ class PersistentTileScheduler(BaseTileScheduler):
         super().__init__(stateful=stateful, name=name)
         self.cluster_size = cluster_size
         if num_workers is None:
-            num_workers = driver.get_num_sms() // cluster_size
+            num_workers = get_num_sms() // cluster_size
         self.num_workers = num_workers
         self.swizzle_size = swizzle_size
         self._column_major = column_major
