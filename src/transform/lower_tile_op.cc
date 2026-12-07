@@ -15,6 +15,7 @@
 #include <tvm/tirx/stmt_functor.h>
 #include <tvm/tirx/transform.h>
 #include <unordered_map>
+#include <unordered_set>
 #include <vector>
 
 #include "../layout/layout.h"
@@ -223,6 +224,7 @@ public:
     auto target = f->GetAttr<Target>(tvm::attr::kTarget);
     ICHECK(target.defined()) << "LowerTileOpPass: Require the target attribute";
     substituter.target_ = target.value();
+    substituter.uniform_vars_.insert(f->params.begin(), f->params.end());
     PrimFuncNode *fptr = f.CopyOnWrite();
     fptr->body = substituter.VisitStmt(f->body);
     fptr->body =
@@ -1024,7 +1026,43 @@ private:
     return var;
   }
 
+  bool IsBlockUniform(const PrimExpr &expr) const {
+    bool uniform = true;
+    PostOrderVisit(expr, [&](const ObjectRef &node) {
+      if (const auto *var = node.as<VarNode>()) {
+        uniform &= uniform_vars_.count(GetRef<Var>(var)) != 0;
+      } else if (node.as<BufferLoadNode>() || node.as<CallNode>()) {
+        uniform = false;
+      }
+    });
+    return uniform;
+  }
+
+  template <typename Node>
+  Stmt VisitGuardedStmt(const Node *op, const PrimExpr &predicate) {
+    bool saved = in_divergent_branch_;
+    in_divergent_branch_ = saved || !IsBlockUniform(predicate);
+    Stmt stmt = IRMutatorWithAnalyzer::VisitStmt_(op);
+    in_divergent_branch_ = saved;
+    return stmt;
+  }
+
+  Stmt VisitStmt_(const IfThenElseNode *op) final {
+    return VisitGuardedStmt(op, op->condition);
+  }
+
+  Stmt VisitStmt_(const WhileNode *op) final {
+    return VisitGuardedStmt(op, op->condition);
+  }
+
+  Stmt VisitStmt_(const SBlockRealizeNode *op) final {
+    return VisitGuardedStmt(op, op->predicate);
+  }
+
   Stmt VisitStmt_(const BindNode *op) final {
+    if (IsBlockUniform(op->value)) {
+      uniform_vars_.insert(op->var);
+    }
     PrimExpr value = this->VisitExpr(op->value);
     bool recorded = false;
     if (value->IsInstance<BufferLoadNode>()) {
@@ -1184,6 +1222,7 @@ private:
                                      : loop_mbar_phase_stack_.back();
     lower_args.mbarrier_buffer = &mbarrier_buffer_;
     lower_args.cluster_size = cluster_size_;
+    lower_args.in_divergent_branch = in_divergent_branch_;
     lower_args.has_multi_dim_thread_block = has_multi_dim_thread_block_;
     lower_args.add_workspace = add_workspace_callback;
     lower_args.alloc_shared_workspace = alloc_shared_workspace_callback;
@@ -1204,7 +1243,10 @@ private:
     if (op->attr_key == tirx::attr::thread_extent) {
       IterVar iv = Downcast<IterVar>(op->node);
       ICHECK_NE(iv->thread_tag.length(), 0U);
-      if (iv->thread_tag == "threadIdx.x") {
+      if (iv->thread_tag == "blockIdx.x" || iv->thread_tag == "blockIdx.y" ||
+          iv->thread_tag == "blockIdx.z") {
+        uniform_vars_.insert(iv->var);
+      } else if (iv->thread_tag == "threadIdx.x") {
         thread_binding_ = iv;
         ICHECK(iv->dom->extent.as<IntImmNode>());
         thread_block_size_ = iv->dom->extent.as<IntImmNode>()->value;
@@ -1242,6 +1284,13 @@ private:
    * @return Stmt The lowered statement.
    */
   Stmt VisitStmt_(const ForNode *op) final {
+    bool uniform_loop =
+        op->kind != ForKind::kParallel && op->kind != ForKind::kThreadBinding &&
+        IsBlockUniform(op->min) && IsBlockUniform(op->extent) &&
+        (!op->step.defined() || IsBlockUniform(op->step.value()));
+    if (uniform_loop) {
+      uniform_vars_.insert(op->loop_var);
+    }
     bool pushed_loop_mbar_phase = false;
     if (op->kind == ForKind::kSerial) {
       // Compiler-generated barriers are allocated per lowered tile-op site, so
@@ -1261,7 +1310,10 @@ private:
     // substitutes logical indices in nested loop ranges without changing their
     // Var identities, so lowering must not reuse the original body's bindings.
     auto lowering_analyzer = analyzer_->Clone();
+    bool saved = in_divergent_branch_;
+    in_divergent_branch_ = saved || !uniform_loop;
     For for_node = Downcast<For>(arith::IRMutatorWithAnalyzer::VisitStmt_(op));
+    in_divergent_branch_ = saved;
     if (pushed_loop_mbar_phase) {
       loop_mbar_phase_stack_.pop_back();
     }
@@ -1472,6 +1524,8 @@ private:
   // Real threadIdx.x binding of the enclosing thread_extent scope, when one
   // exists. Stays undefined for targets without thread bindings (e.g. CPU).
   IterVar thread_binding_;
+  std::unordered_set<Var, ObjectPtrHash, ObjectPtrEqual> uniform_vars_;
+  bool in_divergent_branch_{false};
   bool has_multi_dim_thread_block_{false};
   size_t thread_block_size_ = 0;
   // Product of cluster_dims from block annotation (default 1).

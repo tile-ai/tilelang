@@ -55,8 +55,9 @@ bool FragmentThreadsContainedIn(const Fragment &frag,
 bool CanRelayoutFragmentCopy(const CopyNode &op, const LowerArgs &lower_args,
                              arith::Analyzer *analyzer) {
   if (!IsRelayoutEligibleFragmentCopy(op, lower_args.target) ||
+      op.src->dtype != op.dst->dtype ||
       lower_args.alloc_shared_workspace == nullptr ||
-      lower_args.has_multi_dim_thread_block) {
+      lower_args.has_multi_dim_thread_block || lower_args.in_divergent_branch) {
     return false;
   }
   if (auto pass_ctx = tvm::transform::PassContext::Current();
@@ -139,29 +140,17 @@ bool CanRelayoutFragmentCopy(const CopyNode &op, const LowerArgs &lower_args,
 
 // Choose a byte-addressable (>= 8-bit) staging dtype that preserves vector
 // lanes and avoids sub-byte non-atomic read-modify-write races.
-DataType SelectStagingDType(DataType src_dtype, DataType dst_dtype) {
-  DataType result = dst_dtype;
-  if (dst_dtype.bits() < 8) {
-    if (dst_dtype.is_int()) {
-      result = DataType::Int(8, dst_dtype.lanes());
-    } else if (dst_dtype.is_uint() || dst_dtype.is_bool()) {
-      result = DataType::UInt(8, dst_dtype.lanes());
-    } else if (src_dtype.bits() >= 8 && !src_dtype.is_int() &&
-               !src_dtype.is_uint() && !src_dtype.is_bool() &&
-               src_dtype.lanes() == dst_dtype.lanes()) {
-      // Sub-byte float target (e.g. fp32 -> float4_e2m1fn): keep src_dtype so
-      // rounding happens once on shared->frag without double rounding via fp16.
-      result = src_dtype;
-    } else {
-      result = DataType::Float(16, dst_dtype.lanes());
-    }
+DataType SelectStagingDType(DataType dtype) {
+  if (dtype.bits() >= 8) {
+    return dtype;
   }
-  ICHECK_GE(result.bits(), 8)
-      << "Staging buffer dtype must be at least 8-bit, got " << result;
-  ICHECK_EQ(result.lanes(), dst_dtype.lanes())
-      << "Staging buffer dtype must preserve vector lanes: " << result << " vs "
-      << dst_dtype;
-  return result;
+  if (dtype.is_int()) {
+    return DataType::Int(8, dtype.lanes());
+  }
+  if (dtype.is_uint() || dtype.is_bool()) {
+    return DataType::UInt(8, dtype.lanes());
+  }
+  return DataType::Float(16, dtype.lanes());
 }
 
 // Lower a fragment->fragment copy whose endpoints hold incompatible thread
@@ -208,7 +197,7 @@ Stmt LowerFragmentRelayout(const CopyNode &op, const LowerArgs &lower_args,
     ++src_dim;
   }
 
-  DataType staging_dtype = SelectStagingDType(op.src->dtype, op.dst->dtype);
+  DataType staging_dtype = SelectStagingDType(op.src->dtype);
   Buffer staging = lower_args.alloc_shared_workspace(
       staging_shape, staging_dtype, "copy_staging");
 

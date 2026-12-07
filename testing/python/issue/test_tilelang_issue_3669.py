@@ -69,6 +69,7 @@ def _make_issue_3669_kernel(b_p_in_shared: bool):
 
 
 @tilelang.testing.requires_cuda
+@tilelang.testing.requires_cuda_compute_version_ge(8, 0)
 def test_fragment_copy_between_conflicting_gemm_layouts():
     torch.manual_seed(0)
     q = torch.randn(1, 256, 4, K, device="cuda")
@@ -89,6 +90,7 @@ def test_fragment_copy_between_conflicting_gemm_layouts():
 
 
 @tilelang.testing.requires_cuda
+@tilelang.testing.requires_cuda_compute_version_ge(8, 0)
 def test_multiple_conflicting_fragment_copies_in_same_block():
     """Multiple T.copy(b_s, b_p) in one block must each allocate and lower cleanly."""
 
@@ -148,6 +150,7 @@ def test_multiple_conflicting_fragment_copies_in_same_block():
 
 
 @tilelang.testing.requires_cuda
+@tilelang.testing.requires_cuda_compute_version_ge(8, 0)
 def test_indirect_fragment_copy_followed_by_parallel():
     """gemm1(b_s) -> T.copy(b_s, b_p) -> T.Parallel(b_p -> b_q) -> gemm2(b_q).
 
@@ -257,8 +260,9 @@ def test_large_tile_uses_dynamic_shared_memory():
 
 
 @tilelang.testing.requires_cuda
-def test_sliced_fragment_copy_preserves_untouched_tail():
-    """T.copy(b_s[:64, :], b_p[:128, :]) must only overwrite b_p[:64, :] and preserve b_p[64:128, :]."""
+@tilelang.testing.requires_cuda_compute_version_ge(8, 0)
+def test_sliced_fragment_copy_preserves_prefix_and_tail():
+    """Copy source rows 16–79 into destination rows 32–95, preserving both ends."""
 
     def make_kernel(b_p_in_shared: bool):
         @T.prim_func
@@ -280,9 +284,10 @@ def test_sliced_fragment_copy_preserves_untouched_tail():
                 T.copy(k, s_k)
                 T.copy(v, s_v)
                 T.clear(b_s)
-                T.gemm(s_q, s_k, b_s, transpose_B=True, policy=T.GemmWarpPolicy.FullRow)
+                # Distribute warps across columns so the offset row slice spans all warps.
+                T.gemm(s_q, s_k, b_s, transpose_B=True, policy=T.GemmWarpPolicy.FullCol)
                 T.fill(b_p, 1.0)
-                T.copy(b_s[:64, :], b_p[:BT, :])
+                T.copy(b_s[16:80, :], b_p[32:BT, :])
                 T.clear(b_o)
                 T.gemm(b_p, s_v, b_o, policy=T.GemmWarpPolicy.FullRow)
                 T.copy(b_o, o)
@@ -307,17 +312,18 @@ def test_sliced_fragment_copy_preserves_untouched_tail():
 
 
 @tilelang.testing.requires_cuda
-def test_non_copy_parallel_conflict_still_fails():
-    """A genuine layout conflict inside T.Parallel (not T.copy) must still raise."""
+@pytest.mark.parametrize("operation", ["parallel", "divergent_copy", "mixed_dtype_copy"])
+def test_unsupported_layout_conflict_still_fails(operation):
+    dst_dtype = "bool" if operation == "mixed_dtype_copy" else "float32"
 
     @T.prim_func
     def kernel(
         x: T.Tensor((64,), "float32"),
-        o: T.Tensor((64,), "float32"),
+        o: T.Tensor((64,), dst_dtype),
     ):
         with T.Kernel(1, threads=64):
             b_s = T.alloc_fragment((64,), "float32")
-            b_p = T.alloc_fragment((64,), "float32")
+            b_p = T.alloc_fragment((64,), dst_dtype)
             T.annotate_layout(
                 {
                     b_s: T.Fragment((64,), forward_thread_fn=lambda i: i, forward_index_fn=lambda i: 0),
@@ -325,8 +331,14 @@ def test_non_copy_parallel_conflict_still_fails():
                 }
             )
             T.copy(x, b_s)
-            for i in T.Parallel(64):
-                b_p[i] = b_s[i] * 0.5
+            if operation == "parallel":
+                for i in T.Parallel(64):
+                    b_p[i] = b_s[i] * 0.5
+            elif operation == "divergent_copy":
+                if T.get_thread_binding() % 2 == 0:
+                    T.copy(b_s, b_p)
+            else:
+                T.copy(b_s, b_p)
             T.copy(b_p, o)
 
     with pytest.raises(tvm.error.InternalError, match="Layout infer conflict"):
