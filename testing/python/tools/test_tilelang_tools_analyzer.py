@@ -1,6 +1,6 @@
 import tilelang
 import tilelang.language as T
-from tilelang.tools import Analyzer
+from tilelang.tools import Analyzer, DeviceInfo
 
 
 class _Device:
@@ -69,3 +69,11 @@ def test_analyzer_resets_grid_extents_for_each_prim_func():
 
     assert result.total_flops == 2 * 32 * 32 * 32
     assert result.total_global_bytes == 6_144
+
+
+def test_analyzer_accepts_device_info():
+    result = Analyzer.analysis(_gemm.get_tir(), DeviceInfo("80"))
+
+    assert result.total_flops == 2 * 64 * 64 * 64
+    assert result.total_global_bytes == 40_960
+    assert result.expected_tflops is not None

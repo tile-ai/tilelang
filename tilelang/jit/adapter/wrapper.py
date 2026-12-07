@@ -430,7 +430,7 @@ class TLCUDASourceWrapper:
         init_l2_persistent_map = ""
         for buffer_name, (hit_ratio, size_in_bytes) in self.l2_persistent_map[function_name].items():
             # get persisting_l2_cache_max_size
-            from tilelang.carver.arch.driver import get_persisting_l2_cache_max_size
+            from tilelang.cuda.driver import get_persisting_l2_cache_max_size
 
             persisting_l2_cache_max_size = get_persisting_l2_cache_max_size()
             try:
