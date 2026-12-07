@@ -15,6 +15,7 @@ tilelang.testing.set_random_seed()
         (32, 192, "float16", 8),
         (32, 192, "float8_e4m3fn", 8),
         (32, 48, "float16", 4),
+        (32, 4, "float16", 8),
         (32, 64, "float16", 8),
         (32, 128, "float16", 8),
     ],

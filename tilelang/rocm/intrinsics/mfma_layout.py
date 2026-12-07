@@ -196,6 +196,9 @@ def make_mfma_swizzle_layout(shared_buf, vecSize=8):
 
     elemsPerOneBanksRow = (numBanks * bankBitWidth) // typeWidthInBit
     perPhase = max(1, elemsPerOneBanksRow // innerDimLength)
+    # XOR with phase in [0, maxPhase) stays in [0, numVecs) iff maxPhase is a
+    # power of two dividing numVecs (maxPhase = 1 when innerDimLength < vecSize
+    # or not divisible by vecSize, avoiding % 0).
     if innerDimLength % vecSize == 0 and innerDimLength >= vecSize:
         numVecs = innerDimLength // vecSize
         maxPhaseLimit = min(SIMDWidth // perPhase, numVecs & -numVecs)
