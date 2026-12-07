@@ -57,6 +57,10 @@ def is_hopper_arch(arch: TileDevice) -> bool:
     return all(conditions)
 
 
+def is_blackwell_arch(arch: TileDevice) -> bool:
+    return is_cuda_arch(arch) and 100 <= arch.sm_version < 130
+
+
 def has_mma_support(arch: TileDevice) -> bool:
     conditions = [True]
     conditions.append(is_cuda_arch(arch))
@@ -106,6 +110,7 @@ ada_tensorcore_supported = [
     ("float8_e4m3", "float32"),
 ]
 hopper_tensorcore_supported = ada_tensorcore_supported
+blackwell_tensorcore_supported = hopper_tensorcore_supported
 
 
 # TODO(lei): we should consider the dtype of the input a and b
@@ -120,6 +125,8 @@ def is_tensorcore_supported_precision(in_dtype: str, accum_dtype: str, arch: Til
         return (in_dtype, accum_dtype) in ada_tensorcore_supported
     elif is_hopper_arch(arch):
         return (in_dtype, accum_dtype) in hopper_tensorcore_supported
+    elif is_blackwell_arch(arch):
+        return (in_dtype, accum_dtype) in blackwell_tensorcore_supported
     else:
         raise ValueError(f"Unsupported architecture: {arch}")
 
@@ -186,6 +193,7 @@ __all__ = [
     "is_ampere_arch",
     "is_ada_arch",
     "is_hopper_arch",
+    "is_blackwell_arch",
     "is_tensorcore_supported_precision",
     "has_mma_support",
     "CUDA",

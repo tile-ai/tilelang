@@ -15,9 +15,22 @@ target read as older than sm_70 and silently lost its Hopper dispatch.
 No GPU is needed: the defect and the fix are pure string parsing.
 """
 
+import pytest
 import tilelang.testing
+from tilelang.carver import arch as carver_arch
 from tilelang.carver.arch import cuda as carver_cuda
-from tilelang.carver.arch.cuda import CUDA, check_sm_version, has_mma_support, is_ada_arch, is_ampere_arch, is_hopper_arch, is_volta_arch
+from tilelang.carver.arch.arch_base import TileDevice
+from tilelang.carver.arch.cuda import (
+    CUDA,
+    check_sm_version,
+    has_mma_support,
+    is_ada_arch,
+    is_ampere_arch,
+    is_blackwell_arch,
+    is_hopper_arch,
+    is_tensorcore_supported_precision,
+    is_volta_arch,
+)
 from tilelang.carver import matmul_analysis
 
 
@@ -61,8 +74,13 @@ def _cuda_arch_with_sm_version(sm_version: int) -> CUDA:
     predicates below only read ``sm_version`` plus ``isinstance(arch, CUDA)``.
     """
     arch = CUDA.__new__(CUDA)
+    arch.target = f"cuda -arch=sm_{sm_version}"
     arch.sm_version = sm_version
     return arch
+
+
+class _NonCudaArch(TileDevice):
+    """Non-CUDA device with no ``sm_version`` attribute."""
 
 
 def test_lettered_arch_keeps_capability_dispatch():
@@ -72,9 +90,47 @@ def test_lettered_arch_keeps_capability_dispatch():
     assert not is_volta_arch(hopper)
     assert not is_ampere_arch(hopper)
     assert not is_ada_arch(hopper)
+    assert not is_blackwell_arch(hopper)
 
     blackwell = _cuda_arch_with_sm_version(check_sm_version("sm_100a"))
+    assert is_blackwell_arch(blackwell)
     assert has_mma_support(blackwell)
+
+
+def test_is_blackwell_arch():
+    assert carver_arch.is_blackwell_arch is is_blackwell_arch
+    for sm in (100, 103, 110, 120, 121):
+        assert is_blackwell_arch(_cuda_arch_with_sm_version(sm)), sm
+    for sm in (70, 80, 89, 90, 130):
+        assert not is_blackwell_arch(_cuda_arch_with_sm_version(sm)), sm
+    # Short-circuit on non-CUDA TileDevice without reading ``sm_version``.
+    assert not is_blackwell_arch(_NonCudaArch())
+
+
+def test_blackwell_tensorcore_supported_precision():
+    supported_pairs = (
+        ("bfloat16", "float32"),
+        ("float16", "float32"),
+        ("float16", "float16"),
+        ("int8", "int32"),
+        ("float8_e5m2", "float32"),
+        ("float8_e4m3", "float32"),
+    )
+    unsupported_pairs = (
+        ("float32", "float32"),
+        ("float64", "float64"),
+        ("float4_e2m1fn", "float32"),
+    )
+    for arch_str in ("sm_100", "sm_100a", "sm_103a", "sm_110", "sm_120", "sm_120a", "sm_120f", "sm_121a"):
+        arch = _cuda_arch_with_sm_version(check_sm_version(arch_str))
+        for in_dtype, accum_dtype in supported_pairs:
+            assert is_tensorcore_supported_precision(in_dtype, accum_dtype, arch), (arch_str, in_dtype, accum_dtype)
+        for in_dtype, accum_dtype in unsupported_pairs:
+            assert not is_tensorcore_supported_precision(in_dtype, accum_dtype, arch), (arch_str, in_dtype, accum_dtype)
+
+    future = _cuda_arch_with_sm_version(check_sm_version("sm_130"))
+    with pytest.raises(ValueError, match="Unsupported architecture"):
+        is_tensorcore_supported_precision("float16", "float32", future)
 
 
 def test_matmul_analysis_shares_one_parser():
