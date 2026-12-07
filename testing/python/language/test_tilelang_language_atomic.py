@@ -1499,6 +1499,87 @@ def test_atomic_addx4_return_prev_bf16():
     run_atomic_addx4_return_prev_16bit(T.bfloat16, torch.bfloat16)
 
 
+# ======================= Mixed-dtype atomic_addx2/x4 (issue #4557) =======================
+
+
+def run_atomic_addx_mixed_return_prev(op, src_dtype, dst_dtype, n, nthreads):
+    # The non-ret mixed f32->bf16 path already uses ToBfloat162; the ret path
+    # used to bit-cast the f32 source as bf16x2 and corrupt the destination.
+    width = n // nthreads
+    assert width in (2, 4) and op in ("atomic_addx2", "atomic_addx4")
+
+    @T.prim_func
+    def main(
+        Dst: T.Tensor((n,), dst_dtype),
+        Val: T.Tensor((n,), src_dtype),
+        Prev: T.Tensor((n,), dst_dtype),
+    ):
+        with T.Kernel(1, threads=nthreads):
+            tx = T.get_thread_binding(0)
+            if width == 2:
+                Prev[tx * 2 : tx * 2 + 2] = T.atomic_addx2(Dst[tx * 2], Val[tx * 2], return_prev=True)
+            else:
+                Prev[tx * 4 : tx * 4 + 4] = T.atomic_addx4(Dst[tx * 4], Val[tx * 4], return_prev=True)
+
+    kernel = tilelang.compile(main, target="cuda")
+    src = kernel.get_kernel_source()
+    assert ("AtomicAddx2Ret" if width == 2 else "AtomicAddx4Ret") in src, src
+    src_torch = getattr(torch, src_dtype)
+    dst_torch = getattr(torch, dst_dtype)
+    val = torch.tensor([1.5 + 0.5 * (i % 4) for i in range(n)], dtype=src_torch, device="cuda")
+    dst = torch.full((n,), 1.0, dtype=dst_torch, device="cuda")
+    prev = torch.zeros((n,), dtype=dst_torch, device="cuda")
+    ref = (dst.float() + val.float()).to(dst_torch)
+    kernel(dst, val, prev)
+    torch.testing.assert_close(prev, torch.ones((n,), dtype=dst_torch, device="cuda"), atol=1e-2, rtol=1e-2)
+    torch.testing.assert_close(dst, ref, atol=1e-2, rtol=1e-2)
+
+
+@tilelang.testing.requires_cuda
+@tilelang.testing.requires_cuda_compute_version_ge(7, 0)
+def test_atomic_addx2_f32_to_bf16_return_prev():
+    run_atomic_addx_mixed_return_prev("atomic_addx2", "float32", "bfloat16", n=32, nthreads=16)
+
+
+@tilelang.testing.requires_cuda
+@tilelang.testing.requires_cuda_compute_version_ge(7, 0)
+def test_atomic_addx4_f32_to_bf16_return_prev():
+    run_atomic_addx_mixed_return_prev("atomic_addx4", "float32", "bfloat16", n=32, nthreads=8)
+
+
+@tilelang.testing.requires_cuda
+def test_atomic_addx2_f16_to_f32_tight_input():
+    # Two f16 values are 4 bytes; loading them as float2 used to read 4 bytes
+    # past the end of a length-2 tensor.
+    @T.prim_func
+    def main(X: T.Tensor((2,), "float16"), Y: T.Tensor((2,), "float32")):
+        with T.Kernel(1, threads=1):
+            T.atomic_addx2(Y[0], X[0])
+
+    kernel = tilelang.compile(main, target="cuda")
+    x = torch.tensor([1.5, 2.5], dtype=torch.float16, device="cuda")
+    y = torch.zeros((2,), dtype=torch.float32, device="cuda")
+    kernel(x, y)
+    torch.testing.assert_close(y, torch.tensor([1.5, 2.5], dtype=torch.float32, device="cuda"), atol=1e-3, rtol=1e-3)
+
+
+@tilelang.testing.requires_cuda
+def test_atomic_addx2_f16_to_f32_unaligned_pairs():
+    # X[tx * 2] for tx=1 is 4-byte aligned, not 8. The old float2 bit-cast trapped
+    # with CUDA_ERROR_MISALIGNED_ADDRESS (716).
+    @T.prim_func
+    def main(X: T.Tensor((32,), "float16"), Y: T.Tensor((32,), "float32")):
+        with T.Kernel(1, threads=16):
+            tx = T.get_thread_binding(0)
+            T.atomic_addx2(Y[tx * 2], X[tx * 2])
+
+    kernel = tilelang.compile(main, target="cuda")
+    x = torch.tensor([1.0 + 0.25 * i for i in range(32)], dtype=torch.float16, device="cuda")
+    y = torch.zeros((32,), dtype=torch.float32, device="cuda")
+    kernel(x, y)
+    torch.testing.assert_close(y, x.float(), atol=1e-3, rtol=1e-3)
+
+
 # ======================= Atomic return value materialization =======================
 
 
