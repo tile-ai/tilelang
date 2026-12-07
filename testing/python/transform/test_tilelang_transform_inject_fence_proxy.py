@@ -1436,6 +1436,7 @@ def test_shared_load_does_not_trigger_fence_proxy():
     _check(before, after)
 
 
+@tilelang.testing.requires_cuda_compute_version_ge(9, 0)
 def test_cp_async_wait_before_wgmma_in_pipeline_drain_injects_fence_proxy():
     """The copies retired by the drain's wait need a fence before the last WGMMA.
 
