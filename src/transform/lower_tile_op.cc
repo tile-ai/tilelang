@@ -220,6 +220,12 @@ public:
     }
     for (const auto &[_, buffer] : f->buffer_map) {
       substituter.buffer_data_to_buffer_.Set(buffer->data, buffer);
+      // Symbolic dimensions in the function signature are kernel arguments.
+      for (const PrimExpr &dim : buffer->shape) {
+        if (auto var = dim.as<Var>()) {
+          substituter.uniform_vars_.insert(var.value());
+        }
+      }
     }
     auto target = f->GetAttr<Target>(tvm::attr::kTarget);
     ICHECK(target.defined()) << "LowerTileOpPass: Require the target attribute";
@@ -1048,6 +1054,12 @@ private:
   }
 
   Stmt VisitStmt_(const IfThenElseNode *op) final {
+    if (ws_partition_branch_.same_as(GetRef<IfThenElse>(op))) {
+      // Each side is a contiguous group of whole warps. The base visitor
+      // narrows thread_bounds per side; staging checks both fragment owners
+      // against those bounds and ThreadSync emits the group's partial barrier.
+      return IRMutatorWithAnalyzer::VisitStmt_(op);
+    }
     return VisitGuardedStmt(op, op->condition);
   }
 
@@ -1242,6 +1254,22 @@ private:
   }
 
   Stmt VisitStmt_(const AttrStmtNode *op) final {
+    IfThenElse saved_partition = ws_partition_branch_;
+    if (op->attr_key == attr::kWarpSpecializationScope &&
+        thread_binding_.defined() && TargetIsCuda(target_)) {
+      if (auto branch = op->body.as<IfThenElse>()) {
+        const auto *split = branch.value()->condition.as<LTNode>();
+        if (split && split->a.same_as(thread_binding_->var)) {
+          const auto *cut = split->b.as<IntImmNode>();
+          int warp_size = TargetCudaGetWarpSize(target_);
+          if (cut && cut->value > 0 && cut->value < thread_block_size_ &&
+              cut->value % warp_size == 0 &&
+              thread_block_size_ % warp_size == 0) {
+            ws_partition_branch_ = branch.value();
+          }
+        }
+      }
+    }
     bool saved_multi_dim_thread_block = has_multi_dim_thread_block_;
     if (op->attr_key == tirx::attr::thread_extent) {
       IterVar iv = Downcast<IterVar>(op->node);
@@ -1262,6 +1290,7 @@ private:
     }
     Stmt res = arith::IRMutatorWithAnalyzer::VisitStmt_(op);
     has_multi_dim_thread_block_ = saved_multi_dim_thread_block;
+    ws_partition_branch_ = saved_partition;
     return res;
   }
 
@@ -1528,6 +1557,7 @@ private:
   // exists. Stays undefined for targets without thread bindings (e.g. CPU).
   IterVar thread_binding_;
   std::unordered_set<Var, ObjectPtrHash, ObjectPtrEqual> uniform_vars_;
+  IfThenElse ws_partition_branch_{nullptr};
   bool in_divergent_branch_{false};
   bool has_multi_dim_thread_block_{false};
   size_t thread_block_size_ = 0;

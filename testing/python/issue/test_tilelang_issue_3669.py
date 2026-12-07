@@ -159,11 +159,13 @@ def test_indirect_fragment_copy_followed_by_parallel():
     """
 
     def make_kernel(b_p_in_shared: bool):
+        seq_len = T.dynamic("seq_len")
+
         @T.prim_func
         def kernel(
             q: T.Tensor((BT, K), "float32"),
-            k: T.Tensor((BS, K), "float32"),
-            v: T.Tensor((BS, BV), "float32"),
+            k: T.Tensor((seq_len, K), "float32"),
+            v: T.Tensor((seq_len, BV), "float32"),
             o: T.Tensor((BT, BV), "float32"),
         ):
             with T.Kernel(1, threads=128):
@@ -176,16 +178,17 @@ def test_indirect_fragment_copy_followed_by_parallel():
                 b_o = T.alloc_fragment((BT, BV), "float32")
 
                 T.copy(q, s_q)
-                T.copy(k, s_k)
-                T.copy(v, s_v)
-
-                T.clear(b_s)
-                T.gemm(s_q, s_k, b_s, transpose_B=True, policy=T.GemmWarpPolicy.FullRow)
-                T.copy(b_s, b_p)
-                for i, j in T.Parallel(BT, BS):
-                    b_q[i, j] = T.max(b_p[i, j], 0.0)
                 T.clear(b_o)
-                T.gemm(b_q, s_v, b_o, policy=T.GemmWarpPolicy.FullRow)
+                for tile in T.Pipelined(T.ceildiv(seq_len, BS), num_stages=1):
+                    T.copy(k[tile * BS : (tile + 1) * BS, :], s_k)
+                    T.copy(v[tile * BS : (tile + 1) * BS, :], s_v)
+
+                    T.clear(b_s)
+                    T.gemm(s_q, s_k, b_s, transpose_B=True, policy=T.GemmWarpPolicy.FullRow)
+                    T.copy(b_s, b_p)
+                    for i, j in T.Parallel(BT, BS):
+                        b_q[i, j] = T.max(b_p[i, j], 0.0)
+                    T.gemm(b_q, s_v, b_o, policy=T.GemmWarpPolicy.FullRow)
                 T.copy(b_o, o)
 
         return tilelang.compile(
@@ -198,8 +201,8 @@ def test_indirect_fragment_copy_followed_by_parallel():
 
     torch.manual_seed(2)
     q = torch.randn(BT, K, device="cuda")
-    k = torch.randn(BS, K, device="cuda")
-    v = torch.randn(BS, BV, device="cuda")
+    k = torch.randn(2 * BS, K, device="cuda")
+    v = torch.randn(2 * BS, BV, device="cuda")
 
     o_staged = torch.zeros(BT, BV, device="cuda")
     o_ref = torch.zeros(BT, BV, device="cuda")
