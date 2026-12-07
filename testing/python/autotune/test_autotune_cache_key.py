@@ -160,3 +160,23 @@ def test_cache_key_handles_extra_t_const_kwargs_and_preserves_them():
 
     assert key_m1024_direct != key_m2048_direct
     assert key_m1024_direct != key_m1024_untuned
+
+
+def _posonly_tunable_with_extras(threads=128, /, **extras):
+    return (threads, extras)
+
+
+def test_cache_key_positional_only_tunable_not_overwritten_by_extra_kwarg():
+    params = inspect.signature(_posonly_tunable_with_extras).parameters
+    configs = [{"threads": 64}, {"threads": 256}]
+    filtered_key = ((), ())
+
+    tuner_64 = AutoTuner(_posonly_tunable_with_extras, configs=configs)
+    tuner_64.set_kernel_parameters(filtered_key, params, raw_parameters=((64,), {"threads": 7}))
+
+    tuner_256 = AutoTuner(_posonly_tunable_with_extras, configs=configs)
+    tuner_256.set_kernel_parameters(filtered_key, params, raw_parameters=((256,), {"threads": 7}))
+
+    assert tuner_64._get_explicit_tunable_overrides(params) == {"threads": 64}
+    assert tuner_256._get_explicit_tunable_overrides(params) == {"threads": 256}
+    assert tuner_64.generate_cache_key(params, {}) != tuner_256.generate_cache_key(params, {})
