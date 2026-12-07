@@ -137,6 +137,9 @@ struct LowerArgs {
   /// An enclosing branch may execute on only a subset of the block.
   bool in_divergent_branch = false;
 
+  /// Whether an expression is known to have the same value across the block.
+  std::function<bool(const PrimExpr &)> is_block_uniform;
+
   // Callbacks used by op lowerings to request pass-owned resources or report
   // metadata that later passes need.
   AddWorkspaceCallback add_workspace = nullptr;

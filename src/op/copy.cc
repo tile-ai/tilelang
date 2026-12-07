@@ -55,7 +55,7 @@ bool FragmentThreadsContainedIn(const Fragment &frag,
 bool CanRelayoutFragmentCopy(const CopyNode &op, const LowerArgs &lower_args,
                              arith::Analyzer *analyzer) {
   if (!IsRelayoutEligibleFragmentCopy(op, lower_args.target) ||
-      op.src->dtype != op.dst->dtype ||
+      op.src->dtype != op.dst->dtype || !lower_args.is_block_uniform ||
       lower_args.alloc_shared_workspace == nullptr ||
       lower_args.has_multi_dim_thread_block || lower_args.in_divergent_branch) {
     return false;
@@ -77,44 +77,15 @@ bool CanRelayoutFragmentCopy(const CopyNode &op, const LowerArgs &lower_args,
   if (!src_frag.has_value() || !dst_frag.has_value()) {
     return false;
   }
-  // Reject slices whose offsets or extents may vary per thread (referencing
-  // threadIdx, a BufferLoad, a Call, or a Bind var backed by a BufferLoad):
-  // evaluating src_range on the source-owning thread and dst_range on the
-  // destination-owning thread would silently disagree on which slice is copied.
-  std::unordered_set<Var, ObjectPtrHash, ObjectPtrEqual> thread_index_vars;
-  PostOrderVisit(lower_args.thread_index, [&](const ObjectRef &node) {
-    if (const auto *v = node.as<VarNode>()) {
-      thread_index_vars.insert(GetRef<Var>(v));
-    }
-  });
-  auto range_may_be_thread_varying = [&](const Array<Range> &ranges) {
+  // Both owners must agree on the slice, including offsets and extents
+  // expressed through Bind aliases.
+  for (const auto &ranges : {op.src_range, op.dst_range}) {
     for (const Range &r : ranges) {
-      bool varying = false;
-      auto check = [&](const PrimExpr &e) {
-        PostOrderVisit(e, [&](const ObjectRef &node) {
-          if (node->IsInstance<BufferLoadNode>() ||
-              node->IsInstance<CallNode>()) {
-            varying = true;
-          } else if (const auto *v = node.as<VarNode>()) {
-            Var var = GetRef<Var>(v);
-            if (thread_index_vars.count(var) ||
-                lower_args.bind_var_to_expr.count(var)) {
-              varying = true;
-            }
-          }
-        });
-      };
-      check(r->min);
-      check(r->extent);
-      if (varying) {
-        return true;
+      if (!lower_args.is_block_uniform(r->min) ||
+          !lower_args.is_block_uniform(r->extent)) {
+        return false;
       }
     }
-    return false;
-  };
-  if (range_may_be_thread_varying(op.src_range) ||
-      range_may_be_thread_varying(op.dst_range)) {
-    return false;
   }
   // Every source element in op.src_range (including extent-1 sliced dims) must
   // be provably in-bounds of op.src: an out-of-bounds fragment coordinate has

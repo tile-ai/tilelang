@@ -1222,6 +1222,9 @@ private:
                                      : loop_mbar_phase_stack_.back();
     lower_args.mbarrier_buffer = &mbarrier_buffer_;
     lower_args.cluster_size = cluster_size_;
+    lower_args.is_block_uniform = [this](const PrimExpr &expr) {
+      return IsBlockUniform(expr);
+    };
     lower_args.in_divergent_branch = in_divergent_branch_;
     lower_args.has_multi_dim_thread_block = has_multi_dim_thread_block_;
     lower_args.add_workspace = add_workspace_callback;

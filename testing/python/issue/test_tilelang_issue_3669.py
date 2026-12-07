@@ -345,5 +345,35 @@ def test_unsupported_layout_conflict_still_fails(operation):
         tilelang.compile(kernel)
 
 
+@tilelang.testing.requires_cuda
+@pytest.mark.parametrize("thread_varying", [True, False])
+def test_fragment_copy_with_bound_slice_offset(thread_varying):
+    @T.prim_func
+    def kernel(x: T.Tensor((64,), "float32"), o: T.Tensor((32,), "float32")):
+        with T.Kernel(1, threads=64):
+            src = T.alloc_fragment((64,), "float32")
+            dst = T.alloc_fragment((32,), "float32")
+            T.annotate_layout(
+                {
+                    src: T.Fragment((64,), forward_thread_fn=lambda i: i, forward_index_fn=lambda i: 0),
+                    dst: T.Fragment((32,), forward_thread_fn=lambda i: i // 2, forward_index_fn=lambda i: i % 2),
+                }
+            )
+            T.copy(x, src)
+            offset = T.get_thread_binding() % 2 if thread_varying else T.int32(0)
+            T.copy(src[offset : offset + 32], dst)
+            T.copy(dst, o)
+
+    config = {tilelang.PassConfigKey.TL_SIMPLIFY: {tilelang.PassConfigKey.TL_SIMPLIFY_ENABLE_LET_INLINE: False}}
+    if thread_varying:
+        with pytest.raises(tvm.error.InternalError, match="Layout infer conflict"):
+            tilelang.compile(kernel, pass_configs=config)
+    else:
+        x = torch.arange(64, dtype=torch.float32, device="cuda")
+        o = torch.empty(32, dtype=torch.float32, device="cuda")
+        tilelang.compile(kernel, pass_configs=config)(x, o)
+        torch.testing.assert_close(o, x[:32], rtol=0, atol=0)
+
+
 if __name__ == "__main__":
     tilelang.testing.main()
