@@ -183,6 +183,7 @@ def test_trailing_assumes_lower_and_run():
     assert A[0] == 1.0
 
 
+@tilelang.testing.requires_cuda(support_required="compile-only")
 def test_assume_only_sequence_keeps_runtime_checks():
     # A sequence made only of assumes has no statement to carry the runtime
     # checks, and RemoveNoOp would drop markers on an empty body. The checks
