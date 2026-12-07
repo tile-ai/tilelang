@@ -682,9 +682,11 @@ ThreadGuards AnalyzeThreadGuards(const ConstrSet &context,
         guards.runtime_divergent = true;
       }
     }
+    return reads_private;
   };
 
   for (const Constr &fact : context.constrs_) {
+    bool reads_private = false;
     if (fact.kind == Constr::kBindValue) {
       const PrimExpr &value = fact.value;
       bound_properties[fact.var.get()] = checker.Analyze(value);
@@ -715,16 +717,17 @@ ThreadGuards AnalyzeThreadGuards(const ConstrSet &context,
     } else if (fact.is_assume) {
       // Assumptions state facts rather than branching control flow.
       auto assume_prop = checker.Analyze(fact.value);
-      if (assume_prop.block_uniform && assume_prop.reusable &&
-          !assume_prop.reads_private_storage) {
+      reads_private = assume_prop.reads_private_storage;
+      if (assume_prop.block_uniform && assume_prop.reusable && !reads_private) {
         guards.uniform_premises.constrs_.push_back(fact);
       }
     } else if (!branch.defined()) {
-      analyze(fact.value);
+      reads_private = analyze(fact.value);
+    } else {
+      reads_private = checker.Analyze(fact.value).reads_private_storage;
     }
     // Append after analyzing so a guard is never proved under itself.
-    if (fact.kind != Constr::kConstr ||
-        !checker.Analyze(fact.value).reads_private_storage) {
+    if (!reads_private) {
       premises.constrs_.push_back(fact);
     }
   }
@@ -877,18 +880,25 @@ private:
     return res;
   }
 
+  std::optional<std::pair<int64_t, int64_t>> EvalPair(const PrimExpr &a,
+                                                      const PrimExpr &b) {
+    auto va = VisitExpr(a);
+    auto vb = va ? VisitExpr(b) : std::nullopt;
+    return vb ? std::optional<std::pair<int64_t, int64_t>>({*va, *vb})
+              : std::nullopt;
+  }
+
   template <typename Fn>
   Result EvalBin(DataType dtype, const PrimExpr &a, const PrimExpr &b, Fn fn) {
     if (!IsSupportedIntScalar(dtype)) {
       return std::nullopt;
     }
-    auto va = VisitExpr(a);
-    auto vb = va ? VisitExpr(b) : std::nullopt;
-    if (!vb) {
+    auto p = EvalPair(a, b);
+    if (!p) {
       return std::nullopt;
     }
-    return NormalizeInt(
-        dtype, fn(static_cast<uint64_t>(*va), static_cast<uint64_t>(*vb)));
+    return NormalizeInt(dtype, fn(static_cast<uint64_t>(p->first),
+                                  static_cast<uint64_t>(p->second)));
   }
 
   Result EvalDivMod(DataType dtype, const PrimExpr &a, const PrimExpr &b,
@@ -896,24 +906,24 @@ private:
     if (!IsSupportedIntScalar(dtype)) {
       return std::nullopt;
     }
-    auto va = VisitExpr(a);
-    auto vb = va ? VisitExpr(b) : std::nullopt;
-    if (!vb || *vb == 0) {
+    auto p = EvalPair(a, b);
+    if (!p || p->second == 0) {
       return std::nullopt;
     }
     if (dtype.is_uint()) {
-      uint64_t ua = static_cast<uint64_t>(*va), ub = static_cast<uint64_t>(*vb);
+      uint64_t ua = static_cast<uint64_t>(p->first);
+      uint64_t ub = static_cast<uint64_t>(p->second);
       return NormalizeInt(dtype, is_mod ? (ua % ub) : (ua / ub));
     }
     int64_t min_val = dtype.bits() >= 64 ? std::numeric_limits<int64_t>::min()
                                          : -(int64_t{1} << (dtype.bits() - 1));
-    if (*va == min_val && *vb == -1) {
+    if (p->first == min_val && p->second == -1) {
       return std::nullopt;
     }
-    int64_t q = *va / *vb, r = *va % *vb;
-    if (is_floor && r != 0 && ((r < 0) != (*vb < 0))) {
+    int64_t q = p->first / p->second, r = p->first % p->second;
+    if (is_floor && r != 0 && ((r < 0) != (p->second < 0))) {
       --q;
-      r += *vb;
+      r += p->second;
     }
     return NormalizeInt(dtype, static_cast<uint64_t>(is_mod ? r : q));
   }
@@ -923,28 +933,25 @@ private:
     if (!IsSupportedIntScalar(dtype)) {
       return std::nullopt;
     }
-    auto va = VisitExpr(a);
-    auto vb = va ? VisitExpr(b) : std::nullopt;
-    if (!vb) {
+    auto p = EvalPair(a, b);
+    if (!p) {
       return std::nullopt;
     }
-    bool a_lt_b = dtype.is_uint()
-                      ? static_cast<uint64_t>(*va) < static_cast<uint64_t>(*vb)
-                      : *va < *vb;
-    return (is_max ? !a_lt_b : a_lt_b) ? *va : *vb;
+    bool a_lt_b = dtype.is_uint() ? static_cast<uint64_t>(p->first) <
+                                        static_cast<uint64_t>(p->second)
+                                  : p->first < p->second;
+    return (is_max ? !a_lt_b : a_lt_b) ? p->first : p->second;
   }
 
-  template <typename SignedFn, typename UnsignedFn>
-  Result EvalCmp(const PrimExpr &a, const PrimExpr &b, SignedFn sfn,
-                 UnsignedFn ufn) {
-    auto va = VisitExpr(a);
-    auto vb = va ? VisitExpr(b) : std::nullopt;
-    if (!vb) {
+  template <typename Fn>
+  Result EvalCmp(const PrimExpr &a, const PrimExpr &b, Fn fn) {
+    auto p = EvalPair(a, b);
+    if (!p) {
       return std::nullopt;
     }
-    bool r = a.dtype().is_uint()
-                 ? ufn(static_cast<uint64_t>(*va), static_cast<uint64_t>(*vb))
-                 : sfn(*va, *vb);
+    bool r = a.dtype().is_uint() ? fn(static_cast<uint64_t>(p->first),
+                                      static_cast<uint64_t>(p->second))
+                                 : fn(p->first, p->second);
     return r ? 1 : 0;
   }
 
@@ -976,27 +983,22 @@ private:
     return EvalMinMax(op->dtype, op->a, op->b, true);
   }
   Result VisitExpr_(const EQNode *op) final {
-    return EvalCmp(op->a, op->b, std::equal_to<int64_t>{},
-                   std::equal_to<uint64_t>{});
+    return EvalCmp(op->a, op->b, std::equal_to<>{});
   }
   Result VisitExpr_(const NENode *op) final {
-    return EvalCmp(op->a, op->b, std::not_equal_to<int64_t>{},
-                   std::not_equal_to<uint64_t>{});
+    return EvalCmp(op->a, op->b, std::not_equal_to<>{});
   }
   Result VisitExpr_(const LTNode *op) final {
-    return EvalCmp(op->a, op->b, std::less<int64_t>{}, std::less<uint64_t>{});
+    return EvalCmp(op->a, op->b, std::less<>{});
   }
   Result VisitExpr_(const LENode *op) final {
-    return EvalCmp(op->a, op->b, std::less_equal<int64_t>{},
-                   std::less_equal<uint64_t>{});
+    return EvalCmp(op->a, op->b, std::less_equal<>{});
   }
   Result VisitExpr_(const GTNode *op) final {
-    return EvalCmp(op->a, op->b, std::greater<int64_t>{},
-                   std::greater<uint64_t>{});
+    return EvalCmp(op->a, op->b, std::greater<>{});
   }
   Result VisitExpr_(const GENode *op) final {
-    return EvalCmp(op->a, op->b, std::greater_equal<int64_t>{},
-                   std::greater_equal<uint64_t>{});
+    return EvalCmp(op->a, op->b, std::greater_equal<>{});
   }
 
   Result VisitExpr_(const CallNode *op) final {
@@ -1031,30 +1033,27 @@ private:
     if (op->args.size() != 2) {
       return std::nullopt;
     }
-    auto a = VisitExpr(op->args[0]);
-    auto b = a ? VisitExpr(op->args[1]) : std::nullopt;
-    if (!b) {
+    auto p = EvalPair(op->args[0], op->args[1]);
+    if (!p) {
       return std::nullopt;
     }
-    uint64_t ua = static_cast<uint64_t>(*a), ub = static_cast<uint64_t>(*b);
+    uint64_t ua = static_cast<uint64_t>(p->first);
+    uint64_t ub = static_cast<uint64_t>(p->second);
     if (op->op.same_as(op_bitwise_and)) {
-      return op->dtype.is_bool() ? (*a != 0 && *b != 0 ? 1 : 0)
-                                 : NormalizeInt(op->dtype, ua & ub);
+      return NormalizeInt(op->dtype, ua & ub);
     }
     if (op->op.same_as(op_bitwise_or)) {
-      return op->dtype.is_bool() ? (*a != 0 || *b != 0 ? 1 : 0)
-                                 : NormalizeInt(op->dtype, ua | ub);
+      return NormalizeInt(op->dtype, ua | ub);
     }
     if (op->op.same_as(op_bitwise_xor)) {
-      return op->dtype.is_bool() ? ((*a != 0) != (*b != 0) ? 1 : 0)
-                                 : NormalizeInt(op->dtype, ua ^ ub);
+      return NormalizeInt(op->dtype, ua ^ ub);
     }
     int bits = op->dtype.bits();
-    if (op->dtype.is_bool() || *b < 0 ||
-        static_cast<uint64_t>(*b) >= static_cast<uint64_t>(bits)) {
+    if (op->dtype.is_bool() || p->second < 0 ||
+        static_cast<uint64_t>(p->second) >= static_cast<uint64_t>(bits)) {
       return std::nullopt;
     }
-    unsigned shift = static_cast<unsigned>(*b);
+    unsigned shift = static_cast<unsigned>(p->second);
     if (op->op.same_as(op_shift_left)) {
       return NormalizeInt(op->dtype, ua << shift);
     }
@@ -1063,7 +1062,8 @@ private:
         uint64_t mask = bits == 64 ? ~uint64_t{0} : ((uint64_t{1} << bits) - 1);
         return NormalizeInt(op->dtype, (ua & mask) >> shift);
       }
-      int64_t res = (*a >= 0) ? (*a >> shift) : ~((~(*a)) >> shift);
+      int64_t res =
+          (p->first >= 0) ? (p->first >> shift) : ~((~p->first) >> shift);
       return NormalizeInt(op->dtype, static_cast<uint64_t>(res));
     }
     return std::nullopt;
@@ -1087,11 +1087,6 @@ std::optional<WarpParticipation>
 EvaluateThreadGuards(const ThreadGuards &guards,
                      const std::array<IterVar, 3> &axes, int warp_size) {
   const auto &predicates = guards.predicates;
-  if (predicates.empty()) {
-    WarpParticipation full;
-    full.full = true;
-    return full;
-  }
   std::array<const VarNode *, 3> axis_vars;
   std::array<int64_t, 3> mins;
   std::array<int64_t, 3> extents;
@@ -1304,16 +1299,16 @@ private:
   Stmt ProcessSharedSync_(const Stmt &stmt, const Call &call,
                           const std::string &scope) {
     bool reusable = true;
-    bool unresolved_static = false;
+    PrimExpr unresolved_pred;
     std::optional<WarpParticipation> group;
     std::optional<ThreadGuards> analyzed_guards;
+    const std::array<IterVar, 3> axes{tx_, ty_, tz_};
     if (auto it = sync_constraints_.find(stmt); it != sync_constraints_.end()) {
       auto &contexts = it->second;
       ICHECK(!contexts.empty());
       analyzed_guards = AnalyzeThreadGuards(contexts.back(), env_threads_);
       contexts.pop_back();
       const ThreadGuards &guards = *analyzed_guards;
-      const std::array<IterVar, 3> axes{tx_, ty_, tz_};
       std::optional<WarpParticipation> static_group;
       if (!guards.predicates.empty()) {
         static_group = EvaluateThreadGuards(guards, axes, warp_size_);
@@ -1326,12 +1321,11 @@ private:
                  "inside a divergent region whose participating threads are "
                  "not warp-uniform.";
         } else {
-          unresolved_static = true;
+          unresolved_pred = ConjoinPredicates(guards.predicates);
           // Symbolic or oversized launch extents: require a warp-uniformity
           // proof on the static guard predicates before lowering.
           ICHECK(ProveConditionUniformity(guards.uniform_premises, env_threads_,
-                                          ConjoinPredicates(guards.predicates),
-                                          warp_size_))
+                                          unresolved_pred, warp_size_))
               << "[ThreadSync] Cannot lower a required shared-memory sync "
                  "inside a divergent region whose participating threads are "
                  "not warp-uniform.";
@@ -1355,40 +1349,30 @@ private:
       thread_count = group->count;
       key = BarrierKey{{}, thread_count, reusable ? "" : scope, group->mask};
     } else {
-      const std::array<IterVar, 3> axes{tx_, ty_, tz_};
       const std::array<arith::ConstIntBound, 3> bounds{
           analyzer_->const_int_bound(tx_),
           analyzer_->const_int_bound(ty_),
           analyzer_->const_int_bound(tz_),
       };
-      bool full_extent = IsFullThreadExtent(tx_, bounds[0]) &&
-                         IsFullThreadExtent(ty_, bounds[1]) &&
-                         IsFullThreadExtent(tz_, bounds[2]);
-      if (unresolved_static) {
-        PrimExpr pred = ConjoinPredicates(analyzed_guards->predicates);
+      if (unresolved_pred.defined()) {
         arith::Analyzer full_analyzer;
         analyzed_guards->uniform_premises.Populate(full_analyzer);
-        if (full_analyzer.CanProve(pred)) {
+        if (full_analyzer.CanProve(unresolved_pred)) {
           if (!analyzed_guards->runtime_divergent) {
             return Evaluate(call);
           }
-          unresolved_static = false;
+          unresolved_pred = PrimExpr();
         }
       }
-      if (unresolved_static) {
+      if (unresolved_pred.defined()) {
         for (size_t i = 0; i < axes.size(); ++i) {
           if (analyzer_->const_int_bound.IsBound(axes[i]->var) &&
               bounds[i]->min_value > bounds[i]->max_value) {
             return Evaluate(0);
           }
         }
-        PrimExpr pred = ConjoinPredicates(analyzed_guards->predicates);
-        bool box_dense =
-            IsBoundingBoxDense_(*analyzed_guards, axes, bounds, pred);
-        if (full_extent && box_dense) {
-          return Evaluate(call);
-        }
-        ICHECK(box_dense)
+        ICHECK(IsBoundingBoxDense_(*analyzed_guards, axes, bounds,
+                                   unresolved_pred))
             << "[ThreadSync] Cannot determine the number of participating "
                "threads.";
         constexpr size_t kMaxParticipantCount =
@@ -1406,7 +1390,9 @@ private:
           }
         }
       } else {
-        if (full_extent) {
+        if (IsFullThreadExtent(tx_, bounds[0]) &&
+            IsFullThreadExtent(ty_, bounds[1]) &&
+            IsFullThreadExtent(tz_, bounds[2])) {
           return Evaluate(call);
         }
         thread_count = CalculateThreadExtent(tx_, bounds[0]) *

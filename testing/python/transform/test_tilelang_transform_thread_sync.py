@@ -1295,10 +1295,11 @@ def test_partial_sync_does_not_assume_private_load_is_uniform(capfd):
         ("sparse_bitwise", 96),
         ("unaligned_split", None),
         ("even_lanes_split", None),
+        ("combined_explicit_split", None),
     ],
 )
 def test_partial_sync_nested_inside_uniform_private_guard(inner_kind, expected_count):
-    """An outer uniform local guard must not bypass static evaluation or split-warp checks for inner guards."""
+    """Uniform or combined local guards must not bypass static evaluation or split-warp checks."""
 
     def inner_cond(tx):
         if inner_kind == "dense":
@@ -1317,7 +1318,10 @@ def test_partial_sync_nested_inside_uniform_private_guard(inner_kind, expected_c
         ty = T.launch_thread("threadIdx.y", 1)
         tz = T.launch_thread("threadIdx.z", 1)
         gate[0] = flag[0]
-        if gate[0] > 0:
+        if inner_kind == "combined_explicit_split":
+            if gate[0] > 0 and tx > 0 and tx < 33:
+                T.tvm_storage_sync("shared")
+        elif gate[0] > 0:
             if inner_cond(tx):
                 shared[tx] = tx
                 out[tx] = shared[(tx + 2) % 192 if inner_kind == "even_lanes_split" else (tx ^ 1)]
@@ -1333,23 +1337,6 @@ def test_partial_sync_nested_inside_uniform_private_guard(inner_kind, expected_c
         _assert_partial_sync_params(syncs, expected_count)
         assert len(syncs) == 1
         assert not _storage_syncs(lowered)
-
-
-def test_partial_sync_rejects_combined_private_and_split_warp_explicit_sync():
-    """A combined private-storage and split-warp guard must still reject an explicit sync."""
-
-    @T.prim_func(private=True)
-    def func(flag: T.Buffer((1,), "int32")):
-        gate = T.alloc_buffer((1,), "int32", scope="local")
-        tx = T.launch_thread("threadIdx.x", 128)
-        ty = T.launch_thread("threadIdx.y", 1)
-        tz = T.launch_thread("threadIdx.z", 1)
-        gate[0] = flag[0]
-        if gate[0] > 0 and tx > 0 and tx < 33:
-            T.tvm_storage_sync("shared")
-
-    with pytest.raises(Exception, match="not warp-uniform"):
-        tilelang.transform.ThreadSync("shared")(tvm.IRModule({"main": func}))
 
 
 @pytest.mark.parametrize("case", ["aligned_bounded", "aligned_unconstrained", "split"])
@@ -1438,68 +1425,42 @@ def test_partial_sync_let_in_enclosing_context(case, capfd):
     def func(n: T.int32):
         shared = T.alloc_buffer((128,), "int32", scope="shared")
         out = T.alloc_buffer((1,), "int32", scope="local")
-        tx = T.launch_thread("threadIdx.x", 128)
+        tx = T.launch_thread("threadIdx.x", n if case == "bind_symbolic_split" else 128)
         ty = T.launch_thread("threadIdx.y", 1)
         tz = T.launch_thread("threadIdx.z", 1)
         if tx < 64:
-            shared[tx] = tx
-            out[0] = shared[tx ^ 1]
-
-    @T.prim_func(private=True)
-    def sym_func(N: T.int32):
-        tx = T.launch_thread("threadIdx.x", N)
-        ty = T.launch_thread("threadIdx.y", 1)
-        tz = T.launch_thread("threadIdx.z", 1)
-        if tx < 64:
-            T.tvm_storage_sync("shared")
-
-    w = tirx.Var("w", "int32")
-    if case == "bind_dynamic":
-        tx = _thread_var(func)
-        n_param = func.params[0]
-        k = tirx.Var("k", "int32")
-        let_val = tirx.Let(w, tx + 1, w * 2)
-
-        def rewrite(node):
-            return tirx.SeqStmt([tirx.Bind(k, let_val), tirx.IfThenElse(k <= n_param, node.then_case, None)])
-
-        func = func.with_body(tirx.stmt_functor.ir_transform(func.body, None, rewrite, ["tirx.IfThenElse"]))
-        lowered = tilelang.transform.ThreadSync("shared")(tvm.IRModule({"main": func}))["main"]
-        (guard,) = collect_nodes(lowered, tirx.IfThenElse)
-        assert "Hoisting sync out of an if" in capfd.readouterr().err
-        assert not _storage_syncs(guard.then_case)
-    elif case == "bind_symbolic_split":
-        tx = _thread_var(sym_func)
-        k = tirx.Var("k", "int32")
-        let_val = tirx.Let(w, tx + 1, w)
-        cond = tirx.And(tirx.And(tx < 64, k > 1), k <= 33)
-
-        def rewrite(node):
-            return tirx.SeqStmt([tirx.Bind(k, let_val), tirx.IfThenElse(cond, node.then_case, None)])
-
-        sym_func = sym_func.with_body(tirx.stmt_functor.ir_transform(sym_func.body, None, rewrite, ["tirx.IfThenElse"]))
-        with pytest.raises(Exception, match="not warp-uniform"):
-            tilelang.transform.ThreadSync("shared")(tvm.IRModule({"main": sym_func}))
-    else:
-
-        @T.prim_func(private=True)
-        def explicit_func(n: T.int32):
-            tx = T.launch_thread("threadIdx.x", 128)
-            ty = T.launch_thread("threadIdx.y", 1)
-            tz = T.launch_thread("threadIdx.z", 1)
-            if tx < 64:
+            if case == "bind_dynamic":
+                shared[tx] = tx
+                out[0] = shared[tx ^ 1]
+            else:
                 T.tvm_storage_sync("shared")
 
-        tx = _thread_var(explicit_func)
-        n_param = explicit_func.params[0]
-        outer_cond = tirx.Let(w, tx, tirx.EQ(w, tx))
+    tx = _thread_var(func)
+    n_param = func.params[0]
+    w = tirx.Var("w", "int32")
+    k = tirx.Var("k", "int32")
 
-        def rewrite(node):
-            return tirx.IfThenElse(outer_cond, tirx.IfThenElse(tx < n_param, node.then_case, None), None)
+    def rewrite(node):
+        if case == "bind_dynamic":
+            return tirx.SeqStmt([tirx.Bind(k, tirx.Let(w, tx + 1, w * 2)), tirx.IfThenElse(k <= n_param, node.then_case, None)])
+        if case == "bind_symbolic_split":
+            cond = tirx.And(tirx.And(tx < 64, k > 1), k <= 33)
+            return tirx.SeqStmt([tirx.Bind(k, tirx.Let(w, tx + 1, w)), tirx.IfThenElse(cond, node.then_case, None)])
+        return tirx.IfThenElse(tirx.Let(w, tx, tirx.EQ(w, tx)), tirx.IfThenElse(tx < n_param, node.then_case, None), None)
 
-        explicit_func = explicit_func.with_body(tirx.stmt_functor.ir_transform(explicit_func.body, None, rewrite, ["tirx.IfThenElse"]))
-        lowered = tilelang.transform.ThreadSync("shared")(tvm.IRModule({"main": explicit_func}))["main"]
-        assert len(_storage_syncs(lowered)) == 1
+    func = func.with_body(tirx.stmt_functor.ir_transform(func.body, None, rewrite, ["tirx.IfThenElse"]))
+    mod = tvm.IRModule({"main": func})
+    if case == "bind_symbolic_split":
+        with pytest.raises(Exception, match="not warp-uniform"):
+            tilelang.transform.ThreadSync("shared")(mod)
+    else:
+        lowered = tilelang.transform.ThreadSync("shared")(mod)["main"]
+        if case == "bind_dynamic":
+            (guard,) = collect_nodes(lowered, tirx.IfThenElse)
+            assert "Hoisting sync out of an if" in capfd.readouterr().err
+            assert not _storage_syncs(guard.then_case)
+        else:
+            assert len(_storage_syncs(lowered)) == 1
 
 
 @pytest.mark.parametrize("case", ["assume", "assert", "shifted_loop", "local_and_sparse"])
@@ -1542,22 +1503,6 @@ def test_partial_sync_sparse_group_preserved_under_assumes_asserts_and_shifted_l
     assert len(syncs) >= 1
     _assert_partial_sync_params(syncs, 64)
     assert not _storage_syncs(lowered)
-
-
-def test_partial_sync_non_cuda_rejects_sparse_under_assume():
-    @T.prim_func(private=True)
-    def func(A: T.Buffer((256,), "int32")):
-        tx = T.launch_thread("threadIdx.x", 256)
-        ty = T.launch_thread("threadIdx.y", 1)
-        tz = T.launch_thread("threadIdx.z", 1)
-        T.assume(A[tx] >= 0)
-        if tx < 64 or tx >= 192:
-            T.tvm_storage_sync("shared")
-
-    target = tvm.target.Target({"kind": "rocm", "thread_warp_size": 64})
-    mod = tilelang.transform.InjectAssumes()(tvm.IRModule({"main": func.with_attr("target", target)}))
-    with pytest.raises(Exception, match="partial shared-memory sync is not supported"):
-        tilelang.transform.ThreadSync("shared")(mod)
 
 
 @pytest.mark.parametrize("case", ["loop_var_dynamic", "loop_var_const", "outer_singleton_loop"])
@@ -1635,71 +1580,41 @@ def test_uniform_constant_non_int_guard_keeps_full_sync(case):
 )
 def test_partial_sync_rejects_uncountable_symbolic_or_oversized_sparse_guard(case):
     @T.prim_func(private=True)
-    def sym_sparse(N: T.int32):
-        tx = T.launch_thread("threadIdx.x", N)
-        ty = T.launch_thread("threadIdx.y", 1)
+    def func(N: T.int32, N16: T.int16):
+        tx = T.launch_thread(
+            "threadIdx.x",
+            N if case in ("symbolic_sparse", "symbolic_box_exceeds_extent") else (2080 if case == "oversized_sparse" else 32),
+        )
+        ty = T.launch_thread(
+            "threadIdx.y",
+            N16
+            if case == "symbolic_lower_bound_int16"
+            else (N if case.startswith("symbolic_lower_bound_") else (65 if case == "oversized_coupled_2d" else 1)),
+        )
         tz = T.launch_thread("threadIdx.z", 1)
-        if tx < 128 and (tx // 32) % 2 == 0:
-            T.tvm_storage_sync("shared")
+        if case == "symbolic_box_exceeds_extent":
+            T.assume(N == 96)
+            if tx >= 32 and tx < 128:
+                T.tvm_storage_sync("shared")
+        elif case == "symbolic_sparse":
+            if tx < 128 and (tx // 32) % 2 == 0:
+                T.tvm_storage_sync("shared")
+        elif case == "symbolic_lower_bound_int16":
+            if ty >= T.int16(1):
+                T.tvm_storage_sync("shared")
+        elif case == "symbolic_lower_bound_int32_near_max":
+            if ty >= 2147483645:
+                T.tvm_storage_sync("shared")
+        elif case == "symbolic_lower_bound_int32":
+            if ty >= 1:
+                T.tvm_storage_sync("shared")
+        elif case == "oversized_sparse":
+            if tx < 32 or tx >= 2048:
+                T.tvm_storage_sync("shared")
+        else:
+            if tx + ty * 32 < 64:
+                T.tvm_storage_sync("shared")
 
-    @T.prim_func(private=True)
-    def sym_exceeds(N: T.int32):
-        tx = T.launch_thread("threadIdx.x", N)
-        ty = T.launch_thread("threadIdx.y", 1)
-        tz = T.launch_thread("threadIdx.z", 1)
-        T.assume(N == 96)
-        if tx >= 32 and tx < 128:
-            T.tvm_storage_sync("shared")
-
-    @T.prim_func(private=True)
-    def sym_lb_i16(N: T.int16):
-        tx = T.launch_thread("threadIdx.x", 32)
-        ty = T.launch_thread("threadIdx.y", N)
-        tz = T.launch_thread("threadIdx.z", 1)
-        if ty >= T.int16(1):
-            T.tvm_storage_sync("shared")
-
-    @T.prim_func(private=True)
-    def sym_lb_i32_near_max(N: T.int32):
-        tx = T.launch_thread("threadIdx.x", 32)
-        ty = T.launch_thread("threadIdx.y", N)
-        tz = T.launch_thread("threadIdx.z", 1)
-        if ty >= 2147483645:
-            T.tvm_storage_sync("shared")
-
-    @T.prim_func(private=True)
-    def sym_lb_i32(N: T.int32):
-        tx = T.launch_thread("threadIdx.x", 32)
-        ty = T.launch_thread("threadIdx.y", N)
-        tz = T.launch_thread("threadIdx.z", 1)
-        if ty >= 1:
-            T.tvm_storage_sync("shared")
-
-    @T.prim_func(private=True)
-    def over_sparse():
-        tx = T.launch_thread("threadIdx.x", 2080)
-        ty = T.launch_thread("threadIdx.y", 1)
-        tz = T.launch_thread("threadIdx.z", 1)
-        if tx < 32 or tx >= 2048:
-            T.tvm_storage_sync("shared")
-
-    @T.prim_func(private=True)
-    def over_2d():
-        tx = T.launch_thread("threadIdx.x", 32)
-        ty = T.launch_thread("threadIdx.y", 65)
-        tz = T.launch_thread("threadIdx.z", 1)
-        if tx + ty * 32 < 64:
-            T.tvm_storage_sync("shared")
-
-    func = {
-        "symbolic_sparse": sym_sparse,
-        "symbolic_box_exceeds_extent": sym_exceeds,
-        "symbolic_lower_bound_int16": sym_lb_i16,
-        "symbolic_lower_bound_int32_near_max": sym_lb_i32_near_max,
-        "symbolic_lower_bound_int32": sym_lb_i32,
-        "oversized_sparse": over_sparse,
-        "oversized_coupled_2d": over_2d,
-    }[case]
     mod = tvm.IRModule({"main": func})
     if case == "symbolic_box_exceeds_extent":
         mod = tilelang.transform.InjectAssumes()(mod)
@@ -1710,24 +1625,19 @@ def test_partial_sync_rejects_uncountable_symbolic_or_oversized_sparse_guard(cas
 @pytest.mark.parametrize("case", ["assume_full", "if_sparse_full"])
 def test_partial_sync_symbolic_extent_full_by_premise_emits_full_sync(case):
     @T.prim_func(private=True)
-    def assume_full(N: T.int32):
+    def func(N: T.int32):
         tx = T.launch_thread("threadIdx.x", N)
         ty = T.launch_thread("threadIdx.y", 1)
         tz = T.launch_thread("threadIdx.z", 1)
-        T.assume(N == 64)
-        if tx < 128:
-            T.tvm_storage_sync("shared")
-
-    @T.prim_func(private=True)
-    def if_sparse_full(N: T.int32):
-        tx = T.launch_thread("threadIdx.x", N)
-        ty = T.launch_thread("threadIdx.y", 1)
-        tz = T.launch_thread("threadIdx.z", 1)
-        if N == 64:
+        if case == "assume_full":
+            T.assume(N == 64)
+            if tx < 128:
+                T.tvm_storage_sync("shared")
+        elif N == 64:
             if tx < 128 and (tx < 64 or tx >= 96):
                 T.tvm_storage_sync("shared")
 
-    mod = tvm.IRModule({"main": assume_full if case == "assume_full" else if_sparse_full})
+    mod = tvm.IRModule({"main": func})
     if case == "assume_full":
         mod = tilelang.transform.InjectAssumes()(mod)
     lowered = tilelang.transform.ThreadSync("shared")(mod)["main"]
@@ -1893,19 +1803,33 @@ def test_partial_sync_ids_across_storage_scopes(combined_scopes, same_threads):
         assert not static_ids & dynamic_ids, f"disjoint thread ranges share named barriers {static_ids & dynamic_ids}"
 
 
-@pytest.mark.parametrize("target_name", ["cuda", "rocm", "metal", "webgpu"])
-def test_partial_sync_checks_target_support(target_name):
+@pytest.mark.parametrize(
+    ("target", "sparse_under_assume"),
+    [
+        ("cuda", False),
+        ("rocm", False),
+        ("metal", False),
+        ("webgpu", False),
+        ({"kind": "rocm", "thread_warp_size": 64}, True),
+    ],
+)
+def test_partial_sync_checks_target_support(target, sparse_under_assume):
     @T.prim_func(private=True)
-    def func():
-        tx = T.launch_thread("threadIdx.x", 128)
+    def func(A: T.Buffer((256,), "int32")):
+        tx = T.launch_thread("threadIdx.x", 256 if sparse_under_assume else 128)
         ty = T.launch_thread("threadIdx.y", 1)
         tz = T.launch_thread("threadIdx.z", 1)
-        if tx < 64:
+        if sparse_under_assume:
+            T.assume(A[tx] >= 0)
+            if tx < 64 or tx >= 192:
+                T.tvm_storage_sync("shared")
+        elif tx < 64:
             T.tvm_storage_sync("shared")
 
-    target = tvm.target.Target(target_name)
-    mod = tvm.IRModule({"main": func.with_attr("target", target)})
-    if target_name == "cuda":
+    mod = tvm.IRModule({"main": func.with_attr("target", tvm.target.Target(target))})
+    if sparse_under_assume:
+        mod = tilelang.transform.InjectAssumes()(mod)
+    if target == "cuda":
         syncs = _storage_syncs(tilelang.transform.ThreadSync("shared")(mod)["main"], arg_count=3)
         _assert_partial_sync_params(syncs, 64)
     else:
