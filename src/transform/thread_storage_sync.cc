@@ -1256,15 +1256,18 @@ private:
     if (!box_analyzer.CanProve(predicate)) {
       return false;
     }
-    // Reject if uniform premises already prove the box extends past the launch
-    // extent (e.g. `N == 96` with box `[32, 127]`).
+    // Require proof that each bounded box fits inside its launch domain
+    // (e.g. `N >= 64` for `[0, 63]`; unconstrained symbolic `N` could be
+    // smaller at runtime).
     for (size_t i = 0; i < axes.size(); ++i) {
       if (!bounded_axes.count(axes[i]->var.get()) || !axes[i]->dom.defined()) {
         continue;
       }
+      PrimExpr lo_expr = make_const(axes[i]->var.dtype(), bounds[i]->min_value);
       PrimExpr hi_expr = make_const(axes[i]->var.dtype(), bounds[i]->max_value);
-      if (box_analyzer.CanProve(hi_expr >=
-                                axes[i]->dom->min + axes[i]->dom->extent)) {
+      if (!box_analyzer.CanProve(lo_expr >= axes[i]->dom->min) ||
+          !box_analyzer.CanProve(hi_expr <
+                                 axes[i]->dom->min + axes[i]->dom->extent)) {
         return false;
       }
     }

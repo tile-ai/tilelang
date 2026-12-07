@@ -1352,8 +1352,8 @@ def test_partial_sync_rejects_combined_private_and_split_warp_explicit_sync():
         tilelang.transform.ThreadSync("shared")(tvm.IRModule({"main": func}))
 
 
-@pytest.mark.parametrize("aligned", [True, False])
-def test_partial_sync_symbolic_extent_checks_warp_uniformity(aligned):
+@pytest.mark.parametrize("case", ["aligned_bounded", "aligned_unconstrained", "split"])
+def test_partial_sync_symbolic_extent_checks_warp_uniformity(case):
     @T.prim_func(private=True)
     def func(N: T.int32):
         shared = T.alloc_buffer((64,), "int32", scope="shared")
@@ -1361,16 +1361,23 @@ def test_partial_sync_symbolic_extent_checks_warp_uniformity(aligned):
         tx = T.launch_thread("threadIdx.x", N)
         ty = T.launch_thread("threadIdx.y", 1)
         tz = T.launch_thread("threadIdx.z", 1)
-        if tx < 64 if aligned else (tx > 0 and tx < 33):
+        if case != "aligned_unconstrained":
+            T.assume(N >= 64)
+        if tx < 64 if case != "split" else (tx > 0 and tx < 33):
             shared[tx] = tx
             out[0] = shared[tx ^ 1]
 
     mod = tvm.IRModule({"main": func})
-    if aligned:
+    if case != "aligned_unconstrained":
+        mod = tilelang.transform.InjectAssumes()(mod)
+    if case == "aligned_bounded":
         lowered = tilelang.transform.ThreadSync("shared")(mod)["main"]
         syncs = _storage_syncs(lowered, arg_count=3)
         _assert_partial_sync_params(syncs, 64)
         assert len(syncs) == 1
+    elif case == "aligned_unconstrained":
+        with pytest.raises(Exception, match="Cannot determine the number of participating threads"):
+            tilelang.transform.ThreadSync("shared")(mod)
     else:
         with pytest.raises(Exception, match="not warp-uniform"):
             tilelang.transform.ThreadSync("shared")(mod)
@@ -1812,18 +1819,19 @@ def test_partial_sync_visits_each_use_of_a_shared_statement():
         tz = T.launch_thread("threadIdx.z", 1)
         if ((tx & 63) >> 5) == 0:
             T.tvm_storage_sync("shared")
-        if ((tx & 63) >> 5) != 0:
+        if tx < 64:
             T.tvm_storage_sync("shared")
 
     first, second = collect_nodes(func, tirx.Evaluate)
     body = tirx.stmt_functor.ir_transform(func.body, None, lambda node: first if node.same_as(second) else None, ["tirx.Evaluate"])
     lowered = tilelang.transform.ThreadSync("shared")(tvm.IRModule({"main": func.with_body(body)}))["main"]
     tx = _thread_var(lowered)
-    even_calls = _storage_syncs(_guard(lowered, ((tx & 63) >> 5) == 0).then_case, arg_count=3)
-    odd_calls = _storage_syncs(_guard(lowered, ((tx & 63) >> 5) != 0).then_case, arg_count=3)
-    _assert_partial_sync_params(even_calls + odd_calls, 96)
-    assert len(even_calls) == len(odd_calls) == 1
-    assert int(even_calls[0].args[1]) != int(odd_calls[0].args[1])
+    sparse_calls = _storage_syncs(_guard(lowered, ((tx & 63) >> 5) == 0).then_case, arg_count=3)
+    dense_calls = _storage_syncs(_guard(lowered, tx < 64).then_case, arg_count=3)
+    _assert_partial_sync_params(sparse_calls, 96)
+    _assert_partial_sync_params(dense_calls, 64)
+    assert len(sparse_calls) == len(dense_calls) == 1
+    assert int(sparse_calls[0].args[1]) != int(dense_calls[0].args[1])
     assert not _storage_syncs(lowered)
 
 
@@ -2039,12 +2047,16 @@ def test_partial_sync_distinct_sparse_groups_not_merged(predicate_form, other_sc
 
     scopes = ["shared"] if other_scope == "shared" else ["shared", other_scope]
     lowered = tilelang.transform.ThreadSync(scopes)(tvm.IRModule({"main": func}))["main"]
+    search_root = lowered
+    if under_local_guard:
+        lowered_gate = next(store.buffer for store in collect_nodes(lowered, tirx.BufferStore) if store.buffer.name == "gate")
+        search_root = _guard(lowered, tirx.BufferLoad(lowered_gate, [0]) > 0).then_case
     if other_scope == "shared":
         tx = _thread_var(lowered)
-        first = _guard(lowered, tirx.And(tx < 160, tx // 32 % 2 == 0)).then_case
-        second = _guard(lowered, tirx.And(tx < 160, tirx.Or(tx < 32, tx >= 96))).then_case
+        first = _guard(search_root, tirx.And(tx < 160, tx // 32 % 2 == 0)).then_case
+        second = _guard(search_root, tirx.And(tx < 160, tirx.Or(tx < 32, tx >= 96))).then_case
     else:
-        first = second = lowered
+        first = second = search_root
     first_syncs = _storage_syncs(first, "shared", arg_count=3)
     second_syncs = _storage_syncs(second, other_scope, arg_count=3)
     _assert_partial_sync_params(first_syncs, 96)
