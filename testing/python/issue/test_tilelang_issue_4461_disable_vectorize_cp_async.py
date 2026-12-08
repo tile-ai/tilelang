@@ -71,7 +71,8 @@ def test_disable_vectorize_pipelined_narrow_copy_lowers(dtype):
     """Narrow pipelined copies fall back to a normal copy instead of
     reaching codegen as illegal 1-/2-byte cp.async."""
     artifact = _lower(dtype, disable_vectorize=True)
-    assert "cp_async" not in artifact.kernel_source
+    # Source still has tl::cp_async_commit()/tl::cp_async_wait<...>() for plain copies; check the cp.async transfer.
+    assert "tl::cp_async_gs" not in artifact.kernel_source
 
 
 @tilelang.testing.requires_cuda
