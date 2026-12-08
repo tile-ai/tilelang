@@ -2,6 +2,7 @@
 
 import pytest
 from tilelang import tvm
+from tilelang.ascend import language as T
 from tilelang.ascend import transform
 from tvm import tirx
 from testing.ascend._ir import calls, nodes
@@ -73,6 +74,36 @@ def test_hardware_copy_retains_dual_destination_and_unit_flags():
     before = _module(_copy("shared.l0c", "shared.dyn", (64, 64), (32, 64)))
     after = transform.RewriteDualCopy()(before)
     tvm.ir.assert_structural_equal(after, before)
+
+
+def test_equal_static_regions_reject_allocation_fallback():
+    def main(M=128, N=64):
+        @T.prim_func
+        def kernel(A: T.Tensor((M, N), "float32"), B: T.Tensor((M, N), "float32")):
+            with T.Kernel(2) as (bx,):
+                src = T.alloc_shared((M, N), "float32")
+                dst = T.alloc_shared((2 * M, N), "float32")  # allocation is 2x
+                T.copy(A, src)
+                T.dual_copy(src, dst[bx * M : (bx + 1) * M, 0:N])  # region is not halved
+                T.copy(dst[0:M, 0:N], B)
+
+        return kernel
+
+    with pytest.raises(ValueError, match="Cannot infer dual_copy split direction"):
+        main()
+
+
+def test_n_split_direction_uses_region_extents():
+    @T.prim_func
+    def main():
+        with T.Kernel(1):
+            src = T.alloc_l0c((32, 32), "float32")
+            dst = T.alloc_shared((32, 64), "float32")
+            T.dual_copy(src, dst[:, :16])
+
+    (dual_copy,) = calls(main, "tl.tileop.ascend_copy")
+    assert int(dual_copy.annotations["dual_dst_ctl"]) == 2
+    assert "double" not in dual_copy.annotations
 
 
 @pytest.mark.parametrize(
