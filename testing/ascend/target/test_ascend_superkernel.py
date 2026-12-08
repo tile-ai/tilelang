@@ -225,13 +225,12 @@ def test_sdk_binary_keeps_sk_binding(kind, disable_dcci, num_variants, tmp_path)
     if any(shutil.which(tool) is None for tool in ("bisheng", "readelf", "c++filt")):
         pytest.skip("CANN bisheng, readelf, and c++filt are required")
     source = _source(_kernel(kind), num_variants=num_variants, disable_dcci=disable_dcci)
-    binary = bisheng.compile_ascend(
+    path = tmp_path / "kernel.aibin"
+    bisheng.compile_ascend(
         source,
-        target_format="aibin",
+        path_target=path,
         options=["-I" + tilelang.env.TILELANG_TEMPLATE_PATH, *bisheng.normalize_options(os.getenv("TILELANG_TEST_ASCEND_COMPILE_FLAGS"))],
     )
-    path = tmp_path / "kernel.aibin"
-    path.write_bytes(binary)
     sections = subprocess.check_output(["readelf", "-SW", str(path)], text=True)
     assert ".ascend.meta" in sections
     symbols = subprocess.check_output(["readelf", "-Ws", str(path)], text=True)
