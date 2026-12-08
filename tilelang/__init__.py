@@ -169,24 +169,19 @@ if not env.is_light_import():
 
         runtime_library_dirs = get_runtime_library_dirs()
         if sys.platform.startswith("win32"):
-            # Make sibling-package DLLs (tvm_ffi, z3) discoverable via PATH,
+            # Make sibling-package DLLs (tvm_ffi, tvm_tirx) discoverable via PATH,
             # then register all native dependency dirs with the secure DLL
             # loader used by Python 3.8+ for absolute-path DLL loads.
             prepend_dll_search_path(runtime_library_dirs)
             dll_dirs = dict.fromkeys([*libinfo.get_dll_directories(), *runtime_library_dirs])
             _dll_handles = [os.add_dll_directory(p) for p in dll_dirs]
-        else:
-            # Symlink installs break sibling-relative RPATHs. TVM-FFI loads its
-            # own library during discovery above; load Z3 from its package path.
-            _z3_handles = [
-                ctypes.CDLL(str(path), mode=ctypes.RTLD_GLOBAL)
-                for directory in runtime_library_dirs
-                if (path := Path(directory) / ("libz3.dylib" if sys.platform == "darwin" else "libz3.so")).is_file()
-            ]
 
-        import tvm
-        import tvm.base  # noqa: F401
-        from tvm import DataType  # noqa: F401
+        import tvm_ffi
+        import tvm_tirx
+
+        # Keep tilelang.tvm as a compatibility alias to external tvm_tirx.
+        tvm = tvm_tirx
+        DataType = tvm_ffi.dtype
 
         def _load_tile_lang_lib():
             """Load Tile Lang lib"""

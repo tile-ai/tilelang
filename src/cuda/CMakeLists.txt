@@ -162,6 +162,7 @@ endif()
 
 file(GLOB TILE_LANG_CUDA_ACTIVE_SRCS
   src/cuda/runtime.cc
+  src/cuda/runtime_module.cc
   src/cuda/codegen/ptx.cc
   src/cuda/codegen/codegen_cuda.cc
   src/cuda/codegen/codegen_py.cc
@@ -184,7 +185,7 @@ link_directories(${CUDAToolkit_LIBRARY_DIR} ${CUDAToolkit_LIBRARY_DIR}/stubs)
 
 # Register stubs for linking and install
 if(TILELANG_USE_CUDA_STUBS)
-  list(APPEND TILELANG_ACTIVE_BACKEND_STUB_LINK cuda_stub)
+  list(APPEND TILELANG_ACTIVE_BACKEND_STUB_LINK cuda_stub cudart_stub)
   list(APPEND TILELANG_ACTIVE_BACKEND_STUB_TARGETS cuda_stub cudart_stub nvrtc_stub)
 endif()
 

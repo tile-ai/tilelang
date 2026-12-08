@@ -1,12 +1,11 @@
 /*!
  * \file tl/span_utils.cc
- * \brief FFI entry points to inject and read source spans on tirx IR nodes.
+ * \brief FFI entry points to inject and read source Locations on tvm-tirx IR nodes.
  */
-
 #include "span_utils.h"
 
+#include <tvm/ffi/extra/structural_visit.h>
 #include <tvm/ffi/reflection/registry.h>
-#include <tvm/tirx/stmt_functor.h>
 
 namespace tvm {
 namespace tl {
@@ -14,49 +13,31 @@ namespace tl {
 using namespace tirx;
 using namespace ffi;
 
-void SetStmtSpan(Stmt stmt, Span span) {
-  if (stmt.defined()) {
-    stmt.get()->span = std::move(span);
-  }
-}
+void SetStmtSpan(Stmt stmt, Location loc) { stmt.get()->loc = std::move(loc); }
 
-Span GetStmtSpan(const Stmt &stmt) {
-  return stmt.defined() ? stmt->span : Span();
-}
+Location GetStmtSpan(const Stmt& stmt) { return stmt->loc; }
 
-void SetBufferSpan(Buffer buffer, Span span) {
-  if (buffer.defined()) {
-    buffer.get()->span = std::move(span);
-  }
-}
+void SetBufferSpan(TensorVar tensor, Location loc) { tensor.get()->loc = std::move(loc); }
 
-Span GetBufferSpan(const Buffer &buffer) {
-  return buffer.defined() ? buffer->span : Span();
-}
+Location GetBufferSpan(const TensorVar& tensor) { return tensor->loc; }
 
-void SetPrimFuncSpan(PrimFunc func, Span span) {
-  if (func.defined()) {
-    func.get()->span = std::move(span);
-  }
-}
+void SetPrimFuncSpan(tirx::Function func, Location loc) { func.get()->loc = std::move(loc); }
 
-Span GetPrimFuncSpan(const PrimFunc &func) {
-  return func.defined() ? func->span : Span();
-}
+Location GetPrimFuncSpan(const tirx::Function& func) { return func->loc; }
 
-String SpanToString(const Span &span) { return FormatSpan(span); }
+String SpanToString(const Location& loc) { return FormatLocation(loc); }
 
-void StampSubtreeSpans(const Stmt &stmt, const Span &span) {
-  if (!stmt.defined() || !span.defined()) {
+void StampSubtreeSpans(const Stmt& stmt, const Location& loc) {
+  if (ExtractSourceLoc(loc) == nullptr) {
     return;
   }
-  PostOrderVisit(stmt, [&span](const ObjectRef &obj) {
-    if (const auto *node = obj.as<StmtNode>()) {
-      if (!node->span.defined()) {
-        const_cast<StmtNode *>(node)->span = span;
-      }
-    }
-  });
+  ffi::StructuralWalk<ffi::WalkOrder::kPostOrder>(
+      stmt, [&loc](const Stmt& node) -> ffi::Expected<ffi::WalkResult> {
+        if (ExtractSourceLoc(node->loc) == nullptr) {
+          node.get()->loc = loc;
+        }
+        return ffi::WalkResult::Advance();
+      });
 }
 
 TVM_FFI_STATIC_INIT_BLOCK() {
@@ -72,5 +53,5 @@ TVM_FFI_STATIC_INIT_BLOCK() {
       .def("tl.ir.SpanToString", &SpanToString);
 }
 
-} // namespace tl
-} // namespace tvm
+}  // namespace tl
+}  // namespace tvm

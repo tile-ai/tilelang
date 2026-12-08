@@ -84,14 +84,9 @@ if not os.path.exists(THIRD_PARTY_ROOT):
     dev_lib_root = os.path.join(tl_dev_root, "build")
     # In dev builds, place artifacts under build/lib and point search path there
     # to avoid adding the entire build root to sys.path.
-    TL_LIBS = [os.path.join(dev_lib_root, "lib"), os.path.join(dev_lib_root, "tvm")]
+    TL_LIBS = [os.path.join(dev_lib_root, "lib")]
     THIRD_PARTY_ROOT = os.path.join(tl_dev_root, "3rdparty")
     logger.warning(f"Loading tilelang libs from dev root: {dev_lib_root}")
-else:
-    try:
-        import z3  # noqa: F401
-    except ImportError:
-        logger.error("Failed to import z3, consider to reinstall tilelang.")
 
 assert TL_LIBS and all(os.path.exists(i) for i in TL_LIBS), f"tilelang lib root do not exists: {TL_LIBS}"
 
@@ -650,8 +645,8 @@ def get_cuda_dll_search_dirs() -> list[str]:
 def get_runtime_library_dirs() -> list[str]:
     """Return library directories shipped with sibling Python packages.
 
-    Currently locates ``tvm_ffi`` and ``z3`` install dirs so their libraries resolve
-    when TileLang is imported. Each lookup is best-effort; failures are ignored.
+    Locates external ``tvm_ffi`` and ``tvm_tirx`` install dirs so their shared
+    libraries resolve cleanly when TileLang is imported.
     """
     dirs: list[str] = []
     try:
@@ -661,17 +656,13 @@ def get_runtime_library_dirs() -> list[str]:
     except Exception:
         pass
     try:
-        import importlib.util
+        from tvm_tirx import config as tvm_tirx_config
 
-        spec = importlib.util.find_spec("z3")
-    except (ImportError, AttributeError, ValueError):
-        spec = None
-    if spec and spec.submodule_search_locations:
-        z3_root = next(iter(spec.submodule_search_locations), None)
-        if z3_root:
-            z3_lib = os.path.join(z3_root, "lib")
-            if os.path.isdir(z3_lib):
-                dirs.append(z3_lib)
+        tirx_lib_dir = tvm_tirx_config.libdir()
+        if tirx_lib_dir and os.path.isdir(tirx_lib_dir):
+            dirs.append(tirx_lib_dir)
+    except Exception:
+        pass
     return dirs
 
 
@@ -684,18 +675,9 @@ def prepend_pythonpath(path):
     sys.path.insert(0, path)
 
 
-# Initialize TVM paths
+# Initialize optional user-supplied TVM path override (external apache-tvm-tirx is imported directly).
 if env.TVM_IMPORT_PYTHON_PATH is not None:
     prepend_pythonpath(env.TVM_IMPORT_PYTHON_PATH)
-else:
-    tvm_path = os.path.join(THIRD_PARTY_ROOT, "tvm", "python")
-    assert os.path.exists(tvm_path), tvm_path
-    if tvm_path not in sys.path:
-        prepend_pythonpath(tvm_path)
-        env.TVM_IMPORT_PYTHON_PATH = tvm_path
-# By default, the built TVM-related libraries are stored in TL_LIBS.
-if os.environ.get("TVM_LIBRARY_PATH") is None:
-    os.environ["TVM_LIBRARY_PATH"] = env.TVM_LIBRARY_PATH = os.pathsep.join(TL_LIBS)
 
 # Initialize CUTLASS paths
 if os.environ.get("TL_CUTLASS_PATH", None) is None:

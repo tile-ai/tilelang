@@ -16,7 +16,7 @@ endif()
 message(STATUS "ROCM Backend is enabled")
 
 set(CMAKE_HIP_STANDARD 17)
-include(${TVM_SOURCE}/cmake/utils/FindROCM.cmake)
+include(${CMAKE_SOURCE_DIR}/cmake/FindROCM.cmake)
 find_rocm(${USE_ROCM})
 add_compile_definitions(__HIP_PLATFORM_AMD__ __HIP_PLATFORM_HCC__=1)
 
