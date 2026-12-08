@@ -90,6 +90,13 @@ Array<IterVar> ToIterVars(const Map<Var, Range> &vmap);
 Fragment ComputeReducerLayout(const Fragment &src_layout, int dim);
 
 /*!
+ * \brief Return true if a fragment's static logical domain (including
+ *        replication) is strictly smaller than its physical (output, thread)
+ *        storage space, meaning some physical slots are padding.
+ */
+bool IsPaddedFragment(const Fragment &fragment);
+
+/*!
  * \brief Check whether the threads that access elements of a smaller fragment
  *        are a subset of the threads that access elements of a larger fragment.
  *

@@ -10,6 +10,7 @@
 #include <tvm/ffi/extra/structural_equal.h>
 #include <tvm/ffi/extra/structural_hash.h>
 
+#include <limits>
 #include <sstream>
 #include <tvm/tirx/op.h>
 #include <tvm/tirx/stmt_functor.h>
@@ -228,7 +229,7 @@ Array<IterSplitExpr> get_unused_iters(const IterMark &mark,
   if (!covers_full_iter) {
     results.emplace_back(
         mark, expected_lower_factor,
-        analyzer->Simplify(FloorDiv(mark->extent, expected_lower_factor)), 1);
+        analyzer->Simplify(ceildiv(mark->extent, expected_lower_factor)), 1);
   }
   return results;
 }
@@ -466,6 +467,78 @@ Map<Var, Range> ToVMap(const Array<IterVar> &ivs) {
   return result;
 }
 
+bool IsPaddedFragment(const Fragment &fragment) {
+  if (!fragment.defined()) {
+    return false;
+  }
+  Map<Var, Range> var_map;
+  for (size_t i = 0; i < fragment->InputDim(); ++i) {
+    var_map.Set(fragment->InputVar(i), Range(0, fragment->InputShape()[i]));
+  }
+  var_map.Set(fragment->ReplicateVar(), Range(0, fragment->ReplicateExtent()));
+
+  // If TVM's iter-map detector proves the fragment bijective (including
+  // offset thread ranges like `_j // 8 + 32`), there are no padded slots.
+  {
+    arith::Analyzer bijective_analyzer;
+    Array<PrimExpr> fwd_outputs = fragment->GetForwardIndex();
+    fwd_outputs.push_back(fragment->GetForwardThread());
+    arith::IterMapResult iter_map = arith::DetectIterMap(
+        fwd_outputs, var_map, 1, arith::IterMapLevel::Bijective,
+        &bijective_analyzer);
+    if (iter_map->errors.empty()) {
+      return false;
+    }
+  }
+  arith::Analyzer analyzer;
+  auto multiply_static = [&](const Array<PrimExpr> &shape,
+                             int64_t *out) -> bool {
+    int64_t prod = 1;
+    for (const PrimExpr &dim : shape) {
+      PrimExpr simplified_dim = analyzer.Simplify(dim);
+      const int64_t *val = as_const_int(simplified_dim);
+      if (val == nullptr || *val < 0) {
+        return false;
+      }
+      if (*val == 0) {
+        *out = 0;
+        return true;
+      }
+      if (prod > std::numeric_limits<int64_t>::max() / *val) {
+        return false;
+      }
+      prod *= *val;
+    }
+    *out = prod;
+    return true;
+  };
+  int64_t input_prod = 1;
+  int64_t output_prod = 1;
+  PrimExpr simplified_rep = analyzer.Simplify(fragment->ReplicateExtent());
+  // Measure the active thread span (max - min + 1) rather than ThreadExtent()
+  // (max + 1), so offset thread ranges such as [32, 96) count 64 active threads
+  // instead of 96.
+  arith::Analyzer range_analyzer;
+  for (const auto &[var, dom] : var_map) {
+    range_analyzer.Bind(var, dom);
+  }
+  auto thread_ist = range_analyzer.int_set(fragment->GetForwardThread());
+  PrimExpr simplified_threads =
+      analyzer.Simplify(thread_ist.max() - thread_ist.min() + 1);
+  const int64_t *rep = as_const_int(simplified_rep);
+  const int64_t *threads = as_const_int(simplified_threads);
+  if (!multiply_static(fragment->InputShape(), &input_prod) ||
+      !multiply_static(fragment->OutputShape(), &output_prod) ||
+      rep == nullptr || threads == nullptr || *rep <= 0 || *threads <= 0) {
+    return false;
+  }
+  if (input_prod > std::numeric_limits<int64_t>::max() / *rep ||
+      output_prod > std::numeric_limits<int64_t>::max() / *threads) {
+    return false;
+  }
+  return input_prod * (*rep) < output_prod * (*threads);
+}
+
 // ProveFragmentContains checks whether the threads that access elements of a
 // smaller fragment (small_frag) are a subset of the threads that access
 // elements of a larger fragment (large_frag) for any given loop index. This
@@ -524,12 +597,30 @@ bool ProveFragmentContains(Fragment small_frag, Fragment large_frag,
   // Derive thread for small_frag.
   auto thread = small_frag->ForwardThread(small_frag_indices, rep_small);
 
+  // When large_frag is not replicated, each logical element has a single
+  // owning thread (replica 0), so containment reduces directly to thread
+  // equality without requiring large_frag to have a bijective inverse.
+  if (is_one(large_frag->ReplicateExtent())) {
+    PrimExpr large_thread = large_frag->ForwardThread(
+        large_frag_indices, make_zero(large_frag->ReplicateExtent()->dtype));
+    return analyzer.CanProve(analyzer.Simplify(thread - large_thread) == 0);
+  }
+
   // Get physical index and thread for large_frag.
   auto large_frag_physical_and_thread = large_frag->Forward(large_frag_indices);
   // Add small_frag's thread to the large fragment's thread info.
   large_frag_physical_and_thread.push_back(thread);
-  // Get the inverse of the large fragment.
-  auto inv_large_frag = large_frag->Inverse();
+  // Get the inverse of the large fragment, falling back to a guarded inverse
+  // for padded fragments.
+  Layout inv_large_frag;
+  bool used_padding_guard = false;
+  try {
+    inv_large_frag = large_frag->Inverse();
+  } catch (const NormalizeIterException &) {
+    inv_large_frag =
+        large_frag->InverseWithLevel(/*require_padding_guard=*/true).first;
+    used_padding_guard = true;
+  }
   // Compute logical index and replicate index using inverse layout.
   auto inv_large_frag_logical_and_rep =
       inv_large_frag->Forward(large_frag_physical_and_thread);
@@ -537,6 +628,15 @@ bool ProveFragmentContains(Fragment small_frag, Fragment large_frag,
   // Extract replicate index from the result.
   auto inv_large_frag_rep =
       inv_large_frag_logical_and_rep[inv_large_frag_logical_and_rep.size() - 1];
+
+  if (used_padding_guard) {
+    PrimExpr rep_in_bounds =
+        And(inv_large_frag_rep >= make_zero(inv_large_frag_rep.dtype()),
+            inv_large_frag_rep < large_frag->ReplicateExtent());
+    if (!analyzer.CanProve(analyzer.Simplify(rep_in_bounds))) {
+      return false;
+    }
+  }
 
   // Calculate thread based on the logical index and replicate index.
   auto check_thread =
