@@ -29,6 +29,7 @@ __all__ = [
     "warp_reduce_min",
     "warp_reduce_bitand",
     "warp_reduce_bitor",
+    "make_warp_uniform",
 ]
 
 from cutlass.experimental import primitives as prims
@@ -428,3 +429,10 @@ def warp_reduce_bitor(value):
     value = _bitor_i32(value, _shfl_xor_sync(value, 2))
     value = _bitor_i32(value, _shfl_xor_sync(value, 1))
     return value
+
+
+def make_warp_uniform(value):
+    """Broadcast a value across the warp so the backend keeps it in uniform registers."""
+    import cutlass.cute as cute
+
+    return cute.arch.make_warp_uniform(value)
