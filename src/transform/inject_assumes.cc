@@ -171,7 +171,9 @@ private:
     };
     std::vector<AssumeGroup> groups = {AssumeGroup{std::nullopt, {}}};
     for (size_t i = 0; i < op->seq.size(); i++) {
-      auto stmt = VisitStmt(op->seq[i]);
+      // Check before visiting: the EvaluateNode visitor below rewrites a
+      // T.assume(...) to Evaluate(0).
+      const Stmt &stmt = op->seq[i];
       // Convert assume in evaluate form to assume attribute.
       // By default, we have the following IR:
       //    T.assume(cond1)
@@ -187,7 +189,7 @@ private:
       if (auto e = GetAssumeExprInEvaluateForm(stmt)) {
         groups.push_back(AssumeGroup{*e, {}});
       } else {
-        groups.back().stmts.push_back(stmt);
+        groups.back().stmts.push_back(VisitStmt(stmt));
       }
     }
     // Runtime checks of assumes that end the sequence (see below).
@@ -223,14 +225,10 @@ private:
       // statement to mark: a marker on Evaluate(0) would be removed by
       // RemoveNoOp, and the checks would be lost. Keep the checks on the
       // PrimFunc instead; MakePackedAPI adds them at the kernel entry, which
-      // is also where it puts the checks of marked statements. Only do this
-      // where the markers would have been lifted: outside conditional scopes,
-      // and for conditions the host can evaluate at entry.
+      // is also where it puts the checks of marked statements.
       for (auto it = trailing_checks.rbegin(); it != trailing_checks.rend();
            ++it) {
-        if (conditional_scope_depth_ == 0 && IsEntryEvaluable(it->first)) {
-          entry_checks_.push_back({it->first, it->second});
-        }
+        AddEntryCheck(it->first, it->second);
       }
       return Evaluate(0);
     }
@@ -242,6 +240,30 @@ private:
     }
     return result;
     // return SeqStmt(groups[0].stmts);
+  }
+
+  Stmt VisitStmt_(const EvaluateNode *op) final {
+    // A T.assume(...) that is the only statement of a body (T.Kernel, if, for)
+    // is not part of a SeqStmt, and has no statement to scope. Handle it like
+    // an assume-only sequence: keep its runtime check on the PrimFunc, and
+    // drop the call, which no later pass expects.
+    if (auto e = GetAssumeExprInEvaluateForm(ffi::GetRef<Stmt>(op))) {
+      std::stringstream ss;
+      ss << "Assume: " << *e;
+      AddEntryCheck(*e, StringImm(ss.str()));
+      return Evaluate(0);
+    }
+    return Base::VisitStmt_(op);
+  }
+
+  // Records the runtime check of an assume that has no statement to mark, so
+  // that MakePackedAPI adds it at the kernel entry. Only does this where a
+  // marker would have been lifted: outside conditional scopes, and for
+  // conditions the host can evaluate at entry.
+  void AddEntryCheck(const PrimExpr &cond, const StringImm &message) {
+    if (conditional_scope_depth_ == 0 && IsEntryEvaluable(cond)) {
+      entry_checks_.push_back({cond, message});
+    }
   }
 
   Stmt VisitStmt_(const IfThenElseNode *op) final {
@@ -338,7 +360,7 @@ private:
 
   PrimFunc f;
   // [condition, message] of runtime checks that have no statement to mark
-  // (see the SeqStmt visitor); stored on the PrimFunc as
+  // (see AddEntryCheck); stored on the PrimFunc as
   // kAssumeEntryRuntimeChecks.
   std::vector<ffi::Array<PrimExpr>> entry_checks_;
   int conditional_scope_depth_{0};

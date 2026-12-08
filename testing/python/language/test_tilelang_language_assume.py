@@ -184,17 +184,20 @@ def test_trailing_assumes_lower_and_run():
 
 
 @tilelang.testing.requires_cuda(support_required="compile-only")
-def test_assume_only_sequence_keeps_runtime_checks():
+@pytest.mark.parametrize("lone", [False, True])
+def test_assume_only_sequence_keeps_runtime_checks(lone):
     # A sequence made only of assumes has no statement to carry the runtime
     # checks, and RemoveNoOp would drop markers on an empty body. The checks
-    # must still reach the host entry. Lowering without device compilation
-    # needs no GPU; the CUDA test above runs them.
+    # must still reach the host entry. A lone assume is not in a sequence at
+    # all. Lowering without device compilation needs no GPU; the CUDA test
+    # above runs them.
     N = T.dynamic("N")
 
     @T.prim_func
     def main(A: T.Tensor((N,), T.float32)):
         with T.Kernel(1, threads=32):
-            T.assume(N > 0)
+            if not lone:
+                T.assume(N > 0)
             T.assume(N % 4 == 0)
 
     # The recorded checks must keep the IR printable between passes.
@@ -204,8 +207,34 @@ def test_assume_only_sequence_keeps_runtime_checks():
     target = Target({"kind": "cuda", "arch": "sm_80"})
     artifact = tilelang.lower(main, target=target, enable_device_compile=False)
     host = artifact.host_mod.script()
-    assert '"Assume: N > 0"' in host
+    assert ('"Assume: N > 0"' in host) != lone
     assert '"Assume: N % 4 == 0"' in host
+
+
+def test_lone_assumes_in_bodies_lower_and_run():
+    # A T.assume(...) that is the only statement of a body is not in a
+    # statement sequence; it used to reach codegen (host and device) as a
+    # call to tirx.assume.
+    @tilelang.jit(target="c")
+    def kernel_with_lone_assumes():
+        N = T.dynamic("N")
+
+        @T.prim_func
+        def main(A: T.Tensor((N,), T.float32), l: T.int32):
+            if l > 0:
+                T.assume(l < N)
+            with T.Kernel(1) as bx:
+                A[bx] = 1.0
+                for i in T.serial(2):
+                    T.assume(l + i < N)
+                if l > 0:
+                    T.assume(l < N)
+
+        return main
+
+    A = torch.zeros(4)
+    kernel_with_lone_assumes()(A, 1)
+    assert A[0] == 1.0
 
 
 if __name__ == "__main__":
