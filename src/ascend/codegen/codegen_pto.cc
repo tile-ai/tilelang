@@ -2245,10 +2245,6 @@ void CodeGenTileLangPTO::AddFunction(const GlobalVar &gvar,
   PrintStmt_(func->body);
   EndScope(func_scope);
   stream << "\n";
-  if (current_function_is_mixed_) {
-    stream << current_function_name_ << " = tl.finalize_mixed_kernel("
-           << current_function_name_ << ")\n\n";
-  }
 }
 
 std::string CodeGenTileLangPTO::Finish() {
