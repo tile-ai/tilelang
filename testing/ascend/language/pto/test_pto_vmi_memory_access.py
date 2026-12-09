@@ -44,18 +44,15 @@ visible to the scheduler.  This file verifies:
 * Removed interface parameters (``repeat_stride``, vload ``unpack`` /
   ``to_dtype``, vstore ``pmode``) fail in a legal scope.
 
-``size=80`` VMI vectors are not constructible by the PTODSL VMI API
-(lane counts are 1/2/4/8/64/128/256).  Their real lowering is verified with a
-direct PTOAS compile of the PTO form the descriptor describes; the TileLang
-diagnostics/descriptors are verified structurally.
+``size=80`` VMI vectors are not constructible by the PTODSL VMI API, and PTOAS
+0.81 rejects their type at parse time (lane counts are 1/2/4/8/64/128/256).
+PTOAS 0.80 accepts ``80xf32``; either way no portable PTO IR can be written, so
+the TileLang diagnostics/descriptors are verified structurally.
 """
 
 from __future__ import annotations
 
 import itertools
-import os
-import subprocess
-import tempfile
 from contextlib import contextmanager
 
 import pytest
@@ -289,23 +286,6 @@ def _descriptor_in_module(mod, op_name):
         device_mod = mod
 
     return _descriptor(_Artifact(), op_name)
-
-
-def _ptoas_vpto(pto_text: str) -> str:
-    """Compile direct PTO IR through PTOAS and return the VPTO text."""
-    work = tempfile.mkdtemp(prefix="vmi-vpto-", dir=os.environ.get("TMPDIR") or None)
-    pto_path = os.path.join(work, "case.pto")
-    vpto_path = os.path.join(work, "case.vpto.mlir")
-    with open(pto_path, "w", encoding="utf-8") as file:
-        file.write(pto_text)
-    result = subprocess.run(
-        ["ptoas", "--pto-arch=a5", "--pto-backend=vpto", "--emit-vpto", pto_path, "-o", vpto_path],
-        text=True,
-        capture_output=True,
-    )
-    assert result.returncode == 0, f"PTOAS rejected the probe:\n{result.stderr}"
-    with open(vpto_path, encoding="utf-8") as file:
-        return file.read()
 
 
 # ---------------------------------------------------------------------------
@@ -570,39 +550,6 @@ def test_size80_load_declares_two_full_physical_reads():
 
     assert _vload_descriptor(main) == (64, 128, 1, 0)
     assert _vstore_descriptor(main) == (128, 80, 2, 0)
-
-
-@pytest.mark.pto
-def test_size80_backend_lowering_covers_second_physical_chunk():
-    """Direct PTOAS compile of the size-80 PTO form the descriptor describes.
-
-    The PTODSL VMI API cannot construct an 80-lane VMI vreg
-    (``_check_vmi_lane_count``), so this verifies the backend lowering itself:
-    two full vlds at offsets 64 and 128.
-    """
-    pto_text = """module {
-  func.func @group1_n80_s80() attributes {pto.kernel} {
-    %start = arith.constant 64 : index
-    %stride = arith.constant 80 : index
-    %base = arith.constant 0 : i64
-    %dest = arith.constant 4096 : i64
-    %src = pto.castptr %base : i64 -> !pto.ptr<f32, ub>
-    %dst = pto.castptr %dest : i64 -> !pto.ptr<f32, ub>
-    pto.vecscope {
-      %v = "pto.vmi.vload"(%src, %start, %stride)
-          <{group = 1 : i64, operandSegmentSizes = array<i32: 1, 1, 1, 0>}>
-          : (!pto.ptr<f32, ub>, index, index) -> !pto.vmi.vreg<80xf32>
-      "pto.vmi.vstore"(%v, %dst, %start, %stride)
-          <{group = 1 : i64, operandSegmentSizes = array<i32: 1, 1, 1, 1, 0, 0>}>
-          : (!pto.vmi.vreg<80xf32>, !pto.ptr<f32, ub>, index, index) -> ()
-    }
-    return
-  }
-}
-"""
-    vpto = _ptoas_vpto(pto_text)
-    assert "pto.vlds %0[%c64]" in vpto, vpto
-    assert "pto.vlds %0[%c128]" in vpto, vpto
 
 
 @pytest.mark.pto
