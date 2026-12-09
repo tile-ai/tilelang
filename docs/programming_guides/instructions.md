@@ -31,13 +31,24 @@ T.copy(C_f, C[by * BM, bx * BN])
 ```
 
 Semantics
-- Bare buffers use their full shape. Slices must have provably equal logical shapes.
-  Fixed indices drop an axis, while a slice such as `0:1` retains it.
-- A point address infers trailing tile dimensions from the other operand.
-  For example, `T.copy(A[:16], B[0])` writes 16 elements. With a 64-element
-  `B`, use `B[:16]` to specify that write explicitly. Two point addresses copy a scalar.
-- Use an explicit view such as `T.reshape(A, (16, 8))` to change shape.
-  The Ascend dialect has separate layout conversion and transpose semantics.
+
+Each operand of `T.copy(src, dst)` is one of two kinds:
+
+- **Explicit-shape operand**: a bare buffer (`A`, `B`) defines its full
+  shape; a sliced buffer (`A[0:6]`, `A[by * BM, ko * BK : ko * BK + BK]`)
+  defines the extent of each slice.
+- **Start-only operand (point address)**: a single element address such as
+  `A[0, 0]`, which doesn't carry its own shape.
+
+These combine in three ways:
+
+- **Explicit + Explicit**: the two logical shapes must match — same rank and a
+  provably equal extent on every axis — otherwise `T.copy` raises an error.
+- **Explicit + Start-only**: the explicit operand defines the copy shape, and
+  the start-only operand receives that same shape starting from its index.
+  For example, `T.copy(A[:16], B[0])` writes 16 elements from A[0:16] to B[0:16].
+- **Start-only + Start-only**: a scalar copy of a single element.
+
 - Access patterns are legalized and coalesced during lowering. Explicit
   vectorization is not required in HL mode.
 - Safety: the LegalizeSafeMemoryAccess pass inserts boundary guards when an
