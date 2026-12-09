@@ -54,12 +54,14 @@ def CPUPassPipelineBody(mod: IRModule, target: Target) -> IRModule:
     mod = tilelang.cpu.transform.LowerCPUAnyAll()(mod)
     mod = tilelang.transform.LowerTileOp()(mod)
     mod = tilelang.transform.VerifyReducerConsumed()(mod)
-    # Lower remaining scalar atomics to serial RMW before vectorization.
-    mod = tilelang.cpu.transform.LowerCPUAtomics()(mod)
+    # Expand serial fallbacks before bounds legalization guards their loads and stores.
+    mod = tilelang.cpu.transform.LowerCPUAtomics(defer_llvm_add=True)(mod)
 
     mod = tilelang.transform.DecoupleTypeCast()(mod)
     mod = tilelang.transform.LegalizeVectorizedLoop()(mod)
     mod = tilelang.transform.LegalizeSafeMemoryAccess()(mod)
+    if target.kind.name == "llvm":
+        mod = tilelang.cpu.transform.LowerCPUAtomics()(mod)
     mod = tilelang.transform.LowerAccessPtr()(mod)
     mod = tilelang.transform.Simplify()(mod)
     mod = tilelang.transform.HoistNonRestrictParams()(mod)
