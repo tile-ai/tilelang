@@ -108,6 +108,7 @@ def copy(
     src, dst = _normalize_copy_regions(src, dst)
     return _emit_copy_op(src, dst, coalesced_width, annotations, loop_layout)
 
+
 def _emit_copy_op(src, dst, coalesced_width, annotations, loop_layout):
     # Build annotations dict before selecting the scalar fast path: a scalar
     # copy with metadata must remain a tile op so the metadata is preserved.

@@ -257,8 +257,7 @@ def _make_copy_range_mismatch():
 def test_error_span_copy_range_mismatch():
     with pytest.raises(ValueError, match="equal logical shapes") as excinfo:
         _make_copy_range_mismatch()
-    assert any(entry.lineno + 1 == _marker_line("span_marker_bad_copy")
-               for entry in excinfo.traceback)
+    assert any(entry.lineno + 1 == _marker_line("span_marker_bad_copy") for entry in excinfo.traceback)
 
 
 # ---------------------------------------------------------------------------
