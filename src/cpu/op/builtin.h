@@ -16,7 +16,7 @@ namespace attr {
 // Grid axis in outer-to-inner launch order.
 constexpr const char *kCPUGridDim = "tl.cpu_grid_dim";
 
-// Atomic kernels require a serial grid because CPU atomics lower to plain RMW.
+// The function contains an atomic operation lowered to serial accesses.
 constexpr const char *kCPUHadAtomics = "tl.cpu_had_atomics";
 
 // Per-launch OpenMP thread count, lowered onto the outer grid loop.

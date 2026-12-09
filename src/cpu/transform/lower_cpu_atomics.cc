@@ -134,7 +134,7 @@ public:
     // variants lower to the same plain RMW as their base op.
     if (const auto *call = op->value.as<CallNode>()) {
       if (std::optional<AtomicRMWOp> rmw = MatchAtomicRMWOp(call->op)) {
-        if (auto add = TryLLVMAtomicAdd(*call, *rmw, true)) {
+        if (auto add = TryLLVMAtomicAdd(*call, true)) {
           return Evaluate(*add);
         }
         return LowerStmtAtomic(*call, *rmw);
@@ -159,7 +159,7 @@ public:
           << " with return_prev=True is not supported on CPU (the previous "
              "vector value cannot be represented without TIR vector "
              "construction); drop return_prev or use scalar atomic_add.";
-      if (auto add = TryLLVMAtomicAdd(*op, *rmw, false)) {
+      if (auto add = TryLLVMAtomicAdd(*op, false)) {
         return *add;
       }
       return RewriteRetAtomic(*op, *rmw);
@@ -169,17 +169,15 @@ public:
 
 private:
   std::optional<PrimExpr> TryLLVMAtomicAdd(const CallNode &call,
-                                           const AtomicRMWOp &rmw,
                                            bool statement) {
-    if (!supports_llvm_add_ || rmw.kind != AtomicRMWKind::kAdd ||
-        !(call.args.size() == 2 ||
-          (call.args.size() == 3 && is_zero(call.args[2])))) {
+    if (!supports_llvm_add_) {
       return std::nullopt;
     }
-    BufferLoad load = ParseAtomicAccessPtr(call.args[0], "atomic dst");
-    if (!cpu::SupportsLLVMAtomicAdd(load)) {
+    auto dst = cpu::MatchLLVMAtomicAdd(call);
+    if (!dst) {
       return std::nullopt;
     }
+    BufferLoad load = dst.value();
     if (defer_llvm_add_) {
       // Keep operand loads separate from the destination bounds guard. For
       // expression calls, keep bindings inside their evaluation context.

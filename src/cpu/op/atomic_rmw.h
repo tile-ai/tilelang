@@ -49,15 +49,44 @@ inline bool TargetSupportsLLVMAtomicAdd(const Target &target) {
 
 // Buffer indices, strides and elem_offset are in elements, so only the
 // base alignment needs to be checked for a naturally aligned scalar access.
-inline bool SupportsLLVMAtomicAdd(const BufferLoad &load) {
-  DataType dtype = load.dtype();
+inline bool SupportsLLVMAtomicAdd(const Buffer &buffer) {
+  DataType dtype = buffer->dtype;
   int bits = dtype.bits();
   bool supported = ((dtype.is_int() || dtype.is_uint()) &&
                     (bits == 8 || bits == 16 || bits == 32 || bits == 64)) ||
                    (dtype.is_float() && (bits == 32 || bits == 64));
-  return supported && dtype.is_scalar() && dtype == load->buffer->dtype &&
-         !load->predicate.defined() &&
-         load->buffer->data_alignment % (bits / 8) == 0;
+  return supported && dtype.is_scalar() &&
+         buffer->data_alignment % (bits / 8) == 0;
+}
+
+inline bool SupportsLLVMAtomicAdd(const BufferLoad &load) {
+  return load.dtype() == load->buffer->dtype && !load->predicate.defined() &&
+         SupportsLLVMAtomicAdd(load->buffer);
+}
+
+inline Optional<BufferLoad> MatchLLVMAtomicAdd(const CallNode &call) {
+  if (!(call.op.same_as(atomic_add_elem_op()) ||
+        call.op.same_as(atomic_add_ret_elem_op())) ||
+      !(call.args.size() == 2 ||
+        (call.args.size() == 3 && is_zero(call.args[2])))) {
+    return std::nullopt;
+  }
+  const auto *ptr = call.args[0].as<CallNode>();
+  if (ptr && ptr->op.same_as(tl::access_ptr()) && !ptr->args.empty()) {
+    if (auto load = ptr->args[0].as<BufferLoad>();
+        load && SupportsLLVMAtomicAdd(load.value())) {
+      return load;
+    }
+  }
+  return std::nullopt;
+}
+
+inline bool SupportsLLVMRegionAtomicAdd(const AtomicOpBaseNode &op,
+                                        const Buffer &dst) {
+  auto order = op.annotations.Get("memory_order");
+  return (!order ||
+          (order->as<IntImmNode>() && order->as<IntImmNode>()->value == 0)) &&
+         SupportsLLVMAtomicAdd(dst);
 }
 
 /// Combine operator of an atomic update: `dst = dst <combine> value`.
@@ -162,12 +191,9 @@ inline Stmt LowerAtomicRMW(const AtomicOpBaseNode &op, AtomicCombine combine,
 
   BufferLoad dst(dst_buffer, dst_indices);
   Stmt body;
-  auto order = op.annotations.Get("memory_order");
   if (combine == AtomicCombine::kAdd &&
       TargetSupportsLLVMAtomicAdd(lower_args.target) &&
-      (!order ||
-       (order->as<IntImmNode>() && order->as<IntImmNode>()->value == 0)) &&
-      SupportsLLVMAtomicAdd(dst)) {
+      SupportsLLVMRegionAtomicAdd(op, dst_buffer)) {
     // Keep the element address visible to LegalizeSafeMemoryAccess.
     PrimExpr ptr = Call(DataType::Handle(), tl::access_ptr(), {dst, 1, 3});
     body =
