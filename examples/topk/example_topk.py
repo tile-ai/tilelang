@@ -28,20 +28,24 @@ def tl_topk(logits, topk, blk_m, threads=128):
         max_val = T.alloc_fragment([blk_m], dtype=dtype)
         expand_max_idx = T.alloc_fragment([blk_m, N], T.int32)
         max_idx = T.alloc_fragment([blk_m], T.int32)
+        selected = T.alloc_fragment([blk_m, N], T.bool)
 
         T.copy(logits[bx * blk_m, 0], logits_frag)
+        T.clear(selected)
 
         for k in T.serial(topk):
-            T.fill(expand_max_idx, -1)
             T.reduce_max(logits_frag, max_val, dim=1, clear=True)
 
             for i, j in T.Parallel(blk_m, N):
-                expand_max_idx[i, j] = T.if_then_else(max_val[i] == logits_frag[i, j], j, expand_max_idx[i, j])
+                # A selected entry must stay ineligible even if the next maximum is -inf.
+                expand_max_idx[i, j] = T.if_then_else(not selected[i, j] and max_val[i] == logits_frag[i, j], j, -1)
 
             T.reduce_max(expand_max_idx, max_idx, dim=1, clear=True)
 
             for i, j in T.Parallel(blk_m, N):
-                logits_frag[i, j] = T.if_then_else(max_val[i] == logits_frag[i, j], -10000.0, logits_frag[i, j])
+                if j == max_idx[i]:
+                    selected[i, j] = True
+                    logits_frag[i, j] = -T.infinity(dtype)
 
             for i in T.Parallel(blk_m):
                 topk_gates[bx * blk_m + i, k] = max_val[i]
@@ -63,10 +67,12 @@ def validate_topk(logits, topk, blk_m, threads=None):
         kwargs["threads"] = threads
 
     tl_gates, tl_indices = tl_topk(logits, topk, **kwargs)
-    torch_gates, torch_indices = ref_program(logits, topk)
+    torch_gates, _ = ref_program(logits, topk)
 
     torch.testing.assert_close(tl_gates, torch_gates)
-    torch.testing.assert_close(tl_indices, torch_indices)
+    torch.testing.assert_close(tl_gates, logits.gather(1, tl_indices.long()))
+    sorted_indices = tl_indices.sort(dim=1).values
+    assert (sorted_indices[:, 1:] != sorted_indices[:, :-1]).all()
     return tl_gates, tl_indices
 
 
@@ -102,12 +108,7 @@ def run_regression_perf(argv=None):
 
     logits = torch.rand((M, N), device="cuda", dtype=torch.float32)
 
-    tl_gates, tl_indices = tl_topk(logits, topk, blk_m=blk_m)
-
-    torch_gates, torch_indices = ref_program(logits, topk)
-
-    torch.testing.assert_close(tl_gates, torch_gates)
-    torch.testing.assert_close(tl_indices, torch_indices)
+    validate_topk(logits, topk, blk_m)
 
     from tilelang.profiler import do_bench
 
