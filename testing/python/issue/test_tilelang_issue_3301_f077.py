@@ -85,6 +85,32 @@ def test_pipeline_planning_tracks_copy_index_through_scratch():
     tvm.ir.assert_structural_equal(_plan(pipelined), _plan(sequential), map_free_vars=True)
 
 
+@tilelang.testing.requires_cuda
+def test_pipeline_planning_ignores_write_only_region_base_reads():
+    @T.prim_func
+    def before(A: T.Tensor((16,), T.float16), B: T.Tensor((16,), T.float16)):
+        with T.Kernel(1, threads=128):
+            idx_shared = T.alloc_shared((1,), T.int32)
+            a_shared = T.alloc_shared((4,), T.float16)
+            for k in T.Pipelined(4, num_stages=2):
+                T.fill(idx_shared, 0)
+                idx_shared[0] = k * 4
+                offset: T.int32 = idx_shared[0]
+                T.copy(A[offset : offset + 4], a_shared)
+                for i in T.Parallel(4):
+                    B[k * 4 + i] = a_shared[i]
+
+    mod = _plan(before)
+    annos = []
+
+    def _visit(node):
+        if isinstance(node, tvm.tirx.For) and "software_pipeline_stage" in node.annotations:
+            annos.append(node.annotations)
+
+    tvm.tirx.stmt_functor.post_order_visit(mod["main"].body, _visit)
+    assert len(annos) == 1
+
+
 def _run_ws_pass(func):
     target = tvm.target.Target({"kind": "cuda", "arch": "sm_90"})
     mod = tvm.IRModule.from_expr(func.with_attr("global_symbol", "main"))

@@ -589,7 +589,7 @@ private:
       const int mask = GetConservativeAccessMask(op->args[is_ptr ? 2 : 1]);
       const auto *base = op->args[0].as<BufferLoadNode>();
       ICHECK(base);
-      if (is_ptr && (mask & kAccessWrite)) {
+      if (mask & kAccessWrite) {
         writes.insert(base->buffer->data);
       }
       if (mask == kAccessWrite) {

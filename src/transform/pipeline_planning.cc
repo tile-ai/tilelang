@@ -48,6 +48,7 @@ private:
   static bool IsGlobalLikeBuffer(const Buffer &buffer);
 
   void HandleTileOp(const TileOperator &tile_op);
+  void VisitLoadAddress(const BufferLoadNode *op);
   void VisitStmt_(const BufferStoreNode *op) final;
   void VisitExpr_(const BufferLoadNode *op) final;
   void VisitExpr_(const CallNode *op) final;
@@ -166,6 +167,10 @@ void BufferRegionCollector::VisitExpr_(const BufferLoadNode *op) {
     // global_a[i], global_b[i]) is a global read
     is_global_read_ = true;
   }
+  VisitLoadAddress(op);
+}
+
+void BufferRegionCollector::VisitLoadAddress(const BufferLoadNode *op) {
   // Address expressions can themselves load a buffer, e.g. A[index[0]].
   // Record those dependencies without classifying the address as copied data.
   bool is_global_read = is_global_read_;
@@ -199,27 +204,30 @@ void BufferRegionCollector::VisitExpr_(const CallNode *op) {
       // because we only care about the buffer itself instead of indices
       reads_.push_back(buffer_region);
     }
-  } else if (op->op.same_as(tl::access_ptr())) {
-    ICHECK_EQ(op->args.size(), 3U);
+  } else if (op->op.same_as(tl::region()) || op->op.same_as(tl::access_ptr())) {
+    const bool is_ptr = op->op.same_as(tl::access_ptr());
+    if (is_ptr) {
+      ICHECK_EQ(op->args.size(), 3U);
+    } else {
+      ICHECK_GE(op->args.size(), 2U);
+    }
     const auto *load = op->args[0].as<BufferLoadNode>();
-    ICHECK(load) << "tl.access_ptr base must be a BufferLoad";
-    const BufferRegion buffer_region = BufferRegion::FullRegion(load->buffer);
-    const int access_mask = GetConservativeAccessMask(op->args[2]);
-    // because we only care about the buffer itself instead of indices
-    if (access_mask & kAccessRead) {
-      reads_.push_back(buffer_region);
+    ICHECK(load) << (is_ptr ? "tl.access_ptr base must be a BufferLoad"
+                            : "tl.region base must be a BufferLoad");
+    const AccessRegion access =
+        is_ptr ? AccessRegion{BufferRegion::FullRegion(load->buffer),
+                              GetConservativeAccessMask(op->args[2])}
+               : NormalizeToAccessRegion(GetRef<Call>(op));
+    if (access.access_mask & kAccessRead) {
+      reads_.push_back(access.region);
     }
-    if (access_mask & kAccessWrite) {
-      writes_.push_back(buffer_region);
+    if (access.access_mask & kAccessWrite) {
+      writes_.push_back(access.region);
     }
-    for (const PrimExpr &index : load->indices) {
-      this->VisitExpr(index);
+    VisitLoadAddress(load);
+    for (size_t i = 1; i < op->args.size(); ++i) {
+      this->VisitExpr(op->args[i]);
     }
-    if (load->predicate.defined()) {
-      this->VisitExpr(load->predicate.value());
-    }
-    this->VisitExpr(op->args[1]);
-    this->VisitExpr(op->args[2]);
   } else if (op->op.same_as(builtin::tvm_access_ptr())) {
     const VarNode *buffer_var = op->args[1].as<VarNode>();
     ICHECK(buffer_var);
