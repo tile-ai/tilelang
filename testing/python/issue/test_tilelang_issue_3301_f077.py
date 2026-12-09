@@ -111,6 +111,35 @@ def test_pipeline_planning_ignores_write_only_region_base_reads():
     assert len(annos) == 1
 
 
+@tilelang.testing.requires_cuda
+def test_pipeline_planning_preserves_earlier_destination_write():
+    @T.prim_func
+    def before(A: T.Tensor((16,), T.float16), B: T.Tensor((16,), T.float16)):
+        with T.Kernel(1, threads=128):
+            a_shared = T.alloc_shared((4,), T.float16)
+            for k in T.Pipelined(4, num_stages=2):
+                T.fill(a_shared, 0)
+                T.copy(A[k * 4 : k * 4 + 4], a_shared)
+                for i in T.Parallel(4):
+                    B[k * 4 + i] = a_shared[i]
+
+    mod = tvm.IRModule.from_expr(before.with_attr("global_symbol", "main"))
+    mod = tvm.tirx.transform.BindTarget(tvm.target.Target({"kind": "cuda", "arch": "sm_80"}))(mod)
+    mod = tilelang.transform.IfStmtBinding()(mod)
+    mod = tilelang.transform.PipelinePlanning()(mod)
+    annos = []
+
+    def _visit(node):
+        if isinstance(node, tvm.tirx.For) and "software_pipeline_stage" in node.annotations:
+            annos.append(node.annotations)
+
+    tvm.tirx.stmt_functor.post_order_visit(mod["main"].body, _visit)
+    assert len(annos) == 1
+    assert [int(v) for v in annos[0]["software_pipeline_stage"]] == [0, 0, 1]
+    assert [int(v) for v in annos[0]["software_pipeline_order"]] == [0, 1, 2]
+    tilelang.transform.InjectSoftwarePipeline()(mod)
+
+
 def _run_ws_pass(func):
     target = tvm.target.Target({"kind": "cuda", "arch": "sm_90"})
     mod = tvm.IRModule.from_expr(func.with_attr("global_symbol", "main"))

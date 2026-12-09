@@ -690,11 +690,11 @@ public:
     return scalar_def_to_stmt;
   }
 
-  bool HasBufferDependency(const PipelineStageInfo &writer,
-                           const PipelineStageInfo &reader) const {
-    for (const BufferRegion &write : writer.writes) {
-      for (const BufferRegion &read : reader.reads) {
-        if (PipelineRegionsMayConflict(write, read, thread_domains_)) {
+  bool HasBufferConflict(const Array<BufferRegion> &writer_regions,
+                         const Array<BufferRegion> &consumer_regions) const {
+    for (const BufferRegion &write : writer_regions) {
+      for (const BufferRegion &target : consumer_regions) {
+        if (PipelineRegionsMayConflict(write, target, thread_domains_)) {
           return true;
         }
       }
@@ -702,13 +702,22 @@ public:
     return false;
   }
 
+  bool HasBufferDependency(const PipelineStageInfo &writer,
+                           const PipelineStageInfo &reader) const {
+    return HasBufferConflict(writer.writes, reader.reads);
+  }
+
   std::vector<int> FindBufferProducerIndices(
       int consumer_idx,
-      const std::vector<PipelineStageInfo> &pipeline_stage_infos) const {
+      const std::vector<PipelineStageInfo> &pipeline_stage_infos,
+      bool include_waw = false) const {
     std::vector<int> producer_indices;
     const auto &consumer = pipeline_stage_infos[consumer_idx];
     for (int producer_idx = 0; producer_idx < consumer_idx; ++producer_idx) {
-      if (HasBufferDependency(pipeline_stage_infos[producer_idx], consumer)) {
+      const auto &producer = pipeline_stage_infos[producer_idx];
+      if (HasBufferDependency(producer, consumer) ||
+          (include_waw &&
+           HasBufferConflict(producer.writes, consumer.writes))) {
         producer_indices.push_back(producer_idx);
       }
     }
@@ -794,8 +803,8 @@ public:
           return false;
         }
       }
-      for (int producer_idx :
-           FindBufferProducerIndices(consumer_idx, *pipeline_stage_infos)) {
+      for (int producer_idx : FindBufferProducerIndices(
+               consumer_idx, *pipeline_stage_infos, /*include_waw=*/true)) {
         if (!relax_producer(producer_idx, root_anchor)) {
           return false;
         }
@@ -1215,9 +1224,9 @@ private:
     // replacing it with their direct consumer.
     AnalyzeCopyLastUse(&pipeline_stage_infos);
 
-    // Follow scalar use-def and buffer RAW edges in one backward worklist.
-    // This reaches mixed chains such as buffer store -> Bind -> copy and keeps
-    // every transitive producer in the same first-stage scheduling group.
+    // Follow scalar use-def and buffer RAW/WAW edges in one backward worklist.
+    // This reaches mixed chains such as buffer store -> Bind -> copy and
+    // earlier destination writes, keeping every transitive producer in stage 0.
     if (!PropagateProducersForCopy(&pipeline_stage_infos)) {
       For sequential = GetRef<For>(loop);
       sequential.CopyOnWrite()->annotations.erase("num_stages");
