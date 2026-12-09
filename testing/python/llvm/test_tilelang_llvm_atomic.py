@@ -155,6 +155,44 @@ def test_llvm_serial_atomic_reads_dst_after_nested_update():
 
 
 @tilelang.testing.requires_llvm
+def test_llvm_atomic_evaluates_index_before_fallback_addend():
+    @T.prim_func
+    def main(C: T.Tensor((1,), "int32"), Dst: T.Tensor((2,), "int32"), Prev: T.Tensor((1,), "int32")):
+        with T.Kernel(1):
+            Prev[0] = T.atomic_add(
+                Dst[T.atomic_add(C[0], 1, memory_order="relaxed", return_prev=True)],
+                T.atomic_add(C[0], 1, memory_order="seq_cst", return_prev=True),
+                memory_order="relaxed",
+                return_prev=True,
+            )
+
+    kernel = _compile_llvm(main, out_idx=[2])
+    counter = torch.zeros(1, dtype=torch.int32)
+    dst = torch.tensor([3, 7], dtype=torch.int32)
+    prev = kernel(counter, dst)
+    assert counter.item() == 2
+    torch.testing.assert_close(dst, torch.tensor([4, 7], dtype=torch.int32))
+    assert prev.item() == 3
+
+
+@tilelang.testing.requires_llvm
+def test_llvm_immediate_atomic_evaluates_index_before_fallback_addend():
+    @T.prim_func
+    def main(C: T.Tensor((1,), "int32"), Dst: T.Tensor((2,), "int32")):
+        T.atomic_add(Dst[T.atomic_add(C[0], 1, return_prev=True)], T.atomic_add(C[0], 1, memory_order="seq_cst", return_prev=True))
+
+    with tvm.target.Target({"kind": "llvm", "mtriple": "x86_64-linux-gnu"}) as target:
+        mod = tvm.tirx.transform.BindTarget(target)(tvm.IRModule({"main": main}))
+        mod = tilelang.cpu.transform.LowerCPUAtomics(defer_llvm_add=False)(mod)
+
+    index, old, update, add = mod["main"].body.seq
+    assert_call_count(index.value, op="tirx.atomic_add", count=1)
+    assert old.value.buffer.same_as(update.buffer)
+    assert add.value.args[0].args[0].indices[0].same_as(index.var)
+    assert add.value.args[1].same_as(old.var)
+
+
+@tilelang.testing.requires_llvm
 def test_llvm_atomic_add_vectorized():
     @T.prim_func
     def main(Dst: T.Tensor((8,), "int32")):
@@ -179,7 +217,7 @@ def test_llvm_atomic_add_vectorize_and_readonly_passes():
             T.atomic_add(Dst[i], Src[i])
 
     mod = tvm.IRModule({"main": main})
-    with tvm.target.Target("llvm") as target:
+    with tvm.target.Target({"kind": "llvm", "mtriple": "x86_64-linux-gnu"}) as target:
         mod = tvm.tirx.transform.BindTarget(target)(mod)
         mod = tilelang.cpu.transform.LowerCPUAtomics()(mod)
         mod = tilelang.transform.VectorizeLoop()(mod)

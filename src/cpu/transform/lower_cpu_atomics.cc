@@ -182,6 +182,18 @@ private:
       // Keep operand loads separate from the destination bounds guard. For
       // expression calls, keep bindings inside their evaluation context.
       std::vector<Bind> bindings;
+      auto visit_operand = [&](const PrimExpr &operand) {
+        size_t prefix_start = pending_prefix_.size();
+        PrimExpr value = VisitExpr(operand);
+        if (!bindings.empty() && pending_prefix_.size() != prefix_start) {
+          // A serial fallback emitted statements for this operand. Evaluate
+          // earlier operands before those statements instead of in a later Let.
+          pending_prefix_.insert(pending_prefix_.begin() + prefix_start,
+                                 bindings.begin(), bindings.end());
+          bindings.clear();
+        }
+        return value;
+      };
       auto bind = [&](const char *name, PrimExpr value) {
         Var var(name, value.dtype());
         Bind binding(var, value);
@@ -193,7 +205,7 @@ private:
         return var;
       };
       auto indices = load->indices.Map([&](const PrimExpr &index) -> PrimExpr {
-        PrimExpr value = VisitExpr(index);
+        PrimExpr value = visit_operand(index);
         if (SideEffect(value) > CallEffectKind::kPure) {
           return bind("atomic_index", value);
         }
@@ -204,7 +216,7 @@ private:
       ptr.CopyOnWrite()->args.Set(0, load);
       Array<PrimExpr> args = call.args;
       args.Set(0, ptr);
-      args.Set(1, bind("atomic_value", VisitExpr(args[1])));
+      args.Set(1, bind("atomic_value", visit_operand(args[1])));
       PrimExpr result =
           Call(call.dtype, call.op, args, call.annotations, call.span);
       for (auto it = bindings.rbegin(); it != bindings.rend(); ++it) {
@@ -212,8 +224,8 @@ private:
       }
       return result;
     }
-    auto address =
-        Call(DataType::Handle(), builtin::address_of(), {VisitExpr(load)});
+    load.CopyOnWrite()->indices = BindRMWIndices(load->indices);
+    auto address = Call(DataType::Handle(), builtin::address_of(), {load});
     auto delta = CastIfNeeded(load.dtype(), VisitExpr(call.args[1]));
     return Call(load.dtype(), builtin::atomic_add(), {address, delta});
   }
