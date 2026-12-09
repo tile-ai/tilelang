@@ -6,10 +6,9 @@ from tilelang import language as T
 from tilelang.tileop.gemm_blockscaled.gemm_blockscaled_base import GemmBlockScaledMixin
 from tilelang.transform.simplify import _Simplify
 from tilelang.utils.language import retrieve_ptr
-from tvm import tirx
-from tvm.arith import Analyzer
-from tvm.ir import Range
-from tvm.target import Target
+from tvm_tirx.ir import Expr, Range
+from tvm_tirx.sym import Analyzer
+from tvm_tirx.target import Target
 
 from .gemm_tcgen05 import GemmTCGEN5
 
@@ -47,17 +46,10 @@ class GemmTCGEN5BlockScaled(GemmBlockScaledMixin, GemmTCGEN5):
         layout_map: dict,
         target: Target,
         thread_bounds: Range,
-        thread_index: tirx.PrimExpr,
-        mbar_phase_expr: tirx.PrimExpr | None = None,
+        thread_index: Expr,
+        mbar_phase_expr: Expr | None = None,
     ):
-        """Lower to TIR containing block-scaled TCGEN5MMA calls.
-
-        Follows the same completion protocol as the dense TCGEN05 lowering:
-        the synchronous `T.gemm_blockscaled` posts completion to `mbar` and
-        waits on it right after issue, while the explicit `is_tcgen05` op
-        never waits and may omit `mbar` when the caller or WS schedule emits
-        a later completion arrival.
-        """
+        """Lower to TIR containing block-scaled TCGEN5MMA calls."""
         self._validate_operands()
         mma_emitter = self._make_mma_emitter(target, thread_bounds.extent)
         self._assign_layouts(mma_emitter, layout_map)
@@ -71,8 +63,8 @@ class GemmTCGEN5BlockScaled(GemmBlockScaledMixin, GemmTCGEN5):
         B_shared = self.BRegion
         C_local = self.CRegion
         clear_accum = self.clear_accum
-        SFA_tmem = self.SFARegion.buffer
-        SFB_tmem = self.SFBRegion.buffer
+        SFA_tmem = self.SFARegion.source
+        SFB_tmem = self.SFBRegion.source
         sf_k_start = self.sf_k_start
         sf_a_granularity_k = self.sf_a_granularity_k
         sf_b_granularity_k = self.sf_b_granularity_k
@@ -89,7 +81,7 @@ class GemmTCGEN5BlockScaled(GemmBlockScaledMixin, GemmTCGEN5):
 
         @T.prim_func
         def _gemm_blockscaled_cond() -> None:
-            if cluster_cond and thread_index // 32 == thread_bounds.min // warp_size:
+            if cluster_cond and thread_index // 32 == thread_bounds.begin // warp_size:
                 mma_emitter.tcgen05mma_blockscaled(
                     A_shared,
                     B_shared,

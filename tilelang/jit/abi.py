@@ -5,7 +5,7 @@ from __future__ import annotations
 from typing import TYPE_CHECKING
 
 if TYPE_CHECKING:
-    from tvm.tirx import PrimFunc
+    from tvm_tirx.tirx import Function
 
 # Declarative attribute: which parameters are outputs (mirrors out_idx).
 OUT_IDX_ATTR = "tilelang_out_idx"
@@ -30,18 +30,18 @@ def _normalize_output_indices(output_indices: list[int], num_params: int) -> lis
     return normalized
 
 
-def _stamp_callee_allocated_decision(func: PrimFunc) -> PrimFunc:
+def _stamp_callee_allocated_decision(func: Function) -> Function:
     if func.attrs is not None and CALLEE_ALLOCATED_OUTPUTS_ATTR in func.attrs:
         return func
     return func.with_attr(CALLEE_ALLOCATED_OUTPUTS_ATTR, 1)
 
 
 def prepare_tvm_ffi_callee_allocated_outputs(
-    func: PrimFunc,
+    func: Function,
     out_idx: list[int] | int | None,
     *,
     supports_callee_allocated_outputs: bool = False,
-) -> tuple[PrimFunc, list[int] | None]:
+) -> tuple[Function, list[int] | None]:
     """Resolve output indices and expose them to TVM-FFI lowering.
 
     When the resolved execution backend declares

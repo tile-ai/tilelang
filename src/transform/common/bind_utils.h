@@ -5,9 +5,11 @@
 #ifndef TVM_TL_TRANSFORM_COMMON_BIND_UTILS_H_
 #define TVM_TL_TRANSFORM_COMMON_BIND_UTILS_H_
 
+#include <tvm/ffi/container/array.h>
+#include <tvm/ir/expr.h>
+#include <tvm/ir/stmt.h>
 #include <tvm/ir/type.h>
-#include <tvm/tirx/analysis.h>
-#include <tvm/tirx/stmt.h>
+#include <tvm/tirx/expr.h>
 
 #include <unordered_set>
 
@@ -16,21 +18,26 @@ namespace tl {
 
 using namespace tirx;
 
-using BufferSet =
-    std::unordered_set<Buffer, ffi::ObjectPtrHash, ffi::ObjectPtrEqual>;
+using BufferSet = std::unordered_set<tirx::TensorVar, ffi::ObjectPtrHash,
+                                     ffi::ObjectPtrEqual>;
 
 inline bool IsReplayableScalarBind(const Stmt &stmt,
-                                   const ffi::Array<BufferRegion> &reads,
+                                   const ffi::Array<TensorRegion> &reads,
                                    const BufferSet &write_buffers) {
-  const auto *bind = stmt.as<BindNode>();
+  const auto *bind = stmt.as<BindObj>();
   if (bind == nullptr) {
     return false;
   }
-  if (!bind->var.dtype().is_scalar() || bind->var.dtype().is_handle() ||
-      bind->var->type_annotation.as<PointerTypeNode>()) {
+  auto var_ty = bind->var->ty.as<PrimType>();
+  if (!var_ty.has_value() || !var_ty.value().IsScalar() ||
+      var_ty.value().IsVoid() ||
+      var_ty.value().MatchesCode(DLDataTypeCode::kDLOpaqueHandle)) {
     return false;
   }
-  if (!bind->value.dtype().is_scalar() || bind->value.dtype().is_handle()) {
+  auto val_ty = bind->value->ty.as<PrimType>();
+  if (!val_ty.has_value() || !val_ty.value().IsScalar() ||
+      val_ty.value().IsVoid() ||
+      val_ty.value().MatchesCode(DLDataTypeCode::kDLOpaqueHandle)) {
     return false;
   }
   // A bind value that carries a side effect (e.g. an atomic RMW returning the
@@ -41,9 +48,11 @@ inline bool IsReplayableScalarBind(const Stmt &stmt,
   if (SideEffect(bind->value) > CallEffectKind::kReadState) {
     return false;
   }
-  for (const BufferRegion &read : reads) {
-    if (write_buffers.count(read->buffer)) {
-      return false;
+  for (const TensorRegion &read : reads) {
+    if (auto tv = read->source.as<tirx::TensorVar>()) {
+      if (write_buffers.count(tv.value())) {
+        return false;
+      }
     }
   }
   return true;

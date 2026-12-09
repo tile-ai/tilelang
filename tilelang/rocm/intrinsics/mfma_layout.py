@@ -1,7 +1,7 @@
-from tvm import DataType
-from tvm.runtime import convert
-from tvm.tirx import const
+from tvm_ffi import convert
+from tvm_tirx.tirx import const
 import tilelang.language as T
+from tilelang.language.dtypes import get_tvm_dtype
 
 
 def shared_16x4_to_local_64x1_layout_A(i, j):
@@ -192,7 +192,7 @@ def make_mfma_swizzle_layout(shared_buf, vecSize=8):
     SIMDWidth = 16
 
     innerDimLength = shape[-1]
-    typeWidthInBit = DataType(dtype).bits
+    typeWidthInBit = get_tvm_dtype(dtype).bits
 
     elemsPerOneBanksRow = (numBanks * bankBitWidth) // typeWidthInBit
     perPhase = max(1, elemsPerOneBanksRow // innerDimLength)

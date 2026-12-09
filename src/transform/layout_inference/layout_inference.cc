@@ -3,16 +3,26 @@
  * \brief infer the fragment/shared memory layout
  */
 
-#include "support/check.h"
-#include <tvm/ir/cast.h>
-#include <tvm/ir/repr.h>
+#include <tvm/ffi/cast.h>
+#include <tvm/ffi/extra/structural_visit.h>
+#include <tvm/ffi/reflection/registry.h>
+#include <tvm/ir/attrs.h>
+#include <tvm/ir/expr.h>
+#include <tvm/ir/prim/expr.h>
+#include <tvm/ir/prim/op.h>
+#include <tvm/ir/stmt.h>
+#include <tvm/ir/transform.h>
 #include <tvm/runtime/logging.h>
-#include <tvm/s_tir/utils.h>
-#include <tvm/tirx/builtin.h>
+#include <tvm/sym/analyzer.h>
+#include <tvm/sym/iter_affine_map.h>
+#include <tvm/tirx/expr.h>
+#include <tvm/tirx/function.h>
 #include <tvm/tirx/index_map.h>
-#include <tvm/tirx/op.h>
+#include <tvm/tirx/op/memory.h>
+#include <tvm/tirx/op/region.h>
 #include <tvm/tirx/stmt.h>
 #include <tvm/tirx/stmt_functor.h>
+#include <tvm/tirx/stmt_functor_with_constraint_context.h>
 #include <tvm/tirx/transform.h>
 
 #include <algorithm>
@@ -21,8 +31,14 @@
 #include <memory>
 #include <optional>
 #include <queue>
+#include <sstream>
+#include <string>
+#include <unordered_map>
 #include <unordered_set>
+#include <utility>
+#include <vector>
 
+#include "../../backend/common/target_utils.h"
 #include "../../config.h"
 #include "../../layout/layout.h"
 #include "../../layout/utils.h"
@@ -32,15 +48,15 @@
 #include "../../op/reducer.h"
 #include "../../op/utils.h"
 #include "../../span_utils.h"
+#include "../../support/analyzer_context.h"
+#include "../../support/check.h"
+#include "../../support/tirx_compat.h"
+#include "../common/attr.h"
 #include "../common/loop_fusion_utils.h"
 #include "../common/pipeline_utils.h"
 #include "../common/union_find.h"
-#include "arith/ir_mutator_with_analyzer.h"
-#include "arith/ir_visitor_with_analyzer.h"
-#include "backend/common/target_utils.h"
 #include "layout_cost_model.h"
 #include "parallel_loop_layout_validator.h"
-#include "tir/transforms/ir_utils.h"
 
 namespace tvm {
 namespace tl {
@@ -50,7 +66,7 @@ using namespace ffi;
 
 namespace {
 
-int64_t GetElementStorageBits(DataType dtype) {
+int64_t GetElementStorageBits(PrimType dtype) {
   // Layout aliasing must be reasoned about in logical storage bits per element,
   // not in bytes.  For sub-byte dtypes such as fp4, `dtype.bytes()` rounds up
   // to 1 and loses the "two fp4 values share one byte" relationship that
@@ -59,7 +75,7 @@ int64_t GetElementStorageBits(DataType dtype) {
 }
 
 bool ShapesEqual(const Array<PrimExpr> &lhs, const Array<PrimExpr> &rhs,
-                 arith::Analyzer *analyzer) {
+                 AnalyzerContext *analyzer) {
   if (lhs.size() != rhs.size()) {
     return false;
   }
@@ -71,15 +87,15 @@ bool ShapesEqual(const Array<PrimExpr> &lhs, const Array<PrimExpr> &rhs,
   return true;
 }
 
-Optional<Buffer> FindLayoutAnchorBuffer(const Array<Buffer> &buffers,
-                                        const Layout &layout,
-                                        arith::Analyzer *analyzer) {
+Optional<TensorVar> FindLayoutAnchorBuffer(const Array<TensorVar> &buffers,
+                                           const Layout &layout,
+                                           AnalyzerContext *analyzer) {
   for (const auto &buffer : buffers) {
-    if (ShapesEqual(layout->InputShape(), buffer->shape, analyzer)) {
+    if (ShapesEqual(layout->InputShape(), buffer.shape(), analyzer)) {
       return buffer;
     }
   }
-  return Optional<Buffer>();
+  return std::nullopt;
 }
 
 // A fragment layout published into the global layout map must be a closed
@@ -90,38 +106,32 @@ Optional<Buffer> FindLayoutAnchorBuffer(const Array<Buffer> &buffers,
 // every other consumer of the buffer. Each Fragment owns its bound Vars, so
 // identity membership against InputVars()/ReplicateVar() is exact.
 bool FragmentReferencesForeignVars(const Fragment &fragment) {
-  std::unordered_set<Var, ObjectPtrHash, ObjectPtrEqual> allowed;
-  allowed.insert(fragment->ReplicateVar());
-  for (const Var &v : fragment->InputVars()) {
-    allowed.insert(v);
+  std::unordered_set<const VarObj *> allowed;
+  allowed.insert(fragment->ReplicateVar().get());
+  for (const PrimVar &v : fragment->InputVars()) {
+    allowed.insert(v.get());
   }
-  bool foreign = false;
-  auto scan = [&](const PrimExpr &expr) {
-    PostOrderVisit(expr, [&](const ObjectRef &obj) {
-      if (auto var = obj.as<Var>()) {
-        if (!allowed.count(var.value())) {
-          foreign = true;
-        }
-      }
-    });
+  auto has_foreign = [&](const PrimExpr &expr) {
+    return UsesVar(expr, [&](const VarObj *var) { return !allowed.count(var); });
   };
   for (const auto &expr : fragment->GetForwardIndex()) {
-    scan(expr);
+    if (has_foreign(expr)) {
+      return true;
+    }
   }
-  scan(fragment->GetForwardThread());
-  return foreign;
+  return has_foreign(fragment->GetForwardThread());
 }
 
 // Commit-point form of the closed-layout invariant: open completions are
 // still valid inside their own op's scope (LowerTileOp's local re-inference
 // serves genuinely loop-local buffers), so such an entry is dropped rather
 // than rejected — a later proposer in program order supplies the closed form.
-bool IsOpenFragmentLayout(const Buffer &buffer, const Layout &layout) {
+bool IsOpenFragmentLayout(const TensorVar &buffer, const Layout &layout) {
   if (!IsFragmentBuffer(buffer)) {
     return false;
   }
   auto fragment = layout.as<Fragment>();
-  return fragment && FragmentReferencesForeignVars(fragment.value());
+  return fragment.has_value() && FragmentReferencesForeignVars(fragment.value());
 }
 
 // ---------------------------------------------------------------------------
@@ -130,15 +140,11 @@ bool IsOpenFragmentLayout(const Buffer &buffer, const Layout &layout) {
 
 } // namespace
 
-using namespace tirx;
-using arith::IRMutatorWithAnalyzer;
-using arith::IRVisitorWithAnalyzer;
-
 struct LayoutInferenceResult {
-  Map<Buffer, Layout> layout_map;
+  LayoutMap layout_map;
   Map<For, Fragment> for_map;
   Map<For, PrimExpr> predicate_map;
-  Map<For, Bool> padding_guard_map;
+  Map<For, bool> padding_guard_map;
 };
 
 /*! \brief Everything the inference engine knows about reducer dst-steering,
@@ -167,17 +173,16 @@ public:
    *  use_list_, so an update nest's commit re-enqueues the finalize like any
    *  buffer edge, and zero-update reducers are pre-seeded wide by the
    *  engine — finalize always finds a solved partial to read. */
-  void
-  Reserve(const std::vector<TileOperator> &infer_list,
-          const std::vector<Range> &thread_bounds_vec,
-          const std::vector<std::unique_ptr<arith::Analyzer>> &analyzer_vec,
-          const Map<Buffer, Layout> &annotated_layouts) {
+  void Reserve(const std::vector<TileOperator> &infer_list,
+               const std::vector<Range> &thread_bounds_vec,
+               const std::vector<std::unique_ptr<AnalyzerContext>> &analyzer_vec,
+               const LayoutMap &annotated_layouts) {
     for (int i = 0; i < static_cast<int>(infer_list.size()); ++i) {
       const auto *finalize = infer_list[i].as<FinalizeReducerV2OpNode>();
       if (finalize == nullptr) {
         continue;
       }
-      const Buffer &dst = finalize->dst;
+      const TensorVar &dst = finalize->dst;
       if (annotated_layouts.count(dst) ||
           !FinalizeReducerV2OpNode::CanSteerDst(finalize->reducer, dst,
                                                 thread_bounds_vec[i],
@@ -196,7 +201,7 @@ public:
    *  loop genuinely forces replication); common/free proposals must come
    *  from the owning finalize. Consumers frozen before the owner's proposal
    *  lands re-validate when the engine re-enqueues them. */
-  bool AllowsCommit(const Buffer &buffer, int proposer,
+  bool AllowsCommit(const TensorVar &buffer, int proposer,
                     InferLevel level) const {
     if (level == InferLevel::kStrict) {
       return true;
@@ -209,11 +214,11 @@ public:
    *  component pinned to the universally readable replicated layout. Empty
    *  for components without reservations, which therefore fall through to
    *  the ordinary "no available layout" failure unchanged. */
-  std::vector<std::pair<Buffer, Fragment>>
+  std::vector<std::pair<TensorVar, Fragment>>
   FallbackSeeds(const std::vector<int> &members,
                 const std::vector<TileOperator> &infer_list,
                 const std::vector<Range> &thread_bounds_vec) const {
-    std::vector<std::pair<Buffer, Fragment>> seeds;
+    std::vector<std::pair<TensorVar, Fragment>> seeds;
     for (int member : members) {
       if (finalize_ops_.count(member) == 0) {
         continue;
@@ -228,23 +233,25 @@ public:
   }
 
 private:
-  std::unordered_map<Buffer, std::unordered_set<int>, ObjectPtrHash,
+  std::unordered_map<TensorVar, std::unordered_set<int>, ObjectPtrHash,
                      ObjectPtrEqual>
       owners_;
   std::unordered_set<int> finalize_ops_;
 };
 
-class BufferUseDefCollector : public IRVisitorWithAnalyzer {
+class BufferUseDefCollector : public tirx::StmtExprVisitorWithConstraintContext {
 public:
-  BufferUseDefCollector() = default;
+  using Parent = tirx::StmtExprVisitorWithConstraintContext;
+  using Parent::Visit;
+  using Parent::Visit_;
 
-  using arith::IRVisitorWithAnalyzer::IRVisitorWithAnalyzer;
+  BufferUseDefCollector() = default;
 
   void RunInferStep(int cur_infer_id, InferLevel level, bool update_queue,
                     LayoutMap &layout_map, const LayoutMap &strict_layout_map,
                     std::deque<int> &q, std::vector<bool> &in_queue,
                     int candidate_vector_size_limit = 0) {
-    auto num_infer = infer_list_.size();
+    auto num_infer = static_cast<int>(infer_list_.size());
 
     // Range check for cur_infer_id
     ICHECK_GE(cur_infer_id, 0) << "cur_infer_id is negative, which is invalid.";
@@ -257,7 +264,7 @@ public:
     auto &next = infer_list_[cur_infer_id];
     auto thread_index = thread_index_vec_[cur_infer_id];
     auto thread_bounds = thread_bounds_vec_[cur_infer_id];
-    arith::Analyzer *cur_analyzer = analyzer_vec_[cur_infer_id].get();
+    AnalyzerContext *cur_analyzer = analyzer_vec_[cur_infer_id].get();
     // Double-check that 'next' is valid
     ICHECK(next.defined()) << "infer_list_[" << cur_infer_id
                            << "] is null inside run_infer_step.";
@@ -268,25 +275,27 @@ public:
     ICHECK(thread_bounds.defined())
         << "thread_bounds_vec_[" << cur_infer_id << "] is not defined.";
 
-    const int64_t *extent_ptr = as_const_int(thread_bounds->extent);
-    ICHECK(extent_ptr != nullptr)
+    auto extent_opt = AsConstInt(thread_bounds->extent);
+    ICHECK(extent_opt.has_value())
         << "thread_bounds->extent is not a constant integer, which is "
            "required for layout inference.";
 
     // Run InferLayout
     LayoutMap updates;
     try {
-      updates = next->InferLayout(LayoutInferArgs{target_,
-                                                  thread_bounds,
-                                                  layout_map,
-                                                  cur_analyzer,
-                                                  {},
-                                                  bind_var_to_expr_,
-                                                  false,
-                                                  strict_layout_map,
-                                                  candidate_vector_size_limit},
-                                  level);
-    } catch (const std::bad_optional_access &e) {
+      updates = next->InferLayout(
+          LayoutInferArgs{target_.value(),
+                          thread_bounds,
+                          layout_map,
+                          cur_analyzer,
+                          {},
+                          bind_var_to_expr_,
+                          false,
+                          strict_layout_map,
+                          candidate_vector_size_limit,
+                          dtype_tags_},
+          level);
+    } catch (const std::bad_optional_access &) {
       LOG(FATAL) << "bad_optional_access while inferring layout for op "
                  << cur_infer_id << " (" << next->GetTypeKey() << ") at level "
                  << InferLevelToString(level)
@@ -308,26 +317,18 @@ public:
         continue;
       }
 
-      // Helper: propagate inferred layout to alias buffers (same data Var)
-      auto propagate_alias = [&](const Buffer &src_buffer,
+      // Helper: propagate inferred layout to alias buffers (same storage root)
+      auto propagate_alias = [&](const TensorVar &src_buffer,
                                  const Layout &src_layout) {
-        if (!buffer_data_to_buffers_.count(src_buffer->data))
+        Var root = GetStorageRoot(src_buffer);
+        if (!storage_root_to_tensors_.count(root))
           return;
-        const auto &siblings = buffer_data_to_buffers_[src_buffer->data];
+        const auto &siblings = storage_root_to_tensors_[root];
         for (const auto &sib : siblings) {
           if (sib.same_as(src_buffer))
             continue;
           bool shapes_equal =
-              src_layout->InputShape().size() == sib->shape.size();
-          if (shapes_equal) {
-            for (size_t i = 0; i < src_layout->InputShape().size(); ++i) {
-              if (!analyzer_.CanProveEqual(src_layout->InputShape()[i],
-                                           sib->shape[i])) {
-                shapes_equal = false;
-                break;
-              }
-            }
-          }
+              ShapesEqual(src_layout->InputShape(), sib.shape(), &analyzer_);
           Layout target_layout =
               shapes_equal
                   ? src_layout
@@ -337,9 +338,9 @@ public:
                   // keeps the physical storage footprint unchanged while
                   // allowing the logical element count to change.
                   : src_layout->Reshape(
-                        sib->shape, &analyzer_,
-                        Integer(GetElementStorageBits(src_buffer->dtype)),
-                        Integer(GetElementStorageBits(sib->dtype)));
+                        sib.shape(), &analyzer_,
+                        IntImm::Int32(GetElementStorageBits(src_buffer.dtype())),
+                        IntImm::Int32(GetElementStorageBits(sib.dtype())));
           if (layout_map.count(sib)) {
             ICHECK(target_layout->IsEqual(layout_map[sib].get()))
                 << "Get different layout for alias buffer " << sib
@@ -393,7 +394,7 @@ public:
             throw LayoutConflictException(oss.str());
           }
           Layout widened = PartialFragment::FullyReplicated(
-              buffer->shape, thread_bounds->extent, thread_bounds);
+              buffer.shape(), thread_bounds->extent, thread_bounds);
           if (widened->IsEqual(existing)) {
             continue; // already at the lattice top
           }
@@ -426,17 +427,19 @@ public:
               << layout_map[buffer]->GetTypeKey();
           const auto &src_layout = src_layout_opt.value();
           ICHECK(dst_layout->InputDim() == src_layout->InputDim());
-          Array<Var> idx_vars = MakeLayoutVars(dst_layout->InputDim());
+          Array<PrimVar> idx_vars = MakeLayoutVars(dst_layout->InputDim());
           Array<PrimExpr> indices;
           indices.reserve(dst_layout->InputDim());
-          arith::Analyzer inner_analyzer;
+          AnalyzerContext inner_analyzer;
           for (size_t i = 0; i < dst_layout->InputDim(); ++i) {
-            Var x = idx_vars[i];
+            PrimVar x = idx_vars[i];
             indices.push_back(x);
             // should be literal - literal = 0, any analyzer will work
-            ICHECK(is_zero(inner_analyzer.Simplify(
+            ICHECK(prim::IsZero(inner_analyzer.Simplify(
                 dst_layout->InputShape()[i] - src_layout->InputShape()[i])));
-            inner_analyzer.Bind(x, Range(0, dst_layout->InputShape()[i]));
+            PrimExpr dim_extent = dst_layout->InputShape()[i];
+            inner_analyzer.Bind(
+                x, Range::FromMinExtent(MakeZero(dim_extent.ty()), dim_extent));
           }
           if (ProveFragmentContains(src_layout, dst_layout, indices, indices,
                                     inner_analyzer)) {
@@ -451,7 +454,8 @@ public:
         if (!layout->IsEqual(layout_map[buffer].get())) {
           // Try to merge swizzle layouts if both are swizzle layouts
           const Layout &existing = layout_map[buffer];
-          if (!layout.as<Fragment>() && !existing.as<Fragment>()) {
+          if (!layout.as<Fragment>().has_value() &&
+              !existing.as<Fragment>().has_value()) {
             if (auto merged = MergeSwizzleLayouts(existing, layout, buffer)) {
               DLOG(WARNING) << "Swizzle layout conflict for buffer " << buffer
                             << ", merging to smaller granularity";
@@ -465,7 +469,7 @@ public:
                      << "\n current layout: " << layout->DebugOutput()
                      << "\n previous layout: "
                      << layout_map[buffer]->DebugOutput()
-                     << SpanHintSuffix(buffer->span);
+                     << SpanHintSuffix(buffer->loc);
         }
         // Ensure aliases are consistent too
         propagate_alias(buffer, layout);
@@ -516,12 +520,12 @@ public:
 
     // (The former reducer-edge wake table is gone: an update nest's
     // PartialFragment commit re-enqueues the finalize through use_list_.)
-  };
+  }
 
   void FinishInferQueue(InferLevel level, LayoutMap &layout_map,
                         const LayoutMap &strict_layout_map, std::deque<int> &q,
                         std::vector<bool> &in_queue) {
-    auto num_infer = infer_list_.size();
+    auto num_infer = static_cast<int>(infer_list_.size());
 
     while (!q.empty()) {
       int cur_infer_id = q.front();
@@ -534,7 +538,7 @@ public:
       RunInferStep(cur_infer_id, level, true, layout_map, strict_layout_map, q,
                    in_queue);
     }
-  };
+  }
 
   LayoutInferenceResult Run() {
     // Basic consistency check: infer_list_ and thread_index_vec_ should have
@@ -549,20 +553,17 @@ public:
         << "Size mismatch: analyzer_vec_ and infer_list_ must match in "
            "length.";
     DLOG(INFO) << "[InferLayout] all participating operators:" << '\n';
-    for (int i = 0; i < infer_list_stmt_.size(); ++i) {
+    for (size_t i = 0; i < infer_list_stmt_.size(); ++i) {
       DLOG(INFO) << "    op " << i << ":" << infer_list_stmt_[i] << '\n';
     }
 
     steering_.Reserve(infer_list_, thread_bounds_vec_, analyzer_vec_,
                       annotated_layout_map_);
 
-    // If needed, you can also check that annotated_layout_map_ is not empty, or
-    // anything else relevant to your setup.
-
     // Copy the annotated layout map to local variable
-    Map<Buffer, Layout> layout_map = annotated_layout_map_;
-    Map<Buffer, Layout> strict_layout_map;
-    int num_infer = infer_list_.size();
+    LayoutMap layout_map = annotated_layout_map_;
+    LayoutMap strict_layout_map;
+    int num_infer = static_cast<int>(infer_list_.size());
 
     // Prepare BFS queue for iterative inference
     std::deque<int> q;
@@ -582,7 +583,7 @@ public:
       if (layout_map.count(buffer))
         continue;
       auto frag =
-          Fragment::FullyReplicated(buffer->shape, thread_bounds->extent)
+          Fragment::FullyReplicated(buffer.shape(), thread_bounds->extent)
               ->BindThreadRange(thread_bounds);
       layout_map.Set(buffer, frag);
     }
@@ -594,14 +595,14 @@ public:
     // any level runs, so finalize can always read a solved partial.
     for (const auto &[buffer, users] : use_list_) {
       if (!IsReducerV2Buffer(buffer) || layout_map.count(buffer) ||
-          reducer_update_sites_.count(buffer->data.get())) {
+          reducer_update_sites_.count(GetStorageRoot(buffer).get())) {
         continue;
       }
       ICHECK(!users.empty());
       const Range &thread_bounds = thread_bounds_vec_[users.front()];
       layout_map.Set(buffer,
                      PartialFragment::FullyReplicated(
-                         buffer->shape, thread_bounds->extent, thread_bounds));
+                         buffer.shape(), thread_bounds->extent, thread_bounds));
     }
 
     // step 1: infer strict layout
@@ -619,12 +620,13 @@ public:
                      in_queue);
     // step 3: relax constraints to free and re-run
     InferInFreeMode(layout_map, strict_layout_map);
-    // step 4: finalize alias layouts by Var
-    // For each storage var, if any buffer in the group has a layout,
+    // step 4: finalize alias layouts by storage root Var
+    // For each storage root, if any buffer in the group has a layout,
     // propagate (reshape if needed) to the rest to ensure completeness.
-    for (const auto &[var, buffers] : buffer_data_to_buffers_) {
+    for (const auto &[root_var, buffers] : storage_root_to_tensors_) {
+      (void)root_var;
       // Find a representative with existing layout
-      Optional<Buffer> rep;
+      Optional<TensorVar> rep;
       Optional<Layout> rep_layout;
       for (const auto &buf : buffers) {
         if (layout_map.count(buf)) {
@@ -633,29 +635,20 @@ public:
           break;
         }
       }
-      if (!rep_layout.defined())
+      if (!rep_layout.has_value())
         continue;
       for (const auto &buf : buffers) {
         if (!layout_map.count(buf)) {
-          bool shapes_equal =
-              rep_layout.value()->InputShape().size() == buf->shape.size();
-          if (shapes_equal) {
-            for (size_t i = 0; i < rep_layout.value()->InputShape().size();
-                 ++i) {
-              if (!analyzer_.CanProveEqual(rep_layout.value()->InputShape()[i],
-                                           buf->shape[i])) {
-                shapes_equal = false;
-                break;
-              }
-            }
-          }
+          bool shapes_equal = ShapesEqual(rep_layout.value()->InputShape(),
+                                          buf.shape(), &analyzer_);
           Layout reshaped =
               shapes_equal
                   ? rep_layout.value()
                   : rep_layout.value()->Reshape(
-                        buf->shape, &analyzer_,
-                        Integer(GetElementStorageBits(rep.value()->dtype)),
-                        Integer(GetElementStorageBits(buf->dtype)));
+                        buf.shape(), &analyzer_,
+                        IntImm::Int32(
+                            GetElementStorageBits(rep.value().dtype())),
+                        IntImm::Int32(GetElementStorageBits(buf.dtype())));
           layout_map.Set(buf, reshaped);
         }
       }
@@ -667,24 +660,24 @@ public:
         ICHECK_NE(layout_map.count(buffer), 0)
             << "The layout for fragment " << buffer
             << " can not be inferred correctly."
-            << SpanHintSuffix(buffer->span);
+            << SpanHintSuffix(buffer->loc);
       } else if (IsReducerV2Buffer(buffer)) {
         // Every reducer must end up with a partial layout: update nests
         // propose it, and zero-update epochs were seeded wide in step 0.5.
         ICHECK_NE(layout_map.count(buffer), 0)
             << "The partial layout for reducer " << buffer
             << " can not be inferred correctly."
-            << SpanHintSuffix(buffer->span);
+            << SpanHintSuffix(buffer->loc);
       }
     }
 
     // Collect layout info for For nodes
     Map<For, Fragment> for_map;
     Map<For, PrimExpr> predicate_map;
-    Map<For, Bool> padding_guard_map;
+    Map<For, bool> padding_guard_map;
     ICHECK(infer_list_.size() == thread_index_vec_.size())
         << "infer_list_ and thread_index_vec_ size mismatch";
-    for (int i = 0; i < infer_list_.size(); i++) {
+    for (size_t i = 0; i < infer_list_.size(); i++) {
       TileOperator base_infer = std::move(infer_list_[i]);
       auto thread_index = thread_index_vec_[i];
 
@@ -698,7 +691,7 @@ public:
             << for_infer->GetRoot();
         for_map.Set(for_infer->GetRoot(), for_infer->GetLoopLayout());
         if (for_infer->LoopLayoutRequiresPaddingGuard()) {
-          padding_guard_map.Set(for_infer->GetRoot(), Bool(true));
+          padding_guard_map.Set(for_infer->GetRoot(), true);
         }
         // thread_index should be defined if we rely on it
         ICHECK(thread_index.defined())
@@ -713,36 +706,117 @@ public:
     return {layout_map, for_map, predicate_map, padding_guard_map};
   }
 
-  void Collect(const PrimFunc &f) {
-    for (const auto &[_, buffer] : f->buffer_map) {
-      if (buffer_data_to_buffers_.count(buffer->data)) {
-        auto buffers = buffer_data_to_buffers_[buffer->data];
-        buffers.push_back(buffer);
-        buffer_data_to_buffers_.Set(buffer->data, buffers);
-      } else {
-        buffer_data_to_buffers_.Set(buffer->data, {buffer});
+  void Collect(const tirx::Function &f) {
+    for (const Var &param : f->params) {
+      if (auto tv = param.as<TensorVar>()) {
+        RegisterTensorVar(tv.value());
+        for (const PrimExpr &dim : tv.value().shape()) {
+          AppendConstraint(sym::PredicateConstraint(dim >= MakeZero(dim.ty())));
+        }
+      }
+    }
+    if (auto tags_opt = f->GetAttr<Map<Var, String>>(kDtypeTagsAttr)) {
+      for (const auto &[var, tag] : tags_opt.value()) {
+        dtype_tags_.Set(var, tag);
+      }
+      if (!dtype_tags_.empty()) {
+        current_block_annotations_.Set(kDtypeTagsAttr, dtype_tags_);
       }
     }
     auto target = f->GetAttr<Target>(tvm::attr::kTarget);
-    ICHECK(target.defined())
+    ICHECK(target.has_value())
         << "Layout_Inference: Require the target attribute";
     target_ = target.value();
-    this->operator()(f->body);
+    Visit(f->body);
     // Compute floating fragment buffers after collection
-    ComputeFloatingFragmentBuffers(f->body);
+    ComputeFloatingFragmentBuffers(f);
   }
 
 private:
-  Map<Var, Buffer> GetBufferMap() const {
-    Map<Var, Buffer> buffer_map;
-    for (const auto &[var, buffers] : buffer_data_to_buffers_) {
-      // Use the first buffer for each var
-      // TODO(lei): phaseout buffer_map in future.
-      if (!buffers.empty()) {
-        buffer_map.Set(var, buffers[0]);
+  Optional<Var> ResolveStorageRoot(const Expr &expr) const {
+    if (const auto *var = expr.as<VarObj>()) {
+      auto it = var_to_storage_root_.find(var);
+      if (it != var_to_storage_root_.end()) {
+        return it->second;
+      }
+      return GetRef<Var>(var);
+    }
+    if (const auto *call = expr.as<CallObj>()) {
+      if ((call->op.same_as(tirx::tensor_data_ptr_op()) ||
+           call->op.same_as(tirx::decl_tensor_op()) ||
+           call->op.same_as(tirx::reinterpret_op())) &&
+          !call->args.empty()) {
+        return ResolveStorageRoot(call->args[0]);
       }
     }
-    return buffer_map;
+    return std::nullopt;
+  }
+
+  Var GetStorageRoot(const TensorVar &tv) const {
+    auto it = var_to_storage_root_.find(tv.get());
+    return it != var_to_storage_root_.end() ? it->second : Var(tv);
+  }
+
+  void RegisterTensorVar(const TensorVar &tv,
+                         Optional<Var> explicit_root = std::nullopt) {
+    Var root = tv;
+    if (explicit_root.has_value()) {
+      root = explicit_root.value();
+    } else if (auto it = var_to_storage_root_.find(tv.get());
+               it != var_to_storage_root_.end()) {
+      root = it->second;
+    }
+    var_to_storage_root_.insert_or_assign(tv.get(), root);
+    if (storage_root_to_tensors_.count(root)) {
+      auto buffers = storage_root_to_tensors_[root];
+      bool found = false;
+      for (const auto &buf : buffers) {
+        if (buf.same_as(tv)) {
+          found = true;
+          break;
+        }
+      }
+      if (!found) {
+        buffers.push_back(tv);
+        storage_root_to_tensors_.Set(root, std::move(buffers));
+      }
+    } else {
+      storage_root_to_tensors_.Set(root, {tv});
+    }
+  }
+
+  void RecordBindAlias(const BindObj *op) {
+    if (const auto *call = op->value.as<CallObj>()) {
+      if (call->op.same_as(tirx::alloc_tensor_op())) {
+        if (auto tv = op->var.as<TensorVar>()) {
+          RegisterTensorVar(tv.value());
+        }
+        return;
+      }
+      if (call->op.same_as(tirx::decl_tensor_op()) && !call->args.empty()) {
+        Optional<Var> root = ResolveStorageRoot(call->args[0]);
+        if (auto tv = op->var.as<TensorVar>()) {
+          if (root.has_value()) {
+            if (auto root_tv = root.value().as<TensorVar>()) {
+              RegisterTensorVar(root_tv.value());
+            }
+            RegisterTensorVar(tv.value(), root.value());
+          } else {
+            RegisterTensorVar(tv.value());
+          }
+        } else if (root.has_value()) {
+          var_to_storage_root_.insert_or_assign(op->var.get(), root.value());
+        }
+        return;
+      }
+      if ((call->op.same_as(tirx::tensor_data_ptr_op()) ||
+           call->op.same_as(tirx::reinterpret_op())) &&
+          !call->args.empty()) {
+        if (Optional<Var> root = ResolveStorageRoot(call->args[0])) {
+          var_to_storage_root_.insert_or_assign(op->var.get(), root.value());
+        }
+      }
+    }
   }
 
   // Return true if any buffer that this op (idx) touches already has
@@ -758,7 +832,7 @@ private:
     return false;
   }
 
-  // Enqueue idx to q with priority if all its buffers already
+  // Enqueue idx to q with priority if any of its buffers already
   // have layouts. Also guards against duplicates and self-enqueue.
   void EnqueueWithPriority(int idx, std::deque<int> &q,
                            std::vector<bool> &in_queue, int cur_infer_id,
@@ -777,24 +851,28 @@ private:
     }
   }
 
-  void VisitExpr_(const CallNode *op) final {
-    IRVisitorWithAnalyzer::VisitExpr_(op);
-    // Do not analysis the call node to the global function.
-    if (op->op.as<GlobalVarNode>())
-      return;
+  Optional<VisitInterrupt> Visit_(const CallObj *op) final {
+    if (auto intr = Parent::Visit_(op)) {
+      return intr;
+    }
+    // Do not analyze calls to global functions.
+    if (op->op.as<GlobalVarObj>())
+      return std::nullopt;
 
     TileOperator p;
     try {
-      p = ParseOperator(GetRef<Call>(op));
-    } catch (const std::bad_optional_access &e) {
+      p = ParseOperator(GetRef<Call>(op), current_block_annotations_);
+    } catch (const std::bad_optional_access &) {
       LOG(FATAL) << "bad_optional_access while parsing tile op call: "
                  << GetRef<Call>(op);
     }
     if (p.defined()) {
       for (const auto &arg : op->args) {
         if (auto buffer = getBufferFromAccessPtr(arg)) {
+          RegisterTensorVar(buffer.value());
           addToUseList(buffer.value());
         } else if (auto buffer = getBufferFromRegion(arg)) {
+          RegisterTensorVar(buffer.value());
           addToUseList(buffer.value());
         }
         // Check if the argument uses any Bind variables that reference
@@ -805,61 +883,87 @@ private:
       // Compute thread_index and thread_bounds
       thread_index_vec_.push_back(CurrentThreadIndex());
       thread_bounds_vec_.push_back(CurrentThreadBounds());
-      analyzer_vec_.push_back(analyzer_.Clone());
+      analyzer_vec_.push_back(SnapshotAnalyzer());
 
       // Add the tile operator to infer_list_
       infer_list_stmt_.push_back(GetRef<ObjectRef>(op));
       infer_list_.push_back(std::move(p));
     }
+    return std::nullopt;
   }
 
-  Optional<Buffer> getBufferFromAccessPtr(const PrimExpr &expr) {
-    if (auto bl = expr.as<BufferLoadNode>()) {
-      return bl->buffer;
+  Optional<TensorVar> getBufferFromAccessPtr(const Expr &expr) {
+    if (auto tv = expr.as<TensorVar>()) {
+      return tv;
     }
-    auto call = expr.as<CallNode>();
+    if (const auto *bl = expr.as<TensorLoadObj>()) {
+      return bl->source.as<TensorVar>();
+    }
+    const auto *call = expr.as<CallObj>();
     if (!call) {
       return std::nullopt;
     }
-    if (call->op.same_as(builtin::tvm_access_ptr())) {
-      auto var_opt = call->args[1].as<Var>();
-      if (!var_opt.has_value()) {
-        LOG(WARNING) << "[getBufferFromAccessPtr] args[1] is not a Var, type: "
-                     << call->args[1]->GetTypeKey();
+    if (call->op.same_as(tl::tvm_access_ptr()) && call->args.size() >= 2U) {
+      if (auto tv = call->args[1].as<TensorVar>()) {
+        return tv;
+      }
+      if (const auto *ptr_call = call->args[1].as<CallObj>();
+          ptr_call && ptr_call->op.same_as(tirx::tensor_data_ptr_op()) &&
+          !ptr_call->args.empty()) {
+        return ptr_call->args[0].as<TensorVar>();
+      }
+      if (auto var_opt = call->args[1].as<Var>()) {
+        Var root = ResolveStorageRoot(var_opt.value()).value_or(var_opt.value());
+        if (storage_root_to_tensors_.count(root)) {
+          const auto &buffers = storage_root_to_tensors_[root];
+          if (!buffers.empty()) {
+            return buffers[0];
+          }
+        }
         return std::nullopt;
       }
-      const auto &var = var_opt.value();
-      if (buffer_data_to_buffers_.count(var)) {
-        const auto &buffers = buffer_data_to_buffers_[var];
-        if (!buffers.empty()) {
-          return buffers[0]; // Return the first buffer
-        }
-      }
+      LOG(WARNING) << "[getBufferFromAccessPtr] args[1] is not a Var, type: "
+                   << call->args[1]->GetTypeKey();
       return std::nullopt;
     }
+    if (call->op.same_as(tl::access_ptr()) && !call->args.empty()) {
+      if (const auto *bl = call->args[0].as<TensorLoadObj>()) {
+        return bl->source.as<TensorVar>();
+      }
+      return call->args[0].as<TensorVar>();
+    }
+    if (call->op.same_as(tirx::tensor_data_ptr_op()) && !call->args.empty()) {
+      return call->args[0].as<TensorVar>();
+    }
     return std::nullopt;
   }
 
-  Optional<Buffer> getBufferFromRegion(const PrimExpr &expr) {
-    if (auto call = expr.as<CallNode>()) {
-      if (call->op.same_as(region())) {
-        if (auto bl = call->args[0].as<BufferLoadNode>()) {
-          return bl->buffer;
+  Optional<TensorVar> getBufferFromRegion(const Expr &expr) {
+    if (const auto *tr = expr.as<TensorRegionObj>()) {
+      return tr->source.as<TensorVar>();
+    }
+    if (const auto *call = expr.as<CallObj>()) {
+      if (call->op.same_as(region()) && !call->args.empty()) {
+        if (const auto *bl = call->args[0].as<TensorLoadObj>()) {
+          return bl->source.as<TensorVar>();
         }
-        return std::nullopt;
+        if (const auto *tr = call->args[0].as<TensorRegionObj>()) {
+          return tr->source.as<TensorVar>();
+        }
+        return call->args[0].as<TensorVar>();
       }
     }
     return std::nullopt;
   }
 
-  void addToUseList(const Buffer &buffer) {
+  void addToUseList(const TensorVar &buffer) {
     // Fragment buffers and reducers (whose PartialFragment travels the same
     // use_list_ edges: commits notify users, shared buffers union free-mode
     // components) both register; anything else has no layout to solve.
     if (!IsFragmentBuffer(buffer) && !IsReducerV2Buffer(buffer)) {
       return;
     }
-    int infer_idx = infer_list_.size();
+    int infer_idx = static_cast<int>(infer_list_.size());
     if (use_list_.find(buffer) == use_list_.end()) {
       use_list_[buffer] = {};
     }
@@ -869,307 +973,282 @@ private:
     // Avoid duplicates.
     auto &vec = op_touched_buffers_[infer_idx];
     if (std::none_of(vec.begin(), vec.end(),
-                     [&](const Buffer &b) { return b.same_as(buffer); })) {
+                     [&](const TensorVar &b) { return b.same_as(buffer); })) {
       vec.push_back(buffer);
     }
   }
 
-  void VisitStmt_(const ForNode *op) final {
+  Optional<VisitInterrupt> Visit_(const ForObj *op) final {
     if (op->kind == ForKind::kParallel) {
       auto infer = ParallelOp(GetRef<For>(op));
       for (const auto &buffer : infer->GetAccessOrder()) {
+        RegisterTensorVar(buffer);
         addToUseList(buffer);
       }
 
       // This nest becomes infer_list_[op_idx] (pushed below).
       int op_idx = static_cast<int>(infer_list_.size());
-      PostOrderVisit(op->body, [this, op_idx](const ObjectRef &node) {
-        if (auto *call = node.as<CallNode>()) {
-          if (call->op.same_as(reducer_update())) {
-            // Record the update site for finalize's dst-steering hints, and
-            // register this nest as a use_list_ user of the reducer (at this
-            // point infer_list_.size() == op_idx: the nest is pushed below).
-            ReducerUpdateArgs update = ParseReducerUpdate(call);
-            reducer_update_sites_[update.reducer->data.get()].push_back(
-                ReducerUpdateSiteRecord{op_idx, update.indices, update.value});
-            addToUseList(update.reducer);
-          }
-        }
-        if (auto *buffer_load = node.as<BufferLoadNode>()) {
-          if (buffer_load->buffer.defined() &&
-              buffer_load->buffer->data.defined()) {
-            if (buffer_data_to_buffers_.count(buffer_load->buffer->data)) {
-              // Check if this buffer is already in the list
-              auto buffers = buffer_data_to_buffers_[buffer_load->buffer->data];
-              bool found = false;
-              for (const auto &buf : buffers) {
-                if (buf.same_as(buffer_load->buffer)) {
-                  found = true;
-                  break;
-                }
-              }
-              if (!found) {
-                buffers.push_back(buffer_load->buffer);
-                buffer_data_to_buffers_.Set(buffer_load->buffer->data, buffers);
-                DLOG(INFO) << "[LayoutInference] BufferStore: added buffer "
-                           << buffer_load->buffer
-                           << " buffer.get() = " << buffer_load->buffer.get()
-                           << " data = " << buffer_load->buffer->data.get();
-              }
-            } else {
-              buffer_data_to_buffers_.Set(buffer_load->buffer->data,
-                                          {buffer_load->buffer});
-              DLOG(INFO) << "[LayoutInference] BufferStore: new buffer "
-                         << buffer_load->buffer
-                         << " buffer.get() = " << buffer_load->buffer.get()
-                         << " data = " << buffer_load->buffer->data.get();
+      ffi::StructuralWalk<ffi::WalkOrder::kPreOrder>(
+          op->body,
+          [this](const BindObj *bind) -> ffi::Expected<ffi::WalkResult> {
+            RecordBindAlias(bind);
+            return ffi::WalkResult::Advance();
+          },
+          [this, op_idx](const CallObj *call) -> ffi::Expected<ffi::WalkResult> {
+            if (call->op.same_as(reducer_update())) {
+              // Record the update site for finalize's dst-steering hints, and
+              // register this nest as a use_list_ user of the reducer (at this
+              // point infer_list_.size() == op_idx: the nest is pushed below).
+              ReducerUpdateArgs update = ParseReducerUpdate(call);
+              RegisterTensorVar(update.reducer);
+              reducer_update_sites_[GetStorageRoot(update.reducer).get()]
+                  .push_back(ReducerUpdateSiteRecord{op_idx, update.indices,
+                                                     update.value});
+              addToUseList(update.reducer);
             }
-          }
-        } else if (auto *buffer_store = node.as<BufferStoreNode>()) {
-          if (buffer_store->buffer.defined() &&
-              buffer_store->buffer->data.defined()) {
-            if (buffer_data_to_buffers_.count(buffer_store->buffer->data)) {
-              auto buffers =
-                  buffer_data_to_buffers_[buffer_store->buffer->data];
-              bool found = false;
-              for (const auto &buf : buffers) {
-                if (buf.same_as(buffer_store->buffer)) {
-                  found = true;
-                  break;
-                }
-              }
-              if (!found) {
-                buffers.push_back(buffer_store->buffer);
-                buffer_data_to_buffers_.Set(buffer_store->buffer->data,
-                                            buffers);
-                DLOG(INFO) << "[LayoutInference] BufferStore: added buffer "
-                           << buffer_store->buffer
-                           << " buffer.get() = " << buffer_store->buffer.get()
-                           << " data = " << buffer_store->buffer->data.get();
-              }
-            } else {
-              buffer_data_to_buffers_.Set(buffer_store->buffer->data,
-                                          {buffer_store->buffer});
-              DLOG(INFO) << "[LayoutInference] BufferStore: new buffer "
-                         << buffer_store->buffer
-                         << " buffer.get() = " << buffer_store->buffer.get()
-                         << " data = " << buffer_store->buffer->data.get();
+            return ffi::WalkResult::Advance();
+          },
+          [this](const TensorLoadObj *load) -> ffi::Expected<ffi::WalkResult> {
+            if (auto tv = load->source.as<TensorVar>()) {
+              RegisterTensorVar(tv.value());
             }
-          }
-        }
-      });
+            return ffi::WalkResult::Advance();
+          },
+          [this](const TensorStoreObj *store) -> ffi::Expected<ffi::WalkResult> {
+            if (auto tv = store->dest.as<TensorVar>()) {
+              RegisterTensorVar(tv.value());
+            }
+            return ffi::WalkResult::Advance();
+          },
+          [this](const TensorRegionObj *tr) -> ffi::Expected<ffi::WalkResult> {
+            if (auto tv = tr->source.as<TensorVar>()) {
+              RegisterTensorVar(tv.value());
+            }
+            return ffi::WalkResult::Advance();
+          });
       infer_list_stmt_.push_back(GetRef<ObjectRef>(op));
       infer_list_.push_back(std::move(infer));
       thread_index_vec_.push_back(CurrentThreadIndex());
       thread_bounds_vec_.push_back(CurrentThreadBounds());
-      analyzer_vec_.push_back(analyzer_.Clone());
-    } else {
-      IRVisitorWithAnalyzer::VisitStmt(op->body);
+      analyzer_vec_.push_back(SnapshotAnalyzer());
+      return std::nullopt;
     }
+    return Parent::Visit_(op);
   }
 
-  void VisitStmt_(const SBlockNode *op) final {
-    for (auto buffer : op->alloc_buffers) {
-      if (buffer_data_to_buffers_.count(buffer->data)) {
-        auto buffers = buffer_data_to_buffers_[buffer->data];
-        buffers.push_back(buffer);
-        buffer_data_to_buffers_.Set(buffer->data, buffers);
-      } else {
-        buffer_data_to_buffers_.Set(buffer->data, {buffer});
+  Optional<VisitInterrupt> Visit_(const RegionStmtObj *op) final {
+    if (op->op.same_as(tirx::launch_thread_op()) && op->args.size() >= 2U &&
+        !op->body_params.empty()) {
+      if (const auto *tag_imm = op->args[0].as<StringImmObj>()) {
+        if (tag_imm->value == "threadIdx.x") {
+          PrimExpr extent = op->args[1].as_or_throw<PrimExpr>();
+          ICHECK(extent.as<IntImmObj>() != nullptr)
+              << "threadIdx.x extent must be a constant IntImm, got " << extent;
+          Optional<PrimVar> prev_thread = thread_binding_;
+          thread_binding_ = op->body_params[0].as_or_throw<PrimVar>();
+          auto intr = Parent::Visit_(op);
+          thread_binding_ = prev_thread;
+          return intr;
+        }
       }
+      return Parent::Visit_(op);
     }
 
-    // First, visit the block body to collect all buffers from
-    // BufferLoad/BufferStore
-    IRVisitorWithAnalyzer::VisitStmt_(op);
-
-    // After visiting, apply layouts to all collected buffers
-    if (op->annotations.count(attr::kLayoutMap)) {
-      // Check if the layout map is Map<Var, Layout>
-      auto map =
-          op->annotations.Get(attr::kLayoutMap)->as<Map<Var, Layout>>().value();
-      for (const auto &[var, layout] : map) {
-        ICHECK(buffer_data_to_buffers_.count(var))
-            << "buffer " << var << " is not found in the block";
-        const auto &buffers = buffer_data_to_buffers_[var];
-        ICHECK(!buffers.empty()) << "buffer list for " << var << " is empty";
-        for (const auto &buffer : buffers) {
-          if (!IsReducerV2Buffer(buffer)) {
-            continue;
-          }
-          const auto *partial = layout.as<PartialFragmentNode>();
-          if (partial == nullptr) {
-            TVM_FFI_THROW(ValueError)
-                << "Invalid layout for reducer `" << buffer->name
-                << "`: T.annotate_layout on a T.alloc_reducer buffer requires "
-                   "a PartialFragment (its replicas are addends awaiting the "
-                   "finalize collective, not equal copies), got "
-                << layout->GetTypeKey() << ".";
-          }
-          // Reshape would degrade the partial kind to a plain Fragment, so
-          // the annotated shape must match the reducer exactly.
-          if (!ShapesEqual(layout->InputShape(), buffer->shape, &analyzer_)) {
-            TVM_FFI_THROW(ValueError)
-                << "Invalid layout for reducer `" << buffer->name
-                << "`: the PartialFragment shape " << layout->InputShape()
-                << " must equal the reducer shape " << buffer->shape
-                << " exactly. Check the layout passed to T.annotate_layout.";
-          }
-          arith::IterMapResult injectivity = partial->DetectInjective();
-          if (!injectivity->errors.empty()) {
-            TVM_FFI_THROW(ValueError)
-                << "Invalid layout for reducer `" << buffer->name
-                << "`: the partial map must be injective over "
-                   "(thread, index). Details: "
-                << injectivity->errors << ". Layout: " << partial->DebugOutput()
-                << ". Check the layout passed to T.annotate_layout.";
+    if (IsKernelRootRegion(op)) {
+      BlockAnnotations prev_block_annotations = current_block_annotations_;
+      for (const auto &[k, v] : op->attrs->dict) {
+        current_block_annotations_.Set(k, v);
+      }
+      if (auto tags_opt = op->attrs->dict.Get(kDtypeTagsAttr)) {
+        if (auto tags_map = tags_opt.value().try_cast<Map<Var, String>>()) {
+          for (const auto &[var, tag] : tags_map.value()) {
+            dtype_tags_.Set(var, tag);
           }
         }
-        Optional<Buffer> anchor_buffer =
-            FindLayoutAnchorBuffer(buffers, layout, &analyzer_);
-        int64_t anchor_bits =
-            anchor_buffer.defined()
-                ? GetElementStorageBits(anchor_buffer.value()->dtype)
-                : GetElementStorageBits(buffers[0]->dtype);
-        // Apply layout to all buffers associated with this var
-        for (const auto &buffer : buffers) {
+      }
+      if (!dtype_tags_.empty()) {
+        current_block_annotations_.Set(kDtypeTagsAttr, dtype_tags_);
+      }
 
-          // Reshape the layout to match the buffer's shape
-          // Check if shapes are structurally equal
-          bool shapes_equal =
-              ShapesEqual(layout->InputShape(), buffer->shape, &analyzer_);
+      // First, visit the region body to collect all tensors from
+      // Bind(alloc_tensor/decl_tensor) and TensorLoad/TensorStore/TensorRegion.
+      auto intr = Visit(op->body);
+      current_block_annotations_ = std::move(prev_block_annotations);
+      if (intr.has_value()) {
+        return intr;
+      }
 
-          Layout resolved_layout =
-              shapes_equal
-                  ? layout
-                  : layout->Reshape(
-                        buffer->shape, &analyzer_, Integer(anchor_bits),
-                        Integer(GetElementStorageBits(buffer->dtype)));
-          if (IsSharedBuffer(buffer)) {
-            arith::IterMapResult injectivity =
-                resolved_layout->DetectInjective();
+      // After visiting, apply annotated layouts to all collected tensors.
+      if (auto layout_map_opt = op->attrs->dict.Get(attr::kLayoutMap)) {
+        auto map = layout_map_opt.value().try_cast<Map<Var, Layout>>();
+        ICHECK(map.has_value())
+            << "Expected layout_map annotation to be Map<Var, Layout>, got "
+            << layout_map_opt.value().GetTypeKey();
+        for (const auto &[var, layout] : map.value()) {
+          if (auto tv = var.as<TensorVar>()) {
+            RegisterTensorVar(tv.value());
+          }
+          Var root = ResolveStorageRoot(var).value_or(var);
+          ICHECK(storage_root_to_tensors_.count(root))
+              << "buffer " << var << " is not found in the block";
+          const auto &buffers = storage_root_to_tensors_[root];
+          ICHECK(!buffers.empty()) << "buffer list for " << var << " is empty";
+          for (const auto &buffer : buffers) {
+            if (!IsReducerV2Buffer(buffer)) {
+              continue;
+            }
+            const auto *partial = layout.as<PartialFragmentNode>();
+            if (partial == nullptr) {
+              TVM_FFI_THROW(ValueError)
+                  << "Invalid layout for reducer `" << buffer->name
+                  << "`: T.annotate_layout on a T.alloc_reducer buffer "
+                     "requires a PartialFragment (its replicas are addends "
+                     "awaiting the finalize collective, not equal copies), "
+                     "got "
+                  << layout->GetTypeKey() << ".";
+            }
+            // Reshape would degrade the partial kind to a plain Fragment, so
+            // the annotated shape must match the reducer exactly.
+            if (!ShapesEqual(layout->InputShape(), buffer.shape(),
+                             &analyzer_)) {
+              TVM_FFI_THROW(ValueError)
+                  << "Invalid layout for reducer `" << buffer->name
+                  << "`: the PartialFragment shape " << layout->InputShape()
+                  << " must equal the reducer shape " << buffer.shape()
+                  << " exactly. Check the layout passed to T.annotate_layout.";
+            }
+            sym::IterMapResult injectivity = partial->DetectInjective();
             if (!injectivity->errors.empty()) {
               TVM_FFI_THROW(ValueError)
-                  << "Invalid layout for shared buffer `" << buffer->name
-                  << "`: the forward map must be injective. Details: "
+                  << "Invalid layout for reducer `" << buffer->name
+                  << "`: the partial map must be injective over "
+                     "(thread, index). Details: "
                   << injectivity->errors
-                  << ". Layout: " << resolved_layout->DebugOutput()
+                  << ". Layout: " << partial->DebugOutput()
                   << ". Check the layout passed to T.annotate_layout.";
             }
           }
-          annotated_layout_map_.Set(buffer, resolved_layout);
+          Optional<TensorVar> anchor_buffer;
+          if (auto tv = var.as<TensorVar>();
+              tv.has_value() &&
+              ShapesEqual(layout->InputShape(), tv.value().shape(),
+                          &analyzer_)) {
+            anchor_buffer = tv.value();
+          } else {
+            anchor_buffer = FindLayoutAnchorBuffer(buffers, layout, &analyzer_);
+          }
+          int64_t anchor_bits =
+              anchor_buffer.has_value()
+                  ? GetElementStorageBits(anchor_buffer.value().dtype())
+                  : GetElementStorageBits(buffers[0].dtype());
+          // Apply layout to all tensors associated with this storage root
+          for (const auto &buffer : buffers) {
+            bool shapes_equal =
+                ShapesEqual(layout->InputShape(), buffer.shape(), &analyzer_);
+
+            Layout resolved_layout =
+                shapes_equal
+                    ? layout
+                    : layout->Reshape(
+                          buffer.shape(), &analyzer_,
+                          IntImm::Int32(anchor_bits),
+                          IntImm::Int32(GetElementStorageBits(buffer.dtype())));
+            if (IsSharedBuffer(buffer)) {
+              sym::IterMapResult injectivity =
+                  resolved_layout->DetectInjective();
+              if (!injectivity->errors.empty()) {
+                TVM_FFI_THROW(ValueError)
+                    << "Invalid layout for shared buffer `" << buffer->name
+                    << "`: the forward map must be injective. Details: "
+                    << injectivity->errors
+                    << ". Layout: " << resolved_layout->DebugOutput()
+                    << ". Check the layout passed to T.annotate_layout.";
+              }
+            }
+            annotated_layout_map_.Set(buffer, resolved_layout);
+          }
         }
       }
+      return std::nullopt;
     }
+
+    return Parent::Visit_(op);
   }
 
-  void VisitStmt_(const AttrStmtNode *op) final {
-    if (op->attr_key == tirx::attr::thread_extent) {
-      IterVar iv = Downcast<IterVar>(op->node);
-      if (iv->thread_tag == "threadIdx.x") {
-        ICHECK(iv->dom->extent.as<IntImmNode>());
-        thread_binding_ = iv;
-      }
-    }
-    IRVisitorWithAnalyzer::VisitStmt_(op);
-  }
-
-  void VisitStmt_(const BindNode *op) final {
-    // Record Bind variable to its bound expression.
+  Optional<VisitInterrupt> Visit_(const BindObj *op) final {
+    RecordBindAlias(op);
+    // Record scalar Bind variable to its bound expression.
     // This enables tracking fragment buffer accesses through Bind values.
-    bind_var_to_expr_.Set(op->var, op->value);
-    IRVisitorWithAnalyzer::VisitStmt_(op);
+    if (auto prim_val = op->value.as<PrimExpr>()) {
+      bind_var_to_expr_.Set(op->var, prim_val.value());
+    }
+    return Parent::Visit_(op);
   }
 
   // Helper: recursively collect fragment buffers from an expression,
   // following Bind value chains.
-  void CollectFragmentBuffersFromExpr(const PrimExpr &expr) {
-    PostOrderVisit(expr, [this](const ObjectRef &node) {
-      if (auto bl = node.as<BufferLoadNode>()) {
-        if (IsFragmentBuffer(bl->buffer)) {
-          addToUseList(bl->buffer);
-        }
-      } else if (auto var_node = node.as<VarNode>()) {
-        auto var = GetRef<Var>(var_node);
-        if (bind_var_to_expr_.count(var)) {
-          CollectFragmentBuffersFromExpr(bind_var_to_expr_[var]);
-        }
-      }
-    });
+  void CollectFragmentBuffersFromExpr(const Expr &expr) {
+    ffi::StructuralWalk<ffi::WalkOrder::kPreOrder>(
+        expr,
+        [this](const TensorLoadObj *bl) -> ffi::Expected<ffi::WalkResult> {
+          if (auto tv = bl->source.as<TensorVar>()) {
+            if (IsFragmentBuffer(tv.value())) {
+              addToUseList(tv.value());
+            }
+          }
+          return ffi::WalkResult::Advance();
+        },
+        [this](const VarObj *var_node,
+               TVMFFIDefRegionKind kind) -> ffi::Expected<ffi::WalkResult> {
+          if (kind == kTVMFFIDefRegionKindNone) {
+            Var var = GetRef<Var>(var_node);
+            if (bind_var_to_expr_.count(var)) {
+              CollectFragmentBuffersFromExpr(bind_var_to_expr_[var]);
+            }
+            return ffi::WalkResult::Skip();
+          }
+          return ffi::WalkResult::Advance();
+        });
+  }
+
+  std::unique_ptr<AnalyzerContext> SnapshotAnalyzer() const {
+    return std::make_unique<AnalyzerContext>(constraints);
   }
 
   Range CurrentThreadBounds() const {
-    return ComputeThreadBounds(thread_binding_, analyzer_);
+    live_analyzer_->SyncConstraintContext(constraints);
+    return ComputeThreadBounds(thread_binding_, live_analyzer_);
   }
 
   // Logical thread index for the current collection point: the real
-  // threadIdx.x Var when a thread_extent binding exists, otherwise constant
+  // threadIdx.x Var when a launch_thread binding exists, otherwise constant
   // 0 (e.g. CPU serial launch). Never an unbound synthetic Var.
   PrimExpr CurrentThreadIndex() const {
-    if (thread_binding_.defined()) {
-      return thread_binding_->var;
+    if (thread_binding_.has_value()) {
+      return thread_binding_.value();
     }
-    return IntImm(DataType::Int(32), 0);
+    return IntImm::Int32(0);
   }
 
-  void VisitExpr_(const BufferLoadNode *op) final {
-    // Collect buffer from BufferLoad
-    if (op->buffer.defined() && op->buffer->data.defined()) {
-      if (buffer_data_to_buffers_.count(op->buffer->data)) {
-        // Check if this buffer is already in the list
-        auto buffers = buffer_data_to_buffers_[op->buffer->data];
-        bool found = false;
-        for (const auto &buf : buffers) {
-          if (buf.same_as(op->buffer)) {
-            found = true;
-            break;
-          }
-        }
-        if (!found) {
-          buffers.push_back(op->buffer);
-          buffer_data_to_buffers_.Set(op->buffer->data, buffers);
-          DLOG(INFO) << "[LayoutInference] BufferLoad: added buffer "
-                     << op->buffer << " buffer.get() = " << op->buffer.get()
-                     << " data = " << op->buffer->data.get();
-        }
-      } else {
-        buffer_data_to_buffers_.Set(op->buffer->data, {op->buffer});
-        DLOG(INFO) << "[LayoutInference] BufferLoad: new buffer " << op->buffer
-                   << " buffer.get() = " << op->buffer.get()
-                   << " data = " << op->buffer->data.get();
-      }
+  Optional<VisitInterrupt> Visit_(const TensorLoadObj *op) final {
+    if (auto tv = op->source.as<TensorVar>()) {
+      RegisterTensorVar(tv.value());
     }
-    IRVisitorWithAnalyzer::VisitExpr_(op);
+    return Parent::Visit_(op);
   }
 
-  void VisitStmt_(const BufferStoreNode *op) final {
-    // Collect buffer from BufferStore
-    if (op->buffer.defined() && op->buffer->data.defined()) {
-      if (buffer_data_to_buffers_.count(op->buffer->data)) {
-        // Check if this buffer is already in the list
-        auto buffers = buffer_data_to_buffers_[op->buffer->data];
-        bool found = false;
-        for (const auto &buf : buffers) {
-          if (buf.same_as(op->buffer)) {
-            found = true;
-            break;
-          }
-        }
-        if (!found) {
-          buffers.push_back(op->buffer);
-          buffer_data_to_buffers_.Set(op->buffer->data, buffers);
-          DLOG(INFO) << "[LayoutInference] BufferStore: added buffer "
-                     << op->buffer << " buffer.get() = " << op->buffer.get()
-                     << " data = " << op->buffer->data.get();
-        }
-      } else {
-        buffer_data_to_buffers_.Set(op->buffer->data, {op->buffer});
-        DLOG(INFO) << "[LayoutInference] BufferStore: new buffer " << op->buffer
-                   << " buffer.get() = " << op->buffer.get()
-                   << " data = " << op->buffer->data.get();
-      }
+  Optional<VisitInterrupt> Visit_(const TensorStoreObj *op) final {
+    if (auto tv = op->dest.as<TensorVar>()) {
+      RegisterTensorVar(tv.value());
     }
-    IRVisitorWithAnalyzer::VisitStmt_(op);
+    return Parent::Visit_(op);
+  }
+
+  Optional<VisitInterrupt> Visit_(const TensorRegionObj *op) final {
+    if (auto tv = op->source.as<TensorVar>()) {
+      RegisterTensorVar(tv.value());
+    }
+    return Parent::Visit_(op);
   }
 
   // Compute floating fragment buffers after collection is done.
@@ -1193,48 +1272,82 @@ private:
   // 2. Scanning the entire function body for fragment buffer accesses
   // 3. Any access not inside a TileOp means the buffer is "floating"
   // 4. Recording the thread_bounds at the point of each floating access
-  void ComputeFloatingFragmentBuffers(const Stmt &func_body) {
-    // Step 1: Collect all nodes that are inside TileOps
+  void ComputeFloatingFragmentBuffers(const tirx::Function &func) {
+    // Step 1: Collect all load/store nodes that are inside TileOps
     std::unordered_set<const Object *> nodes_in_tileops;
     for (const auto &stmt : infer_list_stmt_) {
-      PostOrderVisit(stmt, [&](const ObjectRef &node) {
-        nodes_in_tileops.insert(node.get());
-      });
+      ffi::StructuralWalk<ffi::WalkOrder::kPreOrder>(
+          stmt,
+          [&](const TensorLoadObj *op) -> ffi::Expected<ffi::WalkResult> {
+            nodes_in_tileops.insert(op);
+            return ffi::WalkResult::Advance();
+          },
+          [&](const TensorStoreObj *op) -> ffi::Expected<ffi::WalkResult> {
+            nodes_in_tileops.insert(op);
+            return ffi::WalkResult::Advance();
+          });
     }
 
     // Step 2: Use a visitor to scan for floating accesses while tracking thread
     // context
-    class FloatingBufferCollector : public IRVisitorWithAnalyzer {
+    class FloatingBufferCollector
+        : public tirx::StmtExprVisitorWithConstraintContext {
     public:
+      using Base = tirx::StmtExprVisitorWithConstraintContext;
+      using Base::Visit;
+      using Base::Visit_;
+
       FloatingBufferCollector(
           const std::unordered_set<const Object *> &nodes_in_tileops,
-          std::unordered_map<Buffer, Range, ObjectPtrHash, ObjectPtrEqual>
+          std::unordered_map<TensorVar, Range, ObjectPtrHash, ObjectPtrEqual>
               &floating_buffers)
           : nodes_in_tileops_(nodes_in_tileops),
             floating_buffers_(floating_buffers) {}
 
-      void VisitStmt_(const AttrStmtNode *op) final {
-        if (op->attr_key == tirx::attr::thread_extent) {
-          IterVar iv = Downcast<IterVar>(op->node);
-          if (iv->thread_tag == "threadIdx.x") {
-            thread_var_ = iv;
+      void Run(const tirx::Function &f) {
+        for (const Var &param : f->params) {
+          if (auto tv = param.as<TensorVar>()) {
+            for (const PrimExpr &dim : tv.value().shape()) {
+              AppendConstraint(
+                  sym::PredicateConstraint(dim >= MakeZero(dim.ty())));
+            }
           }
         }
-        IRVisitorWithAnalyzer::VisitStmt_(op);
+        Visit(f->body);
       }
 
-      void VisitExpr_(const BufferLoadNode *op) final {
-        CheckFloatingAccess(op->buffer, op);
-        IRVisitorWithAnalyzer::VisitExpr_(op);
+      Optional<VisitInterrupt> Visit_(const RegionStmtObj *op) final {
+        if (op->op.same_as(tirx::launch_thread_op()) && op->args.size() >= 2U &&
+            !op->body_params.empty()) {
+          if (const auto *tag_imm = op->args[0].as<StringImmObj>()) {
+            if (tag_imm->value == "threadIdx.x") {
+              Optional<PrimVar> prev_thread = thread_var_;
+              thread_var_ = op->body_params[0].as_or_throw<PrimVar>();
+              auto intr = Base::Visit_(op);
+              thread_var_ = prev_thread;
+              return intr;
+            }
+          }
+        }
+        return Base::Visit_(op);
       }
 
-      void VisitStmt_(const BufferStoreNode *op) final {
-        CheckFloatingAccess(op->buffer, op);
-        IRVisitorWithAnalyzer::VisitStmt_(op);
+      Optional<VisitInterrupt> Visit_(const TensorLoadObj *op) final {
+        if (auto tv = op->source.as<TensorVar>()) {
+          CheckFloatingAccess(tv.value(), op);
+        }
+        return Base::Visit_(op);
+      }
+
+      Optional<VisitInterrupt> Visit_(const TensorStoreObj *op) final {
+        if (auto tv = op->dest.as<TensorVar>()) {
+          CheckFloatingAccess(tv.value(), op);
+        }
+        return Base::Visit_(op);
       }
 
     private:
-      void CheckFloatingAccess(const Buffer &buffer, const Object *node) {
+      void CheckFloatingAccess(const TensorVar &buffer, const Object *node) {
         if (!IsFragmentBuffer(buffer))
           return;
         if (nodes_in_tileops_.find(node) != nodes_in_tileops_.end())
@@ -1242,22 +1355,24 @@ private:
         // This is a floating access - record buffer with current thread_bounds
         if (floating_buffers_.find(buffer) != floating_buffers_.end())
           return; // Already recorded
-        floating_buffers_[buffer] = CurrentThreadBounds();
+        floating_buffers_.emplace(buffer, CurrentThreadBounds());
       }
 
       Range CurrentThreadBounds() const {
-        return ComputeThreadBounds(thread_var_, analyzer_);
+        live_analyzer_->SyncConstraintContext(constraints);
+        return ComputeThreadBounds(thread_var_, live_analyzer_);
       }
 
       const std::unordered_set<const Object *> &nodes_in_tileops_;
-      std::unordered_map<Buffer, Range, ObjectPtrHash, ObjectPtrEqual>
+      std::unordered_map<TensorVar, Range, ObjectPtrHash, ObjectPtrEqual>
           &floating_buffers_;
-      IterVar thread_var_;
+      Optional<PrimVar> thread_var_;
+      mutable sym::Analyzer live_analyzer_;
     };
 
-    FloatingBufferCollector collector(nodes_in_tileops,
-                                      floating_fragment_buffers_);
-    collector(func_body);
+    auto collector = ffi::make_object<FloatingBufferCollector>(
+        nodes_in_tileops, floating_fragment_buffers_);
+    collector->Run(func);
 
     // Debug log floating fragment buffers
     if (!floating_fragment_buffers_.empty()) {
@@ -1270,9 +1385,14 @@ private:
     }
   }
 
-  Map<Var, Array<Buffer>> buffer_data_to_buffers_;
+  std::unordered_map<const VarObj *, Var> var_to_storage_root_;
+  Map<Var, Array<TensorVar>> storage_root_to_tensors_;
   // Map from Bind variable to its bound expression
   Map<Var, PrimExpr> bind_var_to_expr_;
+  // Scheme A dtype tags merged from Function attrs and kernel_root RegionStmt
+  Map<Var, String> dtype_tags_;
+  // Enclosing kernel_root annotations passed to ParseOperator
+  BlockAnnotations current_block_annotations_;
   std::vector<ObjectRef> infer_list_stmt_;
   std::vector<TileOperator> infer_list_;
   // Fragment buffers that have accesses outside of TileOps.
@@ -1280,9 +1400,9 @@ private:
   // access patterns cannot be inferred from TileOp semantics.
   // Maps buffer -> thread_bounds at the point of floating access.
   // See ComputeFloatingFragmentBuffers() for detailed explanation.
-  std::unordered_map<Buffer, Range, ObjectPtrHash, ObjectPtrEqual>
+  std::unordered_map<TensorVar, Range, ObjectPtrHash, ObjectPtrEqual>
       floating_fragment_buffers_;
-  std::unordered_map<Buffer, std::vector<int>, ObjectPtrHash, ObjectPtrEqual>
+  std::unordered_map<TensorVar, std::vector<int>, ObjectPtrHash, ObjectPtrEqual>
       use_list_;
   // One reducer_update site inside a parallel nest: the infer_list_ index of
   // the enclosing ParallelOp plus the update's logical indices and
@@ -1295,24 +1415,26 @@ private:
     Array<PrimExpr> indices;
     PrimExpr value;
   };
-  // reducer data Var -> its update sites, in program order.
-  std::unordered_map<const VarNode *, std::vector<ReducerUpdateSiteRecord>>
+  // reducer storage root Var -> its update sites, in program order.
+  std::unordered_map<const VarObj *, std::vector<ReducerUpdateSiteRecord>>
       reducer_update_sites_;
   // All reducer dst-steering knowledge, behind one interface (see the class
   // comment). Populated once in Run(), consulted at the commit point and by
   // the free-mode attempt runner.
   ReducerDstSteering steering_;
   // Per-op list of buffers it touches (fragment scope), used for prioritization
-  std::unordered_map<int, std::vector<Buffer>> op_touched_buffers_;
-  // Real threadIdx.x binding of the enclosing thread_extent scope, when one
-  // exists. Stays undefined for targets without thread bindings (e.g. CPU),
+  std::unordered_map<int, std::vector<TensorVar>> op_touched_buffers_;
+  // Real threadIdx.x binding of the enclosing launch_thread scope, when one
+  // exists. Stays empty for targets without thread bindings (e.g. CPU),
   // where the logical thread index is the constant 0 and thread bounds are
   // [0, 1) — no synthetic fallback Var is ever created.
-  IterVar thread_binding_;
+  Optional<PrimVar> thread_binding_;
   std::vector<PrimExpr> thread_index_vec_;
   std::vector<Range> thread_bounds_vec_;
-  std::vector<std::unique_ptr<arith::Analyzer>> analyzer_vec_;
-  Target target_;
+  std::vector<std::unique_ptr<AnalyzerContext>> analyzer_vec_;
+  AnalyzerContext analyzer_;
+  mutable sym::Analyzer live_analyzer_;
+  Optional<Target> target_;
   LayoutMap annotated_layout_map_;
 
   std::vector<TileOperator> BackupInferList() {
@@ -1329,8 +1451,8 @@ private:
   // breadth-first, then run the remaining members in program order. A
   // finalize that runs before its update nests are solved stays silent; the
   // reducer-edge wake in RunInferStep re-enqueues it the moment a site nest
-  // solves (see ReducerDstSteering::FinalizesAwaitingSite), so every
-  // completed attempt carries the verdict layout on its reserved dsts.
+  // solves, so every completed attempt carries the verdict layout on its
+  // reserved dsts.
   // Returns the scored snapshot, or nullopt when the attempt dies on a
   // layout conflict. infer_list_ is restored to its entry state either way.
   struct AttemptOutcome {
@@ -1341,7 +1463,7 @@ private:
   std::optional<AttemptOutcome> RunOneAttempt(
       int attempt_root, const std::vector<int> &members,
       const LayoutMap &base_layout_map, const LayoutMap &strict_layout_map,
-      const std::vector<std::pair<Buffer, Fragment>> &seed_layouts,
+      const std::vector<std::pair<TensorVar, Fragment>> &seed_layouts,
       const LayoutCostModel &cost_model, int candidate_vector_size_limit = 0) {
     auto back_infer_list = BackupInferList();
     LayoutMap tmp_layout_map = base_layout_map;
@@ -1396,7 +1518,6 @@ private:
 
   void InferInFreeMode(LayoutMap &layout_map,
                        const LayoutMap &strict_layout_map) {
-
     DLOG(INFO) << "Enforced layout maps:" << '\n';
     for (auto &&[k, v] : layout_map) {
       DLOG(INFO) << "    " << k << ": " << v->DebugOutput() << '\n';
@@ -1405,23 +1526,24 @@ private:
 
     // Group operators into connected components
     UnionFind<int> uf;
-    for (int i = 0; i < infer_list_.size(); i++) {
+    for (int i = 0; i < static_cast<int>(infer_list_.size()); i++) {
       uf.MakeSet(i);
     }
     for (const auto &[buffer, infer_indices] : use_list_) {
       if (infer_indices.empty())
         continue;
 
-      // Union all infer_list_ indices that share the same Buffer object
+      // Union all infer_list_ indices that share the same TensorVar object
       int first_idx = infer_indices[0];
       for (size_t i = 1; i < infer_indices.size(); i++) {
         uf.Union(first_idx, infer_indices[i]);
       }
     }
-    // Additionally, union across buffers that share the same underlying
-    // buffer->data (Var). This handles cases like reshape where multiple
-    // Buffer objects alias the same storage.
-    for (const auto &[var, buffers] : buffer_data_to_buffers_) {
+    // Additionally, union across tensors that share the same underlying
+    // storage root Var. This handles cases like reshape/view where multiple
+    // TensorVar objects alias the same storage.
+    for (const auto &[root_var, buffers] : storage_root_to_tensors_) {
+      (void)root_var;
       std::vector<int> merged;
       for (const auto &buf : buffers) {
         auto it = use_list_.find(buf);
@@ -1443,12 +1565,12 @@ private:
     // reducer buffer in use_list_, so the union above already links them.)
 
     std::unordered_map<int, std::vector<int>> components;
-    for (int i = 0; i < infer_list_.size(); i++) {
+    for (int i = 0; i < static_cast<int>(infer_list_.size()); i++) {
       int root = uf.Find(i);
       components[root].push_back(i);
     }
     // Create a map from root to buffers
-    std::unordered_map<int, std::vector<Buffer>> components_buffers;
+    std::unordered_map<int, std::vector<TensorVar>> components_buffers;
     for (const auto &[buffer, infer_indices] : use_list_) {
       int root = uf.Find(infer_indices[0]);
       components_buffers[root].push_back(buffer);
@@ -1459,7 +1581,8 @@ private:
     // For each component, try each op as root, and determine the least
     // replicated one
     std::unique_ptr<LayoutCostModel> cost_model =
-        LayoutCostModel::Create(tl_config::LayoutCostModelName(), target_);
+        LayoutCostModel::Create(tl_config::LayoutCostModelName(),
+                                target_.value());
     DLOG(INFO) << "[InferInFreeMode] cost model: " << cost_model->Name();
     for (auto &&[root, members] : components) {
       DLOG(INFO) << "======================= processing component " << root
@@ -1486,7 +1609,7 @@ private:
         bool try_scalar =
             cost_model->ExploreReducerScalarLayouts() && loop &&
             loop->HasReducerUpdates() && !loop->GetLoopLayout().defined() &&
-            !loop->annotated_layout_unbound_.defined() &&
+            !loop->annotated_layout_unbound_.has_value() &&
             !loop->GetRoot()->annotations.count(attr::kCoalescedWidth);
         for (int candidate_vector_size_limit : {0, 1}) {
           if (candidate_vector_size_limit != 0 && !try_scalar) {
@@ -1549,42 +1672,57 @@ private:
   }
 };
 
-class LayoutInferencer : public IRMutatorWithAnalyzer {
+class LayoutInferencer : public tirx::StmtExprMutatorWithConstraintContext {
 public:
-  static PrimFunc Substitute(PrimFunc f) {
-    arith::Analyzer analyzer;
-    PrimFuncNode *fptr = f.CopyOnWrite();
-    fptr->body = ParallelLoopFuser::Fuse(f->body);
-    BufferUseDefCollector collector;
-    collector.Collect(f);
-    auto result = collector.Run();
-    LayoutInferencer substituter(result, &analyzer);
-    fptr->body = substituter.VisitStmt(f->body);
-    return f;
+  using Parent = tirx::StmtExprMutatorWithConstraintContext;
+  using Parent::Mutate;
+  using Parent::Mutate_;
+
+  explicit LayoutInferencer(LayoutInferenceResult result)
+      : result_(std::move(result)) {}
+
+  static tirx::Function Substitute(tirx::Function f) {
+    auto *fptr = f.CopyOnWrite();
+    fptr->body = SeqStmt(ParallelLoopFuser::Fuse(f->body));
+    auto collector = ffi::make_object<BufferUseDefCollector>();
+    collector->Collect(f);
+    auto result = collector->Run();
+    auto substituter = ffi::make_object<LayoutInferencer>(std::move(result));
+    return substituter->Apply(std::move(f));
   }
 
 private:
-  LayoutInferencer(const LayoutInferenceResult &result,
-                   arith::Analyzer *analyzer)
-      : arith::IRMutatorWithAnalyzer(analyzer), result_(result) {};
-
-  using arith::IRMutatorWithAnalyzer::IRMutatorWithAnalyzer;
+  tirx::Function Apply(tirx::Function f) {
+    AddParamConstraints(f);
+    auto body_res = Mutate(f->body, ffi::InplaceMode::kDisallow);
+    if (!body_res.UnchangedOrSameAs(f->body)) {
+      f.CopyOnWrite()->body = std::move(body_res).ValueUnchecked();
+    }
+    return f;
+  }
 
   /**
-   * @brief Visit and mutate a Block node to attach inferred layout information.
+   * @brief Visit and mutate a kernel_root RegionStmt to attach inferred layout
+   * information.
    *
-   * Converts the visited Block via the base visitor and attaches
-   * result_.layout_map to the Block's annotations under attr::kLayoutMap.
-   *
-   * @return Stmt The (possibly modified) Block statement with the layout-map
-   * annotation set.
+   * Converts the visited RegionStmt via the base mutator and attaches
+   * result_.layout_map to the kernel_root RegionStmt's DictAttrs under
+   * attr::kLayoutMap.
    */
-  Stmt VisitStmt_(const SBlockNode *op) final {
-    SBlock block = Downcast<SBlock>(IRMutatorWithAnalyzer::VisitStmt_(op));
-
-    auto block_ptr = block.CopyOnWrite();
-    block_ptr->annotations.Set(attr::kLayoutMap, result_.layout_map);
-    return block;
+  ffi::UnchangedOr<Stmt> Mutate_(const RegionStmtObj *op,
+                                 ffi::InplaceMode mode) final {
+    if (!IsKernelRootRegion(op)) {
+      return Parent::Mutate_(op, mode);
+    }
+    auto body_res = Mutate(op->body, mode);
+    RegionStmt region = GetRef<RegionStmt>(op);
+    auto *region_ptr = region.CopyOnWrite();
+    if (!body_res.UnchangedOrSameAs(op->body)) {
+      region_ptr->body = std::move(body_res).ValueUnchecked();
+    }
+    auto *dict_ptr = region_ptr->attrs.CopyOnWrite();
+    dict_ptr->dict.Set(attr::kLayoutMap, result_.layout_map);
+    return region;
   }
 
   /**
@@ -1600,21 +1738,22 @@ private:
    * - attr::kParallelLoopPredicate: The predicate expression (if any)
    * - attr::kParallelLoopRequiresPaddingGuard: Whether inverse lowering must
    *   allow and guard padded points from a ragged SIMT partition
-   *
-   * @return The For statement with layout annotations attached
    */
-  Stmt VisitStmt_(const ForNode *op) final {
-    if (!result_.for_map.count(GetRef<For>(op))) {
-      return IRMutatorWithAnalyzer::VisitStmt_(op);
+  ffi::UnchangedOr<Stmt> Mutate_(const ForObj *op,
+                                 ffi::InplaceMode mode) final {
+    For root = GetRef<For>(op);
+    if (!result_.for_map.count(root)) {
+      return Parent::Mutate_(op, mode);
     }
 
-    For for_node = Downcast<For>(IRMutatorWithAnalyzer::VisitStmt_(op));
-    auto root = GetRef<For>(op);
+    auto mutated = Parent::Mutate_(op, mode);
+    For for_node =
+        std::move(mutated).ValueOrUnchanged(Stmt(root)).as_or_throw<For>();
 
     auto loop_layout = result_.for_map[root];
 
     // Store the loop layout as an annotation on the For node (outermost)
-    auto for_ptr = for_node.CopyOnWrite();
+    auto *for_ptr = for_node.CopyOnWrite();
     for_ptr->annotations.Set(attr::kParallelLoopLayout, loop_layout);
     if (result_.padding_guard_map.count(root)) {
       for_ptr->annotations.Set(attr::kParallelLoopRequiresPaddingGuard,
@@ -1624,9 +1763,10 @@ private:
     // Store the predicate as an annotation if it exists and is not trivially
     // true
     if (result_.predicate_map.count(root)) {
-      PrimExpr predicate = analyzer_->Simplify(result_.predicate_map[root]);
+      PrimExpr predicate =
+          GetSyncedAnalyzer()->Simplify(result_.predicate_map[root]);
       // Only store predicate if it's not trivially true
-      if (!is_const_int(predicate, 1)) {
+      if (!IsConstInt(predicate, 1)) {
         for_ptr->annotations.Set(attr::kParallelLoopPredicate, predicate);
       }
     }
@@ -1634,30 +1774,25 @@ private:
     return for_node;
   }
 
-  Stmt VisitStmt_(const AttrStmtNode *op) final {
-    if (op->attr_key == tirx::attr::thread_extent) {
-      IterVar iv = Downcast<IterVar>(op->node);
-    }
-    return IRMutatorWithAnalyzer::VisitStmt_(op);
-  }
-
-private:
   const LayoutInferenceResult result_;
 };
 
 tvm::transform::Pass LayoutInference() {
   using namespace tirx::transform;
-  auto pass_func = [=](PrimFunc f, const IRModule &m, const PassContext &ctx) {
+  auto pass_func = [](tirx::Function f, const IRModule &m,
+                      const PassContext &ctx) {
+    (void)m;
+    (void)ctx;
     f = LayoutInferencer::Substitute(std::move(f));
     // Validate parallel loop layout annotations
     ParallelLoopLayoutValidator::Validate(f->body);
     return f;
   };
-  return CreatePrimFuncPass(pass_func, 0, "tl.LayoutInference", {});
+  return CreateFunctionPass(pass_func, 0, "tl.LayoutInference");
 }
 
 TVM_FFI_STATIC_INIT_BLOCK() {
-  namespace refl = reflection;
+  namespace refl = ffi::reflection;
   refl::GlobalDef().def("tl.transform.LayoutInference", LayoutInference);
 }
 

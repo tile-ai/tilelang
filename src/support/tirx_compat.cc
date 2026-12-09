@@ -77,8 +77,6 @@ namespace {
 
 void RegisterScopeIfMissing(const char* name, runtime::MemoryAllocProperty prop) {
   if (!runtime::MemoryScope::IsDefined(name)) {
-    runtime::MemoryScope::Register(name);
-    // Attach allocation property attribute if not already attached.
     ffi::reflection::EnumDef<runtime::MemoryScopeObj>(name).set_attr(
         runtime::attr::kMemoryAllocProperty, static_cast<int>(prop));
   }
@@ -92,18 +90,18 @@ void ValidateNoResultRegion(const RegionStmtObj* region) {
 }
 
 ffi::Array<Var> GridLaunchBodyParams(const CallObj* call) {
-  // args are grid extents (or (tag, extent) pairs); body_params are created
-  // explicitly by KernelLaunchFrame when constructing RegionStmt, so fallback
-  // synthesizes int32 Vars matching arg count.
-  ffi::Array<Var> params;
-  for (size_t i = 0; i < call->args.size(); ++i) {
-    PrimType ty = PrimType::Int(32);
-    if (auto pe = call->args[i].as<PrimExpr>()) {
+  // args are {StringImm(thread_tag), PrimExpr(extent)} with 1 body_param (the grid index var).
+  PrimType ty = PrimType::Int(32);
+  if (call->args.size() >= 2) {
+    if (auto pe = call->args[1].as<PrimExpr>()) {
       ty = pe.value().ty();
     }
-    params.push_back(Var("b" + std::to_string(i), ty));
+  } else if (call->args.size() == 1) {
+    if (auto pe = call->args[0].as<PrimExpr>()) {
+      ty = pe.value().ty();
+    }
   }
-  return params;
+  return {PrimVar("b0", ty)};
 }
 
 }  // namespace

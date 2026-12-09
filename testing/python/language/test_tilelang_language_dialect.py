@@ -3,6 +3,7 @@ import importlib
 import pytest
 
 import tilelang
+import tilelang.testing
 import tilelang.language as T_default
 import tilelang.language.common as T_comm
 import tilelang.language.tir.op as common_tir_op
@@ -113,6 +114,7 @@ def test_rocm_language_composes_common_and_rocm_symbols():
     assert set(T.__all__) >= SHARED_LEGACY_TIR_EXPORTS
 
 
+@tilelang.testing.requires_rocm
 @pytest.mark.parametrize(
     ("emitter_name", "method_name", "mcpu", "expected_call"),
     [
@@ -168,11 +170,22 @@ def test_backend_tir_modules_own_their_vendor_ops():
 
 
 def test_upstream_vendor_tir_exports_are_classified():
-    import tvm.tirx.script.parser as upstream_tir_parser
+    upstream_tir_parser = tilelang.tvm.script.parser.tirx
+
+    def _is_vendor_name(name: str) -> bool:
+        return name.startswith("ptx_") or "simdgroup" in name or name in {"mma_fill", "mma_store"}
 
     vendor_exports = {
-        name for name in upstream_tir_parser.__all__ if name.startswith("ptx_") or "simdgroup" in name or name in {"mma_fill", "mma_store"}
+        name
+        for name in upstream_tir_parser.__all__
+        if _is_vendor_name(name) and callable(getattr(upstream_tir_parser, name, None))
     }
+    for submod_name in ("metal", "cuda", "ptx", "ptx_legacy"):
+        submod = getattr(upstream_tir_parser, submod_name, None)
+        if submod is not None:
+            vendor_exports.update(
+                name for name in dir(submod) if not name.startswith("_") and _is_vendor_name(name) and callable(getattr(submod, name, None))
+            )
     assert vendor_exports <= CLASSIFIED_VENDOR_TIR_EXPORTS
 
 

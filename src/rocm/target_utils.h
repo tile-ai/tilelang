@@ -8,18 +8,20 @@
 
 #include <tvm/target/target.h>
 
+#include "support/tl_export.h"
+
 namespace tvm {
 namespace tl {
 
-bool TargetIsRocm(Target target);
-bool TargetIsCDNA(Target target);
-bool TargetIsRDNA(Target target);
-bool TargetIsGfx950(Target target);
-bool TargetIsGfx1200(const Target &target);
+TL_DLL bool TargetIsRocm(Target target);
+TL_DLL bool TargetIsCDNA(Target target);
+TL_DLL bool TargetIsRDNA(Target target);
+TL_DLL bool TargetIsGfx950(Target target);
+TL_DLL bool TargetIsGfx1200(const Target &target);
 
-bool TargetRocmHasAsyncCopy(Target target);
-int TargetRocmGetWarpSize(Target target);
-int TargetGetRDNAGeneration(Target target);
+TL_DLL bool TargetRocmHasAsyncCopy(Target target);
+TL_DLL int TargetRocmGetWarpSize(Target target);
+TL_DLL int TargetGetRDNAGeneration(Target target);
 
 } // namespace tl
 } // namespace tvm

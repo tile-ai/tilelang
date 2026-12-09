@@ -3,7 +3,6 @@ import tilelang.testing
 import tilelang.language as T
 import pytest
 import torch
-from tilelang import tvm
 from tilelang.contrib import nvcc
 
 
@@ -139,10 +138,9 @@ def test_sliced_region_past_the_end_of_the_buffer_is_rejected(op, lo, hi, fits):
     # so these cases run with or without a GPU.
     target = {"kind": "cuda"}
     if fits:
-        with tvm.target.Target(target):
-            tilelang.lower(program(), target=target)
+        tilelang.lower(program(), target=target)
     else:
-        with pytest.raises(Exception, match="exceeds"), tvm.target.Target(target):
+        with pytest.raises(Exception, match="exceeds"):
             tilelang.lower(program(), target=target)
 
 

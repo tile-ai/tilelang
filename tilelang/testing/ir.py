@@ -9,8 +9,9 @@ from __future__ import annotations
 
 from functools import lru_cache
 
-from tilelang import tvm
-from tvm import tirx
+import tvm_ffi
+import tvm_tirx as tvm
+from tvm_tirx import ir, tirx
 
 
 def _bodies(root, function, *, with_names=True):
@@ -22,38 +23,42 @@ def _bodies(root, function, *, with_names=True):
             if function not in functions:
                 raise ValueError(f"No function {function!r} in the IRModule")
             func = functions[function]
-            if not isinstance(func, tirx.PrimFunc):
-                raise TypeError(f"Function {function!r} is not a PrimFunc")
+            if not isinstance(func, tirx.Function):
+                raise TypeError(f"Function {function!r} is not a tirx.Function")
             return [(function, func.body)]
-        return [(name, func.body) for name, func in sorted(functions.items()) if isinstance(func, tirx.PrimFunc)]
+        return [(name, func.body) for name, func in sorted(functions.items()) if isinstance(func, tirx.Function)]
     if function is not None:
         raise ValueError("function can only be selected on an IRModule")
-    if isinstance(root, tirx.PrimFunc):
-        name = "<PrimFunc>"
+    if isinstance(root, tirx.Function):
+        name = "<Function>"
         if with_names and root.attrs and "global_symbol" in root.attrs:
             name = str(root.attrs["global_symbol"])
         return [(name, root.body)]
-    if isinstance(root, (tirx.Stmt, tvm.ir.PrimExpr)):
+    if isinstance(root, (ir.Stmt, ir.Expr)):
         return [("<root>", root)]
-    raise TypeError(f"Expected IRModule, PrimFunc, Stmt or PrimExpr, got {type(root).__name__}")
+    raise TypeError(f"Expected IRModule, Function, Stmt or Expr, got {type(root).__name__}")
 
 
 def _collect(body, node_type):
     nodes = []
+    seen: set[int] = set()
 
     def visit(node):
         if isinstance(node, node_type):
-            nodes.append(node)
+            node_id = getattr(node, "id_", id(node))
+            if node_id not in seen:
+                seen.add(node_id)
+                nodes.append(node)
 
-    tirx.stmt_functor.post_order_visit(body, visit)
+    tvm_ffi.structural_walk(body, visit, order="post")
     return nodes
 
 
 def _resolve_op(op):
     if isinstance(op, str):
         # Deliberately let Op.get fail for unregistered names, even for count=0.
-        return tvm.ir.Op.get(op)
-    if not isinstance(op, tvm.ir.Op):
+        return ir.Op.get(op)
+    if not isinstance(op, ir.Op):
         raise TypeError("op must be a registered Op or its full name")
     return op
 
@@ -61,11 +66,11 @@ def _resolve_op(op):
 @lru_cache(maxsize=1)
 def _call_index(body):
     """Index one immutable body; keep function ownership outside the cache."""
-    calls = _collect(body, tirx.Call)
-    by_op: dict[tvm.ir.Op, list[tirx.Call]] = {}
+    calls = _collect(body, ir.Call)
+    by_op: dict[ir.Op, list[ir.Call]] = {}
     for call in calls:
         op = call.op
-        if isinstance(op, tvm.ir.Op):
+        if isinstance(op, ir.Op):
             # TVM Op keys compare by identity, even across Python handles.
             by_op.setdefault(op, []).append(call)
     return calls, by_op
@@ -74,16 +79,16 @@ def _call_index(body):
 def collect_nodes(root, node_type, *, function: str | None = None) -> list:
     """Collect nodes of a TVM object type from bodies or an expression.
 
-    A module query visits all PrimFunc bodies unless ``function`` selects one
+    A module query visits all Function bodies unless ``function`` selects one
     by global name. Other module functions are skipped. Function signatures and
     module metadata are not traversed. Shared nodes are visited once per body.
     """
-    if not isinstance(node_type, type) or not issubclass(node_type, tvm.runtime.Object):
+    if not isinstance(node_type, type) or not issubclass(node_type, tvm_ffi.Object):
         raise TypeError("node_type must be a TVM object type")
     return [node for _, body in _bodies(root, function) for node in _collect(body, node_type)]
 
 
-def collect_calls(root, *, op: str | tvm.ir.Op, function: str | None = None) -> list[tirx.Call]:
+def collect_calls(root, *, op: str | ir.Op, function: str | None = None) -> list[ir.Call]:
     """Collect calls to one exact registered Op; never match name fragments.
 
     GlobalVar and other non-Op callees do not match. An unregistered name raises
@@ -96,7 +101,7 @@ def collect_calls(root, *, op: str | tvm.ir.Op, function: str | None = None) -> 
     return [call for _, body in _bodies(root, function, with_names=False) for call in _call_index(body)[1].get(target, ())]
 
 
-def assert_call_count(root, *, op: str | tvm.ir.Op, count: int, function: str | None = None) -> None:
+def assert_call_count(root, *, op: str | ir.Op, count: int, function: str | None = None) -> None:
     """Assert a static call count, showing function ownership on failure.
 
     Reuse the same internal body index as collect_calls. Function selection
@@ -114,7 +119,7 @@ def assert_call_count(root, *, op: str | tvm.ir.Op, count: int, function: str | 
     if len(matches) == count:
         return
     names = [name for name, _ in _bodies(root, function)]
-    scope = ", ".join(names) or "<no PrimFuncs>"
+    scope = ", ".join(names) or "<no Functions>"
     # Include other callees when the expected call is absent, but keep failures
     # bounded even for large generated functions.
     nearby = matches or [(index, call) for index, calls in enumerate(calls_by_function) for call in calls]
@@ -126,7 +131,7 @@ def assert_call_count(root, *, op: str | tvm.ir.Op, count: int, function: str | 
     raise AssertionError(f"Expected {count} call(s) to {target.name} in {scope}, found {len(matches)}\n" + "\n".join(details))
 
 
-def collect_extern_calls(root, *, symbol: str, function: str | None = None) -> list[tirx.Call]:
+def collect_extern_calls(root, *, symbol: str, function: str | None = None) -> list[ir.Call]:
     """Collect tirx.call_extern calls with an exact StringImm symbol argument.
 
     Other call operators, missing arguments and non-string symbols do not match.
@@ -138,5 +143,5 @@ def collect_extern_calls(root, *, symbol: str, function: str | None = None) -> l
     return [
         call
         for call in collect_calls(root, op="tirx.call_extern", function=function)
-        if call.args and isinstance(call.args[0], tirx.StringImm) and call.args[0].value == symbol
+        if call.args and isinstance(call.args[0], ir.StringImm) and call.args[0].value == symbol
     ]

@@ -27,10 +27,27 @@ namespace tl {
 using namespace script::ir_builder::ir;
 using namespace ffi;
 
+namespace {
+
+// Allocate ForFrameObj through tvm_tirx's exported factory so libtilelang.so
+// does not reference the hidden vtable of ForFrameObj.
+ForFrame MakeEmptyForFrame() {
+  ForFrame frame =
+      script::ir_builder::ir::For(ForKind::kDefault, IntImm::Int32(0), IntImm::Int32(1));
+  auto* n = const_cast<ForFrameObj*>(frame.get());
+  n->vars.clear();
+  n->doms.clear();
+  n->steps.clear();
+  return frame;
+}
+
+}  // namespace
+
 ForFrame MakeThreadBindingFrame(const std::string& name, const String& thread_tag,
                                 const PrimExpr& extent, const Map<String, Any>& annotations) {
   PrimVar var(name, extent.ty());
-  ObjectPtr<ForFrameObj> n = make_object<ForFrameObj>();
+  ForFrame frame = MakeEmptyForFrame();
+  auto* n = const_cast<ForFrameObj*>(frame.get());
   n->vars.push_back(var);
   n->doms.push_back(Range::FromMinExtent(MakeZero(extent.ty()), extent));
   n->f_make_for_loop = [thread_tag, annotations](
@@ -44,13 +61,14 @@ ForFrame MakeThreadBindingFrame(const std::string& name, const String& thread_ta
                       {StringImm(thread_tag), doms[0]->extent},
                       {vars[0]}, DictAttrs(attrs), std::move(body), {}, loc);
   };
-  return ForFrame(n);
+  return frame;
 }
 
 ForFrame MakeLaunchThreadFrame() {
   static const char* kThreadVarNames[3] = {"tx", "ty", "tz"};
   PrimType dtype = PrimType::Int(32);
-  ObjectPtr<ForFrameObj> n = make_object<ForFrameObj>();
+  ForFrame frame = MakeEmptyForFrame();
+  auto* n = const_cast<ForFrameObj*>(frame.get());
   for (int axis = 0; axis < 3; axis++) {
     n->vars.push_back(PrimVar(kThreadVarNames[axis], dtype));
     n->doms.push_back(Range::FromMinExtent(MakeZero(dtype), MakeOne(dtype)));
@@ -71,11 +89,12 @@ ForFrame MakeLaunchThreadFrame() {
     }
     return SeqStmt(std::move(seq), loc);
   };
-  return ForFrame(n);
+  return frame;
 }
 
 ForFrame ParallelFor(const Array<PrimExpr>& extents, const Map<String, Any>& annotations) {
-  ObjectPtr<ForFrameObj> n = make_object<ForFrameObj>();
+  ForFrame frame = MakeEmptyForFrame();
+  auto* n = const_cast<ForFrameObj*>(frame.get());
   n->vars.reserve(extents.size());
   n->doms.reserve(extents.size());
   for (const auto& extent : extents) {
@@ -104,13 +123,14 @@ ForFrame ParallelFor(const Array<PrimExpr>& extents, const Map<String, Any>& ann
     }
     return current;
   };
-  return ForFrame(n);
+  return frame;
 }
 
 ForFrame PipelinedFor(PrimExpr start, const PrimExpr& stop, int num_stages,
                       const Array<PrimExpr>& order, const Array<PrimExpr>& stages,
                       const Map<String, Any>& annotations) {
-  ObjectPtr<ForFrameObj> n = make_object<ForFrameObj>();
+  ForFrame frame = MakeEmptyForFrame();
+  auto* n = const_cast<ForFrameObj*>(frame.get());
   PrimType dtype = stop.ty();
   n->vars.push_back(PrimVar("v", dtype));
   n->doms.push_back(Range(std::move(start), stop));
@@ -128,14 +148,15 @@ ForFrame PipelinedFor(PrimExpr start, const PrimExpr& stop, int num_stages,
     return tvm::For(var, doms[0]->begin, doms[0]->begin + doms[0]->extent, step,
                     ForKind::kDefault, std::move(body), anno, loc);
   };
-  return ForFrame(n);
+  return frame;
 }
 
 ForFrame PersistentFor(const Array<PrimExpr>& domain, const PrimExpr& wave_size,
                        const PrimExpr& index, PrimExpr group_size, int num_stages,
                        const Map<String, Any>& annotations) {
   ICHECK(!domain.empty());
-  ObjectPtr<ForFrameObj> n = make_object<ForFrameObj>();
+  ForFrame frame = MakeEmptyForFrame();
+  auto* n = const_cast<ForFrameObj*>(frame.get());
   n->vars.reserve(domain.size());
   n->doms.reserve(domain.size());
 
@@ -202,7 +223,7 @@ ForFrame PersistentFor(const Array<PrimExpr>& domain, const PrimExpr& wave_size,
                     SeqStmt(std::move(new_body), loc), anno, loc);
   };
 
-  return ForFrame(n);
+  return frame;
 }
 
 KernelLaunchFrame KernelLaunch(const Array<PrimExpr>& grid_size,

@@ -6,9 +6,12 @@
 #ifndef TVM_TL_OP_REDUCE_H_
 #define TVM_TL_OP_REDUCE_H_
 
+#include <string>
+
+#include <tvm/runtime/logging.h>
+
 #include "operator.h"
 #include "support/check.h"
-#include <tvm/runtime/logging.h>
 
 namespace tvm {
 
@@ -18,7 +21,7 @@ using namespace tirx;
 using namespace ffi;
 
 /// Reject sub-byte numeric accumulators; bool reductions remain supported.
-void CheckReductionDType(DataType dtype, const char *op);
+TL_DLL void CheckReductionDType(PrimType dtype, const char *op);
 
 /// Supported reduction operation types
 enum class ReduceTypeEnum : uint8_t {
@@ -59,7 +62,7 @@ class ReduceType : public ObjectRef {
 public:
   TVM_FFI_DEFINE_OBJECT_REF_METHODS_NULLABLE(ReduceType, ObjectRef,
                                              ReduceTypeNode);
-  TVM_DLL ReduceType(std::string type) {
+  TL_DLL ReduceType(std::string type) {
     auto node = make_object<ReduceTypeNode>();
     if (type == "sum") {
       node->type = int(ReduceTypeEnum::kSum);
@@ -87,25 +90,16 @@ public:
 /// Node class for reduction operations
 class ReduceOpNode : public TileOperatorNode {
 public:
-  tirx::Buffer src, dst; ///< Source and destination buffers
-  // Optional: keep the original regions used to construct this op
-  BufferRegion srcRegion_, dstRegion_;
-  int dim;         ///< Dimension to reduce along
+  tirx::TensorVar src{ffi::UnsafeInit{}},
+      dst{ffi::UnsafeInit{}}; ///< Source and destination tensors
+  // Original regions used to construct this op
+  TensorRegion srcRegion_{ffi::UnsafeInit{}}, dstRegion_{ffi::UnsafeInit{}};
+  int dim{0};      ///< Dimension to reduce along
   ReduceType type; ///< Type of reduction operation
-  bool clear;      ///< Whether to clear destination before reduction
-  int batch{1};    ///< Number of output elements per batched AllReduce
-                   ///< call. Default 1 = scalar (current behaviour).
-                   ///< When batch > 1, the compiler emits
-                   ///< ceil(N/batch) batched AllReduce calls each
-                   ///< sharing a single pair of barriers across batch
-                   ///< elements. batch must evenly divide the
-                   ///< per-thread output element count N derived from
-                   ///< the fragment layout.
+  bool clear{false}; ///< Whether to clear destination before reduction
+  int batch{1};      ///< Number of output elements per batched AllReduce
   bool nan_propagate{false}; ///< For fp16/bf16 max/min/absmax: propagate NaN
-                             ///< (use __hmax_nan/__hmin_nan) instead of the
-                             ///< default __hmax/__hmin which return the
-                             ///< non-NaN operand.
-  Map<String, ObjectRef> annotations; ///< Backend-specific lowering controls.
+  OpAnnotations annotations; ///< Backend-specific lowering controls.
 
   TVM_FFI_DECLARE_OBJECT_INFO_FINAL("tl.ReduceOp", ReduceOpNode,
                                     TileOperatorNode);
@@ -127,13 +121,13 @@ public:
 
   /// Lower the operator to TIR statements
   Stmt Lower(const LowerArgs &lower_args,
-             arith::Analyzer *analyzer) const override;
+             AnalyzerContext *analyzer) const override;
   /// Infer memory layout for buffers
   LayoutMap InferLayout(const LayoutInferArgs &layout_args,
                         InferLevel level) const override;
   AccessRegions GetAccessRegions() const override;
   static const Op &Get();
-  TileOperator Clone() const;
+  TileOperator Clone() const override;
 };
 
 using ReduceTargetPredicate = bool (*)(Target target);
@@ -143,19 +137,18 @@ struct ReduceImpl {
   ReduceTargetPredicate match_target;
 
   Stmt (*lower)(const ReduceOpNode &op, const LowerArgs &lower_args,
-                arith::Analyzer *analyzer);
+                AnalyzerContext *analyzer);
 };
 
-void RegisterReduceImpl(ReduceImpl impl);
+TL_DLL void RegisterReduceImpl(ReduceImpl impl);
 
 /// Wrapper class for reduction operations
 class ReduceOp : public TileOperator {
 public:
   TVM_FFI_DEFINE_OBJECT_REF_METHODS_NULLABLE(ReduceOp, TileOperator,
                                              ReduceOpNode);
-  TVM_DLL
-  ReduceOp(Array<PrimExpr> args,
-           Map<String, ObjectRef> annotations = Map<String, ObjectRef>());
+  TL_DLL
+  ReduceOp(Array<Expr> args, OpAnnotations annotations = OpAnnotations());
   static const Op &Get();
 };
 

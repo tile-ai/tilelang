@@ -5,6 +5,7 @@ import tilelang.testing
 import tilelang.layout
 import tilelang.language as T
 import torch
+import tvm_ffi
 from tilelang import tvm
 
 
@@ -336,11 +337,10 @@ def tma_atomic_add_compile_program(dtype, shape=(16, 16), explicit_layout=False)
 
 def lower_tma_atomic_add(dtype, arch="sm_90", shape=(16, 16), explicit_layout=False):
     target = tvm.target.Target({"kind": "cuda", "arch": arch})
-    with target:
-        return tilelang.lower(
-            tma_atomic_add_compile_program(dtype, shape=shape, explicit_layout=explicit_layout),
-            target=target,
-        )
+    return tilelang.lower(
+        tma_atomic_add_compile_program(dtype, shape=shape, explicit_layout=explicit_layout),
+        target=target,
+    )
 
 
 def region_atomic_program(operation, source_shape=(4, 8, 16), destination_shape=(8, 16)):
@@ -374,7 +374,7 @@ def region_atomic_program(operation, source_shape=(4, 8, 16), destination_shape=
 )
 def region_atomic_target(request):
     kind = request.param
-    if tvm.get_global_func(f"target.build.tilelang_{kind}_without_compile", allow_missing=True) is None:
+    if tvm_ffi.get_global_func(f"target.build.tilelang_{kind}_without_compile", allow_missing=True) is None:
         pytest.skip(f"TileLang {kind} codegen is not enabled")
     config = {"kind": "cuda", "arch": "sm_89"} if kind == "cuda" else {"kind": "hip", "mcpu": "gfx942"}
     return tvm.target.Target(config)
@@ -391,7 +391,7 @@ def region_atomic_target(request):
     ],
 )
 def test_region_atomic_rank_mismatch_has_diagnostic(operation, source_shape, destination_shape, region_atomic_target):
-    with region_atomic_target, pytest.raises(ValueError, match="Cannot map atomic region") as exc_info:
+    with pytest.raises(ValueError, match="Cannot map atomic region") as exc_info:
         tilelang.lower(
             region_atomic_program(operation, source_shape, destination_shape),
             target=region_atomic_target,
@@ -417,7 +417,7 @@ def test_region_atomic_rank_mismatch_has_diagnostic(operation, source_shape, des
     ],
 )
 def test_region_atomic_extent_mismatch_has_diagnostic(operation, source_shape, destination_shape, region_atomic_target):
-    with region_atomic_target, pytest.raises(ValueError, match="Cannot map atomic region") as exc_info:
+    with pytest.raises(ValueError, match="Cannot map atomic region") as exc_info:
         tilelang.lower(
             region_atomic_program(operation, source_shape, destination_shape),
             target=region_atomic_target,
@@ -440,13 +440,12 @@ def test_region_atomic_extent_mismatch_has_diagnostic(operation, source_shape, d
     ],
 )
 def test_region_atomic_matching_rank_is_accepted(operation, source_shape, destination_shape, region_atomic_target):
-    with region_atomic_target:
-        tilelang.lower(
-            region_atomic_program(operation, source_shape, destination_shape),
-            target=region_atomic_target,
-            enable_host_codegen=False,
-            enable_device_compile=False,
-        )
+    tilelang.lower(
+        region_atomic_program(operation, source_shape, destination_shape),
+        target=region_atomic_target,
+        enable_host_codegen=False,
+        enable_device_compile=False,
+    )
 
 
 def region_atomic_offset_program(operation):
@@ -464,13 +463,12 @@ def region_atomic_offset_program(operation):
 
 @pytest.mark.parametrize("operation", ["add", "max", "min"])
 def test_region_atomic_matching_extents_with_offsets_codegen(operation, region_atomic_target):
-    with region_atomic_target:
-        artifact = tilelang.lower(
-            region_atomic_offset_program(operation),
-            target=region_atomic_target,
-            enable_host_codegen=False,
-            enable_device_compile=False,
-        )
+    artifact = tilelang.lower(
+        region_atomic_offset_program(operation),
+        target=region_atomic_target,
+        enable_host_codegen=False,
+        enable_device_compile=False,
+    )
     assert f"Atomic{operation.title()}(" in artifact.kernel_source
 
 
@@ -507,13 +505,12 @@ def region_atomic_scalar_source_program(operation, source_form, source_index=1):
 @pytest.mark.parametrize("source_form", ["load", "region", "expression"])
 @pytest.mark.parametrize("source_index", [0, 1])
 def test_region_atomic_scalar_source_codegen(operation, source_form, source_index, region_atomic_target):
-    with region_atomic_target:
-        artifact = tilelang.lower(
-            region_atomic_scalar_source_program(operation, source_form, source_index),
-            target=region_atomic_target,
-            enable_host_codegen=False,
-            enable_device_compile=False,
-        )
+    artifact = tilelang.lower(
+        region_atomic_scalar_source_program(operation, source_form, source_index),
+        target=region_atomic_target,
+        enable_host_codegen=False,
+        enable_device_compile=False,
+    )
     assert f"A[{source_index}]" in artifact.kernel_source
     assert f"Atomic{operation.title()}(" in artifact.kernel_source
 
@@ -638,8 +635,8 @@ def test_tma_atomic_add_32b_swizzle_runtime():
 @pytest.mark.parametrize("dtype", [T.int16, T.int64, T.float64, T.float32x2])
 def test_tma_atomic_add_rejects_unsupported_dtype(dtype):
     with pytest.raises(
-        tvm.error.InternalError,
-        match=rf"TMA atomic add does not support dtype {dtype}.*supported scalar dtypes",
+        RuntimeError,
+        match=rf"TMA atomic add does not support dtype (?:T\.)?{dtype}.*supported scalar dtypes",
     ):
         lower_tma_atomic_add(dtype)
 
@@ -675,7 +672,7 @@ def test_tma_atomic_add_splits_32b_swizzle_box():
 @tilelang.testing.requires_cuda
 def test_tma_atomic_add_rejects_pre_hopper_target():
     with pytest.raises(
-        tvm.error.InternalError,
+        RuntimeError,
         match=r"TMA atomic add requires a CUDA target with TMA support \(SM90\+\)",
     ):
         lower_tma_atomic_add(T.float32, arch="sm_80")
@@ -684,7 +681,7 @@ def test_tma_atomic_add_rejects_pre_hopper_target():
 @tilelang.testing.requires_cuda
 def test_tma_atomic_add_rejects_unencodable_explicit_layout():
     with pytest.raises(
-        tvm.error.InternalError,
+        RuntimeError,
         match=r"TMA atomic add cannot encode the shared layout.*not representable by a TensorMap descriptor",
     ):
         lower_tma_atomic_add(T.uint64, explicit_layout=True)

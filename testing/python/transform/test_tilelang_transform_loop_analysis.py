@@ -17,8 +17,7 @@ def test_nested_serial_bounds_after_thread_partition():
 
     # Partitioning changes bounds[p, ...] without changing the serial loop Vars.
     target = tilelang.tvm.target.Target({"kind": "cuda", "arch": "sm_80"})
-    with target:
-        tilelang.lower(main, target=target, enable_host_codegen=False, enable_device_compile=False)
+    tilelang.lower(main, target=target, enable_host_codegen=False, enable_device_compile=False)
 
 
 if __name__ == "__main__":

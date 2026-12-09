@@ -1,413 +1,331 @@
 /*!
- *  Lower intrinsic calls and ops to device specific ir when possible.
  * \file lower_intrin.cc
+ * \brief Lower intrinsic calls and ops to device-specific IR when possible.
  */
-#include "support/check.h"
-#include <tvm/ir/cast.h>
+#include <tvm/ffi/function.h>
+#include <tvm/ffi/reflection/registry.h>
+#include <tvm/ir/function.h>
+#include <tvm/ir/op.h>
+#include <tvm/ir/prim/expr.h>
+#include <tvm/ir/prim/op.h>
+#include <tvm/ir/prim/pattern_match.h>
 #include <tvm/runtime/logging.h>
 #include <tvm/target/target.h>
 #include <tvm/tirx/expr.h>
-#include <tvm/tirx/op.h>
+#include <tvm/tirx/function.h>
+#include <tvm/tirx/op/attr.h>
+#include <tvm/tirx/op/memory.h>
+#include <tvm/tirx/stmt_functor_with_constraint_context.h>
 #include <tvm/tirx/transform.h>
 
 #include <limits>
-#include <unordered_set>
+#include <string>
+#include <utility>
+#include <vector>
 
-#include "arith/ir_mutator_with_analyzer.h"
-#include "arith/pattern_match.h"
+#include "support/check.h"
+#include "support/tirx_compat.h"
 
 namespace tvm {
 namespace tl {
+
 using namespace tirx;
 using namespace ffi;
 
-class IntrinInjecter : public tvm::arith::IRMutatorWithAnalyzer {
-public:
-  using IRMutatorWithAnalyzer::VisitExpr_;
-  using IRMutatorWithAnalyzer::VisitStmt_;
-  using FLowerGeneral = TypedFunction<PrimExpr(PrimExpr)>;
+namespace {
 
-  IntrinInjecter(arith::Analyzer *analyzer, std::string target,
-                 std::string mtriple = "")
-      : IRMutatorWithAnalyzer(analyzer) {
+class IntrinInjecter : public StmtExprMutatorWithConstraintContext {
+ public:
+  using StmtExprMutatorWithConstraintContext::Mutate;
+  using StmtExprMutatorWithConstraintContext::Mutate_;
+  using FLowerGeneral = tirx::FLowerIntrinsic;
+
+  IntrinInjecter(const sym::ConstraintContext& context, Target tgt, bool enable_fast_math)
+      : StmtExprMutatorWithConstraintContext(context), target_(std::move(tgt)) {
+    std::string target_name = target_->kind->name;
+    ffi::String mtriple = target_->GetAttr<ffi::String>("mtriple").value_or("");
+
     std::vector<std::string> patterns;
-    patterns.push_back(target + ".FLowerIntrinsic");
-    patterns.push_back(target + ".FLegalize");
-    bool is_llvm_aarch64 = (mtriple.find("aarch64") != std::string::npos);
+    if (enable_fast_math) {
+      patterns.push_back(target_name + ".fastmath.FLowerIntrinsic");
+      patterns.push_back(target_name + ".fastmath.FLegalize");
+    }
+    patterns.push_back(target_name + ".FLowerIntrinsic");
+    patterns.push_back(target_name + ".FLegalize");
+
+    bool is_llvm_aarch64 = (std::string(mtriple).find("aarch64") != std::string::npos);
     if (is_llvm_aarch64) {
-      patterns.push_back(target + ".aarch64.FLowerIntrinsic");
-      patterns.push_back(target + ".aarch64.FLegalize");
+      patterns.push_back(target_name + ".aarch64.FLowerIntrinsic");
+      patterns.push_back(target_name + ".aarch64.FLegalize");
     }
     patterns.push_back("default.FLowerIntrinsic");
     patterns.push_back("default.FLegalize");
 
-    for (const std::string &pattern : patterns)
+    for (const std::string& pattern : patterns) {
       if (Op::HasAttrMap(pattern)) {
         attr_maps_.push_back(Op::GetAttrMap<FLowerGeneral>(pattern));
         if (fma_ == nullptr) {
-          fma_ = (*attr_maps_.rbegin()).get(Op::Get("tirx.fma"), nullptr);
+          fma_ = attr_maps_.back().get(prim::fma_op(), nullptr);
         }
       }
+    }
   }
 
-  PrimExpr VisitExpr_(const CallNode *op) final {
-    if (auto *ptr_op = op->op.as<OpNode>()) {
-      for (const auto &f_attr_map : attr_maps_) {
-        FLowerGeneral f = f_attr_map.get(GetRef<Op>(ptr_op), nullptr);
-        if (f != nullptr) {
-          PrimExpr e = GetRef<PrimExpr>(op);
-          PrimExpr r = f(e);
-          ICHECK(r.defined()) << "intrinsic rule must always return valid Expr";
-          if (!r.same_as(e)) {
-            r = this->VisitExpr(r);
-            if (r.defined()) {
-              return r;
+  UnchangedOr<Expr> Mutate_(const CallObj* op, InplaceMode inplace_mode) final {
+    if (const auto* ptr_op = op->op.as<OpObj>()) {
+      Op op_ref = GetRef<Op>(ptr_op);
+      Expr e = GetRef<Call>(op);
+      if (auto prim_e = e.as<PrimExpr>()) {
+        for (const auto& f_attr_map : attr_maps_) {
+          FLowerGeneral f = f_attr_map.get(op_ref, nullptr);
+          if (f != nullptr) {
+            PrimExpr r = f(prim_e.value(), target_);
+            ICHECK(r.defined()) << "intrinsic rule must always return valid Expr";
+            if (!r.same_as(prim_e.value())) {
+              r = this->Mutate(r, inplace_mode).ValueOrUnchanged(r);
+              if (r.defined()) {
+                return r;
+              }
             }
           }
         }
       }
     }
-    return IRMutatorWithAnalyzer::VisitExpr_(op);
+    // Preserve tl.cast / tl.isfinite (when not rewritten above) and recursively
+    // lower their operands.
+    return StmtExprMutatorWithConstraintContext::Mutate_(op, inplace_mode);
   }
 
-  PrimExpr VisitExpr_(const AddNode *op) final {
-    if (const MulNode *mb = op->b.as<MulNode>()) {
-      return MakeFMA(mb->a, mb->b, op->a, op);
-    } else if (const MulNode *ma = op->a.as<MulNode>()) {
-      return MakeFMA(ma->a, ma->b, op->b, op);
+  UnchangedOr<PrimExpr> Mutate_(const prim::AddObj* op, InplaceMode inplace_mode) final {
+    if (const auto* mb = op->b.as<prim::MulObj>()) {
+      return MakeFMA(mb->a, mb->b, op->a, op, inplace_mode);
+    } else if (const auto* ma = op->a.as<prim::MulObj>()) {
+      return MakeFMA(ma->a, ma->b, op->b, op, inplace_mode);
     }
-    return IRMutatorWithAnalyzer::VisitExpr_(op);
+    return StmtExprMutatorWithConstraintContext::Mutate_(op, inplace_mode);
   }
 
   // We use floordiv for integer analysis,
-  // but will need to lower them to native truncdiv instructions
-  PrimExpr VisitExpr_(const FloorDivNode *op) final {
-    auto e = GetRef<PrimExpr>(op);
-    PrimExpr ret = IRMutatorWithAnalyzer::VisitExpr_(op);
-    op = ret.as<FloorDivNode>();
-    if (op == nullptr)
-      return ret;
-    int shift;
-    const DataType &dtype = op->dtype;
-    ICHECK(dtype.is_int() || dtype.is_uint());
+  // but lower it to native truncdiv instructions.
+  UnchangedOr<PrimExpr> Mutate_(const prim::FloorDivObj* op, InplaceMode inplace_mode) final {
+    PrimExpr e = GetRef<PrimExpr>(op);
+    PrimExpr ret =
+        StmtExprMutatorWithConstraintContext::Mutate_(op, inplace_mode).ValueOrUnchanged(e);
+    op = ret.as<prim::FloorDivObj>();
+    if (op == nullptr) return ret;
+
+    int shift = 0;
+    PrimType dtype = op->ty.as_or_throw<PrimType>();
+    ICHECK(dtype.MatchesCode(DLDataTypeCode::kDLInt, DLDataTypeCode::kDLUInt));
 
     // lower (a + 31) // 512 to (a + 31) >> 5
-    if (support_bitwise_op_ && is_const_power_of_two_integer(op->b, &shift)) {
-      // lower to right shift if possible.
-      return op->a >> make_const(dtype, shift);
+    if (support_bitwise_op_ && prim::IsPowerOfTwoInt(op->b, &shift)) {
+      return op->a >> prim::MakeConst(dtype, shift);
     }
 
-    if (analyzer_->CanProveGreaterEqual(op->b, 0)) {
-      // Common path, positive divisor
-      if (analyzer_->CanProveGreaterEqual(op->a, 0) ||
-          analyzer_->CanProveGreaterEqual(e, 0)) {
+    sym::AnalyzerObj* ana = GetSyncedAnalyzer();
+    if (ana->CanProveGreaterEqual(op->b, 0)) {
+      // Common path, positive divisor.
+      if (ana->CanProveGreaterEqual(op->a, 0) || ana->CanProveGreaterEqual(e, 0)) {
         return truncdiv(op->a, op->b);
       }
 
-      // NOTE: Disabled due to integer overflow risk in `a + b * c`.
-      // The transformation `floordiv(a,b) -> truncdiv(a + b*c, b) - c`
-      // may overflow when `a` is near type limit and `c` is large,
-      // producing incorrect results.
-
-      // If the numerator's lower bound is known, express the floordiv
-      // in terms of truncdiv using only positive operands.
-      /*
-      arith::ConstIntBound const_int_bound = analyzer_->const_int_bound(op->a);
-      if (const_int_bound->min_value < 0 &&
-          const_int_bound->min_value >
-              -(Downcast<IntImm>(tvm::max_value(op->a->dtype.element_of()))
-                    ->value)) {
-        // The goal is to write floordiv(a,b) in terms of truncdiv, without
-        // using negative operands.
-        //
-        // For any integer c
-        //
-        //   floordiv(a,b) == floordiv(a + b*c - b*c, b)
-        //                 == floordiv(a + b*c, b) - c
-        //
-        // Choosing `c = ceildiv(-a_min, b)`.  This can be rewritten in terms of
-        // truncdiv as follows.
-        //
-        //   c == ceildiv(-a_min,b)
-        //     == floordiv(-a_min + (b-1), b)
-        //     == truncdiv(-a_min + (b-1), b)
-        //
-        // When substituted into `a + b*c`, this results in a positive argument.
-        //
-        //   a + b*c
-        //     == a + b*ceildiv(-a_min,b)
-        //     == a - b*floordiv(a_min,b)
-        //     >= a - b*floordiv(a,b)
-        //     == floormod(a, b)
-        //     >= 0
-        //
-        // Since the argument is positive, this allows floordiv to be written as
-        // followed.
-        //
-        //   floordiv(a,b)
-        //     == floordiv(a + b*c, b) - c
-        //     == truncdiv(a + b*c, b) - c
-        IntImm min(op->a->dtype.element_of(), const_int_bound->min_value);
-        PrimExpr ceildiv = truncdiv((op->b - 1) - min, op->b);
-        PrimExpr offset_numerator =
-            analyzer_->Simplify(op->a + op->b * ceildiv);
-        return truncdiv(offset_numerator, op->b) - ceildiv;
-      }
-      */
-
-      DLOG(INFO) << "LowerFloorDiv: Cannot decide the sign of divident";
+      // NOTE: Avoid `floordiv(a, b) -> truncdiv(a + b*c, b) - c` without
+      // strict overflow proofs; fall back directly to branchless truncdiv/mod.
+      DLOG(INFO) << "LowerFloorDiv: Cannot decide the sign of dividend";
       PrimExpr rdiv = truncdiv(op->a, op->b);
       PrimExpr rmod = truncmod(op->a, op->b);
-      // condition on b >= 0.
-      // truncmod(a, b) < 0 will implies ceildiv,
-      // So we need to correct these cases.
-      if ((dtype == DataType::Int(32) || dtype == DataType::Int(64)) &&
-          support_bitwise_op_) {
-        // equivalent to rdiv + (rmod >= 0 ? 0: -1);
-        return rdiv + (rmod >> make_const(dtype, dtype.bits() - 1));
+      if ((dtype == PrimType::Int(32) || dtype == PrimType::Int(64)) && support_bitwise_op_) {
+        // equivalent to rdiv + (rmod >= 0 ? 0 : -1)
+        return rdiv + (rmod >> prim::MakeConst(dtype, dtype.bits() - 1));
       } else {
-        return tirx::Select(rmod >= 0, rdiv, rdiv - make_const(dtype, 1));
+        return prim::Select(rmod >= 0, rdiv, rdiv - prim::MakeConst(dtype, 1));
       }
-
     } else {
-      if (dtype.is_float()) {
-        // floor(a / b)
-        return VisitExpr_(tvm::floor(op->a / op->b).as<CallNode>());
+      if (IsFloatType(dtype)) {
+        PrimExpr lowered = prim::floor(div(op->a, op->b));
+        return Mutate(lowered, inplace_mode).ValueOrUnchanged(lowered);
       } else {
-        // uncommon case
         DLOG(INFO) << "LowerFloorDiv: Cannot decide the sign of divisor";
-        auto rmod = tirx::Var("rmod", dtype);
-        auto rdiv = tirx::Var("rdiv", dtype);
-        // b >= 0 => (rmod >=0 ? rdiv : rdiv - 1)
-        // b < 0  => (rmod <= 0 ? rdiv : rdiv - 1)
-        PrimExpr let_rdiv = tirx::Let(
-            rdiv, truncdiv(op->a, op->b),
-            tirx::Select((op->b >= 0 && rmod >= 0) || (op->b < 0 && rmod <= 0),
-                         rdiv, rdiv - make_const(dtype, 1)));
-        return Let(rmod, truncmod(op->a, op->b), let_rdiv);
+        PrimVar rmod("rmod", dtype);
+        PrimVar rdiv("rdiv", dtype);
+        PrimExpr let_rdiv =
+            prim::Let(rdiv, truncdiv(op->a, op->b),
+                      prim::Select((op->b >= 0 && rmod >= 0) || (op->b < 0 && rmod <= 0), rdiv,
+                                   rdiv - prim::MakeConst(dtype, 1)));
+        return prim::Let(rmod, truncmod(op->a, op->b), let_rdiv);
       }
     }
   }
 
-  PrimExpr VisitExpr_(const FloorModNode *op) final {
-    PrimExpr ret = IRMutatorWithAnalyzer::VisitExpr_(op);
-    op = ret.as<FloorModNode>();
-    if (op == nullptr)
-      return ret;
-    // Lower floordiv to native truncdiv.
-    int shift;
-    const DataType &dtype = op->dtype;
-    ICHECK(dtype.is_int() || dtype.is_uint());
+  UnchangedOr<PrimExpr> Mutate_(const prim::FloorModObj* op, InplaceMode inplace_mode) final {
+    PrimExpr e = GetRef<PrimExpr>(op);
+    PrimExpr ret =
+        StmtExprMutatorWithConstraintContext::Mutate_(op, inplace_mode).ValueOrUnchanged(e);
+    op = ret.as<prim::FloorModObj>();
+    if (op == nullptr) return ret;
 
-    if (support_bitwise_op_ && is_const_power_of_two_integer(op->b, &shift)) {
-      // lower to masking if possible.
-      int64_t mask =
-          (static_cast<int64_t>(1) << static_cast<int64_t>(shift)) - 1;
-      return op->a & make_const(dtype, mask);
+    int shift = 0;
+    PrimType dtype = op->ty.as_or_throw<PrimType>();
+    ICHECK(dtype.MatchesCode(DLDataTypeCode::kDLInt, DLDataTypeCode::kDLUInt));
+
+    if (support_bitwise_op_ && prim::IsPowerOfTwoInt(op->b, &shift)) {
+      ffi::BigInt mask = (ffi::BigInt(1) << shift) - 1;
+      return op->a & prim::MakeConst(dtype, mask);
     }
 
-    if (analyzer_->CanProveGreaterEqual(op->b, 0)) {
-      // Common pass, positive divisor
-      if (analyzer_->CanProveGreaterEqual(op->a, 0)) {
+    sym::AnalyzerObj* ana = GetSyncedAnalyzer();
+    if (ana->CanProveGreaterEqual(op->b, 0)) {
+      if (ana->CanProveGreaterEqual(op->a, 0)) {
         return truncmod(op->a, op->b);
       }
 
-      // NOTE: Disabled due to integer overflow risk in `a + b * c`.
-      // The transformation `floordiv(a,b) -> truncdiv(a + b*c, b) - c`
-      // may overflow when `a` is near type limit and `c` is large,
-      // producing incorrect results.
-
-      // If the numerator's lower bound is known, express the floormod
-      // in terms of truncmod using only positive operands.
-      /*
-      arith::ConstIntBound const_int_bound = analyzer_->const_int_bound(op->a);
-      if (const_int_bound->min_value < 0 &&
-          const_int_bound->min_value >
-              -(Downcast<IntImm>(tvm::max_value(op->a->dtype.element_of()))
-                    ->value)) {
-        // The goal is to write floormod(a,b) in terms of truncdiv and truncmod,
-        // without using negative operands.
-        //
-        // For any integer c
-        //
-        //   floormod(a, b) == floormod(a + b*c, b)
-        //
-        // Choosing `c = ceildiv(-a_min, b)`.  This can be rewritten in terms of
-        // truncdiv as follows.
-        //
-        //   c == ceildiv(-a_min,b)
-        //     == floordiv(-a_min + (b-1), b)
-        //     == truncdiv(-a_min + (b-1), b)
-        //
-        // When substituted into `a + b*c`, this results in a positive argument.
-        //
-        //   a + b*c
-        //     == a + b*ceildiv(-a_min,b)
-        //     == a - b*floordiv(a_min,b)
-        //     >= a - b*floordiv(a,b)
-        //     == floormod(a, b)
-        //     >= 0
-        //
-        // Since the argument is positive, this allows floordiv to be written as
-        // followed.
-        //
-        //   floormod(a,b)
-        //     == floormod(a + b*c, b)
-        //     == truncmod(a + b*c, b)
-        IntImm min(op->a->dtype.element_of(), const_int_bound->min_value);
-        PrimExpr ceildiv = truncdiv(-min + (op->b - 1), op->b);
-        PrimExpr offset_numerator =
-            analyzer_->Simplify(op->a + op->b * ceildiv);
-        return truncmod(offset_numerator, op->b);
-      }
-      */
-
-      DLOG(INFO) << "LowerFloorMod: Cannot decide the sign of divident";
-      // NOTE:condition on b >= 0.
-      // mod(a, b) < 0 will imply we are doing ceildiv,
-      // So we need to correct these cases.
+      DLOG(INFO) << "LowerFloorMod: Cannot decide the sign of dividend";
       PrimExpr rmod = truncmod(op->a, op->b);
-      if ((dtype == DataType::Int(32) || dtype == DataType::Int(64)) &&
-          support_bitwise_op_) {
-        // (rmod >> shift) & b
-        // -> (rmod >= 0 ? 0: -1) & b
-        // -> rmod >= 0 ? 0 : b
-        return rmod + (op->b & (rmod >> make_const(dtype, dtype.bits() - 1)));
+      if ((dtype == PrimType::Int(32) || dtype == PrimType::Int(64)) && support_bitwise_op_) {
+        return rmod + (op->b & (rmod >> prim::MakeConst(dtype, dtype.bits() - 1)));
       } else {
-        return tirx::Select(rmod >= 0, rmod, rmod + op->b);
+        return prim::Select(rmod >= 0, rmod, rmod + op->b);
       }
-
     } else {
-      if (dtype.is_float()) {
-        // a - floor(a / b) * b
-        return op->a -
-               (VisitExpr_(tvm::floor(op->a / op->b).as<CallNode>()) * op->b);
+      if (IsFloatType(dtype)) {
+        PrimExpr lowered = prim::floor(div(op->a, op->b));
+        return op->a - (Mutate(lowered, inplace_mode).ValueOrUnchanged(lowered) * op->b);
       } else {
-        // uncommon case
-        DLOG(INFO)
-            << "LowerFloorMod: Cannot decide the sign of divsor and divident";
-        auto rmod = tirx::Var("rmod", dtype);
-        // b > 0 && rmod >= 0 -> rmod
-        // b > 0 && rmod < 0  -> rmod + b
-        // b < 0 && rmod < 0 -> rmod
-        // b < 0 && rmod > 0 -> rmod + b
-        return Let(rmod, truncmod(op->a, op->b),
-                   Select((op->b >= 0 && rmod >= 0) || (op->b < 0 && rmod <= 0),
-                          rmod, rmod + op->b));
+        DLOG(INFO) << "LowerFloorMod: Cannot decide the sign of divisor and dividend";
+        PrimVar rmod("rmod", dtype);
+        return prim::Let(rmod, truncmod(op->a, op->b),
+                         prim::Select((op->b >= 0 && rmod >= 0) || (op->b < 0 && rmod <= 0), rmod,
+                                      rmod + op->b));
       }
     }
   }
 
-  PrimExpr VisitExpr_(const MaxNode *op) final {
-    using namespace arith;
+  UnchangedOr<PrimExpr> Mutate_(const prim::MaxObj* op, InplaceMode inplace_mode) final {
     PVar<PrimExpr> x, y;
     PVar<IntImm> c;
-    auto e = GetRef<PrimExpr>(op);
+    PrimExpr e = GetRef<PrimExpr>(op);
     if (max(floordiv(x, y), c).Match(e) && c.Eval()->value >= 0 &&
-        analyzer_->CanProveGreaterEqual(y.Eval(), 0)) {
-      return max(VisitExpr(truncdiv(x, y).Eval()), c.Eval());
+        GetSyncedAnalyzer()->CanProveGreaterEqual(y.Eval(), 0)) {
+      PrimExpr input = truncdiv(x, y).Eval();
+      return max(Mutate(input, inplace_mode).ValueOrUnchanged(input), c.Eval());
     }
-    return IRMutatorWithAnalyzer::VisitExpr_(op);
+    return StmtExprMutatorWithConstraintContext::Mutate_(op, inplace_mode);
   }
 
-  PrimExpr VisitExpr_(const EQNode *op) final {
-    using namespace arith;
+  UnchangedOr<PrimExpr> Mutate_(const prim::EQObj* op, InplaceMode inplace_mode) final {
     PVar<PrimExpr> x, y;
-    auto e = GetRef<PrimExpr>(op);
+    PrimExpr e = GetRef<PrimExpr>(op);
     if ((floormod(x, y) == 0).Match(e)) {
-      return VisitExpr((truncmod(x, y) == 0).Eval());
+      PrimExpr input = (truncmod(x, y) == 0).Eval();
+      return Mutate(input, inplace_mode).ValueOrUnchanged(input);
     }
-    return IRMutatorWithAnalyzer::VisitExpr_(op);
+    return StmtExprMutatorWithConstraintContext::Mutate_(op, inplace_mode);
   }
 
-  PrimExpr VisitExpr_(const NENode *op) final {
-    using namespace arith;
+  UnchangedOr<PrimExpr> Mutate_(const prim::NEObj* op, InplaceMode inplace_mode) final {
     PVar<PrimExpr> x, y;
-    auto e = GetRef<PrimExpr>(op);
+    PrimExpr e = GetRef<PrimExpr>(op);
     if ((floormod(x, y) != 0).Match(e)) {
-      return VisitExpr((truncmod(x, y) != 0).Eval());
+      PrimExpr input = (truncmod(x, y) != 0).Eval();
+      return Mutate(input, inplace_mode).ValueOrUnchanged(input);
     }
-    return IRMutatorWithAnalyzer::VisitExpr_(op);
+    return StmtExprMutatorWithConstraintContext::Mutate_(op, inplace_mode);
   }
 
-private:
-  PrimExpr SwapBroadcastCast(const PrimExpr &e) {
-    // Try to change broadcast(cast(x)) to cast(broadcast(x))
-    // For some targets, LLVM will generate more efficient FMA
-    // instruction with the latter. For example, vmla vs. vmlal
-    // on ARM.
-    if (const BroadcastNode *bcast = e.as<BroadcastNode>()) {
-      if (const CastNode *cast = bcast->value.as<CastNode>()) {
+ private:
+  PrimExpr SwapBroadcastCast(const PrimExpr& e) {
+    // Try to change broadcast(cast(x)) to cast(broadcast(x)).
+    if (const auto* bcast = e.as<prim::BroadcastObj>()) {
+      if (const auto* cast_node = bcast->value.as<prim::CastObj>()) {
         auto should_swap = [&]() {
-          // Maintain behaviour (int8 -> int16, fp16 -> fp32).
-          if (cast->dtype.bits() == cast->value.dtype().bits() * 2) {
+          PrimType cast_ty = cast_node->ty.as_or_throw<PrimType>();
+          PrimType value_ty = cast_node->value.ty();
+          if (cast_ty.bits() == value_ty.bits() * 2) {
             return true;
           }
-          // Check both operands are integer-like.
-          if (!cast->dtype.is_uint() && !cast->dtype.is_int()) {
+          if (!IsIntType(cast_ty) && !IsUIntType(cast_ty)) {
             return false;
           }
-          if (!cast->value.dtype().is_uint() && !cast->value.dtype().is_int()) {
+          if (!IsIntType(value_ty) && !IsUIntType(value_ty)) {
             return false;
           }
-          // If both are integer-like, swap if we have a widening cast.
-          return cast->dtype.bits() > cast->value.dtype().bits();
+          return cast_ty.bits() > value_ty.bits();
         };
 
         if (should_swap()) {
-          PrimExpr new_bcast = Broadcast(cast->value, bcast->lanes);
-          return Cast(bcast->dtype, new_bcast);
+          PrimExpr new_bcast = prim::Broadcast(cast_node->value, bcast->lanes);
+          return prim::Cast(bcast->ty.as_or_throw<PrimType>(), new_bcast);
         }
       }
     }
     return e;
   }
 
-  PrimExpr MakeFMA(const PrimExpr &a, const PrimExpr &b, const PrimExpr &c,
-                   const AddNode *op) {
-    // emit fma instruction: a * b + c
+  UnchangedOr<PrimExpr> MakeFMA(const PrimExpr& a, const PrimExpr& b, const PrimExpr& c,
+                                const prim::AddObj* op, InplaceMode inplace_mode) {
+    // Emit FMA instruction: a * b + c
     PrimExpr lhs = SwapBroadcastCast(a);
     PrimExpr rhs = SwapBroadcastCast(b);
+    PrimType op_ty = op->ty.as_or_throw<PrimType>();
 
-    if (fma_ != nullptr && op->dtype.is_float()) {
-      PrimExpr r = fma_(Call(op->dtype, builtin::fma(), {lhs, rhs, c}));
-      if (r.defined())
-        return this->VisitExpr(r);
-    } else {
-      if (!lhs.same_as(a) || !rhs.same_as(b)) {
-        PrimExpr mul = this->VisitExpr(Mul(lhs, rhs));
-        return Add(mul, this->VisitExpr(c));
+    if (fma_ != nullptr && op_ty.MatchesCode(DLDataTypeCode::kDLFloat)) {
+      PrimExpr fma_call =
+          Call(op_ty, prim::fma_op(), {lhs, rhs, c}).as_or_throw<PrimExpr>();
+      PrimExpr r = fma_(fma_call, target_);
+      if (r.defined()) {
+        return this->Mutate(r, InplaceMode::kDisallow).ValueOrUnchanged(r);
       }
+    } else if (!lhs.same_as(a) || !rhs.same_as(b)) {
+      PrimExpr mul_expr = prim::Mul(lhs, rhs);
+      PrimExpr mul = this->Mutate(mul_expr, InplaceMode::kDisallow).ValueOrUnchanged(mul_expr);
+      PrimExpr c_mut = this->Mutate(c, InplaceMode::kDisallow).ValueOrUnchanged(c);
+      return prim::Add(mul, c_mut);
     }
-    return IRMutatorWithAnalyzer::VisitExpr_(op);
+    return StmtExprMutatorWithConstraintContext::Mutate_(op, inplace_mode);
   }
 
-  // attribute maps, shared only when FLegalize == FLowerIntrinsic
   std::vector<OpAttrMap<FLowerGeneral>> attr_maps_;
+  Target target_;
   FLowerGeneral fma_{nullptr};
   bool support_bitwise_op_{true};
 };
 
-Stmt LowerIntrinStmt(Stmt stmt, const std::string &target) {
-  arith::Analyzer analyzer;
-  return IntrinInjecter(&analyzer, target)(std::move(stmt));
+}  // namespace
+
+Stmt LowerIntrinStmt(Stmt stmt, const Target& target, bool enable_fast_math = false) {
+  return ffi::make_object<IntrinInjecter>(sym::ConstraintContext(), target, enable_fast_math)
+      ->Mutate(stmt, InplaceMode::kAllow)
+      .ValueOrUnchanged(stmt);
+}
+
+Stmt LowerIntrinStmt(Stmt stmt, const std::string& target) {
+  bool enable_fast_math =
+      tvm::transform::PassContext::Current()->GetConfig<bool>("tl.enable_fast_math").value_or(false) ||
+      tvm::transform::PassContext::Current()->GetConfig<bool>("tirx.enable_fast_math").value_or(false);
+  return LowerIntrinStmt(std::move(stmt), Target(ffi::String(target)), enable_fast_math);
 }
 
 namespace transform {
 
-tirx::transform::Pass LowerIntrin() {
+tvm::transform::Pass LowerIntrin() {
   using namespace tirx::transform;
-  auto pass_func = [](PrimFunc f, IRModule m, PassContext ctx) {
-    auto *n = f.CopyOnWrite();
-    auto target = f->GetAttr<Target>(tvm::attr::kTarget);
-    ICHECK(target.defined()) << "LowerIntrin: Require the target attribute";
-    arith::Analyzer analyzer;
-    auto mtriple = target.value()->GetAttr<String>("mtriple", "");
-    n->body = IntrinInjecter(&analyzer, target.value()->kind->name,
-                             mtriple.value())(std::move(n->body));
+  auto pass_func = [](tirx::Function f, IRModule m, PassContext ctx) {
+    (void)m;
+    auto target = f->GetAttr(tvm::attr::kTarget);
+    ICHECK(target.has_value()) << "LowerIntrin: Require the target attribute";
+    bool enable_fast_math = ctx->GetConfig<bool>("tl.enable_fast_math").value_or(false) ||
+                            ctx->GetConfig<bool>("tirx.enable_fast_math").value_or(false);
+    auto mutator = ffi::make_object<IntrinInjecter>(sym::ConstraintContext(), target.value(),
+                                                    enable_fast_math);
+    auto body_res = mutator->Mutate(
+        f->body, f.unique() ? InplaceMode::kAllow : InplaceMode::kDisallow);
+    if (!body_res.UnchangedOrSameAs(f->body)) {
+      f.CopyOnWrite()->body = std::move(body_res).ValueUnchecked();
+    }
     return f;
   };
-  return CreatePrimFuncPass(pass_func, 0, "tl.LowerIntrin", {});
+  return CreateFunctionPass(pass_func, 0, "tl.LowerIntrin");
 }
 
 TVM_FFI_STATIC_INIT_BLOCK() {
@@ -415,7 +333,6 @@ TVM_FFI_STATIC_INIT_BLOCK() {
   refl::GlobalDef().def("tl.transform.LowerIntrin", LowerIntrin);
 }
 
-} // namespace transform
-
-} // namespace tl
-} // namespace tvm
+}  // namespace transform
+}  // namespace tl
+}  // namespace tvm

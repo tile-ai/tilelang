@@ -1,15 +1,23 @@
 """Annotation helpers exposed on the TileLang language surface."""
 
-from collections.abc import Callable
+from __future__ import annotations
 
+from collections.abc import Callable
+from typing import Any
+
+import tvm_ffi
+from tvm_tirx import ir, tirx
+from tvm_tirx.ir import FloatImm, IntImm
+from tvm_tirx.script.ir_builder import IRBuilder, frame as ib_frame, tirx as T_ib
+
+from tilelang.language.dtypes import get_storage_dtype
 from tilelang.layout import Fragment, Layout, PartialFragment
 from tilelang.utils.language import is_fragment, is_reducer
-from tvm.tirx import FloatImm, IntImm, tvm_tuple
-from tvm.tirx.script.parser import attr
-from tvm.tirx.script.builder.ir import sblock_attr
+from .tir.op import tvm_tuple
 
 __all__ = [
     "WSID",
+    "annotate_region",
     "use_swizzle",
     "annotate_layout",
     "annotate_safe_value",
@@ -28,6 +36,40 @@ __all__ = [
 WSID = "tl.ws_op_id"
 
 
+def _find_enclosing_kernel_root() -> ib_frame.RegionFrame | None:
+    """Return the innermost open ``tl.kernel_root`` RegionFrame, or None."""
+    if not IRBuilder.is_in_scope():
+        return None
+    ib = IRBuilder.current()
+    for f in reversed(ib.frames):
+        if isinstance(f, ib_frame.RegionFrame) and f.op.name == "tl.kernel_root":
+            return f
+    return None
+
+
+def annotate_region(attrs: dict[str, Any]):
+    """Attach annotations to the innermost ``tl.kernel_root`` region.
+
+    Uses ``tl.RegionAttr`` if registered by C++, and otherwise accumulates the
+    annotations onto the active TileLang :class:`Builder` so they are merged
+    into the enclosing ``tl.kernel_root`` ``RegionStmt`` (or a host root
+    region if called outside ``T.Kernel``) when ``Builder.get()`` finalizes
+    the function.
+    """
+    region_attr_fn = tvm_ffi.get_global_func("tl.RegionAttr", allow_missing=True)
+    if region_attr_fn is not None:
+        return region_attr_fn(attrs)
+
+    from tilelang.language.eager.builder import Builder
+    from tilelang.jit.exceptions import JITNoBuilderError
+
+    builder = Builder.current()
+    if builder is None:
+        raise JITNoBuilderError("Region annotations require @T.prim_func or @tilelang.jit context.")
+    builder.add_region_attrs(_find_enclosing_kernel_root(), attrs)
+    return None
+
+
 def use_swizzle(panel_size: int, order: str = "row", enable: bool = True):
     """Annotate a kernel to use a specific threadblock swizzle pattern."""
     if order == "row":
@@ -40,7 +82,7 @@ def use_swizzle(panel_size: int, order: str = "row", enable: bool = True):
         raise ValueError(f"Unsupported swizzle order: {order}")
     if not enable:
         return None
-    return attr(None, "threadblock_swizzle_pattern", tvm_tuple(device_func, panel_size))
+    return annotate_region({"threadblock_swizzle_pattern": tvm_tuple(device_func, panel_size)})
 
 
 def _normalize_layout_map(layout_map: dict):
@@ -67,25 +109,32 @@ def _normalize_layout_map(layout_map: dict):
 
 
 def annotate_layout(layout_map: dict):
-    """Annotate the layout of the buffer."""
-    return sblock_attr({"layout_map": {buffer.data: layout for buffer, layout in _normalize_layout_map(layout_map).items()}})
+    """Annotate the layout of tensor variables."""
+    return annotate_region({"layout_map": _normalize_layout_map(layout_map)})
 
 
 def annotate_safe_value(safe_value_map: dict):
-    """Annotate the safe value of the buffer."""
+    """Annotate the safe value of tensor variables."""
     _safe_value_map = {}
     for buffer, safe_value in safe_value_map.items():
-        _safe_value_map[buffer.data] = safe_value
-    return sblock_attr({"safe_value_map": _safe_value_map})
+        if isinstance(safe_value, (bool, int, float)):
+            if tirx.is_tensor_var(buffer) or hasattr(buffer, "dtype"):
+                safe_value = ir.const(safe_value, get_storage_dtype(buffer.dtype))
+            else:
+                safe_value = ir.const(safe_value)
+        _safe_value_map[buffer] = safe_value
+    return annotate_region({"safe_value_map": _safe_value_map})
 
 
 def annotate_l2_hit_ratio(l2_hit_ratio_map: dict):
-    """Annotate the L2 hit ratio of the buffer."""
+    """Annotate the L2 hit ratio of global tensor variables."""
     _l2_hit_ratio_map = {}
     for buffer, hit_ratio in l2_hit_ratio_map.items():
-        assert buffer.scope() == "global", "persistent L2 can only be applied to global buffers"
-        _l2_hit_ratio_map[buffer.data] = FloatImm("float32", float(hit_ratio))
-    return sblock_attr({"l2_hit_ratio_map": _l2_hit_ratio_map})
+        assert tirx.is_tensor_var(buffer) and str(buffer.scope()) == "global", (
+            "persistent L2 can only be applied to global buffers"
+        )
+        _l2_hit_ratio_map[buffer] = FloatImm("float32", float(hit_ratio))
+    return annotate_region({"l2_hit_ratio_map": _l2_hit_ratio_map})
 
 
 def annotate_min_blocks_per_sm(n: int):
@@ -93,7 +142,7 @@ def annotate_min_blocks_per_sm(n: int):
 
     When set, this value is passed as the second argument of
     ``__launch_bounds__(maxThreadsPerBlock, minBlocksPerMultiprocessor)`` in
-    the generated CUDA kernel.  A larger value hints the compiler to limit
+    the generated CUDA kernel. A larger value hints the compiler to limit
     register usage so that more blocks can reside on each SM simultaneously,
     which can improve occupancy at the cost of potentially more register
     spilling.
@@ -103,11 +152,11 @@ def annotate_min_blocks_per_sm(n: int):
     >>> @T.prim_func
     ... def my_kernel(...):
     ...     with T.Kernel(...):
-                T.annotate_min_blocks_per_sm(2)
+    ...         T.annotate_min_blocks_per_sm(2)
     ...         ...
     """
     assert isinstance(n, int) and n > 0, "n must be a positive integer"
-    return attr(None, "tl.min_blocks_per_sm", n)
+    return annotate_region({"tl.min_blocks_per_sm": IntImm("int32", n)})
 
 
 def annotate_host_mapped_buffers(*buffers):
@@ -134,7 +183,6 @@ def annotate_host_mapped_buffers(*buffers):
     The contract applies to the whole function, even when this declaration is
     inside a kernel block. Repeated declarations are merged.
     """
-    from tvm.tirx import Buffer
     from tilelang.language.eager.builder import Builder
     from tilelang.jit.exceptions import JITNoBuilderError
 
@@ -144,18 +192,18 @@ def annotate_host_mapped_buffers(*buffers):
     if builder.eager_jit == "phase1":
         return
     for buf in buffers:
-        if not isinstance(buf, Buffer):
-            raise TypeError(f"annotate_host_mapped_buffers expects Buffer arguments, got {type(buf)}")
-        if buf.scope() != "global":
+        if not tirx.is_tensor_var(buf):
+            raise TypeError(f"annotate_host_mapped_buffers expects tensor arguments, got {type(buf)}")
+        if str(buf.scope()) != "global":
             raise ValueError("Host-mapped parameters must be global buffers")
         builder.host_mapped_buffers.append(buf)
 
 
 def annotate_restrict_buffers(*buffers):
-    """Mark the given buffer parameters as non-restrict.
+    """Mark the given tensor parameters as non-restrict.
 
     This annotation tells codegen to omit the `__restrict__` qualifier for the
-    specified kernel buffer parameters. Use this when two (or more) buffers may
+    specified kernel tensor parameters. Use this when two (or more) buffers may
     alias, for example overlapping slices from the same base tensor.
 
     Example
@@ -169,29 +217,27 @@ def annotate_restrict_buffers(*buffers):
     """
     if not buffers:
         return None
-    data_vars = []
+    tensor_vars = []
     for buf in buffers:
-        try:
-            data_vars.append(buf.data)
-        except Exception as e:
-            raise TypeError(f"annotate_restrict_buffers expects Buffer arguments, got {type(buf)}") from e
-    # Also return as block attribute (root block exists by default) for readability/tools.
-    return sblock_attr({"tl.non_restrict_params": data_vars})
+        if not tirx.is_tensor_var(buf):
+            raise TypeError(f"annotate_restrict_buffers expects tensor arguments, got {type(buf)}")
+        tensor_vars.append(buf)
+    return annotate_region({"tl.non_restrict_params": tensor_vars})
 
 
 def annotate_ws_pipeline_depth(depth_map: dict):
     """Declare the depth of the pipelines the automatic scheduler hosts at
-    the ENCLOSING scope for the given buffers, asserting each recurrence
+    the ENCLOSING scope for the given tensors, asserting each recurrence
     resets per version — otherwise the depth derives from the loop's
     ``num_stages``, and accumulators pin single-buffered.
 
-    ``depth_map`` maps each buffer to its pipeline depth at this scope.
+    ``depth_map`` maps each tensor variable to its pipeline depth at this scope.
     """
     _map = {}
     for buffer, depth in depth_map.items():
         assert isinstance(depth, int) and depth >= 1, f"pipeline depth must be a positive int, got {depth!r}"
-        _map[buffer.data] = IntImm("int32", depth)
-    return attr(_map, "tl.ws_pipeline_depth", 0)
+        _map[buffer] = IntImm("int32", depth)
+    return T_ib.region("tl.pipeline_exec_scope", [], attrs={"tl.ws_pipeline_depth": _map})
 
 
 def annotate_ws_schedule(schedule):
@@ -207,18 +253,18 @@ def annotate_ws_schedule(schedule):
     from tilelang.language.warp_specialize import WSSchedule
 
     assert isinstance(schedule, WSSchedule), f"annotate_ws_schedule expects a T.WSSchedule object, got {type(schedule)}"
-    return sblock_attr({"tl.ws_schedule": schedule})
+    return annotate_region({"tl.ws_schedule": schedule})
 
 
 def ws_op(op_id: str):
     """Manually annotate the enclosed statement(s) with a stable
     warp-specialization op or scope id.
 
-    Wraps the body in an ``AttrStmt`` with key :data:`WSID`. This is the
-    annotation of last resort, for statement forms that cannot carry
-    ``annotations=`` themselves. The enclosed statements — a scalar Bind,
-    or several statements such as an inlined scheduler method — become
-    ONE opaque op:
+    Wraps the body in a ``tl.warp_specialize`` ``RegionStmt`` carrying
+    :data:`WSID`. This is the annotation of last resort, for statement forms
+    that cannot carry ``annotations=`` themselves. The enclosed statements — a
+    scalar Bind, or several statements such as an inlined scheduler method —
+    become ONE opaque op:
 
     >>> with T.ws_op("rescale_vote"):
     ...     should_rescale = T.any_sync(scale_shared[tid] < 1.0)
@@ -236,4 +282,4 @@ def ws_op(op_id: str):
     instead.
     """
     assert isinstance(op_id, str) and op_id, "ws_op id must be a non-empty string"
-    return attr(None, WSID, op_id)
+    return T_ib.region("tl.warp_specialize", [], attrs={WSID: op_id})

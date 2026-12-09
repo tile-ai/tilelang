@@ -2,7 +2,7 @@
 
 from __future__ import annotations
 
-from tvm import tirx
+from tvm_tirx import ir
 
 from tilelang.language.kernel import KernelLaunchFrame, kernel_launch_factory, launch_kernel
 
@@ -11,7 +11,7 @@ __all__ = ["Kernel"]
 
 @kernel_launch_factory
 def Kernel(
-    *blocks: int | tirx.PrimExpr,
+    *blocks: int | ir.Expr,
     threads: int | list[int] | tuple[int, ...] | None = None,
     prelude: str | None = None,
 ) -> KernelLaunchFrame:

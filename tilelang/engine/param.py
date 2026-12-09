@@ -4,9 +4,31 @@ from __future__ import annotations
 
 from dataclasses import dataclass
 import torch
-from tilelang import tvm as tvm
-from tvm.tirx import Buffer, IntImm, Var, PrimExpr
+import tvm_ffi
+import tvm_tirx as tvm
+from tvm_tirx import ir, tirx
+from tvm_tirx.ir import Expr, IntImm, PrimType, PtrType, Var
 import tilelang.language as T
+
+
+def _extract_dim(dim) -> int | Var | Expr:
+    if isinstance(dim, IntImm):
+        return int(dim.value)
+    if isinstance(dim, int):
+        return dim
+    if isinstance(dim, (Var, Expr)):
+        return dim
+    raise ValueError(f"Unsupported dimension type: {type(dim)} {dim}")
+
+
+def _extract_strides(tensor_var: Var) -> list[int | Var | Expr] | None:
+    ty = getattr(tensor_var, "ty", None)
+    layout = getattr(ty, "layout", None) if ty is not None else None
+    if layout is None:
+        return None
+    if isinstance(layout, tirx.TileLayout) and len(layout.shard) == len(tensor_var.shape):
+        return [_extract_dim(it.stride) for it in layout.shard]
+    return None
 
 
 @dataclass
@@ -16,55 +38,55 @@ class KernelParam:
     Used to describe tensor or scalar parameters in TVM/PyTorch interop.
     """
 
-    # Use tvm.DataType (buffer.dtype) directly instead of torch.dtype to support more data types
-    # tvm.DataType can represent a much wider range of types than PyTorch's dtype system,
-    # including specialized types like float8_e4m3, float8_e5m2, custom quantized types, etc.
-    # This avoids information loss when converting from TVM buffer types
-    dtype: tvm.DataType  # Data type from buffer.dtype (supports all TVM types)
-    shape: list[int | Var]  # List of dimensions, can be integers or TVM variables
+    # Use tvm_ffi.dtype directly instead of torch.dtype to support more data types
+    # such as float8_e4m3, float8_e5m2, float4_e2m1fn, etc.
+    dtype: tvm_ffi.dtype  # Data type (supports all TVM/DLPack types)
+    shape: list[int | Var | Expr]  # List of dimensions, can be integers or TVM expressions
+    strides: list[int | Var | Expr] | None = None
+    dtype_tag: str | None = None  # Scheme A logical dtype tag (e.g., "tfloat32", "float4_e2m1_unpacked")
 
     @classmethod
-    def from_buffer(cls, buffer: Buffer):
+    def from_tensor_var(cls, tensor_var: Var, *, dtype_tag: str | None = None):
         """
-        Creates a KernelParam instance from a TVM Buffer object.
+        Creates a KernelParam instance from a TIRx TensorVar (Var with TensorType).
 
         Args:
-            buffer: TVM Buffer object containing dtype and shape information
+            tensor_var: TIRx Var with TensorType containing dtype, shape, and optional layout.
+            dtype_tag: Optional Scheme A logical dtype tag from ``tl.dtype_tags``.
 
         Returns:
-            KernelParam instance with dtype directly from buffer and shape
-
-        Raises:
-            ValueError: If dimension type is not supported (not IntImm or Var)
+            KernelParam instance with dtype, shape, optional strides, and optional dtype_tag.
         """
-        # Use buffer.dtype directly (tvm.DataType) to preserve all type information
-        # buffer.dtype is already a tvm.DataType object, no conversion needed
-        dtype = buffer.dtype
-        shape = []
-        for s in buffer.shape:
-            if isinstance(s, IntImm):
-                shape.append(s.value)
-            elif isinstance(s, (Var, PrimExpr)):
-                shape.append(s)
-            else:
-                raise ValueError(f"Unsupported dimension type: {type(s)} {s}")
-        return cls(dtype, shape)
+        dtype = tensor_var.dtype
+        shape = [_extract_dim(s) for s in tensor_var.shape]
+        strides = _extract_strides(tensor_var)
+        return cls(dtype, shape, strides=strides, dtype_tag=dtype_tag)
+
+    @classmethod
+    def from_buffer(cls, tensor_var: Var, *, dtype_tag: str | None = None):
+        """Alias for :meth:`from_tensor_var` for backwards compatibility."""
+        return cls.from_tensor_var(tensor_var, dtype_tag=dtype_tag)
 
     @classmethod
     def from_var(cls, var: Var):
         """
-        Creates a KernelParam instance from a TVM Variable object.
-        Used for scalar parameters.
+        Creates a KernelParam instance from a TVM scalar/pointer Variable object.
 
         Args:
-            var: TVM Variable object containing dtype information
+            var: TIRx Var object containing type information
 
         Returns:
             KernelParam instance representing a scalar (empty shape)
         """
-        # Use var.dtype directly (tvm.DataType) to preserve all type information
-        # var.dtype is already a tvm.DataType object, no conversion needed
-        dtype = var.dtype
+        if tirx.is_tensor_var(var):
+            return cls.from_tensor_var(var)
+        ty = var.ty
+        if isinstance(ty, PrimType):
+            dtype = ty.dtype
+        elif isinstance(ty, PtrType):
+            dtype = tvm_ffi.dtype("handle")
+        else:
+            dtype = tvm_ffi.dtype("handle")
         return cls(dtype, [])
 
     def is_scalar(self) -> bool:
@@ -107,6 +129,8 @@ class KernelParam:
         Returns:
             bool: True if parameter is a float4 type, False otherwise
         """
+        if self.dtype_tag == "float4_e2m1_unpacked":
+            return True
         dtype_str = str(self.dtype)
         if dtype_str.startswith("torch."):
             dtype_str = dtype_str[6:]
@@ -161,7 +185,7 @@ class CompiledArtifact:
     device_mod: tvm.IRModule  # Device-side TVM IR module containing the actual kernel code
     params: list[KernelParam]  # List of parameters (tensors/scalars) used by the kernel
     kernel_source: str  # Raw source code of the generated kernel
-    rt_mod: tvm.runtime.Module | None = None  # Runtime module for execution, may be lazily initialized
+    rt_mod: tvm_ffi.Module | None = None  # Runtime module for execution, may be lazily initialized
     target: tvm.target.Target | None = None  # Normalized device target used for lowering
     target_host: tvm.target.Target | None = None  # Normalized host target used for host codegen/export
 
@@ -169,20 +193,31 @@ class CompiledArtifact:
 def dump_kernel_params(params: list[KernelParam]) -> str:
     """Serialize kernel parameters to JSON text.
 
-    Uses TVM's JSON reflection (``tvm.ir.save_json``) so symbolic shape
+    Uses TVM's JSON reflection (``tvm_tirx.ir.save_json``) so symbolic shape
     expressions round-trip, including shared ``Var`` identity across params.
     The result contains only IR node data and can be loaded without executing
     any code, unlike a pickle.
     """
-    records = [{"dtype": str(param.dtype), "shape": list(param.shape)} for param in params]
-    return tvm.ir.save_json(tvm.runtime.convert(records))
+    records = []
+    for param in params:
+        record = {"dtype": str(param.dtype), "shape": list(param.shape)}
+        if param.strides is not None:
+            record["strides"] = list(param.strides)
+        if param.dtype_tag is not None:
+            record["dtype_tag"] = param.dtype_tag
+        records.append(record)
+    return ir.save_json(tvm_ffi.convert(records))
 
 
 def load_kernel_params(text: str) -> list[KernelParam]:
     """Reconstruct kernel parameters written by :func:`dump_kernel_params`."""
     params = []
-    for record in tvm.ir.load_json(text):
-        dtype = tvm.DataType(str(record["dtype"]))
-        shape = [dim if isinstance(dim, PrimExpr) else int(dim) for dim in record["shape"]]
-        params.append(KernelParam(dtype, shape))
+    for record in ir.load_json(text):
+        dtype = tvm_ffi.dtype(str(record["dtype"]))
+        shape = [dim if isinstance(dim, Expr) else int(dim) for dim in record["shape"]]
+        strides = None
+        if "strides" in record and record["strides"] is not None:
+            strides = [dim if isinstance(dim, Expr) else int(dim) for dim in record["strides"]]
+        dtype_tag = str(record["dtype_tag"]) if "dtype_tag" in record and record["dtype_tag"] is not None else None
+        params.append(KernelParam(dtype, shape, strides=strides, dtype_tag=dtype_tag))
     return params

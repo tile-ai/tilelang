@@ -1,7 +1,7 @@
 import tilelang
 import tilelang.language as T
 import tilelang.testing
-from tvm import IRModule
+from tilelang import tvm
 
 
 def test_annotate_readonly_bare_data_var():
@@ -29,20 +29,20 @@ def test_annotate_readonly_bare_data_var():
         Out[0] = A[0]
 
     # Test bare data var write via call_extern
-    mod = IRModule.from_expr(bare_data_var_write)
+    mod = tvm.IRModule.from_expr(bare_data_var_write)
     mod_annotated = tilelang.transform.AnnotateReadOnlyParams()(mod)
     readonly_indices = mod_annotated["bare_data_var_write"].attrs.get("tl.readonly_param_indices")
     # Only A (param 0) should be readonly; Out (param 1) is written via bare data var
     assert list(readonly_indices) == [0], f"Expected [0], got {list(readonly_indices)}"
 
     # Test address_of write (control case, should work the same)
-    mod = IRModule.from_expr(address_of_write)
+    mod = tvm.IRModule.from_expr(address_of_write)
     mod_annotated = tilelang.transform.AnnotateReadOnlyParams()(mod)
     readonly_indices = mod_annotated["address_of_write"].attrs.get("tl.readonly_param_indices")
     assert list(readonly_indices) == [0], f"Expected [0], got {list(readonly_indices)}"
 
     # Test pure intrinsic with bare data var does NOT mark A as written
-    mod = IRModule.from_expr(pure_intrinsic_with_bare_data)
+    mod = tvm.IRModule.from_expr(pure_intrinsic_with_bare_data)
     mod_annotated = tilelang.transform.AnnotateReadOnlyParams()(mod)
     readonly_indices = mod_annotated["pure_intrinsic_with_bare_data"].attrs.get("tl.readonly_param_indices")
     # A should remain readonly; pure intrinsics don't write even if they receive bare data vars

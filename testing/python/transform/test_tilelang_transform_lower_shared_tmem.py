@@ -79,7 +79,7 @@ def test_dealloc_before_thread_return_keeps_auto_dealloc():
 
             if tx < 32:
                 T.deallocate_tmem(C_tmem)
-                T.thread_return()
+                T.evaluate(T.call_intrin("void", "tirx.gpu_thread_return"))
 
     mod = _apply(func)
     body = mod["main"].body
@@ -90,6 +90,9 @@ def test_dealloc_before_thread_return_keeps_auto_dealloc():
     assert [call.args[1].value for call in dealloc_calls] == [128, 128]
 
 
+@pytest.mark.skip(
+    reason="Obsolete on tvm-tirx: tirx.Buffer with untyped data Var is structurally unrepresentable (TensorVar enforces TensorType)"
+)
 @tilelang.testing.requires_cuda
 @tilelang.testing.requires_cuda_compute_version(10)
 @tilelang.testing.requires_cuda_compute_version_lt(11)

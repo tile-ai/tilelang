@@ -8,10 +8,12 @@ backend toolchains.
 import re
 
 import pytest
+import tvm_ffi
 
 import tilelang.testing
 from tilelang import tvm
 
+ir = tvm.ir
 tirx = tvm.tirx
 
 CODEGENS = [
@@ -53,17 +55,20 @@ SECOND_HELPER = "int call_helper(int x) { return my_helper(x); }"
 
 
 def _generate_source(codegen, target, imports):
-    build = tvm.get_global_func(f"target.build.tilelang_{codegen}", allow_missing=True)
+    build = tvm_ffi.get_global_func(f"target.build.tilelang_{codegen}", allow_missing=True)
     if build is None:
         pytest.skip(f"{codegen} codegen is not built")
     target = tvm.target.Target(target)
-    body = tirx.Evaluate(tirx.call_extern("int32", "call_helper", 1))
+    body = ir.SeqStmt([ir.Evaluate(tirx.call_extern("call_helper", 1, ty="int32"))])
     for source in reversed(imports):
-        body = tirx.AttrStmt(tirx.IntImm("int32", 0), "pragma_import_c", source, body)
-    func = tirx.PrimFunc([], body).with_attr("global_symbol", "import_kernel")
+        body = ir.SeqStmt(
+            [ir.RegionStmt(ir.Op.get("tl.code_block"), [], [], ir.DictAttrs({"pragma_import_c": source}), body, [])]
+        )
+    attrs = {"global_symbol": "import_kernel"}
     if target.kind.name != "c":
-        func = func.with_attr("calling_conv", tvm.ir.CallingConv.DEVICE_KERNEL_LAUNCH)
-        func = func.with_attr("tirx.kernel_launch_params", [])
+        attrs["calling_conv"] = int(ir.CallingConv.DEVICE_KERNEL_LAUNCH)
+        attrs["tirx.kernel_launch_params"] = []
+    func = tirx.Function([], body, None, ir.DictAttrs(attrs))
     return build(tvm.IRModule.from_expr(func), target).inspect_source()
 
 
@@ -96,8 +101,8 @@ def test_empty_raw_import(codegen, target, qualifier):
 
 
 def test_raw_import_requires_string():
-    with pytest.raises(tvm.error.InternalError, match="pragma_import_c expects a string-valued source"):
-        _generate_source("c_host", "c", [tirx.IntImm("int32", 1)])
+    with pytest.raises((TypeError, RuntimeError), match=r"Cannot convert.*to `str`|pragma_import_c expects a string-valued source"):
+        _generate_source("c_host", "c", [ir.IntImm("int32", 1)])
 
 
 if __name__ == "__main__":

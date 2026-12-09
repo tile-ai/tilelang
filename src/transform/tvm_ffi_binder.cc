@@ -3,31 +3,37 @@
  * \brief Helper utility to match and bind packed function arguments.
  */
 #include "tvm_ffi_binder.h"
-#include "support/check.h"
-#include <tvm/ir/cast.h>
-#include <tvm/runtime/logging.h>
 
+#include <tvm/ffi/extra/structural_equal.h>
+#include <tvm/ffi/extra/structural_visit.h>
+#include <tvm/ir/expr.h>
+#include <tvm/ir/prim/expr.h>
+#include <tvm/ir/prim/op.h>
+#include <tvm/ir/stmt.h>
 #include <tvm/runtime/device_api.h>
-#include <tvm/tirx/analysis.h>
-#include <tvm/tirx/builtin.h>
-#include <tvm/tirx/expr.h>
-#include <tvm/tirx/op.h>
+#include <tvm/runtime/logging.h>
+#include <tvm/tirx/op/abi.h>
+#include <tvm/tirx/op/memory.h>
+#include <tvm/tirx/type.h>
 
 #include <sstream>
+#include <string>
+#include <unordered_map>
 #include <unordered_set>
+#include <utility>
+#include <vector>
 
-#include "tir/transforms/ir_utils.h"
-#include "tvm/arith/int_solver.h"
-#include <tvm/tirx/stmt.h>
-#include <tvm/tirx/stmt_functor.h>
+#include "support/check.h"
+#include "support/tirx_compat.h"
 
 namespace tvm {
 namespace tl {
 
 using namespace tirx;
-using namespace ffi;
 
-std::string ConstraintMessage(const std::string &arg_name) {
+namespace {
+
+std::string ConstraintMessage(const std::string& arg_name) {
   std::string kernel = arg_name;
   std::string buf_and_field = arg_name;
   size_t dot_pos = arg_name.find('.');
@@ -53,146 +59,210 @@ std::string ConstraintMessage(const std::string &arg_name) {
   return os.str();
 }
 
-void BinderAddAssert(arith::Analyzer *ana, PrimExpr cond,
-                     const std::string &arg_name, std::vector<Stmt> *asserts,
-                     PrimExpr nullable_guard = PrimExpr()) {
+void SplitArgName(const std::string& arg_name, std::string* kernel_nm, std::string* buf_nm) {
+  *kernel_nm = arg_name;
+  *buf_nm = arg_name;
+  size_t dot_pos = arg_name.find('.');
+  if (dot_pos != std::string::npos) {
+    *kernel_nm = arg_name.substr(0, dot_pos);
+    *buf_nm = arg_name.substr(dot_pos + 1);
+  }
+}
+
+void BinderAddAssert(sym::AnalyzerObj* ana, PrimExpr cond, const std::string& arg_name,
+                     std::vector<Stmt>* asserts,
+                     const ffi::Optional<PrimExpr>& nullable_guard = std::nullopt) {
   PrimExpr scond = ana->Simplify(cond);
-  if (is_zero(scond)) {
-    LOG(FATAL) << "Bind have an unmet assertion: " << cond << ", "
-               << " on argument " << arg_name;
+  if (prim::IsZero(scond)) {
+    LOG(FATAL) << "Bind has an unmet assertion: " << cond << " on argument " << arg_name;
   }
 
-  if (!is_one(scond)) {
+  if (!prim::IsOne(scond)) {
     PrimExpr assert_cond = scond;
-    if (nullable_guard.defined()) {
-      assert_cond = ana->Simplify(Or(nullable_guard, scond));
+    if (nullable_guard.has_value()) {
+      assert_cond = ana->Simplify(nullable_guard.value() || scond);
     }
-    if (!is_one(assert_cond)) {
+    if (!prim::IsOne(assert_cond)) {
       asserts->emplace_back(AssertStmt(
           assert_cond, StringImm("RuntimeError"),
-          Array<StringImm>({StringImm(ConstraintMessage(arg_name))})));
+          ffi::Array<StringImm>({StringImm(ConstraintMessage(arg_name))})));
     }
   }
 }
 
-std::vector<Var>
-TVMFFIABIBuilder::GetUndefVars(const std::vector<PrimExpr> &args) {
-  std::unordered_set<const VarNode *> visit;
+PrimExpr DLTensorGetPrim(PrimType ty, const Var& handle, tirx::TVMStructFieldKind kind) {
+  return Call(ty, tirx::abi_field_get_op(),
+              {handle, IntImm::Int32(0), IntImm::Int32(static_cast<int>(kind))})
+      .as_or_throw<PrimExpr>();
+}
+
+PrimExpr IsNullPtr(const Expr& ptr) {
+  return Call(PrimType::Bool(), tirx::isnullptr_op(), {ptr}).as_or_throw<PrimExpr>();
+}
+
+Expr MakeNullPtr(const Type& ptr_ty) {
+  return tirx::reinterpret(ptr_ty, IntImm(PrimType::UInt(64), 0));
+}
+
+Expr GuardedExpr(const PrimExpr& is_null, const Expr& when_nonnull, const Expr& when_null) {
+  if (prim::IsZero(is_null)) return when_nonnull;
+  if (prim::IsOne(is_null)) return when_null;
+  return Call(when_nonnull->ty, prim::if_then_else_op(),
+              {prim::Not(is_null), when_nonnull, when_null});
+}
+
+PrimExpr GuardedPrim(const PrimExpr& is_null, const PrimExpr& when_nonnull,
+                     const PrimExpr& when_null) {
+  if (prim::IsZero(is_null)) return when_nonnull;
+  if (prim::IsOne(is_null)) return when_null;
+  return tvm::if_then_else(prim::Not(is_null), when_nonnull, when_null);
+}
+
+PrimExpr PointerEqual(const Expr& lhs, const Expr& rhs) {
+  auto as_u64 = [](const Expr& e) {
+    return Call(PrimType::UInt(64), tirx::reinterpret_op(), {e}).as_or_throw<PrimExpr>();
+  };
+  return as_u64(lhs) == as_u64(rhs);
+}
+
+bool IsFloat8E4M3Family(const PrimType& ty) {
+  const auto code = static_cast<DLDataTypeCode>(ty->dtype.code);
+  return code == DLDataTypeCode::kDLFloat8_e4m3 || code == DLDataTypeCode::kDLFloat8_e4m3fn ||
+         code == DLDataTypeCode::kDLFloat8_e4m3fnuz;
+}
+
+bool IsFloat8E5M2Family(const PrimType& ty) {
+  const auto code = static_cast<DLDataTypeCode>(ty->dtype.code);
+  return code == DLDataTypeCode::kDLFloat8_e5m2 || code == DLDataTypeCode::kDLFloat8_e5m2fnuz;
+}
+
+}  // namespace
+
+std::vector<Var> TVMFFIABIBuilder::GetUndefVars(const std::vector<PrimExpr>& args) {
+  std::unordered_set<const VarObj*> visited;
   std::vector<Var> res;
-  for (const auto &arg : args) {
-    PostOrderVisit(arg, [&](ObjectRef r) {
-      if (auto var = r.as<VarNode>()) {
-        if (!visit.count(var)) {
-          visit.insert(var);
-        }
-        auto it = def_map_->find(var);
-        if (it == def_map_->end()) {
-          // res.push_back(var);
-          res.push_back(GetRef<Var>(var));
-        }
-      }
-    });
+  for (const PrimExpr& arg : args) {
+    ffi::StructuralWalk<ffi::WalkOrder::kPreOrder>(
+        arg, [&](const VarObj* var, TVMFFIDefRegionKind kind) -> ffi::Expected<ffi::WalkResult> {
+          if (kind == kTVMFFIDefRegionKindNone && visited.insert(var).second) {
+            if (def_map_->find(var) == def_map_->end()) {
+              res.push_back(ffi::GetRef<Var>(var));
+            }
+          }
+          return ffi::WalkResult::Advance();
+        });
   }
   return res;
 }
 
-bool TVMFFIABIBuilder::BindNullable(const PrimExpr &arg, const PrimExpr &value,
-                                    const std::string &arg_name, bool with_lets,
-                                    const PrimExpr &nullable_guard) {
-  ICHECK_EQ(arg.dtype(), value.dtype()) << "arg " << arg << " value " << value;
-  auto BindVar = [&](const VarNode *v, PrimExpr value) {
-    auto v_arg = GetRef<Var>(v);
+Var TVMFFIABIBuilder::DLTensorGetFieldPtr(const Var& handle, int field_kind,
+                                          const std::string& var_name, const PrimExpr& is_null) {
+  Type ptr_ty = PtrType(PrimType::Int(64));
+  Var ptr(var_name, ptr_ty);
+  Expr raw = Call(ptr_ty, tirx::abi_field_get_op(),
+                  {handle, IntImm::Int32(0), IntImm::Int32(field_kind)});
+  init_nest_.emplace_back(tvm::Bind(ptr, GuardedExpr(is_null, raw, MakeNullPtr(ptr_ty))));
+  return ptr;
+}
+
+PrimExpr TVMFFIABIBuilder::LoadInt64ArrayElem(const Var& ptr, int index) {
+  return Call(PrimType::Int(64), tirx::abi_field_get_op(),
+              {ptr, IntImm::Int32(index), IntImm::Int32(tirx::kInt64ArrayElem)})
+      .as_or_throw<PrimExpr>();
+}
+
+bool TVMFFIABIBuilder::BindNullable(const Expr& arg, const Expr& value,
+                                    const std::string& arg_name, bool with_lets,
+                                    const PrimExpr& nullable_guard) {
+  ICHECK(ffi::StructuralEqual()(arg->ty, value->ty))
+      << "arg " << arg << " (type " << arg->ty << ") vs value " << value << " (type " << value->ty
+      << ")";
+
+  auto BindVar = [&](const VarObj* v, const Expr& bound_val) {
+    Var v_arg = ffi::GetRef<Var>(v);
     defs_.emplace_back(v_arg);
+    def_map_->insert_or_assign(v, bound_val);
     if (with_lets) {
-      (*def_map_)[v] = value;
-      init_nest_.emplace_back(SeqStmt({tirx::Bind(v_arg, value), Evaluate(0)}));
-    } else {
-      (*def_map_)[v] = value;
+      init_nest_.emplace_back(tvm::Bind(v_arg, bound_val));
     }
   };
-  // 1. simple binding var = value
-  if (const VarNode *v = arg.as<VarNode>()) {
+
+  // 1. Simple binding: var = value (supports both PrimExpr and PtrType).
+  if (const VarObj* v = arg.as<VarObj>()) {
     auto it = def_map_->find(v);
     if (it == def_map_->end()) {
       BindVar(v, value);
-      // First time binding: identical behavior as Bind_
       return true;
-    } else {
-      // Second or later binding: add is_null short-circuit
-      PrimExpr cond = value == it->second;
-      BinderAddAssert(&analyzer_, cond, arg_name, &asserts_, nullable_guard);
     }
-  } else {
-    // 2. complex binding expr = value
-    //  get undefined variables
-    auto undefs = Array<Var>(GetUndefVars({arg}));
-    if (!undefs.empty()) {
-      // if value is not integer, such as float, we are unable to solve it
-      if (!value.dtype().is_int() && !value.dtype().is_uint()) {
-        LOG(FATAL) << "Unable to solve non-integer variables " << undefs
-                   << " from equation `" << value << "`";
-      }
-      arith::IntConstraints constraints(undefs, {}, {arg == value});
-      auto sol = arith::SolveLinearEquations(constraints);
-      if (!sol->dst->variables.empty()) {
-        LOG(FATAL) << "TVM is unable to solve variables " << undefs
-                   << " from equation " << constraints;
-      }
-      for (const auto &v : undefs) {
-        auto value_opt = sol->src_to_dst.Get(v);
-        ICHECK(value_opt->defined())
-            << "Unable to solve variable `" << v << "` from expression `"
-            << (value == arg) << "`";
-        auto value = GetRef<PrimExpr>(sol->src_to_dst.Get(v)->get());
-        BindVar(v.as<VarNode>(), value);
-      }
-    }
-    // we must add the assert again
-    //    because the solved expression may contain floordiv (e.g. 3 * m == n
-    //    ==>   m = n // 3) we re-compute the constraint to verify the solution
-    //    is correct
-    PrimExpr cond = value == arg;
-    BinderAddAssert(&analyzer_, cond, arg_name, &asserts_, nullable_guard);
+    PrimExpr cond =
+        value->ty.as<PtrTypeObj>()
+            ? PointerEqual(value, it->second)
+            : (value.as_or_throw<PrimExpr>() == it->second.as_or_throw<PrimExpr>());
+    BinderAddAssert(analyzer_.get(), cond, arg_name, &asserts_, nullable_guard);
+    return false;
   }
-  // ICHECK(false);
+
+  // 2. Complex primitive expression binding: expr = value.
+  PrimExpr arg_p = arg.as_or_throw<PrimExpr>();
+  PrimExpr val_p = value.as_or_throw<PrimExpr>();
+  std::vector<Var> undef_vec = GetUndefVars({arg_p});
+  if (!undef_vec.empty()) {
+    if (!IsIntType(val_p.ty()) && !IsUIntType(val_p.ty())) {
+      LOG(FATAL) << "Unable to solve non-integer variables from equation `" << arg_p << " == "
+                 << val_p << "`";
+    }
+    ffi::Array<Var> undefs(undef_vec.begin(), undef_vec.end());
+    auto sol = tl::TryBindLinearIntExpr(arg_p, val_p, undefs, analyzer_.get());
+    ICHECK(sol.has_value()) << "Unable to solve variables " << undefs << " from equation `"
+                            << arg_p << " == " << val_p << "`";
+    BindVar(sol->first.get(), sol->second);
+  }
+
+  // Always verify exact equality because integer division in linear solutions
+  // requires divisibility (e.g. 3 * m == n => m = n // 3, assert 3 * m == n).
+  PrimExpr cond = (val_p == arg_p);
+  BinderAddAssert(analyzer_.get(), cond, arg_name, &asserts_, nullable_guard);
   return false;
 }
 
-bool TVMFFIABIBuilder::Bind_(const PrimExpr &arg, const PrimExpr &value,
-                             const std::string &arg_name, bool with_lets) {
-  ICHECK_EQ(arg.dtype(), value.dtype()) << "arg " << arg << " value " << value;
-  if (const VarNode *v = arg.as<VarNode>()) {
+bool TVMFFIABIBuilder::Bind_(const Expr& arg, const Expr& value, const std::string& arg_name,
+                             bool with_lets) {
+  ICHECK(ffi::StructuralEqual()(arg->ty, value->ty))
+      << "arg " << arg << " (type " << arg->ty << ") vs value " << value << " (type " << value->ty
+      << ")";
+  if (const VarObj* v = arg.as<VarObj>()) {
     auto it = def_map_->find(v);
     if (it == def_map_->end()) {
-      Var v_arg = Downcast<Var>(arg);
+      Var v_arg = ffi::GetRef<Var>(v);
       defs_.emplace_back(v_arg);
       if (with_lets) {
-        (*def_map_)[v] = arg;
-        init_nest_.emplace_back(
-            SeqStmt({tirx::Bind(v_arg, value), Evaluate(0)}));
+        def_map_->insert_or_assign(v, arg);
+        init_nest_.emplace_back(tvm::Bind(v_arg, value));
       } else {
-        (*def_map_)[v] = value;
+        def_map_->insert_or_assign(v, value);
       }
       return true;
-    } else {
-      BinderAddAssert(&analyzer_, value == it->second, arg_name, &asserts_);
     }
+    PrimExpr cond =
+        value->ty.as<PtrTypeObj>()
+            ? PointerEqual(value, it->second)
+            : (value.as_or_throw<PrimExpr>() == it->second.as_or_throw<PrimExpr>());
+    BinderAddAssert(analyzer_.get(), cond, arg_name, &asserts_);
   } else {
-    BinderAddAssert(&analyzer_, value == arg, arg_name, &asserts_);
+    PrimExpr cond = (value.as_or_throw<PrimExpr>() == arg.as_or_throw<PrimExpr>());
+    BinderAddAssert(analyzer_.get(), cond, arg_name, &asserts_);
   }
   return false;
 }
 
-void TVMFFIABIBuilder::Bind(const PrimExpr &arg, const PrimExpr &value,
-                            const std::string &arg_name, bool with_let) {
+void TVMFFIABIBuilder::Bind(const Expr& arg, const Expr& value, const std::string& arg_name,
+                            bool with_let) {
   Bind_(arg, value, arg_name, with_let);
 }
 
-void TVMFFIABIBuilder::BindArray(const Array<PrimExpr> &arg,
-                                 const Array<PrimExpr> &value,
-                                 const std::string &arg_name) {
-  ICHECK_EQ(arg.size(), value.size())
-      << "Argument " << arg_name << " array size mismatch";
+void TVMFFIABIBuilder::BindArray(const ffi::Array<PrimExpr>& arg, const ffi::Array<PrimExpr>& value,
+                                 const std::string& arg_name) {
+  ICHECK_EQ(arg.size(), value.size()) << "Argument " << arg_name << " array size mismatch";
   for (size_t i = 0; i < arg.size(); ++i) {
     std::ostringstream os;
     os << arg_name << "[" << i << "]";
@@ -200,867 +270,610 @@ void TVMFFIABIBuilder::BindArray(const Array<PrimExpr> &arg,
   }
 }
 
-void TVMFFIABIBuilder::BindBuffer(const Buffer &arg, const Buffer &value,
-                                  const std::string &arg_name,
-                                  bool fuzzy_match) {
-  ICHECK_EQ(arg.scope(), value.scope())
-      << "Argument " << arg_name << " Buffer bind scope mismatch";
-  // Relax dtype check to allow FP8 E4M3 variants to bind together.
-  auto dtype_compatible = [](DataType expected, DataType provided) -> bool {
-    if (expected == provided)
-      return true;
-    // If expected is float8_e4m3, allow float8_e4m3fn/float8_e4m3fnuz as well.
-    if (expected.is_float8_e4m3()) {
-      return provided.is_float8_e4m3() || provided.is_float8_e4m3fn() ||
-             provided.is_float8_e4m3fnuz();
+void TVMFFIABIBuilder::BindTensor(const TensorVar& arg, const TensorVar& value,
+                                  const std::string& arg_name, bool fuzzy_match) {
+  TensorType arg_ty = arg.ty();
+  TensorType val_ty = value.ty();
+  ICHECK_EQ(arg_ty->scope, val_ty->scope)
+      << "Argument " << arg_name << " Tensor bind scope mismatch";
+
+  auto dtype_compatible = [](PrimType expected, PrimType provided) -> bool {
+    if (expected == provided) return true;
+    // Allow FP8 E4M3 variants to bind together.
+    if (IsFloat8E4M3Family(expected) && expected.lanes() == provided.lanes()) {
+      return IsFloat8E4M3Family(provided);
     }
-    // If expected is float8_e5m2, allow float8_e5m2fnuz as well.
-    if (expected.is_float8_e5m2()) {
-      return provided.is_float8_e5m2() || provided.is_float8_e5m2fnuz();
+    // Allow FP8 E5M2 variants to bind together.
+    if (IsFloat8E5M2Family(expected) && expected.lanes() == provided.lanes()) {
+      return IsFloat8E5M2Family(provided);
     }
-    // If expected is bool, allow binding from int8/uint8 with same lanes.
-    if (expected.is_bool()) {
-      bool is_i8 = provided.is_int() && provided.bits() == 8;
-      bool is_u8 = provided.is_uint() && provided.bits() == 8;
+    // Allow bool to bind from int8/uint8 with same lanes.
+    if (IsBoolType(expected)) {
+      bool is_i8 = IsIntType(provided) && provided.bits() == 8;
+      bool is_u8 = IsUIntType(provided) && provided.bits() == 8;
       return (is_i8 || is_u8) && expected.lanes() == provided.lanes();
     }
     return false;
   };
-  ICHECK(dtype_compatible(arg->dtype, value->dtype))
-      << "Argument " << arg_name << " Buffer bind data type mismatch: expected "
-      << arg->dtype << ", got " << value->dtype;
-  if (value->data_alignment % arg->data_alignment != 0) {
-    LOG(WARNING) << "Trying to bind buffer to another one with lower alignment "
-                    "requirement "
-                 << " required_alignment=" << arg->data_alignment
-                 << ", provided_alignment=" << value->data_alignment;
+  ICHECK(dtype_compatible(arg_ty->dtype, val_ty->dtype))
+      << "Argument " << arg_name << " Tensor bind data type mismatch: expected " << arg_ty->dtype
+      << ", got " << val_ty->dtype;
+
+  if (arg_ty->data_alignment > 0 && val_ty->data_alignment % arg_ty->data_alignment != 0) {
+    LOG(WARNING) << "Trying to bind tensor to another one with lower alignment requirement: "
+                 << "required_alignment=" << arg_ty->data_alignment
+                 << ", provided_alignment=" << val_ty->data_alignment;
   }
 
-  if (value->elem_offset.defined()) {
-    // bind pointer and offset.
-    if (is_zero(arg->elem_offset)) {
-      ICHECK(is_zero(value->elem_offset))
-          << "Trying to bind a Buffer with offset into one without offset "
-          << " required elem_offset=" << arg->elem_offset
-          << ", provided elem_offset=" << value->elem_offset;
-    }
+  auto arg_pat = MatchShapeStridePattern(arg_ty);
+  auto val_pat = MatchShapeStridePattern(val_ty);
+  ICHECK(arg_pat.has_value() && val_pat.has_value())
+      << "Argument " << arg_name << " requires shape-aligned strided layouts";
 
-    this->Bind(arg->data, value->data, arg_name + ".data");
-    if (Bind_(arg->elem_offset, value->elem_offset, arg_name + ".elem_offset",
-              false)) {
-      if (arg->offset_factor > 1) {
-        PrimExpr offset = value->elem_offset;
-        PrimExpr factor = make_const(offset.dtype(), arg->offset_factor);
-        PrimExpr zero = make_zero(offset.dtype());
-        BinderAddAssert(&analyzer_, zero == truncmod(offset, factor),
-                        arg_name + ".elem_offset", &asserts_);
-      }
-    }
+  ffi::Array<PrimExpr> arg_shape = arg_pat.value().get<0>();
+  ffi::Array<PrimExpr> arg_strides = arg_pat.value().get<1>();
+  PrimExpr arg_offset = arg_pat.value().get<2>();
+
+  ffi::Array<PrimExpr> val_shape = val_pat.value().get<0>();
+  ffi::Array<PrimExpr> val_strides = val_pat.value().get<1>();
+  PrimExpr val_offset = val_pat.value().get<2>();
+
+  if (prim::IsZero(arg_offset)) {
+    ICHECK(prim::IsZero(val_offset))
+        << "Trying to bind a Tensor with non-zero offset into one without offset: "
+        << "required elem_offset=" << arg_offset << ", provided elem_offset=" << val_offset;
+  } else {
+    Bind_(arg_offset, val_offset, arg_name + ".elem_offset", false);
   }
 
-  if (arg->shape.size() < value->shape.size()) {
-    ICHECK(fuzzy_match) << "Argument " << arg_name << " size mismatch";
-    size_t diff = value->shape.size() - arg->shape.size();
+  if (arg_shape.size() < val_shape.size()) {
+    ICHECK(fuzzy_match) << "Argument " << arg_name << " rank mismatch";
+    size_t diff = val_shape.size() - arg_shape.size();
     for (size_t i = 0; i < diff; ++i) {
-      ICHECK(is_one(analyzer_.Simplify(value->shape[i])))
-          << "Argument " << arg_name << " shape mismatch" << arg->shape
-          << " vs " << value->shape;
+      ICHECK(prim::IsOne(analyzer_->Simplify(val_shape[i])))
+          << "Argument " << arg_name << " shape mismatch " << arg_shape << " vs " << val_shape;
     }
-    for (size_t i = 0; i < arg->shape.size(); ++i) {
+    for (size_t i = 0; i < arg_shape.size(); ++i) {
       std::ostringstream os;
       os << arg_name << ".shape[" << i << "]";
-      this->Bind(arg->shape[i], value->shape[i + diff], os.str());
+      this->Bind(arg_shape[i], val_shape[i + diff], os.str());
     }
-    if (!value->strides.empty()) {
-      ICHECK_EQ(arg->strides.size(), arg->shape.size());
-      ICHECK_EQ(value->strides.size(), value->shape.size());
-      for (size_t i = 0; i < arg->strides.size(); ++i) {
+    if (val_ty->layout.has_value() && arg_ty->layout.has_value()) {
+      for (size_t i = 0; i < arg_strides.size(); ++i) {
         std::ostringstream os;
         os << arg_name << ".strides[" << i << "]";
-        this->Bind(arg->strides[i], value->strides[i + diff], os.str());
+        this->Bind(arg_strides[i], val_strides[i + diff], os.str());
       }
     }
   } else {
-    this->BindArray(arg->shape, value->shape, arg_name + ".shape");
-    this->BindArray(arg->strides, value->strides, arg_name + ".strides");
+    this->BindArray(arg_shape, val_shape, arg_name + ".shape");
+    if (val_ty->layout.has_value() && arg_ty->layout.has_value()) {
+      this->BindArray(arg_strides, val_strides, arg_name + ".strides");
+    }
   }
 }
 
-inline PrimExpr TVMArrayGet(DataType t, Var arr,
-                            builtin::TVMStructFieldKind kind) {
-  return TVMStructGet(t, arr, 0, kind);
-}
-
-void TVMFFIABIBuilder::RelaxedStrideCheck(
-    const int dim_idx, const PrimExpr &stride,
-    const PrimExpr &logical_stride_val, const PrimExpr &dim_shape,
-    const PrimExpr &is_null, const std::string &stride_element_name) {
-  if (const VarNode *v = stride.as<VarNode>()) {
+void TVMFFIABIBuilder::RelaxedStrideCheck(int dim_idx, const PrimExpr& stride,
+                                          const PrimExpr& logical_stride_val,
+                                          const PrimExpr& dim_shape, const PrimExpr& is_null,
+                                          const std::string& stride_element_name) {
+  (void)dim_idx;
+  PrimExpr dim_one = MakeOne(dim_shape.ty());
+  if (const VarObj* v = stride.as<VarObj>()) {
     auto it = def_map_->find(v);
     if (it != def_map_->end()) {
-      PrimExpr expected = it->second;
-      if (is_zero(analyzer_.Simplify(expected))) {
-        LOG(WARNING) << "TileLang: Detected zero-dimension in "
-                     << stride_element_name << ". Relaxing stride check.";
+      PrimExpr expected = it->second.as_or_throw<PrimExpr>();
+      if (prim::IsZero(analyzer_->Simplify(expected))) {
+        LOG(WARNING) << "TileLang: Detected zero-dimension in " << stride_element_name
+                     << ". Relaxing stride check.";
       }
-      // Tolerate any stride value when dim size is 1 (torch 2.1 DLPack bug:
+      // Tolerate any stride value when dim size is 1 (PyTorch DLPack quirk:
       // forces stride=1 for size-1 dims regardless of logical stride).
-      PrimExpr cond = (expected == logical_stride_val) || (expected == 0) ||
-                      (dim_shape == 1);
-      BinderAddAssert(&analyzer_, cond, stride_element_name, &asserts_,
-                      is_null);
+      PrimExpr zero = MakeZero(expected.ty());
+      PrimExpr cond = (expected == logical_stride_val) || (expected == zero) ||
+                      (dim_shape == dim_one);
+      BinderAddAssert(analyzer_.get(), cond, stride_element_name, &asserts_, is_null);
     } else {
-      BindNullable(stride, logical_stride_val, stride_element_name, true,
-                   is_null);
+      BindNullable(stride, logical_stride_val, stride_element_name, true, is_null);
     }
   } else {
-    const PrimExpr &expected = stride;
-    if (is_zero(analyzer_.Simplify(expected))) {
-      LOG(WARNING) << "TileLang: Detected zero-dimension in "
-                   << stride_element_name << ". Relaxing stride check.";
+    const PrimExpr& expected = stride;
+    if (prim::IsZero(analyzer_->Simplify(expected))) {
+      LOG(WARNING) << "TileLang: Detected zero-dimension in " << stride_element_name
+                   << ". Relaxing stride check.";
     }
-    // Tolerate any stride value when dim size is 1 (torch 2.1 DLPack bug:
-    // forces stride=1 for size-1 dims regardless of logical stride).
-    PrimExpr cond =
-        (expected == logical_stride_val) || (expected == 0) || (dim_shape == 1);
-    BinderAddAssert(&analyzer_, cond, stride_element_name, &asserts_, is_null);
+    PrimExpr zero = MakeZero(expected.ty());
+    PrimExpr cond = (expected == logical_stride_val) || (expected == zero) ||
+                    (dim_shape == dim_one);
+    BinderAddAssert(analyzer_.get(), cond, stride_element_name, &asserts_, is_null);
   }
 }
 
 void TVMFFIABIBuilder::BindDLTensors(
-    const std::vector<std::pair<Var, Buffer>> &buffer_def,
-    const PrimExpr &device_type, const PrimExpr &device_id,
-    const std::string &func_name,
-    const std::unordered_set<const VarNode *> &used_param_buffers,
-    const std::unordered_set<const VarNode *> &used_shape_vars,
-    const std::unordered_set<const VarNode *> &host_mapped_buffers) {
-  Array<Buffer> buffers;
-  Array<Var> handles;
-
-  // First pass: collect shape var -> list of (buffer_name, dim_idx, handle_ptr)
-  struct ShapeVarSource {
-    std::string buf_name;
-    size_t dim_idx;
-    const VarNode *handle_ptr; // Raw pointer to check used_param_buffers
+    const std::vector<std::pair<Var, TensorVar>>& tensor_def, const PrimExpr& device_type,
+    const PrimExpr& device_id, const std::string& func_name,
+    const std::unordered_set<const VarObj*>& used_param_tensors,
+    const std::unordered_set<const VarObj*>& used_shape_vars,
+    const std::unordered_set<const VarObj*>& host_mapped_tensors) {
+  auto is_tensor_used = [&](const Var& handle, const TensorVar& tensor) {
+    return used_param_tensors.count(handle.get()) != 0 ||
+           used_param_tensors.count(tensor.get()) != 0;
   };
-  std::unordered_map<const VarNode *, std::vector<ShapeVarSource>>
-      shape_var_sources;
+  auto is_host_mapped = [&](const Var& handle, const TensorVar& tensor) {
+    return host_mapped_tensors.count(handle.get()) != 0 ||
+           host_mapped_tensors.count(tensor.get()) != 0;
+  };
 
-  for (const auto &[handle, buffer] : buffer_def) {
-    std::string arg_name = func_name + "." + buffer->data->name_hint;
+  // First pass: collect bare symbolic shape var -> list of carrier sources
+  // across all non-subtype tensors.
+  struct ShapeVarSource {
+    std::string arg_name;
+    size_t dim_idx;
+    bool is_used;
+  };
+  std::unordered_map<const VarObj*, std::vector<ShapeVarSource>> shape_var_sources;
 
-    // Scan buffer shape for symbolic variables
-    for (size_t k = 0; k < buffer->shape.size(); ++k) {
-      if (buffer->dtype.bits() * buffer->dtype.lanes() < 8) {
-        break;
-      }
-
-      if (const VarNode *v = buffer->shape[k].as<VarNode>()) {
-        // This dimension is a symbolic variable
-        shape_var_sources[v].push_back({arg_name, k, handle.get()});
+  for (const auto& [handle, tensor] : tensor_def) {
+    std::string arg_name = func_name + "." + std::string(tensor->name);
+    PrimType dtype = tensor.dtype();
+    if (static_cast<int>(dtype.bits()) * static_cast<int>(dtype.lanes()) < 8) {
+      continue;
+    }
+    bool used = is_tensor_used(handle, tensor);
+    ffi::Array<PrimExpr> shape = tensor.shape();
+    for (size_t k = 0; k < shape.size(); ++k) {
+      if (const VarObj* v = shape[k].as<VarObj>()) {
+        shape_var_sources[v].push_back({arg_name, k, used});
       }
     }
   }
 
-  // Second pass: Create is_null vars and shape buffers for all buffers first
+  // Second pass: create is_null vars and non-NULL asserts for all tensors.
   std::unordered_map<std::string, Var> is_null_map;
-  std::unordered_map<std::string, Buffer> shape_buffer_map;
-  std::unordered_map<std::string, PrimExpr>
-      is_null_expr_map; // arg_name -> is_null expression (const_false for used
-                        // buffers)
+  std::unordered_map<std::string, PrimExpr> is_null_expr_map;
+  std::unordered_map<std::string, Var> shape_ptr_map;
 
-  const DataType tvm_shape_type = DataType::ShapeIndex();
-  const DataType tvm_ndim_type = DataType::Int(32);
-  const Stmt nop = Evaluate(0);
+  const PrimType tvm_ndim_type = PrimType::Int(32);
 
-  // Create all is_null vars and shape buffers first
-  for (const auto &[handle, buffer] : buffer_def) {
-    bool is_used = used_param_buffers.count(handle.get());
-    std::string arg_name = func_name + "." + buffer->data->name_hint;
+  for (const auto& [handle, tensor] : tensor_def) {
+    bool is_used = is_tensor_used(handle, tensor);
+    std::string arg_name = func_name + "." + std::string(tensor->name);
 
-    Var is_null_var(arg_name + "_is_null", DataType::Bool());
-    init_nest_.emplace_back(
-        SeqStmt({tirx::Bind(is_null_var, Call(DataType::Bool(),
-                                              builtin::isnullptr(), {handle})),
-                 nop}));
-    const PrimExpr &is_null = is_used ? const_false() : is_null_var;
+    Var is_null_var(arg_name + "_is_null", PrimType::Bool());
+    init_nest_.emplace_back(tvm::Bind(is_null_var, IsNullPtr(handle)));
+    PrimExpr is_null = is_used ? PrimExpr(IntImm::Bool(false)) : is_null_var.as_or_throw<PrimExpr>();
 
-    is_null_map[arg_name] = is_null_var;
-    is_null_expr_map[arg_name] = is_null;
+    is_null_map.emplace(arg_name, is_null_var);
+    is_null_expr_map.emplace(arg_name, is_null);
 
     if (is_used) {
       init_nest_.emplace_back(AssertStmt(
-          !is_null_var, tvm::tirx::StringImm("RuntimeError"),
-          Array<tvm::tirx::StringImm>({tvm::tirx::StringImm(
-              arg_name + " is expected to have non-NULL pointer")})));
+          prim::Not(is_null_var.as_or_throw<PrimExpr>()), StringImm("RuntimeError"),
+          ffi::Array<StringImm>({StringImm(arg_name + " is expected to have non-NULL pointer")})));
     }
   }
 
-  // Create all shape buffers before binding any shapes
-  for (const auto &[handle, buffer] : buffer_def) {
-    std::string arg_name = func_name + "." + buffer->data->name_hint;
-    const PrimExpr &is_null = is_null_expr_map[arg_name];
-
-    // Helper functions for shape/stride name formatting
-    auto shape_handle_name = [&]() { return arg_name + ".shape"; };
-
-    // shape field
-    Buffer buf_shape =
-        decl_buffer({IntImm(DataType::Int(32), buffer->shape.size())},
-                    tvm_shape_type, shape_handle_name());
-    def_handle_dtype_.Set(buf_shape->data, make_const(tvm_shape_type, 0));
-    // Use if_then_else for NULL guard on the shape pointer itself, avoiding
-    // dereferencing TVMStructGet(handle, kDLTensorShape) when handle is NULL.
-    init_nest_.emplace_back(SeqStmt(
-        {tirx::Bind(buf_shape->data,
-                    tvm::if_then_else(Not(is_null),
-                                      TVMArrayGet(DataType::Handle(), handle,
-                                                  builtin::kDLTensorShape),
-                                      make_zero(DataType::Handle()))),
-         nop}));
-    init_nest_.emplace_back(DeclBuffer(buf_shape));
-
-    // Save for later use in shape binding
-    shape_buffer_map[arg_name] = buf_shape;
+  // Third pass: extract all DLTensor::shape pointers before binding any shapes
+  // so multi-carrier cascaded if_then_else expressions can reference any carrier.
+  for (const auto& [handle, tensor] : tensor_def) {
+    std::string arg_name = func_name + "." + std::string(tensor->name);
+    const PrimExpr& is_null = is_null_expr_map.at(arg_name);
+    Var shape_ptr =
+        DLTensorGetFieldPtr(handle, tirx::kDLTensorShape, arg_name + ".shape", is_null);
+    shape_ptr_map.emplace(arg_name, shape_ptr);
   }
 
-  // Now process each buffer fully
-  for (const auto &[handle, buffer] : buffer_def) {
-    bool is_used = used_param_buffers.count(handle.get());
-    std::string arg_name = func_name + "." + buffer->data->name_hint;
-    const PrimExpr &is_null = is_null_expr_map[arg_name];
+  // Fourth pass: validate ndim/dtype/shape/strides/byte_offset/device/data and
+  // emit decl_tensor + assume_aligned for each tensor.
+  for (const auto& [handle, tensor] : tensor_def) {
+    TensorType tensor_ty = tensor.ty();
+    auto pattern = MatchShapeStridePattern(tensor_ty);
+    ICHECK(pattern.has_value())
+        << "Tensor parameter " << tensor->name
+        << " requires a shape-aligned strided memory layout for packed ABI binding";
 
-    // dimension checks
-    PrimExpr v_ndim =
-        TVMArrayGet(tvm_ndim_type, handle, builtin::kDLTensorNDim);
+    ffi::Array<PrimExpr> shape = pattern.value().get<0>();
+    ffi::Array<PrimExpr> strides = pattern.value().get<1>();
+    PrimExpr elem_offset = pattern.value().get<2>();
+    PrimType dtype = tensor_ty->dtype;
+    bool has_explicit_layout = tensor_ty->layout.has_value();
 
-    // Helper functions for shape/stride name formatting
+    std::string arg_name = func_name + "." + std::string(tensor->name);
+    const PrimExpr& is_null = is_null_expr_map.at(arg_name);
+    Var shape_ptr = shape_ptr_map.at(arg_name);
+
+    std::string kernel_nm, buf_nm;
+    SplitArgName(arg_name, &kernel_nm, &buf_nm);
+
     auto shape_handle_name = [&]() { return arg_name + ".shape"; };
     auto stride_handle_name = [&]() { return arg_name + ".strides"; };
-    auto array_element_name = [&](const std::string &arr_name, size_t k) {
-      std::stringstream ss;
+    auto array_element_name = [](const std::string& arr_name, size_t k) {
+      std::ostringstream ss;
       ss << arr_name << '[' << k << ']';
       return ss.str();
     };
-    auto shape_element_name = [&](size_t k) {
-      return array_element_name(shape_handle_name(), k);
-    };
+    auto shape_element_name = [&](size_t k) { return array_element_name(shape_handle_name(), k); };
     auto stride_element_name = [&](size_t k) {
       return array_element_name(stride_handle_name(), k);
     };
 
-    PrimExpr a_ndim =
-        make_const(tvm_ndim_type, static_cast<int64_t>(buffer->shape.size()));
-    // Build clearer ndim message with kernel/buffer names
-    std::string kernel_nm = arg_name;
-    std::string buf_nm = arg_name;
-    size_t dot_pos = arg_name.find('.');
-    if (dot_pos != std::string::npos) {
-      kernel_nm = arg_name.substr(0, dot_pos);
-      buf_nm = arg_name.substr(dot_pos + 1);
+    // ── Section: ndim ──────────────────────────────────────────
+    PrimExpr a_ndim = IntImm(tvm_ndim_type, static_cast<int64_t>(shape.size()));
+    PrimExpr v_ndim =
+        GuardedPrim(is_null, DLTensorGetPrim(tvm_ndim_type, handle, tirx::kDLTensorNDim), a_ndim);
+    {
+      std::ostringstream ndim_msg;
+      ndim_msg << "kernel " << kernel_nm << " input " << buf_nm << " ndim mismatch, expected "
+               << shape.size();
+      init_nest_.emplace_back(AssertStmt(
+          is_null || (a_ndim == v_ndim), StringImm("RuntimeError"),
+          ffi::Array<StringImm>({StringImm(ndim_msg.str())})));
     }
-    PrimExpr ndim_ok = (a_ndim == v_ndim);
-    std::ostringstream ndim_msg;
-    ndim_msg << "kernel " << kernel_nm << " input " << buf_nm
-             << " ndim mismatch, expected " << buffer->shape.size();
-    init_nest_.emplace_back(
-        AssertStmt(Or(is_null, ndim_ok), StringImm("RuntimeError"),
-                   Array<StringImm>({StringImm(ndim_msg.str())})));
-    // type checks
-    // Guard all dtype field loads by `is_null` using if_then_else
-    PrimExpr v_type_code = tvm::if_then_else(
-        Not(is_null),
-        TVMArrayGet(DataType::UInt(8), handle, builtin::kDLTensorTypeCode),
-        IntImm(DataType::UInt(8), buffer->dtype.code()));
-    PrimExpr v_type_bits = tvm::if_then_else(
-        Not(is_null),
-        TVMArrayGet(DataType::UInt(8), handle, builtin::kDLTensorTypeBits),
-        IntImm(DataType::UInt(8), buffer->dtype.bits()));
-    PrimExpr v_type_lanes = tvm::if_then_else(
-        Not(is_null),
-        TVMArrayGet(DataType::UInt(16), handle, builtin::kDLTensorTypeLanes),
-        IntImm(DataType::UInt(16), buffer->dtype.lanes()));
-    PrimExpr expect_code = IntImm(DataType::UInt(8), buffer->dtype.code());
-    PrimExpr expect_bits = IntImm(DataType::UInt(8), buffer->dtype.bits());
-    PrimExpr expect_lanes = IntImm(DataType::UInt(16), buffer->dtype.lanes());
 
-    PrimExpr cond = (v_type_code == expect_code && v_type_bits == expect_bits &&
-                     v_type_lanes == expect_lanes);
+    // ── Section: dtype ─────────────────────────────────────────
+    PrimExpr expect_code = IntImm(PrimType::UInt(8), static_cast<int64_t>(dtype.code()));
+    PrimExpr expect_bits = IntImm(PrimType::UInt(8), static_cast<int64_t>(dtype.bits()));
+    PrimExpr expect_lanes = IntImm(PrimType::UInt(16), static_cast<int64_t>(dtype.lanes()));
 
-    // Allow float8_e4m3 to match float8_e4m3fn/float8_e4m3fnuz at runtime.
-    if (buffer->dtype.is_float8_e4m3()) {
-      PrimExpr code_e4m3 = IntImm(DataType::UInt(8), DataType::kFloat8_e4m3);
-      PrimExpr code_e4m3fn =
-          IntImm(DataType::UInt(8), DataType::kFloat8_e4m3fn);
-      PrimExpr code_e4m3fnuz =
-          IntImm(DataType::UInt(8), DataType::kFloat8_e4m3fnuz);
+    PrimExpr v_type_code = GuardedPrim(
+        is_null, DLTensorGetPrim(PrimType::UInt(8), handle, tirx::kDLTensorTypeCode), expect_code);
+    PrimExpr v_type_bits = GuardedPrim(
+        is_null, DLTensorGetPrim(PrimType::UInt(8), handle, tirx::kDLTensorTypeBits), expect_bits);
+    PrimExpr v_type_lanes = GuardedPrim(
+        is_null, DLTensorGetPrim(PrimType::UInt(16), handle, tirx::kDLTensorTypeLanes),
+        expect_lanes);
+
+    PrimExpr dtype_cond =
+        (v_type_code == expect_code && v_type_bits == expect_bits && v_type_lanes == expect_lanes);
+
+    // Allow float8_e4m3 variants to match at runtime.
+    if (IsFloat8E4M3Family(dtype)) {
+      PrimExpr code_e4m3 = IntImm(PrimType::UInt(8), static_cast<int64_t>(kDLFloat8_e4m3));
+      PrimExpr code_e4m3fn = IntImm(PrimType::UInt(8), static_cast<int64_t>(kDLFloat8_e4m3fn));
+      PrimExpr code_e4m3fnuz = IntImm(PrimType::UInt(8), static_cast<int64_t>(kDLFloat8_e4m3fnuz));
       PrimExpr code_match =
-          (v_type_code == code_e4m3 || v_type_code == code_e4m3fn ||
-           v_type_code == code_e4m3fnuz);
-      cond = cond || (code_match && v_type_bits == expect_bits &&
-                      v_type_lanes == expect_lanes);
+          (v_type_code == code_e4m3 || v_type_code == code_e4m3fn || v_type_code == code_e4m3fnuz);
+      dtype_cond =
+          dtype_cond || (code_match && v_type_bits == expect_bits && v_type_lanes == expect_lanes);
     }
-    // Allow float8_e5m2 to match float8_e5m2fnuz at runtime.
-    if (buffer->dtype.is_float8_e5m2()) {
-      PrimExpr code_e5m2 = IntImm(DataType::UInt(8), DataType::kFloat8_e5m2);
-      PrimExpr code_e5m2fnuz =
-          IntImm(DataType::UInt(8), DataType::kFloat8_e5m2fnuz);
-      PrimExpr code_match =
-          (v_type_code == code_e5m2 || v_type_code == code_e5m2fnuz);
-      cond = cond || (code_match && v_type_bits == expect_bits &&
-                      v_type_lanes == expect_lanes);
+    // Allow float8_e5m2 variants to match at runtime.
+    if (IsFloat8E5M2Family(dtype)) {
+      PrimExpr code_e5m2 = IntImm(PrimType::UInt(8), static_cast<int64_t>(kDLFloat8_e5m2));
+      PrimExpr code_e5m2fnuz = IntImm(PrimType::UInt(8), static_cast<int64_t>(kDLFloat8_e5m2fnuz));
+      PrimExpr code_match = (v_type_code == code_e5m2 || v_type_code == code_e5m2fnuz);
+      dtype_cond =
+          dtype_cond || (code_match && v_type_bits == expect_bits && v_type_lanes == expect_lanes);
     }
-    // Allow tfloat32 to match float32 at runtime (same storage).
-    if (buffer->dtype.is_tfloat32()) {
-      PrimExpr code_float = IntImm(DataType::UInt(8), DataType::kFloat);
-      PrimExpr bits32 = IntImm(DataType::UInt(8), 32);
-      PrimExpr float32_ok =
-          (v_type_code == code_float && v_type_bits == bits32 &&
-           v_type_lanes == expect_lanes);
-      cond = cond || float32_ok;
-    }
-    // Allow bool to match int8/uint8 at runtime, and also kDLBool(code=6).
-    if (buffer->dtype.is_bool()) {
-      PrimExpr code_int = IntImm(DataType::UInt(8), DataType::kInt);
-      PrimExpr code_uint = IntImm(DataType::UInt(8), DataType::kUInt);
-      PrimExpr code_kdlbool = IntImm(DataType::UInt(8), 6);
-      PrimExpr bits8 = IntImm(DataType::UInt(8), 8);
-      PrimExpr bits1 = IntImm(DataType::UInt(8), 1);
+    // Allow bool to match int8/uint8/kDLBool(8-bit or 1-bit)/any 1-bit at runtime.
+    if (IsBoolType(dtype)) {
+      PrimExpr code_int = IntImm(PrimType::UInt(8), static_cast<int64_t>(kDLInt));
+      PrimExpr code_uint = IntImm(PrimType::UInt(8), static_cast<int64_t>(kDLUInt));
+      PrimExpr code_kdlbool = IntImm(PrimType::UInt(8), static_cast<int64_t>(kDLBool));
+      PrimExpr bits8 = IntImm(PrimType::UInt(8), 8);
+      PrimExpr bits1 = IntImm(PrimType::UInt(8), 1);
       PrimExpr lanes_ok = (v_type_lanes == expect_lanes);
-      PrimExpr int8_ok =
-          (v_type_code == code_int && v_type_bits == bits8 && lanes_ok);
-      PrimExpr uint8_ok =
-          (v_type_code == code_uint && v_type_bits == bits8 && lanes_ok);
-      // Some frontends may tag bool tensors as kDLBool(code=6), commonly with
-      // bits=8 or bits=1.
-      PrimExpr kdlbool8_ok =
-          (v_type_code == code_kdlbool && v_type_bits == bits8 && lanes_ok);
-      PrimExpr kdlbool1_ok =
-          (v_type_code == code_kdlbool && v_type_bits == bits1 && lanes_ok);
-      // Also accept any dtype whose bitwidth=1, regardless of code, to be
-      // defensive.
+      PrimExpr int8_ok = (v_type_code == code_int && v_type_bits == bits8 && lanes_ok);
+      PrimExpr uint8_ok = (v_type_code == code_uint && v_type_bits == bits8 && lanes_ok);
+      PrimExpr kdlbool8_ok = (v_type_code == code_kdlbool && v_type_bits == bits8 && lanes_ok);
+      PrimExpr kdlbool1_ok = (v_type_code == code_kdlbool && v_type_bits == bits1 && lanes_ok);
       PrimExpr bit1_ok = (v_type_bits == bits1 && lanes_ok);
-      cond =
-          cond || int8_ok || uint8_ok || kdlbool8_ok || kdlbool1_ok || bit1_ok;
+      dtype_cond = dtype_cond || int8_ok || uint8_ok || kdlbool8_ok || kdlbool1_ok || bit1_ok;
     }
-    // Allow sub-byte logical elements to match any type with the same total
-    // bit count at runtime (PyTorch uses int8 or FP4x2 as storage for FP4).
-    const int logical_element_bits =
-        buffer->dtype.bits() * buffer->dtype.lanes();
-    bool data_is_subtype = logical_element_bits < 8;
+
+    // Sub-byte logical elements (e.g. FP4/int4/int1 packed into int8/FP4x2):
+    // validate total bit count rather than raw DLPack dtype code.
+    const int logical_element_bits = static_cast<int>(dtype.bits()) * static_cast<int>(dtype.lanes());
+    const bool data_is_subtype = logical_element_bits < 8;
     if (data_is_subtype) {
-      // Get the pre-created shape buffer for reading runtime shape
-      Buffer buf_shape = shape_buffer_map[arg_name];
+      PrimExpr expect_elems = IntImm(PrimType::UInt(64), 1);
+      for (const PrimExpr& dim : shape) {
+        expect_elems = expect_elems * prim::cast(dim, PrimType::UInt(64));
+      }
+      PrimExpr expect_total_bits = prim::cast(expect_bits, PrimType::UInt(64)) *
+                                   prim::cast(expect_lanes, PrimType::UInt(64)) * expect_elems;
 
-      // Calculate expected total bits using compile-time buffer->shape
-      PrimExpr expect_total_bits =
-          cast(DataType::UInt(64), expect_bits) *
-          cast(DataType::UInt(64), expect_lanes) *
-          cast(DataType::UInt(64),
-               buffer->shape.empty()
-                   ? make_const(DataType::UInt(64), 1)
-                   : foldl([](PrimExpr a, PrimExpr b, Span) { return a * b; },
-                           make_const(DataType::UInt(64), 1), buffer->shape));
-
-      // Calculate actual total bits using runtime shape from DLTensor
-      PrimExpr actual_total_bits = cast(DataType::UInt(64), v_type_bits) *
-                                   cast(DataType::UInt(64), v_type_lanes);
-      for (size_t k = 0; k < buffer->shape.size(); ++k) {
-        PrimExpr dim_val =
-            cast(DataType::UInt(64),
-                 BufferLoad(buf_shape,
-                            {IntImm(DataType::Int(32), static_cast<int>(k))}));
+      PrimExpr actual_total_bits = prim::cast(v_type_bits, PrimType::UInt(64)) *
+                                   prim::cast(v_type_lanes, PrimType::UInt(64));
+      for (size_t k = 0; k < shape.size(); ++k) {
+        PrimExpr raw_dim =
+            prim::cast(LoadInt64ArrayElem(shape_ptr, static_cast<int>(k)), PrimType::UInt(64));
+        PrimExpr dim_val = GuardedPrim(is_null, raw_dim, IntImm(PrimType::UInt(64), 0));
         actual_total_bits = actual_total_bits * dim_val;
       }
-
-      PrimExpr bits_match = (actual_total_bits == expect_total_bits);
-      BinderAddAssert(&analyzer_, bits_match,
-                      arg_name + " is a subtype, but total bits mismatch",
-                      &asserts_, is_null);
-    }
-    if (!data_is_subtype) {
+      BinderAddAssert(analyzer_.get(), actual_total_bits == expect_total_bits,
+                      arg_name + " is a subtype, but total bits mismatch", &asserts_, is_null);
+    } else {
       std::ostringstream dtype_msg;
-      dtype_msg << "kernel " << kernel_nm << " input " << buf_nm
-                << " dtype mismatch, expected " << buffer->dtype;
-      asserts_.emplace_back(
-          AssertStmt(Or(is_null, cond), StringImm("RuntimeError"),
-                     Array<StringImm>({StringImm(dtype_msg.str())})));
+      dtype_msg << "kernel " << kernel_nm << " input " << buf_nm << " dtype mismatch, expected "
+                << dtype->dtype;
+      asserts_.emplace_back(AssertStmt(
+          is_null || dtype_cond, StringImm("RuntimeError"),
+          ffi::Array<StringImm>({StringImm(dtype_msg.str())})));
     }
 
-    // Get the pre-created shape buffer
-    Buffer buf_shape = shape_buffer_map[arg_name];
-
-    // Bind symbolic variables from buffer shape
-    // For subtype (total bits < 8), the runtime tensor has packed shape where
-    // the last dimension is divided by k = 8 / logical element bits.
-    // For example, fp4 (4 bits) has k=2, so logical shape [m, 16] becomes
-    // runtime shape [m, 8]. We need to solve for symbolic variables from
-    // this packed shape.
+    // ── Section: shape ─────────────────────────────────────────
     if (data_is_subtype) {
-      // For subtype, bind symbolic variables from the packed shape.
-      // Number of logical elements packed into one byte-sized storage unit.
       int pack_factor = 8 / logical_element_bits;
-
-      // Build a mapping from logical shape dimensions to runtime shape
-      // expressions For all dimensions except the last, runtime_shape[k] ==
-      // logical_shape[k] For the last dimension, logical_shape[-1] ==
-      // runtime_shape[-1] * pack_factor
-      for (size_t k = 0; k < buffer->shape.size(); ++k) {
-        // Read the runtime shape value from DLTensor
+      for (size_t k = 0; k < shape.size(); ++k) {
+        PrimType dim_ty = shape[k].ty();
         PrimExpr raw_shape_val =
-            cast(buffer->shape[k].dtype(),
-                 BufferLoad(buf_shape,
-                            {IntImm(DataType::Int(32), static_cast<int>(k))}));
-        PrimExpr runtime_shape_val = tvm::if_then_else(
-            Not(is_null), raw_shape_val, make_const(raw_shape_val.dtype(), 0));
+            prim::cast(LoadInt64ArrayElem(shape_ptr, static_cast<int>(k)), dim_ty);
+        PrimExpr runtime_shape_val = GuardedPrim(is_null, raw_shape_val, MakeZero(dim_ty));
 
-        // For the last dimension, the logical shape = runtime_shape *
-        // pack_factor
-        PrimExpr logical_shape_val;
-        bool is_last_dim = (k == buffer->shape.size() - 1);
-        if (is_last_dim) {
-          logical_shape_val =
-              runtime_shape_val *
-              make_const(runtime_shape_val.dtype(), pack_factor);
-        } else {
-          logical_shape_val = runtime_shape_val;
-        }
+        bool is_last_dim = (k + 1 == shape.size());
+        PrimExpr logical_shape_val =
+            is_last_dim ? (runtime_shape_val * MakeConst(dim_ty, pack_factor)) : runtime_shape_val;
 
-        // Now bind the symbolic variable if present
-        if (const VarNode *v = buffer->shape[k].as<VarNode>()) {
+        if (const VarObj* v = shape[k].as<VarObj>()) {
           auto it = def_map_->find(v);
           if (it == def_map_->end()) {
-            // First time binding: use BindNullable which can solve equations
-            BindNullable(buffer->shape[k], logical_shape_val,
-                         shape_element_name(k), true, is_null);
+            BindNullable(shape[k], logical_shape_val, shape_element_name(k), true, is_null);
           } else {
-            // Variable already bound, add assertion with nullable guard
-            PrimExpr cond = (it->second == logical_shape_val);
-            BinderAddAssert(&analyzer_, cond, shape_element_name(k), &asserts_,
-                            is_null);
+            PrimExpr cond = (it->second.as_or_throw<PrimExpr>() == logical_shape_val);
+            BinderAddAssert(analyzer_.get(), cond, shape_element_name(k), &asserts_, is_null);
           }
         } else {
-          // Constant or expression dimension, bind/assert via BindNullable
-          BindNullable(buffer->shape[k], logical_shape_val,
-                       shape_element_name(k), true, is_null);
+          BindNullable(shape[k], logical_shape_val, shape_element_name(k), true, is_null);
         }
       }
     } else {
-      // Non-subtype: normal shape binding
-      for (size_t k = 0; k < buffer->shape.size(); ++k) {
-        // The "real" runtime shape value read from DLTensor.
-        // Guard the load with `is_null` to avoid dereferencing NULL handles.
+      for (size_t k = 0; k < shape.size(); ++k) {
+        PrimType dim_ty = shape[k].ty();
         PrimExpr raw_shape_val =
-            cast(buffer->shape[k].dtype(),
-                 BufferLoad(buf_shape,
-                            {IntImm(DataType::Int(32), static_cast<int>(k))}));
-        PrimExpr shape_val = tvm::if_then_else(
-            Not(is_null), raw_shape_val, make_const(raw_shape_val.dtype(), 0));
+            prim::cast(LoadInt64ArrayElem(shape_ptr, static_cast<int>(k)), dim_ty);
+        PrimExpr shape_val = GuardedPrim(is_null, raw_shape_val, MakeZero(dim_ty));
 
-        // Check if this dimension is a symbolic variable
-        if (const VarNode *v = buffer->shape[k].as<VarNode>()) {
+        if (const VarObj* v = shape[k].as<VarObj>()) {
           auto it = def_map_->find(v);
           if (it == def_map_->end()) {
-            // First time binding this symbolic variable
             auto sources_it = shape_var_sources.find(v);
-            if (sources_it != shape_var_sources.end() &&
-                sources_it->second.size() > 1) {
-              // This variable appears in multiple buffers
-              // If this shape var is actually used by the PrimFunc body, we
-              // must be able to bind it at runtime, so require at least one
-              // non-null carrier buffer. Otherwise (e.g. the var only exists
-              // in shapes of unused nullable buffers), allow all carriers to be
-              // NULL and bind the var to 0.
+            if (sources_it != shape_var_sources.end() && sources_it->second.size() > 1) {
+              // Symbolic shape var shared across multiple nullable carriers:
+              // require at least one non-NULL carrier if the var is used, and
+              // cascade if_then_else across carriers.
               if (used_shape_vars.count(v)) {
-                PrimExpr any_nonnull = const_false();
-                for (const auto &src : sources_it->second) {
-                  bool buf_is_used = used_param_buffers.count(src.handle_ptr);
-                  if (buf_is_used) {
-                    any_nonnull = const_true();
+                PrimExpr any_nonnull = IntImm::Bool(false);
+                for (const auto& src : sources_it->second) {
+                  if (src.is_used) {
+                    any_nonnull = IntImm::Bool(true);
                     break;
                   }
-                  Var src_is_null = is_null_map[src.buf_name];
-                  any_nonnull = Or(any_nonnull, Not(src_is_null));
+                  Var src_is_null = is_null_map.at(src.arg_name);
+                  any_nonnull = any_nonnull || prim::Not(src_is_null.as_or_throw<PrimExpr>());
                 }
-
                 std::ostringstream err_msg;
-                err_msg << "Symbolic shape variable "
-                        << GetRef<Var>(v)->name_hint
-                        << " requires at least one non-null buffer among: ";
-                bool first = true;
-                for (const auto &src : sources_it->second) {
-                  if (!first)
-                    err_msg << ", ";
-                  err_msg << src.buf_name;
-                  first = false;
+                err_msg << "Symbolic shape variable " << v->name
+                        << " requires at least one non-null tensor among: ";
+                for (size_t idx = 0; idx < sources_it->second.size(); ++idx) {
+                  if (idx > 0) err_msg << ", ";
+                  err_msg << sources_it->second[idx].arg_name;
                 }
-
                 init_nest_.emplace_back(AssertStmt(
-                    any_nonnull, tvm::tirx::StringImm("RuntimeError"),
-                    Array<tvm::tirx::StringImm>(
-                        {tvm::tirx::StringImm(err_msg.str())})));
+                    any_nonnull, StringImm("RuntimeError"),
+                    ffi::Array<StringImm>({StringImm(err_msg.str())})));
               }
 
-              // Build cascaded if_then_else: if !is_null_a then a.shape[k] else
-              // if !is_null_b then b.shape[k] ... We need to construct this in
-              // reverse order
-              PrimExpr cascaded_value;
+              PrimExpr cascaded_value = MakeZero(dim_ty);
               bool is_first_source = true;
-
-              for (auto rit = sources_it->second.rbegin();
-                   rit != sources_it->second.rend(); ++rit) {
-                const auto &src = *rit;
-
-                // Get the shape buffer for this source
-                auto it_buf = shape_buffer_map.find(src.buf_name);
-                if (it_buf == shape_buffer_map.end()) {
-                  LOG(FATAL) << "Shape buffer not found for " << src.buf_name;
-                }
-                Buffer src_shape_buf = it_buf->second;
-
-                // Construct the shape load and guard it if the source may be
-                // NULL
-                PrimExpr src_raw_shape_val =
-                    cast(buffer->shape[k].dtype(),
-                         BufferLoad(src_shape_buf,
-                                    {IntImm(DataType::Int(32),
-                                            static_cast<int>(src.dim_idx))}));
-
-                // Check if this buffer is used (non-nullable)
-                bool src_is_used = used_param_buffers.count(src.handle_ptr);
-
+              for (auto rit = sources_it->second.rbegin(); rit != sources_it->second.rend();
+                   ++rit) {
+                const auto& src = *rit;
+                Var src_shape_ptr = shape_ptr_map.at(src.arg_name);
+                PrimExpr src_raw =
+                    prim::cast(LoadInt64ArrayElem(src_shape_ptr, static_cast<int>(src.dim_idx)),
+                               dim_ty);
                 if (is_first_source) {
-                  // Base case: use this shape value directly (we know at least
-                  // one is non-null from assert)
-                  if (src_is_used) {
-                    cascaded_value = src_raw_shape_val;
+                  if (src.is_used) {
+                    cascaded_value = src_raw;
                   } else {
-                    Var src_is_null = is_null_map[src.buf_name];
-                    cascaded_value = tvm::if_then_else(
-                        Not(src_is_null), src_raw_shape_val,
-                        make_const(src_raw_shape_val.dtype(), 0));
+                    Var src_is_null = is_null_map.at(src.arg_name);
+                    cascaded_value =
+                        tvm::if_then_else(prim::Not(src_is_null.as_or_throw<PrimExpr>()), src_raw,
+                                          MakeZero(dim_ty));
                   }
                   is_first_source = false;
                 } else {
-                  // if !is_null then use this shape, else use previous cascaded
-                  // value But if buffer is used (non-nullable), always use its
-                  // shape
-                  if (src_is_used) {
-                    cascaded_value = src_raw_shape_val;
+                  if (src.is_used) {
+                    cascaded_value = src_raw;
                   } else {
-                    Var src_is_null = is_null_map[src.buf_name];
-                    cascaded_value = tvm::if_then_else(
-                        Not(src_is_null), src_raw_shape_val, cascaded_value);
+                    Var src_is_null = is_null_map.at(src.arg_name);
+                    cascaded_value =
+                        tvm::if_then_else(prim::Not(src_is_null.as_or_throw<PrimExpr>()), src_raw,
+                                          cascaded_value);
                   }
                 }
               }
 
-              // Bind the variable to the cascaded expression
-              Var v_arg = GetRef<Var>(v);
+              Var v_arg = ffi::GetRef<Var>(v);
               defs_.emplace_back(v_arg);
-              (*def_map_)[v] = cascaded_value;
-              init_nest_.emplace_back(
-                  SeqStmt({tirx::Bind(v_arg, cascaded_value), Evaluate(0)}));
+              def_map_->insert_or_assign(v, cascaded_value);
+              init_nest_.emplace_back(tvm::Bind(v_arg, cascaded_value));
             } else {
-              // Single source or no special handling needed, use nullable
-              // binding. When the only source is NULL, bind m to 0 safely.
-              BindNullable(buffer->shape[k], shape_val, shape_element_name(k),
-                           true, is_null);
+              BindNullable(shape[k], shape_val, shape_element_name(k), true, is_null);
             }
           } else {
-            // Variable already bound, add assertion with nullable guard
-            PrimExpr cond = (it->second == shape_val);
-            BinderAddAssert(&analyzer_, cond, shape_element_name(k), &asserts_,
-                            is_null);
+            PrimExpr cond = (it->second.as_or_throw<PrimExpr>() == shape_val);
+            BinderAddAssert(analyzer_.get(), cond, shape_element_name(k), &asserts_, is_null);
           }
         } else {
-          // Constant dimension, just add assertion
-          BindNullable(buffer->shape[k], shape_val, shape_element_name(k), true,
-                       is_null);
+          BindNullable(shape[k], shape_val, shape_element_name(k), true, is_null);
         }
       }
     }
 
-    // strides field
-    // For sub-byte logical elements, stride semantics need special handling
-    // due to packed storage. The relationship is:
-    // - Last dimension: logical_stride = runtime_stride (packing is within
-    // elements)
-    // - Other dimensions: logical_stride = runtime_stride * pack_factor
+    // ── Section: strides ───────────────────────────────────────
     if (data_is_subtype) {
-      // For subtype, only process strides if there are explicit strides
-      // with symbolic variables that need binding
-      if (!buffer->strides.empty()) {
+      if (has_explicit_layout && !strides.empty()) {
         int pack_factor = 8 / logical_element_bits;
+        Var strides_ptr =
+            DLTensorGetFieldPtr(handle, tirx::kDLTensorStrides, arg_name + ".strides", is_null);
+        PrimExpr v_strides_is_null = IsNullPtr(strides_ptr);
 
-        Buffer buf_strides =
-            decl_buffer({IntImm(DataType::Int(32), buffer->strides.size())},
-                        tvm_shape_type, arg_name + ".strides");
-        def_handle_dtype_.Set(buf_strides->data,
-                              tirx::TypeAnnotation(tvm_shape_type));
-        init_nest_.emplace_back(
-            SeqStmt({tirx::Bind(buf_strides->data,
-                                tvm::if_then_else(
-                                    Not(is_null),
-                                    TVMArrayGet(DataType::Handle(), handle,
-                                                builtin::kDLTensorStrides),
-                                    make_zero(DataType::Handle()))),
-                     nop}));
-        init_nest_.emplace_back(DeclBuffer(buf_strides));
-        PrimExpr v_strides_is_null =
-            Call(DataType::Bool(1), builtin::isnullptr(), {buf_strides->data});
-
-        for (int k = static_cast<int>(buffer->strides.size()) - 1; k >= 0;
-             --k) {
-          DataType stride_dtype = buffer->strides[k].dtype();
+        for (int k = static_cast<int>(strides.size()) - 1; k >= 0; --k) {
+          PrimType stride_ty = strides[k].ty();
+          PrimExpr raw_stride = prim::cast(LoadInt64ArrayElem(strides_ptr, k), stride_ty);
           PrimExpr runtime_stride =
-              cast(stride_dtype,
-                   BufferLoad(buf_strides, {IntImm(DataType::Int(32), k)}));
-          runtime_stride =
-              tvm::if_then_else(Or(is_null, v_strides_is_null),
-                                make_const(stride_dtype, 0), runtime_stride);
+              tvm::if_then_else(is_null || v_strides_is_null, MakeZero(stride_ty), raw_stride);
 
-          // For the last dimension, logical stride = runtime stride
-          // For other dimensions, logical stride = runtime stride * pack_factor
-          PrimExpr logical_stride_val;
-          bool is_last_dim =
-              (k == static_cast<int>(buffer->strides.size()) - 1);
-          if (is_last_dim) {
-            logical_stride_val = runtime_stride;
-          } else {
-            logical_stride_val =
-                runtime_stride * make_const(stride_dtype, pack_factor);
-          }
-
-          // Relax stride check: if the expected stride is 0, allow any actual
-          // stride. This happens when one of the subsequent dimensions is 0.
-          // Also tolerate any stride when dim size is 1 (torch 2.1 DLPack bug).
-          RelaxedStrideCheck(k, buffer->strides[k], logical_stride_val,
-                             buffer->shape[k], is_null, stride_element_name(k));
+          bool is_last_dim = (k == static_cast<int>(strides.size()) - 1);
+          PrimExpr logical_stride_val =
+              is_last_dim ? runtime_stride : (runtime_stride * MakeConst(stride_ty, pack_factor));
+          RelaxedStrideCheck(k, strides[k], logical_stride_val, shape[k], is_null,
+                             stride_element_name(static_cast<size_t>(k)));
         }
       }
     } else {
-      // Non-subtype: normal stride handling
-      Buffer buf_strides =
-          decl_buffer({IntImm(DataType::Int(32), buffer->strides.size())},
-                      tvm_shape_type, arg_name + ".strides");
-      def_handle_dtype_.Set(buf_strides->data,
-                            tirx::TypeAnnotation(tvm_shape_type));
-      init_nest_.emplace_back(SeqStmt(
-          {tirx::Bind(buf_strides->data,
-                      tvm::if_then_else(Not(is_null),
-                                        TVMArrayGet(DataType::Handle(), handle,
-                                                    builtin::kDLTensorStrides),
-                                        make_zero(DataType::Handle()))),
-           nop}));
-      init_nest_.emplace_back(DeclBuffer(buf_strides));
-      PrimExpr v_strides_is_null =
-          Call(DataType::Bool(1), builtin::isnullptr(), {buf_strides->data});
+      Var strides_ptr =
+          DLTensorGetFieldPtr(handle, tirx::kDLTensorStrides, arg_name + ".strides", is_null);
+      PrimExpr v_strides_is_null = IsNullPtr(strides_ptr);
 
-      if (buffer->strides.empty()) {
-        // Assert the buffer is compact
-        DataType stype = buffer->DefaultIndexType();
-        PrimExpr expect_stride = make_const(stype, 1);
-        Array<PrimExpr> conds;
-        for (size_t i = buffer->shape.size(); i != 0; --i) {
+      if (!has_explicit_layout) {
+        // Assert the tensor has compact (C-contiguous) strides when strides != NULL.
+        PrimType stype = tensor_ty->DefaultIndexType();
+        PrimExpr expect_stride = MakeOne(stype);
+        PrimExpr zero_stride = MakeZero(stype);
+        ffi::Array<PrimExpr> conds;
+        for (size_t i = shape.size(); i != 0; --i) {
           size_t k = i - 1;
-          PrimExpr svalue = cast(
-              stype, BufferLoad(buf_strides, {IntImm(DataType::Int(32),
-                                                     static_cast<int>(k))}));
-          if (is_zero(analyzer_.Simplify(expect_stride))) {
-            LOG(WARNING) << "TileLang: Detected zero-dimension in compact "
-                         << "buffer strides calculation. "
-                         << "Relaxing check for " << stride_handle_name();
+          PrimExpr svalue = prim::cast(LoadInt64ArrayElem(strides_ptr, static_cast<int>(k)), stype);
+          if (prim::IsZero(analyzer_->Simplify(expect_stride))) {
+            LOG(WARNING) << "TileLang: Detected zero-dimension in compact tensor strides "
+                            "calculation. Relaxing check for "
+                         << stride_handle_name();
           }
-          conds.push_back(buffer->shape[k] == 1 || expect_stride == svalue ||
-                          expect_stride == 0);
-          expect_stride = expect_stride * buffer->shape[k];
+          PrimExpr dim_one = MakeOne(shape[k].ty());
+          conds.push_back(shape[k] == dim_one || expect_stride == svalue ||
+                          expect_stride == zero_stride);
+          expect_stride = expect_stride * prim::cast(shape[k], stype);
         }
-        std::ostringstream stride_err_msg;
-        stride_err_msg
-            << stride_handle_name()
-            << ": expected to be compact array, but got non-compact strides";
         if (!conds.empty()) {
-          PrimExpr all_ok =
-              foldl([](PrimExpr a, PrimExpr b,
-                       Span span) { return logical_and(a, b, span); },
-                    const_true(1), conds);
-          // Only check compactness when an explicit strides array is present.
+          std::ostringstream stride_err_msg;
+          stride_err_msg << stride_handle_name()
+                         << ": expected to be compact array, but got non-compact strides";
+          PrimExpr all_ok = prim::foldl(
+              [](PrimExpr a, PrimExpr b, Location loc) { return tvm::logical_and(a, b, loc); },
+              IntImm::Bool(true), conds);
           asserts_.emplace_back(AssertStmt(
-              Or(v_strides_is_null, all_ok), StringImm("RuntimeError"),
-              Array<StringImm>({StringImm(stride_err_msg.str())})));
-        }
-      } else if (buffer->buffer_type == kAutoBroadcast) {
-        PrimExpr stride_from_shape = 1;
-        for (size_t i = buffer->shape.size(); i != 0; --i) {
-          size_t k = i - 1;
-          DataType stride_dtype = buffer->strides[k].dtype();
-          PrimExpr explicit_stride = cast(
-              stride_dtype,
-              BufferLoad(buf_strides,
-                         {IntImm(DataType::Int(32), static_cast<int>(k))}));
-
-          PrimExpr stride_val = tvm::if_then_else(
-              v_strides_is_null, stride_from_shape, explicit_stride);
-
-          // Relax stride check: if the expected stride is 0, allow any actual
-          // stride. This happens when one of the subsequent dimensions is 0.
-          // Also tolerate any stride when dim size is 1 (torch 2.1 DLPack bug).
-          RelaxedStrideCheck(k, buffer->strides[k], stride_val,
-                             buffer->shape[k], is_null, stride_element_name(k));
+              is_null || v_strides_is_null || all_ok, StringImm("RuntimeError"),
+              ffi::Array<StringImm>({StringImm(stride_err_msg.str())})));
         }
       } else {
-        PrimExpr stride_from_shape = 1;
-
-        for (int k = static_cast<int>(buffer->strides.size()) - 1; k >= 0;
-             --k) {
-          DataType stride_dtype = buffer->strides[k].dtype();
-          PrimExpr explicit_stride =
-              cast(stride_dtype,
-                   BufferLoad(buf_strides, {IntImm(DataType::Int(32), k)}));
-          PrimExpr shape_stride =
-              cast(stride_dtype,
-                   BufferLoad(buf_shape, {IntImm(DataType::Int(32), k)}));
-
-          PrimExpr stride_val = tvm::if_then_else(
-              v_strides_is_null, stride_from_shape, explicit_stride);
-
-          // Relax stride check: if the expected stride is 0, allow any actual
-          // stride. This happens when one of the subsequent dimensions is 0.
-          // Also tolerate any stride when dim size is 1 (torch 2.1 DLPack bug).
-          RelaxedStrideCheck(k, buffer->strides[k], stride_val,
-                             buffer->shape[k], is_null, stride_element_name(k));
+        PrimExpr stride_from_shape = MakeOne(tensor_ty->DefaultIndexType());
+        for (int k = static_cast<int>(strides.size()) - 1; k >= 0; --k) {
+          PrimType stride_ty = strides[k].ty();
+          PrimExpr explicit_stride = prim::cast(LoadInt64ArrayElem(strides_ptr, k), stride_ty);
+          PrimExpr fallback_stride = prim::cast(stride_from_shape, stride_ty);
+          PrimExpr stride_val =
+              tvm::if_then_else(is_null || v_strides_is_null, fallback_stride, explicit_stride);
+          RelaxedStrideCheck(k, strides[k], stride_val, shape[k], is_null,
+                             stride_element_name(static_cast<size_t>(k)));
+          PrimExpr dim_val = GuardedPrim(
+              is_null,
+              prim::cast(LoadInt64ArrayElem(shape_ptr, k), tensor_ty->DefaultIndexType()),
+              MakeOne(tensor_ty->DefaultIndexType()));
+          stride_from_shape = stride_from_shape * dim_val;
         }
       }
     }
 
-    // Byte_offset field.
-    int data_bytes = GetVectorBytes(buffer->dtype);
-
-    if (const auto *const_offset = buffer->elem_offset.as<IntImmNode>()) {
-      // Constant elem_offset: only need consistency check, no need for
-      // additional Var binding.
-      PrimExpr actual_byte_offset = tvm::if_then_else(
-          Not(is_null),
-          TVMArrayGet(DataType::UInt(64), handle, builtin::kDLTensorByteOffset),
-          make_const(DataType::UInt(64), 0));
+    // ── Section: byte_offset ───────────────────────────────────
+    int64_t data_bytes = static_cast<int64_t>(dtype.StorageBytes());
+    PrimExpr actual_byte_offset = GuardedPrim(
+        is_null, DLTensorGetPrim(PrimType::UInt(64), handle, tirx::kDLTensorByteOffset),
+        IntImm(PrimType::UInt(64), 0));
+    if (const auto* const_offset = elem_offset.as<IntImmObj>()) {
       PrimExpr expect_byte_offset =
-          make_const(DataType::UInt(64), const_offset->value * data_bytes);
-      PrimExpr ok = (expect_byte_offset == actual_byte_offset);
-      BinderAddAssert(&analyzer_, ok, arg_name + ".byte_offset", &asserts_,
-                      is_null);
+          IntImm(PrimType::UInt(64), const_offset->value * ffi::BigInt(data_bytes));
+      BinderAddAssert(analyzer_.get(), expect_byte_offset == actual_byte_offset,
+                      arg_name + ".byte_offset", &asserts_, is_null);
     } else {
-      PrimExpr actual_byte_offset = tvm::if_then_else(
-          Not(is_null),
-          TVMArrayGet(DataType::UInt(64), handle, builtin::kDLTensorByteOffset),
-          make_const(DataType::UInt(64), 0));
-      PrimExpr expect_elem_off = cast(
-          buffer->elem_offset.dtype(),
-          (actual_byte_offset / make_const(DataType::UInt(64), data_bytes)));
-
-      BindNullable(buffer->elem_offset, expect_elem_off,
-                   arg_name + ".elem_offset", true, is_null);
-
-      if (buffer->offset_factor > 1) {
-        PrimExpr offset = buffer->elem_offset;
-        PrimExpr factor = make_const(offset.dtype(), buffer->offset_factor);
-        PrimExpr zero = make_zero(offset.dtype());
-        BindNullable(offset, truncmod(offset, factor),
-                     arg_name + ".elem_offset", true, is_null);
-      }
+      PrimExpr expect_elem_off = prim::cast(
+          truncdiv(actual_byte_offset, IntImm(PrimType::UInt(64), data_bytes)), elem_offset.ty());
+      BindNullable(elem_offset, expect_elem_off, arg_name + ".elem_offset", true, is_null);
     }
 
-    // device info.
-    // Define device_id from handle when available (so later passes can use it)
-    PrimExpr actual_dev_type = tvm::if_then_else(
-        Not(is_null),
-        TVMArrayGet(DataType::Int(32), handle, builtin::kDLTensorDeviceType),
-        make_zero(DataType::Int(32)));
-    PrimExpr actual_dev_id = tvm::if_then_else(
-        Not(is_null),
-        TVMArrayGet(DataType::Int(32), handle, builtin::kDLTensorDeviceId),
-        make_zero(DataType::Int(32)));
+    // ── Section: device ────────────────────────────────────────
+    PrimExpr actual_dev_type = GuardedPrim(
+        is_null, DLTensorGetPrim(PrimType::Int(32), handle, tirx::kDLTensorDeviceType),
+        IntImm::Int32(0));
+    PrimExpr actual_dev_id = GuardedPrim(
+        is_null, DLTensorGetPrim(PrimType::Int(32), handle, tirx::kDLTensorDeviceId),
+        IntImm::Int32(0));
 
-    // Host storage has no execution device id. Only device-resident parameters
-    // participate in the execution-device consistency check.
-    bool host_mapped = host_mapped_buffers.count(buffer->data.get());
+    bool host_mapped = is_host_mapped(handle, tensor);
     if (!host_mapped) {
-      BindNullable(device_id, actual_dev_id, arg_name + ".device_id", true,
-                   is_null);
+      BindNullable(device_id, actual_dev_id, arg_name + ".device_id", true, is_null);
     }
-    // Check device_type consistency (device_id equality is implicitly ensured
-    // by binding above)
     {
-      PrimExpr expected_dev_type = host_mapped ? Integer(kDLCPU) : device_type;
+      PrimExpr expected_dev_type =
+          host_mapped ? PrimExpr(IntImm::Int32(static_cast<int>(kDLCPU))) : device_type;
       PrimExpr ok = (expected_dev_type == actual_dev_type);
       std::ostringstream device_msg;
-      device_msg << "kernel " << kernel_nm << " input " << buf_nm
-                 << " device_type mismatch";
-      if (const auto *const_device_type = expected_dev_type.as<IntImmNode>()) {
-        device_msg << ", expected "
-                   << runtime::DLDeviceType2Str(
-                          static_cast<int>(const_device_type->value));
+      device_msg << "kernel " << kernel_nm << " input " << buf_nm << " device_type mismatch";
+      if (auto const_dt = AsConstInt(expected_dev_type)) {
+        device_msg << ", expected " << runtime::DLDeviceType2Str(static_cast<int>(*const_dt));
       }
-      asserts_.emplace_back(
-          AssertStmt(Or(is_null, ok), StringImm("RuntimeError"),
-                     Array<StringImm>({StringImm(device_msg.str())})));
+      asserts_.emplace_back(AssertStmt(
+          is_null || ok, StringImm("RuntimeError"),
+          ffi::Array<StringImm>({StringImm(device_msg.str())})));
     }
 
-    // Data field.  Because the validation of the data field may depend
-    // on a dynamic size defined by the other DLTensor* parameters, this
-    // field must be generated last.
-    // Bind data pointer using expression-level guard to avoid deref on NULL.
+    // ── Section: data pointer & decl_tensor ────────────────────
     {
-      Var vptr(buffer->data);
-      PrimExpr data_ptr = tvm::if_then_else(
-          Not(is_null),
-          TVMArrayGet(DataType::Handle(), handle, builtin::kDLTensorData),
-          make_zero(DataType::Handle()));
+      Expr raw_data = GuardedExpr(
+          is_null,
+          Call(PtrType::VoidPtrType(), tirx::abi_field_get_op(),
+               {handle, IntImm::Int32(0), IntImm::Int32(tirx::kDLTensorData)}),
+          tirx::ConstHandle(0));
       if (host_mapped) {
-        const auto *type = device_type.as<IntImmNode>();
-        ICHECK(type && (type->value == kDLCUDA || type->value == kDLExtDev))
-            << "Host-mapped buffers require a CUDA or Ascend device";
-        const char *host_mapped_pointer_func =
-            type->value == kDLCUDA ? "tl.cuda.get_host_mapped_pointer"
-                                   : "tl.ascend.get_host_mapped_pointer";
-        data_ptr = Call(DataType::Handle(), builtin::tvm_call_packed(),
-                        {StringImm(host_mapped_pointer_func), data_ptr});
+        auto dev_type_opt = AsConstInt(device_type);
+        ICHECK(dev_type_opt.has_value() &&
+               (*dev_type_opt == kDLCUDA || *dev_type_opt == kDLExtDev))
+            << "Host-mapped tensors require a CUDA or Ascend device";
+        const char* host_mapped_pointer_func =
+            (*dev_type_opt == kDLCUDA) ? "tl.cuda.get_host_mapped_pointer"
+                                       : "tl.ascend.get_host_mapped_pointer";
+        raw_data = Call(PtrType::VoidPtrType(), tirx::call_packed_op(),
+                        {StringImm(host_mapped_pointer_func), raw_data});
       }
-      BindNullable(buffer->data, data_ptr, arg_name + ".data", true, is_null);
 
-      // Check if the data pointer is NULL.  This check is skipped for
-      // size-0 arrays and also skipped when handle itself is NULL.
-      PrimExpr alloc_size = IntImm(buffer->DefaultIndexType(), 1);
-      for (const auto &dim : buffer->shape) {
-        alloc_size = alloc_size * dim;
-      }
-      // Improve message: kernel/buffer naming for data pointer null check
-      std::string kernel_nm2 = arg_name;
-      std::string buf_nm2 = arg_name;
-      size_t dot_pos2 = arg_name.find('.');
-      if (dot_pos2 != std::string::npos) {
-        kernel_nm2 = arg_name.substr(0, dot_pos2);
-        buf_nm2 = arg_name.substr(dot_pos2 + 1);
+      PtrType data_ptr_ty = tensor_ty->DataPtrType();
+      Expr typed_data = tirx::reinterpret(data_ptr_ty, raw_data);
+      Var data_var(std::string(tensor->name) + ".data", data_ptr_ty);
+      BindNullable(data_var, typed_data, arg_name + ".data", true, is_null);
+
+      // Check if data pointer is NULL (skipped for size-0 tensors or NULL handles).
+      PrimType index_ty = tensor_ty->DefaultIndexType();
+      PrimExpr alloc_size = MakeOne(index_ty);
+      for (const PrimExpr& dim : shape) {
+        alloc_size = alloc_size * prim::cast(dim, index_ty);
       }
       std::ostringstream data_msg;
-      data_msg << "kernel " << kernel_nm2 << " input " << buf_nm2
-               << " data pointer is NULL";
+      data_msg << "kernel " << kernel_nm << " input " << buf_nm << " data pointer is NULL";
       PrimExpr data_ptr_ok =
-          Or(is_null, Or(alloc_size == 0, !Call(DataType::Bool(),
-                                                builtin::isnullptr(), {vptr})));
-      asserts_.emplace_back(
-          AssertStmt(data_ptr_ok, StringImm("RuntimeError"),
-                     Array<StringImm>({StringImm(data_msg.str())})));
+          is_null || (alloc_size == MakeZero(index_ty)) || prim::Not(IsNullPtr(data_var));
+      asserts_.emplace_back(AssertStmt(
+          data_ptr_ok, StringImm("RuntimeError"),
+          ffi::Array<StringImm>({StringImm(data_msg.str())})));
 
-      // mark alignment of external bufs
-      init_nest_.emplace_back(
-          AttrStmt(vptr, tirx::attr::storage_alignment,
-                   IntImm(DataType::Int(32), buffer->data_alignment), nop));
-
-      def_handle_dtype_.Set(vptr, tirx::TypeAnnotation(buffer->dtype));
+      // Declare the TensorVar backed by the bound typed pointer and annotate alignment.
+      decl_tensors_.emplace_back(tvm::Bind(
+          tensor, Call(tensor_ty, tirx::decl_tensor_op(), {data_var}, {}, {tensor_ty})));
+      if (tensor_ty->data_alignment > 1) {
+        Stmt align_stmt =
+            Evaluate(Call(PrimType::Void(), tirx::assume_aligned_op(),
+                          {tensor, IntImm::Int32(tensor_ty->data_alignment)}));
+        PrimExpr aligned_cond =
+            analyzer_->Simplify(prim::Not(is_null) && (alloc_size != MakeZero(index_ty)));
+        if (prim::IsOne(aligned_cond)) {
+          decl_tensors_.emplace_back(std::move(align_stmt));
+        } else if (!prim::IsZero(aligned_cond)) {
+          decl_tensors_.emplace_back(If(aligned_cond, SeqStmt({std::move(align_stmt)})));
+        }
+      }
     }
   }
 }
 
-} // namespace tl
-} // namespace tvm
+}  // namespace tl
+}  // namespace tvm

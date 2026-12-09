@@ -24,10 +24,11 @@ from typing import (
 from collections.abc import Callable
 from collections.abc import Iterable
 
-from tilelang import tvm as tvm
-from tilelang.language.eager import PrimFunc, prim_func, JITFunc
+import tvm_tirx as tvm
+from tvm_tirx.tirx import Function
+from tilelang.language.eager import prim_func, JITFunc
 from tilelang.language.eager.builder import _make_jit_key
-from tvm.target import Target
+from tvm_tirx.target import Target
 from contextlib import nullcontext
 
 from tilelang.jit.kernel import JITKernel
@@ -84,12 +85,12 @@ class _CallFormCache:
 
 
 def _merge_func_compile_args(
-    func: PrimFunc[_KP, _T],
+    func: Function,
     out_idx: list[int] | int | None,
     pass_configs: dict[str, Any] | None,
     compile_flags: list[str] | str | None,
 ) -> tuple[list[int] | int | None, dict[str, Any] | None, list[str] | str | None]:
-    assert isinstance(func, PrimFunc), f"target function must be a PrimFunc but got {type(func)}"
+    assert isinstance(func, Function), f"target function must be a Function but got {type(func)}"
 
     func_attrs = func.attrs
     if func_attrs and "tilelang_out_idx" in func_attrs:
@@ -115,7 +116,7 @@ def _merge_func_compile_args(
 
 
 def compile(
-    func: PrimFunc[_KP, _T] = None,
+    func: Function = None,
     out_idx: list[int] | int | None = None,
     execution_backend: Literal["auto", "tvm_ffi", "cython", "nvrtc", "torch", "cutedsl", "pto"] | None = None,
     target: TargetLike | None = None,
@@ -186,7 +187,7 @@ class _ProcessCompileConfig:
 @dataclass(frozen=True)
 class _ProcessCompileTask:
     key: str
-    func: PrimFunc[Any, Any]
+    func: Function
     out_idx: list[int] | int | None
     pass_configs: dict[str, Any]
     compile_flags: list[str] | str | None
@@ -219,7 +220,7 @@ def _compile_in_process(config: _ProcessCompileConfig, task: _ProcessCompileTask
 
 
 def _par_compile_process(
-    funcs: list[PrimFunc[_KP, _T]],
+    funcs: list[Function],
     out_idx: list[int] | int | None,
     execution_backend: Literal["auto", "tvm_ffi", "cython", "nvrtc", "torch", "cutedsl", "pto"] | None,
     target: TargetLike | None,
@@ -338,7 +339,7 @@ def _par_compile_process(
 
 
 def par_compile(
-    funcs: Iterable[PrimFunc[_KP, _T]],
+    funcs: Iterable[Function],
     out_idx: list[int] | int | None = None,
     execution_backend: Literal["auto", "tvm_ffi", "cython", "nvrtc", "torch", "cutedsl", "pto"] | None = None,
     target: TargetLike | None = None,
@@ -559,29 +560,21 @@ class JITImpl(Generic[_P, _KP, _T, _Ret]):
         self._tuner_cache: dict[tuple, Kernel] = {}
 
     def _get_frontend_target_context(self):
-        if self.target is None:
-            return nullcontext()
-        try:
-            target = determine_target(self.target, return_object=True)
-        except Exception:
-            return nullcontext()
-        if isinstance(target, Target):
-            return target
         return nullcontext()
 
-    def get_tir(self, *args: _P.args, **kwargs: _P.kwargs) -> PrimFunc[_KP, _T]:
+    def get_tir(self, *args: _P.args, **kwargs: _P.kwargs) -> Function:
         """
-        Retrieve a TIR (Tensor Intermediate Representation) PrimFunc from the stored callable or object.
+        Retrieve a TIR (Tensor Intermediate Representation) Function from the stored callable or object.
         """
         self.initialize_jit_mode(*args, **kwargs)
         with self._get_frontend_target_context():
-            if isinstance(self.func, PrimFunc):
+            if isinstance(self.func, Function):
                 tir = self.func
             elif callable(self.func):
                 tir = self.func(*args, **kwargs)
             else:
                 raise ValueError(f"Invalid function type: {type(self.func)}")
-        assert isinstance(tir, PrimFunc), f"target function must be a PrimFunc but got {type(tir)}"
+        assert isinstance(tir, Function), f"target function must be a Function but got {type(tir)}"
         return tir
 
     def _infer_jit_mode(self, *args: _P.args, **kwargs: _P.kwargs) -> Literal["lazy", "eager"]:
@@ -684,7 +677,7 @@ class JITImpl(Generic[_P, _KP, _T, _Ret]):
             )
 
             if self.debug_root_path:
-                if isinstance(self.func, PrimFunc):
+                if isinstance(self.func, Function):
                     func_name = self.func.attrs["global_symbol"]
                 else:
                     func_name = getattr(self.func, "__name__", "jit_kernel")
@@ -798,7 +791,7 @@ def jit(
 
 
 def jit(
-    func: Callable[_P, _T] | PrimFunc | None = None,
+    func: Callable[_P, _T] | Function | None = None,
     *,  # Indicates subsequent arguments are keyword-only
     out_idx: list[int] | int | None = None,
     target: TargetLike | None = None,

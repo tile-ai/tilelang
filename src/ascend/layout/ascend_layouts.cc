@@ -1,19 +1,24 @@
 /*!
  * \file ascend/layout/ascend_layouts.cc
- * \brief Ascend fractal/NZ layout constructors and analysis (moved out of the
- *  generic src/layout/ tree).
+ * \brief Ascend fractal/NZ layout constructors and analysis on external apache/tvm-tirx.
  */
 
-#include "support/check.h"
-#include <algorithm>
-#include <tvm/arith/analyzer.h>
-#include <tvm/ffi/reflection/registry.h>
-#include <tvm/runtime/logging.h>
-#include <tvm/tirx/op.h>
-
 #include "ascend/layout/ascend_layouts.h"
-#include "ascend/op/utils.h"
+
+#include <tvm/ffi/reflection/registry.h>
+#include <tvm/ir/prim/op.h>
+#include <tvm/runtime/logging.h>
+#include <tvm/sym/analyzer.h>
+#include <tvm/tirx/layout.h>
+#include <tvm/tirx/type.h>
+
+#include <algorithm>
+#include <string>
+#include <utility>
+
 #include "layout/layout.h"
+#include "support/check.h"
+#include "support/tirx_compat.h"
 
 namespace tvm {
 namespace tl {
@@ -21,74 +26,52 @@ namespace tl {
 using namespace tirx;
 using namespace ffi;
 
-// Expand a 2-D base layout to the rank of \p buffer by prepending the leading
-// (batch) dimensions of the buffer shape. Local copy of the swizzle helper so
-// this file does not depend on gemm_layouts.cc internals.
-static Layout ExpandLayout2D(const Layout &base, const Buffer &buffer) {
+static Layout ExpandLayout2D(const Layout& base, const TensorVar& buffer) {
+  const auto& shape = buffer.shape();
   Array<PrimExpr> leading_shape;
-  leading_shape.reserve(buffer->shape.size() - 2);
-  for (size_t i = 0; i + 2 < buffer->shape.size(); ++i) {
-    leading_shape.push_back(buffer->shape[i]);
+  leading_shape.reserve(shape.size() - 2);
+  for (size_t i = 0; i + 2 < shape.size(); ++i) {
+    leading_shape.push_back(shape[i]);
   }
   return base->Expand(leading_shape);
 }
 
-// Ascend fractal layout for Cube operands. A logical [.., rows, cols] tile is
-// physically stored as [.., cols / C0, rows / 16, 16, C0], matching the MTE2
-// ND2NZ convention where the contiguous axis (cols) is grouped by C0 and is the
-// outer physical major. Within a fractal the row lane remains stride C0 and the
-// column lane remains stride 1. MajorK means cols is the reduce-K axis; MajorMN
-// means cols is the output M/N axis. The legacy NZ API remains an alias of
-// MajorK while the frontend migrates to explicit major names.
 static constexpr int kAscendRowFractal = 16;
 
 namespace {
 
-// Canonical Ascend layouts retain their semantic kind and logical axis roles.
-// Small extents can simplify different forward maps to the same expressions,
-// so these properties cannot always be reconstructed from the map alone.
 class AscendFractalLayoutNode : public LayoutNode {
-public:
+ public:
   AscendFractalLayoutNode() = default;
-  AscendFractalLayoutNode(Array<PrimExpr> input_size, Array<Var> forward_vars,
+  AscendFractalLayoutNode(Array<PrimExpr> input_size, Array<PrimVar> forward_vars,
                           Array<PrimExpr> forward_index, AscendFractalKind kind)
-      : LayoutNode(std::move(input_size), std::move(forward_vars),
-                   std::move(forward_index)),
+      : LayoutNode(std::move(input_size), std::move(forward_vars), std::move(forward_index)),
         kind_(static_cast<int>(kind)) {}
 
-  AscendFractalKind Kind() const {
-    return static_cast<AscendFractalKind>(kind_);
-  }
-  Layout Expand(const Array<PrimExpr> &leading_shape) const final;
+  AscendFractalKind Kind() const { return static_cast<AscendFractalKind>(kind_); }
+  Layout Expand(const Array<PrimExpr>& leading_shape) const final;
 
   static void RegisterReflection() {
     namespace refl = reflection;
-    refl::ObjectDef<AscendFractalLayoutNode>().def_ro(
-        "kind", &AscendFractalLayoutNode::kind_);
+    refl::ObjectDef<AscendFractalLayoutNode>().def_ro("kind", &AscendFractalLayoutNode::kind_);
   }
 
-  TVM_FFI_DECLARE_OBJECT_INFO_FINAL("tl.AscendFractalLayout",
-                                    AscendFractalLayoutNode, LayoutNode);
-  static constexpr TVMFFISEqHashKind _type_s_eq_hash_kind =
-      kTVMFFISEqHashKindTreeNode;
+  TVM_FFI_DECLARE_OBJECT_INFO_FINAL("tl.AscendFractalLayout", AscendFractalLayoutNode, LayoutNode);
+  static constexpr TVMFFISEqHashKind _type_s_eq_hash_kind = kTVMFFISEqHashKindTreeNode;
 
-private:
+ private:
   int kind_{-1};
 };
 
-Layout MakeTaggedAscendFractalLayout(Array<PrimExpr> input_size,
-                                     Array<Var> forward_vars,
-                                     Array<PrimExpr> forward_index,
-                                     AscendFractalKind kind) {
+Layout MakeTaggedAscendFractalLayout(Array<PrimExpr> input_size, Array<PrimVar> forward_vars,
+                                     Array<PrimExpr> forward_index, AscendFractalKind kind) {
   ObjectPtr<LayoutNode> node = make_object<AscendFractalLayoutNode>(
-      std::move(input_size), std::move(forward_vars), std::move(forward_index),
-      kind);
+      std::move(input_size), std::move(forward_vars), std::move(forward_index), kind);
   return Layout(std::move(node));
 }
 
 std::pair<LogicalAxis, LogicalAxis> GetAxesForKind(AscendFractalKind kind) {
-  ICHECK(kind == AscendFractalKind::kMajorK ||
-         kind == AscendFractalKind::kMajorMN ||
+  ICHECK(kind == AscendFractalKind::kMajorK || kind == AscendFractalKind::kMajorMN ||
          kind == AscendFractalKind::kL0C || kind == AscendFractalKind::kSF);
   if (kind == AscendFractalKind::kMajorMN) {
     return {LogicalAxis::kRow, LogicalAxis::kCol};
@@ -96,273 +79,239 @@ std::pair<LogicalAxis, LogicalAxis> GetAxesForKind(AscendFractalKind kind) {
   return {LogicalAxis::kCol, LogicalAxis::kRow};
 }
 
-Layout
-AscendFractalLayoutNode::Expand(const Array<PrimExpr> &leading_shape) const {
+Layout AscendFractalLayoutNode::Expand(const Array<PrimExpr>& leading_shape) const {
   Layout expanded = LayoutNode::Expand(leading_shape);
   if (leading_shape.empty()) {
     return expanded;
   }
-  return MakeTaggedAscendFractalLayout(expanded->InputShape(),
-                                       expanded->InputVars(),
+  return MakeTaggedAscendFractalLayout(expanded->InputShape(), expanded->InputVars(),
                                        expanded->GetForwardIndex(), Kind());
 }
 
-} // namespace
+}  // namespace
 
-bool IsAscendFractalLayout(const Layout &layout) {
+bool IsAscendFractalLayout(const Layout& layout) {
   return layout.defined() && layout.as<AscendFractalLayoutNode>() != nullptr;
 }
 
-// Column fractal C0 = 32 bytes / element_size, expressed from element bits.
 int AscendC0(int element_bits) {
   ICHECK(element_bits > 0 && 256 % element_bits == 0)
       << "Ascend NZ layout: unsupported element bits=" << element_bits;
   return 256 / element_bits;
 }
 
-static Layout MakeAscendMajorKLayout2D(PrimExpr rows, PrimExpr cols,
-                                       int element_bits) {
-  PrimExpr c0 = Integer(AscendC0(element_bits));
-  PrimExpr row_frac = Integer(kAscendRowFractal);
-  auto [i, j] = MakeLayoutVars<2>(); // i: row, j: col
-  PrimExpr ro = FloorDiv(i, row_frac);
-  PrimExpr ri = FloorMod(i, row_frac);
-  PrimExpr co = FloorDiv(j, c0);
-  PrimExpr ci = FloorMod(j, c0);
-  return MakeTaggedAscendFractalLayout(Array<PrimExpr>{rows, cols}, {i, j},
-                                       {co, ro, ri, ci},
+static Layout MakeAscendMajorKLayout2D(PrimExpr rows, PrimExpr cols, int element_bits) {
+  PrimExpr c0 = IntImm::Int32(AscendC0(element_bits));
+  PrimExpr row_frac = IntImm::Int32(kAscendRowFractal);
+  auto [i, j] = MakeLayoutVars<2>();
+  PrimExpr ro = prim::FloorDiv(i, row_frac);
+  PrimExpr ri = prim::FloorMod(i, row_frac);
+  PrimExpr co = prim::FloorDiv(j, c0);
+  PrimExpr ci = prim::FloorMod(j, c0);
+  return MakeTaggedAscendFractalLayout(Array<PrimExpr>{rows, cols}, {i, j}, {co, ro, ri, ci},
                                        AscendFractalKind::kMajorK);
 }
 
-// MajorMN fractal: the contiguous output M/N axis is the rows axis (dim -2)
-// instead of the cols axis, so the C0 grouping falls on rows and the 16-fractal
-// grouping falls on cols. The forward map is the "swapped" form
-// (i, j) -> [i / C0, j / 16, j % 16, i % C0], recognized by
-// TryExtractAscendFractalLayout as c0_axis == kRow.
-static Layout MakeAscendMajorMNLayout2D(PrimExpr rows, PrimExpr cols,
-                                        int element_bits) {
-  PrimExpr c0 = Integer(AscendC0(element_bits));
-  PrimExpr row_frac = Integer(kAscendRowFractal);
-  auto [i, j] =
-      MakeLayoutVars<2>(); // i: row (contiguous M/N axis), j: col (reduce-K)
-  PrimExpr co = FloorDiv(i, c0);
-  PrimExpr ci = FloorMod(i, c0);
-  PrimExpr ro = FloorDiv(j, row_frac);
-  PrimExpr ri = FloorMod(j, row_frac);
-  return MakeTaggedAscendFractalLayout(Array<PrimExpr>{rows, cols}, {i, j},
-                                       {co, ro, ri, ci},
+static Layout MakeAscendMajorMNLayout2D(PrimExpr rows, PrimExpr cols, int element_bits) {
+  PrimExpr c0 = IntImm::Int32(AscendC0(element_bits));
+  PrimExpr row_frac = IntImm::Int32(kAscendRowFractal);
+  auto [i, j] = MakeLayoutVars<2>();
+  PrimExpr co = prim::FloorDiv(i, c0);
+  PrimExpr ci = prim::FloorMod(i, c0);
+  PrimExpr ro = prim::FloorDiv(j, row_frac);
+  PrimExpr ri = prim::FloorMod(j, row_frac);
+  return MakeTaggedAscendFractalLayout(Array<PrimExpr>{rows, cols}, {i, j}, {co, ro, ri, ci},
                                        AscendFractalKind::kMajorMN);
 }
 
-static void CheckStaticDivisible(const PrimExpr &value, int divisor,
-                                 const std::string &what) {
+static void CheckStaticDivisible(const PrimExpr& value, int divisor, const std::string& what) {
   if (divisor <= 1) {
     return;
   }
-  arith::Analyzer analyzer;
-  PrimExpr simplified = analyzer.Simplify(value);
-  const int64_t *int_value = as_const_int(simplified);
-  ICHECK(int_value != nullptr)
-      << what << " requires a static extent to verify divisibility by "
-      << divisor << ", got " << value;
+  sym::Analyzer analyzer;
+  PrimExpr simplified = analyzer->Simplify(value);
+  auto int_value = AsConstInt(simplified);
+  ICHECK(int_value.has_value()) << what << " requires a static extent to verify divisibility by "
+                                << divisor << ", got " << value;
   ICHECK(*int_value % divisor == 0)
-      << what << " requires K-axis extent to be divisible by " << divisor
-      << ", got " << *int_value
+      << what << " requires K-axis extent to be divisible by " << divisor << ", got " << *int_value
       << ". For blockscaled GEMM, GM->L1 copy supports auto padding for "
          "tail K values, so allocate the L1/L0 K axis to a multiple of "
       << divisor << ".";
 }
 
-Layout MakeAscendMajorKLayout(const Buffer &buffer, int k_align) {
-  ICHECK(buffer.defined() && buffer->shape.size() >= 2)
-      << "MakeAscendMajorKLayout expects rank >= 2 buffer";
-  size_t n = buffer->shape.size();
-  PrimExpr rows = buffer->shape[n - 2];
-  PrimExpr cols = buffer->shape[n - 1];
+Layout MakeAscendMajorKLayout(const TensorVar& buffer, int k_align) {
+  const auto& shape = buffer.shape();
+  ICHECK(shape.size() >= 2) << "MakeAscendMajorKLayout expects rank >= 2 buffer";
+  size_t n = shape.size();
+  PrimExpr rows = shape[n - 2];
+  PrimExpr cols = shape[n - 1];
   CheckStaticDivisible(cols, k_align,
-                       "Ascend MajorK layout for " + buffer->name);
-  auto base = MakeAscendMajorKLayout2D(rows, cols, buffer->dtype.bits());
+                       "Ascend MajorK layout for " + std::string(buffer->name));
+  auto base = MakeAscendMajorKLayout2D(rows, cols, buffer.dtype().bits());
   return ExpandLayout2D(base, buffer);
 }
 
-Layout MakeAscendMajorMNLayout(const Buffer &buffer, int k_align) {
-  // For a [.., K, MN] logical tile the contiguous rows axis (dim -2) is the
-  // output M/N axis, so C0 groups rows and the 16-fractal groups cols. This is
-  // the swapped counterpart of MajorK and yields c0_axis == kRow.
-  ICHECK(buffer.defined() && buffer->shape.size() >= 2)
-      << "MakeAscendMajorMNLayout expects rank >= 2 buffer";
-  size_t n = buffer->shape.size();
-  PrimExpr rows = buffer->shape[n - 2];
-  PrimExpr cols = buffer->shape[n - 1];
+Layout MakeAscendMajorMNLayout(const TensorVar& buffer, int k_align) {
+  const auto& shape = buffer.shape();
+  ICHECK(shape.size() >= 2) << "MakeAscendMajorMNLayout expects rank >= 2 buffer";
+  size_t n = shape.size();
+  PrimExpr rows = shape[n - 2];
+  PrimExpr cols = shape[n - 1];
   CheckStaticDivisible(rows, k_align,
-                       "Ascend MajorMN layout for " + buffer->name);
-  auto base = MakeAscendMajorMNLayout2D(rows, cols, buffer->dtype.bits());
+                       "Ascend MajorMN layout for " + std::string(buffer->name));
+  auto base = MakeAscendMajorMNLayout2D(rows, cols, buffer.dtype().bits());
   return ExpandLayout2D(base, buffer);
 }
 
-Layout MakeAscendNZLayout(const Buffer &buffer) {
-  return MakeAscendMajorKLayout(buffer);
-}
+Layout MakeAscendNZLayout(const TensorVar& buffer) { return MakeAscendMajorKLayout(buffer); }
 
-Layout MakeAscendCompactNZLayout(const Buffer &buffer) {
-  if (!buffer.defined() || buffer->shape.size() < 2) {
-    TVM_FFI_THROW(ValueError)
-        << "Compact Ascend NZ layout expects a rank >= 2 buffer";
+Layout MakeAscendCompactNZLayout(const TensorVar& buffer) {
+  const auto& shape = buffer.shape();
+  if (shape.size() < 2) {
+    TVM_FFI_THROW(ValueError) << "Compact Ascend NZ layout expects a rank >= 2 buffer";
   }
 
-  int c0 = AscendC0(buffer->dtype.bits());
-  const PrimExpr &cols = buffer->shape.back();
-  const int64_t *cols_value = as_const_int(cols);
-  if (cols_value == nullptr) {
-    TVM_FFI_THROW(ValueError)
-        << "Compact Ascend NZ layout requires a static column extent, got "
-        << cols;
+  int c0 = AscendC0(buffer.dtype().bits());
+  const PrimExpr& cols = shape.back();
+  auto cols_value = AsConstInt(cols);
+  if (!cols_value.has_value()) {
+    TVM_FFI_THROW(ValueError) << "Compact Ascend NZ layout requires a static column extent, got "
+                              << cols;
   }
   if (*cols_value % c0 != 0) {
-    TVM_FFI_THROW(ValueError)
-        << "Compact Ascend NZ layout requires columns divisible by C0=" << c0
-        << ", got " << *cols_value;
+    TVM_FFI_THROW(ValueError) << "Compact Ascend NZ layout requires columns divisible by C0=" << c0
+                              << ", got " << *cols_value;
   }
 
-  Array<IterVar> iter_vars;
-  iter_vars.reserve(buffer->shape.size());
-  for (size_t i = 0; i < buffer->shape.size(); ++i) {
-    iter_vars.push_back(MakeIterVar("i" + std::to_string(i), buffer->shape[i]));
+  Array<PrimVar> vars;
+  vars.reserve(shape.size());
+  for (size_t i = 0; i < shape.size(); ++i) {
+    vars.push_back(PrimVar("i" + std::to_string(i), shape[i].ty()));
   }
 
-  PrimExpr stage = Integer(0);
-  for (size_t i = 0; i + 2 < buffer->shape.size(); ++i) {
-    stage = stage * buffer->shape[i] + iter_vars[i]->var;
+  PrimExpr stage = IntImm::Int32(0);
+  for (size_t i = 0; i + 2 < shape.size(); ++i) {
+    stage = stage * shape[i] + vars[i];
   }
-  const PrimExpr &row = iter_vars[iter_vars.size() - 2]->var;
-  const PrimExpr &col = iter_vars.back()->var;
-  PrimExpr c0_expr = Integer(c0);
-  PrimExpr c0_groups = FloorDiv(cols, c0_expr);
-  return Layout(iter_vars, {stage * c0_groups + FloorDiv(col, c0_expr), row,
-                            FloorMod(col, c0_expr)});
+  const PrimExpr& row = vars[vars.size() - 2];
+  const PrimExpr& col = vars.back();
+  PrimExpr c0_expr = IntImm::Int32(c0);
+  PrimExpr c0_groups = prim::FloorDiv(cols, c0_expr);
+  return Layout(shape, vars, {stage * c0_groups + prim::FloorDiv(col, c0_expr), row,
+                              prim::FloorMod(col, c0_expr)});
 }
 
-bool IsAscendCompactNZLayout(const Layout &layout, const Buffer &buffer) {
-  if (!layout.defined() || !buffer.defined() || buffer->shape.size() < 2) {
+bool IsAscendCompactNZLayout(const Layout& layout, const TensorVar& buffer) {
+  const auto& shape = buffer.shape();
+  if (!layout.defined() || shape.size() < 2) {
     return false;
   }
-  int bits = buffer->dtype.bits();
-  if (bits <= 0 || 256 % bits != 0)
-    return false;
-  const int64_t *cols = as_const_int(buffer->shape.back());
-  if (cols == nullptr || *cols % AscendC0(bits) != 0)
-    return false;
+  int bits = buffer.dtype().bits();
+  if (bits <= 0 || 256 % bits != 0) return false;
+  auto cols = AsConstInt(shape.back());
+  if (!cols.has_value() || *cols % AscendC0(bits) != 0) return false;
   Layout expected = MakeAscendCompactNZLayout(buffer);
   return layout->IsEqual(expected.get());
 }
 
 static Layout MakeAscendL0CLayout2D(PrimExpr rows, PrimExpr cols) {
-  PrimExpr frac = Integer(kAscendRowFractal);
-  auto [i, j] = MakeLayoutVars<2>(); // i: M row, j: N col
-  PrimExpr mo = FloorDiv(i, frac);
-  PrimExpr mi = FloorMod(i, frac);
-  PrimExpr no = FloorDiv(j, frac);
-  PrimExpr ni = FloorMod(j, frac);
-  return MakeTaggedAscendFractalLayout(Array<PrimExpr>{rows, cols}, {i, j},
-                                       {no, mo, mi, ni},
+  PrimExpr frac = IntImm::Int32(kAscendRowFractal);
+  auto [i, j] = MakeLayoutVars<2>();
+  PrimExpr mo = prim::FloorDiv(i, frac);
+  PrimExpr mi = prim::FloorMod(i, frac);
+  PrimExpr no = prim::FloorDiv(j, frac);
+  PrimExpr ni = prim::FloorMod(j, frac);
+  return MakeTaggedAscendFractalLayout(Array<PrimExpr>{rows, cols}, {i, j}, {no, mo, mi, ni},
                                        AscendFractalKind::kL0C);
 }
 
-Layout MakeAscendL0CLayout(const Buffer &buffer) {
-  ICHECK(buffer.defined()) << "L0C layout expects a defined buffer";
-  ICHECK(buffer->shape.size() >= 2)
-      << "L0C layout expects rank >= 2 buffer, got rank="
-      << buffer->shape.size();
-  size_t ndim = buffer->shape.size();
-  PrimExpr rows = buffer->shape[ndim - 2];
-  PrimExpr cols = buffer->shape[ndim - 1];
+Layout MakeAscendL0CLayout(const TensorVar& buffer) {
+  const auto& shape = buffer.shape();
+  ICHECK(shape.size() >= 2) << "L0C layout expects rank >= 2 buffer, got rank=" << shape.size();
+  size_t ndim = shape.size();
+  PrimExpr rows = shape[ndim - 2];
+  PrimExpr cols = shape[ndim - 1];
   auto base = MakeAscendL0CLayout2D(rows, cols);
   return ExpandLayout2D(base, buffer);
 }
 
 static Layout MakeAscendSFLayout2D(PrimExpr mn, PrimExpr k, int element_bits) {
-  PrimExpr mn_frac = Integer(kAscendRowFractal);
+  PrimExpr mn_frac = IntImm::Int32(kAscendRowFractal);
   ICHECK(element_bits > 0 && 16 % element_bits == 0)
       << "SF layout expects element bits to divide 16, got " << element_bits;
-  PrimExpr pack = Integer(16 / element_bits);
-  auto [i, j] = MakeLayoutVars<2>(); // i: M/N axis, j: K axis in scale elements
-  PrimExpr mo = FloorDiv(i, mn_frac);
-  PrimExpr mi = FloorMod(i, mn_frac);
-  PrimExpr ko = FloorDiv(j, pack);
-  PrimExpr pi = FloorMod(j, pack);
-  return MakeTaggedAscendFractalLayout(
-      Array<PrimExpr>{mn, k}, {i, j}, {mo, ko, mi, pi}, AscendFractalKind::kSF);
+  PrimExpr pack = IntImm::Int32(16 / element_bits);
+  auto [i, j] = MakeLayoutVars<2>();
+  PrimExpr mo = prim::FloorDiv(i, mn_frac);
+  PrimExpr mi = prim::FloorMod(i, mn_frac);
+  PrimExpr ko = prim::FloorDiv(j, pack);
+  PrimExpr pi = prim::FloorMod(j, pack);
+  return MakeTaggedAscendFractalLayout(Array<PrimExpr>{mn, k}, {i, j}, {mo, ko, mi, pi},
+                                       AscendFractalKind::kSF);
 }
 
-Layout MakeAscendSFLayout(const Buffer &buffer) {
-  ICHECK(buffer.defined()) << "SF layout expects a defined buffer";
-  ICHECK(buffer->shape.size() >= 2)
-      << "SF layout expects rank >= 2 buffer with trailing [MN, K], got rank="
-      << buffer->shape.size();
-  size_t ndim = buffer->shape.size();
-  PrimExpr mn = buffer->shape[ndim - 2];
-  PrimExpr k = buffer->shape[ndim - 1];
-  ICHECK(buffer->dtype.bits() > 0 && 16 % buffer->dtype.bits() == 0)
-      << "SF layout expects storage dtype whose bit width divides 16, got "
-      << buffer->dtype;
-  if (buffer->dtype.bits() != 16) {
-    arith::Analyzer analyzer;
-    PrimExpr k_extent = analyzer.Simplify(k);
-    const int64_t *k_value = as_const_int(k_extent);
-    ICHECK(k_value != nullptr)
-        << "SF_K layout for non-uint16 storage requires a static K-axis "
-           "extent to verify 2-byte alignment, got "
-        << k;
-    ICHECK((*k_value * buffer->dtype.bits()) % 16 == 0)
-        << "SF_K layout for " << buffer->name << " with dtype " << buffer->dtype
-        << " requires the K-axis extent to be 2-byte aligned. Got K="
-        << *k_value << ". Pad the K-axis with identity e8m0 scale value 127.";
+Layout MakeAscendSFLayout(const TensorVar& buffer) {
+  const auto& shape = buffer.shape();
+  ICHECK(shape.size() >= 2) << "SF layout expects rank >= 2 buffer with trailing [MN, K], got rank="
+                            << shape.size();
+  size_t ndim = shape.size();
+  PrimExpr mn = shape[ndim - 2];
+  PrimExpr k = shape[ndim - 1];
+  int bits = buffer.dtype().bits();
+  ICHECK(bits > 0 && 16 % bits == 0)
+      << "SF layout expects storage dtype whose bit width divides 16, got " << buffer.dtype();
+  if (bits != 16) {
+    sym::Analyzer analyzer;
+    PrimExpr k_extent = analyzer->Simplify(k);
+    auto k_value = AsConstInt(k_extent);
+    ICHECK(k_value.has_value()) << "SF_K layout for non-uint16 storage requires a static K-axis "
+                                   "extent to verify 2-byte alignment, got "
+                                << k;
+    ICHECK((*k_value * bits) % 16 == 0)
+        << "SF_K layout for " << buffer->name << " with dtype " << buffer.dtype()
+        << " requires the K-axis extent to be 2-byte aligned. Got K=" << *k_value
+        << ". Pad the K-axis with identity e8m0 scale value 127.";
   }
-  auto base = MakeAscendSFLayout2D(mn, k, buffer->dtype.bits());
+  auto base = MakeAscendSFLayout2D(mn, k, bits);
   return ExpandLayout2D(base, buffer);
 }
 
-// ── Ascend fractal layout analysis ──────────────────────────────────
+bool TryExtractAscendFractalLayout(const Layout& layout, const TensorVar& buf,
+                                   AscendFractalLayoutInfo* out) {
+  const auto& shape = buf.shape();
+  if (!layout.defined() || shape.size() < 2) return false;
 
-bool TryExtractAscendFractalLayout(const Layout &layout, const Buffer &buf,
-                                   AscendFractalLayoutInfo *out) {
-  if (!layout.defined() || !buf.defined() || buf->shape.size() < 2)
-    return false;
-
-  auto I = [](int64_t v) { return make_const(DataType::Int(32), v); };
-  size_t n = buf->shape.size();
-  PrimExpr rows = buf->shape[n - 2];
-  PrimExpr cols = buf->shape[n - 1];
+  auto I = [](int64_t v) { return IntImm::Int32(v); };
+  size_t n = shape.size();
+  PrimExpr rows = shape[n - 2];
+  PrimExpr cols = shape[n - 1];
   PrimExpr row_frac = I(16);
 
-  auto ceildiv_expr = [](const PrimExpr &v, const PrimExpr &f) {
-    return FloorDiv(v + f - Integer(1), f);
+  auto ceildiv_expr = [](const PrimExpr& v, const PrimExpr& f) {
+    return prim::FloorDiv(v + f - IntImm::Int32(1), f);
   };
-  const auto *tagged = layout.as<AscendFractalLayoutNode>();
+  const auto* tagged = layout.as<AscendFractalLayoutNode>();
   ICHECK(tagged != nullptr)
-      << "Expected a tagged canonical Ascend fractal layout for buffer "
-      << buf->name << ", but got layout type " << layout->GetTypeKey()
+      << "Expected a tagged canonical Ascend fractal layout for buffer " << buf->name
+      << ", but got layout type " << layout->GetTypeKey()
       << ". Construct the layout with MakeAscendMajorKLayout, "
-         "MakeAscendMajorMNLayout, MakeAscendL0CLayout, or "
-         "MakeAscendSFLayout.";
+         "MakeAscendMajorMNLayout, MakeAscendL0CLayout, or MakeAscendSFLayout.";
 
   AscendFractalKind kind = tagged->Kind();
   auto [c0_axis, row16_axis] = GetAxesForKind(kind);
-  PrimExpr c0;
+  PrimExpr c0 = row_frac;
   if (kind == AscendFractalKind::kL0C) {
     c0 = row_frac;
   } else if (kind == AscendFractalKind::kSF) {
-    int element_bits = buf->dtype.bits();
+    int element_bits = buf.dtype().bits();
     ICHECK(element_bits > 0 && 16 % element_bits == 0)
-        << "Tagged Ascend SF layout expects element bits to divide 16, got "
-        << element_bits << " for buffer " << buf->name;
+        << "Tagged Ascend SF layout expects element bits to divide 16, got " << element_bits
+        << " for buffer " << buf->name;
     c0 = I(16 / element_bits);
   } else {
-    c0 = I(AscendC0(buf->dtype.bits()));
+    c0 = I(AscendC0(buf.dtype().bits()));
   }
-  auto axis_extent = [&](LogicalAxis axis) {
-    return axis == LogicalAxis::kRow ? rows : cols;
-  };
+  auto axis_extent = [&](LogicalAxis axis) { return axis == LogicalAxis::kRow ? rows : cols; };
   PrimExpr c0_outer = ceildiv_expr(axis_extent(c0_axis), c0);
   PrimExpr row16_outer = ceildiv_expr(axis_extent(row16_axis), row_frac);
   PrimExpr outer0 = kind == AscendFractalKind::kSF ? row16_outer : c0_outer;
@@ -371,132 +320,117 @@ bool TryExtractAscendFractalLayout(const Layout &layout, const Buffer &buf,
   return true;
 }
 
-bool TryExtractAscendFractalRegion(const Layout &layout,
-                                   const Array<Range> &logical_region,
-                                   AscendFractalRegionInfo *out) {
-  if (!layout.defined() || logical_region.size() != layout->InputDim())
-    return false;
+bool TryExtractAscendFractalRegion(const Layout& layout, const Array<Range>& logical_region,
+                                   AscendFractalRegionInfo* out) {
+  if (!layout.defined() || logical_region.size() != layout->InputDim()) return false;
   Array<Range> phys = layout->MapRegionBounds(logical_region);
-  if (phys.size() < 4)
-    return false;
+  if (phys.size() < 4) return false;
   size_t n = phys.size();
   *out = {phys[n - 4], phys[n - 3], phys[n - 2], phys[n - 1]};
   return true;
 }
 
-// Ascend ND (row-major) identity layout for GM/UB operands. Forward is the
-// identity [i0, .., i_{n-1}] -> [i0, .., i_{n-1}], so OutputShape ==
-// InputShape. Used only for copy-parameter derivation in lowering;
-// intentionally NOT anchored into layout_map/buffer_remap (an identity remap is
-// a no-op, and a flattening layout would alias GM/UB buffers to 1D).
-Layout makeAscendNDLayout(const Buffer &buffer) {
-  int ndim = static_cast<int>(buffer->shape.size());
-  Array<IterVar> iter_vars;
+Layout makeAscendNDLayout(const TensorVar& buffer) {
+  const auto& shape = buffer.shape();
+  int ndim = static_cast<int>(shape.size());
+  Array<PrimVar> vars;
   Array<PrimExpr> forward_index;
   for (int i = 0; i < ndim; ++i) {
-    auto iv = MakeIterVar("i" + std::to_string(i), buffer->shape[i]);
-    iter_vars.push_back(iv);
-    forward_index.push_back(iv->var);
+    PrimVar v("i" + std::to_string(i), shape[i].ty());
+    vars.push_back(v);
+    forward_index.push_back(v);
   }
-  return Layout(iter_vars, forward_index);
+  return Layout(shape, vars, forward_index);
 }
 
-// ── MakeStridedSlice ──────────────────────────────────────────────────
-// Given a physical (remapped) buffer and a layout, compute a 0-origin
-// strided buffer view for the given logical sub-region.
-//
-// Steps:
-// 1. MapRegionBounds(logical_region) → physical region (one Range per output
-// dim)
-// 2. Compute row-major strides from phys_buf shape (or use existing strides)
-// 3. offset = phys_buf.elem_offset + sum(phys_region[i].min * strides[i])
-// 4. shape  = [phys_region[i].extent for each dim]
-// 5. Return Buffer(same data, shape, strides, offset)
-tirx::Buffer MakeStridedSlice(const tirx::Buffer &phys_buf,
-                              const Layout &layout,
-                              const Array<Range> &logical_region) {
+TensorVar MakeStridedSlice(const TensorVar& phys_buf, const Layout& layout,
+                           const Array<Range>& logical_region) {
   Array<Range> phys_region = layout->MapRegionBounds(logical_region);
   int n = static_cast<int>(phys_region.size());
+  const auto& phys_shape = phys_buf.shape();
 
-  ICHECK_EQ(n, static_cast<int>(phys_buf->shape.size()))
-      << "MakeStridedSlice: physical region rank (" << n
-      << ") != physical buffer rank (" << phys_buf->shape.size() << ")";
+  ICHECK_EQ(n, static_cast<int>(phys_shape.size()))
+      << "MakeStridedSlice: physical region rank (" << n << ") != physical buffer rank ("
+      << phys_shape.size() << ")";
 
-  // Use phys_buf's explicit strides if present, otherwise compute row-major.
   Array<PrimExpr> strides;
-  if (!phys_buf->strides.empty()) {
-    strides = phys_buf->strides;
+  PrimExpr base_offset = IntImm::Int64(0);
+  if (auto matched = tirx::MatchShapeStridePattern(phys_buf.ty())) {
+    strides = matched.value().get<1>();
+    base_offset = matched.value().get<2>();
   } else {
-    strides.resize(n);
-    PrimExpr cur = Integer(1);
+    strides = Array<PrimExpr>(n, IntImm::Int64(1));
+    PrimExpr cur = IntImm::Int64(1);
     for (int i = n - 1; i >= 0; --i) {
       strides.Set(i, cur);
-      cur = cur * phys_buf->shape[i];
+      cur = cur * phys_shape[i];
     }
   }
 
-  // Flat offset and shape from phys_region.
-  PrimExpr offset = cast(DataType::Int(64), phys_buf->elem_offset);
+  PrimExpr offset = prim::cast(base_offset, PrimType::Int(64));
   Array<PrimExpr> shape;
   shape.reserve(n);
   for (int i = 0; i < n; ++i) {
-    offset = offset + cast(DataType::Int(64), phys_region[i]->min) *
-                          cast(DataType::Int(64), strides[i]);
+    offset = offset + prim::cast(phys_region[i]->begin, PrimType::Int(64)) *
+                          prim::cast(strides[i], PrimType::Int(64));
     shape.push_back(phys_region[i]->extent);
   }
 
-  return Buffer(phys_buf->data, phys_buf->dtype, shape, strides, offset,
-                phys_buf->name + "_slice", phys_buf->data_alignment,
-                phys_buf->offset_factor, phys_buf->buffer_type);
+  static const tirx::Axis mem_axis = tirx::Axis::Get("m");
+  Array<tirx::Iter> shard;
+  shard.reserve(n);
+  for (int i = 0; i < n; ++i) {
+    shard.push_back(tirx::Iter(shape[i], strides[i], mem_axis));
+  }
+  Map<tirx::Axis, PrimExpr> offset_map{{mem_axis, offset}};
+  tirx::TileLayout tile_layout(std::move(shard), {}, std::move(offset_map));
+  TensorType slice_ty(std::move(shape), phys_buf.dtype(), phys_buf.scope(),
+                      phys_buf.ty()->data_alignment, std::move(tile_layout));
+  return TensorVar(phys_buf->name + "_slice", std::move(slice_ty));
 }
 
 TVM_FFI_STATIC_INIT_BLOCK() {
   namespace refl = reflection;
   AscendFractalLayoutNode::RegisterReflection();
+  RegisterMetadataDocTranslate<AscendFractalLayoutNode>();
   refl::GlobalDef()
       .def("tl.make_ascend_major_k_layout",
-           [](const Buffer &buffer, int k_align) {
+           [](const TensorVar& buffer, int k_align) {
              return MakeAscendMajorKLayout(buffer, k_align);
            })
       .def("tl.make_ascend_major_mn_layout",
-           [](const Buffer &buffer, int k_align) {
+           [](const TensorVar& buffer, int k_align) {
              return MakeAscendMajorMNLayout(buffer, k_align);
            })
       .def("tl.make_ascend_l0c_layout",
-           [](const Buffer &buffer) { return MakeAscendL0CLayout(buffer); })
+           [](const TensorVar& buffer) { return MakeAscendL0CLayout(buffer); })
       .def("tl.make_ascend_sf_layout",
-           [](const Buffer &buffer) { return MakeAscendSFLayout(buffer); })
+           [](const TensorVar& buffer) { return MakeAscendSFLayout(buffer); })
       .def("tl.make_ascend_nz_layout",
-           [](const Buffer &buffer) { return MakeAscendNZLayout(buffer); })
+           [](const TensorVar& buffer) { return MakeAscendNZLayout(buffer); })
       .def("tl.make_ascend_compact_nz_layout",
-           [](const Buffer &buffer) {
-             return MakeAscendCompactNZLayout(buffer);
-           })
+           [](const TensorVar& buffer) { return MakeAscendCompactNZLayout(buffer); })
       .def("tl.try_extract_fractal_layout",
-           [](Layout layout, const Buffer &buf) -> Optional<Map<String, Any>> {
+           [](Layout layout, const TensorVar& buf) -> Optional<Map<String, Any>> {
              AscendFractalLayoutInfo info;
-             if (!TryExtractAscendFractalLayout(layout, buf, &info))
-               return std::nullopt;
-             int c0_axis_int = static_cast<int>(info.c0_axis);
-             int row16_axis_int = static_cast<int>(info.row16_axis);
-             int kind_int = static_cast<int>(info.kind);
+             if (!TryExtractAscendFractalLayout(layout, buf, &info)) return std::nullopt;
              return Map<String, Any>{
-                 {"kind", Integer(kind_int)},
+                 {"kind", IntImm::Int32(static_cast<int>(info.kind))},
                  {"c0", info.c0},
                  {"row_frac", info.row_frac},
                  {"rows", info.rows},
                  {"cols", info.cols},
                  {"outer0", info.outer0},
                  {"outer1", info.outer1},
-                 {"c0_axis", Integer(c0_axis_int)},
-                 {"row16_axis", Integer(row16_axis_int)},
+                 {"c0_axis", IntImm::Int32(static_cast<int>(info.c0_axis))},
+                 {"row16_axis", IntImm::Int32(static_cast<int>(info.row16_axis))},
              };
            })
-      .def("tl.make_strided_slice", [](const Buffer &phys_buf, Layout layout,
-                                       Array<Range> logical_region) {
-        return MakeStridedSlice(phys_buf, layout, logical_region);
-      });
+      .def("tl.make_strided_slice",
+           [](const TensorVar& phys_buf, Layout layout, Array<Range> logical_region) {
+             return MakeStridedSlice(phys_buf, layout, logical_region);
+           });
 }
 
-} // namespace tl
-} // namespace tvm
+}  // namespace tl
+}  // namespace tvm

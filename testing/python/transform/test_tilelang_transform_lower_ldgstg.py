@@ -12,9 +12,10 @@ from tilelang import tvm as tvm
 import tilelang as tl
 import tilelang.language as T
 import tilelang.testing
+import tvm_ffi
 from tilelang.testing.ir import assert_call_count, collect_calls, collect_nodes
 from tilelang.transform import PassConfigKey
-from tvm import tirx
+from tvm_tirx import ir, prim
 
 
 def _apply_passes(mod, enable_non_predicated=False, enable_predicated=False):
@@ -33,9 +34,30 @@ def _apply_passes(mod, enable_non_predicated=False, enable_predicated=False):
 
 
 requires_ldgstg = pytest.mark.skipif(
-    tvm.get_global_func("tl.cuda.transform.LowerLDGSTG", allow_missing=True) is None,
+    tvm_ffi.get_global_func("tl.cuda.transform.LowerLDGSTG", allow_missing=True) is None,
     reason="LowerLDGSTG is not compiled into this build",
 )
+
+
+def _trace_tensor_root(func, var):
+    decl_op = ir.Op.get("tirx.decl_tensor")
+    ptr_op = ir.Op.get("tirx.tensor_data_ptr")
+    aliases = {
+        bind.var: bind.value.args[0].args[0]
+        for bind in collect_nodes(func, ir.Bind)
+        if isinstance(bind.value, ir.Call)
+        and bind.value.op.same_as(decl_op)
+        and bind.value.args
+        and isinstance(bind.value.args[0], ir.Call)
+        and bind.value.args[0].op.same_as(ptr_op)
+        and bind.value.args[0].args
+    }
+    seen = set()
+    cur = var
+    while cur in aliases and id(cur) not in seen:
+        seen.add(id(cur))
+        cur = aliases[cur]
+    return cur
 
 
 def _assert_global_access(func, direction, bits, buffer_index, predicate=None):
@@ -46,11 +68,12 @@ def _assert_global_access(func, direction, bits, buffer_index, predicate=None):
     is_load = direction == "ldg"
     assert len(call.args) == (1 if is_load else 2) + (predicate is not None)
     packed_dtype = "uint32" if bits == 32 else f"uint32x{bits // 32}"
-    assert (call.dtype if is_load else call.args[1].dtype) == packed_dtype
+    assert str(call.ty if is_load else call.args[1].ty) == packed_dtype
     ptr = call.args[0]
-    assert isinstance(ptr, tirx.Call) and ptr.op.same_as(tvm.ir.Op.get("tirx.tvm_access_ptr"))
-    buffer = func.buffer_map[func.params[buffer_index]]
-    assert ptr.args[1].same_as(buffer.data)
+    assert isinstance(ptr, ir.Call) and ptr.op.same_as(ir.Op.get("tl.tvm_access_ptr"))
+    data_ptr = ptr.args[1]
+    assert isinstance(data_ptr, ir.Call) and data_ptr.op.same_as(ir.Op.get("tirx.tensor_data_ptr"))
+    assert _trace_tensor_root(func, data_ptr.args[0]).same_as(func.params[buffer_index])
     assert ptr.args[4].value == (1 if is_load else 2)
     if predicate is not None:
         tvm.ir.assert_structural_equal(call.args[-1], predicate)
@@ -72,11 +95,11 @@ def test_nested_predicated_load_preserves_store_guard(lanes, enable_non_predicat
     iterator = T.serial if lanes == 1 else T.vectorized
 
     @T.prim_func
-    def func(A: T.Buffer((128,), "float32"), B: T.Buffer((128,), "float32"), outer: T.int32, inner: T.int32):
+    def func(A: T.Tensor((128,), "float32"), B: T.Tensor((128,), "float32"), outer: T.int32, inner: T.int32):
         for i in T.thread_binding(128 // lanes, "threadIdx.x"):
             for j in iterator(lanes):
                 if enclosing_store:
-                    with T.If(outer > 0), T.Then():
+                    if outer > 0:
                         B[i * lanes + j] = T.if_then_else(inner > 0, A[i * lanes + j], T.float32(0))
                 else:
                     B[i * lanes + j] = T.if_then_else(inner > 0, A[i * lanes + j], T.float32(0))
@@ -87,7 +110,7 @@ def test_nested_predicated_load_preserves_store_guard(lanes, enable_non_predicat
     stores = collect_calls(lowered, function="main", op=f"tl.stg{32 * lanes}")
     assert len(loads) == 1
     outer, inner = func.params[2:]
-    expected = tirx.And(outer > 0, inner > 0) if enclosing_store else inner > 0
+    expected = prim.And(outer > 0, inner > 0) if enclosing_store else inner > 0
     tvm.ir.assert_structural_equal(loads[0].args[-1], expected)
     if enclosing_store:
         assert len(stores) == 1
@@ -99,9 +122,9 @@ def test_nested_predicated_load_does_not_leak_store_guard():
     """A subsequent load uses its own condition, not a preceding store guard."""
 
     @T.prim_func
-    def func(A: T.Buffer((128,), "float32"), B: T.Buffer((128,), "float32"), outer: T.int32, inner: T.int32):
+    def func(A: T.Tensor((128,), "float32"), B: T.Tensor((128,), "float32"), outer: T.int32, inner: T.int32):
         for i in T.thread_binding(128, "threadIdx.x"):
-            with T.If(outer > 0), T.Then():
+            if outer > 0:
                 B[i] = T.if_then_else(inner > 0, A[i], T.float32(0))
             B[i] = T.if_then_else(inner > 0, A[i], T.float32(0))
 
@@ -110,7 +133,7 @@ def test_nested_predicated_load_does_not_leak_store_guard():
     predicates = [call.args[-1] for call in collect_calls(lowered, op="tl.ldg32", function="main")]
     assert len(predicates) == 2
     outer, inner = func.params[2:]
-    tvm.ir.assert_structural_equal(predicates[0], tirx.And(outer > 0, inner > 0))
+    tvm.ir.assert_structural_equal(predicates[0], prim.And(outer > 0, inner > 0))
     tvm.ir.assert_structural_equal(predicates[1], inner > 0)
 
 
@@ -119,7 +142,7 @@ def test_lower_ldg32_default_off():
     """Test that non-predicated ldg/stg lowering is OFF by default."""
 
     @T.prim_func
-    def func(A: T.Buffer((128,), "float32"), B: T.Buffer((128,), "float32")):
+    def func(A: T.Tensor((128,), "float32"), B: T.Tensor((128,), "float32")):
         for i in T.thread_binding(128, "threadIdx.x"):
             B[i] = A[i]
 
@@ -136,7 +159,7 @@ def test_lower_ldg32_enabled():
     """Test that ldg32/stg32 works when enabled."""
 
     @T.prim_func
-    def func(A: T.Buffer((128,), "float32"), B: T.Buffer((128,), "float32")):
+    def func(A: T.Tensor((128,), "float32"), B: T.Tensor((128,), "float32")):
         for i in T.thread_binding(128, "threadIdx.x"):
             B[i] = A[i]
 
@@ -153,7 +176,7 @@ def test_lower_ldg64_enabled():
     """Test that ldg64/stg64 works when enabled."""
 
     @T.prim_func
-    def func(A: T.Buffer((128,), "float32"), B: T.Buffer((128,), "float32")):
+    def func(A: T.Tensor((128,), "float32"), B: T.Tensor((128,), "float32")):
         for i in T.thread_binding(64, "threadIdx.x"):
             for j in T.vectorized(2):
                 B[i * 2 + j] = A[i * 2 + j]
@@ -171,7 +194,7 @@ def test_lower_ldg128_enabled():
     """Test that ldg128/stg128 works when enabled."""
 
     @T.prim_func
-    def func(A: T.Buffer((128,), "float32"), B: T.Buffer((128,), "float32")):
+    def func(A: T.Tensor((128,), "float32"), B: T.Tensor((128,), "float32")):
         for i in T.thread_binding(32, "threadIdx.x"):
             for j in T.vectorized(4):
                 B[i * 4 + j] = A[i * 4 + j]
@@ -189,7 +212,7 @@ def test_lower_ldg256_enabled():
     """Test that ldg256/stg256 works when enabled."""
 
     @T.prim_func
-    def func(A: T.Buffer((256,), "float32"), B: T.Buffer((256,), "float32")):
+    def func(A: T.Tensor((256,), "float32"), B: T.Tensor((256,), "float32")):
         for i in T.thread_binding(32, "threadIdx.x"):
             for j in T.vectorized(8):
                 B[i * 8 + j] = A[i * 8 + j]
@@ -207,7 +230,7 @@ def test_lower_ldg32_predicated():
     """Test predicated ldg32 for single element load."""
 
     @T.prim_func
-    def func(A: T.Buffer((128,), "float32"), B: T.Buffer((128,), "float32"), pred: T.int32):
+    def func(A: T.Tensor((128,), "float32"), B: T.Tensor((128,), "float32"), pred: T.int32):
         for i in T.thread_binding(128, "threadIdx.x"):
             # Predicate doesn't depend on loop var, so it can be lowered
             B[i] = T.if_then_else(pred > 0, A[i], T.float32(0))
@@ -224,10 +247,10 @@ def test_lower_stg32_predicated():
     """Test predicated stg32 for single element store."""
 
     @T.prim_func
-    def func(A: T.Buffer((128,), "float32"), B: T.Buffer((128,), "float32"), pred: T.int32):
+    def func(A: T.Tensor((128,), "float32"), B: T.Tensor((128,), "float32"), pred: T.int32):
         for i in T.thread_binding(128, "threadIdx.x"):
             # Predicate doesn't depend on loop var, so it can be lowered
-            with T.If(pred > 0), T.Then():
+            if pred > 0:
                 B[i] = A[i]
 
     mod = tvm.IRModule.from_expr(func.with_attr("global_symbol", "main"))
@@ -242,7 +265,7 @@ def test_lower_ldg128_predicated():
     """Test predicated ldg128 for vectorized load."""
 
     @T.prim_func
-    def func(A: T.Buffer((128,), "float32"), B: T.Buffer((128,), "float32"), pred: T.int32):
+    def func(A: T.Tensor((128,), "float32"), B: T.Tensor((128,), "float32"), pred: T.int32):
         for i in T.thread_binding(32, "threadIdx.x"):
             for j in T.vectorized(4):
                 # Predicate doesn't depend on vectorized loop var
@@ -260,11 +283,11 @@ def test_lower_stg128_predicated():
     """Test predicated stg128 for vectorized store."""
 
     @T.prim_func
-    def func(A: T.Buffer((128,), "float32"), B: T.Buffer((128,), "float32"), pred: T.int32):
+    def func(A: T.Tensor((128,), "float32"), B: T.Tensor((128,), "float32"), pred: T.int32):
         for i in T.thread_binding(32, "threadIdx.x"):
             for j in T.vectorized(4):
                 # Predicate doesn't depend on vectorized loop var
-                with T.If(pred > 0), T.Then():
+                if pred > 0:
                     B[i * 4 + j] = A[i * 4 + j]
 
     mod = tvm.IRModule.from_expr(func.with_attr("global_symbol", "main"))
@@ -284,10 +307,10 @@ def test_predicated_store_with_load():
     """
 
     @T.prim_func
-    def func(A: T.Buffer((128,), "float32"), B: T.Buffer((128,), "float32"), pred: T.int32):
+    def func(A: T.Tensor((128,), "float32"), B: T.Tensor((128,), "float32"), pred: T.int32):
         for i in T.thread_binding(32, "threadIdx.x"):
             for j in T.vectorized(4):
-                with T.If(pred > 0), T.Then():
+                if pred > 0:
                     B[i * 4 + j] = A[i * 4 + j]
 
     mod = tvm.IRModule.from_expr(func.with_attr("global_symbol", "main"))
@@ -306,11 +329,11 @@ def test_predicated_store_with_shared_load_keeps_explicit_guard():
     """Do not hoist shared-memory loads out of a predicated global store."""
 
     @T.prim_func
-    def func(B: T.Buffer((128,), "float32"), pred: T.int32):
-        S = T.alloc_buffer((128,), dtype=T.float32, scope="shared")
+    def func(B: T.Tensor((128,), "float32"), pred: T.int32):
+        S = T.alloc_shared((128,), T.float32, scope="shared")
         for i in T.thread_binding(32, "threadIdx.x"):
             for j in T.vectorized(4):
-                with T.If(pred > 0), T.Then():
+                if pred > 0:
                     B[i * 4 + j] = S[i * 4 + j]
 
     mod = tvm.IRModule.from_expr(func.with_attr("global_symbol", "main"))
@@ -319,20 +342,20 @@ def test_predicated_store_with_shared_load_keeps_explicit_guard():
     print(mod)
 
     func = mod["main"]
-    guards = collect_nodes(func, tirx.IfThenElse)
+    guards = collect_nodes(func, ir.If)
     assert len(guards) == 1
     guard = guards[0]
     tvm.ir.assert_structural_equal(guard.condition, func.params[-1] > 0)
-    shared_loads = [load for load in collect_nodes(func, tirx.BufferLoad) if load.buffer.scope() == "shared"]
+    shared_loads = [load for load in collect_nodes(func, ir.TensorLoad) if load.source.scope().name == "shared"]
     assert shared_loads, "Expected a shared-memory load"
-    guarded_loads = collect_nodes(guard.then_case, tirx.BufferLoad)
+    guarded_loads = collect_nodes(guard.then_case, ir.TensorLoad)
     assert all(any(load.same_as(guarded) for guarded in guarded_loads) for load in shared_loads)
-    stores = collect_nodes(func, tirx.BufferStore)
-    guarded_stores = collect_nodes(guard.then_case, tirx.BufferStore)
+    stores = collect_nodes(func, ir.TensorStore)
+    guarded_stores = collect_nodes(guard.then_case, ir.TensorStore)
     assert len(stores) == len(guarded_stores) == 1
     assert stores[0].same_as(guarded_stores[0])
-    # FlattenBuffer can create a new Buffer handle for the same storage.
-    assert stores[0].buffer.data.same_as(func.buffer_map[func.params[0]].data)
+    # FlattenBuffer can create a new TensorVar handle for the same storage.
+    assert _trace_tensor_root(func, stores[0].dest).same_as(func.params[0])
     _assert_no_global_intrinsics(mod["main"])
 
 
@@ -341,7 +364,7 @@ def test_predicated_disabled():
     """Test that predicated lowering can be disabled."""
 
     @T.prim_func
-    def func(A: T.Buffer((128,), "float32"), B: T.Buffer((128,), "float32"), N: T.int32):
+    def func(A: T.Tensor((128,), "float32"), B: T.Tensor((128,), "float32"), N: T.int32):
         for i in T.thread_binding(32, "threadIdx.x"):
             for j in T.vectorized(4):
                 idx = i * 4 + j
@@ -350,8 +373,8 @@ def test_predicated_disabled():
     mod = tvm.IRModule.from_expr(func.with_attr("global_symbol", "main"))
     mod = _apply_passes(mod, enable_predicated=False)
     _assert_no_global_intrinsics(mod["main"])
-    assert collect_nodes(mod["main"], tirx.BufferLoad)
-    assert collect_nodes(mod["main"], tirx.BufferStore)
+    assert collect_nodes(mod["main"], ir.TensorLoad)
+    assert collect_nodes(mod["main"], ir.TensorStore)
 
 
 @requires_ldgstg
@@ -359,7 +382,7 @@ def test_predicated_option_controls_eligible_load():
     """Disabling the option must change an otherwise eligible lowering."""
 
     @T.prim_func
-    def func(A: T.Buffer((128,), "float32"), B: T.Buffer((128,), "float32"), pred: T.int32):
+    def func(A: T.Tensor((128,), "float32"), B: T.Tensor((128,), "float32"), pred: T.int32):
         for i in T.thread_binding(32, "threadIdx.x"):
             for j in T.vectorized(4):
                 B[i * 4 + j] = T.if_then_else(pred > 0, A[i * 4 + j], T.float32(0))
@@ -371,8 +394,8 @@ def test_predicated_option_controls_eligible_load():
     mod = _apply_passes(mod, enable_predicated=False)
     # Both lowering options are disabled; the original memory operations remain.
     _assert_no_global_intrinsics(mod["main"])
-    assert collect_nodes(mod["main"], tirx.BufferLoad)
-    assert collect_nodes(mod["main"], tirx.BufferStore)
+    assert collect_nodes(mod["main"], ir.TensorLoad)
+    assert collect_nodes(mod["main"], ir.TensorStore)
 
 
 @requires_ldgstg
@@ -380,7 +403,7 @@ def test_non_cuda_target_skip():
     """Test that the pass is skipped for non-CUDA targets."""
 
     @T.prim_func
-    def func(A: T.Buffer((128,), "float32"), B: T.Buffer((128,), "float32")):
+    def func(A: T.Tensor((128,), "float32"), B: T.Tensor((128,), "float32")):
         for i in T.thread_binding(32, "threadIdx.x"):
             for j in T.vectorized(4):
                 B[i * 4 + j] = A[i * 4 + j]

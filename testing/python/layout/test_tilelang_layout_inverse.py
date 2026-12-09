@@ -17,7 +17,7 @@ def test_inverse_accepts_bijective_split():
 def test_inverse_rejects_non_round_tripping_cyclic_shift():
     layout = Layout([128], lambda i: (i + 1) % 128)
 
-    with pytest.raises(Exception, match="non-round-tripping inverse"):
+    with pytest.raises(Exception, match=r"(non-round-tripping inverse|Cannot absorb left padding)"):
         layout.inverse()
 
 

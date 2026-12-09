@@ -4,11 +4,12 @@ from typing import Any
 from collections.abc import Callable
 
 import torch
-from tvm import tirx
-from tvm.target import Target
+import tvm_tirx as tvm
+from tvm_tirx import ir, tirx
+from tvm_tirx.target import Target
 
-from tilelang import tvm as tvm
 from tilelang.engine.param import KernelParam
+from tilelang.jit.adapter.utils import get_tensor_strides
 from tilelang.jit.adapter.wrapper import TLPyWrapper
 from tilelang.utils.language import retrieve_func_from_module
 from tilelang.backend.target import determine_target
@@ -33,7 +34,7 @@ class NVRTCKernelAdapter(BaseKernelAdapter):
         params: list[KernelParam],
         result_idx: list[int],
         target: str | Target,
-        func_or_mod: tirx.PrimFunc | tvm.IRModule,
+        func_or_mod: tirx.Function | tvm.IRModule,
         host_mod: tvm.IRModule | None = None,
         device_mod: tvm.IRModule | None = None,
         device_kernel_source: str | None = None,
@@ -47,22 +48,22 @@ class NVRTCKernelAdapter(BaseKernelAdapter):
         self.result_idx = self._legalize_result_idx(result_idx)
         self.device_kernel_source = device_kernel_source
 
-        if isinstance(func_or_mod, tirx.PrimFunc):
+        if isinstance(func_or_mod, tirx.Function):
             self.ir_module = tvm.IRModule({func_or_mod.attrs["global_symbol"]: func_or_mod})
         else:
             self.ir_module = func_or_mod
 
         # Cache parameter information during initialization
-        # Convert tvm.DataType to torch.dtype for tensor creation
+        # Convert tvm_ffi.dtype to torch.dtype for tensor creation
         self.param_dtypes = [param.torch_dtype() for param in params]
         self.param_shapes = []
         for param in params:
             native_shape = []
             for dim in param.shape:
-                if isinstance(dim, tirx.IntImm):
+                if isinstance(dim, ir.IntImm):
                     native_shape.append(int(dim))
-                elif isinstance(dim, tirx.Var):
-                    # Keep tirx.Var for dynamic dimensions
+                elif isinstance(dim, ir.Var):
+                    # Keep ir.Var for dynamic dimensions
                     native_shape.append(dim)
                 else:
                     native_shape.append(dim)
@@ -103,7 +104,7 @@ class NVRTCKernelAdapter(BaseKernelAdapter):
         params: list[KernelParam],
         result_idx: list[int],
         target: str,
-        func_or_mod: tirx.PrimFunc | tvm.IRModule,
+        func_or_mod: tirx.Function | tvm.IRModule,
         host_kernel_source: CachedTextSource,
         device_kernel_source: CachedTextSource,
         kernel_lib_path: str,
@@ -118,22 +119,22 @@ class NVRTCKernelAdapter(BaseKernelAdapter):
         adapter.host_kernel_source = host_kernel_source.text
         adapter._set_cached_text_source("device_kernel_source", "_device_kernel_source_path", device_kernel_source)
 
-        if isinstance(func_or_mod, tirx.PrimFunc):
+        if isinstance(func_or_mod, tirx.Function):
             adapter.ir_module = tvm.IRModule({func_or_mod.attrs["global_symbol"]: func_or_mod})
         else:
             adapter.ir_module = func_or_mod
 
         # Cache parameter information during initialization
-        # Convert tvm.DataType to torch.dtype for tensor creation
+        # Convert tvm_ffi.dtype to torch.dtype for tensor creation
         adapter.param_dtypes = [param.torch_dtype() for param in params]
         adapter.param_shapes = []
         for param in params:
             native_shape = []
             for dim in param.shape:
-                if isinstance(dim, tirx.IntImm):
+                if isinstance(dim, ir.IntImm):
                     native_shape.append(int(dim))
-                elif isinstance(dim, tirx.Var):
-                    # Keep tirx.Var for dynamic dimensions
+                elif isinstance(dim, ir.Var):
+                    # Keep ir.Var for dynamic dimensions
                     native_shape.append(dim)
                 else:
                     native_shape.append(dim)
@@ -159,7 +160,7 @@ class NVRTCKernelAdapter(BaseKernelAdapter):
         adapter._post_init()
         return adapter
 
-    def _process_dynamic_symbolic(self) -> dict[tirx.Var, tuple[int, int, int, int]]:
+    def _process_dynamic_symbolic(self) -> dict[ir.Var, tuple[int, int, int, int]]:
         """Extract runtime sources for scalar, shape, and stride symbols.
 
         Each entry contains ``(kind, parameter_index, dimension, scale)``.
@@ -169,16 +170,15 @@ class NVRTCKernelAdapter(BaseKernelAdapter):
         """
         func = self.prim_func
         params = func.params
-        buffer_map = func.buffer_map
-        dynamic_symbolic_map: dict[tirx.Var, tuple[int, int, int, int]] = {}
-        self._dynamic_symbolic_candidates_map: dict[tirx.Var, list[tuple[int, int, int, int]]] = {}
+        dynamic_symbolic_map: dict[ir.Var, tuple[int, int, int, int]] = {}
+        self._dynamic_symbolic_candidates_map: dict[ir.Var, list[tuple[int, int, int, int]]] = {}
         self._dynamic_symbolic_name_candidates_map: dict[str, list[tuple[int, int, int, int]]] = {}
-        # Secondary index by variable name for fallback lookup when tirx.Var
+        # Secondary index by variable name for fallback lookup when ir.Var
         # object identity differs (e.g. params created from a different
-        # PrimFunc instance than the one stored in ir_module).
+        # Function instance than the one stored in ir_module).
         self._dynamic_symbolic_name_map: dict[str, tuple[int, int, int, int]] = {}
 
-        def unique_push_back(v: tirx.Var, entry: tuple[int, int, int, int]):
+        def unique_push_back(v: ir.Var, entry: tuple[int, int, int, int]):
             self._dynamic_symbolic_candidates_map.setdefault(v, []).append(entry)
             self._dynamic_symbolic_name_candidates_map.setdefault(v.name, []).append(entry)
             if v in dynamic_symbolic_map:
@@ -190,25 +190,23 @@ class NVRTCKernelAdapter(BaseKernelAdapter):
         # argument list. Recording them here permits output-shape resolution,
         # but they must not be appended again as implicit dynamic arguments.
         for i, param in enumerate(params):
-            if param not in buffer_map:
+            if not tirx.is_tensor_var(param):
                 unique_push_back(param, (2, i, -1, 1))
 
         for i, param in enumerate(params):
-            if param not in buffer_map:
+            if not tirx.is_tensor_var(param):
                 continue
-            buffer = buffer_map[param]
-            for j, shape in enumerate(buffer.shape):
-                if isinstance(shape, tirx.Var):
+            for j, shape in enumerate(param.shape):
+                if isinstance(shape, ir.Var):
                     unique_push_back(shape, (0, i, j, 1))
 
         for i, param in enumerate(params):
-            if param not in buffer_map:
+            if not tirx.is_tensor_var(param):
                 continue
-            buffer = buffer_map[param]
-            element_bits = buffer.dtype.bits * buffer.dtype.lanes
+            element_bits = param.dtype.bits * param.dtype.lanes
             stride_scale = 8 // element_bits if element_bits < 8 else 1
-            for j, stride in enumerate(buffer.strides):
-                if isinstance(stride, tirx.Var):
+            for j, stride in enumerate(get_tensor_strides(param)):
+                if isinstance(stride, ir.Var):
                     unique_push_back(stride, (1, i, j, stride_scale))
 
         return dynamic_symbolic_map
@@ -348,6 +346,6 @@ class NVRTCKernelAdapter(BaseKernelAdapter):
         return self._wrap_forward_from_prebuild_lib
 
     @property
-    def prim_func(self) -> tirx.PrimFunc:
+    def prim_func(self) -> tirx.Function:
         """Returns the primary TIR function from the IR module."""
         return retrieve_func_from_module(self.ir_module)

@@ -18,12 +18,12 @@
 
 import pytest
 import numpy as np
+import tvm_ffi
 import tilelang
 from tilelang import tvm as tvm
-import tvm
 import tilelang.testing
-from tvm import tirx
-from tvm.script import tirx as T, ir as I
+from tvm_tirx import ir, tirx
+from tvm_tirx.script import tirx as T, ir as I
 
 
 def _find_assignment(stmt, var_name):
@@ -31,10 +31,10 @@ def _find_assignment(stmt, var_name):
 
     def _visitor(node):
         nonlocal result
-        if isinstance(node, tvm.tirx.Bind) and node.var.name == var_name:
+        if isinstance(node, ir.Bind) and node.var.name == var_name:
             result = node
 
-    tvm.tirx.stmt_functor.post_order_visit(stmt, _visitor)
+    tvm_ffi.structural_walk(stmt, _visitor)
     return result
 
 
@@ -42,11 +42,11 @@ def _find_compute_scope(func):
     result = None
 
     def _visitor(stmt):
-        if isinstance(stmt, tirx.AttrStmt) and stmt.attr_key == "compute_scope":
+        if isinstance(stmt, ir.RegionStmt) and stmt.op.same_as(ir.Op.get("tirx.compute_scope")):
             nonlocal result
             result = stmt
 
-    tirx.stmt_functor.post_order_visit(func.body, _visitor)
+    tvm_ffi.structural_walk(func.body, _visitor)
 
     return result
 
@@ -58,7 +58,7 @@ def _collect_nodes(stmt, node_type):
         if isinstance(node, node_type):
             nodes.append(node)
 
-    tvm.tirx.stmt_functor.post_order_visit(stmt, _visitor)
+    tvm_ffi.structural_walk(stmt, _visitor)
     return nodes
 
 
@@ -66,7 +66,7 @@ def _collect_nodes(stmt, node_type):
 def test_no_op_when_global_symbol_is_absent(use_global_symbol):
     func_attr = {"target": tvm.target.Target("llvm", host="llvm")}
 
-    @T.prim_func(private=True)
+    @T.function(private=True)
     def before():
         T.func_attr(func_attr)
         T.evaluate(0)
@@ -93,8 +93,8 @@ def test_target_host_removed():
 
     @I.ir_module
     class before:
-        @T.prim_func
-        def main(A: T.Buffer(1, "float32")):
+        @T.function
+        def main(A: T.Tensor((1,), "float32")):
             T.func_attr({"global_symbol": "main", "target": T.target("cuda", host=host)})
             T.evaluate(0)
 
@@ -114,14 +114,14 @@ def test_internal_subroutine_call():
 
     @I.ir_module
     class before:
-        @T.prim_func
-        def main(A: T.Buffer(1, "float32")):
+        @T.function
+        def main(A: T.Tensor((1,), "float32")):
             T.func_attr({"target": T.target("llvm", host="llvm")})
             before.subroutine(A.data)
 
         # this test fails if it's made public
-        @T.prim_func(private=True)
-        def subroutine(A_data: T.handle("float32")):
+        @T.function(private=True)
+        def subroutine(A_data: T.Ptr("float32")):
             T.func_attr({"target": T.target("llvm")})
             T.evaluate(A_data)
 
@@ -129,52 +129,76 @@ def test_internal_subroutine_call():
     tvm.ir.assert_structural_equal(before["subroutine"], after["subroutine"])
 
     compute_scope = _find_compute_scope(after["main"])
-    subroutine_call_op = compute_scope.body.value.op
+    subroutine_call_op = compute_scope.body[0].value.op
     assert isinstance(subroutine_call_op, tvm.ir.GlobalVar), (
         f"The main function's CallNode should use the subroutine's GLobalVar as the operation, "
         f"but instead has an operation of type {subroutine_call_op}"
     )
 
 
+def _is_assume_always_eval(stmt, require_runtime_check=None):
+    if not isinstance(stmt, ir.Evaluate) or not isinstance(stmt.value, ir.Call):
+        return False
+    call = stmt.value
+    if not call.op.same_as(ir.Op.get("tirx.assume_always")):
+        return False
+    if require_runtime_check is None:
+        return True
+    has_flag = bool(call.attrs and call.attrs.get("tl.assume_requires_runtime_check"))
+    return has_flag == require_runtime_check
+
+
 def test_assume_requires_runtime_check_is_lowered_to_assert():
     n = tirx.Var("n", "int32")
     condition = n % 4 == 0
     message = "n must be divisible by 4"
-    body = tirx.AttrStmt(
-        condition,
-        "tl.assume",
-        tirx.StringImm(message),
-        tirx.Evaluate(0),
+    assume_op = ir.Op.get("tirx.assume_always")
+    body = ir.SeqStmt(
+        [
+            ir.Evaluate(
+                ir.Call(
+                    assume_op,
+                    [condition],
+                    attrs=ir.DictAttrs({"message": "compiler-generated assumption"}),
+                    ty="void",
+                )
+            ),
+            ir.Evaluate(
+                ir.Call(
+                    assume_op,
+                    [condition],
+                    attrs=ir.DictAttrs({"tl.assume_requires_runtime_check": True, "message": message}),
+                    ty="void",
+                )
+            ),
+            ir.Evaluate(
+                ir.Call(
+                    assume_op,
+                    [condition],
+                    attrs=ir.DictAttrs({"message": message}),
+                    ty="void",
+                )
+            ),
+            ir.Evaluate(0),
+        ]
     )
-    body = tirx.AttrStmt(
-        condition,
-        "tl.assume_requires_runtime_check",
-        tirx.StringImm(message),
-        body,
-    )
-    body = tirx.AttrStmt(
-        condition,
-        "tl.assume",
-        tirx.StringImm("compiler-generated assumption"),
-        body,
-    )
-    before = tirx.PrimFunc([n], body).with_attr("global_symbol", "main")
+    before = tirx.Function([n], body, ir.TupleType([])).with_attr("global_symbol", "main")
     before = before.with_attr("target", tvm.target.Target("cuda", host="llvm"))
 
     after_mod = tilelang.transform.MakePackedAPI()(tvm.IRModule.from_expr(before))
     after = after_mod["main"]
-    assert not [stmt for stmt in _collect_nodes(after.body, tirx.AttrStmt) if stmt.attr_key == "tl.assume_requires_runtime_check"]
-    assert [stmt for stmt in _collect_nodes(after.body, tirx.AttrStmt) if stmt.attr_key == "tl.assume"]
+    assert not [stmt for stmt in _collect_nodes(after.body, ir.Evaluate) if _is_assume_always_eval(stmt, True)]
+    assert [stmt for stmt in _collect_nodes(after.body, ir.Evaluate) if _is_assume_always_eval(stmt, False)]
 
     matching_asserts = [
-        stmt for stmt in _collect_nodes(after.body, tirx.AssertStmt) if any(part.value == message for part in stmt.message_parts)
+        stmt for stmt in _collect_nodes(after.body, ir.AssertStmt) if any(part.value == message for part in stmt.message_parts)
     ]
     assert len(matching_asserts) == 1
     tvm.ir.assert_structural_equal(matching_asserts[0].condition, condition, map_free_vars=True)
 
     simplified = tilelang.transform.Simplify()(after_mod)["main"]
     matching_asserts = [
-        stmt for stmt in _collect_nodes(simplified.body, tirx.AssertStmt) if any(part.value == message for part in stmt.message_parts)
+        stmt for stmt in _collect_nodes(simplified.body, ir.AssertStmt) if any(part.value == message for part in stmt.message_parts)
     ]
     assert len(matching_asserts) == 1
     tvm.ir.assert_structural_equal(matching_asserts[0].condition, condition, map_free_vars=True)
@@ -183,18 +207,26 @@ def test_assume_requires_runtime_check_is_lowered_to_assert():
 def test_optimizer_only_assume_is_not_lowered_to_assert():
     n = tirx.Var("n", "int32")
     message = "compiler-generated shape assumption"
-    body = tirx.AttrStmt(
-        n > 0,
-        "tl.assume",
-        tirx.StringImm(message),
-        tirx.Evaluate(0),
+    assume_op = ir.Op.get("tirx.assume_always")
+    body = ir.SeqStmt(
+        [
+            ir.Evaluate(
+                ir.Call(
+                    assume_op,
+                    [n > 0],
+                    attrs=ir.DictAttrs({"message": message}),
+                    ty="void",
+                )
+            ),
+            ir.Evaluate(0),
+        ]
     )
-    before = tirx.PrimFunc([n], body).with_attr("global_symbol", "main")
+    before = tirx.Function([n], body, ir.TupleType([])).with_attr("global_symbol", "main")
     before = before.with_attr("target", tvm.target.Target("cuda", host="llvm"))
 
     after = tilelang.transform.MakePackedAPI()(tvm.IRModule.from_expr(before))["main"]
-    assert [stmt for stmt in _collect_nodes(after.body, tirx.AttrStmt) if stmt.attr_key == "tl.assume"]
-    assert not [stmt for stmt in _collect_nodes(after.body, tirx.AssertStmt) if any(part.value == message for part in stmt.message_parts)]
+    assert [stmt for stmt in _collect_nodes(after.body, ir.Evaluate) if _is_assume_always_eval(stmt, False)]
+    assert not [stmt for stmt in _collect_nodes(after.body, ir.AssertStmt) if any(part.value == message for part in stmt.message_parts)]
 
 
 def test_subroutine_call_to_externally_visible_subroutine():
@@ -203,18 +235,18 @@ def test_subroutine_call_to_externally_visible_subroutine():
     Because the subroutine may be called directly by a user, it must
     use the PackedFunc API.  Its signature should be updated to the
     PackedFunc signature, and call sites should be updated to use
-    `T.tvm_call_cpacked`.
+    `T.call_cpacked`.
     """
 
     @I.ir_module
     class before:
-        @T.prim_func
-        def main(A: T.Buffer(1, "float32")):
+        @T.function
+        def main(A: T.Tensor((1,), "float32")):
             T.func_attr({"global_symbol": "main", "target": T.target("llvm", host="llvm")})
             before.subroutine(A.data)
 
-        @T.prim_func
-        def subroutine(A_data: T.handle("float32")):
+        @T.function
+        def subroutine(A_data: T.Ptr("float32")):
             T.func_attr({"global_symbol": "subroutine", "target": T.target("llvm", host="llvm")})
             T.evaluate(A_data)
 
@@ -225,9 +257,9 @@ def test_subroutine_call_to_externally_visible_subroutine():
     subroutine_compute_scope = _find_compute_scope(after["subroutine"])
     assert subroutine_compute_scope is not None
 
-    subroutine_call_op = main_compute_scope.body.value.op
-    assert isinstance(subroutine_call_op, tvm.ir.Op) and subroutine_call_op.name == "tirx.tvm_call_cpacked", (
-        f"The main function's CallNode should be lowered to the builtin 'tirx.tvm_call_cpacked', "
+    subroutine_call_op = main_compute_scope.body[0].value.op
+    assert isinstance(subroutine_call_op, tvm.ir.Op) and subroutine_call_op.name == "tirx.call_cpacked", (
+        f"The main function's CallNode should be lowered to the builtin 'tirx.call_cpacked', "
         f"but instead has an operation of type {subroutine_call_op}"
     )
 
@@ -236,18 +268,18 @@ def test_subroutine_call_to_externally_visible_subroutine():
 def test_function_call_with_wrong_argument_count():
     """Argument counts must be checked before accessing the type codes"""
 
-    @T.prim_func
+    @T.function
     def func(
-        A: T.Buffer([16, 16], "int32"),
-        B: T.Buffer([16, 16], "int32"),
-        C: T.Buffer([16, 16], "int32"),
-        D: T.Buffer([16, 16], "int32"),
+        A: T.Tensor((16, 16), "int32"),
+        B: T.Tensor((16, 16), "int32"),
+        C: T.Tensor((16, 16), "int32"),
+        D: T.Tensor((16, 16), "int32"),
     ):
         pass
 
     built = tvm.compile(func, target="llvm")
 
-    with pytest.raises(tvm.TVMError):
+    with pytest.raises(TypeError):
         built()
 
 
@@ -255,13 +287,13 @@ def test_function_call_with_wrong_argument_count():
 def test_function_call_with_wrong_type_code():
     """Type codes must be checked before accessing the arguments"""
 
-    @T.prim_func
-    def func(A: T.Buffer([16, 16], "int32")):
+    @T.function
+    def func(A: T.Tensor((16, 16), "int32")):
         pass
 
     built = tvm.compile(func, target="llvm")
 
-    with pytest.raises(tvm.TVMError):
+    with pytest.raises(TypeError):
         built(0)
 
 
@@ -269,17 +301,17 @@ def test_function_call_with_wrong_type_code():
 def test_function_call_with_null_data_pointer():
     """The data pointer must be checked before accessing the array"""
 
-    @T.prim_func
-    def func(A: T.Buffer([16, 16], "int32"), B: T.Buffer([16, 16], "int32")):
+    @T.function
+    def func(A: T.Tensor((16, 16), "int32"), B: T.Tensor((16, 16), "int32")):
         for i, j in T.grid(16, 16):
             B[i, j] = A[i, j]
 
     built = tvm.compile(func, target="llvm")
 
-    A = tvm.nd.array(np.zeros([16], dtype="int32"))
-    B = tvm.nd.empty([16, 16], "int32", tvm.cpu())
+    A = tvm.runtime.tensor(np.zeros([16], dtype="int32"))
+    B = tvm.runtime.empty([16, 16], "int32", tvm.runtime.cpu())
 
-    with pytest.raises(tvm.TVMError):
+    with pytest.raises(ValueError):
         built(A, B)
 
 
@@ -287,17 +319,17 @@ def test_function_call_with_null_data_pointer():
 def test_function_call_with_wrong_dimensionality():
     """The dimensionality must be checked before validating the shape"""
 
-    @T.prim_func
-    def func(A: T.Buffer([16, 16], "int32"), B: T.Buffer([16, 16], "int32")):
+    @T.function
+    def func(A: T.Tensor((16, 16), "int32"), B: T.Tensor((16, 16), "int32")):
         for i, j in T.grid(16, 16):
             B[i, j] = A[i, j]
 
     built = tvm.compile(func, target="llvm")
 
-    A = tvm.nd.array(np.zeros([16], dtype="int32"))
-    B = tvm.nd.empty([16], "int32", tvm.cpu())
+    A = tvm.runtime.tensor(np.zeros([16], dtype="int32"))
+    B = tvm.runtime.empty([16], "int32", tvm.runtime.cpu())
 
-    with pytest.raises(tvm.TVMError):
+    with pytest.raises(ValueError):
         built(A, B)
 
 

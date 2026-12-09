@@ -1,5 +1,5 @@
-from tvm import DataType
 from typing import Literal
+from tilelang.language.dtypes import get_tvm_dtype
 from .mma_layout import (
     ldmatrix_32x4_to_shared_16x8_layout_a,
     ldmatrix_32x4_to_shared_16x8_layout_b,
@@ -26,7 +26,7 @@ def get_ldmatrix_offset(
     transposed: bool = False,
 ):
     assert matrix in ["A", "B"], "matrix should be either A or B"
-    dtype_bits = DataType(dtype).bits
+    dtype_bits = get_tvm_dtype(dtype).bits
     if dtype_bits == 32:
         if matrix == "B" and transposed:
             transform_func = ldmatrix_32x4_to_shared_16x8_layout_b

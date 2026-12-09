@@ -8,6 +8,7 @@ import torch
 import tilelang
 import tilelang.language as T
 import tilelang.testing
+import tvm_ffi
 from tilelang import tvm
 from tilelang.jit.adapter.nvrtc import is_nvrtc_available
 
@@ -53,10 +54,10 @@ def test_kernel_names_and_host_calls(requested, expected):
     calls = []
 
     def visit(node):
-        if isinstance(node, tvm.tirx.Call) and isinstance(node.op, tvm.ir.GlobalVar):
+        if isinstance(node.op, tvm.ir.GlobalVar):
             calls.append(node.op)
 
-    tvm.tirx.stmt_functor.post_order_visit(mod["main"].body, visit)
+    tvm_ffi.structural_walk(mod["main"].body, (tvm.ir.Call, visit))
     assert [call.name_hint for call in calls] == list(expected)
     assert {var.name_hint for var in mod.functions} == {"main", *expected}
     for call in calls:
@@ -142,8 +143,8 @@ def test_named_cluster_kernel_codegen():
             for i in T.Parallel(128):
                 A[bx * 128 + i] = 1.0
 
-    with tvm.target.Target({"kind": "cuda", "arch": "sm_90"}) as target:
-        artifact = tilelang.lower(main, target=target)
+    target = tvm.target.Target({"kind": "cuda", "arch": "sm_90"})
+    artifact = tilelang.lower(main, target=target)
     assert {var.name_hint for var in artifact.device_mod.functions} == {"cluster_stage"}
     assert "cluster_stage(" in artifact.kernel_source
 

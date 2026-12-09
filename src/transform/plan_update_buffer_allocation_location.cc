@@ -1,31 +1,28 @@
 /*!
- * \brief Planning where buffers to be allocated and update the AST.
+ * \brief Planning where tensor allocations should be placed and updating the AST.
  * \file plan_update_buffer_allocation_location.cc
  */
 
-#include "support/check.h"
-#include <tvm/ir/cast.h>
-#include <tvm/ir/type.h>
-#include <tvm/s_tir/analysis.h>
-#include <tvm/tirx/analysis.h>
+#include <tvm/ffi/reflection/registry.h>
+#include <tvm/ir/expr.h>
+#include <tvm/ir/stmt.h>
+#include <tvm/ir/transform.h>
+#include <tvm/tirx/expr.h>
+#include <tvm/tirx/function.h>
+#include <tvm/tirx/op/memory.h>
 #include <tvm/tirx/stmt.h>
 #include <tvm/tirx/stmt_functor.h>
 #include <tvm/tirx/transform.h>
-#include <tvm/tirx/var.h>
+#include <tvm/tirx/type.h>
 
+#include <string>
 #include <unordered_map>
+#include <unordered_set>
+#include <utility>
+#include <vector>
 
-#include "../op/utils.h"
-#include "tir/transforms/ir_utils.h"
-
-// Forward-declare tir's var-level LCA helper which has no public header.
-namespace tvm {
-namespace tirx {
-using namespace ffi;
-
-Map<Var, Optional<Stmt>> DetectBufferVarAccessLCA(const PrimFunc &func);
-} // namespace tirx
-} // namespace tvm
+#include "support/check.h"
+#include "support/tirx_compat.h"
 
 namespace tvm {
 namespace tl {
@@ -33,505 +30,365 @@ namespace tl {
 using namespace tirx;
 using namespace ffi;
 using namespace tirx::transform;
-using tirx::SBlockNode;
-using tirx::SBlockRealizeNode;
 
-// TVM's LCA detector parses StorageScope for every touched buffer, while this
-// TVM submodule does not know TileLang's Metal cooperative tensor scope yet.
-// Cooperative tensor allocations are preserved in their original blocks, so the
-// LCA query can use an analysis-only copy where those buffers look local.
-class MetalCooperativeTensorLCASanitizer : public StmtExprMutator {
-public:
-  struct Result {
-    PrimFunc func;
-    std::unordered_map<const StmtNode *, const StmtNode *> stmt_remap;
-  };
+namespace {
 
-  static Result Sanitize(PrimFunc func) {
-    MetalCooperativeTensorLCASanitizer sanitizer;
-    auto fptr = func.CopyOnWrite();
-    fptr->body = sanitizer.VisitStmt(func->body);
-    return {func, std::move(sanitizer.stmt_remap_)};
+bool IsAllocTensorBind(const Stmt &stmt) {
+  const auto *bind = stmt.as<BindObj>();
+  if (bind == nullptr) {
+    return false;
   }
-
-private:
-  Stmt VisitStmt(const Stmt &stmt) final {
-    if (!stmt.defined()) {
-      return stmt;
-    }
-    const StmtNode *original = stmt.get();
-    Stmt result = StmtExprMutator::VisitStmt(stmt);
-    stmt_remap_.emplace(original, original);
-    stmt_remap_.emplace(result.get(), original);
-    return result;
+  if (bind->var->ty.as<TensorTypeObj>() == nullptr) {
+    return false;
   }
+  const auto *call = bind->value.as<CallObj>();
+  return call != nullptr && call->op.same_as(tirx::alloc_tensor_op());
+}
 
-  Buffer VisitBufferDef(const Buffer &buffer, bool alloc_data) final {
-    Buffer new_buffer = StmtExprMutator::VisitBufferDef(buffer, alloc_data);
-    return SanitizeBuffer(new_buffer);
-  }
+bool ShouldPreserveOriginalScope(const TensorVar &buffer) {
+  const String scope = buffer.scope().name();
+  return scope == "shared.barrier" || scope == "shared.cluster_barrier" ||
+         scope == "metal.cooperative_tensor";
+}
 
-  Buffer VisitBufferUse(const Buffer &buffer) final {
-    Buffer new_buffer = StmtExprMutator::VisitBufferUse(buffer);
-    return SanitizeBuffer(new_buffer);
-  }
-
-  Buffer SanitizeBuffer(const Buffer &buffer) {
-    if (!buffer.defined() || buffer.scope() != "metal.cooperative_tensor") {
-      return buffer;
-    }
-    auto it = sanitized_buffers_.find(buffer.get());
-    if (it != sanitized_buffers_.end()) {
-      return it->second;
-    }
-
-    const auto *ptr_type = buffer->data->type_annotation.as<PointerTypeNode>();
-    ICHECK(ptr_type != nullptr)
-        << "Expected cooperative tensor buffer data to have pointer type: "
-        << buffer;
-    Var local_data(buffer->data->name_hint,
-                   PointerType(ptr_type->element_type, "local"),
-                   buffer->data->span);
-    Buffer sanitized(local_data, buffer->dtype, buffer->shape, buffer->strides,
-                     buffer->elem_offset, buffer->name, buffer->data_alignment,
-                     buffer->offset_factor, buffer->buffer_type,
-                     buffer->axis_separators, buffer->span);
-    sanitized_buffers_.emplace(buffer.get(), sanitized);
-    buffer_remap_.Set(buffer, sanitized);
-    return sanitized;
-  }
-
-  std::unordered_map<const BufferNode *, Buffer> sanitized_buffers_;
-  std::unordered_map<const StmtNode *, const StmtNode *> stmt_remap_;
-};
-
-class CollectManagedAllocations : public StmtExprVisitor {
-public:
-  void VisitStmt_(const SBlockNode *op) final {
-    for (const auto &buf : op->alloc_buffers) {
-      managed_allocations.insert(buf->data.get());
-    }
-    for (const auto &buf : op->match_buffers) {
-      managed_allocations.insert(buf->buffer->data.get());
-    }
-    StmtExprVisitor::VisitStmt_(op);
-  }
-
-  /*! \brief Buffers that are allocated outside of the SBlockNode, and should
-   * not be moved by BufferAllocationLocator. */
-  std::unordered_set<const VarNode *> managed_allocations;
-};
-
-/*! \brief Collect the allocate buffer order. */
-class BufferAllocateOrderCollector : public StmtExprVisitor {
-public:
-  static Array<Buffer> Collect(const PrimFunc &func) {
-    BufferAllocateOrderCollector collector;
-    for (const auto &kv : func->buffer_map) {
-      collector.buffer_alloc_recorder_.push_back(kv.second);
-    }
-    collector(func->body);
-    return std::move(collector.buffer_alloc_recorder_);
-  }
-
-private:
-  bool find(const Buffer &buf) {
-    return std::find(buffer_alloc_recorder_.begin(),
-                     buffer_alloc_recorder_.end(),
-                     buf) != buffer_alloc_recorder_.end();
-  }
-
-  void VisitStmt_(const SBlockNode *op) final {
-    for (const Buffer &buffer : op->alloc_buffers) {
-      buffer_alloc_recorder_.push_back(buffer);
-    }
-    // Also visit match_buffers to collect constant buffers associated with
-    // AllocateConst nodes. These buffers only appear in read and match_buffer
-    // regions.
-    for (const auto &region : op->match_buffers) {
-      if (!find(region->source->buffer)) {
-        buffer_alloc_recorder_.push_back(region->source->buffer);
-      }
-    }
-
-    StmtExprVisitor::VisitStmt_(op);
-  }
-
-  void VisitExpr_(const BufferLoadNode *op) final {
-    if (!find(op->buffer)) {
-      buffer_alloc_recorder_.push_back(op->buffer);
-    }
-    StmtExprVisitor::VisitExpr_(op);
-  }
-
-  void VisitStmt_(const BufferStoreNode *op) final {
-    if (!find(op->buffer)) {
-      buffer_alloc_recorder_.push_back(op->buffer);
-    }
-    StmtExprVisitor::VisitStmt_(op);
-  }
-
-  /*! \brief The buffer allocated order recorder. */
-  Array<Buffer> buffer_alloc_recorder_;
-};
-
-/*! \brief Collect scope parent links and buffer vars referenced in for headers.
- *
- *  Allocations attached to a ForNode are injected into the loop body.  If a
- *  buffer var is referenced by the loop header itself (e.g. in the extent),
- *  the allocation must therefore be placed at an outer scope instead.
+/*!
+ * \brief Collect managed alloc_tensor Bind statements, their original owning
+ *        scopes, scope parent links, and vars referenced in loop/if/while/
+ *        region headers.
  */
-class ScopePlacementInfoCollector : public StmtExprVisitor {
-public:
-  static ScopePlacementInfoCollector Collect(const PrimFunc &func) {
-    ScopePlacementInfoCollector collector;
-    collector.scope_stack_.push_back(nullptr);
-    collector(func->body);
+class AllocationScopeInfoCollector : public StmtExprVisitor {
+ public:
+  using StmtExprVisitor::Visit;
+  using StmtExprVisitor::Visit_;
+
+  static ffi::ObjectPtr<AllocationScopeInfoCollector> Collect(
+      const tirx::Function &func) {
+    auto collector = ffi::make_object<AllocationScopeInfoCollector>();
+    collector->scope_stack_.push_back(nullptr);
+    collector->Visit(func->body);
+    collector->scope_stack_.pop_back();
     return collector;
   }
 
-  std::unordered_map<const StmtNode *, const StmtNode *> parent_scope_;
-  std::unordered_map<const ForNode *, std::unordered_set<const VarNode *>>
-      for_header_vars_;
+  struct AllocInfo {
+    Bind bind;
+    const StmtObj *orig_scope;
+  };
 
-private:
-  void VisitStmt_(const SBlockRealizeNode *op) final {
-    parent_scope_[op->block.get()] = scope_stack_.back();
-    scope_stack_.push_back(op->block.get());
-    if (!is_one(op->predicate)) {
-      this->VisitExpr(op->predicate);
+  std::vector<AllocInfo> allocs_;
+  std::unordered_map<const StmtObj *, const StmtObj *> parent_scope_;
+  std::unordered_map<const StmtObj *, std::unordered_set<const VarObj *>>
+      header_vars_;
+
+ private:
+  Optional<VisitInterrupt> Visit_(const BindObj *op) final {
+    if (IsAllocTensorBind(GetRef<Stmt>(op))) {
+      allocs_.push_back({GetRef<Bind>(op), scope_stack_.back()});
     }
-    this->VisitStmt(op->block->body);
-    scope_stack_.pop_back();
+    return StmtExprVisitor::Visit_(op);
   }
 
-  void VisitStmt_(const ForNode *op) final {
+  Optional<VisitInterrupt> Visit_(const ForObj *op) final {
     parent_scope_[op] = scope_stack_.back();
-    const ForNode *prev_for_header = current_for_header_;
-    current_for_header_ = op;
-    this->VisitExpr(op->min);
-    this->VisitExpr(op->extent);
+    const StmtObj *prev_header = current_header_;
+    current_header_ = op;
+    Visit(op->begin);
+    Visit(op->end);
+    Visit(op->step);
     for (const auto &kv : op->annotations) {
       if (auto expr = kv.second.try_cast<PrimExpr>()) {
-        this->VisitExpr(expr.value());
+        Visit(expr.value());
       }
     }
-    current_for_header_ = prev_for_header;
+    current_header_ = prev_header;
 
     scope_stack_.push_back(op);
-    this->VisitStmt(op->body);
+    Visit(op->body);
     scope_stack_.pop_back();
+    return std::nullopt;
   }
 
-  void VisitExpr_(const BufferLoadNode *op) final {
-    if (current_for_header_ != nullptr) {
-      for_header_vars_[current_for_header_].insert(op->buffer->data.get());
+  Optional<VisitInterrupt> Visit_(const WhileObj *op) final {
+    parent_scope_[op] = scope_stack_.back();
+    const StmtObj *prev_header = current_header_;
+    current_header_ = op;
+    Visit(op->condition);
+    current_header_ = prev_header;
+
+    scope_stack_.push_back(op);
+    Visit(op->body);
+    scope_stack_.pop_back();
+    return std::nullopt;
+  }
+
+  Optional<VisitInterrupt> Visit_(const IfObj *op) final {
+    parent_scope_[op] = scope_stack_.back();
+    const StmtObj *prev_header = current_header_;
+    current_header_ = op;
+    Visit(op->condition);
+    current_header_ = prev_header;
+
+    scope_stack_.push_back(op);
+    Visit(op->then_case);
+    if (op->else_case.has_value()) {
+      Visit(op->else_case.value());
     }
-    StmtExprVisitor::VisitExpr_(op);
+    scope_stack_.pop_back();
+    return std::nullopt;
   }
 
-  void VisitExpr_(const VarNode *op) final {
-    if (current_for_header_ != nullptr) {
-      for_header_vars_[current_for_header_].insert(op);
+  Optional<VisitInterrupt> Visit_(const RegionStmtObj *op) final {
+    parent_scope_[op] = scope_stack_.back();
+    const StmtObj *prev_header = current_header_;
+    current_header_ = op;
+    for (const Expr &arg : op->args) {
+      Visit(arg);
     }
-    StmtExprVisitor::VisitExpr_(op);
+    current_header_ = prev_header;
+
+    scope_stack_.push_back(op);
+    Visit(op->body);
+    scope_stack_.pop_back();
+    return std::nullopt;
   }
 
-  std::vector<const StmtNode *> scope_stack_;
-  const ForNode *current_for_header_{nullptr};
+  Optional<VisitInterrupt> Visit_(const TensorLoadObj *op) final {
+    if (current_header_ != nullptr) {
+      if (const auto *v = op->source.as<VarObj>()) {
+        header_vars_[current_header_].insert(v);
+      }
+    }
+    return StmtExprVisitor::Visit_(op);
+  }
+
+  Optional<VisitInterrupt> Visit_(const VarObj *op) final {
+    if (current_header_ != nullptr &&
+        def_region_kind() == kTVMFFIDefRegionKindNone) {
+      header_vars_[current_header_].insert(op);
+    }
+    return StmtExprVisitor::Visit_(op);
+  }
+
+  std::vector<const StmtObj *> scope_stack_;
+  const StmtObj *current_header_{nullptr};
 };
 
-class BufferAllocationLocator : public StmtExprMutator {
-public:
-  explicit BufferAllocationLocator(const PrimFunc &func) {
-    // Use TVM's tir LCA detection implementation
-    MetalCooperativeTensorLCASanitizer::Result lca_input =
-        MetalCooperativeTensorLCASanitizer::Sanitize(func);
-    Map<Buffer, Optional<Stmt>> buffer_lca =
-        tirx::DetectBufferAccessLCA(lca_input.func);
-    Map<Var, Optional<Stmt>> var_lca =
-        tirx::DetectBufferVarAccessLCA(lca_input.func);
+class TensorAllocationLocator : public StmtExprMutator {
+ public:
+  using StmtExprMutator::Mutate;
+  using StmtExprMutator::Mutate_;
 
-    // The buffer_alloc_recorder Array is used to keep the buffer allocation
-    // order since the buffer_lca Map is unordered.
-    Array<Buffer> buffer_alloc_recorder =
-        BufferAllocateOrderCollector::Collect(func);
-    std::unordered_set<const VarNode *> arg_buffer_vars;
-    CollectManagedAllocations collector;
-    ScopePlacementInfoCollector scope_info =
-        ScopePlacementInfoCollector::Collect(func);
-    collector(func->body);
-    managed_allocations_ = collector.managed_allocations;
-    parent_scope_ = std::move(scope_info.parent_scope_);
-    for_header_vars_ = std::move(scope_info.for_header_vars_);
+  explicit TensorAllocationLocator(const tirx::Function &func) {
+    std::unordered_map<const VarObj *, const StmtObj *> var_lca =
+        tl::DetectTensorVarAccessLCA(func);
+    auto info = AllocationScopeInfoCollector::Collect(func);
+    parent_scope_ = std::move(info->parent_scope_);
+    header_vars_ = std::move(info->header_vars_);
 
-    for (const auto &kv : func->buffer_map) {
-      const Buffer &buffer = kv.second;
-      arg_buffer_vars.emplace(buffer->data.get());
-      PushBinding(buffer->data, buffer);
+    std::unordered_set<const VarObj *> param_vars;
+    for (const Var &p : func->params) {
+      param_vars.insert(p.get());
     }
-    // create buffers to be allocated at each stmts
-    for (const auto &buffer : buffer_alloc_recorder) {
-      // Shared barriers must stay in their original block so the accompanying
-      // barrier_init annotation remains attached to the block that owns the
-      // initialization. Moving them into injected opaque blocks causes
-      // LowerSharedBarrier to see barrier buffers without local annotations.
-      if (ShouldPreserveOriginalBlock(buffer)) {
+
+    for (const auto &entry : info->allocs_) {
+      TensorVar tv = entry.bind->var.as_or_throw<TensorVar>();
+      if (param_vars.count(tv.get()) || ShouldPreserveOriginalScope(tv)) {
         continue;
       }
-      // Prefer the LCA derived from the underlying data var. If missing, fall
-      // back to Buffer LCA.
-      const StmtNode *stmt = nullptr;
-      auto vit = var_lca.find(buffer->data);
-      if (vit != var_lca.end()) {
-        stmt = RemapAnalysisStmt((*vit).second.get(), lca_input.stmt_remap);
-      } else {
-        auto bit = buffer_lca.find(buffer);
-        if (bit != buffer_lca.end()) {
-          stmt = RemapAnalysisStmt((*bit).second.get(), lca_input.stmt_remap);
-        }
+      auto it = var_lca.find(tv.get());
+      if (it == var_lca.end()) {
+        // Unused tensor allocation; leave in original scope.
+        continue;
       }
-      stmt = ResolveAllocationSite(buffer->data.get(), stmt);
-      if (stmt != nullptr || vit != var_lca.end()) {
-        // Skip moving allocations that are already bound to func arguments.
-        if (arg_buffer_vars.count(buffer->data.get())) {
+      const StmtObj *target = ResolveAllocationSite(tv.get(), it->second);
+      if (target == entry.orig_scope) {
+        // Already at its LCA scope; preserve original statement order.
+        continue;
+      }
+      // Only move allocations strictly deeper within their original scope so
+      // any sibling bindings that the tensor's shape depends on remain in scope.
+      if (!IsStrictDescendantScope(target, entry.orig_scope)) {
+        continue;
+      }
+      moved_binds_.insert(entry.bind.get());
+      if (target != nullptr && target->IsInstance<IfObj>()) {
+        insert_before_stmt_[target].push_back(entry.bind);
+      } else {
+        prepend_to_body_[target].push_back(entry.bind);
+      }
+    }
+  }
+
+  bool HasMoves() const { return !moved_binds_.empty(); }
+
+  SeqStmt RewriteBody(const SeqStmt &body) {
+    SeqStmt new_body =
+        Mutate(body, InplaceMode::kDisallow).ValueOrUnchanged(body);
+    return PrependAllocations(nullptr, new_body);
+  }
+
+  UnchangedOr<ffi::Any> Mutate(ffi::AnyView input,
+                               InplaceMode inplace_mode) override {
+    if (input.as<ExprObj>()) return ffi::Unchanged();
+    return StmtExprMutator::Mutate(input, inplace_mode);
+  }
+
+  UnchangedOr<Stmt> Mutate_(const SeqStmtObj *op,
+                            InplaceMode inplace_mode) final {
+    (void)inplace_mode;
+    Array<Stmt> new_seq;
+    bool changed = false;
+    for (const Stmt &stmt : op->seq) {
+      if (const auto *bind = stmt.as<BindObj>()) {
+        if (moved_binds_.count(bind)) {
+          changed = true;
           continue;
         }
-        // Only allocate managed allocations (a.k.a ignore the ones that are not
-        // allocated outside of the block)
-        if (managed_allocations_.count(buffer->data.get())) {
-          alloc_buffers_[stmt].push_back(buffer);
+      }
+      auto before_it = insert_before_stmt_.find(stmt.get());
+      if (before_it != insert_before_stmt_.end()) {
+        changed = true;
+        for (const Bind &b : before_it->second) {
+          new_seq.push_back(b);
         }
-        // Do not push binding here. Bindings should reflect scope accurately,
-        // and will be pushed/popped when visiting the owning stmt.
       }
-    }
-  }
-
-private:
-  static const StmtNode *RemapAnalysisStmt(
-      const StmtNode *stmt,
-      const std::unordered_map<const StmtNode *, const StmtNode *> &remap) {
-    if (stmt == nullptr) {
-      return nullptr;
-    }
-    auto it = remap.find(stmt);
-    return it == remap.end() ? stmt : it->second;
-  }
-
-  // Maintain a stack of Buffers per data var to correctly handle cases
-  // where multiple Buffer objects share the same underlying data Var.
-  void PushBinding(const Var &v, const Buffer &buf) {
-    Array<Buffer> arr;
-    auto it = buffer_data_to_buffers_.find(v);
-    if (it != buffer_data_to_buffers_.end()) {
-      arr = (*it).second;
-    }
-    arr.push_back(buf);
-    buffer_data_to_buffers_.Set(v, arr);
-  }
-
-  void PopBinding(const Var &v) {
-    auto it = buffer_data_to_buffers_.find(v);
-    if (it == buffer_data_to_buffers_.end())
-      return;
-    Array<Buffer> arr = (*it).second;
-    if (!arr.empty()) {
-      // erase last element
-      std::vector<Buffer> tmp;
-      tmp.reserve(arr.size() - 1);
-      for (size_t i = 0; i + 1 < arr.size(); ++i)
-        tmp.push_back(arr[i]);
-      arr = Array<Buffer>(tmp);
-    }
-    if (arr.empty()) {
-      buffer_data_to_buffers_.erase(v);
-    } else {
-      buffer_data_to_buffers_.Set(v, arr);
-    }
-  }
-
-  bool HasBinding(const Var &v) const {
-    auto it = buffer_data_to_buffers_.find(v);
-    return it != buffer_data_to_buffers_.end() && !(*it).second.empty();
-  }
-
-  // Snapshot the current top binding per Var for APIs that require
-  // a single Buffer per data Var (e.g. GetSBlockReadWriteRegion).
-  Map<Var, Buffer> SnapshotVarMap() const {
-    Map<Var, Buffer> out;
-    for (const auto &kv : buffer_data_to_buffers_) {
-      const Var &v = kv.first;
-      const Array<Buffer> &arr = kv.second;
-      if (!arr.empty()) {
-        out.Set(v, arr[arr.size() - 1]);
+      auto res = Mutate(stmt, InplaceMode::kDisallow);
+      if (!res.UnchangedOrSameAs(stmt)) {
+        changed = true;
       }
+      new_seq.push_back(std::move(res).ValueOrUnchanged(stmt));
     }
-    return out;
+    if (!changed) {
+      return ffi::Unchanged();
+    }
+    return SeqStmt(std::move(new_seq), op->loc);
   }
 
-  const StmtNode *ResolveAllocationSite(const VarNode *buffer_var,
-                                        const StmtNode *stmt) const {
-    while (stmt != nullptr && stmt->IsInstance<ForNode>()) {
-      const auto *for_node = static_cast<const ForNode *>(stmt);
-      auto header_it = for_header_vars_.find(for_node);
-      if (header_it == for_header_vars_.end() ||
+  UnchangedOr<Stmt> Mutate_(const ForObj *op,
+                            InplaceMode inplace_mode) final {
+    auto res = StmtExprMutator::Mutate_(op, inplace_mode);
+    if (!prepend_to_body_.count(op)) {
+      return res;
+    }
+    For node =
+        res.IsUnchanged() ? GetRef<For>(op) : std::move(res).ValueUnchecked().as_or_throw<For>();
+    node.CopyOnWrite()->body = PrependAllocations(op, node->body);
+    return node;
+  }
+
+  UnchangedOr<Stmt> Mutate_(const WhileObj *op,
+                            InplaceMode inplace_mode) final {
+    auto res = StmtExprMutator::Mutate_(op, inplace_mode);
+    if (!prepend_to_body_.count(op)) {
+      return res;
+    }
+    While node = res.IsUnchanged()
+                     ? GetRef<While>(op)
+                     : std::move(res).ValueUnchecked().as_or_throw<While>();
+    node.CopyOnWrite()->body = PrependAllocations(op, node->body);
+    return node;
+  }
+
+  UnchangedOr<Stmt> Mutate_(const RegionStmtObj *op,
+                            InplaceMode inplace_mode) final {
+    auto res = StmtExprMutator::Mutate_(op, inplace_mode);
+    if (!prepend_to_body_.count(op)) {
+      return res;
+    }
+    RegionStmt node =
+        res.IsUnchanged()
+            ? GetRef<RegionStmt>(op)
+            : std::move(res).ValueUnchecked().as_or_throw<RegionStmt>();
+    node.CopyOnWrite()->body = PrependAllocations(op, node->body);
+    return node;
+  }
+
+ private:
+  SeqStmt PrependAllocations(const StmtObj *scope, const SeqStmt &body) const {
+    auto it = prepend_to_body_.find(scope);
+    if (it == prepend_to_body_.end() || it->second.empty()) {
+      return body;
+    }
+    Array<Stmt> seq;
+    seq.reserve(it->second.size() + body->seq.size());
+    for (const Bind &b : it->second) {
+      seq.push_back(b);
+    }
+    for (const Stmt &s : body->seq) {
+      seq.push_back(s);
+    }
+    return SeqStmt(std::move(seq), body->loc);
+  }
+
+  const StmtObj *ResolveAllocationSite(const VarObj *buffer_var,
+                                       const StmtObj *stmt) const {
+    while (stmt != nullptr) {
+      auto header_it = header_vars_.find(stmt);
+      if (header_it == header_vars_.end() ||
           !header_it->second.count(buffer_var)) {
         break;
       }
       auto parent_it = parent_scope_.find(stmt);
-      if (parent_it == parent_scope_.end() || parent_it->second == nullptr) {
-        break;
+      if (parent_it == parent_scope_.end()) {
+        return nullptr;
       }
       stmt = parent_it->second;
     }
     return stmt;
   }
 
-  Stmt VisitStmt_(const ForNode *op) final {
-    auto it = alloc_buffers_.find(op);
-    if (it == alloc_buffers_.end()) {
-      return StmtMutator::VisitStmt_(op);
+  bool IsStrictDescendantScope(const StmtObj *candidate,
+                               const StmtObj *ancestor) const {
+    if (candidate == ancestor) {
+      return false;
     }
-    for (const Buffer &buf : it->second) {
-      PushBinding(buf->data, buf);
-    }
-    auto node = Downcast<For>(StmtMutator::VisitStmt_(op));
-    Array<Buffer> new_block_alloc_bufs;
-    for (const Buffer &buf : it->second) {
-      if (managed_allocations_.count(buf->data.get())) {
-        PopBinding(buf->data);
-        new_block_alloc_bufs.push_back(buf);
+    const StmtObj *cur = candidate;
+    while (cur != nullptr) {
+      auto it = parent_scope_.find(cur);
+      if (it == parent_scope_.end()) {
+        return ancestor == nullptr;
+      }
+      cur = it->second;
+      if (cur == ancestor) {
+        return true;
       }
     }
-
-    if (!new_block_alloc_bufs.empty()) {
-      node.CopyOnWrite()->body =
-          InjectOpaqueBlock(node->body, new_block_alloc_bufs);
-    }
-
-    return node;
+    return false;
   }
 
-  Stmt VisitStmt_(const SBlockNode *op) final {
-    ICHECK(!op->init.defined());
-    Array<Buffer> alloc_buffers;
-    Array<Buffer> preserved_original_block_buffers;
-    for (const Buffer &buf : op->alloc_buffers) {
-      if (ShouldPreserveOriginalBlock(buf)) {
-        alloc_buffers.push_back(buf);
-        preserved_original_block_buffers.push_back(buf);
-        PushBinding(buf->data, buf);
-      }
-    }
-    auto it = alloc_buffers_.find(op);
-    if (it != alloc_buffers_.end()) {
-      for (const Buffer &buf : it->second) {
-        alloc_buffers.push_back(buf);
-        PushBinding(buf->data, buf);
-      }
-    }
-    for (const MatchBufferRegion match_buffer : op->match_buffers) {
-      const Var &target_var = match_buffer->buffer->data;
-      const Var &source_var = match_buffer->source->buffer->data;
-      ICHECK(HasBinding(source_var));
-      PushBinding(target_var, match_buffer->buffer);
-    }
-    Stmt stmt = StmtMutator::VisitStmt_(op);
-    op = stmt.as<SBlockNode>();
-    ICHECK(op != nullptr);
-
-    // No longer consider buffers created by match_buffer inside the block when
-    // updating access region.
-    for (const MatchBufferRegion match_buffer : op->match_buffers) {
-      const Var &target_var = match_buffer->buffer->data;
-      PopBinding(target_var);
-    }
-    // No longer consider buffers allocated inside the block when updating
-    // access region.
-    if (it != alloc_buffers_.end()) {
-      for (const Buffer &buf : it->second) {
-        PopBinding(buf->data);
-      }
-    }
-    for (const Buffer &buf : preserved_original_block_buffers) {
-      PopBinding(buf->data);
-    }
-
-    ObjectPtr<SBlockNode> n = CopyOnWrite(op);
-    n->alloc_buffers = std::move(alloc_buffers);
-    // Erase buffer allocated inside the block from access region.
-    n->reads = RemoveRedundantBufferRegion(n->reads);
-    n->writes = RemoveRedundantBufferRegion(n->writes);
-    return Stmt(n);
-  }
-
-  Stmt InjectOpaqueBlock(Stmt body, const Array<Buffer> &alloc_buffers) {
-    ICHECK(!alloc_buffers.empty());
-    SBlock opaque_block(/*iter_vars=*/{},
-                        /*reads=*/{},
-                        /*writes=*/{},
-                        /*name_hint=*/"",
-                        /*body=*/std::move(body),
-                        /*init=*/std::nullopt,
-                        /*alloc_buffers=*/alloc_buffers);
-    ObjectPtr<SBlockNode> n = CopyOnWrite(opaque_block.get());
-    // Snapshot to a Var->Buffer map using the innermost binding for each Var.
-    Map<Var, Buffer> var_map = SnapshotVarMap();
-    Array<Array<BufferRegion>> access =
-        GetSBlockReadWriteRegion(opaque_block, var_map);
-    n->reads = access[0];
-    n->writes = access[1];
-    SBlockRealize realize({}, Bool(true), SBlock(n));
-    return realize;
-  }
-
-  Array<BufferRegion>
-  RemoveRedundantBufferRegion(const Array<BufferRegion> &region) const {
-    Array<BufferRegion> result;
-    for (const BufferRegion &buffer_region : region) {
-      if (HasBinding(buffer_region->buffer->data)) {
-        result.push_back(buffer_region);
-      }
-    }
-    return result;
-  }
-
-  /*! \brief The map from stmt to the buffers to be allocated under it. */
-  std::unordered_map<const StmtNode *, Array<Buffer>> alloc_buffers_;
-  /*! \brief Parent scope for each For/Block stmt. */
-  std::unordered_map<const StmtNode *, const StmtNode *> parent_scope_;
-  /*! \brief Buffer vars referenced in the header of each For stmt. */
-  std::unordered_map<const ForNode *, std::unordered_set<const VarNode *>>
-      for_header_vars_;
-  /*! \brief Stack of buffers per data var for scoping correctness. */
-  Map<Var, Array<Buffer>> buffer_data_to_buffers_;
-  /*! \brief Buffers that are allocated within a SBlockNode, and may be moved.
-   */
-  std::unordered_set<const VarNode *> managed_allocations_;
-
-  static bool ShouldPreserveOriginalBlock(const Buffer &buffer) {
-    String scope = buffer.scope();
-    return scope == "shared.barrier" || scope == "shared.cluster_barrier" ||
-           scope == "metal.cooperative_tensor";
-  }
+  std::unordered_map<const StmtObj *, const StmtObj *> parent_scope_;
+  std::unordered_map<const StmtObj *, std::unordered_set<const VarObj *>>
+      header_vars_;
+  std::unordered_set<const BindObj *> moved_binds_;
+  std::unordered_map<const StmtObj *, std::vector<Bind>> prepend_to_body_;
+  std::unordered_map<const StmtObj *, std::vector<Bind>> insert_before_stmt_;
 };
 
-PrimFunc PlanAndUpdateBufferAllocationLocation(PrimFunc func) {
-  auto fptr = func.CopyOnWrite();
-  BufferAllocationLocator locator(func);
-  fptr->body = locator(fptr->body);
+}  // namespace
+
+tirx::Function PlanAndUpdateBufferAllocationLocation(tirx::Function func) {
+  auto locator = ffi::make_object<TensorAllocationLocator>(func);
+  if (!locator->HasMoves()) {
+    return func;
+  }
+  SeqStmt new_body = locator->RewriteBody(func->body);
+  if (!new_body.same_as(func->body)) {
+    func.CopyOnWrite()->body = std::move(new_body);
+  }
   return func;
 }
 
 namespace transform {
 
 Pass PlanAndUpdateBufferAllocationLocation() {
-  auto pass_func = [=](PrimFunc f, const IRModule &m, const PassContext &ctx) {
+  auto pass_func = [=](tirx::Function f, const IRModule &m,
+                       const PassContext &ctx) {
+    (void)m;
+    (void)ctx;
     return ::tvm::tl::PlanAndUpdateBufferAllocationLocation(std::move(f));
   };
-  return CreatePrimFuncPass(pass_func, 0,
-                            "tl.PlanAndUpdateBufferAllocationLocation", {});
+  return CreateFunctionPass(pass_func, 0,
+                            "tl.PlanAndUpdateBufferAllocationLocation");
 }
 
 TVM_FFI_STATIC_INIT_BLOCK() {
@@ -540,7 +397,7 @@ TVM_FFI_STATIC_INIT_BLOCK() {
                         PlanAndUpdateBufferAllocationLocation);
 }
 
-} // namespace transform
+}  // namespace transform
 
-} // namespace tl
-} // namespace tvm
+}  // namespace tl
+}  // namespace tvm

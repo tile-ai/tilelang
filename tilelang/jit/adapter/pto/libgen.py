@@ -6,8 +6,8 @@ import logging
 import os
 import subprocess
 
-from tvm.contrib import utils
-from tvm.target import Target
+from tvm_tirx.support import utils
+from tvm_tirx.target import Target
 
 from tilelang.env import env
 from tilelang.jit.adapter.libgen import LibraryGenerator

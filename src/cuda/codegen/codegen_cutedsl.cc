@@ -1,28 +1,49 @@
 /*!
- * \file target/codegen_cutedsl.cc
+ * \file cuda/codegen/codegen_cutedsl.cc
  */
 
 #include "codegen_cutedsl.h"
-#include "backend/common/codegen/codegen_utils.h"
-#include "cuda/codegen/ptx.h"
-#include "support/check.h"
-#include <tvm/arith/analyzer.h>
-#include <tvm/ir/cast.h>
+
+#include <tvm/ffi/cast.h>
+#include <tvm/ir/attrs.h>
+#include <tvm/ir/expr.h>
+#include <tvm/ir/function.h>
+#include <tvm/ir/prim/expr.h>
+#include <tvm/ir/prim/op.h>
+#include <tvm/ir/prim/pattern_match.h>
 #include <tvm/ir/transform.h>
 #include <tvm/runtime/logging.h>
-#include <tvm/tirx/builtin.h>
+#include <tvm/runtime/memory_scope.h>
+#include <tvm/sym/analyzer.h>
+#include <tvm/tirx/expr.h>
+#include <tvm/tirx/function.h>
 #include <tvm/tirx/index_map.h>
-#include <tvm/tirx/op.h>
+#include <tvm/tirx/op/abi.h>
+#include <tvm/tirx/op/attr.h>
+#include <tvm/tirx/op/gpu.h>
+#include <tvm/tirx/op/memory.h>
+#include <tvm/tirx/op/region.h>
+#include <tvm/tirx/stmt.h>
+#include <tvm/tirx/stmt_functor.h>
+#include <tvm/tirx/type.h>
 
 #include <cmath>
 #include <cstdint>
 #include <optional>
+#include <sstream>
 #include <string>
+#include <unordered_map>
 #include <utility>
 #include <vector>
 
-#include "arith/pattern_match.h"
+#include "backend/common/codegen/codegen_utils.h"
+#include "cuda/codegen/ptx.h"
 #include "cuda/op/builtin.h"
+#include "op/builtin.h"
+#include "op/operator.h"
+#include "support/check.h"
+#include "support/tirx_compat.h"
+#include "transform/common/attr.h"
 
 namespace tvm {
 namespace codegen {
@@ -30,37 +51,158 @@ namespace codegen {
 using namespace ffi;
 namespace {
 
-// Helper to check if a statement subtree contains loop break ops
-// (either tl::loop_break() or builtin::break_loop())
-class LoopBreakDetector : public tirx::StmtExprVisitor {
-public:
-  bool found = false;
-  void VisitExpr_(const CallNode *op) override {
-    if (op->op.same_as(tl::loop_break()) ||
-        op->op.same_as(builtin::break_loop())) {
-      found = true;
-    }
-    if (!found)
-      StmtExprVisitor::VisitExpr_(op);
+inline bool IsFloat(const PrimType &t) {
+  return t.MatchesCode(DLDataTypeCode::kDLFloat);
+}
+inline bool IsFloat16(const PrimType &t) {
+  return t.MatchesElementType(DLDataTypeCode::kDLFloat, 16);
+}
+inline bool IsBFloat16(const PrimType &t) {
+  return t.MatchesElementType(DLDataTypeCode::kDLBfloat, 16);
+}
+inline bool IsFloat8E3M4(const PrimType &t) {
+  return t.MatchesCode(DLDataTypeCode::kDLFloat8_e3m4);
+}
+inline bool IsFloat8E4M3(const PrimType &t) {
+  return t.MatchesCode(DLDataTypeCode::kDLFloat8_e4m3);
+}
+inline bool IsFloat8E4M3B11FNUZ(const PrimType &t) {
+  return t.MatchesCode(DLDataTypeCode::kDLFloat8_e4m3b11fnuz);
+}
+inline bool IsFloat8E4M3FN(const PrimType &t) {
+  return t.MatchesCode(DLDataTypeCode::kDLFloat8_e4m3fn);
+}
+inline bool IsFloat8E4M3FNUZ(const PrimType &t) {
+  return t.MatchesCode(DLDataTypeCode::kDLFloat8_e4m3fnuz);
+}
+inline bool IsFloat8E5M2(const PrimType &t) {
+  return t.MatchesCode(DLDataTypeCode::kDLFloat8_e5m2);
+}
+inline bool IsFloat8E5M2FNUZ(const PrimType &t) {
+  return t.MatchesCode(DLDataTypeCode::kDLFloat8_e5m2fnuz);
+}
+inline bool IsFloat8E8M0FNU(const PrimType &t) {
+  return t.MatchesCode(DLDataTypeCode::kDLFloat8_e8m0fnu);
+}
+inline bool IsFloat8(const PrimType &t) {
+  return t.MatchesCode(
+      DLDataTypeCode::kDLFloat8_e3m4, DLDataTypeCode::kDLFloat8_e4m3,
+      DLDataTypeCode::kDLFloat8_e4m3b11fnuz, DLDataTypeCode::kDLFloat8_e4m3fn,
+      DLDataTypeCode::kDLFloat8_e4m3fnuz, DLDataTypeCode::kDLFloat8_e5m2,
+      DLDataTypeCode::kDLFloat8_e5m2fnuz, DLDataTypeCode::kDLFloat8_e8m0fnu);
+}
+inline bool IsFloat6E3M2FN(const PrimType &t) {
+  return t.MatchesCode(DLDataTypeCode::kDLFloat6_e3m2fn);
+}
+inline bool IsFloat6E2M3FN(const PrimType &t) {
+  return t.MatchesCode(DLDataTypeCode::kDLFloat6_e2m3fn);
+}
+inline bool IsFloat6(const PrimType &t) {
+  return IsFloat6E3M2FN(t) || IsFloat6E2M3FN(t);
+}
+inline bool IsFloat4E2M1FN(const PrimType &t) {
+  return t.MatchesCode(DLDataTypeCode::kDLFloat4_e2m1fn);
+}
+inline bool IsInt(const PrimType &t) { return tl::IsIntType(t); }
+inline bool IsUInt(const PrimType &t) { return tl::IsUIntType(t); }
+inline bool IsBool(const PrimType &t) { return tl::IsBoolType(t); }
+
+inline int64_t GetIntImmArg(const Expr &e) {
+  return tl::IntImmVal(e.as_or_throw<IntImm>());
+}
+inline bool GetBoolImmArg(const Expr &e) { return GetIntImmArg(e) != 0; }
+inline std::string GetStringImmArg(const Expr &e) {
+  return static_cast<std::string>(e.as_or_throw<StringImm>()->value);
+}
+
+inline std::optional<int64_t> TryExtractIntAny(const ffi::Any &val) {
+  if (const auto *imm = val.as<IntImmObj>()) {
+    return tl::IntImmVal(imm);
   }
-  void VisitStmt_(const ForNode *op) override {
+  if (auto v = val.try_cast<int64_t>()) {
+    return *v;
+  }
+  if (auto b = val.try_cast<bool>()) {
+    return *b ? 1 : 0;
+  }
+  return std::nullopt;
+}
+
+inline bool GetBoolAnnotation(const CallObj *op, const char *key) {
+  auto annos = tl::GetCallAnnotations(op);
+  if (auto val = annos.Get(key)) {
+    if (auto n = TryExtractIntAny(val.value())) {
+      return *n != 0;
+    }
+  }
+  return false;
+}
+
+inline std::string GetTensorScopeName(
+    const VarObj *var,
+    const std::unordered_map<const VarObj *, runtime::MemoryScope>
+        &alloc_storage_scope) {
+  if (auto it = alloc_storage_scope.find(var);
+      it != alloc_storage_scope.end()) {
+    return std::string(it->second.name());
+  }
+  if (const auto *tensor_ty = var->ty.as<tirx::TensorTypeObj>()) {
+    return std::string(tensor_ty->scope.name());
+  }
+  if (const auto *ptr_ty = var->ty.as<PtrTypeObj>()) {
+    return std::string(ptr_ty->scope.name());
+  }
+  return "";
+}
+
+// Helper to check if a statement subtree contains loop break ops
+// (either tl::loop_break() or BreakObj)
+class LoopBreakDetector : public tirx::StmtExprVisitor {
+ public:
+  using StmtExprVisitor::Visit;
+  using StmtExprVisitor::Visit_;
+
+  bool found = false;
+
+  ffi::Optional<VisitInterrupt> Visit_(const CallObj *op) final {
+    if (op->op.same_as(tl::loop_break())) {
+      found = true;
+      return VisitInterrupt();
+    }
+    return StmtExprVisitor::Visit_(op);
+  }
+
+  ffi::Optional<VisitInterrupt> Visit_(const BreakObj *op) final {
+    (void)op;
+    found = true;
+    return VisitInterrupt();
+  }
+
+  ffi::Optional<VisitInterrupt> Visit_(const ForObj *op) final {
     // Don't recurse into nested for loops — their breaks are their own
+    (void)op;
+    return std::nullopt;
+  }
+
+  ffi::Optional<VisitInterrupt> Visit_(const WhileObj *op) final {
+    (void)op;
+    return std::nullopt;
   }
 };
 
 static bool ContainsLoopBreak(const Stmt &stmt) {
-  LoopBreakDetector det;
-  det(stmt);
-  return det.found;
+  auto det = ffi::make_object<LoopBreakDetector>();
+  det->Visit(stmt);
+  return det->found;
 }
 
 static bool IsThreadReturnEvaluate(const Stmt &stmt) {
-  const auto *eval = stmt.as<EvaluateNode>();
+  const auto *eval = stmt.as<EvaluateObj>();
   if (eval == nullptr) {
     return false;
   }
-  const auto *call = eval->value.as<CallNode>();
-  return call != nullptr && call->op.same_as(builtin::thread_return());
+  const auto *call = eval->value.as<CallObj>();
+  return call != nullptr && call->op.same_as(tirx::gpu_thread_return_op());
 }
 
 struct ConditionalThreadReturn {
@@ -70,25 +212,21 @@ struct ConditionalThreadReturn {
 
 std::optional<ConditionalThreadReturn>
 GetConditionalThreadReturn(const Stmt &stmt) {
-  const auto *if_node = stmt.as<IfThenElseNode>();
-  if (if_node == nullptr || if_node->else_case) {
+  const auto *if_node = stmt.as<IfObj>();
+  if (if_node == nullptr || if_node->else_case.has_value()) {
     return std::nullopt;
   }
-  if (IsThreadReturnEvaluate(if_node->then_case)) {
-    return ConditionalThreadReturn{if_node->condition, std::nullopt};
-  }
-  if (const auto *seq = if_node->then_case.as<SeqStmtNode>();
-      seq != nullptr && !seq->seq.empty() &&
-      IsThreadReturnEvaluate(seq->seq[seq->seq.size() - 1])) {
-    if (seq->seq.size() == 1) {
+  const auto &seq = if_node->then_case->seq;
+  if (!seq.empty() && IsThreadReturnEvaluate(seq[seq.size() - 1])) {
+    if (seq.size() == 1U) {
       return ConditionalThreadReturn{if_node->condition, std::nullopt};
     }
-    Array<Stmt> pre_return;
-    for (size_t i = 0; i + 1 < seq->seq.size(); ++i) {
-      pre_return.push_back(seq->seq[i]);
+    ffi::Array<Stmt> pre_return;
+    for (size_t i = 0; i + 1 < seq.size(); ++i) {
+      pre_return.push_back(seq[i]);
     }
     Stmt pre_return_stmt =
-        pre_return.size() == 1 ? pre_return[0] : SeqStmt(pre_return);
+        pre_return.size() == 1U ? pre_return[0] : SeqStmt(pre_return);
     return ConditionalThreadReturn{if_node->condition, pre_return_stmt};
   }
   return std::nullopt;
@@ -114,38 +252,38 @@ bool IsValidCPAsyncTransferBytes(int64_t bytes) {
   return bytes == 4 || bytes == 8 || bytes == 16;
 }
 
-std::optional<DataType> GetAccessPtrElementType(const PrimExpr &expr) {
-  const auto *ptr_call = expr.as<CallNode>();
+std::optional<PrimType> GetAccessPtrElementType(const Expr &expr) {
+  const auto *ptr_call = expr.as<CallObj>();
   if (ptr_call == nullptr) {
     return std::nullopt;
   }
-  if (ptr_call->op.same_as(builtin::address_of())) {
-    const auto *buffer_load = ptr_call->args[0].as<BufferLoadNode>();
-    ICHECK(buffer_load) << "address_of arg must be BufferLoad";
-    return buffer_load->buffer->dtype;
+  if (ptr_call->op.same_as(tirx::address_of_op())) {
+    const auto *load = ptr_call->args[0].as<TensorLoadObj>();
+    ICHECK(load) << "address_of arg must be TensorLoad";
+    return load->source.as_or_throw<TensorVar>().dtype();
   }
-  if (ptr_call->op.same_as(builtin::tvm_access_ptr())) {
+  if (ptr_call->op.same_as(tl::tvm_access_ptr())) {
     ICHECK(!ptr_call->args.empty());
-    return ptr_call->args[0].dtype();
+    return ptr_call->args[0].as_or_throw<PrimExpr>().ty();
   }
   if (ptr_call->op.same_as(tl::access_ptr())) {
     ICHECK_EQ(ptr_call->args.size(), 3U)
-        << "tl.access_ptr expects 3 args: (BufferLoad, extent, rw_mask)";
-    const auto *buffer_load = ptr_call->args[0].as<BufferLoadNode>();
-    ICHECK(buffer_load) << "tl.access_ptr arg0 must be BufferLoad";
-    return buffer_load->buffer->dtype;
+        << "tl.access_ptr expects 3 args: (TensorLoad, extent, rw_mask)";
+    const auto *load = ptr_call->args[0].as<TensorLoadObj>();
+    ICHECK(load) << "tl.access_ptr arg0 must be TensorLoad";
+    return load->source.as_or_throw<TensorVar>().dtype();
   }
   return std::nullopt;
 }
 
-int GetTileLangCPAsyncTransferBytes(const CallNode *op) {
+int GetTileLangCPAsyncTransferBytes(const CallObj *op) {
   ICHECK(op->args.size() == 3 || op->args.size() == 4)
       << "tl::ptx_cp_async expects 3 or 4 arguments (dst_access_ptr, "
          "src_access_ptr, num_elems, [predicate])";
-  const auto *num_elems_imm = op->args[2].as<IntImmNode>();
+  const auto *num_elems_imm = op->args[2].as<IntImmObj>();
   ICHECK(num_elems_imm) << "tl::ptx_cp_async num_elems must be IntImm, but got "
                         << op->args[2];
-  int64_t num_elems = num_elems_imm->value;
+  int64_t num_elems = tl::IntImmVal(num_elems_imm);
   ICHECK_GT(num_elems, 0);
 
   auto dst_elem_type = GetAccessPtrElementType(op->args[0]);
@@ -173,39 +311,28 @@ int GetTileLangCPAsyncTransferBytes(const CallNode *op) {
   return static_cast<int>(total_bytes);
 }
 
-class ClusterInfoExtractor : public tirx::StmtVisitor {
-private:
-  void VisitStmt(const PrimFunc &f) {
-    if (f->GetAttr<Array<PrimExpr>>("cluster_dims").has_value()) {
-      launch_with_cluster = true;
-      auto cluster_dims = f->GetAttr<Array<PrimExpr>>("cluster_dims").value();
-      cluster_grid_x_ext = cluster_dims[0].as<IntImmNode>()->value;
-      cluster_grid_y_ext = cluster_dims[1].as<IntImmNode>()->value;
-      cluster_grid_z_ext = cluster_dims[2].as<IntImmNode>()->value;
-      ICHECK(cluster_grid_x_ext > 0 && cluster_grid_y_ext > 0 &&
-             cluster_grid_z_ext > 0);
-    }
-    StmtVisitor::VisitStmt(f->body);
-  }
-
-  bool launch_with_cluster = false;
-  int64_t cluster_grid_x_ext = 1;
-  int64_t cluster_grid_y_ext = 1;
-  int64_t cluster_grid_z_ext = 1;
-
-public:
-  std::optional<std::tuple<int64_t, int64_t, int64_t>>
-  extract(const PrimFunc &f) {
-    this->VisitStmt(f);
-    if (launch_with_cluster) {
-      return std::make_tuple(cluster_grid_x_ext, cluster_grid_y_ext,
-                             cluster_grid_z_ext);
+class ClusterInfoExtractor {
+ public:
+  std::optional<std::tuple<int64_t, int64_t, int64_t>> extract(
+      const tirx::Function &f) {
+    if (f->attrs.defined()) {
+      if (auto raw = f->attrs->dict.Get("cluster_dims")) {
+        if (auto dims = raw.value().try_cast<ffi::Array<ffi::Any>>()) {
+          ICHECK_GE(dims.value().size(), 3U);
+          auto x = TryExtractIntAny(dims.value()[0]);
+          auto y = TryExtractIntAny(dims.value()[1]);
+          auto z = TryExtractIntAny(dims.value()[2]);
+          ICHECK(x.has_value() && y.has_value() && z.has_value());
+          ICHECK(*x > 0 && *y > 0 && *z > 0);
+          return std::make_tuple(*x, *y, *z);
+        }
+      }
     }
     return std::nullopt;
   }
 };
 
-} // namespace
+}  // namespace
 
 CodeGenTileLangCuTeDSL::CodeGenTileLangCuTeDSL() {
   // Read fastmath configuration from current PassContext
@@ -213,15 +340,33 @@ CodeGenTileLangCuTeDSL::CodeGenTileLangCuTeDSL() {
 
   // Read tl.enable_fast_math config, default to false
   enable_fastmath_ =
-      pass_ctx->GetConfig<Bool>(tl::kEnableFastMath, Bool(false)).value();
+      pass_ctx->GetConfig<bool>(tl::kEnableFastMath).value_or(false);
 }
 
-void CodeGenTileLangCuTeDSL::InitFuncState_(const PrimFunc &f) {
+void CodeGenTileLangCuTeDSL::InitFuncState_(const tirx::Function &f) {
   raw_pointer_vars_.clear();
   zero_like_vars_.clear();
+  unroll_factor_.clear();
+  dtype_tags_ = {};
+  local_var_init_map_ = {};
   rng_state_declared_ = false;
   cluster_dims_ = ClusterInfoExtractor().extract(f);
+  if (auto opt = f->GetAttr<ffi::Map<Var, ffi::String>>(tl::kDtypeTagsAttr)) {
+    dtype_tags_ = opt.value();
+  }
+  if (auto opt =
+          f->GetAttr<ffi::Map<Var, PrimExpr>>(tl::attr::kLocalVarInit)) {
+    local_var_init_map_ = opt.value();
+  }
   CodeGenTileLangPY::InitFuncState_(f);
+}
+
+bool CodeGenTileLangCuTeDSL::IsFloat4E2M1UnpackedVar_(
+    const VarObj *var) const {
+  if (var == nullptr || dtype_tags_.empty()) return false;
+  auto it = dtype_tags_.find(ffi::GetRef<Var>(var));
+  return it != dtype_tags_.end() &&
+         (*it).second == tl::kFloat4E2M1UnpackedTag;
 }
 
 std::string CodeGenTileLangCuTeDSL::CanonicalizeFastmathFunctionName_(
@@ -267,11 +412,12 @@ std::string CodeGenTileLangCuTeDSL::CanonicalizeFastmathFunctionName_(
 }
 
 void CodeGenTileLangCuTeDSL::PrintFuncDecorator_(
-    std::ostream &os) { // NOLINT(*)
+    std::ostream &os) {  // NOLINT(*)
   os << "@cute.kernel\n";
 }
 
-void CodeGenTileLangCuTeDSL::PreFunctionBody_(const PrimFunc &f) {
+void CodeGenTileLangCuTeDSL::PreFunctionBody_(const tirx::Function &f) {
+  (void)f;
   PrintIndent();
   stream << "threadIdx = tl.ThreadIdx()" << "\n";
   PrintIndent();
@@ -279,10 +425,13 @@ void CodeGenTileLangCuTeDSL::PreFunctionBody_(const PrimFunc &f) {
 }
 
 namespace {
-std::string DTypeToString(DataType t) {
-  ICHECK(t.is_scalar()) << "unsupported type " << t;
+std::string DTypeToString(const PrimType &t, bool is_fp4_unpacked = false) {
+  if (is_fp4_unpacked) {
+    return "tl.Float4E2M1FN_unpack";
+  }
+  ICHECK(t.IsScalar()) << "unsupported type " << t;
 
-  if (t.is_void()) {
+  if (t.IsVoid()) {
     return "void";
   }
   if (t == tl::CuTensorMapType()) {
@@ -291,54 +440,46 @@ std::string DTypeToString(DataType t) {
 
   int bits = t.bits();
   std::string elem_type;
-  if (t.is_float()) {
+  if (IsFloat(t)) {
     if (bits == 16 || bits == 32 || bits == 64) {
       elem_type = "Float" + std::to_string(bits);
     }
-  } else if (t.is_tfloat32()) {
-    // CuTeDSL TF32 scalar arithmetic is only valid in MMA paths; use FP32 for
-    // storage and elementwise arithmetic since TF32 has the same memory layout.
-    elem_type = "Float32";
-  } else if (t.is_bfloat16()) {
+  } else if (IsBFloat16(t)) {
     elem_type = "BFloat16";
-  } else if (t.is_float8()) {
-    if (t.is_float8_e3m4()) {
+  } else if (IsFloat8(t)) {
+    if (IsFloat8E3M4(t)) {
       // unsupported
-    } else if (t.is_float8_e4m3()) {
+    } else if (IsFloat8E4M3(t)) {
       elem_type =
-          "Float8E4M3FN"; // Only Float8E4M3FN is supported at the moment
-    } else if (t.is_float8_e4m3b11fnuz()) {
+          "Float8E4M3FN";  // Only Float8E4M3FN is supported at the moment
+    } else if (IsFloat8E4M3B11FNUZ(t)) {
       // unsupported
-    } else if (t.is_float8_e4m3fn()) {
+    } else if (IsFloat8E4M3FN(t)) {
       elem_type = "Float8E4M3FN";
-    } else if (t.is_float8_e4m3fnuz()) {
+    } else if (IsFloat8E4M3FNUZ(t)) {
       // unsupported
-    } else if (t.is_float8_e5m2()) {
+    } else if (IsFloat8E5M2(t)) {
       elem_type = "Float8E5M2";
-    } else if (t.is_float8_e5m2fnuz()) {
+    } else if (IsFloat8E5M2FNUZ(t)) {
       // unsupported
-    } else if (t.is_float8_e8m0fnu()) {
+    } else if (IsFloat8E8M0FNU(t)) {
       elem_type = "Float8E8M0FNU";
     }
-  } else if (t.is_float6()) {
-    if (t.is_float6_e3m2fn()) {
+  } else if (IsFloat6(t)) {
+    if (IsFloat6E3M2FN(t)) {
       elem_type = "Float6E3M2FN";
-    } else if (t.is_float6_e2m3fn()) {
+    } else if (IsFloat6E2M3FN(t)) {
       elem_type = "Float6E2M3FN";
     }
-  } else if (t.is_float4()) {
-    if (t.is_float4_e2m1_unpacked()) {
-      elem_type = "Float4E2M1FN_unpack";
-    } else if (t.is_float4_e2m1fn()) {
-      elem_type = "Float4E2M1FN";
-    }
-  } else if (t.is_bool()) {
+  } else if (IsFloat4E2M1FN(t)) {
+    elem_type = "Float4E2M1FN";
+  } else if (IsBool(t)) {
     elem_type = "Boolean";
-  } else if (t.is_uint()) {
+  } else if (IsUInt(t)) {
     if (bits == 8 || bits == 16 || bits == 32 || bits == 64 || bits == 128) {
       elem_type = "Uint" + std::to_string(bits);
     }
-  } else if (t.is_int()) {
+  } else if (IsInt(t)) {
     if (bits == 4 || bits == 8 || bits == 16 || bits == 32 || bits == 64 ||
         bits == 128) {
       elem_type = "Int" + std::to_string(bits);
@@ -349,9 +490,6 @@ std::string DTypeToString(DataType t) {
     LOG(FATAL) << "Cannot convert type " << t << " to CuTeDSL type!";
   }
 
-  if (elem_type == "Float4E2M1FN_unpack") {
-    return "tl." + elem_type;
-  }
   return "cutlass." + elem_type;
 }
 
@@ -359,30 +497,36 @@ std::string DTypeToString(DataType t) {
 // unsigned elements as signed, and its loads would sign-extend. Returns the
 // `dtype=` argument that keeps an unsigned view unsigned, or "" if none is
 // needed.
-std::string UnsignedViewDType(DataType t) {
-  if (!t.is_uint() || t.bits() < 8) {
+std::string UnsignedViewDType(const PrimType &t, bool is_fp4_unpacked = false) {
+  if (is_fp4_unpacked || !IsUInt(t) || t.bits() < 8) {
     return "";
   }
-  return ", dtype=" + DTypeToString(t.element_of());
+  return ", dtype=" + DTypeToString(tl::ElementOf(t));
 }
-} // namespace
+}  // namespace
 
-void CodeGenTileLangCuTeDSL::PrintType(DataType t,
-                                       std::ostream &os) { // NOLINT(*)
-  ICHECK(t.is_scalar()) << "Should not print a non-scalar type in CuTeDSL: "
-                        << t;
+void CodeGenTileLangCuTeDSL::PrintType(const PrimType &t,
+                                       std::ostream &os) {  // NOLINT(*)
+  ICHECK(t.IsScalar()) << "Should not print a non-scalar type in CuTeDSL: "
+                       << t;
   os << DTypeToString(t);
 }
 
 static bool IsZeroLike(const PrimExpr &expr) {
   PrimExpr value = expr;
-  if (const CastNode *cast = value.as<CastNode>()) {
+  if (const auto *cast = value.as<prim::CastObj>()) {
     value = cast->value;
+  } else if (const auto *call = value.as<CallObj>();
+             call && call->op.same_as(tl::tl_cast_op()) &&
+             !call->args.empty()) {
+    if (auto arg = call->args[0].as<PrimExpr>()) {
+      value = arg.value();
+    }
   }
-  if (const IntImmNode *imm = value.as<IntImmNode>()) {
-    return imm->value == 0;
+  if (const auto *imm = value.as<IntImmObj>()) {
+    return tl::IntImmVal(imm) == 0;
   }
-  if (const FloatImmNode *imm = value.as<FloatImmNode>()) {
+  if (const auto *imm = value.as<FloatImmObj>()) {
     return imm->value == 0.0;
   }
   return false;
@@ -394,40 +538,54 @@ static bool EndsWithLoad(const std::string &s) {
 
 static bool IsZeroTensorLike(
     const PrimExpr &expr,
-    const std::unordered_set<const VarNode *> *zero_like_vars = nullptr) {
+    const std::unordered_set<const VarObj *> *zero_like_vars = nullptr) {
   PrimExpr value = expr;
   while (true) {
-    if (const CastNode *cast = value.as<CastNode>()) {
+    if (const auto *cast = value.as<prim::CastObj>()) {
       value = cast->value;
       continue;
     }
-    if (const BroadcastNode *broadcast = value.as<BroadcastNode>()) {
+    if (const auto *call = value.as<CallObj>();
+        call && call->op.same_as(tl::tl_cast_op()) && !call->args.empty()) {
+      if (auto arg = call->args[0].as<PrimExpr>()) {
+        value = arg.value();
+        continue;
+      }
+    }
+    if (const auto *broadcast = value.as<prim::BroadcastObj>()) {
       value = broadcast->value;
       continue;
     }
     break;
   }
-  if (const VarNode *var = value.as<VarNode>()) {
+  if (const auto *var = value.as<VarObj>()) {
     return zero_like_vars != nullptr && zero_like_vars->count(var);
   }
   return IsZeroLike(value);
 }
 
 class BufferLoadDetector : public tirx::StmtExprVisitor {
-public:
+ public:
+  using StmtExprVisitor::Visit;
+  using StmtExprVisitor::Visit_;
+
   bool found = false;
 
-  void VisitExpr_(const BufferLoadNode *op) override { found = true; }
+  ffi::Optional<VisitInterrupt> Visit_(const TensorLoadObj *op) final {
+    (void)op;
+    found = true;
+    return VisitInterrupt();
+  }
 };
 
 static bool ContainsBufferLoad(const PrimExpr &expr) {
-  BufferLoadDetector det;
-  det(expr);
-  return det.found;
+  auto det = ffi::make_object<BufferLoadDetector>();
+  det->Visit(expr);
+  return det->found;
 }
 
-static bool IsCuTeDSLFP8(DataType t) {
-  return t.is_float8_e4m3() || t.is_float8_e4m3fn() || t.is_float8_e5m2();
+static bool IsCuTeDSLFP8(const PrimType &t) {
+  return IsFloat8E4M3(t) || IsFloat8E4M3FN(t) || IsFloat8E5M2(t);
 }
 
 // CuTeDSL cannot lower arith ops on FP8 MLIR types, and no PTX instruction
@@ -442,9 +600,10 @@ static const char *FP8BinaryOpName(const std::string &opstr) {
   return it == names.end() ? nullptr : it->second;
 }
 
-void CodeGenTileLangCuTeDSL::VisitExpr_(const BroadcastNode *op,
-                                        std::ostream &os) { // NOLINT(*)
-  if (op->dtype.is_float4_e2m1fn()) {
+void CodeGenTileLangCuTeDSL::Dispatch_(const prim::BroadcastObj *op,
+                                       std::ostream &os) {  // NOLINT(*)
+  PrimType op_ty = op->ty.as_or_throw<PrimType>();
+  if (IsFloat4E2M1FN(op_ty)) {
     bool is_zero = IsZeroTensorLike(op->value, &zero_like_vars_);
     ICHECK(is_zero)
         << "CuTeDSL cannot materialize scalar Float4E2M1FN values; only zero "
@@ -457,17 +616,17 @@ void CodeGenTileLangCuTeDSL::VisitExpr_(const BroadcastNode *op,
   // Note: We need to pass the dtype to make_filled_tensor so it can create
   // the correct CuTeDSL type (e.g., cutlass.Int32 instead of Python int)
   std::ostringstream dtype_str;
-  PrintType(op->value.dtype(), dtype_str);
+  PrintType(op->value.ty(), dtype_str);
   // A side-effecting scalar must run once per lane: `T.rng_rand()` advances the
   // generator on every call, so a filled tensor would repeat one draw. Emit one
   // call per lane instead; the lanes are indexed by literals.
-  if (const CallNode *call = op->value.as<CallNode>();
+  if (const auto *call = op->value.as<CallObj>();
       call && (call->op.same_as(tl::rng_rand()) ||
                call->op.same_as(tl::rng_rand_float()))) {
-    int lanes = static_cast<int>(Downcast<Integer>(op->lanes)->value);
+    int lanes = static_cast<int>(GetIntImmArg(op->lanes));
     std::string vec = name_supply_->FreshName("_rng_vec");
     std::ostringstream rng_dtype;
-    PrintType(op->value.dtype(), rng_dtype);
+    PrintType(op->value.ty(), rng_dtype);
     PrintIndent();
     stream << vec << " = tl.make_rmem_tensor((" << lanes << ",), "
            << rng_dtype.str() << ")\n";
@@ -475,12 +634,12 @@ void CodeGenTileLangCuTeDSL::VisitExpr_(const BroadcastNode *op,
     // form: the 64-bit uniform takes a whole block for two results, and the
     // normal helpers generate a fresh pair without touching the scalar
     // Box-Muller cache. Use the matching helper wherever the CUDA codegen does.
-    const DataType value_dtype = op->value.dtype();
-    const bool is_float = value_dtype.is_float();
+    const PrimType value_dtype = op->value.ty();
+    const bool is_float = IsFloat(value_dtype);
     const int bits = value_dtype.bits();
     std::string helper;
     if (call->op.same_as(tl::rng_rand_float())) {
-      const std::string dist = Downcast<StringImm>(call->args[0])->value;
+      const std::string dist = GetStringImmArg(call->args[0]);
       if (dist == "uniform" && bits == 64 && lanes == 2) {
         helper = "rng_uniform2_double";
       } else if (dist == "normal" && bits == 32 && lanes == 2) {
@@ -511,127 +670,131 @@ void CodeGenTileLangCuTeDSL::VisitExpr_(const BroadcastNode *op,
      << dtype_str.str() << "(" << PrintExpr_(op->value) << ")).load()";
 }
 
-void CodeGenTileLangCuTeDSL::VisitExpr_(const FloatImmNode *op,
-                                        std::ostream &os) { // NOLINT(*)
-  if (!op->dtype.is_scalar()) {
+void CodeGenTileLangCuTeDSL::Dispatch_(const FloatImmObj *op,
+                                       std::ostream &os) {  // NOLINT(*)
+  PrimType op_ty = op->ty.as_or_throw<PrimType>();
+  if (!op_ty.IsScalar()) {
     // Vector immediates appear when a scalar literal meets vectorized code;
     // splat through a filled tensor so the value is a TensorSSA.
-    os << "tl.make_filled_tensor((" << op->dtype.lanes() << ",), "
-       << PrintExpr_(FloatImm(op->dtype.element_of(), op->value)) << ").load()";
+    os << "tl.make_filled_tensor((" << op_ty.lanes() << ",), "
+       << PrintExpr_(FloatImm(tl::ElementOf(op_ty), op->value)) << ").load()";
     return;
   }
-  switch (op->dtype.bits()) {
-  case 64:
-  case 32:
-  case 16:
-  case 8:
-  case 4: {
-    std::ostringstream temp;
-    if (std::isinf(op->value)) {
-      // For CuTeDSL, use Python's float('inf') instead of CUDA macros
-      PrintType(op->dtype, temp);
-      temp << "(";
-      if (op->value < 0) {
-        temp << "float('-inf')";
+  switch (op_ty.bits()) {
+    case 64:
+    case 32:
+    case 16:
+    case 8:
+    case 4: {
+      std::ostringstream temp;
+      if (std::isinf(op->value)) {
+        // For CuTeDSL, use Python's float('inf') instead of CUDA macros
+        PrintType(op_ty, temp);
+        temp << "(";
+        if (op->value < 0) {
+          temp << "float('-inf')";
+        } else {
+          temp << "float('inf')";
+        }
+        temp << ")";
+      } else if (std::isnan(op->value)) {
+        // For CuTeDSL, use Python's float('nan')
+        PrintType(op_ty, temp);
+        temp << "(float('nan'))";
       } else {
-        temp << "float('inf')";
+        // For CuTeDSL, use Python's float.fromhex() with hexfloat for full
+        // precision
+        PrintType(op_ty, temp);
+        temp << "(float.fromhex('" << FlexibleHexFormat(op->value) << "'))";
       }
-      temp << ")";
-    } else if (std::isnan(op->value)) {
-      // For CuTeDSL, use Python's float('nan')
-      PrintType(op->dtype, temp);
-      temp << "(float('nan'))";
-    } else {
-      // For CuTeDSL, use Python's float.fromhex() with hexfloat for full
-      // precision
-      PrintType(op->dtype, temp);
-      temp << "(float.fromhex('" << FlexibleHexFormat(op->value) << "'))";
+      MarkConst(temp.str());
+      os << temp.str();
+      break;
     }
-    MarkConst(temp.str());
-    os << temp.str();
-    break;
-  }
-  default:
-    LOG(FATAL) << "Bad bit-width for float: " << op->dtype << "\n";
+    default:
+      LOG(FATAL) << "Bad bit-width for float: " << op_ty << "\n";
   }
 }
 
-void CodeGenTileLangCuTeDSL::VisitExpr_(const IntImmNode *op,
-                                        std::ostream &os) { // NOLINT(*)
-  if (!op->dtype.is_scalar()) {
+void CodeGenTileLangCuTeDSL::Dispatch_(const IntImmObj *op,
+                                       std::ostream &os) {  // NOLINT(*)
+  PrimType op_ty = op->ty.as_or_throw<PrimType>();
+  int64_t val = tl::IntImmVal(op);
+  if (!op_ty.IsScalar()) {
     // Vector immediates appear when a scalar literal meets vectorized code;
     // splat through a filled tensor so the value is a TensorSSA.
-    os << "tl.make_filled_tensor((" << op->dtype.lanes() << ",), "
-       << PrintExpr_(IntImm(op->dtype.element_of(), op->value)) << ").load()";
+    os << "tl.make_filled_tensor((" << op_ty.lanes() << ",), "
+       << PrintExpr_(IntImm(tl::ElementOf(op_ty), val)) << ").load()";
     return;
   }
   // CuTeDSL's tensor __setitem__ uses as_numeric() which converts bare
   // Python ints to Int32.  For non-int32 integer literals (e.g. int16, uint8),
   // wrap with the CuTeDSL type constructor so the value has the correct width.
-  if (op->dtype == DataType::Bool()) {
-    os << (op->value ? "True" : "False");
-  } else if (op->dtype != DataType::Int(32)) {
+  if (op_ty == PrimType::Bool()) {
+    os << (val != 0 ? "True" : "False");
+  } else if (op_ty != PrimType::Int(32)) {
     std::ostringstream temp;
-    PrintType(op->dtype, temp);
-    temp << "(" << op->value << ")";
+    PrintType(op_ty, temp);
+    temp << "(" << val << ")";
     MarkConst(temp.str());
     os << temp.str();
   } else {
     std::ostringstream temp;
-    temp << op->value;
+    temp << val;
     MarkConst(temp.str());
     os << temp.str();
   }
 }
 
-void CodeGenTileLangCuTeDSL::VisitExpr_(const CastNode *op,
-                                        std::ostream &os) { // NOLINT(*)
-  DataType from_ty = op->value.dtype();
-  DataType target_ty = op->dtype;
+void CodeGenTileLangCuTeDSL::Dispatch_(const prim::CastObj *op,
+                                       std::ostream &os) {  // NOLINT(*)
+  EmitCast_(op->value, op->ty.as_or_throw<PrimType>(), os);
+}
+
+void CodeGenTileLangCuTeDSL::EmitCast_(const PrimExpr &value,
+                                       const PrimType &target_ty,
+                                       std::ostream &os) {
+  PrimType from_ty = value.ty();
   ICHECK_EQ(target_ty.lanes(), from_ty.lanes());
 
-  const bool from_is_cutedsl_fp8 = from_ty.is_float8_e4m3() ||
-                                   from_ty.is_float8_e4m3fn() ||
-                                   from_ty.is_float8_e5m2();
-  const bool target_is_fp8_widening = target_ty == DataType::Float(16) ||
-                                      target_ty == DataType::Float(32) ||
-                                      target_ty.is_bfloat16();
-  const bool target_is_cutedsl_fp8 = target_ty.is_float8_e4m3() ||
-                                     target_ty.is_float8_e4m3fn() ||
-                                     target_ty.is_float8_e5m2();
-  const bool from_is_fp8_narrowing_source = from_ty == DataType::Float(16) ||
-                                            from_ty == DataType::Float(32) ||
-                                            from_ty.is_bfloat16();
-  if (from_ty.is_scalar() && target_ty.is_scalar() &&
-      (from_ty.is_int() || from_ty.is_uint()) &&
-      (target_ty.is_int() || target_ty.is_uint()) &&
+  const bool from_is_cutedsl_fp8 = IsCuTeDSLFP8(from_ty);
+  const bool target_is_fp8_widening = target_ty == PrimType::Float(16) ||
+                                      target_ty == PrimType::Float(32) ||
+                                      IsBFloat16(target_ty);
+  const bool target_is_cutedsl_fp8 = IsCuTeDSLFP8(target_ty);
+  const bool from_is_fp8_narrowing_source = from_ty == PrimType::Float(16) ||
+                                            from_ty == PrimType::Float(32) ||
+                                            IsBFloat16(from_ty);
+  if (from_ty.IsScalar() && target_ty.IsScalar() &&
+      (IsInt(from_ty) || IsUInt(from_ty)) &&
+      (IsInt(target_ty) || IsUInt(target_ty)) &&
       target_ty.bits() > from_ty.bits()) {
-    if (const CallNode *call = op->value.as<CallNode>();
-        call && (call->op.same_as(builtin::shift_left()) ||
-                 call->op.same_as(builtin::shift_right()))) {
-      ICHECK_EQ(call->args.size(), 2U);
-      const DataType lhs_ty = call->args[0].dtype();
-      const bool same_signedness = (lhs_ty.is_int() && target_ty.is_int()) ||
-                                   (lhs_ty.is_uint() && target_ty.is_uint());
+    const auto *lshift = value.as<prim::LShiftObj>();
+    const auto *rshift = value.as<prim::RShiftObj>();
+    if (lshift != nullptr || rshift != nullptr) {
+      const PrimExpr &lhs_expr = lshift ? lshift->a : rshift->a;
+      const PrimExpr &rhs_expr = lshift ? lshift->b : rshift->b;
+      const PrimType lhs_ty = lhs_expr.ty();
+      const bool same_signedness = (IsInt(lhs_ty) && IsInt(target_ty)) ||
+                                   (IsUInt(lhs_ty) && IsUInt(target_ty));
       if (same_signedness && lhs_ty.bits() < target_ty.bits()) {
-        const std::string lhs = PrintExpr_(call->args[0]);
-        const std::string rhs = PrintExpr_(call->args[1]);
+        const std::string lhs = PrintExpr_(lhs_expr);
+        const std::string rhs = PrintExpr_(rhs_expr);
         PrintType(target_ty, os);
         os << "((";
         PrintType(target_ty, os);
-        os << "(" << lhs << ") "
-           << (call->op.same_as(builtin::shift_left()) ? "<<" : ">>") << " "
-           << rhs << "))";
+        os << "(" << lhs << ") " << (lshift ? "<<" : ">>") << " " << rhs
+           << "))";
         return;
       }
     }
   }
 
-  if (from_ty.is_scalar() && from_is_cutedsl_fp8 && target_is_fp8_widening) {
+  if (from_ty.IsScalar() && from_is_cutedsl_fp8 && target_is_fp8_widening) {
     // CuTeDSL/NVGPU widens FP8 through nvgpu.cvt_fpext, whose operand must be
     // a 32-bit aligned vector.  Pack the scalar into a four-lane FP8 vector,
     // reuse the tensor cast path, then read back lane zero.
-    std::string src = SSAGetID(PrintExpr_(op->value), from_ty);
+    std::string src = SSAGetID(PrintExpr_(value), from_ty);
     std::string src_vec = name_supply_->FreshName("_scalar_fp8_src");
     PrintIndent();
     stream << src_vec << " = tl.make_rmem_tensor((4,), ";
@@ -652,7 +815,7 @@ void CodeGenTileLangCuTeDSL::VisitExpr_(const CastNode *op,
     PrintIndent();
     stream << f16_vec << ".store(tl.cast_tensor(" << src_vec
            << ".load(), cutlass.Float16))\n";
-    if (target_ty == DataType::Float(16)) {
+    if (target_ty == PrimType::Float(16)) {
       os << f16_vec << "[0]";
     } else {
       PrintType(target_ty, os);
@@ -661,11 +824,11 @@ void CodeGenTileLangCuTeDSL::VisitExpr_(const CastNode *op,
     return;
   }
 
-  if (from_ty.is_scalar() && target_is_cutedsl_fp8 &&
+  if (from_ty.IsScalar() && target_is_cutedsl_fp8 &&
       from_is_fp8_narrowing_source) {
     // CuTeDSL lowers FP8 narrowing through vector tensor casts.  Pack a scalar
     // source into an aligned four-lane tensor, cast it, then extract lane zero.
-    std::string src = SSAGetID(PrintExpr_(op->value), from_ty);
+    std::string src = SSAGetID(PrintExpr_(value), from_ty);
     std::string src_vec = name_supply_->FreshName("_scalar_fp8_src");
     PrintIndent();
     stream << src_vec << " = tl.make_rmem_tensor((4,), ";
@@ -693,8 +856,12 @@ void CodeGenTileLangCuTeDSL::VisitExpr_(const CastNode *op,
     return;
   }
 
-  if (from_ty.is_scalar())
-    return CodeGenTileLangPY::VisitExpr_(op, os);
+  if (from_ty.IsScalar()) {
+    std::stringstream val_ss;
+    PrintExpr_(value, val_ss);
+    os << CastFromTo_(val_ss.str(), from_ty, target_ty);
+    return;
+  }
 
   int lanes = target_ty.lanes();
 
@@ -707,14 +874,14 @@ void CodeGenTileLangCuTeDSL::VisitExpr_(const CastNode *op,
   // Booleans report 8 bits, so a `boolx2` comparison result would otherwise
   // be padded to four lanes and stored into a four-element tensor while the
   // value still carries two lanes.  Integer and boolean vectors cast directly.
-  bool is_narrow_unaligned = !target_ty.is_bool() && target_ty.bits() < 32 &&
+  bool is_narrow_unaligned = !IsBool(target_ty) && target_ty.bits() < 32 &&
                              lanes > 1 && (target_ty.bits() * lanes) % 32 != 0;
   bool source_is_narrow_unaligned =
-      !from_ty.is_bool() && from_ty.bits() < 32 && from_ty.lanes() > 1 &&
+      !IsBool(from_ty) && from_ty.bits() < 32 && from_ty.lanes() > 1 &&
       (from_ty.bits() * from_ty.lanes()) % 32 != 0;
   int aligned_lanes = is_narrow_unaligned ? (32 / target_ty.bits()) : lanes;
 
-  std::string src = SSAGetID(PrintExpr_(op->value), from_ty);
+  std::string src = SSAGetID(PrintExpr_(value), from_ty);
 
   if (source_is_narrow_unaligned && !is_narrow_unaligned) {
     int source_aligned_lanes = 32 / from_ty.bits();
@@ -722,18 +889,18 @@ void CodeGenTileLangCuTeDSL::VisitExpr_(const CastNode *op,
     PrintIndent();
     stream << aligned_dst << " = tl.make_rmem_tensor((" << source_aligned_lanes
            << ",), ";
-    PrintType(target_ty.element_of(), stream);
+    PrintType(tl::ElementOf(target_ty), stream);
     stream << ")\n";
     PrintIndent();
     stream << aligned_dst << ".store(tl.cast_tensor(tl.as_tensor_ssa(" << src
            << ", " << source_aligned_lanes << "), ";
-    PrintType(target_ty.element_of(), stream);
+    PrintType(tl::ElementOf(target_ty), stream);
     stream << "))\n";
 
     std::string cast_dst = name_supply_->FreshName("_cast");
     PrintIndent();
     stream << cast_dst << " = tl.make_rmem_tensor((" << lanes << ",), ";
-    PrintType(target_ty.element_of(), stream);
+    PrintType(tl::ElementOf(target_ty), stream);
     stream << ")\n";
     for (int i = 0; i < lanes; ++i) {
       PrintIndent();
@@ -752,7 +919,7 @@ void CodeGenTileLangCuTeDSL::VisitExpr_(const CastNode *op,
     cast_src_is_tensor = true;
     PrintIndent();
     stream << cast_src << " = tl.make_rmem_tensor((" << aligned_lanes << ",), ";
-    PrintType(from_ty.element_of(), stream);
+    PrintType(tl::ElementOf(from_ty), stream);
     stream << ")\n";
     for (int i = 0; i < aligned_lanes; ++i) {
       PrintIndent();
@@ -760,7 +927,7 @@ void CodeGenTileLangCuTeDSL::VisitExpr_(const CastNode *op,
         stream << cast_src << "[" << i << "] = " << src << "[" << i << "]\n";
       } else {
         stream << cast_src << "[" << i << "] = ";
-        PrintType(from_ty.element_of(), stream);
+        PrintType(tl::ElementOf(from_ty), stream);
         stream << "(0)\n";
       }
     }
@@ -770,7 +937,7 @@ void CodeGenTileLangCuTeDSL::VisitExpr_(const CastNode *op,
   std::string cast_dst = name_supply_->FreshName("_cast");
   PrintIndent();
   stream << cast_dst << " = tl.make_rmem_tensor((" << aligned_lanes << ",), ";
-  PrintType(target_ty.element_of(), stream);
+  PrintType(tl::ElementOf(target_ty), stream);
   stream << ")\n";
   PrintIndent();
   stream << cast_dst << ".store(tl.cast_tensor(" << cast_src;
@@ -778,7 +945,7 @@ void CodeGenTileLangCuTeDSL::VisitExpr_(const CastNode *op,
     stream << ".load()";
   }
   stream << ", ";
-  PrintType(target_ty.element_of(), stream);
+  PrintType(tl::ElementOf(target_ty), stream);
   stream << "))\n";
 
   if (is_narrow_unaligned) {
@@ -790,31 +957,78 @@ void CodeGenTileLangCuTeDSL::VisitExpr_(const CastNode *op,
   } else {
     os << cast_dst << ".load()";
   }
-  return;
 }
 
-void CodeGenTileLangCuTeDSL::VisitExpr_(const DivNode *op,
-                                        std::ostream &os) { // NOLINT(*)
-  if (op->dtype.is_int()) {
-    PrintBinaryExpr_("tl.truncdiv", op->dtype, op->a, op->b, os);
-  } else if (op->dtype.is_uint()) {
-    PrintBinaryExpr_("//", op->dtype, op->a, op->b, os);
+void CodeGenTileLangCuTeDSL::Dispatch_(const prim::DivObj *op,
+                                       std::ostream &os) {  // NOLINT(*)
+  PrimType op_ty = op->ty.as_or_throw<PrimType>();
+  if (IsInt(op_ty)) {
+    PrintBinaryExpr_("tl.truncdiv", op_ty, op->a, op->b, os);
+  } else if (IsUInt(op_ty)) {
+    PrintBinaryExpr_("//", op_ty, op->a, op->b, os);
   } else {
-    if (enable_fastmath_ && !IsCuTeDSLFP8(op->dtype)) {
+    if (enable_fastmath_ && !IsCuTeDSLFP8(op_ty)) {
       os << "tl.divf(" << PrintExpr_(op->a) << ", " << PrintExpr_(op->b)
          << ", fastmath=True)";
     } else {
-      PrintBinaryExpr_("tl.divf", op->dtype, op->a, op->b, os);
+      PrintBinaryExpr_("tl.divf", op_ty, op->a, op->b, os);
     }
   }
 }
-void CodeGenTileLangCuTeDSL::VisitExpr_(const MinNode *op,
-                                        std::ostream &os) { // NOLINT(*)
-  PrintBinaryExpr_("tl.min", op->dtype, op->a, op->b, os);
+
+void CodeGenTileLangCuTeDSL::Dispatch_(const prim::MinObj *op,
+                                       std::ostream &os) {  // NOLINT(*)
+  PrintBinaryExpr_("tl.min", op->ty.as_or_throw<PrimType>(), op->a, op->b, os);
 }
-void CodeGenTileLangCuTeDSL::VisitExpr_(const MaxNode *op,
-                                        std::ostream &os) { // NOLINT(*)
-  PrintBinaryExpr_("tl.max", op->dtype, op->a, op->b, os);
+
+void CodeGenTileLangCuTeDSL::Dispatch_(const prim::MaxObj *op,
+                                       std::ostream &os) {  // NOLINT(*)
+  PrintBinaryExpr_("tl.max", op->ty.as_or_throw<PrimType>(), op->a, op->b, os);
+}
+
+void CodeGenTileLangCuTeDSL::Dispatch_(const prim::BitwiseNotObj *op,
+                                       std::ostream &os) {  // NOLINT(*)
+  PrimType op_ty = op->ty.as_or_throw<PrimType>();
+  if (IsBool(op_ty) && op_ty.IsScalar()) {
+    // Python's ~ on a bool constant yields -2/-1 instead of a bool, so use
+    // logical negation as the CUDA codegen does. Vector bools stay on ~,
+    // which flips each i1 lane of the TensorSSA.
+    PrintExpr_(prim::Not(op->a), os);
+    return;
+  }
+  CodeGenTileLangPY::Dispatch_(op, os);
+}
+
+void CodeGenTileLangCuTeDSL::Dispatch_(const prim::LShiftObj *op,
+                                       std::ostream &os) {  // NOLINT(*)
+  // CuTeDSL type promotion fix: Int8 << 4 returns Int32 in CuTeDSL,
+  // but TIR expects result type to match operand type. Wrap in explicit
+  // type conversion to match CUDA behavior.
+  PrimType result_dtype = op->ty.as_or_throw<PrimType>();
+  if (result_dtype.IsScalar()) {
+    PrintType(result_dtype, os);
+    os << "((" << PrintExpr_(op->a) << " << " << PrintExpr_(op->b) << "))";
+  } else {
+    // CuTeDSL tensor shifts promote differently per element, so unpack the
+    // vector into per-lane shifts and store the narrowed result.
+    PrintVecBinaryOp_("<<", result_dtype, op->a, op->b, os);
+  }
+}
+
+void CodeGenTileLangCuTeDSL::Dispatch_(const prim::RShiftObj *op,
+                                       std::ostream &os) {  // NOLINT(*)
+  // CuTeDSL type promotion fix: Int8 >> 4 returns Int32 in CuTeDSL,
+  // but TIR expects result type to match operand type. Wrap in explicit
+  // type conversion to match CUDA behavior.
+  PrimType result_dtype = op->ty.as_or_throw<PrimType>();
+  if (result_dtype.IsScalar()) {
+    PrintType(result_dtype, os);
+    os << "((" << PrintExpr_(op->a) << " >> " << PrintExpr_(op->b) << "))";
+  } else {
+    // CuTeDSL tensor shifts promote differently per element, so unpack the
+    // vector into per-lane shifts and store the narrowed result.
+    PrintVecBinaryOp_(">>", result_dtype, op->a, op->b, os);
+  }
 }
 
 /**
@@ -848,15 +1062,16 @@ void CodeGenTileLangCuTeDSL::VisitExpr_(const MaxNode *op,
  *            expects an expression result (some paths write directly to the
  *            member stream instead).
  */
-void CodeGenTileLangCuTeDSL::VisitExpr_(const CallNode *op,
-                                        std::ostream &os) { // NOLINT(*)
-  if (op->op.same_as(builtin::bitwise_not()) && op->dtype.is_bool() &&
-      op->dtype.is_scalar()) {
-    ICHECK_EQ(op->args.size(), 1U);
-    // Python's ~ on a bool constant yields -2/-1 instead of a bool, so use
-    // logical negation as the CUDA codegen does. Vector bools stay on ~,
-    // which flips each i1 lane of the TensorSSA.
-    PrintExpr_(Not(op->args[0]), os);
+void CodeGenTileLangCuTeDSL::Dispatch_(const CallObj *op,
+                                       std::ostream &os) {  // NOLINT(*)
+  if (op->op.same_as(tl::tl_cast_op())) {
+    ICHECK_GE(op->args.size(), 1U);
+    EmitCast_(op->args[0].as_or_throw<PrimExpr>(),
+              op->ty.as_or_throw<PrimType>(), os);
+    return;
+  }
+  if (op->op.same_as(tl::tl_isfinite_op())) {
+    PrintCallExtern_(op->ty, "isfinite", op->args, false, os);
     return;
   }
   auto print_extern_call_stmt = [&](std::string name, size_t start = 0,
@@ -865,8 +1080,7 @@ void CodeGenTileLangCuTeDSL::VisitExpr_(const CallNode *op,
     // within the function call arguments.
     std::ostringstream ss;
     for (size_t i = start; i < op->args.size() - end; i++) {
-      if (i > start)
-        ss << ", ";
+      if (i > start) ss << ", ";
       ss << PrintExpr_(op->args[i]);
     }
 
@@ -876,27 +1090,24 @@ void CodeGenTileLangCuTeDSL::VisitExpr_(const CallNode *op,
     stream << ")\n";
   };
 
-  if (op->op.same_as(builtin::if_then_else()) ||
-      op->op.same_as(tirx::builtin::if_then_else())) {
+  if (op->op.same_as(prim::if_then_else_op())) {
     ICHECK_EQ(op->args.size(), 3U)
         << "if_then_else expects <condition, true_value, false_value>";
-    auto cast_branch = [&](std::string value, DataType branch_dtype) {
-      DataType result_dtype = op->dtype;
-      if (result_dtype.is_uint() && result_dtype.bits() == 8 &&
-          result_dtype.is_scalar()) {
+    PrimType result_dtype = op->ty.as_or_throw<PrimType>();
+    auto cast_branch = [&](std::string value, const PrimType &branch_dtype) {
+      if (IsUInt(result_dtype) && result_dtype.bits() == 8 &&
+          result_dtype.IsScalar()) {
         std::ostringstream casted;
         PrintType(result_dtype, casted);
         casted << "(" << value << ")";
         return casted.str();
       }
-      if (!branch_dtype.is_scalar() || !result_dtype.is_scalar()) {
+      if (!branch_dtype.IsScalar() || !result_dtype.IsScalar()) {
         return value;
       }
-      const bool integer_like =
-          (branch_dtype.is_int() || branch_dtype.is_uint()) &&
-          (result_dtype.is_int() || result_dtype.is_uint());
-      const bool float_like =
-          branch_dtype.is_float() && result_dtype.is_float();
+      const bool integer_like = (IsInt(branch_dtype) || IsUInt(branch_dtype)) &&
+                                (IsInt(result_dtype) || IsUInt(result_dtype));
+      const bool float_like = IsFloat(branch_dtype) && IsFloat(result_dtype);
       // CuTeDSL joins the branches of a dynamic ternary by type, and it infers
       // a bare buffer subscript or literal less precisely than TIR (a `uint32`
       // load mixed with an unsigned literal joins as `Int32` vs `Uint32`).
@@ -913,32 +1124,55 @@ void CodeGenTileLangCuTeDSL::VisitExpr_(const CallNode *op,
       return casted.str();
     };
     std::string cond = PrintExpr_(op->args[0]);
-    std::string true_val =
-        cast_branch(PrintExpr_(op->args[1]), op->args[1].dtype());
-    std::string false_val =
-        cast_branch(PrintExpr_(op->args[2]), op->args[2].dtype());
+    std::string true_val = cast_branch(
+        PrintExpr_(op->args[1]), op->args[1].as_or_throw<PrimExpr>().ty());
+    std::string false_val = cast_branch(
+        PrintExpr_(op->args[2]), op->args[2].as_or_throw<PrimExpr>().ty());
     os << "(" << true_val << " if " << cond << " else " << false_val << ")";
-  } else if (op->op.same_as(builtin::ptx_cp_async())) {
-    // args[0] = dst_access_ptr, args[1] = src_access_ptr, args[2] = bytes,
-    // args[3] = predicate (optional)
-    ICHECK(op->args.size() == 3 || op->args.size() == 4)
-        << "ptx_cp_async expects 3 or 4 arguments (dst_access_ptr, "
-           "src_access_ptr, bytes, [predicate])";
-
-    std::string dst = PrintExpr_(op->args[0]);
-    std::string src = PrintExpr_(op->args[1]);
-    std::string size = PrintExpr_(op->args[2]);
-
-    if (op->args.size() == 3) {
-      this->PrintIndent();
-      stream << "tl.cp_async_gs(" << size << ", " << dst << ", " << src
-             << ")\n";
-    } else {
-      std::string condition = PrintExpr_(op->args[3]);
-      this->PrintIndent();
-      stream << "tl.cp_async_gs_conditional(" << size << ", " << dst << ", "
-             << src << ", " << condition << ")\n";
+  } else if (op->op.same_as(tl::access_ptr())) {
+    ICHECK_EQ(op->args.size(), 3U)
+        << "tl.access_ptr expects 3 args: (TensorLoad, extent, rw_mask)";
+    const auto *load = op->args[0].as<TensorLoadObj>();
+    ICHECK(load != nullptr) << "tl.access_ptr arg0 must be TensorLoad";
+    TensorVar buf = load->source.as_or_throw<TensorVar>();
+    os << GetBufferPtr_(buf, LinearizeBufferIndices_(buf, load->indices));
+  } else if (op->op.same_as(tl::tvm_access_ptr())) {
+    ICHECK_GE(op->args.size(), 3U);
+    PrimType elem_dtype = op->args[0].as_or_throw<PrimExpr>().ty();
+    const VarObj *buf_var = op->args[1].as<VarObj>();
+    if (const auto *data_call = op->args[1].as<CallObj>();
+        data_call && data_call->op.same_as(tirx::tensor_data_ptr_op()) &&
+        data_call->args.size() == 1U) {
+      buf_var = data_call->args[0].as<VarObj>();
     }
+    ICHECK(buf_var != nullptr)
+        << "tl.tvm_access_ptr arg1 must be a buffer Var, got " << op->args[1];
+    std::string vid = GetVarID(buf_var);
+    std::string scope = GetTensorScopeName(buf_var, alloc_storage_scope_);
+    if (scope == "local.var" || scope.rfind("local.descriptor", 0) == 0) {
+      os << vid;
+      return;
+    }
+    bool is_fp4_unpacked = IsFloat4E2M1UnpackedVar_(buf_var);
+    PrimType eff_dtype = tl::ElementOf(elem_dtype);
+    if (IsBool(eff_dtype) && scope != "local" && scope != "local.var") {
+      eff_dtype = PrimType::UInt(8);
+    }
+    std::string ptr_str;
+    if (raw_pointer_vars_.count(buf_var)) {
+      ptr_str = HandleTypeMatch_(buf_var, eff_dtype)
+                    ? vid
+                    : "tl.recast_ptr(" + vid + ", dtype=" +
+                          DTypeToString(eff_dtype, is_fp4_unpacked) + ")";
+    } else if (scope == "shared.barrier" || scope == "shared.cluster_barrier") {
+      ptr_str = vid;
+    } else {
+      ptr_str = HandleTypeMatch_(buf_var, eff_dtype)
+                    ? vid + ".iterator"
+                    : "tl.recast_ptr(" + vid + ".iterator, dtype=" +
+                          DTypeToString(eff_dtype, is_fp4_unpacked) + ")";
+    }
+    os << "(" << ptr_str << " + " << PrintExpr_(op->args[2]) << ")";
   } else if (op->op.same_as(tl::ptx_cp_async())) {
     // TileLang version: args[0] = dst_access_ptr, args[1] = src_access_ptr,
     // args[2] = num_elems, args[3] = predicate (optional)
@@ -958,17 +1192,17 @@ void CodeGenTileLangCuTeDSL::VisitExpr_(const CallNode *op,
       stream << "tl.cp_async_gs_conditional(" << size << ", " << dst << ", "
              << src << ", " << condition << ")\n";
     }
-  } else if (op->op.same_as(builtin::ptx_commit_group())) {
+  } else if (op->op.same_as(tl::ptx_commit_group())) {
     print_extern_call_stmt("tl.cp_async_commit");
-  } else if (op->op.same_as(builtin::ptx_wait_group())) {
+  } else if (op->op.same_as(tl::ptx_wait_group())) {
     print_extern_call_stmt("tl.cp_async_wait");
-  } else if (op->op.same_as(builtin::create_barriers())) {
+  } else if (op->op.same_as(tl::create_barriers())) {
     PrintIndent();
-    int barrier_count = Downcast<IntImm>(op->args[0])->value;
+    int64_t barrier_count = GetIntImmArg(op->args[0]);
     stream << mbarrier_name_
            << " = tl.alloc_smem(cutlass.Uint64, size_in_elems=" << barrier_count
            << ")\n";
-  } else if (op->op.same_as(builtin::ptx_arrive_barrier())) {
+  } else if (op->op.same_as(tl::ptx_arrive_barrier())) {
     ICHECK_EQ(op->args.size(), 1);
     PrintIndent();
     auto mbarrier_obj = PrintExpr_(op->args[0]);
@@ -979,14 +1213,14 @@ void CodeGenTileLangCuTeDSL::VisitExpr_(const CallNode *op,
     auto mbarrier_obj = PrintExpr_(op->args[0]);
     auto cta_id = PrintExpr_(op->args[1]);
     stream << "tl.mbarrier_arrive(" << mbarrier_obj << ", " << cta_id << ")\n";
-  } else if (op->op.same_as(builtin::ptx_init_barrier_thread_count())) {
+  } else if (op->op.same_as(tl::ptx_init_barrier_thread_count())) {
     ICHECK_EQ(op->args.size(), 2);
     PrintIndent();
     auto mbarrier_obj = PrintExpr_(op->args[0]);
     auto arrive_count = PrintExpr_(op->args[1]);
     stream << "tl.mbarrier_init(" << mbarrier_obj << ", " << arrive_count
            << ")\n";
-  } else if (op->op.same_as(builtin::ptx_arrive_barrier_expect_tx())) {
+  } else if (op->op.same_as(tl::ptx_arrive_barrier_expect_tx())) {
     if (op->args.size() == 2) {
       PrintIndent();
       auto mbarrier_obj = PrintExpr_(op->args[0]);
@@ -1002,10 +1236,10 @@ void CodeGenTileLangCuTeDSL::VisitExpr_(const CallNode *op,
       stream << "tl.arrive_and_expect_tx(" << mbarrier_obj << ", "
              << transaction_bytes << ", " << cta_id << ", " << pred << ")\n";
     } else {
-      LOG(FATAL) << "Invalid parameter  for tl::arrive_barrier_expect_tx "
+      LOG(FATAL) << "Invalid parameter for tl::ptx_arrive_barrier_expect_tx "
                  << op->args.size();
     }
-  } else if (op->op.same_as(builtin::ptx_cp_async_barrier())) {
+  } else if (op->op.same_as(tl::ptx_cp_async_barrier())) {
     print_extern_call_stmt("tl.mbarrier_cp_async_arrive");
   } else if (op->op.same_as(tl::ptx_fence_barrier_init())) {
     print_extern_call_stmt("tl.fence_barrier_init");
@@ -1029,8 +1263,7 @@ void CodeGenTileLangCuTeDSL::VisitExpr_(const CallNode *op,
     PrintIndent();
     auto tmem_buffer = PrintExpr_(op->args[0]);
     auto num_cols = PrintExpr_(op->args[1]);
-    bool use_2cta = op->annotations.find("use_2cta") != op->annotations.end() &&
-                    Downcast<Bool>(op->annotations["use_2cta"])->value;
+    bool use_2cta = GetBoolAnnotation(op, "use_2cta");
     stream << "tl.tmem_allocate(" << tmem_buffer << ", " << num_cols
            << ", use_2cta=" << (use_2cta ? "True" : "False") << ")\n";
   } else if (op->op.same_as(tl::ptx_deallocate_tensor_memory())) {
@@ -1038,8 +1271,7 @@ void CodeGenTileLangCuTeDSL::VisitExpr_(const CallNode *op,
     PrintIndent();
     auto tmem_buffer = PrintExpr_(op->args[0]);
     auto num_cols = PrintExpr_(op->args[1]);
-    bool use_2cta = op->annotations.find("use_2cta") != op->annotations.end() &&
-                    Downcast<Bool>(op->annotations["use_2cta"])->value;
+    bool use_2cta = GetBoolAnnotation(op, "use_2cta");
     stream << "tl.tmem_deallocate(" << tmem_buffer << ", " << num_cols
            << ", use_2cta=" << (use_2cta ? "True" : "False") << ")\n";
   } else if (op->op.same_as(tl::no_set_max_nreg())) {
@@ -1049,24 +1281,23 @@ void CodeGenTileLangCuTeDSL::VisitExpr_(const CallNode *op,
   } else if (op->op.same_as(tl::tma_load())) {
     std::ostringstream ss;
     ICHECK_GE(op->args.size(), 2);
-    auto pol = op->args[op->args.size() - 1].as<IntImmNode>();
+    auto pol = op->args[op->args.size() - 1].as<IntImmObj>();
     ICHECK(pol) << "Eviction policy must be IntImm";
-    ICHECK_GE(pol->value, 0);
-    ICHECK_LT(static_cast<size_t>(pol->value), eviction_policy_names_.size());
-    auto eviction_policy = eviction_policy_names_[pol->value];
+    int64_t pol_val = tl::IntImmVal(pol);
+    ICHECK_GE(pol_val, 0);
+    ICHECK_LT(static_cast<size_t>(pol_val), eviction_policy_names_.size());
+    auto eviction_policy = eviction_policy_names_[pol_val];
     ss << "tl.tma_load(";
     auto desc = op->args[0];
     ss << PrintExpr_(desc) << ", ";
     ss << PrintExpr_(op->args[1]) << ", ";
     ss << PrintBytePointerExpr_(op->args[2]) << ", (";
     for (size_t i = 3; i < op->args.size() - 1; i++) {
-      if (i > 3)
-        ss << ", ";
+      if (i > 3) ss << ", ";
       ss << PrintExpr_(op->args[i]);
     }
     ss << ")";
-    if (op->annotations.find("use_2cta") != op->annotations.end() &&
-        Downcast<Bool>(op->annotations["use_2cta"])->value) {
+    if (GetBoolAnnotation(op, "use_2cta")) {
       ss << ", use_2cta=True";
     }
     if (eviction_policy != "EVICT_NORMAL") {
@@ -1080,19 +1311,19 @@ void CodeGenTileLangCuTeDSL::VisitExpr_(const CallNode *op,
     ICHECK_GE(op->args.size(), 5)
         << "tma_load_multicast requires desc, mbar, smem, mask, coordinates "
            "and eviction policy";
-    auto pol = op->args[op->args.size() - 1].as<IntImmNode>();
+    auto pol = op->args[op->args.size() - 1].as<IntImmObj>();
     ICHECK(pol) << "Eviction policy must be IntImm";
-    ICHECK_GE(pol->value, 0);
-    ICHECK_LT(static_cast<size_t>(pol->value), eviction_policy_names_.size());
-    auto eviction_policy = eviction_policy_names_[pol->value];
+    int64_t pol_val = tl::IntImmVal(pol);
+    ICHECK_GE(pol_val, 0);
+    ICHECK_LT(static_cast<size_t>(pol_val), eviction_policy_names_.size());
+    auto eviction_policy = eviction_policy_names_[pol_val];
     ss << "tl.tma_load_multicast(";
     ss << PrintExpr_(op->args[0]) << ", ";
     ss << PrintExpr_(op->args[1]) << ", ";
     ss << PrintBytePointerExpr_(op->args[2]) << ", ";
     ss << PrintExpr_(op->args[3]) << ", (";
     for (size_t i = 4; i < op->args.size() - 1; i++) {
-      if (i > 4)
-        ss << ", ";
+      if (i > 4) ss << ", ";
       ss << PrintExpr_(op->args[i]);
     }
     ss << ")";
@@ -1107,19 +1338,19 @@ void CodeGenTileLangCuTeDSL::VisitExpr_(const CallNode *op,
     ICHECK_EQ(op->args.size(), 9U)
         << "tma_load_gather4 expects desc, mbar, smem, col, r0..r3 and "
            "eviction policy";
-    auto pol = op->args[op->args.size() - 1].as<IntImmNode>();
+    auto pol = op->args[op->args.size() - 1].as<IntImmObj>();
     ICHECK(pol) << "Eviction policy must be IntImm";
-    ICHECK_GE(pol->value, 0);
-    ICHECK_LT(static_cast<size_t>(pol->value), eviction_policy_names_.size());
-    auto eviction_policy = eviction_policy_names_[pol->value];
+    int64_t pol_val = tl::IntImmVal(pol);
+    ICHECK_GE(pol_val, 0);
+    ICHECK_LT(static_cast<size_t>(pol_val), eviction_policy_names_.size());
+    auto eviction_policy = eviction_policy_names_[pol_val];
     ss << "tl.tma_load_gather4(";
     ss << PrintExpr_(op->args[0]) << ", ";
     ss << PrintExpr_(op->args[1]) << ", ";
     ss << PrintBytePointerExpr_(op->args[2]) << ", ";
     ss << PrintExpr_(op->args[3]) << ", (";
     for (size_t i = 4; i < op->args.size() - 1; i++) {
-      if (i > 4)
-        ss << ", ";
+      if (i > 4) ss << ", ";
       ss << PrintExpr_(op->args[i]);
     }
     ss << ")";
@@ -1134,18 +1365,18 @@ void CodeGenTileLangCuTeDSL::VisitExpr_(const CallNode *op,
     ICHECK_EQ(op->args.size(), 8U)
         << "tma_store_scatter4 expects desc, smem, col, r0..r3 and eviction "
            "policy";
-    auto pol = op->args[op->args.size() - 1].as<IntImmNode>();
+    auto pol = op->args[op->args.size() - 1].as<IntImmObj>();
     ICHECK(pol) << "Eviction policy must be IntImm";
-    ICHECK_GE(pol->value, 0);
-    ICHECK_LT(static_cast<size_t>(pol->value), eviction_policy_names_.size());
-    auto eviction_policy = eviction_policy_names_[pol->value];
+    int64_t pol_val = tl::IntImmVal(pol);
+    ICHECK_GE(pol_val, 0);
+    ICHECK_LT(static_cast<size_t>(pol_val), eviction_policy_names_.size());
+    auto eviction_policy = eviction_policy_names_[pol_val];
     ss << "tl.tma_store_scatter4(";
     ss << PrintExpr_(op->args[0]) << ", ";
     ss << PrintBytePointerExpr_(op->args[1]) << ", ";
     ss << PrintExpr_(op->args[2]) << ", (";
     for (size_t i = 3; i < op->args.size() - 1; i++) {
-      if (i > 3)
-        ss << ", ";
+      if (i > 3) ss << ", ";
       ss << PrintExpr_(op->args[i]);
     }
     ss << ")";
@@ -1183,11 +1414,12 @@ void CodeGenTileLangCuTeDSL::VisitExpr_(const CallNode *op,
     ICHECK_GE(op->args.size(), 6)
         << "tma_load_im2col requires desc, mbar, smem, coordinates, "
            "im2col offsets, and eviction policy";
-    auto pol = op->args[op->args.size() - 1].as<IntImmNode>();
+    auto pol = op->args[op->args.size() - 1].as<IntImmObj>();
     ICHECK(pol) << "Eviction policy must be IntImm";
-    ICHECK_GE(pol->value, 0);
-    ICHECK_LT(static_cast<size_t>(pol->value), eviction_policy_names_.size());
-    auto eviction_policy = eviction_policy_names_[pol->value];
+    int64_t pol_val = tl::IntImmVal(pol);
+    ICHECK_GE(pol_val, 0);
+    ICHECK_LT(static_cast<size_t>(pol_val), eviction_policy_names_.size());
+    auto eviction_policy = eviction_policy_names_[pol_val];
 
     auto desc = op->args[0];
     ss << "tl.tma_load(";
@@ -1195,14 +1427,12 @@ void CodeGenTileLangCuTeDSL::VisitExpr_(const CallNode *op,
     ss << PrintExpr_(op->args[1]) << ", ";
     ss << PrintBytePointerExpr_(op->args[2]) << ", (";
     for (size_t i = 3; i < op->args.size() - 3; i++) {
-      if (i > 3)
-        ss << ", ";
+      if (i > 3) ss << ", ";
       ss << PrintExpr_(op->args[i]);
     }
     ss << "), im2col_offsets=(";
     for (size_t i = op->args.size() - 3; i < op->args.size() - 1; i++) {
-      if (i > op->args.size() - 3)
-        ss << ", ";
+      if (i > op->args.size() - 3) ss << ", ";
       ss << PrintExpr_(op->args[i]);
     }
     ss << ")";
@@ -1222,11 +1452,11 @@ void CodeGenTileLangCuTeDSL::VisitExpr_(const CallNode *op,
                                   << op->args.size();
 
     // Safely extract need_reduce flag
-    auto need_reduce_ptr = op->args[op->args.size() - 2].as<IntImmNode>();
+    auto need_reduce_ptr = op->args[op->args.size() - 2].as<IntImmObj>();
     ICHECK(need_reduce_ptr)
         << "tma_store need_reduce flag (args[-2]) must be IntImm, got "
         << op->args[op->args.size() - 2]->GetTypeKey();
-    auto need_reduce = need_reduce_ptr->value;
+    int64_t need_reduce = tl::IntImmVal(need_reduce_ptr);
     if (need_reduce) {
       // Use tma_reduce for reduce mode
       ss << "tl.tma_reduce(";
@@ -1234,17 +1464,16 @@ void CodeGenTileLangCuTeDSL::VisitExpr_(const CallNode *op,
       ss << PrintExpr_(desc) << ", ";
       ss << PrintBytePointerExpr_(op->args[1]) << ", (";
       for (size_t i = 2; i < op->args.size() - 2; i++) {
-        if (i > 2)
-          ss << ", ";
+        if (i > 2) ss << ", ";
         ss << PrintExpr_(op->args[i]);
       }
       ss << ")";
-      auto reduce_eviction_idx = op->args[op->args.size() - 1].as<IntImmNode>();
+      auto reduce_eviction_idx = op->args[op->args.size() - 1].as<IntImmObj>();
       ICHECK(reduce_eviction_idx) << "Eviction policy must be IntImm";
-      ICHECK_GE(reduce_eviction_idx->value, 0);
-      ICHECK_LT(static_cast<size_t>(reduce_eviction_idx->value),
-                eviction_policy_names_.size());
-      auto reduce_eviction = eviction_policy_names_[reduce_eviction_idx->value];
+      int64_t evict_val = tl::IntImmVal(reduce_eviction_idx);
+      ICHECK_GE(evict_val, 0);
+      ICHECK_LT(static_cast<size_t>(evict_val), eviction_policy_names_.size());
+      auto reduce_eviction = eviction_policy_names_[evict_val];
       if (reduce_eviction != "EVICT_NORMAL") {
         ss << ", eviction_kind=\"" << reduce_eviction << "\"";
       }
@@ -1255,26 +1484,24 @@ void CodeGenTileLangCuTeDSL::VisitExpr_(const CallNode *op,
     }
 
     // Safely extract and validate eviction policy index
-    auto eviction_idx_ptr = op->args[op->args.size() - 1].as<IntImmNode>();
+    auto eviction_idx_ptr = op->args[op->args.size() - 1].as<IntImmObj>();
     ICHECK(eviction_idx_ptr)
         << "tma_store eviction policy (args[-1]) must be IntImm, got "
         << op->args[op->args.size() - 1]->GetTypeKey();
-    ICHECK_GE(eviction_idx_ptr->value, 0)
-        << "tma_store eviction policy index must be >= 0, got "
-        << eviction_idx_ptr->value;
-    ICHECK_LT(static_cast<size_t>(eviction_idx_ptr->value),
-              eviction_policy_names_.size())
-        << "tma_store eviction policy index " << eviction_idx_ptr->value
+    int64_t evict_val = tl::IntImmVal(eviction_idx_ptr);
+    ICHECK_GE(evict_val, 0)
+        << "tma_store eviction policy index must be >= 0, got " << evict_val;
+    ICHECK_LT(static_cast<size_t>(evict_val), eviction_policy_names_.size())
+        << "tma_store eviction policy index " << evict_val
         << " out of bounds (max " << eviction_policy_names_.size() - 1 << ")";
-    auto eviction_policy = eviction_policy_names_[eviction_idx_ptr->value];
+    auto eviction_policy = eviction_policy_names_[evict_val];
 
     ss << "tl.tma_store(";
     auto desc = op->args[0];
     ss << PrintExpr_(desc) << ", ";
     ss << PrintBytePointerExpr_(op->args[1]) << ", (";
     for (size_t i = 2; i < op->args.size() - 2; i++) {
-      if (i > 2)
-        ss << ", ";
+      if (i > 2) ss << ", ";
       ss << PrintExpr_(op->args[i]);
     }
     ss << ")";
@@ -1285,20 +1512,36 @@ void CodeGenTileLangCuTeDSL::VisitExpr_(const CallNode *op,
     PrintIndent();
     stream << ss.str();
   } else if (op->op.same_as(tl::ptx_ldmatrix())) {
-    int trans = Downcast<IntImm>(op->args[0])->value;
-    int num = Downcast<IntImm>(op->args[1])->value;
-    std::string func_name = "tl.ptx_ldmatrix_x" + std::to_string(num);
-    if (trans == 1)
-      func_name += "_trans";
-    print_extern_call_stmt(func_name, 2);
+    if (op->args.size() == 7U) {
+      // Legacy 7-arg form: (trans, num, dtype, local_ptr, local_offset,
+      // smem_ptr, smem_offset)
+      bool trans = GetBoolImmArg(op->args[0]);
+      int64_t num = GetIntImmArg(op->args[1]);
+      std::string local_ptr = GetVarPtr_(op->args[3]);
+      std::string local_elem_offset = PrintExpr_(op->args[4]);
+      std::string smem_ptr = PrintExpr_(op->args[5]);
+      std::string smem_elem_offset = PrintExpr_(op->args[6]);
+
+      std::string func_name = "tl.ptx_ldmatrix_x" + std::to_string(num);
+      if (trans) func_name += "_trans";
+      PrintIndent();
+      stream << func_name << "(" << smem_ptr << " + " << smem_elem_offset
+             << ", " << local_ptr << " + " << local_elem_offset << ")\n";
+    } else {
+      int64_t trans = GetIntImmArg(op->args[0]);
+      int64_t num = GetIntImmArg(op->args[1]);
+      std::string func_name = "tl.ptx_ldmatrix_x" + std::to_string(num);
+      if (trans == 1) func_name += "_trans";
+      print_extern_call_stmt(func_name, 2);
+    }
   } else if (op->op.same_as(tl::ptx_stmatrix())) {
-    int trans = Downcast<IntImm>(op->args[0])->value;
-    int num = Downcast<IntImm>(op->args[1])->value;
+    int64_t trans = GetIntImmArg(op->args[0]);
+    int64_t num = GetIntImmArg(op->args[1]);
     bool is_shape_encoded =
-        op->args.size() >= 4 && op->args.back().as<StringImmNode>();
+        op->args.size() >= 4 && op->args.back().as<StringImmObj>();
     std::string shape = "m8n8";
     if (is_shape_encoded) {
-      shape = Downcast<StringImm>(op->args.back())->value;
+      shape = GetStringImmArg(op->args.back());
       ICHECK(shape == "m8n8" || shape == "m16n8")
           << "CuTeDSL stmatrix codegen supports m8n8 and m16n8, got " << shape;
       // PTX only defines the transposed b8 store for m16n8.
@@ -1309,17 +1552,15 @@ void CodeGenTileLangCuTeDSL::VisitExpr_(const CallNode *op,
         std::string(shape == "m16n8" ? "tl.ptx_stmatrix_m16n8_x"
                                      : "tl.ptx_stmatrix_x") +
         std::to_string(num);
-    if (trans == 1)
-      func_name += "_trans";
+    if (trans == 1) func_name += "_trans";
     print_extern_call_stmt(func_name, 2, is_shape_encoded ? 1 : 0);
   } else if (op->op.same_as(tl::fence_proxy_async())) {
     print_extern_call_stmt("tl.fence_proxy_async");
   } else if (op->op.same_as(tl::tma_store_arrive())) {
     print_extern_call_stmt("tl.tma_store_arrive");
   } else if (op->op.same_as(tl::tma_store_wait())) {
-    int count = Downcast<IntImm>(op->args[0])->value;
-    bool read =
-        op->args.size() == 1 || Downcast<IntImm>(op->args[1])->value != 0;
+    int64_t count = GetIntImmArg(op->args[0]);
+    bool read = op->args.size() == 1 || GetIntImmArg(op->args[1]) != 0;
     PrintIndent();
     stream << "tl.tma_store_wait(" << count
            << ", read=" << (read ? "True" : "False") << ")\n";
@@ -1331,14 +1572,14 @@ void CodeGenTileLangCuTeDSL::VisitExpr_(const CallNode *op,
     stream << "tl.warpgroup_commit_batch()\n";
   } else if (op->op.same_as(tl::warpgroup_wait())) {
     PrintIndent();
-    int num_mma = Downcast<IntImm>(op->args[0])->value;
+    int64_t num_mma = GetIntImmArg(op->args[0]);
     stream << "tl.warpgroup_wait(" << num_mma << ")\n";
   } else if (op->op.same_as(tl::warpgroup_fence_operand())) {
     // no-op: warpgroup_fence_operand is not needed in CuTeDSL
   } else if (op->op.same_as(tl::set_max_nreg())) {
     PrintIndent();
-    int nreg = Downcast<IntImm>(op->args[0])->value;
-    int is_inc = Downcast<IntImm>(op->args[1])->value;
+    int64_t nreg = GetIntImmArg(op->args[0]);
+    int64_t is_inc = GetIntImmArg(op->args[1]);
     std::string func_name =
         is_inc ? "tl.warpgroup_reg_alloc" : "tl.warpgroup_reg_dealloc";
     stream << func_name << "(" << nreg << ")\n";
@@ -1347,7 +1588,7 @@ void CodeGenTileLangCuTeDSL::VisitExpr_(const CallNode *op,
     return;
   } else if (op->op.same_as(tl::wait_wgmma())) {
     PrintIndent();
-    int num_mma = Downcast<IntImm>(op->args[0])->value;
+    int64_t num_mma = GetIntImmArg(op->args[0]);
     stream << "tl.wgmma_wait_group(" << num_mma << ")\n";
   } else if (op->op.same_as(tl::pack_b16())) {
     os << "tl.pack_half2(" << PrintExpr_(op->args[0]) << ", "
@@ -1392,8 +1633,7 @@ void CodeGenTileLangCuTeDSL::VisitExpr_(const CallNode *op,
     os << "tl.clc_get_first_ctaid_y(" << PrintExpr_(op->args[0]) << ")";
   } else if (op->op.same_as(tl::clc_get_first_ctaid_z())) {
     os << "tl.clc_get_first_ctaid_z(" << PrintExpr_(op->args[0]) << ")";
-  } else if (op->op.same_as(tl::loop_break()) ||
-             op->op.same_as(builtin::break_loop())) {
+  } else if (op->op.same_as(tl::loop_break())) {
     if (in_break_loop_) {
       PrintIndent();
       stream << "_loop_break_" << current_break_id_ << " = 1\n";
@@ -1402,28 +1642,14 @@ void CodeGenTileLangCuTeDSL::VisitExpr_(const CallNode *op,
       PrintIndent();
       stream << "break\n";
     }
-  } else if (op->op.same_as(builtin::ptx_mma())) {
-    // arg 0: shape: mXnXkX
-    // arg 1: A layout: row/col
-    // arg 2: B layout: row/col
-    // arg 3: A precision: fp16, fp64, ...
-    // arg 4: B precision: fp16, fp64, ...
-    // arg 5: C precision: fp32, fp64, ...
-    // arg 6: A multiplicand
-    // arg 7: A multiplicand index
-    // arg 8: B multiplicand
-    // arg 9: B multiplicand index
-    // arg 10: C accumulator
-    // arg 11: C accumulator index
-    // arg 12: saturate
-    // arg 13: (optional) 1-bit operator (xor or and)
+  } else if (op->op.same_as(tl::ptx_mma())) {
     ICHECK(op->args.size() == 13U || op->args.size() == 14U);
-    std::string shape = Downcast<StringImm>(op->args[0])->value;
-    std::string A_layout = Downcast<StringImm>(op->args[1])->value;
-    std::string B_layout = Downcast<StringImm>(op->args[2])->value;
-    std::string A_dtype = Downcast<StringImm>(op->args[3])->value;
-    std::string B_dtype = Downcast<StringImm>(op->args[4])->value;
-    std::string C_dtype = Downcast<StringImm>(op->args[5])->value;
+    std::string shape = GetStringImmArg(op->args[0]);
+    std::string A_layout = GetStringImmArg(op->args[1]);
+    std::string B_layout = GetStringImmArg(op->args[2]);
+    std::string A_dtype = GetStringImmArg(op->args[3]);
+    std::string B_dtype = GetStringImmArg(op->args[4]);
+    std::string C_dtype = GetStringImmArg(op->args[5]);
     std::string a_ref = GetVarPtr_(op->args[6]);
     std::string a_bias = PrintExpr_(op->args[7]);
     std::string b_ref = GetVarPtr_(op->args[8]);
@@ -1445,9 +1671,9 @@ void CodeGenTileLangCuTeDSL::VisitExpr_(const CallNode *op,
     std::vector<std::string> config;
     for (int i = 0; i < 9; ++i) {
       if (i == 5) {
-        config.push_back(std::to_string(Downcast<IntImm>(op->args[i])->value));
+        config.push_back(std::to_string(GetIntImmArg(op->args[i])));
       } else {
-        config.push_back(Downcast<StringImm>(op->args[i])->value);
+        config.push_back(GetStringImmArg(op->args[i]));
       }
     }
     ICHECK(config[0] == "float32" && config[1] == "m16n8k64" &&
@@ -1475,30 +1701,14 @@ void CodeGenTileLangCuTeDSL::VisitExpr_(const CallNode *op,
     }
   } else if (op->op.same_as(tl::ptx_mma_sm70())) {
     LOG(FATAL) << "Currently unsupported op: " << op->op;
-  } else if (op->op.same_as(builtin::ptx_mma_sp())) {
-    // arg 0: shape: mXnXkX
-    // arg 1: A layout: row/col
-    // arg 2: B layout: row/col
-    // arg 3: A precision: fp16, fp32, ...
-    // arg 4: B precision: fp16, fp32, ...
-    // arg 5: C precision: fp16, fp32, ...
-    // arg 6: A multiplicand pointer
-    // arg 7: A multiplicand index
-    // arg 8: B multiplicand pointer
-    // arg 9: B multiplicand index
-    // arg 10: C accumulator pointer
-    // arg 11: C accumulator index
-    // arg 12: metadata pointer
-    // arg 13: metadata index
-    // arg 14: sparse_selector
-    // arg 15: saturate
+  } else if (op->op.same_as(tl::ptx_mma_sp())) {
     ICHECK_EQ(op->args.size(), 16U);
-    std::string shape = Downcast<StringImm>(op->args[0])->value;
-    std::string A_layout = Downcast<StringImm>(op->args[1])->value;
-    std::string B_layout = Downcast<StringImm>(op->args[2])->value;
-    std::string A_dtype = Downcast<StringImm>(op->args[3])->value;
-    std::string B_dtype = Downcast<StringImm>(op->args[4])->value;
-    std::string C_dtype = Downcast<StringImm>(op->args[5])->value;
+    std::string shape = GetStringImmArg(op->args[0]);
+    std::string A_layout = GetStringImmArg(op->args[1]);
+    std::string B_layout = GetStringImmArg(op->args[2]);
+    std::string A_dtype = GetStringImmArg(op->args[3]);
+    std::string B_dtype = GetStringImmArg(op->args[4]);
+    std::string C_dtype = GetStringImmArg(op->args[5]);
     std::string a_ref = GetVarPtr_(op->args[6]);
     std::string a_bias = PrintExpr_(op->args[7]);
     std::string b_ref = GetVarPtr_(op->args[8]);
@@ -1508,8 +1718,7 @@ void CodeGenTileLangCuTeDSL::VisitExpr_(const CallNode *op,
     std::string meta_ref = GetVarPtr_(op->args[12]);
     std::string meta_bias = PrintExpr_(op->args[13]);
     std::string sparse_selector = PrintExpr_(op->args[14]);
-    std::string saturate =
-        Downcast<Bool>(op->args[15])->value ? "True" : "False";
+    std::string saturate = GetBoolImmArg(op->args[15]) ? "True" : "False";
 
     PrintIndent();
     stream << "tl.ptx_mma_sp(\"" << shape << "\", \"" << A_layout << "\", \""
@@ -1519,29 +1728,14 @@ void CodeGenTileLangCuTeDSL::VisitExpr_(const CallNode *op,
            << meta_ref << ", " << meta_bias << ", " << sparse_selector << ", "
            << saturate << ")\n";
   } else if (op->op.same_as(tl::ptx_wgmma_ss())) {
-    // arg 0: shape (StringImm, e.g. "m64n128k16")
-    // arg 1: a_is_k_major (Bool)
-    // arg 2: b_is_k_major (Bool)
-    // arg 3: A_dtype (StringImm)
-    // arg 4: B_dtype (StringImm)
-    // arg 5: C_dtype (StringImm)
-    // arg 6: A descriptor (Var)
-    // arg 7: A offset (PrimExpr)
-    // arg 8: B descriptor (Var)
-    // arg 9: B offset (PrimExpr)
-    // arg 10: C accumulator (Var)
-    // arg 11: C offset (PrimExpr)
-    // arg 12: scale_out (PrimExpr)
-    // arg 13: scale_in_a (Bool)
-    // arg 14: scale_in_b (Bool)
     ICHECK_EQ(op->args.size(), 15U) << "ptx_wgmma_ss expects 15 args";
-    std::string shape = Downcast<StringImm>(op->args[0])->value;
+    std::string shape = GetStringImmArg(op->args[0]);
     auto [m, n, k] = tl::codegen::ptx::ParseMMAShape(shape);
-    bool a_is_k_major = Downcast<Bool>(op->args[1])->value;
-    bool b_is_k_major = Downcast<Bool>(op->args[2])->value;
-    std::string A_dtype = Downcast<StringImm>(op->args[3])->value;
-    std::string B_dtype = Downcast<StringImm>(op->args[4])->value;
-    std::string C_dtype = Downcast<StringImm>(op->args[5])->value;
+    bool a_is_k_major = GetBoolImmArg(op->args[1]);
+    bool b_is_k_major = GetBoolImmArg(op->args[2]);
+    std::string A_dtype = GetStringImmArg(op->args[3]);
+    std::string B_dtype = GetStringImmArg(op->args[4]);
+    std::string C_dtype = GetStringImmArg(op->args[5]);
     std::string a_desc = PrintExpr_(op->args[6]);
     std::string A_offset = PrintExpr_(op->args[7]);
     std::string b_desc = PrintExpr_(op->args[8]);
@@ -1549,8 +1743,8 @@ void CodeGenTileLangCuTeDSL::VisitExpr_(const CallNode *op,
     std::string c_ref = GetVarPtr_(op->args[10]);
     std::string c_offset = PrintExpr_(op->args[11]);
     std::string scale_out = PrintExpr_(op->args[12]);
-    bool scale_in_a = Downcast<Bool>(op->args[13])->value;
-    bool scale_in_b = Downcast<Bool>(op->args[14])->value;
+    bool scale_in_a = GetBoolImmArg(op->args[13]);
+    bool scale_in_b = GetBoolImmArg(op->args[14]);
     // tnspA = !a_is_k_major, tnspB = !b_is_k_major
     std::string tnspA = a_is_k_major ? "False" : "True";
     std::string tnspB = b_is_k_major ? "False" : "True";
@@ -1565,27 +1759,13 @@ void CodeGenTileLangCuTeDSL::VisitExpr_(const CallNode *op,
            << B_offset << "), " << c_ref << " + " << c_offset << ", "
            << scale_out << ")\n";
   } else if (op->op.same_as(tl::ptx_wgmma_rs())) {
-    // arg 0: shape (StringImm, e.g. "m64n128k16")
-    // arg 1: b_is_k_major (Bool)
-    // arg 2: A_dtype (StringImm)
-    // arg 3: B_dtype (StringImm)
-    // arg 4: C_dtype (StringImm)
-    // arg 5: A register buffer (Var)
-    // arg 6: A offset (PrimExpr)
-    // arg 7: B descriptor (Var)
-    // arg 8: B offset (PrimExpr)
-    // arg 9: C accumulator (Var)
-    // arg 10: C offset (PrimExpr)
-    // arg 11: scale_out (PrimExpr)
-    // arg 12: scale_in_a (Bool)
-    // arg 13: scale_in_b (Bool)
     ICHECK_EQ(op->args.size(), 14U) << "ptx_wgmma_rs expects 14 args";
-    std::string shape = Downcast<StringImm>(op->args[0])->value;
+    std::string shape = GetStringImmArg(op->args[0]);
     auto [m, n, k] = tl::codegen::ptx::ParseMMAShape(shape);
-    bool b_is_k_major = Downcast<Bool>(op->args[1])->value;
-    std::string A_dtype = Downcast<StringImm>(op->args[2])->value;
-    std::string B_dtype = Downcast<StringImm>(op->args[3])->value;
-    std::string C_dtype = Downcast<StringImm>(op->args[4])->value;
+    bool b_is_k_major = GetBoolImmArg(op->args[1]);
+    std::string A_dtype = GetStringImmArg(op->args[2]);
+    std::string B_dtype = GetStringImmArg(op->args[3]);
+    std::string C_dtype = GetStringImmArg(op->args[4]);
     std::string a_ref = GetVarPtr_(op->args[5]);
     std::string A_offset = PrintExpr_(op->args[6]);
     std::string b_desc = PrintExpr_(op->args[7]);
@@ -1593,8 +1773,8 @@ void CodeGenTileLangCuTeDSL::VisitExpr_(const CallNode *op,
     std::string c_ref = GetVarPtr_(op->args[9]);
     std::string c_offset = PrintExpr_(op->args[10]);
     std::string scale_out = PrintExpr_(op->args[11]);
-    bool scale_in_a = Downcast<Bool>(op->args[12])->value;
-    bool scale_in_b = Downcast<Bool>(op->args[13])->value;
+    bool scale_in_a = GetBoolImmArg(op->args[12]);
+    bool scale_in_b = GetBoolImmArg(op->args[13]);
     // tnspB = !b_is_k_major (A is always K-major in RS)
     std::string tnspB = b_is_k_major ? "False" : "True";
     int scaleA = scale_in_a ? 1 : -1;
@@ -1609,13 +1789,13 @@ void CodeGenTileLangCuTeDSL::VisitExpr_(const CallNode *op,
     // Same argument layout as ptx_wgmma_ss, with the sparse metadata fragment
     // (E) inserted after the B descriptor and a sparse selector immediate.
     ICHECK_EQ(op->args.size(), 18U) << "ptx_wgmma_sp_ss expects 18 args";
-    std::string shape = Downcast<StringImm>(op->args[0])->value;
+    std::string shape = GetStringImmArg(op->args[0]);
     auto [m, n, k] = tl::codegen::ptx::ParseMMAShape(shape);
-    bool a_is_k_major = Downcast<Bool>(op->args[1])->value;
-    bool b_is_k_major = Downcast<Bool>(op->args[2])->value;
-    std::string A_dtype = Downcast<StringImm>(op->args[3])->value;
-    std::string B_dtype = Downcast<StringImm>(op->args[4])->value;
-    std::string C_dtype = Downcast<StringImm>(op->args[5])->value;
+    bool a_is_k_major = GetBoolImmArg(op->args[1]);
+    bool b_is_k_major = GetBoolImmArg(op->args[2]);
+    std::string A_dtype = GetStringImmArg(op->args[3]);
+    std::string B_dtype = GetStringImmArg(op->args[4]);
+    std::string C_dtype = GetStringImmArg(op->args[5]);
     std::string a_desc = PrintExpr_(op->args[6]);
     std::string A_offset = PrintExpr_(op->args[7]);
     std::string e_ref = GetVarPtr_(op->args[8]);
@@ -1626,8 +1806,8 @@ void CodeGenTileLangCuTeDSL::VisitExpr_(const CallNode *op,
     std::string c_ref = GetVarPtr_(op->args[13]);
     std::string c_offset = PrintExpr_(op->args[14]);
     std::string scale_out = PrintExpr_(op->args[15]);
-    bool scale_in_a = Downcast<Bool>(op->args[16])->value;
-    bool scale_in_b = Downcast<Bool>(op->args[17])->value;
+    bool scale_in_a = GetBoolImmArg(op->args[16]);
+    bool scale_in_b = GetBoolImmArg(op->args[17]);
     std::string tnspA = a_is_k_major ? "False" : "True";
     std::string tnspB = b_is_k_major ? "False" : "True";
     int scaleA = scale_in_a ? 1 : -1;
@@ -1641,12 +1821,12 @@ void CodeGenTileLangCuTeDSL::VisitExpr_(const CallNode *op,
            << ", " << scale_out << ", " << e_ref << ", " << E_offset << ")\n";
   } else if (op->op.same_as(tl::ptx_wgmma_sp_rs())) {
     ICHECK_EQ(op->args.size(), 17U) << "ptx_wgmma_sp_rs expects 17 args";
-    std::string shape = Downcast<StringImm>(op->args[0])->value;
+    std::string shape = GetStringImmArg(op->args[0]);
     auto [m, n, k] = tl::codegen::ptx::ParseMMAShape(shape);
-    bool b_is_k_major = Downcast<Bool>(op->args[1])->value;
-    std::string A_dtype = Downcast<StringImm>(op->args[2])->value;
-    std::string B_dtype = Downcast<StringImm>(op->args[3])->value;
-    std::string C_dtype = Downcast<StringImm>(op->args[4])->value;
+    bool b_is_k_major = GetBoolImmArg(op->args[1]);
+    std::string A_dtype = GetStringImmArg(op->args[2]);
+    std::string B_dtype = GetStringImmArg(op->args[3]);
+    std::string C_dtype = GetStringImmArg(op->args[4]);
     std::string a_ref = GetVarPtr_(op->args[5]);
     std::string A_offset = PrintExpr_(op->args[6]);
     std::string e_ref = GetVarPtr_(op->args[7]);
@@ -1657,8 +1837,8 @@ void CodeGenTileLangCuTeDSL::VisitExpr_(const CallNode *op,
     std::string c_ref = GetVarPtr_(op->args[12]);
     std::string c_offset = PrintExpr_(op->args[13]);
     std::string scale_out = PrintExpr_(op->args[14]);
-    bool scale_in_a = Downcast<Bool>(op->args[15])->value;
-    bool scale_in_b = Downcast<Bool>(op->args[16])->value;
+    bool scale_in_a = GetBoolImmArg(op->args[15]);
+    bool scale_in_b = GetBoolImmArg(op->args[16]);
     std::string tnspB = b_is_k_major ? "False" : "True";
     int scaleA = scale_in_a ? 1 : -1;
     int scaleB = scale_in_b ? 1 : -1;
@@ -1672,7 +1852,7 @@ void CodeGenTileLangCuTeDSL::VisitExpr_(const CallNode *op,
   } else if (op->op.same_as(tl::ptx_tcgen05_mma_ss())) {
     ICHECK_EQ(op->args.size(), 15U)
         << "ptx_tcgen05_mma_ss expects 15 arguments";
-    std::string kind_dtype = Downcast<StringImm>(op->args[0])->value;
+    std::string kind_dtype = GetStringImmArg(op->args[0]);
     std::string a_desc = PrintExpr_(op->args[1]);
     std::string A_offset = PrintExpr_(op->args[2]);
     std::string b_desc = PrintExpr_(op->args[3]);
@@ -1685,8 +1865,8 @@ void CodeGenTileLangCuTeDSL::VisitExpr_(const CallNode *op,
     std::string mask1 = PrintExpr_(op->args[10]);
     std::string mask2 = PrintExpr_(op->args[11]);
     std::string mask3 = PrintExpr_(op->args[12]);
-    bool enable_ws = Downcast<Bool>(op->args[13])->value;
-    bool enable_2cta = Downcast<Bool>(op->args[14])->value;
+    bool enable_ws = GetBoolImmArg(op->args[13]);
+    bool enable_2cta = GetBoolImmArg(op->args[14]);
     PrintIndent();
     if (enable_ws) {
       ICHECK(!enable_2cta)
@@ -1706,7 +1886,7 @@ void CodeGenTileLangCuTeDSL::VisitExpr_(const CallNode *op,
   } else if (op->op.same_as(tl::ptx_tcgen05_mma_ts())) {
     ICHECK_EQ(op->args.size(), 14U)
         << "ptx_tcgen05_mma_ts expects 14 arguments";
-    std::string kind_dtype = Downcast<StringImm>(op->args[0])->value;
+    std::string kind_dtype = GetStringImmArg(op->args[0]);
     std::string a_ref = PrintExpr_(op->args[1]);
     std::string A_offset = PrintExpr_(op->args[2]);
     std::string b_desc = PrintExpr_(op->args[3]);
@@ -1719,7 +1899,7 @@ void CodeGenTileLangCuTeDSL::VisitExpr_(const CallNode *op,
     std::string mask1 = PrintExpr_(op->args[10]);
     std::string mask2 = PrintExpr_(op->args[11]);
     std::string mask3 = PrintExpr_(op->args[12]);
-    bool enable_2cta = Downcast<Bool>(op->args[13])->value;
+    bool enable_2cta = GetBoolImmArg(op->args[13]);
     PrintIndent();
     stream << "tl.tcgen05mma_ts(\"" << kind_dtype << "\", " << a_ref << "[0] + "
            << A_offset << ", (" << b_desc << " + " << B_offset << "), " << c_ref
@@ -1729,7 +1909,7 @@ void CodeGenTileLangCuTeDSL::VisitExpr_(const CallNode *op,
   } else if (op->op.same_as(tl::ptx_tcgen05_mma_blockscaled_ss())) {
     ICHECK_EQ(op->args.size(), 16U)
         << "ptx_tcgen05_mma_blockscaled_ss expects 16 arguments";
-    std::string kind_dtype = Downcast<StringImm>(op->args[0])->value;
+    std::string kind_dtype = GetStringImmArg(op->args[0]);
     std::string a_desc = PrintExpr_(op->args[1]);
     std::string A_offset = PrintExpr_(op->args[2]);
     std::string b_desc = PrintExpr_(op->args[3]);
@@ -1742,7 +1922,7 @@ void CodeGenTileLangCuTeDSL::VisitExpr_(const CallNode *op,
     std::string sfa_offset = PrintExpr_(op->args[10]);
     std::string sfb_ref = PrintExpr_(op->args[11]);
     std::string sfb_offset = PrintExpr_(op->args[12]);
-    bool enable_2cta = Downcast<Bool>(op->args[15])->value;
+    bool enable_2cta = GetBoolImmArg(op->args[15]);
     PrintIndent();
     stream << "tl.tcgen05mma_blockscaled_ss(\"" << kind_dtype << "\", ("
            << a_desc << " + " << A_offset << "), (" << b_desc << " + "
@@ -1753,16 +1933,16 @@ void CodeGenTileLangCuTeDSL::VisitExpr_(const CallNode *op,
   } else if (op->op.same_as(tl::tcgen05_ld())) {
     ICHECK(op->args.size() == 6U || op->args.size() == 7U)
         << "tcgen05_ld expects 6 or 7 arguments";
-    int inst_bits = Downcast<IntImm>(op->args[0])->value;
-    int chunks = Downcast<IntImm>(op->args[1])->value;
-    bool pack16 = Downcast<Bool>(op->args[2])->value;
+    int64_t inst_bits = GetIntImmArg(op->args[0]);
+    int64_t chunks = GetIntImmArg(op->args[1]);
+    bool pack16 = GetBoolImmArg(op->args[2]);
     std::string tmem_start_col = PrintExpr_(op->args[3]);
     std::string col_offset = PrintExpr_(op->args[4]);
     // The optional datapath count selects the half-subpartition (16dp)
     // wrappers; a six-argument call from before it existed means the
     // sub-partition-filling 32dp wrappers.
     bool has_datapaths = op->args.size() == 7U;
-    int datapaths = has_datapaths ? Downcast<IntImm>(op->args[5])->value : 32;
+    int64_t datapaths = has_datapaths ? GetIntImmArg(op->args[5]) : 32;
     std::string dst_ptr = PrintExpr_(op->args[has_datapaths ? 6 : 5]);
     PrintIndent();
     stream << "tl.tcgen05_ld_" << datapaths << "dp" << inst_bits << "bNx("
@@ -1771,16 +1951,16 @@ void CodeGenTileLangCuTeDSL::VisitExpr_(const CallNode *op,
   } else if (op->op.same_as(tl::tcgen05_st())) {
     ICHECK(op->args.size() == 6U || op->args.size() == 7U)
         << "tcgen05_st expects 6 or 7 arguments";
-    int inst_bits = Downcast<IntImm>(op->args[0])->value;
-    int chunks = Downcast<IntImm>(op->args[1])->value;
-    bool unpack16 = Downcast<Bool>(op->args[2])->value;
+    int64_t inst_bits = GetIntImmArg(op->args[0]);
+    int64_t chunks = GetIntImmArg(op->args[1]);
+    bool unpack16 = GetBoolImmArg(op->args[2]);
     std::string tmem_start_col = PrintExpr_(op->args[3]);
     std::string col_offset = PrintExpr_(op->args[4]);
     // The optional datapath count selects the half-subpartition (16dp)
     // wrappers; a six-argument call from before it existed means the
     // sub-partition-filling 32dp wrappers.
     bool has_datapaths = op->args.size() == 7U;
-    int datapaths = has_datapaths ? Downcast<IntImm>(op->args[5])->value : 32;
+    int64_t datapaths = has_datapaths ? GetIntImmArg(op->args[5]) : 32;
     std::string src_ptr = PrintExpr_(op->args[has_datapaths ? 6 : 5]);
     PrintIndent();
     stream << "tl.tcgen05_st_" << datapaths << "dp" << inst_bits << "bNx("
@@ -1789,8 +1969,7 @@ void CodeGenTileLangCuTeDSL::VisitExpr_(const CallNode *op,
   } else if (op->op.same_as(tl::tcgen05_mma_arrive())) {
     ICHECK_EQ(op->args.size(), 1U) << "tcgen05_mma_arrive expects 1 argument";
     PrintIndent();
-    bool use_2cta = op->annotations.find("use_2cta") != op->annotations.end() &&
-                    Downcast<Bool>(op->annotations["use_2cta"])->value;
+    bool use_2cta = GetBoolAnnotation(op, "use_2cta");
     stream << "tl.tcgen05_mma_arrive(" << PrintExpr_(op->args[0])
            << ", use_2cta=" << (use_2cta ? "True" : "False") << ")\n";
   } else if (op->op.same_as(tl::tcgen05_before_thread_sync())) {
@@ -1809,10 +1988,7 @@ void CodeGenTileLangCuTeDSL::VisitExpr_(const CallNode *op,
     std::string smem_ptr = PrintExpr_(op->args[0]);
     std::string tmem_ptr = PrintExpr_(op->args[1]);
     std::string tmem_col_offset = PrintExpr_(op->args[2]);
-    bool use_2cta = false;
-    if (op->annotations.find("use_2cta") != op->annotations.end()) {
-      use_2cta = Downcast<Bool>(op->annotations["use_2cta"])->value;
-    }
+    bool use_2cta = GetBoolAnnotation(op, "use_2cta");
     PrintIndent();
     stream << "tl.tcgen05_cp_warpx4(" << smem_ptr << ", " << tmem_ptr << ", "
            << tmem_col_offset << ", use_2cta=" << (use_2cta ? "True" : "False")
@@ -1823,48 +1999,35 @@ void CodeGenTileLangCuTeDSL::VisitExpr_(const CallNode *op,
     PrintIndent();
     stream << "tl.tcgen05_sf_warp_transpose(" << PrintExpr_(op->args[0])
            << ")\n";
-  } else if (op->op.same_as(builtin::ptx_ldmatrix())) {
-    // arg 0: whether the matrix is loaded in column major format or not.
-    // arg 1: number of matrices to load.
-    // arg 2: The data type in the matrix, .b16 is the only accepted data type.
-    // arg 3: pointer to local buffer.
-    // arg 4: The offset of the element to store in the local buffer.
-    // arg 5: pointer to the shared memory buffer to load.
-    // arg 6: The offset of the start element of the row to load in shared
-    // memory.
-    ICHECK_EQ(op->args.size(), 7U);
-    bool trans = Downcast<Bool>(op->args[0])->value;
-    int num = Downcast<Integer>(op->args[1])->value;
-    std::string local_ptr = GetVarPtr_(op->args[3]);
-    std::string local_elem_offset = PrintExpr_(op->args[4]);
-    std::string smem_ptr = PrintExpr_(op->args[5]);
-    std::string smem_elem_offset = PrintExpr_(op->args[6]);
-
-    std::string func_name = "tl.ptx_ldmatrix_x" + std::to_string(num);
-    if (trans)
-      func_name += "_trans";
-    PrintIndent();
-    stream << func_name << "(" << smem_ptr << " + " << smem_elem_offset << ", "
-           << local_ptr << " + " << local_elem_offset << ")\n";
-  } else if (op->op.same_as(builtin::mma_store())) {
+  } else if (op->op.same_as(tl::mma_store())) {
     LOG(FATAL) << "Currently unsupported op: " << op->op;
-  } else if (op->op.same_as(builtin::mma_fill())) {
+  } else if (op->op.same_as(tl::mma_fill())) {
     LOG(FATAL) << "Currently unsupported op: " << op->op;
-  } else if (op->op.same_as(builtin::ptx_cp_async_bulk())) {
+  } else if (op->op.same_as(tl::ptx_cp_async_bulk())) {
     LOG(FATAL) << "Currently unsupported op: " << op->op;
   } else if (op->op.same_as(tl::ptx_st_bulk_shared())) {
     LOG(FATAL) << "Currently unsupported op: " << op->op;
-  } else if (op->op.same_as(builtin::ptx_wait_barrier())) {
+  } else if (op->op.same_as(tl::ptx_wait_barrier())) {
     LOG(FATAL) << "Currently unsupported op: " << op->op;
-  } else if (op->op.same_as(builtin::ptx_ldg32())) {
+  } else if (op->op.same_as(tl::ptx_ldg32())) {
     LOG(FATAL) << "Currently unsupported op: " << op->op;
-  } else if (op->op.same_as(builtin::reinterpret())) {
-    DataType tgt_dtype = op->dtype;
-    DataType src_dtype = op->args[0]->dtype;
+  } else if (op->op.same_as(tirx::reinterpret_op())) {
+    if (const auto *tgt_ptr = op->ty.as<PtrTypeObj>()) {
+      if (const auto *prim = tgt_ptr->element_type.as<PrimTypeObj>()) {
+        os << "tl.recast_ptr(" << PrintExpr_(op->args[0]) << ", dtype=";
+        PrintType(ffi::GetRef<PrimType>(prim), os);
+        os << ")";
+      } else {
+        os << PrintExpr_(op->args[0]);
+      }
+      return;
+    }
+    PrimType tgt_dtype = op->ty.as_or_throw<PrimType>();
+    PrimType src_dtype = op->args[0].as_or_throw<PrimExpr>().ty();
     // A Float4E2M1FN scalar is 4 bits; reinterpreting it as uint8 zero-extends
     // the nibble, matching the packed-FP4 handling in the CUDA codegen.
-    if (src_dtype.is_scalar() && tgt_dtype.is_scalar() &&
-        src_dtype.is_float4_e2m1fn() && tgt_dtype.is_uint() &&
+    if (src_dtype.IsScalar() && tgt_dtype.IsScalar() &&
+        IsFloat4E2M1FN(src_dtype) && IsUInt(tgt_dtype) &&
         tgt_dtype.bits() == 8) {
       os << "tl.f4e2m1_to_uint8(" << PrintExpr_(op->args[0]) << ")";
       return;
@@ -1874,47 +2037,39 @@ void CodeGenTileLangCuTeDSL::VisitExpr_(const CallNode *op,
         << "reinterpret expects source and target to have the same number of "
            "bits";
 
-    const BufferLoadNode *load = op->args[0].as<BufferLoadNode>();
+    const auto *load = op->args[0].as<TensorLoadObj>();
     if (load) {
-      std::string scope;
-      const VarNode *buffer_var = load->buffer->data.get();
-      if (alloc_storage_scope_.count(buffer_var)) {
-        scope = alloc_storage_scope_.at(buffer_var);
-      }
-      if (scope.empty()) {
-        scope = GetPtrStorageScope(load->buffer->data);
-      }
+      TensorVar buf = load->source.as_or_throw<TensorVar>();
+      std::string scope = GetTensorScopeName(buf.get(), alloc_storage_scope_);
       if (scope == "local.var") {
         std::string expr_str = GetBufferRef_(
-            src_dtype, load->buffer.get(),
-            LinearizeBufferIndices_(load->buffer.get(), load->indices));
+            src_dtype, buf.get(), LinearizeBufferIndices_(buf, load->indices));
         os << "tl.bitcast(" << expr_str << ", ";
-        PrintType(tgt_dtype.element_of(), os);
+        PrintType(tl::ElementOf(tgt_dtype), os);
         os << ")";
         return;
       }
 
-      // Path 1: BufferLoad - use recast_ptr for memory access
-      PrimExpr index =
-          LinearizeBufferIndices_(load->buffer.get(), load->indices);
-      if (const RampNode *node = index.as<RampNode>(); node) {
-        auto *p_stride = as_const_int(node->stride);
-        ICHECK(p_stride);
+      // Path 1: TensorLoad - use recast_ptr for memory access
+      PrimExpr index = LinearizeBufferIndices_(buf, load->indices);
+      if (const auto *node = index.as<prim::RampObj>(); node) {
+        auto p_stride = tl::AsConstInt(node->stride);
+        ICHECK(p_stride.has_value());
         ICHECK_EQ(*p_stride, 1) << "reinterpret expects contiguous elements";
         index = node->base;
       } else {
-        arith::PVar<PrimExpr> ramp_base;
-        if (arith::ramp(ramp_base, 1, tgt_dtype.lanes()).Match(index)) {
+        tvm::PVar<PrimExpr> ramp_base;
+        if (tvm::ramp(ramp_base, 1, tgt_dtype.lanes()).Match(index)) {
           index = ramp_base.Eval();
         }
       }
 
-      auto ptr_str = GetBufferPtr_(load->buffer.get(), index);
+      auto ptr_str = GetBufferPtr_(buf, index);
       os << "tl.make_tensor(tl.recast_ptr(" << ptr_str << ", dtype=";
-      PrintType(tgt_dtype.element_of(), os);
+      PrintType(tl::ElementOf(tgt_dtype), os);
       os << "), (" << tgt_dtype.lanes() << ",)"
-         << UnsignedViewDType(tgt_dtype.element_of()) << ")";
-      if (tgt_dtype.is_scalar()) {
+         << UnsignedViewDType(tl::ElementOf(tgt_dtype)) << ")";
+      if (tgt_dtype.IsScalar()) {
         os << "[0]";
       } else {
         os << ".load()";
@@ -1923,10 +2078,10 @@ void CodeGenTileLangCuTeDSL::VisitExpr_(const CallNode *op,
       // Path 2: General expression - use arith.bitcast
       std::string expr_str = PrintExpr_(op->args[0]);
       os << "tl.bitcast(" << expr_str << ", ";
-      PrintType(tgt_dtype.element_of(), os);
+      PrintType(tl::ElementOf(tgt_dtype), os);
       os << ")";
     }
-  } else if (op->op.same_as(builtin::thread_return())) {
+  } else if (op->op.same_as(tirx::gpu_thread_return_op())) {
     os << "return";
   } else if (op->op.same_as(tl::shfl_sync())) {
     ICHECK_EQ(op->args.size(), 4U)
@@ -2004,8 +2159,8 @@ void CodeGenTileLangCuTeDSL::VisitExpr_(const CallNode *op,
            << ")\n";
   } else if (op->op.same_as(tl::__ffs())) {
     ICHECK_EQ(op->args.size(), 1U) << "T.__ffs expects one argument.";
-    DataType arg_dtype = op->args[0].dtype();
-    ICHECK(arg_dtype.is_int() || arg_dtype.is_uint())
+    PrimType arg_dtype = op->args[0].as_or_throw<PrimExpr>().ty();
+    ICHECK(IsInt(arg_dtype) || IsUInt(arg_dtype))
         << "T.__ffs expects an integer argument, but got " << arg_dtype;
     ICHECK(arg_dtype.bits() == 32 || arg_dtype.bits() == 64)
         << "T.__ffs expects a 32-bit or 64-bit integer argument, but got "
@@ -2015,8 +2170,8 @@ void CodeGenTileLangCuTeDSL::VisitExpr_(const CallNode *op,
   } else if (op->op.same_as(tl::__fns())) {
     ICHECK_EQ(op->args.size(), 3U)
         << "T.__fns expects three arguments: mask, base, offset.";
-    DataType mask_dtype = op->args[0].dtype();
-    ICHECK(mask_dtype.is_int() || mask_dtype.is_uint())
+    PrimType mask_dtype = op->args[0].as_or_throw<PrimExpr>().ty();
+    ICHECK(IsInt(mask_dtype) || IsUInt(mask_dtype))
         << "T.__fns expects an integer mask argument, but got " << mask_dtype;
     ICHECK(mask_dtype.bits() == 32)
         << "T.__fns expects a 32-bit integer mask argument, but got "
@@ -2024,26 +2179,25 @@ void CodeGenTileLangCuTeDSL::VisitExpr_(const CallNode *op,
     os << "tl.__fns(" << PrintExpr_(op->args[0]) << ", "
        << PrintExpr_(op->args[1]) << ", " << PrintExpr_(op->args[2]) << ")";
   } else if (op->op.same_as(tl::__ldg())) {
-    const BufferLoadNode *load =
-        op->args.empty() ? nullptr : op->args[0].as<BufferLoadNode>();
-    ICHECK(load) << "T.__ldg expects a BufferLoad as the first argument.";
-    DataType dtype = op->dtype;
-    ICHECK(dtype.is_scalar())
+    const auto *load =
+        op->args.empty() ? nullptr : op->args[0].as<TensorLoadObj>();
+    ICHECK(load) << "T.__ldg expects a TensorLoad as the first argument.";
+    PrimType dtype = op->ty.as_or_throw<PrimType>();
+    ICHECK(dtype.IsScalar())
         << "T.__ldg on CuTeDSL supports scalar loads only, but got " << dtype;
-    bool has_overload = ((dtype.is_int() || dtype.is_uint()) &&
-                         (dtype.bits() == 8 || dtype.bits() == 16 ||
-                          dtype.bits() == 32 || dtype.bits() == 64)) ||
-                        dtype.is_float16() || dtype.is_bfloat16() ||
-                        dtype == DataType::Float(32) ||
-                        dtype == DataType::Float(64);
+    bool has_overload =
+        ((IsInt(dtype) || IsUInt(dtype)) &&
+         (dtype.bits() == 8 || dtype.bits() == 16 || dtype.bits() == 32 ||
+          dtype.bits() == 64)) ||
+        IsFloat16(dtype) || IsBFloat16(dtype) ||
+        dtype == PrimType::Float(32) || dtype == PrimType::Float(64);
     ICHECK(has_overload) << "T.__ldg has no CUDA __ldg overload for " << dtype;
-    ICHECK(load->buffer->dtype == dtype)
+    TensorVar buf = load->source.as_or_throw<TensorVar>();
+    ICHECK(buf.dtype() == dtype)
         << "T.__ldg expects the load dtype to match the buffer dtype "
-        << load->buffer->dtype << ", but got " << dtype;
+        << buf.dtype() << ", but got " << dtype;
     os << "tl.__ldg("
-       << GetBufferPtr_(
-              load->buffer.get(),
-              LinearizeBufferIndices_(load->buffer.get(), load->indices))
+       << GetBufferPtr_(buf, LinearizeBufferIndices_(buf, load->indices))
        << ", " << DTypeToString(dtype) << ")";
   } else if (op->op.same_as(tl::rng_rand())) {
     ICHECK(rng_state_declared_)
@@ -2054,23 +2208,25 @@ void CodeGenTileLangCuTeDSL::VisitExpr_(const CallNode *op,
                                    "T.rng_init in the same kernel";
     ICHECK_EQ(op->args.size(), 1U)
         << "tl.rng_rand_float expects the distribution name.";
+    PrimType op_ty = op->ty.as_or_throw<PrimType>();
     os << "tl.rng_rand_float(" << rng_state_name_ << ", "
-       << (op->dtype.bits() == 64 ? "64" : "32") << ", \""
-       << Downcast<StringImm>(op->args[0])->value << "\")";
+       << (op_ty.bits() == 64 ? "64" : "32") << ", \""
+       << GetStringImmArg(op->args[0]) << "\")";
   } else if (op->op.same_as(tl::ldg32()) || op->op.same_as(tl::ldg64()) ||
              op->op.same_as(tl::ldg128()) || op->op.same_as(tl::ldg256()) ||
              op->op.same_as(tl::lds32()) || op->op.same_as(tl::lds64()) ||
              op->op.same_as(tl::lds128())) {
     // ldgN/ldsN(ptr[, pred]) -> uint32 / uint32xN, mirroring
     // tl::load_global_N[_conditional] and tl::load_shared_N.
-    const std::string &name = Downcast<Op>(op->op)->name;
+    const std::string name(op->op.as_or_throw<Op>()->name);
     bool is_global =
         op->op.same_as(tl::ldg32()) || op->op.same_as(tl::ldg64()) ||
         op->op.same_as(tl::ldg128()) || op->op.same_as(tl::ldg256());
     int lanes = std::stoi(name.substr(6)) / 32;
-    ICHECK(op->dtype == DataType::UInt(32, lanes))
+    PrimType op_ty = op->ty.as_or_throw<PrimType>();
+    ICHECK(op_ty == PrimType::UInt(32, lanes))
         << "T." << name.substr(3) << " must return "
-        << DataType::UInt(32, lanes) << ", but got " << op->dtype;
+        << PrimType::UInt(32, lanes) << ", but got " << op_ty;
     if (is_global) {
       ICHECK(op->args.size() == 1U || op->args.size() == 2U)
           << "T." << name.substr(3)
@@ -2087,7 +2243,7 @@ void CodeGenTileLangCuTeDSL::VisitExpr_(const CallNode *op,
     if (lanes == 1) {
       os << call;
     } else {
-      PrintVecHelperResult_(op->dtype, call, os);
+      PrintVecHelperResult_(op_ty, call, os);
     }
   } else if (op->op.same_as(tl::stg32()) || op->op.same_as(tl::stg64()) ||
              op->op.same_as(tl::stg128()) || op->op.same_as(tl::stg256()) ||
@@ -2098,7 +2254,7 @@ void CodeGenTileLangCuTeDSL::VisitExpr_(const CallNode *op,
     // accepts it: 32-bit stores convert a scalar to uint32_t, 64/128-bit
     // stores take exactly uint2/uint4, and 256-bit stores take the bits of
     // any 32-byte value.
-    const std::string &name = Downcast<Op>(op->op)->name;
+    const std::string name(op->op.as_or_throw<Op>()->name);
     bool is_global =
         op->op.same_as(tl::stg32()) || op->op.same_as(tl::stg64()) ||
         op->op.same_as(tl::stg128()) || op->op.same_as(tl::stg256());
@@ -2111,27 +2267,27 @@ void CodeGenTileLangCuTeDSL::VisitExpr_(const CallNode *op,
       ICHECK_EQ(op->args.size(), 2U)
           << "T." << name.substr(3) << " expects pointer and value arguments.";
     }
-    PrimExpr value = op->args[1];
-    DataType value_dtype = value.dtype();
+    PrimExpr value = op->args[1].as_or_throw<PrimExpr>();
+    PrimType value_dtype = value.ty();
     if (bits == 32) {
-      ICHECK(value_dtype.is_scalar() &&
-             (value_dtype.is_int() || value_dtype.is_uint() ||
-              value_dtype.is_bool() || value_dtype.is_float16() ||
-              value_dtype.is_bfloat16() || value_dtype == DataType::Float(32) ||
-              value_dtype == DataType::Float(64)))
+      ICHECK(value_dtype.IsScalar() &&
+             (IsInt(value_dtype) || IsUInt(value_dtype) ||
+              IsBool(value_dtype) || IsFloat16(value_dtype) ||
+              IsBFloat16(value_dtype) || value_dtype == PrimType::Float(32) ||
+              value_dtype == PrimType::Float(64)))
           << "T." << name.substr(3)
           << " expects a scalar value convertible to uint32, but got "
           << value_dtype;
-      if (value_dtype != DataType::UInt(32)) {
-        value = tirx::Cast(DataType::UInt(32), value);
+      if (value_dtype != PrimType::UInt(32)) {
+        value = prim::Cast(PrimType::UInt(32), value);
       }
     } else if (bits == 256) {
       ICHECK_EQ(value_dtype.bits() * value_dtype.lanes(), 256)
           << "T.stg256 expects a 256-bit value, but got " << value_dtype;
     } else {
-      ICHECK(value_dtype == DataType::UInt(32, bits / 32))
+      ICHECK(value_dtype == PrimType::UInt(32, bits / 32))
           << "T." << name.substr(3) << " expects a "
-          << DataType::UInt(32, bits / 32) << " value, but got " << value_dtype;
+          << PrimType::UInt(32, bits / 32) << " value, but got " << value_dtype;
     }
     std::string ptr = PrintBytePointerExpr_(op->args[0]);
     std::string value_str = PrintExpr_(value);
@@ -2221,35 +2377,35 @@ void CodeGenTileLangCuTeDSL::VisitExpr_(const CallNode *op,
     os << "(1.0 / " << PrintExpr_(op->args[0]) << ")";
   } else if (op->op.same_as(tl::ieee_add())) {
     // ieee_add(a, b, rounding_mode)
-    std::string rounding_mode = Downcast<StringImm>(op->args[2])->value;
+    std::string rounding_mode = GetStringImmArg(op->args[2]);
     os << "tl.ieee_fadd(" << PrintExpr_(op->args[0]) << ", "
        << PrintExpr_(op->args[1]) << ", rounding=\"" << rounding_mode << "\")";
   } else if (op->op.same_as(tl::ieee_sub())) {
-    std::string rounding_mode = Downcast<StringImm>(op->args[2])->value;
+    std::string rounding_mode = GetStringImmArg(op->args[2]);
     os << "tl.ieee_fsub(" << PrintExpr_(op->args[0]) << ", "
        << PrintExpr_(op->args[1]) << ", rounding=\"" << rounding_mode << "\")";
   } else if (op->op.same_as(tl::ieee_mul())) {
-    std::string rounding_mode = Downcast<StringImm>(op->args[2])->value;
+    std::string rounding_mode = GetStringImmArg(op->args[2]);
     os << "tl.ieee_fmul(" << PrintExpr_(op->args[0]) << ", "
        << PrintExpr_(op->args[1]) << ", rounding=\"" << rounding_mode << "\")";
   } else if (op->op.same_as(tl::ieee_fmaf())) {
     // ieee_fmaf(a, b, c, rounding_mode)
-    std::string rounding_mode = Downcast<StringImm>(op->args[3])->value;
+    std::string rounding_mode = GetStringImmArg(op->args[3]);
     os << "tl.ieee_fmaf(" << PrintExpr_(op->args[0]) << ", "
        << PrintExpr_(op->args[1]) << ", " << PrintExpr_(op->args[2])
        << ", rounding=\"" << rounding_mode << "\")";
   } else if (op->op.same_as(tl::ieee_frcp())) {
-    std::string rounding_mode = Downcast<StringImm>(op->args[1])->value;
+    std::string rounding_mode = GetStringImmArg(op->args[1]);
     os << "tl.ieee_frcp(" << PrintExpr_(op->args[0]) << ", rounding=\""
        << rounding_mode << "\")";
   } else if (op->op.same_as(tl::ieee_fsqrt())) {
-    std::string rounding_mode = Downcast<StringImm>(op->args[1])->value;
+    std::string rounding_mode = GetStringImmArg(op->args[1]);
     os << "tl.ieee_fsqrt(" << PrintExpr_(op->args[0]) << ", rounding=\""
        << rounding_mode << "\")";
   } else if (op->op.same_as(tl::ieee_frsqrt())) {
     os << "tl.rsqrt(" << PrintExpr_(op->args[0]) << ")";
   } else if (op->op.same_as(tl::ieee_fdiv())) {
-    std::string rounding_mode = Downcast<StringImm>(op->args[2])->value;
+    std::string rounding_mode = GetStringImmArg(op->args[2]);
     os << "tl.ieee_fdiv(" << PrintExpr_(op->args[0]) << ", "
        << PrintExpr_(op->args[1]) << ", rounding=\"" << rounding_mode << "\")";
   } else if (op->op.same_as(tl::fma()) || op->op.same_as(tl::fmul())) {
@@ -2258,7 +2414,8 @@ void CodeGenTileLangCuTeDSL::VisitExpr_(const CallNode *op,
     // expanded per lane through a register tensor.
     bool is_fma = op->op.same_as(tl::fma());
     const char *py_func = is_fma ? "tl.ieee_fmaf" : "tl.ieee_fmul";
-    if (op->dtype.is_scalar()) {
+    PrimType op_ty = op->ty.as_or_throw<PrimType>();
+    if (op_ty.IsScalar()) {
       os << py_func << "(" << PrintExpr_(op->args[0]) << ", "
          << PrintExpr_(op->args[1]);
       if (is_fma) {
@@ -2266,19 +2423,20 @@ void CodeGenTileLangCuTeDSL::VisitExpr_(const CallNode *op,
       }
       os << ", rounding=\"rn\")";
     } else {
-      int lanes = op->dtype.lanes();
+      int lanes = op_ty.lanes();
       std::vector<std::string> vec_ids;
       vec_ids.reserve(op->args.size());
-      for (const PrimExpr &arg : op->args) {
-        ICHECK_EQ(arg.dtype().lanes(), lanes)
+      for (const Expr &raw_arg : op->args) {
+        PrimExpr arg = raw_arg.as_or_throw<PrimExpr>();
+        ICHECK_EQ(arg.ty().lanes(), lanes)
             << "tl." << (is_fma ? "fma" : "fmul")
             << " expects vectorized arguments to share the call lanes";
-        vec_ids.push_back(SSAGetID(PrintExpr_(arg), arg.dtype()));
+        vec_ids.push_back(SSAGetID(PrintExpr_(arg), arg->ty));
       }
       std::string sret = name_supply_->FreshName(is_fma ? "_fma" : "_fmul");
       PrintIndent();
       stream << sret << " = tl.make_rmem_tensor((" << lanes << ",), ";
-      PrintType(op->dtype.element_of(), stream);
+      PrintType(tl::ElementOf(op_ty), stream);
       stream << ")\n";
       for (int i = 0; i < lanes; ++i) {
         std::ostringstream value;
@@ -2287,10 +2445,11 @@ void CodeGenTileLangCuTeDSL::VisitExpr_(const CallNode *op,
           if (j != 0) {
             value << ", ";
           }
-          PrintVecElemLoad_(vec_ids[j], op->args[j].dtype(), i, value);
+          PrintVecElemLoad_(
+              vec_ids[j], op->args[j].as_or_throw<PrimExpr>().ty(), i, value);
         }
         value << ", rounding=\"rn\")";
-        PrintVecElemStore_(sret, op->dtype, i, value.str());
+        PrintVecElemStore_(sret, op_ty, i, value.str());
       }
       os << sret << ".load()";
     }
@@ -2338,13 +2497,12 @@ void CodeGenTileLangCuTeDSL::VisitExpr_(const CallNode *op,
   } else if (op->op.same_as(tl::abs2())) {
     ICHECK_EQ(op->args.size(), 1U);
     os << "tl.abs2(" << PrintExpr_(op->args[0]) << ")";
-  } else if (op->op.same_as(builtin::address_of())) {
-    const BufferLoadNode *load = op->args[0].as<BufferLoadNode>();
+  } else if (op->op.same_as(tirx::address_of_op())) {
+    const auto *load = op->args[0].as<TensorLoadObj>();
     ICHECK(op->args.size() == 1 && load);
-    os << GetBufferPtr_(
-        load->buffer.get(),
-        LinearizeBufferIndices_(load->buffer.get(), load->indices));
-  } else if (op->op.same_as(builtin::handle_add_byte_offset())) {
+    TensorVar buf = load->source.as_or_throw<TensorVar>();
+    os << GetBufferPtr_(buf, LinearizeBufferIndices_(buf, load->indices));
+  } else if (op->op.same_as(tirx::handle_add_byte_offset_op())) {
     ICHECK_EQ(op->args.size(), 2U);
     os << "tl.handle_add_byte_offset(" << PrintExpr_(op->args[0]) << ", "
        << PrintExpr_(op->args[1]) << ")";
@@ -2370,7 +2528,7 @@ void CodeGenTileLangCuTeDSL::VisitExpr_(const CallNode *op,
     const std::string dst = PrintExpr_(op->args[0]);
     const std::string src = PrintExpr_(op->args[1]);
     std::string call = "tl.AtomicAddx2Ret(" + dst + ", " + src + ")";
-    PrintVecHelperResult_(op->dtype, call, os);
+    PrintVecHelperResult_(op->ty.as_or_throw<PrimType>(), call, os);
   } else if (op->op.same_as(tl::atomic_addx4_elem_op())) {
     // atomic_addx4_elem_op(dst_ptr, src_ptr[, memory_order]) -> may return prev
     // value
@@ -2382,7 +2540,7 @@ void CodeGenTileLangCuTeDSL::VisitExpr_(const CallNode *op,
     const std::string dst = PrintExpr_(op->args[0]);
     const std::string src = PrintExpr_(op->args[1]);
     std::string call = "tl.AtomicAddx4Ret(" + dst + ", " + src + ")";
-    PrintVecHelperResult_(op->dtype, call, os);
+    PrintVecHelperResult_(op->ty.as_or_throw<PrimType>(), call, os);
   } else if (op->op.same_as(tl::atomic_load_elem_op())) {
     // atomic_load_elem_op(src_ptr, memory_order) -> returns loaded value
     os << "tl.AtomicLoad(" << PrintExpr_(op->args[0]) << ", "
@@ -2427,39 +2585,18 @@ void CodeGenTileLangCuTeDSL::VisitExpr_(const CallNode *op,
     // prev value
     os << "tl.AtomicMinRet(" << PrintExpr_(op->args[0]) << ", "
        << PrintExpr_(op->args[1]) << ")";
-  } else if (op->op.same_as(builtin::shift_right())) {
-    // CuTeDSL type promotion fix: Int8 >> 4 returns Int32 in CuTeDSL,
-    // but TIR expects result type to match operand type. Wrap in explicit
-    // type conversion to match CUDA behavior.
-    ICHECK_EQ(op->args.size(), 2U);
-    DataType result_dtype = op->dtype;
-    if (result_dtype.is_scalar()) {
-      PrintType(result_dtype, os);
-      os << "((" << PrintExpr_(op->args[0]) << " >> " << PrintExpr_(op->args[1])
-         << "))";
-    } else {
-      // CuTeDSL tensor shifts promote differently per element, so unpack the
-      // vector into per-lane shifts and store the narrowed result.
-      PrintVecBinaryOp_(">>", result_dtype, op->args[0], op->args[1], os);
-    }
-  } else if (op->op.same_as(builtin::shift_left())) {
-    // Same fix for shift_left
-    ICHECK_EQ(op->args.size(), 2U);
-    DataType result_dtype = op->dtype;
-    if (result_dtype.is_scalar()) {
-      PrintType(result_dtype, os);
-      os << "((" << PrintExpr_(op->args[0]) << " << " << PrintExpr_(op->args[1])
-         << "))";
-    } else {
-      // CuTeDSL tensor shifts promote differently per element, so unpack the
-      // vector into per-lane shifts and store the narrowed result.
-      PrintVecBinaryOp_("<<", result_dtype, op->args[0], op->args[1], os);
-    }
-  } else if (op->op.same_as(builtin::tvm_fill_fragment()) ||
-             op->op.same_as(builtin::tvm_load_matrix_sync()) ||
-             op->op.same_as(builtin::tvm_store_matrix_sync()) ||
-             op->op.same_as(builtin::tvm_mma_sync()) ||
-             op->op.same_as(builtin::tvm_bmma_sync())) {
+  } else if (const auto *op_obj = op->op.as<OpObj>();
+             op_obj != nullptr &&
+             (op_obj->name == "tir.tvm_fill_fragment" ||
+              op_obj->name == "tirx.tvm_fill_fragment" ||
+              op_obj->name == "tir.tvm_load_matrix_sync" ||
+              op_obj->name == "tirx.tvm_load_matrix_sync" ||
+              op_obj->name == "tir.tvm_store_matrix_sync" ||
+              op_obj->name == "tirx.tvm_store_matrix_sync" ||
+              op_obj->name == "tir.tvm_mma_sync" ||
+              op_obj->name == "tirx.tvm_mma_sync" ||
+              op_obj->name == "tir.tvm_bmma_sync" ||
+              op_obj->name == "tirx.tvm_bmma_sync")) {
     // These lower to the nvcuda::wmma API, which has no CuTeDSL equivalent.
     LOG(FATAL) << "The CuTeDSL backend does not implement the nvcuda::wmma "
                   "fragment API ("
@@ -2467,35 +2604,34 @@ void CodeGenTileLangCuTeDSL::VisitExpr_(const CallNode *op,
                << "). Use a wgmma (sm_90) or tcgen05 (sm_100) gemm instead, "
                   "or compile this kernel for the cuda backend.";
   } else {
-    CodeGenTileLangPY::VisitExpr_(op, os);
+    CodeGenTileLangPY::Dispatch_(op, os);
   }
 }
 
-void CodeGenTileLangCuTeDSL::VisitExpr_(const SelectNode *op,
-                                        std::ostream &os) { // NOLINT(*)
+void CodeGenTileLangCuTeDSL::Dispatch_(const prim::SelectObj *op,
+                                       std::ostream &os) {  // NOLINT(*)
   // Emit Python ternary: (true_val if cond else false_val).
   // This yields ArithValue which is fine in expression contexts (range(),
-  // etc.). When used as a BufferStore value that requires TensorSSA, the store
+  // etc.). When used as a TensorStore value that requires TensorSSA, the store
   // handler will wrap it with tl.where() at statement level.
   std::string cond = PrintExpr_(op->condition);
   std::string t = PrintExpr_(op->true_value);
   std::string f = PrintExpr_(op->false_value);
-  DataType result_dtype = op->dtype;
-  auto cast_branch = [&](std::string value, DataType branch_dtype) {
-    if (result_dtype.is_uint() && result_dtype.bits() == 8 &&
-        result_dtype.is_scalar()) {
+  PrimType result_dtype = op->ty.as_or_throw<PrimType>();
+  auto cast_branch = [&](std::string value, const PrimType &branch_dtype) {
+    if (IsUInt(result_dtype) && result_dtype.bits() == 8 &&
+        result_dtype.IsScalar()) {
       std::ostringstream casted;
       PrintType(result_dtype, casted);
       casted << "(" << value << ")";
       return casted.str();
     }
-    if (!branch_dtype.is_scalar() || !result_dtype.is_scalar()) {
+    if (!branch_dtype.IsScalar() || !result_dtype.IsScalar()) {
       return value;
     }
-    const bool integer_like =
-        (branch_dtype.is_int() || branch_dtype.is_uint()) &&
-        (result_dtype.is_int() || result_dtype.is_uint());
-    const bool float_like = branch_dtype.is_float() && result_dtype.is_float();
+    const bool integer_like = (IsInt(branch_dtype) || IsUInt(branch_dtype)) &&
+                              (IsInt(result_dtype) || IsUInt(result_dtype));
+    const bool float_like = IsFloat(branch_dtype) && IsFloat(result_dtype);
     // A dynamic `if`/ternary joins its branches by type, and CuTeDSL infers the
     // type of a bare buffer subscript or literal less precisely than TIR (a
     // `uint32` load mixed with an unsigned literal joins as `Int32` vs
@@ -2512,13 +2648,13 @@ void CodeGenTileLangCuTeDSL::VisitExpr_(const SelectNode *op,
     casted << "(" << value << ")";
     return casted.str();
   };
-  t = cast_branch(t, op->true_value.dtype());
-  f = cast_branch(f, op->false_value.dtype());
+  t = cast_branch(t, op->true_value.ty());
+  f = cast_branch(f, op->false_value.ty());
   os << "(" << t << " if " << cond << " else " << f << ")";
 }
 
-void CodeGenTileLangCuTeDSL::VisitExpr_(const LetNode *op,
-                                        std::ostream &os) { // NOLINT(*)
+void CodeGenTileLangCuTeDSL::Dispatch_(const prim::LetObj *op,
+                                       std::ostream &os) {  // NOLINT(*)
   std::string value = PrintExpr_(op->value);
   ICHECK(!var_idmap_.count(op->var.get()));
   const bool is_zero_like = IsZeroTensorLike(op->value, &zero_like_vars_);
@@ -2535,58 +2671,61 @@ void CodeGenTileLangCuTeDSL::VisitExpr_(const LetNode *op,
   ICHECK(removed);
 }
 
-void CodeGenTileLangCuTeDSL::VisitExpr_(const RampNode *op,
-                                        std::ostream &os) { // NOLINT(*)
+void CodeGenTileLangCuTeDSL::Dispatch_(const prim::RampObj *op,
+                                       std::ostream &os) {  // NOLINT(*)
   // A ramp is a vector value. The Python codegen prints it as a tuple literal,
   // but CuTeDSL vector values are tensors: a tuple is rejected by tensor
   // operators (e.g. `TensorSSA >> tuple`). Materialize the lanes into a
   // register tensor instead.
-  const int lanes = op->dtype.lanes();
+  PrimType op_ty = op->ty.as_or_throw<PrimType>();
+  const int lanes = op_ty.lanes();
   std::string base = PrintExpr_(op->base);
   if (ContainsBufferLoad(op->base)) {
     // The base is repeated once per lane; bind it once instead of reloading.
-    base = SSAGetID(base, op->base.dtype());
+    base = SSAGetID(base, op->base->ty);
   }
   std::ostringstream stride;
-  PrintType(op->dtype.element_of(), stride);
+  PrintType(tl::ElementOf(op_ty), stride);
   stride << "(" << PrintExpr_(op->stride) << ")";
   std::string sret = name_supply_->FreshName("_ramp");
   PrintIndent();
   stream << sret << " = tl.make_rmem_tensor((" << lanes << ",), ";
-  PrintType(op->dtype.element_of(), stream);
+  PrintType(tl::ElementOf(op_ty), stream);
   stream << ")\n";
   for (int i = 0; i < lanes; ++i) {
     std::ostringstream value;
-    PrintType(op->dtype.element_of(), value);
+    PrintType(tl::ElementOf(op_ty), value);
     value << "((" << base << ") + " << stride.str() << " * " << i << ")";
-    PrintVecElemStore_(sret, op->dtype, i, value.str());
+    PrintVecElemStore_(sret, op_ty, i, value.str());
   }
   os << sret << ".load()";
 }
 
-void CodeGenTileLangCuTeDSL::VisitExpr_(const ShuffleNode *op,
-                                        std::ostream &os) { // NOLINT(*)
+void CodeGenTileLangCuTeDSL::Dispatch_(const prim::ShuffleObj *op,
+                                       std::ostream &os) {  // NOLINT(*)
+  PrimType op_ty = op->ty.as_or_throw<PrimType>();
   std::vector<std::string> concat_vec;
 
   for (const PrimExpr &vec : op->vectors) {
     std::string vec_value = PrintExpr_(vec);
-    if (vec.dtype().is_scalar()) {
+    if (vec.ty().IsScalar()) {
       concat_vec.push_back(vec_value);
     } else {
-      std::string vec_id = SSAGetID(vec_value, vec.dtype());
-      for (int i = 0; i < vec.dtype().lanes(); ++i) {
+      std::string vec_id = SSAGetID(vec_value, vec->ty);
+      for (int i = 0; i < vec.ty().lanes(); ++i) {
         std::ostringstream elem;
-        PrintVecElemLoad_(vec_id, vec.dtype(), i, elem);
+        PrintVecElemLoad_(vec_id, vec.ty(), i, elem);
         concat_vec.push_back(elem.str());
       }
     }
   }
 
-  if (op->indices.size() == 1) {
-    ICHECK(op->indices[0]->IsInstance<IntImmNode>())
-        << "ShuffleNode indices must be constants at codegen time, got "
+  if (op->indices.size() == 1U) {
+    const auto *idx_imm = op->indices[0].as<IntImmObj>();
+    ICHECK(idx_imm != nullptr)
+        << "ShuffleObj indices must be constants at codegen time, got "
         << op->indices[0];
-    int64_t idx = Downcast<IntImm>(op->indices[0])->value;
+    int64_t idx = tl::IntImmVal(idx_imm);
     ICHECK_GE(idx, 0);
     ICHECK_LT(idx, static_cast<int64_t>(concat_vec.size()));
     os << concat_vec[idx];
@@ -2596,32 +2735,33 @@ void CodeGenTileLangCuTeDSL::VisitExpr_(const ShuffleNode *op,
   std::string sret = name_supply_->FreshName("_shuffle");
   PrintIndent();
   stream << sret << " = tl.make_rmem_tensor((" << op->indices.size() << ",), ";
-  PrintType(op->dtype.element_of(), stream);
+  PrintType(tl::ElementOf(op_ty), stream);
   stream << ")\n";
 
   for (size_t i = 0; i < op->indices.size(); ++i) {
-    ICHECK(op->indices[i]->IsInstance<IntImmNode>())
-        << "ShuffleNode indices must be constants at codegen time, got "
+    const auto *idx_imm = op->indices[i].as<IntImmObj>();
+    ICHECK(idx_imm != nullptr)
+        << "ShuffleObj indices must be constants at codegen time, got "
         << op->indices[i];
-    int64_t idx = Downcast<IntImm>(op->indices[i])->value;
+    int64_t idx = tl::IntImmVal(idx_imm);
     ICHECK_GE(idx, 0);
     ICHECK_LT(idx, static_cast<int64_t>(concat_vec.size()));
-    PrintVecElemStore_(sret, op->dtype, static_cast<int>(i), concat_vec[idx]);
+    PrintVecElemStore_(sret, op_ty, static_cast<int>(i), concat_vec[idx]);
   }
   os << sret << ".load()";
 }
 
-void CodeGenTileLangCuTeDSL::VisitExpr_(const BufferLoadNode *op,
-                                        std::ostream &os) { // NOLINT(*)
+void CodeGenTileLangCuTeDSL::Dispatch_(const TensorLoadObj *op,
+                                       std::ostream &os) {  // NOLINT(*)
   ICHECK_GE(op->indices.size(), 1U)
       << "Buffer load must have at least one index.";
-  ICHECK(!op->predicate.defined())
-      << "Predicated buffer load is not supported.";
 
-  DataType value_dtype = op->dtype;
-  PrimExpr index = LinearizeBufferIndices_(op->buffer.get(), op->indices);
-  Var buffer_var = op->buffer->data;
-  DataType element_dtype = op->buffer->dtype;
+  PrimType value_dtype = op->ty.as_or_throw<PrimType>();
+  TensorVar buffer = op->source.as_or_throw<TensorVar>();
+  PrimExpr index = LinearizeBufferIndices_(buffer, op->indices);
+  const VarObj *buffer_var = buffer.get();
+  PrimType element_dtype = buffer.dtype();
+  const bool is_fp4_unpacked = IsFloat4E2M1UnpackedVar_(buffer_var);
 
   const int value_lanes = value_dtype.lanes();
 
@@ -2633,20 +2773,17 @@ void CodeGenTileLangCuTeDSL::VisitExpr_(const BufferLoadNode *op,
 
   if (is_narrow_unaligned) {
     int aligned_lanes = 32 / value_dtype.bits();
-    std::string vid = GetVarID(buffer_var.get());
-    std::string scope;
-    if (alloc_storage_scope_.count(buffer_var.get())) {
-      scope = alloc_storage_scope_.at(buffer_var.get());
-    }
+    std::string vid = GetVarID(buffer_var);
+    std::string scope = GetTensorScopeName(buffer_var, alloc_storage_scope_);
 
     // Compute scalar base offset
-    PrimExpr scalar_base;
+    PrimExpr scalar_base = IntImm::Int32(0);
     if (value_lanes == element_dtype.lanes()) {
       scalar_base = index * value_lanes;
     } else {
       // Contiguous vectorized load: extract base from ramp index
-      arith::PVar<PrimExpr> ramp_base;
-      ICHECK(arith::ramp(ramp_base, 1, value_lanes / element_dtype.lanes())
+      tvm::PVar<PrimExpr> ramp_base;
+      ICHECK(tvm::ramp(ramp_base, 1, value_lanes / element_dtype.lanes())
                  .Match(index))
           << "Non-contiguous narrow-precision load not supported";
       scalar_base = ramp_base.Eval() * element_dtype.lanes();
@@ -2670,14 +2807,13 @@ void CodeGenTileLangCuTeDSL::VisitExpr_(const BufferLoadNode *op,
       if (scope == "local" || scope == "shared" || scope == "shared.dyn") {
         ptr_str = vid + ".iterator";
       } else {
-        bool is_handle_match =
-            HandleTypeMatch_(buffer_var.get(), element_dtype);
+        bool is_handle_match = HandleTypeMatch_(buffer_var, element_dtype);
         if (is_handle_match) {
           ptr_str = vid + ".iterator";
         } else {
           std::ostringstream ptr_os;
           ptr_os << "tl.recast_ptr(" << vid << ".iterator, dtype=";
-          PrintType(value_dtype.element_of(), ptr_os);
+          PrintType(tl::ElementOf(value_dtype), ptr_os);
           ptr_os << ")";
           ptr_str = ptr_os.str();
         }
@@ -2689,7 +2825,7 @@ void CodeGenTileLangCuTeDSL::VisitExpr_(const BufferLoadNode *op,
       PrintIndent();
       stream << aligned_rmem << " = tl.make_rmem_tensor((" << aligned_lanes
              << ",), ";
-      PrintType(value_dtype.element_of(), stream);
+      PrintType(tl::ElementOf(value_dtype), stream);
       stream << ")\n";
       PrintIndent();
       stream << dst_bytes << " = cute.recast_tensor(" << aligned_rmem
@@ -2724,51 +2860,48 @@ void CodeGenTileLangCuTeDSL::VisitExpr_(const BufferLoadNode *op,
       // 32-bit alignment requirement for narrow types (FP8 etc.).
       PrintIndent();
       stream << aligned_rmem << " = tl.make_rmem_tensor((" << aligned_lanes
-             << ",), ";
-      PrintType(value_dtype.element_of(), stream);
-      stream << ")\n";
+             << ",), "
+             << DTypeToString(tl::ElementOf(value_dtype), is_fp4_unpacked)
+             << ")\n";
       PrintIndent();
       stream << aligned_rmem << ".store(tl.make_tensor_at_offset(" << vid
              << ".iterator, " << PrintExpr_(scalar_base) << ", ("
              << aligned_lanes << ",)"
-             << UnsignedViewDType(value_dtype.element_of()) << ").load())\n";
+             << UnsignedViewDType(tl::ElementOf(value_dtype), is_fp4_unpacked)
+             << ").load())\n";
     } else {
       // For shared/global memory: load exactly value_lanes elements with
       // no alignment assumption (div_by=1).  This avoids:
       //  - MisalignedAddress from div_by=aligned_lanes on non-aligned offsets
       //  - OOB from loading aligned_lanes elements near the buffer boundary
-      bool is_handle_match = HandleTypeMatch_(buffer_var.get(), element_dtype);
+      bool is_handle_match = HandleTypeMatch_(buffer_var, element_dtype);
       std::string ptr_str;
       if (is_handle_match) {
         ptr_str = vid + ".iterator";
       } else {
-        std::ostringstream ptr_os;
-        ptr_os << "tl.recast_ptr(" << vid << ".iterator, dtype=";
-        PrintType(value_dtype.element_of(), ptr_os);
-        ptr_os << ")";
-        ptr_str = ptr_os.str();
+        ptr_str = "tl.recast_ptr(" + vid + ".iterator, dtype=" +
+                  DTypeToString(tl::ElementOf(value_dtype), is_fp4_unpacked) +
+                  ")";
       }
       PrintIndent();
       stream << aligned_rmem << " = tl.make_rmem_tensor((" << value_lanes
-             << ",), ";
-      PrintType(value_dtype.element_of(), stream);
-      stream << ")\n";
+             << ",), "
+             << DTypeToString(tl::ElementOf(value_dtype), is_fp4_unpacked)
+             << ")\n";
       PrintIndent();
       stream << aligned_rmem << ".store(tl.make_tensor_at_offset(" << ptr_str
              << ", " << PrintExpr_(scalar_base) << ", (" << value_lanes << ",)"
-             << UnsignedViewDType(value_dtype.element_of()) << ").load())\n";
+             << UnsignedViewDType(tl::ElementOf(value_dtype), is_fp4_unpacked)
+             << ").load())\n";
     }
 
     // Return the rmem tensor (not .load()) so downstream code uses
     // rmem element access instead of MLIR vector extractelement.
     os << aligned_rmem;
   } else if (value_lanes == element_dtype.lanes()) {
-    std::string ref = GetBufferRef_(value_dtype, op->buffer.get(), index);
+    std::string ref = GetBufferRef_(value_dtype, buffer_var, index);
     // Check if this is a barrier buffer - barrier pointers don't need .load()
-    std::string scope;
-    if (alloc_storage_scope_.count(buffer_var.get())) {
-      scope = alloc_storage_scope_.at(buffer_var.get());
-    }
+    std::string scope = GetTensorScopeName(buffer_var, alloc_storage_scope_);
     if (ref.back() == ')' && scope != "shared.barrier" &&
         scope != "shared.cluster_barrier") {
       ref += ".load()";
@@ -2778,58 +2911,53 @@ void CodeGenTileLangCuTeDSL::VisitExpr_(const BufferLoadNode *op,
     ICHECK_GE(value_lanes, element_dtype.lanes())
         << "Unsupported load/store: value lanes < buffer element lanes";
     bool is_contiguous = false;
-    arith::PVar<PrimExpr> base;
-    if (arith::ramp(base, 1, value_lanes / element_dtype.lanes())
-            .Match(index)) {
+    tvm::PVar<PrimExpr> base;
+    if (tvm::ramp(base, 1, value_lanes / element_dtype.lanes()).Match(index)) {
       is_contiguous = true;
     }
 
     if (is_contiguous) {
-      std::string ref =
-          GetBufferRef_(value_dtype, op->buffer.get(), base.Eval());
+      std::string ref = GetBufferRef_(value_dtype, buffer_var, base.Eval());
       if (ref.back() == ')') {
         ref += ".load()";
       }
       os << ref;
     } else {
-      ICHECK(element_dtype.is_scalar())
+      ICHECK(element_dtype.IsScalar())
           << "buffer element type for non-contiguous load must be scalar "
              "currently";
 
       std::string sret = name_supply_->FreshName("_");
       PrintIndent();
-      stream << sret << " = tl.make_rmem_tensor((" << value_lanes << ",), ";
-      PrintType(element_dtype, stream);
-      stream << ")\n";
+      stream << sret << " = tl.make_rmem_tensor((" << value_lanes << ",), "
+             << DTypeToString(element_dtype, is_fp4_unpacked) << ")\n";
 
-      std::string vid = GetVarID(buffer_var.get());
-      const RampNode *ramp = index.as<RampNode>();
+      const auto *ramp = index.as<prim::RampObj>();
       ICHECK(ramp)
           << "Expected Ramp index for vectorized non-contiguous access";
+      sym::Analyzer analyzer;
       for (int i = 0; i < value_lanes; ++i) {
-        auto idx_expr =
-            arith::Analyzer().Simplify(ramp->base + ramp->stride * i);
+        PrimExpr idx_expr = analyzer->Simplify(ramp->base + ramp->stride * i);
 
         PrintIndent();
         stream << sret << "[" << i << "] = "
-               << GetBufferRef_(element_dtype, op->buffer.get(), idx_expr)
-               << "\n";
+               << GetBufferRef_(element_dtype, buffer_var, idx_expr) << "\n";
       }
       os << sret << ".load()";
     }
   }
 }
 
-void CodeGenTileLangCuTeDSL::VisitStmt_(const BufferStoreNode *op) {
+void CodeGenTileLangCuTeDSL::Dispatch_(const TensorStoreObj *op) {
   ICHECK_GE(op->indices.size(), 1U)
       << "Buffer store must have at least one index.";
-  ICHECK(!op->predicate.defined())
-      << "Predicated buffer store is not supported.";
 
-  DataType value_dtype = op->value.dtype();
-  DataType element_dtype = op->buffer->dtype;
-  PrimExpr index_expr = LinearizeBufferIndices_(op->buffer.get(), op->indices);
-  Var buffer_var = op->buffer->data;
+  PrimType value_dtype = op->value.ty();
+  TensorVar buffer = op->dest.as_or_throw<TensorVar>();
+  PrimType element_dtype = buffer.dtype();
+  PrimExpr index_expr = LinearizeBufferIndices_(buffer, op->indices);
+  const VarObj *buffer_var = buffer.get();
+  const bool is_fp4_unpacked = IsFloat4E2M1UnpackedVar_(buffer_var);
 
   // Pre-compute Select/if_then_else as tl.where() at statement level.
   // Python ternary (ArithValue) is rejected by CuTeDSL .store(); tl.where()
@@ -2837,30 +2965,41 @@ void CodeGenTileLangCuTeDSL::VisitStmt_(const BufferStoreNode *op) {
   // etc.). Also handles Cast(Select/if_then_else) — the cast is applied via
   // .to() on the tl.where result.
   bool value_is_conditional = false;
-  PrimExpr cond_expr, true_expr, false_expr;
-  DataType cast_to_dtype; // non-void if a Cast wraps the conditional
+  PrimExpr cond_expr = IntImm::Int32(0);
+  PrimExpr true_expr = IntImm::Int32(0);
+  PrimExpr false_expr = IntImm::Int32(0);
+  ffi::Optional<PrimType> cast_to_dtype;
   // Helper to detect Select/if_then_else in a PrimExpr.
   auto detect_conditional = [&](const PrimExpr &expr) {
-    if (auto sel = expr.as<SelectNode>()) {
+    if (auto sel = expr.as<prim::SelectObj>()) {
       value_is_conditional = true;
       cond_expr = sel->condition;
       true_expr = sel->true_value;
       false_expr = sel->false_value;
-    } else if (auto call = expr.as<CallNode>();
-               call && call->op.same_as(tirx::builtin::if_then_else())) {
+    } else if (auto call = expr.as<CallObj>();
+               call && call->op.same_as(prim::if_then_else_op())) {
       value_is_conditional = true;
-      cond_expr = call->args[0];
-      true_expr = call->args[1];
-      false_expr = call->args[2];
+      cond_expr = call->args[0].as_or_throw<PrimExpr>();
+      true_expr = call->args[1].as_or_throw<PrimExpr>();
+      false_expr = call->args[2].as_or_throw<PrimExpr>();
     }
   };
   detect_conditional(op->value);
   if (!value_is_conditional) {
-    // Check for Cast(Select/if_then_else)
-    if (auto cast_node = op->value.as<CastNode>()) {
+    // Check for Cast(Select/if_then_else) or tl.cast(Select/if_then_else)
+    if (auto cast_node = op->value.as<prim::CastObj>()) {
       detect_conditional(cast_node->value);
       if (value_is_conditional) {
-        cast_to_dtype = cast_node->dtype;
+        cast_to_dtype = cast_node->ty.as_or_throw<PrimType>();
+      }
+    } else if (auto cast_call = op->value.as<CallObj>();
+               cast_call && cast_call->op.same_as(tl::tl_cast_op()) &&
+               !cast_call->args.empty()) {
+      if (auto arg = cast_call->args[0].as<PrimExpr>()) {
+        detect_conditional(arg.value());
+        if (value_is_conditional) {
+          cast_to_dtype = cast_call->ty.as_or_throw<PrimType>();
+        }
       }
     }
   }
@@ -2868,26 +3007,24 @@ void CodeGenTileLangCuTeDSL::VisitStmt_(const BufferStoreNode *op) {
   std::string value_str;
   if (value_is_conditional) {
     int lanes = value_dtype.lanes();
-    if (lanes == 0)
-      lanes = 1;
-    DataType conditional_dtype =
-        cast_to_dtype.bits() > 0 ? cast_to_dtype : value_dtype;
+    if (lanes == 0) lanes = 1;
+    PrimType conditional_dtype =
+        cast_to_dtype.has_value() ? cast_to_dtype.value() : value_dtype;
     int conditional_lanes = conditional_dtype.lanes();
-    if (conditional_lanes == 0)
-      conditional_lanes = 1;
+    if (conditional_lanes == 0) conditional_lanes = 1;
     const bool true_is_zero_ast = IsZeroTensorLike(true_expr, &zero_like_vars_);
     const bool false_is_zero_ast =
         IsZeroTensorLike(false_expr, &zero_like_vars_);
     const bool true_has_buffer_load = ContainsBufferLoad(true_expr);
     const bool false_has_buffer_load = ContainsBufferLoad(false_expr);
     const bool is_subbyte_vector_conditional =
-        conditional_dtype.element_of().bits() < 8 &&
+        tl::ElementOf(conditional_dtype).bits() < 8 &&
         conditional_dtype.lanes() > 1;
     if ((true_is_zero_ast && false_has_buffer_load) ||
         (false_is_zero_ast && true_has_buffer_load)) {
       const bool data_is_true_branch = false_is_zero_ast;
       PrimExpr data_expr = data_is_true_branch ? true_expr : false_expr;
-      DataType elem_dtype = conditional_dtype.element_of();
+      PrimType elem_dtype = tl::ElementOf(conditional_dtype);
 
       std::string result_tensor = name_supply_->FreshName("_if_tensor");
       PrintIndent();
@@ -2911,7 +3048,7 @@ void CodeGenTileLangCuTeDSL::VisitStmt_(const BufferStoreNode *op) {
         for (int i = 0; i < conditional_lanes; ++i) {
           PrintIndent();
           stream << result_tensor << "[" << i << "] = ";
-          if (elem_dtype.is_bool()) {
+          if (IsBool(elem_dtype)) {
             stream << "False\n";
           } else {
             stream << DTypeToString(elem_dtype) << "(0)\n";
@@ -2927,11 +3064,11 @@ void CodeGenTileLangCuTeDSL::VisitStmt_(const BufferStoreNode *op) {
         stream << "if not (" << cond << "):\n";
       }
       int scope = BeginScope();
-      DataType data_dtype = data_expr.dtype();
+      PrimType data_dtype = data_expr.ty();
       std::string data;
-      if (cast_to_dtype.bits() > 0 && data_dtype != conditional_dtype) {
-        if (conditional_dtype.is_scalar()) {
-          data = PrintExpr_(tirx::Cast(conditional_dtype, data_expr));
+      if (cast_to_dtype.has_value() && data_dtype != conditional_dtype) {
+        if (conditional_dtype.IsScalar()) {
+          data = PrintExpr_(prim::Cast(conditional_dtype, data_expr));
         } else {
           data = PrintExpr_(data_expr);
           data = "tl.as_tensor_ssa(" + data + ").to(" +
@@ -2990,7 +3127,7 @@ void CodeGenTileLangCuTeDSL::VisitStmt_(const BufferStoreNode *op) {
       ICHECK(true_is_zero || false_is_zero)
           << "Sub-byte conditional vectors currently require one zero branch";
       std::string data = true_is_zero ? false_data : true_data;
-      const DataType elem_dtype = conditional_dtype.element_of();
+      const PrimType elem_dtype = tl::ElementOf(conditional_dtype);
       const int packed_bits = conditional_dtype.lanes() * elem_dtype.bits();
       ICHECK_EQ(packed_bits % 8, 0)
           << "Sub-byte conditional vectors must cover whole bytes";
@@ -3029,15 +3166,13 @@ void CodeGenTileLangCuTeDSL::VisitStmt_(const BufferStoreNode *op) {
     } else {
       // Helper: wrap a sub-expression as TensorSSA via make_rmem_tensor.
       auto as_tsa = [this](const PrimExpr &e, int n,
-                           DataType elem_dt) -> std::string {
+                           const PrimType &elem_dt) -> std::string {
         std::string s = PrintExpr_(e);
-        if (n == 0)
-          n = 1;
-        if (EndsWithLoad(s))
-          return s;
+        if (n == 0) n = 1;
+        if (EndsWithLoad(s)) return s;
         std::string var = name_supply_->FreshName("_tsa");
         PrintIndent();
-        if (elem_dt.is_bool()) {
+        if (IsBool(elem_dt)) {
           stream << var << " = tl.make_rmem_tensor((" << n
                  << ",), cutlass.Boolean)\n";
         } else {
@@ -3074,16 +3209,17 @@ void CodeGenTileLangCuTeDSL::VisitStmt_(const BufferStoreNode *op) {
         }
         return var + ".load()";
       };
-      DataType true_ty = true_expr.dtype().element_of();
-      DataType false_ty = false_expr.dtype().element_of();
-      std::string cond_tsa = as_tsa(cond_expr, 1, DataType::Bool());
+      PrimType true_ty = tl::ElementOf(true_expr.ty());
+      PrimType false_ty = tl::ElementOf(false_expr.ty());
+      std::string cond_tsa = as_tsa(cond_expr, 1, PrimType::Bool());
       std::string then_tsa = as_tsa(true_expr, lanes, true_ty);
       std::string else_tsa = as_tsa(false_expr, lanes, false_ty);
       if (true_ty != false_ty) {
-        DataType common =
+        PrimType common =
             (true_ty.bits() >= false_ty.bits()) ? true_ty : false_ty;
-        if (common.bits() < 32 && true_ty.is_float() && false_ty.is_float())
-          common = DataType::Float(32);
+        if (common.bits() < 32 && IsFloat(true_ty) && IsFloat(false_ty)) {
+          common = PrimType::Float(32);
+        }
         std::string common_str = DTypeToString(common);
         then_tsa += ".to(" + common_str + ")";
         else_tsa += ".to(" + common_str + ")";
@@ -3094,22 +3230,22 @@ void CodeGenTileLangCuTeDSL::VisitStmt_(const BufferStoreNode *op) {
              << else_tsa << ")\n";
       // If the conditional was wrapped in a Cast, apply .to() on the result.
       // tl.where() returns TensorSSA, and .to() on TensorSSA returns TensorSSA.
-      if (cast_to_dtype.bits() > 0) {
+      if (cast_to_dtype.has_value()) {
         std::string cast_result = name_supply_->FreshName("_wcast");
         PrintIndent();
         stream << cast_result << " = " << result << ".to("
-               << DTypeToString(cast_to_dtype.element_of()) << ")\n";
+               << DTypeToString(tl::ElementOf(cast_to_dtype.value())) << ")\n";
         value_str = cast_result;
       } else {
         value_str = result;
       }
-      if (conditional_dtype.element_of().bits() < 8 &&
+      if (tl::ElementOf(conditional_dtype).bits() < 8 &&
           conditional_dtype.lanes() > 1) {
         std::string tensor_result = name_supply_->FreshName("_where_tensor");
         PrintIndent();
         stream << tensor_result << " = tl.make_rmem_tensor(("
                << conditional_dtype.lanes() << ",), "
-               << DTypeToString(conditional_dtype.element_of()) << ")\n";
+               << DTypeToString(tl::ElementOf(conditional_dtype)) << ")\n";
         PrintIndent();
         stream << tensor_result << ".store(" << value_str << ")\n";
         value_str = tensor_result;
@@ -3124,14 +3260,14 @@ void CodeGenTileLangCuTeDSL::VisitStmt_(const BufferStoreNode *op) {
   // buffer element width, wrap with an explicit cast so that CuTeDSL's
   // Integer constructor emits arith.trunci (or the appropriate float
   // truncation).  This mirrors C/CUDA's implicit narrowing conversions.
-  DataType value_elem = value_dtype.element_of();
-  DataType buf_elem = element_dtype.element_of();
+  PrimType value_elem = tl::ElementOf(value_dtype);
+  PrimType buf_elem = tl::ElementOf(element_dtype);
   if (value_elem.bits() > buf_elem.bits() && value_elem.lanes() == 1 &&
       buf_elem.lanes() == 1 &&
-      (value_elem.is_int() || value_elem.is_uint()) ==
-          (buf_elem.is_int() || buf_elem.is_uint())) {
+      (IsInt(value_elem) || IsUInt(value_elem)) ==
+          (IsInt(buf_elem) || IsUInt(buf_elem))) {
     value_str = CastFromTo_(value_str, value_elem, buf_elem);
-    value_dtype = buf_elem.with_lanes(value_dtype.lanes());
+    value_dtype = tl::WithLanes(buf_elem, value_dtype.lanes());
   }
 
   int value_lanes = value_dtype.lanes();
@@ -3143,29 +3279,25 @@ void CodeGenTileLangCuTeDSL::VisitStmt_(const BufferStoreNode *op) {
                              (value_dtype.bits() * value_lanes) % 32 != 0;
 
   if (is_narrow_unaligned) {
-    int aligned_lanes = 32 / value_dtype.bits(); // e.g. 4 for FP8
-    // value_str may be an rmem tensor name (from Cast/BufferLoad narrow path)
+    // value_str may be an rmem tensor name (from Cast/TensorLoad narrow path)
     // or a .load() expression. SSAGetID will alias it if already a name.
     value_str = SSAGetID(value_str, value_dtype);
 
     // Determine store target scope
-    std::string vid = GetVarID(buffer_var.get());
-    std::string scope;
-    if (alloc_storage_scope_.count(buffer_var.get())) {
-      scope = alloc_storage_scope_.at(buffer_var.get());
-    }
+    std::string vid = GetVarID(buffer_var);
+    std::string scope = GetTensorScopeName(buffer_var, alloc_storage_scope_);
 
     if (scope == "local") {
       // For local rmem: use element-by-element assignment when the scalar
       // element can be dereferenced.  Sub-byte types such as FP4 cannot be
       // scalar-dereferenced by CuTeDSL, so move their packed byte storage
       // through a Uint8 recast instead.
-      PrimExpr scalar_base;
+      PrimExpr scalar_base = IntImm::Int32(0);
       if (value_lanes == element_dtype.lanes()) {
         scalar_base = index_expr * value_lanes;
       } else {
-        arith::PVar<PrimExpr> ramp_base;
-        ICHECK(arith::ramp(ramp_base, 1, value_lanes / element_dtype.lanes())
+        tvm::PVar<PrimExpr> ramp_base;
+        ICHECK(tvm::ramp(ramp_base, 1, value_lanes / element_dtype.lanes())
                    .Match(index_expr))
             << "Non-contiguous narrow-precision store not supported";
         scalar_base = ramp_base.Eval() * element_dtype.lanes();
@@ -3204,27 +3336,25 @@ void CodeGenTileLangCuTeDSL::VisitStmt_(const BufferStoreNode *op) {
     } else {
       // For global/shared: use scalar element stores (works at any alignment).
       // CuTeDSL supports scalar FP8 stores via rmem_tensor -> global_tensor[i].
-      PrimExpr scalar_base;
+      PrimExpr scalar_base = IntImm::Int32(0);
       if (value_lanes == element_dtype.lanes()) {
         scalar_base = index_expr * value_lanes;
       } else {
-        arith::PVar<PrimExpr> ramp_base;
-        ICHECK(arith::ramp(ramp_base, 1, value_lanes / element_dtype.lanes())
+        tvm::PVar<PrimExpr> ramp_base;
+        ICHECK(tvm::ramp(ramp_base, 1, value_lanes / element_dtype.lanes())
                    .Match(index_expr))
             << "Non-contiguous narrow-precision store not supported";
         scalar_base = ramp_base.Eval() * element_dtype.lanes();
       }
 
-      bool is_handle_match = HandleTypeMatch_(buffer_var.get(), element_dtype);
+      bool is_handle_match = HandleTypeMatch_(buffer_var, element_dtype);
       std::string ptr_str;
       if (is_handle_match) {
         ptr_str = vid + ".iterator";
       } else {
-        std::ostringstream ptr_os;
-        ptr_os << "tl.recast_ptr(" << vid << ".iterator, dtype=";
-        PrintType(value_dtype.element_of(), ptr_os);
-        ptr_os << ")";
-        ptr_str = ptr_os.str();
+        ptr_str = "tl.recast_ptr(" + vid + ".iterator, dtype=" +
+                  DTypeToString(tl::ElementOf(value_dtype), is_fp4_unpacked) +
+                  ")";
       }
 
       // Create a tensor view and store each element individually.  For
@@ -3245,7 +3375,6 @@ void CodeGenTileLangCuTeDSL::VisitStmt_(const BufferStoreNode *op) {
         ICHECK_EQ(packed_bits % 8, 0)
             << "Sub-byte vector stores must cover whole bytes";
         const int packed_bytes = packed_bits / 8;
-        const int byte_lanes = 8 / value_dtype.bits();
         std::string src_bytes = name_supply_->FreshName("_pstore_src");
         std::string dst_bytes = name_supply_->FreshName("_pstore_dst");
         PrintIndent();
@@ -3268,7 +3397,7 @@ void CodeGenTileLangCuTeDSL::VisitStmt_(const BufferStoreNode *op) {
       }
     }
   } else if (value_lanes == element_dtype.lanes()) {
-    std::string ref = GetBufferRef_(value_dtype, op->buffer.get(), index_expr);
+    std::string ref = GetBufferRef_(value_dtype, buffer_var, index_expr);
 
     if (ref.back() != ')') {
       PrintIndent();
@@ -3286,13 +3415,11 @@ void CodeGenTileLangCuTeDSL::VisitStmt_(const BufferStoreNode *op) {
       // make_filled_tensor.
       std::string store_rhs = value_str;
       if (!value_is_conditional && value_lanes > 1 &&
-          !op->value.as<BufferLoadNode>() &&
-          (store_rhs.size() < 7 ||
-           store_rhs.compare(store_rhs.size() - 7, 7, ".load()") != 0)) {
+          !op->value.as<TensorLoadObj>() && !EndsWithLoad(store_rhs)) {
         std::string store_tensor = name_supply_->FreshName("_store_tensor");
         PrintIndent();
         stream << store_tensor << " = tl.make_rmem_tensor((" << value_lanes
-               << ",), " << DTypeToString(value_dtype.element_of()) << ")\n";
+               << ",), " << DTypeToString(tl::ElementOf(value_dtype)) << ")\n";
         for (int i = 0; i < value_lanes; ++i) {
           PrintIndent();
           stream << store_tensor << "[" << i << "] = ";
@@ -3301,9 +3428,8 @@ void CodeGenTileLangCuTeDSL::VisitStmt_(const BufferStoreNode *op) {
         }
         store_rhs = store_tensor + ".load()";
       } else if (!value_is_conditional && value_lanes == 1 &&
-                 !op->value.as<BufferLoadNode>()) {
-        if (store_rhs.size() < 7 ||
-            store_rhs.compare(store_rhs.size() - 7, 7, ".load()") != 0) {
+                 !op->value.as<TensorLoadObj>()) {
+        if (!EndsWithLoad(store_rhs)) {
           store_rhs = "tl.make_filled_tensor((1,), " + store_rhs + ").load()";
         }
       }
@@ -3313,30 +3439,29 @@ void CodeGenTileLangCuTeDSL::VisitStmt_(const BufferStoreNode *op) {
     }
   } else {
     bool is_contiguous = false;
-    arith::PVar<PrimExpr> base;
-    if (arith::ramp(base, 1, value_lanes / element_dtype.lanes())
+    tvm::PVar<PrimExpr> base;
+    if (tvm::ramp(base, 1, value_lanes / element_dtype.lanes())
             .Match(index_expr)) {
       is_contiguous = true;
     }
 
     if (is_contiguous) {
-      PrintVecStore_(op->buffer.get(), value_dtype, base.Eval(), value_str);
+      PrintVecStore_(buffer_var, value_dtype, base.Eval(), value_str);
     } else {
-      ICHECK(element_dtype.is_scalar())
+      ICHECK(element_dtype.IsScalar())
           << "buffer element type for non-contiguous store must be scalar "
              "currently";
 
       // store elements separately
       value_str = SSAGetID(value_str, element_dtype);
+      sym::Analyzer analyzer;
       for (int i = 0; i < value_lanes; ++i) {
-        const RampNode *ramp = index_expr.as<RampNode>();
+        const auto *ramp = index_expr.as<prim::RampObj>();
         ICHECK(ramp);
-        auto idx_expr =
-            arith::Analyzer().Simplify(ramp->base + ramp->stride * i);
+        PrimExpr idx_expr = analyzer->Simplify(ramp->base + ramp->stride * i);
 
         PrintIndent();
-        stream << GetBufferRef_(element_dtype, op->buffer.get(), idx_expr)
-               << " = ";
+        stream << GetBufferRef_(element_dtype, buffer_var, idx_expr) << " = ";
         PrintVecElemLoad_(value_str, value_dtype, i, stream);
         stream << "\n";
       }
@@ -3344,17 +3469,28 @@ void CodeGenTileLangCuTeDSL::VisitStmt_(const BufferStoreNode *op) {
   }
 }
 
-void CodeGenTileLangCuTeDSL::VisitStmt_(const BindNode *op) {
-  if (auto *ptr_type = op->var->type_annotation.as<PointerTypeNode>()) {
-    if (auto *prim_type = ptr_type->element_type.as<PrimTypeNode>()) {
-      if (const CallNode *call = op->value.as<CallNode>();
-          call && call->op.same_as(builtin::reinterpret()) &&
-          call->args.size() == 1U && op->value.dtype().is_handle()) {
-        RegisterHandleType_(op->var.get(), prim_type->dtype);
+void CodeGenTileLangCuTeDSL::Dispatch_(const BindObj *op) {
+  if (const auto *call = op->value.as<CallObj>()) {
+    if (call->op.same_as(tirx::alloc_tensor_op())) {
+      DispatchAllocTensor_(op, call);
+      return;
+    }
+    if (call->op.same_as(tirx::decl_tensor_op())) {
+      DispatchDeclTensor_(op, call);
+      return;
+    }
+  }
+  if (const auto *ptr_type = op->var->ty.as<PtrTypeObj>()) {
+    if (const auto *prim_type = ptr_type->element_type.as<PrimTypeObj>()) {
+      if (const auto *call = op->value.as<CallObj>();
+          call && call->op.same_as(tirx::reinterpret_op()) &&
+          call->args.size() == 1U && op->value->ty.as<PtrTypeObj>()) {
+        PrimType elem_ty = ffi::GetRef<PrimType>(prim_type);
+        RegisterHandleType_(op->var.get(), elem_ty);
         raw_pointer_vars_.insert(op->var.get());
 
         std::string address_space = "tl.cute.AddressSpace.generic";
-        const std::string scope = ptr_type->storage_scope;
+        const std::string scope(ptr_type->scope.name());
         if (scope == "global" || scope.empty()) {
           address_space = "tl.cute.AddressSpace.gmem";
         } else if (scope == "shared" || scope.rfind("shared.", 0) == 0) {
@@ -3365,7 +3501,7 @@ void CodeGenTileLangCuTeDSL::VisitStmt_(const BindNode *op) {
 
         PrintIndent();
         stream << AllocVarID(op->var.get()) << " = tl.cute.make_ptr(";
-        PrintType(prim_type->dtype, stream);
+        PrintType(elem_ty, stream);
         stream << ", " << PrintExpr_(call->args[0]) << ", " << address_space
                << ")\n";
         return;
@@ -3373,18 +3509,24 @@ void CodeGenTileLangCuTeDSL::VisitStmt_(const BindNode *op) {
     }
   }
 
-  if (IsZeroTensorLike(op->value, &zero_like_vars_)) {
+  if (auto prim_val = op->value.as<PrimExpr>();
+      prim_val && IsZeroTensorLike(prim_val.value(), &zero_like_vars_)) {
     zero_like_vars_.insert(op->var.get());
   }
-  CodeGenTileLangPY::VisitStmt_(op);
+  CodeGenTileLangPY::Dispatch_(op);
 }
 
-void CodeGenTileLangCuTeDSL::VisitStmt_(const AllocBufferNode *op) {
-  DataType alloc_dtype = op->buffer->dtype;
-  std::string vid = AllocVarID(op->buffer->data.get());
+void CodeGenTileLangCuTeDSL::DispatchAllocTensor_(const BindObj *op,
+                                                  const CallObj *buffer_call) {
+  TensorType tensor_ty = buffer_call->ty_args[0].as_or_throw<TensorType>();
+  TensorVar buffer = op->var.as_or_throw<TensorVar>();
+  PrimType alloc_dtype = tensor_ty->dtype;
+  std::string vid = AllocVarID(buffer.get());
   PrintIndent();
-  std::string scope = GetPtrStorageScope(op->buffer->data);
-  alloc_storage_scope_[op->buffer->data.get()] = scope;
+  runtime::MemoryScope mem_scope = tensor_ty->scope;
+  std::string scope(mem_scope.name());
+  alloc_storage_scope_[buffer.get()] = mem_scope;
+  const bool is_fp4_unpacked = IsFloat4E2M1UnpackedVar_(buffer.get());
 
   if (scope == "local.descriptor.wgmma") {
     stream << vid << " = tl.GmmaDescriptor()\n";
@@ -3393,26 +3535,24 @@ void CodeGenTileLangCuTeDSL::VisitStmt_(const AllocBufferNode *op) {
   } else if (scope == "local.descriptor.tcgen05_instr") {
     stream << vid << " = 0\n";
   } else if (scope == "shared.dyn") {
-    stream << vid << " = tl.make_tensor(tl.get_dyn_smem(";
-    // Vector-typed buffers (e.g. u8x2 views of packed int4 weights) index
-    // through the element type; the vector width is expressed by the access.
-    PrintType(alloc_dtype.element_of(), stream);
-    // there is no bound check for Tensor access, so just set shape to 1
-    stream << ", alignment=1024), (1,)"
-           << UnsignedViewDType(alloc_dtype.element_of()) << ")\n";
+    stream << vid << " = tl.make_tensor(tl.get_dyn_smem("
+           << DTypeToString(tl::ElementOf(alloc_dtype), is_fp4_unpacked)
+           // there is no bound check for Tensor access, so just set shape to 1
+           << ", alignment=1024), (1,)"
+           << UnsignedViewDType(tl::ElementOf(alloc_dtype), is_fp4_unpacked)
+           << ")\n";
   } else {
-    std::optional<int64_t> opt_size =
-        GetRef<AllocBuffer>(op).ConstantAllocationSize();
+    auto opt_size = tensor_ty->ConstantAllocationSize();
     ICHECK(opt_size.has_value() && opt_size.value() > 0)
         << "Can only handle constant size stack allocation for now, but get "
         << (opt_size.has_value() ? opt_size.value() : 0) << " for "
-        << op->buffer->data->name_hint;
+        << buffer->name;
     size_t constant_size = static_cast<size_t>(opt_size.value());
     const bool scalarized_vector_alloc =
         (scope == "shared" || scope == "local") &&
-        alloc_dtype.is_fixed_length_vector();
-    DataType storage_dtype =
-        scalarized_vector_alloc ? alloc_dtype.element_of() : alloc_dtype;
+        alloc_dtype.IsFixedLengthVector();
+    PrimType storage_dtype =
+        scalarized_vector_alloc ? tl::ElementOf(alloc_dtype) : alloc_dtype;
     size_t storage_size = constant_size;
     if (scalarized_vector_alloc) {
       storage_size *= static_cast<size_t>(alloc_dtype.lanes());
@@ -3422,24 +3562,34 @@ void CodeGenTileLangCuTeDSL::VisitStmt_(const AllocBufferNode *op) {
     }
 
     if (scope == "shared") {
-      stream << vid << " = tl.make_tensor(tl.alloc_smem(";
-      PrintType(storage_dtype, stream);
-      stream << ", " << storage_size << "), (" << storage_size << ",)"
-             << UnsignedViewDType(storage_dtype) << ")\n";
+      stream << vid << " = tl.make_tensor(tl.alloc_smem("
+             << DTypeToString(storage_dtype, is_fp4_unpacked) << ", "
+             << storage_size << "), (" << storage_size << ",)"
+             << UnsignedViewDType(storage_dtype, is_fp4_unpacked) << ")\n";
     } else if (scope == "shared.barrier" || scope == "shared.cluster_barrier") {
       stream << vid << " = tl.alloc_smem(cutlass.Uint64, size_in_elems="
              << constant_size << ")\n";
     } else if (scope == "local") {
-      stream << vid << " = tl.make_rmem_tensor((" << storage_size << "),";
-      PrintType(storage_dtype, stream);
-      stream << ")\n";
+      stream << vid << " = tl.make_rmem_tensor((" << storage_size << "),"
+             << DTypeToString(storage_dtype, is_fp4_unpacked) << ")\n";
     } else if (scope == "local.var") {
-      PrimExpr init = tirx::make_const(alloc_dtype, 0);
-      auto init_it = op->annotations.find(tl::attr::kLocalVarInit);
-      if (init_it != op->annotations.end()) {
-        PrimExpr user_init = Downcast<PrimExpr>((*init_it).second);
-        if (!user_init.dtype().is_void() && user_init.dtype() != alloc_dtype) {
-          user_init = tirx::Cast(alloc_dtype, user_init);
+      PrimExpr init = prim::MakeConst(alloc_dtype, 0);
+      auto annos = tl::GetCallAnnotations(buffer_call);
+      ffi::Optional<PrimExpr> user_init_opt;
+      if (auto val = annos.Get(tl::attr::kLocalVarInit)) {
+        if (auto expr = val.value().try_cast<PrimExpr>()) {
+          user_init_opt = expr.value();
+        }
+      }
+      if (!user_init_opt.has_value()) {
+        if (auto val = local_var_init_map_.Get(buffer)) {
+          user_init_opt = val.value();
+        }
+      }
+      if (user_init_opt.has_value()) {
+        PrimExpr user_init = user_init_opt.value();
+        if (!user_init.ty().IsVoid() && user_init.ty() != alloc_dtype) {
+          user_init = prim::Cast(alloc_dtype, user_init);
         }
         init = user_init;
       }
@@ -3449,71 +3599,118 @@ void CodeGenTileLangCuTeDSL::VisitStmt_(const AllocBufferNode *op) {
     }
   }
 
-  DataType registered_dtype =
+  PrimType registered_dtype =
       ((scope == "shared" || scope == "local" || scope == "shared.dyn") &&
-       alloc_dtype.is_fixed_length_vector())
-          ? alloc_dtype.element_of()
+       alloc_dtype.IsFixedLengthVector())
+          ? tl::ElementOf(alloc_dtype)
           : alloc_dtype;
-  RegisterHandleType_(op->buffer->data.get(), registered_dtype);
+  RegisterHandleType_(buffer.get(), registered_dtype);
 }
 
-void CodeGenTileLangCuTeDSL::VisitStmt_(const AttrStmtNode *op) {
-  if (op->attr_key == tirx::attr::thread_extent) {
-    IterVar iv = Downcast<IterVar>(op->node);
-    const std::string thread_tag =
-        !iv->thread_tag.empty() ? iv->thread_tag : iv->var->name_hint;
-    if (!thread_tag.empty()) {
-      if (!var_idmap_.count(iv->var.get())) {
-        BindThreadIndex_(iv);
-      }
-    }
-    VisitStmt(op->body);
-  } else if (op->attr_key == "threadblock_swizzle_pattern") {
-    this->PrintIndent();
-    std::string func_name;
-    int panel_size = 0;
-    if (const auto *call = op->value.as<CallNode>()) {
-      if (call->op.same_as(tirx::builtin::tvm_tuple()) &&
-          call->args.size() >= 2) {
-        const auto *name_node = call->args[0].as<StringImmNode>();
-        const auto *size_node = call->args[1].as<IntImmNode>();
-        ICHECK(name_node && size_node) << "threadblock_swizzle_pattern expects "
-                                          "tvm_tuple(device_func, panel_size)";
-        func_name = name_node->value;
-        panel_size = static_cast<int>(size_node->value);
-      }
-    }
-    ICHECK(!func_name.empty() && panel_size > 0)
-        << "threadblock_swizzle_pattern: failed to extract func_name and "
-           "panel_size";
-    if (cluster_dims_.has_value()) {
-      auto [cluster_grid_x_ext, cluster_grid_y_ext, cluster_grid_z_ext] =
-          cluster_dims_.value();
-      ICHECK(cluster_grid_y_ext == 1 && cluster_grid_z_ext == 1)
-          << "Only support annotate threadblock swizzle for cluster on X "
-             "dimension for now!";
-      ICHECK(panel_size % cluster_grid_x_ext == 0)
-          << "panel_size must be divisible by clusterDim.x";
-      this->stream << "blockIdx = tl." << func_name << "WithCluster("
-                   << panel_size / cluster_grid_x_ext << ", "
-                   << cluster_grid_x_ext << ")\n";
-    } else {
-      this->stream << "blockIdx = tl." << func_name << "(" << panel_size
-                   << ")\n";
-    }
-    this->VisitStmt(op->body);
-  } else if (op->attr_key == "pragma_unroll_factor") {
-    const IntImmNode *factor = op->value.as<IntImmNode>();
-    ICHECK(factor);
-    unroll_factor_[op->node.as<VarNode>()] = Downcast<IntImm>(factor);
-    CodeGenTileLangPY::VisitStmt_(op);
-  } else {
-    CodeGenTileLangPY::VisitStmt_(op);
+void CodeGenTileLangCuTeDSL::DispatchDeclTensor_(const BindObj *op,
+                                                 const CallObj *buffer_call) {
+  Expr data = buffer_call->args[0];
+  const VarObj *source = data.as<VarObj>();
+  if (const auto *call = data.as<CallObj>();
+      call && call->op.same_as(tirx::tensor_data_ptr_op()) &&
+      call->args.size() == 1U) {
+    source = call->args[0].as<VarObj>();
   }
+  if (source != nullptr) {
+    if (raw_pointer_vars_.count(source)) {
+      raw_pointer_vars_.insert(op->var.get());
+    }
+    if (IsFloat4E2M1UnpackedVar_(source)) {
+      dtype_tags_.Set(op->var, tl::kFloat4E2M1UnpackedTag);
+    }
+  }
+  CodeGenTileLangPY::DispatchDeclTensor_(op, buffer_call);
 }
 
-void CodeGenTileLangCuTeDSL::VisitStmt_(const ForNode *op) {
+void CodeGenTileLangCuTeDSL::Dispatch_(const RegionStmtObj *op) {
+  if (op->op.same_as(tirx::launch_thread_op()) && op->args.size() >= 1U &&
+      !op->body_params.empty()) {
+    ffi::String thread_tag = op->args[0].as_or_throw<StringImm>()->value;
+    PrimVar var = op->body_params[0].as_or_throw<PrimVar>();
+    if (!thread_tag.empty() || !var->name.empty()) {
+      if (!var_idmap_.count(var.get())) {
+        BindThreadIndex_(var, thread_tag);
+      }
+    }
+    PrintStmt_(op->body);
+    return;
+  }
+
+  if (op->attrs.defined()) {
+    const auto &dict = op->attrs->dict;
+    if (auto tags_val = dict.Get(tl::kDtypeTagsAttr)) {
+      if (auto tags =
+              tags_val.value().try_cast<ffi::Map<Var, ffi::String>>()) {
+        for (const auto &[var, tag] : tags.value()) {
+          dtype_tags_.Set(var, tag);
+        }
+      }
+    }
+    if (auto val = dict.Get("pragma_unroll_factor");
+        val && !op->args.empty()) {
+      if (const VarObj *loop_var = op->args[0].as<VarObj>()) {
+        if (auto factor = TryExtractIntAny(val.value())) {
+          unroll_factor_[loop_var] = *factor;
+        }
+      }
+    }
+    if (auto swizzle_val = dict.Get("threadblock_swizzle_pattern")) {
+      std::string func_name;
+      int panel_size = 0;
+      if (const auto *tup = swizzle_val.value().as<TupleObj>();
+          tup && tup->fields.size() >= 2U) {
+        const auto *name_node = tup->fields[0].as<StringImmObj>();
+        const auto *size_node = tup->fields[1].as<IntImmObj>();
+        ICHECK(name_node && size_node)
+            << "threadblock_swizzle_pattern expects Tuple(device_func, "
+               "panel_size)";
+        func_name = static_cast<std::string>(name_node->value);
+        panel_size = static_cast<int>(tl::IntImmVal(size_node));
+      } else if (auto arr =
+                     swizzle_val.value().try_cast<ffi::Array<ffi::Any>>();
+                 arr.has_value() && arr.value().size() >= 2U) {
+        if (auto s = arr.value()[0].try_cast<ffi::String>()) {
+          func_name = static_cast<std::string>(s.value());
+        } else if (const auto *s_node = arr.value()[0].as<StringImmObj>()) {
+          func_name = static_cast<std::string>(s_node->value);
+        }
+        if (auto n = TryExtractIntAny(arr.value()[1])) {
+          panel_size = static_cast<int>(*n);
+        }
+      }
+      ICHECK(!func_name.empty() && panel_size > 0)
+          << "threadblock_swizzle_pattern: failed to extract func_name and "
+             "panel_size";
+      this->PrintIndent();
+      if (cluster_dims_.has_value()) {
+        auto [cluster_grid_x_ext, cluster_grid_y_ext, cluster_grid_z_ext] =
+            cluster_dims_.value();
+        ICHECK(cluster_grid_y_ext == 1 && cluster_grid_z_ext == 1)
+            << "Only support annotate threadblock swizzle for cluster on X "
+               "dimension for now!";
+        ICHECK(panel_size % cluster_grid_x_ext == 0)
+            << "panel_size must be divisible by clusterDim.x";
+        this->stream << "blockIdx = tl." << func_name << "WithCluster("
+                     << panel_size / cluster_grid_x_ext << ", "
+                     << cluster_grid_x_ext << ")\n";
+      } else {
+        this->stream << "blockIdx = tl." << func_name << "(" << panel_size
+                     << ")\n";
+      }
+    }
+  }
+  CodeGenTileLangPY::Dispatch_(op);
+}
+
+void CodeGenTileLangCuTeDSL::Dispatch_(const ForObj *op) {
   bool has_break = ContainsLoopBreak(op->body);
+  sym::Analyzer analyzer;
+  PrimExpr extent = analyzer->Simplify(op->end - op->begin);
 
   if (has_break) {
     // Emit guard variable before the loop
@@ -3532,8 +3729,8 @@ void CodeGenTileLangCuTeDSL::VisitStmt_(const ForNode *op) {
     // since break loops use runtime conditions). Bounds are rendered before
     // the header is written: hoisting Let expressions emit statements, and
     // those must land above the loop rather than inside `range(...)`.
-    std::string vid = AllocVarID(op->loop_var.get());
-    std::string bounds = PrintLoopBounds_(op->min, op->extent);
+    std::string vid = AllocVarID(op->var.get());
+    std::string bounds = PrintLoopBounds_(op->begin, op->end, op->step);
     PrintIndent();
     stream << "for " << vid << " in range(" << bounds << "):\n";
 
@@ -3552,9 +3749,9 @@ void CodeGenTileLangCuTeDSL::VisitStmt_(const ForNode *op) {
     return;
   }
 
-  if (op->kind != tirx::ForKind::kUnrolled) {
-    std::string vid = AllocVarID(op->loop_var.get());
-    std::string bounds = PrintLoopBounds_(op->min, op->extent);
+  if (op->kind != ForKind::kUnrolled) {
+    std::string vid = AllocVarID(op->var.get());
+    std::string bounds = PrintLoopBounds_(op->begin, op->end, op->step);
     PrintIndent();
     stream << "for " << vid << " in range(" << bounds << "):\n";
     int for_scope = BeginScope();
@@ -3563,26 +3760,26 @@ void CodeGenTileLangCuTeDSL::VisitStmt_(const ForNode *op) {
     return;
   }
 
-  auto start_expr = arith::Analyzer().Simplify(op->min);
-  auto stop_expr = arith::Analyzer().Simplify(op->extent + op->min);
+  PrimExpr start_expr = analyzer->Simplify(op->begin);
+  PrimExpr stop_expr = analyzer->Simplify(op->end);
+  PrimExpr step_expr = analyzer->Simplify(op->step);
   std::string unroll_factor;
-  if (auto it = unroll_factor_.find(op->loop_var.get());
-      it != unroll_factor_.end()) {
-    unroll_factor = PrintExpr_(it->second);
-  }
-  std::string bounds;
-  {
-    std::ostringstream bound_os;
-    if (!is_zero(start_expr)) {
-      bound_os << PrintExpr_(start_expr) << ", ";
+  if (auto opt = op->annotations.Get("pragma_unroll_factor")) {
+    if (auto val = TryExtractIntAny(opt.value())) {
+      unroll_factor = std::to_string(*val);
+    } else if (auto expr = opt.value().try_cast<PrimExpr>()) {
+      unroll_factor = PrintExpr_(expr.value());
     }
-    bound_os << PrintExpr_(stop_expr);
-    bounds = bound_os.str();
+  } else if (auto it = unroll_factor_.find(op->var.get());
+             it != unroll_factor_.end()) {
+    unroll_factor = std::to_string(it->second);
   }
-  bool use_range_constexpr = unroll_factor.empty() &&
-                             as_const_int(op->extent) != nullptr &&
-                             *as_const_int(op->extent) <= LOOP_UNROLL_THRESHOLD;
-  std::string vid = AllocVarID(op->loop_var.get());
+  std::string bounds = PrintLoopBounds_(start_expr, stop_expr, step_expr);
+  auto ext_const = tl::AsConstInt(extent);
+  bool use_range_constexpr = unroll_factor.empty() && op->HasTrivialStep() &&
+                             ext_const.has_value() &&
+                             *ext_const <= LOOP_UNROLL_THRESHOLD;
+  std::string vid = AllocVarID(op->var.get());
   PrintIndent();
   stream << "for " << vid << " in cutlass.range";
   if (use_range_constexpr) {
@@ -3600,7 +3797,19 @@ void CodeGenTileLangCuTeDSL::VisitStmt_(const ForNode *op) {
   EndScope(for_scope);
 }
 
-void CodeGenTileLangCuTeDSL::VisitStmt_(const SeqStmtNode *op) {
+void CodeGenTileLangCuTeDSL::Dispatch_(const BreakObj *op) {
+  (void)op;
+  if (in_break_loop_) {
+    PrintIndent();
+    stream << "_loop_break_" << current_break_id_ << " = 1\n";
+    break_emitted_in_seq_ = true;
+  } else {
+    PrintIndent();
+    stream << "break\n";
+  }
+}
+
+void CodeGenTileLangCuTeDSL::Dispatch_(const SeqStmtObj *op) {
   // CuTeDSL does not allow dynamic early returns. Convert
   // `if cond: thread_return(); rest` into `if not cond: rest`.
   std::vector<int> thread_return_guard_scopes;
@@ -3655,12 +3864,12 @@ void CodeGenTileLangCuTeDSL::VisitStmt_(const SeqStmtNode *op) {
   }
 }
 
-void CodeGenTileLangCuTeDSL::VisitStmt_(const IfThenElseNode *op) {
+void CodeGenTileLangCuTeDSL::Dispatch_(const IfObj *op) {
   std::string cond = PrintExpr_(op->condition);
   PrintIndent();
   stream << "if " << RemoveOutermostParentheses(cond) << ":\n";
   int then_scope = BeginScope();
-  if (const CallNode *call = op->condition.as<CallNode>();
+  if (const auto *call = op->condition.as<CallObj>();
       call && call->op.same_as(tl::tl_shuffle_elect())) {
     PrintIndent();
     stream << "with cute.arch.elect_one():\n";
@@ -3672,7 +3881,7 @@ void CodeGenTileLangCuTeDSL::VisitStmt_(const IfThenElseNode *op) {
   }
   EndScope(then_scope);
 
-  if (op->else_case) {
+  if (op->else_case.has_value()) {
     PrintIndent();
     stream << "else:\n";
     int else_scope = BeginScope();
@@ -3681,11 +3890,13 @@ void CodeGenTileLangCuTeDSL::VisitStmt_(const IfThenElseNode *op) {
   }
 }
 
-void CodeGenTileLangCuTeDSL::VisitStmt_(const EvaluateNode *op) {
-  if (is_const_int(op->value))
+void CodeGenTileLangCuTeDSL::Dispatch_(const EvaluateObj *op) {
+  if (auto prim = op->value.as<PrimExpr>();
+      prim && prim::IsConstInt(prim.value())) {
     return;
-  const CallNode *call = op->value.as<CallNode>();
-  if (call && (call->op.same_as(tvm::tl::device_assert()))) {
+  }
+  const auto *call = op->value.as<CallObj>();
+  if (call && call->op.same_as(tvm::tl::device_assert())) {
     std::string cond = RemoveOutermostParentheses(PrintExpr_(call->args[0]));
     PrintIndent();
     stream << "tl.runtime_assert(" << cond << ")\n";
@@ -3704,7 +3915,7 @@ void CodeGenTileLangCuTeDSL::VisitStmt_(const EvaluateNode *op) {
     stream << "tl.rng_init(" << rng_state_name_ << ", "
            << PrintExpr_(call->args[0]) << ", " << PrintExpr_(call->args[1])
            << ", " << PrintExpr_(call->args[2]) << ", generator=\""
-           << Downcast<StringImm>(call->args[3])->value << "\")\n";
+           << GetStringImmArg(call->args[3]) << "\")\n";
   } else if (call && call->op.same_as(tvm::tl::sync_warp())) {
     PrintIndent();
     stream << "tl.sync_warp(";
@@ -3712,17 +3923,17 @@ void CodeGenTileLangCuTeDSL::VisitStmt_(const EvaluateNode *op) {
       stream << PrintExpr_(call->args[0]);
     }
     stream << ")\n";
-  } else if (call && call->op.same_as(builtin::tvm_storage_sync())) {
+  } else if (call && call->op.same_as(tirx::gpu_storage_sync_op())) {
     PrintStorageSync_(call);
   } else {
-    CodeGenTileLangPY::VisitStmt_(op);
+    CodeGenTileLangPY::Dispatch_(op);
   }
 }
 
 void CodeGenTileLangCuTeDSL::PrintVecElemLoad_(const std::string &vec,
-                                               DataType t, int i,
-                                               std::ostream &os) { // NOLINT(*)
-  if (t.is_scalar()) {
+                                               const PrimType &t, int i,
+                                               std::ostream &os) {  // NOLINT(*)
+  if (t.IsScalar()) {
     os << vec;
     return;
   }
@@ -3730,36 +3941,40 @@ void CodeGenTileLangCuTeDSL::PrintVecElemLoad_(const std::string &vec,
 }
 
 void CodeGenTileLangCuTeDSL::PrintVecElemStore_(const std::string &vec,
-                                                DataType t, int i,
+                                                const PrimType &t, int i,
                                                 const std::string &value) {
+  (void)t;
   PrintIndent();
   stream << vec << "[" << i << "] = " << value << "\n";
 }
 
-std::string CodeGenTileLangCuTeDSL::PrintLoopBounds_(PrimExpr min,
-                                                     PrimExpr extent) {
+std::string CodeGenTileLangCuTeDSL::PrintLoopBounds_(PrimExpr begin,
+                                                     PrimExpr end,
+                                                     PrimExpr step) {
   // Rendering the bounds may hoist Let expressions, which emit statements.
   // Build the bound text first so callers can write the loop header afterwards.
   std::ostringstream os;
-  if (is_zero(min)) {
-    os << PrintExpr_(extent);
+  bool trivial_step = tl::IsConstInt(step, 1);
+  if (tl::IsConstInt(begin, 0) && trivial_step) {
+    os << PrintExpr_(end);
   } else {
-    os << PrintExpr_(min) << ", "
-       << PrintExpr_(arith::Analyzer().Simplify(extent + min));
+    os << PrintExpr_(begin) << ", " << PrintExpr_(end);
+    if (!trivial_step) {
+      os << ", " << PrintExpr_(step);
+    }
   }
   return os.str();
 }
 
-void CodeGenTileLangCuTeDSL::PrintVecStore_(const BufferNode *buffer,
-                                            DataType t, PrimExpr base,
+void CodeGenTileLangCuTeDSL::PrintVecStore_(const VarObj *buffer,
+                                            const PrimType &t, PrimExpr base,
                                             const std::string &value) {
-  ICHECK(!t.is_scalar()) << "PrintVecStore_() should not be used for scalar";
+  ICHECK(!t.IsScalar()) << "PrintVecStore_() should not be used for scalar";
 
   std::string ref = GetBufferRef_(t, buffer, base);
   std::string store_rhs = value;
-  if (t.element_of().bits() < 8) {
-    if (store_rhs.size() < 7 ||
-        store_rhs.compare(store_rhs.size() - 7, 7, ".load()") != 0) {
+  if (tl::ElementOf(t).bits() < 8) {
+    if (!EndsWithLoad(store_rhs)) {
       store_rhs += ".load()";
     }
     PrintIndent();
@@ -3767,12 +3982,11 @@ void CodeGenTileLangCuTeDSL::PrintVecStore_(const BufferNode *buffer,
     return;
   }
 
-  if (store_rhs.size() < 7 ||
-      store_rhs.compare(store_rhs.size() - 7, 7, ".load()") != 0) {
+  if (!EndsWithLoad(store_rhs)) {
     std::string store_tensor = name_supply_->FreshName("_store_tensor");
     PrintIndent();
     stream << store_tensor << " = tl.make_rmem_tensor((" << t.lanes() << ",), "
-           << DTypeToString(t.element_of()) << ")\n";
+           << DTypeToString(tl::ElementOf(t)) << ")\n";
     for (int i = 0; i < t.lanes(); ++i) {
       PrintIndent();
       stream << store_tensor << "[" << i << "] = ";
@@ -3786,19 +4000,19 @@ void CodeGenTileLangCuTeDSL::PrintVecStore_(const BufferNode *buffer,
 }
 
 void CodeGenTileLangCuTeDSL::PrintVecBinaryOp_(const std::string &opstr,
-                                               DataType dtype, PrimExpr lhs,
-                                               PrimExpr rhs,
-                                               std::ostream &os) { // NOLINT(*)
+                                               const PrimType &dtype,
+                                               PrimExpr lhs, PrimExpr rhs,
+                                               std::ostream &os) {  // NOLINT(*)
   // Declare the result.
   std::string sret = name_supply_->FreshName("_");
   PrintIndent();
   stream << sret << " = tl.make_rmem_tensor((" << dtype.lanes() << ",), ";
-  PrintType(dtype.element_of(), stream);
+  PrintType(tl::ElementOf(dtype), stream);
   stream << ")\n";
 
   auto print_operand = [this](const PrimExpr &expr) {
     std::string value = PrintExpr_(expr);
-    return ContainsBufferLoad(expr) ? value : SSAGetID(value, expr.dtype());
+    return ContainsBufferLoad(expr) ? value : SSAGetID(value, expr->ty);
   };
   std::string vlhs = print_operand(lhs);
   std::string vrhs = print_operand(rhs);
@@ -3820,15 +4034,15 @@ void CodeGenTileLangCuTeDSL::PrintVecBinaryOp_(const std::string &opstr,
       std::ostringstream value_temp;
       if (isalpha(opstr[0])) {
         value_temp << opstr << "(";
-        PrintVecElemLoad_(vlhs, lhs.dtype(), i, value_temp);
+        PrintVecElemLoad_(vlhs, lhs.ty(), i, value_temp);
         value_temp << ", ";
-        PrintVecElemLoad_(vrhs, rhs.dtype(), i, value_temp);
+        PrintVecElemLoad_(vrhs, rhs.ty(), i, value_temp);
         value_temp << ")";
       } else {
         value_temp << "(";
-        PrintVecElemLoad_(vlhs, lhs.dtype(), i, value_temp);
+        PrintVecElemLoad_(vlhs, lhs.ty(), i, value_temp);
         value_temp << opstr;
-        PrintVecElemLoad_(vrhs, rhs.dtype(), i, value_temp);
+        PrintVecElemLoad_(vrhs, rhs.ty(), i, value_temp);
         value_temp << ")";
       }
       PrintVecElemStore_(sret, dtype, i, value_temp.str());
@@ -3838,12 +4052,12 @@ void CodeGenTileLangCuTeDSL::PrintVecBinaryOp_(const std::string &opstr,
 }
 
 void CodeGenTileLangCuTeDSL::PrintVecHelperResult_(
-    DataType dtype, const std::string &call, std::ostream &os,
-    bool keep_tensor) { // NOLINT(*)
+    const PrimType &dtype, const std::string &call, std::ostream &os,
+    bool keep_tensor) {  // NOLINT(*)
   std::string sret = name_supply_->FreshName("_");
   PrintIndent();
   stream << sret << " = tl.make_rmem_tensor((" << dtype.lanes() << ",), ";
-  PrintType(dtype.element_of(), stream);
+  PrintType(tl::ElementOf(dtype), stream);
   stream << ")\n";
   PrintIndent();
   stream << sret << ".store(" << call << ")\n";
@@ -3851,20 +4065,20 @@ void CodeGenTileLangCuTeDSL::PrintVecHelperResult_(
 }
 
 void CodeGenTileLangCuTeDSL::PrintBinaryExpr_(const std::string &opstr,
-                                              DataType dtype, PrimExpr lhs,
-                                              PrimExpr rhs,
-                                              std::ostream &os) { // NOLINT(*)
-  if (IsCuTeDSLFP8(lhs.dtype())) {
+                                              const PrimType &dtype,
+                                              PrimExpr lhs, PrimExpr rhs,
+                                              std::ostream &os) {  // NOLINT(*)
+  if (IsCuTeDSLFP8(lhs.ty())) {
     if (const char *name = FP8BinaryOpName(opstr)) {
       auto print_operand = [this](const PrimExpr &expr) {
         std::string value = PrintExpr_(expr);
-        return expr.dtype().is_scalar() || ContainsBufferLoad(expr)
+        return expr.ty().IsScalar() || ContainsBufferLoad(expr)
                    ? value
-                   : SSAGetID(value, expr.dtype());
+                   : SSAGetID(value, expr->ty);
       };
       std::string vlhs = print_operand(lhs);
       std::string vrhs = print_operand(rhs);
-      if (dtype.is_scalar()) {
+      if (dtype.IsScalar()) {
         os << "tl.fp8_binary(\"" << name << "\", " << vlhs << ", " << vrhs
            << ")";
         return;
@@ -3881,7 +4095,7 @@ void CodeGenTileLangCuTeDSL::PrintBinaryExpr_(const std::string &opstr,
       return;
     }
   }
-  if (dtype.is_scalar()) {
+  if (dtype.IsScalar()) {
     CodeGenTileLangPY::PrintBinaryExpr_(opstr, dtype, lhs, rhs, os);
   } else {
     PrintVecBinaryOp_(opstr, dtype, lhs, rhs, os);
@@ -3889,29 +4103,34 @@ void CodeGenTileLangCuTeDSL::PrintBinaryExpr_(const std::string &opstr,
 }
 
 void CodeGenTileLangCuTeDSL::PrintBinaryIntrinsic_(
-    const CallNode *op, const char *opstr,
-    std::ostream &os) { // NOLINT(*)
-  if (op->dtype.is_scalar()) {
+    const CallObj *op, const char *opstr,
+    std::ostream &os) {  // NOLINT(*)
+  PrimType op_ty = op->ty.as_or_throw<PrimType>();
+  if (op_ty.IsScalar()) {
     CodeGenTileLangPY::PrintBinaryIntrinsic_(op, opstr, os);
   } else {
-    PrintVecBinaryOp_(opstr, op->dtype, op->args[0], op->args[1], os);
+    PrintVecBinaryOp_(opstr, op_ty, op->args[0].as_or_throw<PrimExpr>(),
+                      op->args[1].as_or_throw<PrimExpr>(), os);
   }
 }
 
 void CodeGenTileLangCuTeDSL::PrintCallExtern_(Type ret_type,
-                                              String global_symbol,
-                                              const Array<PrimExpr> &args,
+                                              ffi::String global_symbol,
+                                              const ffi::Array<Expr> &args,
                                               bool skip_first_arg,
-                                              std::ostream &os) { // NOLINT(*)
-  DataType ret_dtype = GetRuntimeDataType(ret_type);
+                                              std::ostream &os) {  // NOLINT(*)
+  PrimType ret_dtype = PrimType::Void();
+  if (const auto *prim = ret_type.as<PrimTypeObj>()) {
+    ret_dtype = ffi::GetRef<PrimType>(prim);
+  }
 
-  std::string global_symbol_str = global_symbol;
+  std::string global_symbol_str(global_symbol);
   ReplaceAll(global_symbol_str, "::", ".");
 
   std::vector<std::string> sargs;
   // when the template arguments occurs at the end, merge them with function
   // arguments
-  if (global_symbol_str.back() == '>') {
+  if (!global_symbol_str.empty() && global_symbol_str.back() == '>') {
     auto pos = global_symbol_str.rfind('<');
     ICHECK(pos != std::string::npos);
     std::string template_args =
@@ -3925,8 +4144,8 @@ void CodeGenTileLangCuTeDSL::PrintCallExtern_(Type ret_type,
   const size_t arg_begin = static_cast<size_t>(skip_first_arg);
   for (size_t i = arg_begin; i < args.size(); ++i) {
     std::string sarg = PrintExpr_(args[i]);
-    if (ret_dtype.is_fixed_length_vector()) {
-      std::string val = SSAGetID(sarg, args[i].dtype());
+    if (ret_dtype.IsFixedLengthVector()) {
+      std::string val = SSAGetID(sarg, args[i]->ty);
       sargs.push_back(std::move(val));
     } else {
       sargs.push_back(sarg);
@@ -3939,11 +4158,12 @@ void CodeGenTileLangCuTeDSL::PrintCallExtern_(Type ret_type,
     while (pos_left != std::string::npos) {
       auto pos_right = global_symbol_str.find('>', pos_left + 1);
       if (pos_right != std::string::npos) {
-        auto args =
+        auto targs =
             global_symbol_str.substr(pos_left + 1, pos_right - pos_left - 1);
-        ReplaceAll(args, "true", "True");
-        ReplaceAll(args, "false", "False");
-        global_symbol_str.replace(pos_left, args.size() + 2, "(" + args + ")");
+        ReplaceAll(targs, "true", "True");
+        ReplaceAll(targs, "false", "False");
+        global_symbol_str.replace(pos_left, targs.size() + 2,
+                                  "(" + targs + ")");
       }
       pos_left = global_symbol_str.find('<');
     }
@@ -3961,11 +4181,12 @@ void CodeGenTileLangCuTeDSL::PrintCallExtern_(Type ret_type,
   // Atomic Functions
   if (global_symbol_str.substr(0, 6) == "Atomic") {
     global_symbol_str = "tl." + global_symbol_str;
-    // Convert first argument (Buffer) to pointer for atomic operations
-    if (const BufferLoadNode *load = args[arg_begin].as<BufferLoadNode>()) {
-      sargs[0] = GetBufferPtr_(
-          load->buffer.get(),
-          LinearizeBufferIndices_(load->buffer.get(), load->indices));
+    // Convert first argument (TensorLoad) to pointer for atomic operations
+    if (arg_begin < args.size()) {
+      if (const auto *load = args[arg_begin].as<TensorLoadObj>()) {
+        TensorVar buf = load->source.as_or_throw<TensorVar>();
+        sargs[0] = GetBufferPtr_(buf, LinearizeBufferIndices_(buf, load->indices));
+      }
     }
   }
   // Quantization Functions (decode_i4u_to_f16, decode_i4s_to_f16, etc.)
@@ -3986,12 +4207,12 @@ void CodeGenTileLangCuTeDSL::PrintCallExtern_(Type ret_type,
     sargs[sargs.size() - 1] = "C_ptr=" + sargs[sargs.size() - 1];
   }
 
-  if (ret_dtype.is_fixed_length_vector()) {
+  if (ret_dtype.IsFixedLengthVector()) {
     // maybe simplify this if TensorSSA supports this OP
     std::string sret = name_supply_->FreshName("_");
     PrintIndent();
     stream << sret << " = tl.make_rmem_tensor((" << ret_dtype.lanes() << ",), ";
-    PrintType(ret_dtype.element_of(), stream);
+    PrintType(tl::ElementOf(ret_dtype), stream);
     stream << ")\n";
 
     // Emit a scalar call for each lane.
@@ -4010,7 +4231,8 @@ void CodeGenTileLangCuTeDSL::PrintCallExtern_(Type ret_type,
           PrintVecElemLoad_(
               sargs[j],
               args[arg_begin + j - static_cast<size_t>(has_template_arg)]
-                  .dtype(),
+                  .as_or_throw<PrimExpr>()
+                  .ty(),
               i, scall);
         }
       }
@@ -4043,68 +4265,67 @@ void CodeGenTileLangCuTeDSL::PrintCallExtern_(Type ret_type,
 }
 
 PrimExpr CodeGenTileLangCuTeDSL::LinearizeBufferIndices_(
-    const BufferNode *buffer, const ffi::Array<PrimExpr> &indices) {
+    const TensorVar &buffer, const ffi::Array<PrimExpr> &indices) {
   ICHECK_GE(indices.size(), 1U)
       << "Buffer access must have at least one index.";
-  if (indices.size() == 1 &&
-      (buffer->shape.size() != 1 || buffer->strides.empty() ||
-       indices[0].dtype().lanes() != 1)) {
+  TensorType tensor_ty = buffer.ty();
+  if (indices.size() == 1U &&
+      (tensor_ty->shape.size() != 1U || !tensor_ty->layout.has_value() ||
+       indices[0].ty().lanes() != 1)) {
     return indices[0];
   }
 
-  ICHECK_EQ(indices.size(), buffer->shape.size())
+  ICHECK_EQ(indices.size(), tensor_ty->shape.size())
       << "Buffer access rank " << indices.size()
-      << " does not match buffer rank " << buffer->shape.size() << " for "
+      << " does not match buffer rank " << tensor_ty->shape.size() << " for "
       << buffer->name;
 
-  DataType index_dtype = buffer->DefaultIndexType();
+  PrimType index_dtype = tensor_ty->DefaultIndexType();
   auto cast_index = [index_dtype](const PrimExpr &expr) -> PrimExpr {
-    return expr.dtype() == index_dtype ? expr : tirx::Cast(index_dtype, expr);
+    return expr.ty() == index_dtype ? expr : prim::Cast(index_dtype, expr);
   };
 
-  PrimExpr offset = tirx::make_const(index_dtype, 0);
-  if (!buffer->strides.empty()) {
-    ICHECK_EQ(buffer->strides.size(), indices.size())
-        << "Buffer stride rank " << buffer->strides.size()
+  PrimExpr offset = prim::MakeConst(index_dtype, 0);
+  if (auto matched = tirx::MatchShapeStridePattern(tensor_ty);
+      matched.has_value()) {
+    const ffi::Array<PrimExpr> &strides = matched.value().get<1>();
+    ICHECK_EQ(strides.size(), indices.size())
+        << "Buffer stride rank " << strides.size()
         << " does not match index rank " << indices.size() << " for "
         << buffer->name;
     for (size_t i = 0; i < indices.size(); ++i) {
-      offset = offset + cast_index(indices[i]) * cast_index(buffer->strides[i]);
+      offset = offset + cast_index(indices[i]) * cast_index(strides[i]);
     }
   } else {
-    PrimExpr stride = tirx::make_const(index_dtype, 1);
+    PrimExpr stride = prim::MakeConst(index_dtype, 1);
     for (int i = static_cast<int>(indices.size()) - 1; i >= 0; --i) {
       offset = offset + cast_index(indices[i]) * stride;
-      stride = stride * cast_index(buffer->shape[i]);
+      stride = stride * cast_index(tensor_ty->shape[i]);
     }
   }
-  return arith::Analyzer().Simplify(offset);
+  return sym::Analyzer()->Simplify(offset);
 }
 
-std::string CodeGenTileLangCuTeDSL::GetBufferPtr_(const BufferNode *buffer,
+std::string CodeGenTileLangCuTeDSL::GetBufferPtr_(const TensorVar &buffer,
                                                   PrimExpr index) {
-  const VarNode *buffer_var = buffer->data.get();
+  const VarObj *buffer_var = buffer.get();
   const std::string vid = GetVarID(buffer_var);
+  const bool is_fp4_unpacked = IsFloat4E2M1UnpackedVar_(buffer_var);
 
-  DataType buffer_element_dtype = buffer->dtype;
-  std::string scope;
-  if (alloc_storage_scope_.count(buffer_var)) {
-    scope = alloc_storage_scope_.at(buffer_var);
-  }
-  if (scope.empty())
-    scope = GetPtrStorageScope(buffer->data);
+  PrimType buffer_element_dtype = buffer.dtype();
+  std::string scope = GetTensorScopeName(buffer_var, alloc_storage_scope_);
   // Vector-typed shared / shared.dyn / local buffers are backed by a scalar
-  // storage type (see AllocBufferNode), so their indices are lane-scaled.
+  // storage type (see DispatchAllocTensor_), so their indices are lane-scaled.
   const bool scalarized_local_vector_buffer =
       (scope == "local" || scope == "shared" || scope == "shared.dyn") &&
-      buffer_element_dtype.is_fixed_length_vector();
+      buffer_element_dtype.IsFixedLengthVector();
   // CuTeDSL only supports i1 (Boolean) in rmem; use Uint8 for gmem pointers.
-  DataType effective_dtype = scalarized_local_vector_buffer
-                                 ? buffer_element_dtype.element_of()
+  PrimType effective_dtype = scalarized_local_vector_buffer
+                                 ? tl::ElementOf(buffer_element_dtype)
                                  : buffer_element_dtype;
-  if (buffer_element_dtype.is_bool()) {
+  if (IsBool(buffer_element_dtype)) {
     if (scope != "local" && scope != "local.var") {
-      effective_dtype = DataType::UInt(8);
+      effective_dtype = PrimType::UInt(8);
     }
   }
   // shared.barrier and shared.cluster_barrier are allocated via tl.alloc_smem()
@@ -4117,8 +4338,8 @@ std::string CodeGenTileLangCuTeDSL::GetBufferPtr_(const BufferNode *buffer,
     if (is_handle_type_match) {
       ptr_str = vid;
     } else {
-      ptr_str = "tl.recast_ptr(" + vid +
-                ", dtype=" + DTypeToString(effective_dtype) + ")";
+      ptr_str = "tl.recast_ptr(" + vid + ", dtype=" +
+                DTypeToString(effective_dtype, is_fp4_unpacked) + ")";
     }
   } else if (scope == "shared.barrier" || scope == "shared.cluster_barrier") {
     ptr_str = vid;
@@ -4127,8 +4348,8 @@ std::string CodeGenTileLangCuTeDSL::GetBufferPtr_(const BufferNode *buffer,
     if (is_handle_type_match) {
       ptr_str = vid + ".iterator";
     } else {
-      ptr_str = "tl.recast_ptr(" + vid +
-                ".iterator, dtype=" + DTypeToString(effective_dtype) + ")";
+      ptr_str = "tl.recast_ptr(" + vid + ".iterator, dtype=" +
+                DTypeToString(effective_dtype, is_fp4_unpacked) + ")";
     }
   }
 
@@ -4140,15 +4361,16 @@ std::string CodeGenTileLangCuTeDSL::GetBufferPtr_(const BufferNode *buffer,
   return "(" + ptr_str + " + " + index_str + ")";
 }
 
-std::string
-CodeGenTileLangCuTeDSL::GetSubByteBufferPtrAsByte_(const BufferNode *buffer,
-                                                   PrimExpr index) {
-  DataType buffer_element_dtype = buffer->dtype;
+std::string CodeGenTileLangCuTeDSL::GetSubByteBufferPtrAsByte_(
+    const TensorVar &buffer, PrimExpr index) {
+  const VarObj *buffer_var = buffer.get();
+  PrimType buffer_element_dtype = buffer.dtype();
+  const bool is_fp4_unpacked = IsFloat4E2M1UnpackedVar_(buffer_var);
   int elems_per_byte = 1;
-  if (buffer_element_dtype.is_float4_e2m1_unpacked()) {
-    // This dtype is a shared-memory storage/layout tag for tcgen05 blockscale
-    // operands.  CUDA codegen treats its buffer index as a byte offset after
-    // casting to uint8_t*, not as packed FP4 nibbles.
+  if (is_fp4_unpacked) {
+    // This dtype tag is a shared-memory storage/layout tag for tcgen05
+    // blockscale operands.  CUDA codegen treats its buffer index as a byte
+    // offset after casting to uint8_t*, not as packed FP4 nibbles.
     elems_per_byte = 1;
   } else {
     ICHECK_LT(buffer_element_dtype.bits(), 8)
@@ -4159,21 +4381,18 @@ CodeGenTileLangCuTeDSL::GetSubByteBufferPtrAsByte_(const BufferNode *buffer,
     elems_per_byte = 8 / buffer_element_dtype.bits();
   }
 
-  const VarNode *buffer_var = buffer->data.get();
   const std::string vid = GetVarID(buffer_var);
-
-  std::string scope;
-  if (alloc_storage_scope_.count(buffer_var)) {
-    scope = alloc_storage_scope_.at(buffer_var);
-  }
-  if (scope.empty()) {
-    scope = GetPtrStorageScope(buffer->data);
-  }
+  std::string scope = GetTensorScopeName(buffer_var, alloc_storage_scope_);
 
   std::string ptr_str;
-  DataType byte_dtype = DataType::UInt(8);
+  PrimType byte_dtype = PrimType::UInt(8);
+  // Note: for float4_e2m1_unpacked, physical PrimType is UInt(8), but the
+  // allocated CuTeDSL tensor uses dtype=tl.Float4E2M1FN_unpack, so we must
+  // explicitly recast_ptr to cutlass.Uint8 even though HandleTypeMatch_ sees
+  // UInt(8).
+  bool is_handle_type_match =
+      !is_fp4_unpacked && HandleTypeMatch_(buffer_var, byte_dtype);
   if (raw_pointer_vars_.count(buffer_var)) {
-    bool is_handle_type_match = HandleTypeMatch_(buffer_var, byte_dtype);
     if (is_handle_type_match) {
       ptr_str = vid;
     } else {
@@ -4183,7 +4402,6 @@ CodeGenTileLangCuTeDSL::GetSubByteBufferPtrAsByte_(const BufferNode *buffer,
   } else if (scope == "shared.barrier" || scope == "shared.cluster_barrier") {
     ptr_str = vid;
   } else {
-    bool is_handle_type_match = HandleTypeMatch_(buffer_var, byte_dtype);
     if (is_handle_type_match) {
       ptr_str = vid + ".iterator";
     } else {
@@ -4199,25 +4417,33 @@ CodeGenTileLangCuTeDSL::GetSubByteBufferPtrAsByte_(const BufferNode *buffer,
   return "(" + ptr_str + " + " + index_str + ")";
 }
 
-std::string
-CodeGenTileLangCuTeDSL::PrintBytePointerExpr_(const PrimExpr &expr) {
-  const CallNode *call = expr.as<CallNode>();
-  if (call && call->op.same_as(builtin::address_of())) {
+std::string CodeGenTileLangCuTeDSL::PrintBytePointerExpr_(const Expr &expr) {
+  const auto *call = expr.as<CallObj>();
+  if (call && call->op.same_as(tirx::address_of_op())) {
     ICHECK_EQ(call->args.size(), 1U);
-    const BufferLoadNode *load = call->args[0].as<BufferLoadNode>();
-    if (load && load->buffer->dtype.is_float4_e2m1_unpacked()) {
-      ICHECK_EQ(load->indices.size(), 1U)
-          << "CodeGenTileLangCuTeDSL only supports flat memory";
-      return GetSubByteBufferPtrAsByte_(load->buffer.get(), load->indices[0]);
+    const auto *load = call->args[0].as<TensorLoadObj>();
+    if (load) {
+      TensorVar buf = load->source.as_or_throw<TensorVar>();
+      if (IsFloat4E2M1UnpackedVar_(buf.get())) {
+        ICHECK_EQ(load->indices.size(), 1U)
+            << "CodeGenTileLangCuTeDSL only supports flat memory";
+        return GetSubByteBufferPtrAsByte_(buf, load->indices[0]);
+      }
     }
   }
   return PrintExpr_(expr);
 }
 
-std::string CodeGenTileLangCuTeDSL::GetVarPtr_(const PrimExpr &expr) {
+std::string CodeGenTileLangCuTeDSL::GetVarPtr_(const Expr &expr) {
   // For local buffers (rmem tensors), we need to use .iterator to get the
   // pointer since local buffers in CuTeDSL are tensors, not raw pointers
-  if (const VarNode *var = expr.as<VarNode>()) {
+  const VarObj *var = expr.as<VarObj>();
+  if (const auto *call = expr.as<CallObj>();
+      call && call->op.same_as(tirx::tensor_data_ptr_op()) &&
+      call->args.size() == 1U) {
+    var = call->args[0].as<VarObj>();
+  }
+  if (var != nullptr) {
     if (raw_pointer_vars_.count(var)) {
       return GetVarID(var);
     }
@@ -4233,70 +4459,67 @@ std::string CodeGenTileLangCuTeDSL::GetVarPtr_(const PrimExpr &expr) {
 // (4) tl.make_tensor_at_offset(...)
 //
 // Form (4) is needed when the whole tensor is loaded or stored.
-// It's the only form that ends with ")". Using this fact, BufferLoadNode will
-// add ".load()" and BufferStoreNode will add ".store()".
-std::string CodeGenTileLangCuTeDSL::GetBufferRef_(DataType t,
-                                                  const BufferNode *buffer,
+// It's the only form that ends with ")". Using this fact, TensorLoadObj will
+// add ".load()" and TensorStoreObj will add ".store()".
+std::string CodeGenTileLangCuTeDSL::GetBufferRef_(const PrimType &t,
+                                                  const VarObj *buffer_var,
                                                   PrimExpr index) {
-  const VarNode *buffer_var = buffer->data.get();
+  TensorVar buffer = ffi::GetRef<Var>(buffer_var).as_or_throw<TensorVar>();
   std::string vid = GetVarID(buffer_var);
-  std::string scope;
-  if (alloc_storage_scope_.count(buffer_var)) {
-    scope = alloc_storage_scope_.at(buffer_var);
-  }
-  if (scope.empty()) {
-    scope = GetPtrStorageScope(buffer->data);
-  }
+  std::string scope = GetTensorScopeName(buffer_var, alloc_storage_scope_);
+  const bool is_fp4_unpacked = IsFloat4E2M1UnpackedVar_(buffer_var);
   if (scope == "local.var" || scope.find("local.descriptor") == 0) {
     return vid;
   }
 
-  DataType buffer_element_dtype = buffer->dtype;
+  PrimType buffer_element_dtype = buffer.dtype();
   // Vector-typed shared / shared.dyn / local buffers are backed by a scalar
-  // storage type (see AllocBufferNode), so their indices are lane-scaled.
+  // storage type (see DispatchAllocTensor_), so their indices are lane-scaled.
   const bool scalarized_local_vector_buffer =
       (scope == "local" || scope == "shared" || scope == "shared.dyn") &&
-      buffer_element_dtype.is_fixed_length_vector();
+      buffer_element_dtype.IsFixedLengthVector();
   // CuTeDSL only supports i1 (Boolean) in rmem. For gmem/shared bool buffers,
   // use Uint8 instead (matches PyTorch's torch.bool memory layout).
-  DataType effective_dtype = scalarized_local_vector_buffer
-                                 ? buffer_element_dtype.element_of()
+  PrimType effective_dtype = scalarized_local_vector_buffer
+                                 ? tl::ElementOf(buffer_element_dtype)
                                  : buffer_element_dtype;
-  if (buffer_element_dtype.is_bool() && scope != "local" &&
+  if (IsBool(buffer_element_dtype) && scope != "local" &&
       scope != "local.var") {
-    effective_dtype = DataType::UInt(8);
+    effective_dtype = PrimType::UInt(8);
   }
   bool is_handle_type_match = HandleTypeMatch_(buffer_var, effective_dtype);
   const std::string view_dtype =
-      buffer_element_dtype.is_bool() ? "" : UnsignedViewDType(effective_dtype);
+      IsBool(buffer_element_dtype)
+          ? ""
+          : UnsignedViewDType(effective_dtype, is_fp4_unpacked);
   std::string ptr_str;
   if (raw_pointer_vars_.count(buffer_var)) {
     if (is_handle_type_match) {
       ptr_str = vid;
     } else {
-      ptr_str = "tl.recast_ptr(" + vid +
-                ", dtype=" + DTypeToString(effective_dtype) + ")";
+      ptr_str = "tl.recast_ptr(" + vid + ", dtype=" +
+                DTypeToString(effective_dtype, is_fp4_unpacked) + ")";
     }
   } else if (is_handle_type_match) {
     ptr_str = vid + ".iterator";
   } else {
-    ptr_str = "tl.recast_ptr(" + vid +
-              ".iterator, dtype=" + DTypeToString(effective_dtype) + ")";
+    ptr_str = "tl.recast_ptr(" + vid + ".iterator, dtype=" +
+              DTypeToString(effective_dtype, is_fp4_unpacked) + ")";
   }
 
   // CuTeDSL make_tensor_at_offset(ptr, offset, shape, div_by) expects a
   // single scalar offset. For a Ramp index, pass only the base to avoid
   // emitting a tuple (base+0, base+1, ...) that the runtime rejects.
   PrimExpr offset_expr = index;
-  if (const RampNode *ramp = index.as<RampNode>()) {
-    ICHECK(is_one(ramp->stride))
+  if (const auto *ramp = index.as<prim::RampObj>()) {
+    ICHECK(tl::IsConstInt(ramp->stride, 1))
         << "GetBufferRef_: non-unit Ramp stride not supported, got "
         << ramp->stride;
     offset_expr = ramp->base;
   } else {
-    arith::PVar<PrimExpr> ramp_base;
+    tvm::PVar<PrimExpr> ramp_base;
     int lanes = t.lanes() > 0 ? t.lanes() : 1;
-    if (arith::ramp(ramp_base, 1, lanes).Match(index)) {
+    if (tvm::ramp(ramp_base, 1, lanes).Match(index)) {
       offset_expr = ramp_base.Eval();
     }
   }
@@ -4308,8 +4531,8 @@ std::string CodeGenTileLangCuTeDSL::GetBufferRef_(DataType t,
           : index_str;
   const int scalarized_div_by =
       scalarized_local_vector_buffer &&
-              buffer_element_dtype.element_of().bits() < 8
-          ? 8 / buffer_element_dtype.element_of().bits()
+              tl::ElementOf(buffer_element_dtype).bits() < 8
+          ? 8 / tl::ElementOf(buffer_element_dtype).bits()
           : buffer_element_dtype.lanes();
 
   if (t == buffer_element_dtype) {
@@ -4325,11 +4548,11 @@ std::string CodeGenTileLangCuTeDSL::GetBufferRef_(DataType t,
          << scalarized_index_str << ", (" << buffer_element_dtype.lanes()
          << ",), div_by=" << scalarized_div_by << view_dtype << ")";
       return os.str();
-    } else if (is_handle_type_match && buffer_element_dtype.is_scalar() &&
+    } else if (is_handle_type_match && buffer_element_dtype.IsScalar() &&
                (scope == "local" || scope == "shared")) {
       // Tensors in these scopes are allocated as one-dimensional, so can be
-      // assessed via "[]" correctly. Other tensors may be multi-dimensional,
-      // and must be assessed via ptr, otherwise CuTeDSL will interpret "[]"
+      // accessed via "[]" correctly. Other tensors may be multi-dimensional,
+      // and must be accessed via ptr, otherwise CuTeDSL will interpret "[]"
       // access using its visiting order and layout.
       // Note: shared.dyn is excluded because its shape is set to (1,) and
       // direct indexing would cause out-of-bounds access.
@@ -4338,15 +4561,15 @@ std::string CodeGenTileLangCuTeDSL::GetBufferRef_(DataType t,
       std::ostringstream os;
       os << "tl.make_tensor_at_offset(" << ptr_str << ", " << index_str
          << ", (1,), div_by=" << scalarized_div_by << view_dtype << ")";
-      // for vector data types, ".load()" (added by BufferLoadNode) is needed
+      // for vector data types, ".load()" (added by TensorLoadObj) is needed
       // instead of "[0]"
-      if (buffer_element_dtype.is_scalar()) {
+      if (buffer_element_dtype.IsScalar()) {
         os << "[0]";
       }
       return os.str();
     }
   } else if (scalarized_local_vector_buffer &&
-             t == buffer_element_dtype.element_of()) {
+             t == tl::ElementOf(buffer_element_dtype)) {
     if (scope == "shared.dyn") {
       // shared.dyn tensors are declared with shape (1,), so subscripting them
       // would read out of bounds; take the pointer path instead.
@@ -4356,8 +4579,8 @@ std::string CodeGenTileLangCuTeDSL::GetBufferRef_(DataType t,
     return vid + "[" + index_str + "]";
   } else {
     const int num = t.bits() * t.lanes();
-    DataType storage_element_dtype = scalarized_local_vector_buffer
-                                         ? buffer_element_dtype.element_of()
+    PrimType storage_element_dtype = scalarized_local_vector_buffer
+                                         ? tl::ElementOf(buffer_element_dtype)
                                          : buffer_element_dtype;
     const int den =
         storage_element_dtype.bits() * storage_element_dtype.lanes();
@@ -4373,42 +4596,41 @@ std::string CodeGenTileLangCuTeDSL::GetBufferRef_(DataType t,
   }
 }
 
-void CodeGenTileLangCuTeDSL::BindThreadIndex_(const IterVar &iv) {
-  ICHECK(!var_idmap_.count(iv->var.get()));
+void CodeGenTileLangCuTeDSL::BindThreadIndex_(const PrimVar &var,
+                                              const ffi::String &thread_tag) {
+  ICHECK(!var_idmap_.count(var.get()));
 
-  const std::string thread_tag =
-      !iv->thread_tag.empty() ? iv->thread_tag : iv->var->name_hint;
-  ICHECK(thread_tag == "threadIdx.x" || thread_tag == "threadIdx.y" ||
-         thread_tag == "threadIdx.z" || thread_tag == "blockIdx.x" ||
-         thread_tag == "blockIdx.y" || thread_tag == "blockIdx.z");
+  const std::string tag =
+      !thread_tag.empty() ? std::string(thread_tag) : std::string(var->name);
+  ICHECK(tag == "threadIdx.x" || tag == "threadIdx.y" || tag == "threadIdx.z" ||
+         tag == "blockIdx.x" || tag == "blockIdx.y" || tag == "blockIdx.z");
 
   // cute.arch.thread_idx() and block_idx() are Int32
-  DataType from_dtype = DataType::Int(32);
-  var_idmap_[iv->var.get()] =
-      CastFromTo_(thread_tag, from_dtype, iv->var.dtype());
+  PrimType from_dtype = PrimType::Int(32);
+  var_idmap_[var.get()] = CastFromTo_(tag, from_dtype, var.ty());
 }
 
-void CodeGenTileLangCuTeDSL::PrintStorageSync_(const CallNode *op) {
-  auto args = op->args;
-  const std::string &sync = args[0].as<StringImmNode>()->value;
+void CodeGenTileLangCuTeDSL::PrintStorageSync_(const CallObj *op) {
+  const auto &args = op->args;
+  const std::string sync = GetStringImmArg(args[0]);
   if (sync == "warp") {
     // do nothing
   } else if (sync == "shared" || sync == "shared.dyn") {
     PrintIndent();
-    if (args.size() == 1) {
+    if (args.size() == 1U) {
       stream << "tl.sync_threads()\n";
-    } else if (args.size() == 2) {
-      ICHECK(args[1].dtype().is_int())
-          << "storage_sync barrier_id must be integer type, got "
-          << args[1].dtype();
+    } else if (args.size() == 2U) {
+      PrimType arg1_ty = args[1].as_or_throw<PrimExpr>().ty();
+      ICHECK(IsInt(arg1_ty))
+          << "storage_sync barrier_id must be integer type, got " << arg1_ty;
       stream << "tl.sync_thread_partial(" << PrintExpr_(args[1]) << ")\n";
-    } else if (args.size() == 3) {
-      ICHECK(args[1].dtype().is_int())
-          << "storage_sync barrier_id must be integer type, got "
-          << args[1].dtype();
-      ICHECK(args[2].dtype().is_int())
-          << "storage_sync thread_count must be integer type, got "
-          << args[2].dtype();
+    } else if (args.size() == 3U) {
+      PrimType arg1_ty = args[1].as_or_throw<PrimExpr>().ty();
+      PrimType arg2_ty = args[2].as_or_throw<PrimExpr>().ty();
+      ICHECK(IsInt(arg1_ty))
+          << "storage_sync barrier_id must be integer type, got " << arg1_ty;
+      ICHECK(IsInt(arg2_ty))
+          << "storage_sync thread_count must be integer type, got " << arg2_ty;
       stream << "tl.sync_thread_partial(" << PrintExpr_(args[1]) << ", "
              << PrintExpr_(args[2]) << ")\n";
     } else {
@@ -4425,5 +4647,5 @@ void CodeGenTileLangCuTeDSL::PrintStorageSync_(const CallNode *op) {
   }
 }
 
-} // namespace codegen
-} // namespace tvm
+}  // namespace codegen
+}  // namespace tvm

@@ -1,18 +1,25 @@
 /*!
  * \file lower_access_ptr.cc
- * \brief Lower TileLang frontend `tl.access_ptr` to
- * `tir.builtin.tvm_access_ptr`.
+ * \brief Lower TileLang frontend `tl.access_ptr` to `tl.tvm_access_ptr`.
  */
 
-#include "support/check.h"
-#include <tvm/ir/cast.h>
-#include <tvm/tirx/builtin.h>
-#include <tvm/tirx/op.h>
+#include <tvm/ffi/container/array.h>
+#include <tvm/ffi/reflection/registry.h>
+#include <tvm/ir/expr.h>
+#include <tvm/ir/prim/expr.h>
+#include <tvm/ir/prim/op.h>
+#include <tvm/tirx/expr.h>
+#include <tvm/tirx/function.h>
+#include <tvm/tirx/stmt.h>
 #include <tvm/tirx/stmt_functor.h>
 #include <tvm/tirx/transform.h>
 
+#include <utility>
+
 #include "../op/builtin.h"
 #include "common/access_ptr_utils.h"
+#include "support/check.h"
+#include "support/tirx_compat.h"
 
 namespace tvm {
 namespace tl {
@@ -22,111 +29,95 @@ using namespace ffi;
 
 namespace {
 
-DataType IndexDTypeFromBuffer(const Buffer &buffer) {
-  if (!buffer.defined() || buffer->shape.empty()) {
-    return DataType::Int(32);
-  }
-  return buffer->shape[0].dtype();
-}
-
-Array<PrimExpr> RowMajorStrides(const Buffer &buffer) {
-  int ndim = static_cast<int>(buffer->shape.size());
-  Array<PrimExpr> strides;
-  DataType idx_dtype = IndexDTypeFromBuffer(buffer);
-  for (int i = 0; i < ndim; ++i) {
-    PrimExpr stride = make_const(idx_dtype, 1);
-    for (int j = i + 1; j < ndim; ++j) {
-      stride = stride * buffer->shape[j];
-    }
-    strides.push_back(stride);
-  }
-  return strides;
-}
-
-PrimExpr BaseIndexForOffset(const PrimExpr &index) {
-  if (const auto *ramp = index.as<RampNode>()) {
+PrimExpr BaseIndexForOffset(const PrimExpr& index) {
+  if (const auto* ramp = index.as<prim::RampObj>()) {
     return ramp->base;
   }
-  if (const auto *broadcast = index.as<BroadcastNode>()) {
+  if (const auto* broadcast = index.as<prim::BroadcastObj>()) {
     return broadcast->value;
   }
   return index;
 }
 
-PrimExpr LinearOffsetFromLoad(const BufferLoad &load) {
-  Buffer buffer = load->buffer;
-  ICHECK(buffer.defined());
-  int ndim = static_cast<int>(buffer->shape.size());
-  ICHECK_EQ(static_cast<int>(load->indices.size()), ndim)
-      << "tl.access_ptr expects a BufferLoad with indices matching buffer ndim";
+PrimExpr LinearOffsetFromLoad(const TensorLoad& load) {
+  TensorVar tensor = load->source.as_or_throw<TensorVar>();
+  ICHECK(tensor.defined());
+  const TensorType tensor_ty = tensor.ty();
+  const size_t ndim = tensor_ty->shape.size();
+  ICHECK_EQ(load->indices.size(), ndim)
+      << "tl.access_ptr expects a TensorLoad with indices matching tensor ndim";
 
-  Array<PrimExpr> strides;
-  if (!buffer->strides.empty() &&
-      buffer->strides.size() == buffer->shape.size()) {
-    strides = buffer->strides;
-  } else {
-    strides = RowMajorStrides(buffer);
+  Array<PrimExpr> base_indices;
+  base_indices.reserve(ndim);
+  for (size_t i = 0; i < ndim; ++i) {
+    base_indices.push_back(BaseIndexForOffset(load->indices[i]));
   }
 
-  DataType idx_dtype = IndexDTypeFromBuffer(buffer);
-  PrimExpr offset = make_const(idx_dtype, 0);
-  for (int i = 0; i < ndim; ++i) {
-    PrimExpr idx = BaseIndexForOffset(load->indices[i]);
-    offset = offset + idx * strides[i];
-  }
-  return offset;
+  Array<PrimExpr> offsets = tensor_ty->ElemOffset(std::move(base_indices));
+  ICHECK_EQ(offsets.size(), 1U) << "tl.access_ptr expects a single linear element offset";
+  return offsets[0];
 }
 
 class AccessPtrLowerer : public StmtExprMutator {
-public:
-  PrimExpr VisitExpr_(const CallNode *op) final {
+ public:
+  using StmtExprMutator::Mutate;
+  using StmtExprMutator::Mutate_;
+
+  static tirx::Function Apply(tirx::Function f) {
+    if (!f.defined() || !f->body.defined()) {
+      return f;
+    }
+    auto lowerer = ffi::make_object<AccessPtrLowerer>();
+    auto body_res = lowerer->Mutate(f->body, ffi::InplaceMode::kDisallow);
+    if (!body_res.UnchangedOrSameAs(f->body)) {
+      f.CopyOnWrite()->body = std::move(body_res).ValueUnchecked();
+    }
+    return f;
+  }
+
+ private:
+  ffi::UnchangedOr<Expr> Mutate_(const CallObj* op, ffi::InplaceMode inplace_mode) final {
     if (!op->op.same_as(tl::access_ptr())) {
-      return StmtExprMutator::VisitExpr_(op);
+      return StmtExprMutator::Mutate_(op, inplace_mode);
     }
 
     ICHECK_EQ(op->args.size(), 3U)
-        << "tl.access_ptr expects 3 args: (BufferLoad, extent, rw_mask)";
+        << "tl.access_ptr expects 3 args: (TensorLoad, extent, rw_mask)";
 
-    auto visit_expr = [this](const PrimExpr &expr) {
-      return this->VisitExpr(expr);
+    auto visit_expr = [this, inplace_mode](const PrimExpr& expr) -> PrimExpr {
+      return this->Mutate(expr, inplace_mode).ValueOrUnchanged(expr);
     };
-    BufferLoad base_load = detail::VisitAccessPtrBase(op->args[0], visit_expr);
-    Buffer buffer = base_load->buffer;
-    ICHECK(buffer.defined());
+    TensorLoad base_load = detail::VisitAccessPtrBase(op->args[0], visit_expr);
+    TensorVar tensor = base_load->source.as_or_throw<TensorVar>();
+    ICHECK(tensor.defined());
 
-    PrimExpr extent = VisitExpr(op->args[1]);
-    PrimExpr rw_mask = VisitExpr(op->args[2]);
+    PrimExpr orig_extent = op->args[1].as_or_throw<PrimExpr>();
+    PrimExpr orig_rw_mask = op->args[2].as_or_throw<PrimExpr>();
+    PrimExpr extent = Mutate(orig_extent, inplace_mode).ValueOrUnchanged(orig_extent);
+    PrimExpr rw_mask = Mutate(orig_rw_mask, inplace_mode).ValueOrUnchanged(orig_rw_mask);
 
-    PrimExpr ptype = tirx::TypeAnnotation(buffer->dtype);
-    PrimExpr data = buffer->data;
-    PrimExpr offset = buffer->elem_offset + LinearOffsetFromLoad(base_load);
+    PrimExpr ptype = tl::TypeAnnotation(tensor.dtype(), op->loc);
+    Expr data = tensor.data();
+    PrimExpr offset = LinearOffsetFromLoad(base_load);
 
-    Array<PrimExpr> args{ptype, data, offset, extent, rw_mask};
-    return Call(DataType::Handle(), builtin::tvm_access_ptr(), args);
+    Array<Expr> args{std::move(ptype), std::move(data), std::move(offset), std::move(extent),
+                     std::move(rw_mask)};
+    return Call(tensor.ty()->DataPtrType(), tl::tvm_access_ptr(), std::move(args), std::nullopt,
+                {}, op->loc);
   }
 };
 
-PrimFunc LowerAccessPtrPrimFunc(PrimFunc f) {
-  if (!f.defined() || !f->body.defined()) {
-    return f;
-  }
-  AccessPtrLowerer lowerer;
-  PrimFuncNode *n = f.CopyOnWrite();
-  n->body = lowerer(std::move(n->body));
-  return f;
-}
-
-} // namespace
+}  // namespace
 
 namespace transform {
 
 tvm::transform::Pass LowerAccessPtr() {
-  auto pass_func = [](PrimFunc f, const IRModule &m,
-                      const tvm::transform::PassContext &ctx) {
-    return LowerAccessPtrPrimFunc(std::move(f));
+  auto pass_func = [](tirx::Function f, IRModule m, tvm::transform::PassContext ctx) {
+    (void)m;
+    (void)ctx;
+    return AccessPtrLowerer::Apply(std::move(f));
   };
-  return tvm::tirx::transform::CreatePrimFuncPass(pass_func, 0,
-                                                  "tl.LowerAccessPtr", {});
+  return tvm::tirx::transform::CreateFunctionPass(pass_func, 0, "tl.LowerAccessPtr");
 }
 
 TVM_FFI_STATIC_INIT_BLOCK() {
@@ -134,7 +125,7 @@ TVM_FFI_STATIC_INIT_BLOCK() {
   refl::GlobalDef().def("tl.transform.LowerAccessPtr", LowerAccessPtr);
 }
 
-} // namespace transform
+}  // namespace transform
 
-} // namespace tl
-} // namespace tvm
+}  // namespace tl
+}  // namespace tvm

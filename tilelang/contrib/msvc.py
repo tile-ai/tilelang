@@ -10,9 +10,11 @@ import shutil
 import subprocess
 import tempfile
 
-from tvm.base import py_str
-
 from tilelang.env import TL_LIBS
+
+
+def _py_str(x):
+    return x.decode("utf-8", errors="replace") if isinstance(x, (bytes, bytearray)) else str(x)
 
 _MSVC_ENV_ERROR: str | None = None
 
@@ -436,7 +438,7 @@ def create_shared(output: str, objects, options=None, cc=None, cwd=None, ccache_
         out, _ = proc.communicate()
         if proc.returncode != 0:
             msg = "Compilation error:\n"
-            msg += py_str(out)
+            msg += _py_str(out)
             msg += "\nCommand line: " + " ".join(cmd)
             raise RuntimeError(msg)
 

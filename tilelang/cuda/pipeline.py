@@ -1,9 +1,9 @@
 from __future__ import annotations
 
-from tvm import IRModule, s_tir, tirx
-from tvm.target import Target
-from tvm.tirx import PrimFunc, SBlock
-from tvm.tirx.stmt_functor import post_order_visit
+import tvm_ffi
+from tvm_tirx import IRModule, ir, tirx
+from tvm_tirx.target import Target
+from tvm_tirx.tirx import Function
 
 import tilelang
 from tilelang.backend.pass_pipeline import PassPipeline
@@ -54,14 +54,19 @@ def _module_has_shared_barrier(mod: IRModule) -> bool:
 
     def visit(node):
         nonlocal found
-        if isinstance(node, SBlock):
-            for buffer in node.alloc_buffers:
-                if buffer.scope() in ("shared.barrier", "shared.cluster_barrier"):
-                    found = True
+        if (
+            isinstance(node, ir.Bind)
+            and tirx.is_tensor_var(node.var)
+            and str(node.var.scope()) in ("shared.barrier", "shared.cluster_barrier")
+        ):
+            found = True
+            raise tvm_ffi.VisitInterrupt()
 
     for _, func in mod.functions.items():
-        if isinstance(func, PrimFunc):
-            post_order_visit(func.body, visit)
+        if isinstance(func, Function):
+            tvm_ffi.structural_walk(func.body, visit)
+            if found:
+                break
     return found
 
 
@@ -174,7 +179,7 @@ def CUDAPassPipelineBodyPrologue(mod: IRModule, target: Target) -> IRModule:
     # TODO(lei): return to tir pass when kSymbolicBound simplification
     # is merged into tvm.
     mod = tilelang.transform.Simplify()(mod)
-    # Hoist any root-block annotations to PrimFunc attrs if pass is available
+    # Hoist any root-block annotations to Function attrs if pass is available
     mod = tilelang.transform.HoistNonRestrictParams()(mod)
     return mod
 
@@ -222,28 +227,18 @@ def CUDAPassPipelineBody(mod: IRModule, target: Target) -> IRModule:
     # ConfigIndexBitwidth must be applied after FlattenBuffer
     # as it will flatten index computing
     mod = tilelang.transform.ConfigIndexBitwidth()(mod)
-    mod = tirx.transform.Simplify()(mod)
+    mod = tirx.transform.StmtSimplify()(mod)
     mod = tilelang.transform.VectorizeLoop(enable_vectorize=allow_vectorize(pass_ctx=pass_ctx))(mod)
     mod = tilelang.transform.StorageRewrite()(mod)
     mod = tilelang.transform.LoopUnswitching()(mod)
     mod = tilelang.transform.UnrollLoop()(mod)
-    mod = s_tir.transform.RenormalizeSplitPattern()(mod)
-    mod = tirx.transform.Simplify()(mod)
+    mod = tirx.transform.RenormalizeSplitPattern()(mod)
+    mod = tirx.transform.StmtSimplify()(mod)
     mod = tirx.transform.RemoveNoOp()(mod)
-    mod = s_tir.transform.HoistIfThenElse()(mod)
+    mod = tirx.transform.HoistIf()(mod)
 
     mod = tirx.transform.VerifyMemory()(mod)
     mod = tirx.transform.AnnotateEntryFunc()(mod)
-    # TODO(lei): This is a hack to make sure the
-    # thread level allreduce pass can be applied
-    # in TL. As Tl only use one thread dimension
-    # the var binding information will be lost
-    # in the lowering process with Legalization
-    # and Simplify pass.
-    # We can find a way better to create var instead
-    # of putting the LowerThreadAllreduce before
-    # the Legalization.
-    mod = s_tir.transform.InferFragment()(mod)
     mod = tilelang.transform.LowerThreadAllreduce()(mod)
 
     # @CUDA-specific
@@ -266,7 +261,7 @@ def CUDAPassPipelineBody(mod: IRModule, target: Target) -> IRModule:
 
     # @CUDA-specific
     # InjectFenceProxy is a no-op on targets that lack the TMA / async-proxy
-    # programming model; the pass itself checks the PrimFunc's target.
+    # programming model; the pass itself checks the Function's target.
     mod = tilelang.cuda.transform.InjectFenceProxy()(mod)
 
     mod = tilelang.transform.ThreadSync(["shared", "shared.dyn"])(mod)

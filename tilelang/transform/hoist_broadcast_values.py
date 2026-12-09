@@ -1,99 +1,96 @@
-from tvm import tirx
-from tvm.tirx import (
-    BufferStore,
-    Broadcast,
-    Var,
-    PrimFunc,
-    PyStmtExprMutator,
-    SeqStmt,
-)
-from tvm.tirx.stmt import Bind
-from tvm.tirx.transform import prim_func_pass
+from __future__ import annotations
 
-from tilelang.ir import get_stmt_span, stamp_stmt_spans
-
-
-@tirx.functor.mutator
-class HoistBroadcastValuesMutator(PyStmtExprMutator):
-    def __init__(self):
-        super().__init__()
-        self.pending_defs = []
-        self.hoist_enabled = False
-
-    def visit_broadcast_(self, op):
-        if self.hoist_enabled and isinstance(op.value, (tirx.IntImm, tirx.FloatImm)):
-            val = self.visit_expr(op.value)
-            new_var = Var("broadcast_var", dtype=val.dtype)
-            self.pending_defs.append((new_var, val))
-            return Broadcast(new_var, op.lanes)
-        return Broadcast(self.visit_expr(op.value), self.visit_expr(op.lanes))
-
-    def visit_buffer_store_(self, op: BufferStore):
-        saved_hoist_enabled = self.hoist_enabled
-        saved_pending_defs = self.pending_defs
-
-        self.hoist_enabled = True
-        self.pending_defs = []
-
-        new_indices = [self.visit_expr(idx) for idx in op.indices]
-        new_stmt = BufferStore(op.buffer, self.visit_expr(op.value), new_indices)
-
-        if self.pending_defs:
-            stmts = [Bind(var, val) for var, val in self.pending_defs]
-            stmts.append(new_stmt)
-            new_stmt = SeqStmt(stmts)
-
-        self.hoist_enabled = saved_hoist_enabled
-        self.pending_defs = saved_pending_defs
-
-        stamp_stmt_spans(new_stmt, get_stmt_span(op))
-        return new_stmt
-
-    def visit_bind_(self, op: Bind):
-        saved_hoist_enabled = self.hoist_enabled
-        saved_pending_defs = self.pending_defs
-
-        self.hoist_enabled = True
-        self.pending_defs = []
-
-        new_value = self.visit_expr(op.value)
-
-        new_stmt = Bind(op.var, new_value)
-
-        if self.pending_defs:
-            stmts = [Bind(var, val) for var, val in self.pending_defs]
-            stmts.append(new_stmt)
-            new_stmt = SeqStmt(stmts)
-
-        self.hoist_enabled = saved_hoist_enabled
-        self.pending_defs = saved_pending_defs
-
-        stamp_stmt_spans(new_stmt, get_stmt_span(op))
-        return new_stmt
+import tvm_ffi
+from tvm_tirx import ir, prim
+from tvm_tirx.ir import Bind, FloatImm, IntImm, PrimType, SeqStmt, TensorStore, Var
+from tvm_tirx.tirx import Function
+from tvm_tirx.tirx.transform import function_pass
 
 
 def HoistBroadcastValues():
     """
-    TVM Pass: HoistBroadcastValues.
+    TIRx Pass: HoistBroadcastValues.
 
     This pass scans the TIR for Broadcast operations involving immediate constants (IntImm, FloatImm).
     It extracts these constants into variables defined via Bind immediately preceding
     the statement where the broadcast occurs.
-
-    Example Transformation:
-    -----------------------
-    Before:
-        A[i] = B[i] + T.Broadcast(3.14, 4) + T.Broadcast(3.14, 4)
-
-    After:
-        bv_3_14 = 3.14
-        bv_3_14_1 = 3.14
-        A[i] = B[i] + T.Broadcast(bv_3_14, 4) + T.Broadcast(bv_3_14_1, 4)
     """
 
-    def pass_fn(func: PrimFunc, mod, ctx):
-        mutator = HoistBroadcastValuesMutator()
-        new_body = mutator.visit_stmt(func.body)
-        return func.with_body(new_body, span=func.span)
+    def pass_fn(func: Function, mod, ctx):
+        hoist_enabled = False
+        pending_defs: list[tuple[Var, IntImm | FloatImm]] = []
 
-    return prim_func_pass(pass_fn, opt_level=0)
+        def on_broadcast(op: prim.Broadcast, mutator):
+            if hoist_enabled:
+                if isinstance(op.value, (IntImm, FloatImm)):
+                    val = mutator.mutate(op.value)
+                    new_var = Var("broadcast_var", val.ty)
+                    pending_defs.append((new_var, val))
+                    return prim.Broadcast(new_var, op.lanes, loc=op.loc)
+                if isinstance(op.value, prim.Cast) and isinstance(op.value.value, (IntImm, FloatImm)):
+                    inner = op.value.value
+                    target_ty = op.value.ty
+                    if isinstance(target_ty, PrimType) and target_ty.dtype.lanes == 1:
+                        if target_ty.dtype.is_float:
+                            val = FloatImm(target_ty, float(inner.value), loc=op.value.loc)
+                        elif target_ty.dtype.is_bool:
+                            val = ir.const(bool(inner.value), target_ty, loc=op.value.loc)
+                        else:
+                            val = IntImm(target_ty, int(inner.value), loc=op.value.loc)
+                        new_var = Var("broadcast_var", val.ty)
+                        pending_defs.append((new_var, val))
+                        return prim.Broadcast(new_var, op.lanes, loc=op.loc)
+            return mutator.default_mutate(op)
+
+        def on_tensor_store(op: TensorStore, mutator):
+            nonlocal hoist_enabled, pending_defs
+            saved_hoist = hoist_enabled
+            saved_defs = pending_defs
+
+            hoist_enabled = True
+            pending_defs = []
+            try:
+                new_indices = [mutator.mutate(idx) for idx in op.indices]
+                new_value = mutator.mutate(op.value)
+                new_stmt = TensorStore(op.dest, new_indices, new_value, loc=op.loc)
+
+                if pending_defs:
+                    stmts = [Bind(var, val, loc=op.loc) for var, val in pending_defs]
+                    stmts.append(new_stmt)
+                    return SeqStmt(stmts, loc=op.loc)
+                return new_stmt
+            finally:
+                hoist_enabled = saved_hoist
+                pending_defs = saved_defs
+
+        def on_bind(op: Bind, mutator):
+            nonlocal hoist_enabled, pending_defs
+            saved_hoist = hoist_enabled
+            saved_defs = pending_defs
+
+            hoist_enabled = True
+            pending_defs = []
+            try:
+                new_value = mutator.mutate(op.value)
+                new_stmt = Bind(op.var, new_value, loc=op.loc)
+
+                if pending_defs:
+                    stmts = [Bind(var, val, loc=op.loc) for var, val in pending_defs]
+                    stmts.append(new_stmt)
+                    return SeqStmt(stmts, loc=op.loc)
+                return new_stmt
+            finally:
+                hoist_enabled = saved_hoist
+                pending_defs = saved_defs
+
+        new_body = tvm_ffi.structural_mutate(
+            func.body,
+            [
+                (prim.Broadcast, on_broadcast),
+                (TensorStore, on_tensor_store),
+                (Bind, on_bind),
+            ],
+        )
+        return func.with_body(new_body, loc=func.loc)
+
+    return function_pass(pass_fn, opt_level=0, name="tl.HoistBroadcastValues")

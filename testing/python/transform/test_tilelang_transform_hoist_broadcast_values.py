@@ -68,13 +68,13 @@ def test_transform_hoist():
     @T.prim_func
     def before():
         with T.Kernel(8):
-            A_shared = T.decl_buffer((256), T.float8_e4m3fn, scope="shared.dyn")
+            A_shared = T.alloc_shared((256,), T.float8_e4m3fn, scope="shared.dyn")
             A_shared[0:8] = T.Broadcast(T.float8_e4m3fn(1.2), 8) + T.Broadcast(T.float8_e4m3fn(3.4), 8)
 
     @T.prim_func
     def after():
         with T.Kernel(8):
-            A_shared = T.decl_buffer((256), T.float8_e4m3fn, scope="shared.dyn")
+            A_shared = T.alloc_shared((256,), T.float8_e4m3fn, scope="shared.dyn")
             broadcast_var: T.float8_e4m3fn = T.float8_e4m3fn(1.2)
             broadcast_var_1: T.float8_e4m3fn = T.float8_e4m3fn(3.4)
             A_shared[0:8] = T.Broadcast(broadcast_var, 8) + T.Broadcast(broadcast_var_1, 8)
@@ -86,14 +86,14 @@ def test_transform_hoist_let_stmt():
     @T.prim_func
     def before():
         with T.Kernel(8):
-            A_shared = T.decl_buffer((256), T.float8_e4m3fn, scope="shared.dyn")
+            A_shared = T.alloc_shared((256,), T.float8_e4m3fn, scope="shared.dyn")
             val: T.float8_e4m3fnx8 = T.Broadcast(T.float8_e4m3fn(1.2), 8) + T.Broadcast(T.float8_e4m3fn(3.4), 8)
             A_shared[0:8] = val
 
     @T.prim_func
     def after():
         with T.Kernel(8):
-            A_shared = T.decl_buffer((256), T.float8_e4m3fn, scope="shared.dyn")
+            A_shared = T.alloc_shared((256,), T.float8_e4m3fn, scope="shared.dyn")
             broadcast_var: T.float8_e4m3fn = T.float8_e4m3fn(1.2)
             broadcast_var_1: T.float8_e4m3fn = T.float8_e4m3fn(3.4)
             val: T.float8_e4m3fnx8 = T.Broadcast(broadcast_var, 8) + T.Broadcast(broadcast_var_1, 8)
@@ -112,7 +112,7 @@ def test_transform_hoist_let_stmt_with_nested_bufferstore_broadcasts():
     @T.prim_func
     def before():
         with T.Kernel(8):
-            A_shared = T.decl_buffer((256), T.float8_e4m3fn, scope="shared.dyn")
+            A_shared = T.alloc_shared((256,), T.float8_e4m3fn, scope="shared.dyn")
             # LetStmt value has broadcasts
             val: T.float8_e4m3fnx8 = T.Broadcast(T.float8_e4m3fn(1.2), 8) + T.Broadcast(T.float8_e4m3fn(3.4), 8)
             # Body is a BufferStore with additional broadcasts
@@ -121,7 +121,7 @@ def test_transform_hoist_let_stmt_with_nested_bufferstore_broadcasts():
     @T.prim_func
     def after():
         with T.Kernel(8):
-            A_shared = T.decl_buffer((256), T.float8_e4m3fn, scope="shared.dyn")
+            A_shared = T.alloc_shared((256,), T.float8_e4m3fn, scope="shared.dyn")
             # Hoisted from LetStmt value
             broadcast_var: T.float8_e4m3fn = T.float8_e4m3fn(1.2)
             broadcast_var_1: T.float8_e4m3fn = T.float8_e4m3fn(3.4)

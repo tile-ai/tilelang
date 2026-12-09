@@ -21,621 +21,937 @@
  * \file split_host_device.cc
  * \brief Split device function from host.
  */
-#include "support/check.h"
-#include <tvm/ir/cast.h>
-#include <tvm/ir/global_var_supply.h>
+
+#include <tvm/ffi/extra/structural_mutate.h>
+#include <tvm/ffi/extra/structural_visit.h>
+#include <tvm/ffi/reflection/registry.h>
+#include <tvm/ir/analysis.h>
+#include <tvm/ir/attrs.h>
+#include <tvm/ir/expr.h>
+#include <tvm/ir/function.h>
+#include <tvm/ir/location.h>
+#include <tvm/ir/module.h>
+#include <tvm/ir/op.h>
+#include <tvm/ir/prim/expr.h>
+#include <tvm/ir/prim/op.h>
+#include <tvm/ir/stmt.h>
 #include <tvm/ir/transform.h>
+#include <tvm/ir/unique_name_supply.h>
 #include <tvm/runtime/logging.h>
 #include <tvm/target/target.h>
 #include <tvm/tirx/analysis.h>
-#include <tvm/tirx/builtin.h>
 #include <tvm/tirx/expr.h>
-#include <tvm/tirx/op.h>
+#include <tvm/tirx/function.h>
+#include <tvm/tirx/op/annotation.h>
+#include <tvm/tirx/op/memory.h>
+#include <tvm/tirx/op/region.h>
+#include <tvm/tirx/stmt.h>
 #include <tvm/tirx/stmt_functor.h>
 #include <tvm/tirx/transform.h>
+#include <tvm/tirx/type.h>
 
+#include <algorithm>
+#include <functional>
 #include <sstream>
+#include <string>
+#include <tuple>
+#include <unordered_map>
 #include <unordered_set>
+#include <utility>
 #include <vector>
 
+#include "../cuda/op/builtin.h"
 #include "../op/builtin.h"
+#include "../op/utils.h"
 #include "common/assume.h"
 #include "common/attr.h"
-#include "tir/analysis/var_use_def_analysis.h"
-#include <tvm/tirx/stmt.h>
+#include "common/stmt_attr_utils.h"
+#include "support/check.h"
+#include "support/tirx_compat.h"
 
 namespace tvm {
 namespace tl {
+
 using namespace ffi;
 using namespace tirx;
 
-// This pass traverses the AST, splits the target function into host and device
-// parts, and preserves assumptions on every side that can evaluate them.
+namespace {
 
-// 1. Traverse AST and collect all optimizer assumptions into host_assumes_.
-// 2. Until the first AttrStmtNode with tvm::attr::kTarget.
-// 3. Call SplitDeviceFunc, which will create a new device function and replace
-//    the original body with a call to that function. Host-evaluable runtime
-//    checks found in the device body are attached to that host-side call.
-class HostDeviceSplitter : public tirx::StmtMutator {
-public:
-  explicit HostDeviceSplitter(
-      IRModule *device_mod,
-      std::function<GlobalVar(Optional<String>)> var_supply)
-      : device_mod_(device_mod), var_supply_(std::move(var_supply)) {}
+const Op &DeviceScopeOp() {
+  static const Op op = Op::Get("tirx.device_scope");
+  return op;
+}
 
-  void SetNonRestrictParams(const Array<tirx::Var> &params) {
-    for (auto param : params) {
-      non_restrict_params_.push_back(param);
+bool IsNoOpStmt(const Stmt &stmt) {
+  if (const auto *seq = stmt.as<SeqStmtObj>()) {
+    for (const Stmt &s : seq->seq) {
+      if (!IsNoOpStmt(s)) return false;
+    }
+    return true;
+  }
+  if (const auto *eval = stmt.as<EvaluateObj>()) {
+    if (eval->value.as<IntImmObj>() != nullptr) {
+      return true;
+    }
+  }
+  return false;
+}
+
+Optional<String> TryExtractString(const Any &val) {
+  if (auto s = val.try_cast<String>()) {
+    return s.value();
+  }
+  if (const auto *imm = val.as<StringImmObj>()) {
+    return imm->value;
+  }
+  return std::nullopt;
+}
+
+/*!
+ * \brief Check if a boolean PrimExpr can be evaluated on the host using only
+ *        scalar kernel parameters.
+ */
+class HostEvaluableConditionChecker : public StmtExprVisitor {
+ public:
+  using StmtExprVisitor::Visit;
+  using StmtExprVisitor::Visit_;
+
+  explicit HostEvaluableConditionChecker(const Array<Var> &params) {
+    for (const Var &param : params) {
+      if (param->ty.as<PrimTypeObj>() != nullptr) {
+        params_.insert(param);
+      }
     }
   }
 
-  void SetClusterDims(Array<Integer> cluster_dims) {
+  bool Check(const PrimExpr &condition) {
+    if (!IsBoolType(condition.ty()) || !condition.ty().IsScalar()) {
+      return false;
+    }
+    Visit(condition);
+    return is_host_evaluable_;
+  }
+
+ private:
+  Optional<VisitInterrupt> Visit_(const VarObj *op) final {
+    if (def_region_kind() == kTVMFFIDefRegionKindNone &&
+        !params_.count(GetRef<Var>(op))) {
+      is_host_evaluable_ = false;
+    }
+    return std::nullopt;
+  }
+
+  Optional<VisitInterrupt> Visit_(const TensorLoadObj *) final {
+    is_host_evaluable_ = false;
+    return std::nullopt;
+  }
+
+  Optional<VisitInterrupt> Visit_(const CallObj *) final {
+    // Device intrinsics and memory-dependent calls cannot be evaluated by
+    // the host launcher. Keep this deliberately conservative; ordinary
+    // shape constraints use arithmetic expression nodes rather than calls.
+    is_host_evaluable_ = false;
+    return std::nullopt;
+  }
+
+  std::unordered_set<Var, ObjectPtrHash, ObjectPtrEqual> params_;
+  bool is_host_evaluable_{true};
+};
+
+struct RuntimeCheckInfo {
+  PrimExpr condition;
+  Optional<String> message;
+  Location loc;
+};
+
+struct HostAssumeInfo {
+  PrimExpr condition;
+  Optional<String> message;
+  Location loc;
+};
+
+/*!
+ * \brief Collect unconditional host-evaluable runtime checks from a device body.
+ */
+class DeviceRuntimeCheckCollector : public StmtExprVisitor {
+ public:
+  using StmtExprVisitor::Visit;
+  using StmtExprVisitor::Visit_;
+
+  static std::vector<RuntimeCheckInfo> Collect(const Stmt &body,
+                                               const Array<Var> &params) {
+    auto collector = ffi::make_object<DeviceRuntimeCheckCollector>(params);
+    collector->Visit(body);
+    return std::move(collector->runtime_checks_);
+  }
+
+  explicit DeviceRuntimeCheckCollector(const Array<Var> &params)
+      : params_(params) {}
+
+ private:
+  Optional<VisitInterrupt> Visit(AnyView value) override {
+    if (value.as<ExprObj>()) return std::nullopt;
+    return StmtExprVisitor::Visit(value);
+  }
+
+  Optional<VisitInterrupt> Visit_(const EvaluateObj *op) final {
+    if (conditional_scope_depth_ == 0) {
+      if (const auto *call = op->value.as<CallObj>()) {
+        if (call->op.same_as(tirx::assume_always_op()) &&
+            AssumeRequiresRuntimeCheck(call) && !call->args.empty()) {
+          if (auto cond = call->args[0].as<PrimExpr>()) {
+            auto checker =
+                ffi::make_object<HostEvaluableConditionChecker>(params_);
+            if (checker->Check(cond.value())) {
+              Optional<String> msg = GetAssumeMessage(call);
+              if (!msg.has_value()) {
+                std::ostringstream os;
+                os << "Assume: " << cond.value();
+                msg = String(os.str());
+              }
+              runtime_checks_.push_back({cond.value(), msg, op->loc});
+            }
+          }
+        }
+      }
+    }
+    return std::nullopt;
+  }
+
+  Optional<VisitInterrupt> Visit_(const IfObj *op) final {
+    ++conditional_scope_depth_;
+    auto intr = StmtExprVisitor::Visit_(op);
+    --conditional_scope_depth_;
+    return intr;
+  }
+
+  Optional<VisitInterrupt> Visit_(const ForObj *op) final {
+    ++conditional_scope_depth_;
+    auto intr = StmtExprVisitor::Visit_(op);
+    --conditional_scope_depth_;
+    return intr;
+  }
+
+  Optional<VisitInterrupt> Visit_(const WhileObj *op) final {
+    ++conditional_scope_depth_;
+    auto intr = StmtExprVisitor::Visit_(op);
+    --conditional_scope_depth_;
+    return intr;
+  }
+
+  Array<Var> params_;
+  std::vector<RuntimeCheckInfo> runtime_checks_;
+  int conditional_scope_depth_{0};
+};
+
+/*!
+ * \brief Strip runtime-check markers from device-side `assume_always` calls,
+ *        keeping them as pure optimizer assumptions.
+ */
+class RuntimeCheckMarkerRemover : public StmtExprMutator {
+ public:
+  using StmtExprMutator::Mutate;
+  using StmtExprMutator::Mutate_;
+
+  static Stmt Remove(const Stmt &body) {
+    auto remover = ffi::make_object<RuntimeCheckMarkerRemover>();
+    return remover->Mutate(body, InplaceMode::kDisallow).ValueOrUnchanged(body);
+  }
+
+  UnchangedOr<Any> Mutate(AnyView input, InplaceMode inplace_mode) override {
+    if (input.as<ExprObj>()) return ffi::Unchanged();
+    return StmtExprMutator::Mutate(input, inplace_mode);
+  }
+
+  UnchangedOr<Stmt> Mutate_(const EvaluateObj *op,
+                            InplaceMode inplace_mode) final {
+    (void)inplace_mode;
+    if (const auto *call = op->value.as<CallObj>()) {
+      if (call->op.same_as(tirx::assume_always_op()) &&
+          AssumeRequiresRuntimeCheck(call) && !call->args.empty()) {
+        if (auto cond = call->args[0].as<PrimExpr>()) {
+          return MakeAssumeAlwaysStmt(cond.value(),
+                                      /*requires_runtime_check=*/false,
+                                      GetAssumeMessage(call), op->loc);
+        }
+      }
+    }
+    return ffi::Unchanged();
+  }
+};
+
+/*!
+ * \brief Extract `tl.kernel_name`, `code_block_source`, and
+ *        `code_block_entry_name` from RegionStmt nodes inside a device region
+ *        and strip nested `tirx.device_scope` regions.
+ */
+class DeviceKernelAttrExtractor : public StmtExprMutator {
+ public:
+  using StmtExprMutator::Mutate;
+  using StmtExprMutator::Mutate_;
+
+  static Stmt Extract(const Stmt &body, Optional<String> *code_block_source,
+                      Optional<String> *code_block_entry_name,
+                      Optional<String> *kernel_name) {
+    auto extractor = ffi::make_object<DeviceKernelAttrExtractor>(
+        code_block_source, code_block_entry_name, kernel_name);
+    return extractor->Mutate(body, InplaceMode::kDisallow)
+        .ValueOrUnchanged(body);
+  }
+
+  DeviceKernelAttrExtractor(Optional<String> *code_block_source,
+                            Optional<String> *code_block_entry_name,
+                            Optional<String> *kernel_name)
+      : code_block_source_(code_block_source),
+        code_block_entry_name_(code_block_entry_name),
+        kernel_name_(kernel_name) {}
+
+  UnchangedOr<Any> Mutate(AnyView input, InplaceMode inplace_mode) override {
+    if (input.as<ExprObj>()) return ffi::Unchanged();
+    return StmtExprMutator::Mutate(input, inplace_mode);
+  }
+
+  UnchangedOr<Stmt> Mutate_(const RegionStmtObj *op,
+                            InplaceMode inplace_mode) final {
+    if (op->op.same_as(DeviceScopeOp())) {
+      return Mutate(op->body, inplace_mode).ValueOrUnchanged(op->body);
+    }
+    if (op->op.same_as(region_op::kernel_name())) {
+      Optional<String> name;
+      if (!op->args.empty()) {
+        name = TryExtractString(op->args[0]);
+      }
+      if (!name.has_value()) {
+        if (auto val = op->attrs->dict.Get(tl::attr::kKernelName)) {
+          name = TryExtractString(val.value());
+        }
+      }
+      ICHECK(name.has_value()) << "Expected `" << tl::attr::kKernelName
+                               << "` region to carry a string kernel name";
+      ICHECK(!kernel_name_->has_value())
+          << "Multiple kernel names in a single device region";
+      *kernel_name_ = name.value();
+      return Mutate(op->body, inplace_mode).ValueOrUnchanged(op->body);
+    }
+    if (op->op.same_as(region_op::code_block())) {
+      bool stripped = false;
+      if (auto val = op->attrs->dict.Get(tl::attr::kCodeBlockSource)) {
+        auto src = TryExtractString(val.value());
+        ICHECK(src.has_value())
+            << "Expected `" << tl::attr::kCodeBlockSource
+            << "` attribute to carry a string value";
+        *code_block_source_ = src.value();
+        stripped = true;
+      }
+      if (auto val = op->attrs->dict.Get(tl::attr::kCodeBlockEntryName)) {
+        auto entry = TryExtractString(val.value());
+        ICHECK(entry.has_value())
+            << "Expected `" << tl::attr::kCodeBlockEntryName
+            << "` attribute to carry a string value";
+        *code_block_entry_name_ = entry.value();
+        stripped = true;
+      }
+      if (stripped) {
+        return Mutate(op->body, inplace_mode).ValueOrUnchanged(op->body);
+      }
+    }
+
+    // Also inspect RegionStmt attrs (e.g. kernel_root) for kernel_name /
+    // code_block_* metadata attached on the root block.
+    bool attrs_modified = false;
+    Map<String, Any> new_dict = op->attrs->dict;
+    if (auto val = new_dict.Get(tl::attr::kKernelName)) {
+      if (auto name = TryExtractString(val.value())) {
+        ICHECK(!kernel_name_->has_value() ||
+               kernel_name_->value() == name.value())
+            << "Multiple kernel names in a single device region";
+        *kernel_name_ = name.value();
+        new_dict.erase(tl::attr::kKernelName);
+        attrs_modified = true;
+      }
+    }
+    if (auto val = new_dict.Get(tl::attr::kCodeBlockSource)) {
+      if (auto src = TryExtractString(val.value())) {
+        *code_block_source_ = src.value();
+        new_dict.erase(tl::attr::kCodeBlockSource);
+        attrs_modified = true;
+      }
+    }
+    if (auto val = new_dict.Get(tl::attr::kCodeBlockEntryName)) {
+      if (auto entry = TryExtractString(val.value())) {
+        *code_block_entry_name_ = entry.value();
+        new_dict.erase(tl::attr::kCodeBlockEntryName);
+        attrs_modified = true;
+      }
+    }
+
+    SeqStmt new_body =
+        Mutate(op->body, inplace_mode).ValueOrUnchanged(op->body);
+    if (!attrs_modified && new_body.same_as(op->body)) {
+      return ffi::Unchanged();
+    }
+    return RegionStmt(op->op, op->args, op->body_params,
+                      attrs_modified ? DictAttrs(std::move(new_dict))
+                                     : op->attrs,
+                      std::move(new_body), op->result_vars, op->loc);
+  }
+
+ private:
+  Optional<String> *code_block_source_;
+  Optional<String> *code_block_entry_name_;
+  Optional<String> *kernel_name_;
+};
+
+// Rewrite variable uses across an IR subtree using an explicit Var -> Var map.
+class DeviceVarRemapper : public StmtExprMutator {
+ public:
+  using StmtExprMutator::Mutate;
+  using StmtExprMutator::Mutate_;
+
+  explicit DeviceVarRemapper(
+      std::unordered_map<const VarObj *, Var> var_remap)
+      : var_remap_(std::move(var_remap)) {}
+
+  UnchangedOr<Expr> Mutate_(const VarObj *op, InplaceMode inplace_mode) final {
+    if (def_region_kind() == kTVMFFIDefRegionKindNone) {
+      auto it = var_remap_.find(op);
+      if (it != var_remap_.end()) {
+        return it->second;
+      }
+    }
+    return StmtExprMutator::Mutate_(op, inplace_mode);
+  }
+
+  Optional<Var> LookupVarRemap(const Var &v) const {
+    auto it = var_remap_.find(v.get());
+    if (it != var_remap_.end()) {
+      return it->second;
+    }
+    return std::nullopt;
+  }
+
+  UnchangedOr<Expr> Mutate_(const CallObj *op, InplaceMode inplace_mode) final {
+    return MutateCallWithAttrs(
+        StmtExprMutator::Mutate_(op, inplace_mode), op,
+        [this](const Expr &e) {
+          return Mutate(e, InplaceMode::kDisallow).ValueOrUnchanged(e);
+        },
+        [this](const Var &v) { return LookupVarRemap(v); });
+  }
+
+  UnchangedOr<Stmt> Mutate_(const ForObj *op, InplaceMode inplace_mode) final {
+    return MutateForWithAnnotations(
+        StmtExprMutator::Mutate_(op, inplace_mode), op,
+        [this](const Expr &e) {
+          return Mutate(e, InplaceMode::kDisallow).ValueOrUnchanged(e);
+        },
+        [this](const Var &v) { return LookupVarRemap(v); });
+  }
+
+ private:
+  std::unordered_map<const VarObj *, Var> var_remap_;
+};
+
+void SortDeviceParams(std::vector<Var> *params) {
+  std::sort(params->begin(), params->end(), [](const Var &a, const Var &b) {
+    auto sort_key = [](const Var &var) {
+      bool is_handle = var->ty.as<PtrTypeObj>() != nullptr ||
+                       var->ty.as<TensorTypeObj>() != nullptr ||
+                       var->ty.as<TensorMapTypeObj>() != nullptr;
+      return std::tuple{!is_handle, var->name};
+    };
+    return sort_key(a) < sort_key(b);
+  });
+}
+
+void FlattenAppendStmt(const Stmt &stmt, Array<Stmt> *out) {
+  if (const auto *seq = stmt.as<SeqStmtObj>()) {
+    for (const Stmt &s : seq->seq) {
+      FlattenAppendStmt(s, out);
+    }
+  } else {
+    out->push_back(stmt);
+  }
+}
+
+class HostDeviceSplitter : public StmtExprMutator {
+ public:
+  using StmtExprMutator::Mutate;
+  using StmtExprMutator::Mutate_;
+
+  explicit HostDeviceSplitter(
+      IRModule *device_mod,
+      std::function<GlobalVar(Optional<String>)> var_supply,
+      tirx::Function cur_func)
+      : device_mod_(device_mod),
+        var_supply_(std::move(var_supply)),
+        cur_func_(std::move(cur_func)) {}
+
+  void SetNonRestrictParams(Array<Var> params) {
+    non_restrict_params_ = std::move(params);
+  }
+
+  void SetClusterDims(Array<Any> cluster_dims) {
     cluster_dims_ = std::move(cluster_dims);
   }
 
-  void SetSmemAlignmentMap(Map<String, IntImm> smem_alignment_map) {
+  void SetSmemAlignmentMap(Map<String, Any> smem_alignment_map) {
     smem_alignment_map_ = std::move(smem_alignment_map);
   }
 
-  void SetHostFuncSignature(const tirx::PrimFunc &func) {
-    host_buffer_map_ = func->buffer_map;
+  void SetDtypeTags(Map<Var, String> dtype_tags) {
+    dtype_tags_ = std::move(dtype_tags);
   }
 
-  void SetSourceSpan(const Span &span) { source_span_ = span; }
+  void SetLocalVarInit(Map<Var, PrimExpr> local_var_init) {
+    local_var_init_ = std::move(local_var_init);
+  }
 
-  tirx::Stmt VisitStmt_(const tirx::AttrStmtNode *op) final {
-    if (op->attr_key == tvm::attr::kTarget) {
+  UnchangedOr<Any> Mutate(AnyView input, InplaceMode inplace_mode) override {
+    if (input.as<ExprObj>()) return ffi::Unchanged();
+    return StmtExprMutator::Mutate(input, inplace_mode);
+  }
+
+  UnchangedOr<Stmt> Mutate_(const RegionStmtObj *op,
+                            InplaceMode inplace_mode) final {
+    if (op->op.same_as(DeviceScopeOp())) {
+      auto target_opt = op->attrs->dict.Get(tvm::attr::kTarget.name);
+      if (!target_opt.has_value()) {
+        return Mutate(op->body, inplace_mode).ValueOrUnchanged(op->body);
+      }
       found_device_region_ = true;
-      auto device_target = op->node.as<tvm::Target>().value().WithoutHost();
-      return SplitDeviceFunc(op->body, device_target);
-    } else if (op->attr_key == tirx::attr::tilelang_assume) {
-      // NOTE(chaofan): the assumes collected here must be in host-side.
-      //    This is because when the collector reaches the split region,
-      //    it will start to split and return. For safety, we add a check here.
-      ICHECK(!found_device_region_)
-          << "Assumes collection should not be in device region.";
-      // We first push back the outside assume, then visit the child.
-      // So when moving assumes to device side, we need to do the building
-      // process in a reverse order.
-      host_assumes_.push_back(GetRef<tirx::AttrStmt>(op));
+      Target device_target =
+          target_opt.value().as_or_throw<Target>().WithoutHost();
+      return SplitDeviceFunc(op->body, std::move(device_target), op);
     }
-    return tirx::StmtMutator::VisitStmt_(op);
+    return StmtExprMutator::Mutate_(op, inplace_mode);
   }
 
-  tirx::Stmt VisitStmt_(const tirx::EvaluateNode *op) final {
-    auto stmt = GetRef<tirx::Stmt>(op);
-    // There should be no assume in evaluate form after InjectAssumes.
+  UnchangedOr<Stmt> Mutate_(const EvaluateObj *op,
+                            InplaceMode inplace_mode) final {
+    Stmt stmt = GetRef<Stmt>(op);
     ICHECK(!IsAssumeInEvaluateForm(stmt))
         << "Unexpected assume in evaluate form. Please run InjectAssumes pass "
            "first.";
-    return tirx::StmtMutator::VisitStmt_(op);
+    if (const auto *call = op->value.as<CallObj>()) {
+      if (call->op.same_as(tirx::assume_always_op()) && !call->args.empty()) {
+        if (auto cond = call->args[0].as<PrimExpr>()) {
+          if (!found_device_region_) {
+            host_assumes_.push_back(
+                {cond.value(), GetAssumeMessage(call), op->loc});
+          }
+        }
+      }
+    }
+    return StmtExprMutator::Mutate_(op, inplace_mode);
   }
 
-  tirx::Stmt ForceSplit(tirx::Stmt body, tvm::Target device_target) {
-    return SplitDeviceFunc(std::move(body), std::move(device_target));
+  Stmt ForceSplit(const SeqStmt &body, Target device_target) {
+    return SplitDeviceFunc(body, std::move(device_target), nullptr);
   }
 
   bool found_device_region() const { return found_device_region_; }
 
-private:
-  struct RuntimeCheckInfo {
-    PrimExpr condition;
-    StringImm message;
-    Span span;
-  };
+ private:
+  std::tuple<Array<Var>, Array<TensorVar>> CollectSourceKernelSignature()
+      const {
+    std::vector<Var> params;
+    Array<TensorVar> tensors;
+    std::unordered_set<const VarObj *> seen;
 
-  class HostEvaluableConditionChecker : public tirx::StmtExprVisitor {
-  public:
-    explicit HostEvaluableConditionChecker(const Array<tirx::Var> &params) {
-      for (const tirx::Var &param : params) {
-        if (!param->dtype.is_handle()) {
-          params_.insert(param);
-        }
-      }
-    }
-
-    bool Check(const PrimExpr &condition) {
-      if (!condition->dtype.is_bool() || condition->dtype.lanes() != 1) {
-        return false;
-      }
-      VisitExpr(condition);
-      return is_host_evaluable_;
-    }
-
-  private:
-    void VisitExpr_(const tirx::VarNode *op) final {
-      if (!params_.count(GetRef<tirx::Var>(op))) {
-        is_host_evaluable_ = false;
-      }
-    }
-
-    void VisitExpr_(const tirx::BufferLoadNode *op) final {
-      is_host_evaluable_ = false;
-    }
-
-    void VisitExpr_(const tirx::CallNode *op) final {
-      // Device intrinsics and memory-dependent calls cannot be evaluated by
-      // the host launcher. Keep this deliberately conservative; ordinary
-      // shape constraints use arithmetic expression nodes rather than calls.
-      is_host_evaluable_ = false;
-    }
-
-    std::unordered_set<tirx::Var, ObjectPtrHash, ObjectPtrEqual> params_;
-    bool is_host_evaluable_{true};
-  };
-
-  class DeviceRuntimeCheckCollector : public tirx::StmtVisitor {
-  public:
-    static std::vector<RuntimeCheckInfo>
-    Collect(const Stmt &body, const Array<tirx::Var> &params) {
-      DeviceRuntimeCheckCollector collector(params);
-      collector(body);
-      return collector.runtime_checks_;
-    }
-
-  private:
-    explicit DeviceRuntimeCheckCollector(const Array<tirx::Var> &params)
-        : params_(params) {}
-
-    void VisitStmt_(const tirx::AttrStmtNode *op) final {
-      if (op->attr_key == tl::attr::kAssumeRequiresRuntimeCheck &&
-          conditional_scope_depth_ == 0) {
-        PrimExpr condition = Downcast<PrimExpr>(op->node);
-        HostEvaluableConditionChecker checker(params_);
-        if (checker.Check(condition)) {
-          StringImm message = [&]() {
-            if (const auto *string_imm = op->value.as<StringImmNode>()) {
-              return GetRef<StringImm>(string_imm);
-            }
-            std::ostringstream os;
-            os << "Assume: " << condition;
-            return StringImm(os.str());
-          }();
-          runtime_checks_.push_back({condition, message, op->span});
-        }
-      }
-      tirx::StmtVisitor::VisitStmt_(op);
-    }
-
-    void VisitStmt_(const tirx::IfThenElseNode *op) final {
-      ++conditional_scope_depth_;
-      tirx::StmtVisitor::VisitStmt_(op);
-      --conditional_scope_depth_;
-    }
-
-    void VisitStmt_(const tirx::ForNode *op) final {
-      ++conditional_scope_depth_;
-      tirx::StmtVisitor::VisitStmt_(op);
-      --conditional_scope_depth_;
-    }
-
-    void VisitStmt_(const tirx::WhileNode *op) final {
-      ++conditional_scope_depth_;
-      tirx::StmtVisitor::VisitStmt_(op);
-      --conditional_scope_depth_;
-    }
-
-    Array<tirx::Var> params_;
-    std::vector<RuntimeCheckInfo> runtime_checks_;
-    int conditional_scope_depth_{0};
-  };
-
-  class RuntimeCheckMarkerRemover : public tirx::StmtMutator {
-  public:
-    static Stmt Remove(Stmt body) {
-      RuntimeCheckMarkerRemover remover;
-      return remover(std::move(body));
-    }
-
-  private:
-    Stmt VisitStmt_(const tirx::AttrStmtNode *op) final {
-      if (op->attr_key == tl::attr::kAssumeRequiresRuntimeCheck) {
-        return VisitStmt(op->body);
-      }
-      return tirx::StmtMutator::VisitStmt_(op);
-    }
-  };
-
-  bool found_device_region_{false};
-  Map<tirx::Var, tirx::Buffer> host_buffer_map_;
-  Array<tirx::Var> non_restrict_params_;
-  Optional<Array<Integer>> cluster_dims_{std::nullopt};
-  // Per-buffer shared-memory alignment requirements (kSmemAlignmentMap)
-  // propagated from the host PrimFunc onto each split device kernel.
-  Map<String, IntImm> smem_alignment_map_;
-  Optional<String> code_block_source_{std::nullopt};
-  Optional<String> code_block_entry_name_{std::nullopt};
-
-  static void SortDeviceParams(std::vector<tirx::Var> *params) {
-    std::sort(params->begin(), params->end(),
-              [](const tirx::Var &a, const tirx::Var &b) {
-                auto sort_key = [](const tirx::Var &var) {
-                  return std::tuple{
-                      !var->dtype.is_handle(),
-                      var->name_hint,
-                  };
-                };
-                return sort_key(a) < sort_key(b);
-              });
-  }
-
-  std::tuple<Array<tirx::Var>, Array<tirx::Buffer>>
-  CollectSourceKernelSignature() const {
-    std::vector<tirx::Var> params;
-    std::unordered_set<std::string> seen_vars;
-
-    auto push = [&](const tirx::Var &var) {
-      if (var.defined() && seen_vars.insert(var->name_hint).second) {
+    auto push = [&](const Var &var) {
+      if (seen.insert(var.get()).second) {
         params.push_back(var);
+        if (auto tv = var.as<TensorVar>()) {
+          tensors.push_back(tv.value());
+        }
       }
     };
 
-    Array<tirx::Buffer> buffers_to_declare;
-    for (const auto &kv : host_buffer_map_) {
-      const tirx::Buffer &buf = kv.second;
-      push(buf->data);
-      buffers_to_declare.push_back(buf);
-      for (const PrimExpr &dim : buf->shape) {
-        if (const auto *var = dim.as<tirx::VarNode>()) {
-          push(GetRef<tirx::Var>(var));
+    for (const Var &param : cur_func_->params) {
+      push(param);
+      if (auto tv = param.as<TensorVar>()) {
+        for (const Var &sym : UndefinedVars(tv.value().ty())) {
+          push(sym);
         }
-      }
-      for (const PrimExpr &stride : buf->strides) {
-        if (const auto *var = stride.as<tirx::VarNode>()) {
-          push(GetRef<tirx::Var>(var));
-        }
-      }
-      if (const auto *var = buf->elem_offset.as<tirx::VarNode>()) {
-        push(GetRef<tirx::Var>(var));
       }
     }
-
     SortDeviceParams(&params);
-    return {Array<tirx::Var>(params.begin(), params.end()), buffers_to_declare};
+    return {Array<Var>(params.begin(), params.end()), tensors};
   }
 
-  class DeviceKernelAttrExtractor : public tirx::StmtMutator {
-  public:
-    static Stmt Extract(Stmt body, Optional<String> *code_block_source,
-                        Optional<String> *code_block_entry_name,
-                        Optional<String> *kernel_name) {
-      DeviceKernelAttrExtractor extractor(code_block_source,
-                                          code_block_entry_name, kernel_name);
-      return extractor(std::move(body));
-    }
-
-  private:
-    explicit DeviceKernelAttrExtractor(Optional<String> *code_block_source,
-                                       Optional<String> *code_block_entry_name,
-                                       Optional<String> *kernel_name)
-        : code_block_source_(code_block_source),
-          code_block_entry_name_(code_block_entry_name),
-          kernel_name_(kernel_name) {}
-
-    Stmt VisitStmt_(const tirx::AttrStmtNode *op) final {
-      if (op->attr_key == tl::attr::kKernelName) {
-        auto str = op->value.as<StringImmNode>();
-        ICHECK(str) << "Expected `" << tl::attr::kKernelName
-                    << "` AttrStmt to carry a StringImm value";
-        ICHECK(!kernel_name_->has_value())
-            << "Multiple kernel names in a single device region";
-        *kernel_name_ = str->value;
-        return VisitStmt(op->body);
-      }
-      if (op->attr_key == tl::attr::kCodeBlockSource) {
-        if (auto str = op->value.as<StringImmNode>()) {
-          *code_block_source_ = str->value;
-        } else {
-          LOG(FATAL) << "Expected `" << tl::attr::kCodeBlockSource
-                     << "` AttrStmt to carry a StringImm value, but got "
-                     << op->value->GetTypeKey();
-        }
-        return VisitStmt(op->body);
-      }
-
-      if (op->attr_key == tl::attr::kCodeBlockEntryName) {
-        if (auto str = op->value.as<StringImmNode>()) {
-          *code_block_entry_name_ = str->value;
-        } else {
-          LOG(FATAL) << "Expected `" << tl::attr::kCodeBlockEntryName
-                     << "` AttrStmt to carry a StringImm value, but got "
-                     << op->value->GetTypeKey();
-        }
-        return VisitStmt(op->body);
-      }
-
-      return tirx::StmtMutator::VisitStmt_(op);
-    }
-
-    Optional<String> *code_block_source_;
-    Optional<String> *code_block_entry_name_;
-    Optional<String> *kernel_name_;
-  };
-
-  class BufferUseRemapper : public tirx::StmtExprMutator {
-  public:
-    explicit BufferUseRemapper(Map<tirx::Buffer, tirx::Buffer> buffer_remap)
-        : explicit_buffer_remap_(std::move(buffer_remap)) {}
-
-  private:
-    tirx::Buffer VisitBufferUse(const tirx::Buffer &buffer) final {
-      if (auto it = explicit_buffer_remap_.find(buffer);
-          it != explicit_buffer_remap_.end()) {
-        return (*it).second;
-      }
-      return tirx::StmtExprMutator::VisitBufferUse(buffer);
-    }
-
-    Map<tirx::Buffer, tirx::Buffer> explicit_buffer_remap_;
-  };
-
-  // Wrap body with assumes, substituting variables in assumes with the
-  // corresponding variables in the device body based on name_hint matching.
-  // This substitution is necessary because host-side assume variables may be
-  // different Var objects from device-side parameters, even if they have the
-  // same name. We always perform substitution to ensure ConvertSSA sees
-  // consistent variable references.
-  Stmt wrapBodyWithHostSideAssumes(
-      Stmt body,
-      const std::unordered_map<std::string, tirx::Var> &name_to_var) {
-    // Build substitution map: assume_var -> body_var
-    // Always substitute if we find a matching name, regardless of whether
-    // it's the same object. This ensures ConvertSSA treats them as the same
-    // variable.
+  Array<Stmt> BuildDeviceHostAssumes(
+      const std::unordered_map<std::string, Var> &name_to_var) const {
+    Array<Stmt> assume_stmts;
     auto substitute_func =
-        [&name_to_var](const tirx::Var &var) -> Optional<PrimExpr> {
-      auto it = name_to_var.find(var->name_hint);
+        [&name_to_var](const Var &var) -> Optional<PrimExpr> {
+      auto it = name_to_var.find(std::string(var->name));
       if (it != name_to_var.end()) {
-        return it->second;
+        if (auto pe = it->second.as<PrimExpr>()) {
+          return pe.value();
+        }
       }
-      return Optional<PrimExpr>();
+      return std::nullopt;
     };
 
-    for (auto it = host_assumes_.rbegin(); it != host_assumes_.rend(); ++it) {
-      // Substitute variables in the assume condition
-      PrimExpr original_node = Downcast<PrimExpr>((*it)->node);
-      PrimExpr substituted_node =
-          tirx::Substitute(original_node, substitute_func);
-      body = AttrStmt(substituted_node, tirx::attr::tilelang_assume,
-                      (*it)->value, body);
+    for (const HostAssumeInfo &info : host_assumes_) {
+      PrimExpr substituted =
+          tirx::SubstituteWithDataTypeLegalization(info.condition,
+                                                   substitute_func);
+      // Only include host assumes whose free vars are all defined in device
+      // kernel parameters.
+      bool all_defined = true;
+      for (const Var &v : UndefinedVars(substituted)) {
+        auto it = name_to_var.find(std::string(v->name));
+        if (it == name_to_var.end() || !it->second.same_as(v)) {
+          all_defined = false;
+          break;
+        }
+      }
+      if (all_defined) {
+        assume_stmts.push_back(MakeAssumeAlwaysStmt(
+            std::move(substituted), /*requires_runtime_check=*/false,
+            info.message, info.loc));
+      }
     }
-    return body;
+    return assume_stmts;
   }
 
-  static Stmt WrapBodyWithRuntimeChecks(
-      Stmt body, const std::vector<RuntimeCheckInfo> &runtime_checks) {
-    for (auto it = runtime_checks.rbegin(); it != runtime_checks.rend(); ++it) {
-      body = AttrStmt(it->condition, tirx::attr::tilelang_assume, it->message,
-                      std::move(body), it->span);
-      body = AttrStmt(it->condition, tl::attr::kAssumeRequiresRuntimeCheck,
-                      it->message, std::move(body), it->span);
+  static Stmt WrapHostCallWithRuntimeChecks(
+      Stmt host_call, const std::vector<RuntimeCheckInfo> &runtime_checks) {
+    if (runtime_checks.empty()) {
+      return host_call;
     }
-    return body;
+    Array<Stmt> seq;
+    seq.reserve(runtime_checks.size() + 1);
+    for (const RuntimeCheckInfo &check : runtime_checks) {
+      seq.push_back(MakeAssumeAlwaysStmt(check.condition,
+                                         /*requires_runtime_check=*/true,
+                                         check.message, check.loc));
+    }
+    FlattenAppendStmt(host_call, &seq);
+    return SeqStmt(std::move(seq));
   }
 
-  tirx::Stmt SplitDeviceFunc(tirx::Stmt body, tvm::Target device_target) {
-    code_block_source_ = std::nullopt;
-    code_block_entry_name_ = std::nullopt;
+  Stmt SplitDeviceFunc(SeqStmt body_seq, Target device_target,
+                       const RegionStmtObj *region) {
+    Optional<String> code_block_source;
+    Optional<String> code_block_entry_name;
     Optional<String> kernel_name;
-    body = DeviceKernelAttrExtractor::Extract(
-        std::move(body), &code_block_source_, &code_block_entry_name_,
-        &kernel_name);
+    Stmt body = DeviceKernelAttrExtractor::Extract(
+        body_seq, &code_block_source, &code_block_entry_name, &kernel_name);
 
-    // Normal kernels infer device parameters from use-def of the device body.
-    // Source kernels have no meaningful DSL body, so their device signature
-    // must be reconstructed explicitly from the host PrimFunc signature and
-    // buffer metadata.
-    auto [old_params, buffers_to_declare] =
-        [&]() -> std::tuple<Array<tirx::Var>, Array<tirx::Buffer>> {
-      if (code_block_source_) {
+    // Normal kernels infer device parameters from free variables of the device
+    // body. Source kernels have no meaningful DSL body, so their signature is
+    // reconstructed explicitly from the host Function signature.
+    auto [old_params, tensors_to_declare] =
+        [&]() -> std::tuple<Array<Var>, Array<TensorVar>> {
+      if (code_block_source.has_value()) {
         return CollectSourceKernelSignature();
       }
 
-      tirx::VarUseDefAnalyzer use_def(/*defined_vars=*/{},
-                                      /*visit_thread_extent=*/true);
-      use_def(body);
-
-      std::vector<tirx::Var> params{use_def.undefined_.begin(),
-                                    use_def.undefined_.end()};
+      Array<Var> undefined = UndefinedVars(body);
+      // Include symbolic variables referenced by TensorType shapes/layouts of
+      // captured TensorVars so decl_tensor in the device kernel has no
+      // undefined shape vars.
+      std::unordered_set<const VarObj *> seen;
+      std::vector<Var> params;
+      Array<TensorVar> tensors;
+      auto push = [&](const Var &v) {
+        if (seen.insert(v.get()).second) {
+          params.push_back(v);
+        }
+      };
+      for (const Var &var : undefined) {
+        push(var);
+        if (auto tv = var.as<TensorVar>()) {
+          tensors.push_back(tv.value());
+          for (const Var &sym : UndefinedVars(tv.value().ty())) {
+            push(sym);
+          }
+        }
+      }
       SortDeviceParams(&params);
-      return {Array<tirx::Var>(params.begin(), params.end()),
-              use_def.undefined_buffers_};
+      return {Array<Var>(params.begin(), params.end()), tensors};
     }();
 
-    // Runtime-check markers written inside a device region are otherwise
-    // removed from the host function when the region is replaced by a kernel
-    // launch. Preserve checks that the host can evaluate from scalar kernel
-    // parameters so MakePackedAPI can turn them into runtime assertions.
-    // Checks involving thread/block variables, local bindings, buffer loads,
-    // calls, or conditional scopes remain device-only optimizer assumptions.
+    // Preserve host-evaluable runtime checks on the host side before stripping
+    // the runtime-check marker from the device body.
     std::vector<RuntimeCheckInfo> host_runtime_checks =
         DeviceRuntimeCheckCollector::Collect(body, old_params);
+    body = RuntimeCheckMarkerRemover::Remove(body);
 
-    // Runtime checks execute in the host launcher. Their paired tl.assume
-    // attributes remain in the device body as optimizer facts.
-    body = RuntimeCheckMarkerRemover::Remove(std::move(body));
-
-    // Create new parameter variables for the device function to avoid sharing
-    // Var objects with the host function. This prevents ConvertSSA from
-    // incorrectly renaming variables when it processes multiple functions.
-    Array<tirx::Var> params;
-    Map<tirx::Var, PrimExpr> var_remap;
-    std::unordered_map<std::string, tirx::Var> name_to_var;
-    for (const auto &old_var : old_params) {
-      tirx::Var new_var(old_var->name_hint, old_var->type_annotation);
-      params.push_back(new_var);
-      var_remap.Set(old_var, new_var);
-      name_to_var[old_var->name_hint] = new_var;
+    // Map scalar/pointer params first so TensorType shapes can be rewritten
+    // in terms of the fresh device scalar params.
+    std::unordered_map<const VarObj *, Var> scalar_remap;
+    Map<Var, PrimExpr> scalar_prim_remap;
+    for (const Var &old_var : old_params) {
+      if (old_var->ty.as<TensorTypeObj>() == nullptr) {
+        Var new_var(old_var->name, old_var->ty, old_var->loc);
+        scalar_remap.emplace(old_var.get(), new_var);
+        if (auto pe = new_var.as<PrimExpr>()) {
+          scalar_prim_remap.Set(old_var, pe.value());
+        }
+      }
     }
 
-    // Substitute old variables with new ones in the body
-    body = tirx::Substitute(body, var_remap);
+    // Build device kernel params (physical pointers for TensorVars, fresh vars
+    // for scalars/handles) and host call arguments.
+    Array<Var> kernel_params;
+    Array<Expr> call_args;
+    std::unordered_map<const VarObj *, Var> full_var_remap = scalar_remap;
+    std::unordered_map<const VarObj *, Var> tensor_data_params;
+    std::unordered_map<const VarObj *, TensorVar> remapped_tensors;
+    std::unordered_map<std::string, Var> name_to_device_var;
 
-    // Also remap buffers to use new variables
-    Array<tirx::Buffer> new_buffers_to_declare;
-    Map<tirx::Buffer, tirx::Buffer> buffer_remap;
-    for (const auto &buf : buffers_to_declare) {
-      auto new_shape = buf->shape.Map(
-          [&](const PrimExpr &e) { return tirx::Substitute(e, var_remap); });
-      auto new_strides = buf->strides.Map(
-          [&](const PrimExpr &e) { return tirx::Substitute(e, var_remap); });
-      auto new_elem_offset = tirx::Substitute(buf->elem_offset, var_remap);
-      auto new_data = var_remap.count(buf->data)
-                          ? Downcast<tirx::Var>(var_remap[buf->data])
-                          : buf->data;
-      tirx::Buffer new_buf(new_data, buf->dtype, new_shape, new_strides,
-                           new_elem_offset, buf->name, buf->data_alignment,
-                           buf->offset_factor, buf->buffer_type,
-                           buf->axis_separators, buf->span);
-      buffer_remap.Set(buf, new_buf);
-      new_buffers_to_declare.push_back(new_buf);
+    for (const Var &old_var : old_params) {
+      if (auto tv_opt = old_var.as<TensorVar>()) {
+        TensorVar old_tv = tv_opt.value();
+        TensorType new_ty = old_tv.ty();
+        if (!scalar_prim_remap.empty()) {
+          auto f_sub = [&scalar_prim_remap](
+                           const Var &v, TVMFFIDefRegionKind kind)
+              -> ffi::Expected<ffi::UnchangedOr<Any>> {
+            if (kind != kTVMFFIDefRegionKindNone) return ffi::Unchanged();
+            if (auto repl = scalar_prim_remap.Get(v)) {
+              return Any(*std::move(repl));
+            }
+            return ffi::Unchanged();
+          };
+          new_ty = ffi::StructuralMap<ffi::WalkOrder::kPostOrder>(new_ty, f_sub)
+                       .as_or_throw<TensorType>();
+        }
+        TensorVar kernel_tensor(old_tv->name, new_ty, old_tv->loc);
+        Var data_param(old_tv->name, new_ty->DataPtrType(), old_tv->loc);
+        kernel_params.push_back(data_param);
+        call_args.push_back(old_tv.data());
+        tensor_data_params.emplace(old_var.get(), data_param);
+        remapped_tensors.emplace(old_var.get(), kernel_tensor);
+        full_var_remap.emplace(old_var.get(), kernel_tensor);
+        name_to_device_var.insert_or_assign(std::string(old_tv->name),
+                                            kernel_tensor);
+      } else {
+        Var new_var = scalar_remap.at(old_var.get());
+        kernel_params.push_back(new_var);
+        call_args.push_back(old_var);
+        name_to_device_var.insert_or_assign(std::string(old_var->name),
+                                            new_var);
+      }
     }
-    body = BufferUseRemapper(buffer_remap)(std::move(body));
-    buffers_to_declare = new_buffers_to_declare;
 
-    // CodeGenCPU is used for some device-side targets, such as
-    // "ext_dev", and expects to be able to return a int32_t status
-    // code.
+    // Substitute captured vars in the device body.
+    {
+      auto remapper = ffi::make_object<DeviceVarRemapper>(full_var_remap);
+      body = remapper->Mutate(body, InplaceMode::kDisallow)
+                 .ValueOrUnchanged(body);
+    }
 
     bool can_propagate_errors = [&]() {
-      // Target kinds whose kernel ABI cannot return a status code override
-      // the device-type heuristic through this attribute.
       if (auto status_return =
-              device_target->GetAttr<Bool>("supports_kernel_status_return")) {
-        return static_cast<bool>(status_return.value());
+              device_target->GetAttr<bool>("supports_kernel_status_return")) {
+        return status_return.value();
       }
       auto kind = device_target->GetTargetDeviceType();
       return kind == kDLCPU || kind == kDLExtDev || kind == kDLHexagon;
     }();
-    IntImm success(DataType::Int(32), 0);
-    Type kernel_ret_type;
+    IntImm success = IntImm::Int32(0);
+    Type kernel_ret_type =
+        can_propagate_errors ? Type(PrimType::Int(32)) : Type(VoidType());
+
+    // Build device body:
+    //   1. host-side optimizer assumes remapped to device params
+    //   2. decl_tensor bindings recovering typed TensorVars from data_params
+    //   3. device body statements
+    //   4. Return(0) if can_propagate_errors
+    Array<Stmt> device_stmts = BuildDeviceHostAssumes(name_to_device_var);
+    for (const TensorVar &old_tv : tensors_to_declare) {
+      auto data_it = tensor_data_params.find(old_tv.get());
+      auto kt_it = remapped_tensors.find(old_tv.get());
+      ICHECK(data_it != tensor_data_params.end() &&
+             kt_it != remapped_tensors.end())
+          << "Undefined tensor " << old_tv->name
+          << " was not captured as a kernel parameter";
+      const TensorVar &kernel_tensor = kt_it->second;
+      device_stmts.push_back(
+          Bind(kernel_tensor,
+               Call(kernel_tensor.ty(), tirx::decl_tensor_op(),
+                    {data_it->second}, std::nullopt, {kernel_tensor.ty()}),
+               kernel_tensor->loc));
+    }
+    FlattenAppendStmt(body, &device_stmts);
     if (can_propagate_errors) {
-      kernel_ret_type = PrimType(DataType::Int(32));
-      body = tirx::SeqStmt::Flatten(body, tirx::Evaluate(ret(success)));
-    } else {
-      kernel_ret_type = VoidType();
+      device_stmts.push_back(Return(success));
     }
+    SeqStmt device_body(std::move(device_stmts));
 
-    // Declare necessary buffers for the device side.
-    for (tirx::Buffer buf : buffers_to_declare) {
-      body = tirx::SeqStmt({tirx::DeclBuffer(buf), std::move(body)});
-    }
-
-    // Copy assumes from host-side to device-side, with variable substitution.
-    // This must be done after DeclBuffer so that assumes are at the outermost
-    // level of the function body. This ensures ConvertSSA correctly identifies
-    // that assume variables refer to function parameters.
-    body = wrapBodyWithHostSideAssumes(body, name_to_var);
-
-    // Remap non_restrict_params to use new parameter variables
-    Array<tirx::Var> remapped_non_restrict_params;
-    for (const auto &old_var : non_restrict_params_) {
-      if (var_remap.count(old_var)) {
-        remapped_non_restrict_params.push_back(
-            Downcast<tirx::Var>(var_remap[old_var]));
+    // Remap non_restrict_params to the device kernel parameters.
+    Array<Var> remapped_non_restrict_params;
+    for (const Var &old_var : non_restrict_params_) {
+      if (auto dp = tensor_data_params.find(old_var.get());
+          dp != tensor_data_params.end()) {
+        remapped_non_restrict_params.push_back(dp->second);
+      } else if (auto it = full_var_remap.find(old_var.get());
+                 it != full_var_remap.end()) {
+        remapped_non_restrict_params.push_back(it->second);
       } else {
         remapped_non_restrict_params.push_back(old_var);
       }
     }
 
-    tirx::PrimFunc device_func(params, body, kernel_ret_type);
-    if (source_span_.defined()) {
-      device_func.CopyOnWrite()->span = source_span_;
-    }
+    tirx::Function device_func(kernel_params, device_body, kernel_ret_type,
+                               DictAttrs(), cur_func_->loc);
     Map<String, Any> device_attrs = {
-        {tvm::attr::kTarget, device_target},
-        {tirx::attr::kNoAlias, true},
-        {tirx::attr::kIsGlobalFunc, true},
-        {tl::attr::kNonRestrictParams, remapped_non_restrict_params}};
-    if (cluster_dims_.defined()) {
+        {tvm::attr::kTarget.name, device_target},
+        {tirx::attr::kNoAlias.name, true},
+        {tirx::attr::kIsGlobalFunc.name, true},
+        {tl::attr::kNonRestrictParams, remapped_non_restrict_params},
+    };
+    if (cluster_dims_.has_value()) {
       device_attrs.Set("cluster_dims", cluster_dims_.value());
     }
     if (!smem_alignment_map_.empty()) {
       device_attrs.Set(tl::kSmemAlignmentMap, smem_alignment_map_);
     }
-    if (code_block_source_) {
-      device_attrs.Set(tl::attr::kCodeBlockSource, code_block_source_.value());
+    if (!dtype_tags_.empty()) {
+      Map<Var, String> remapped_tags;
+      for (const auto &[var, tag] : dtype_tags_) {
+        if (auto kt = remapped_tensors.find(var.get());
+            kt != remapped_tensors.end()) {
+          remapped_tags.Set(kt->second, tag);
+          if (auto dp = tensor_data_params.find(var.get());
+              dp != tensor_data_params.end()) {
+            remapped_tags.Set(dp->second, tag);
+          }
+        } else if (auto it = full_var_remap.find(var.get());
+                   it != full_var_remap.end()) {
+          remapped_tags.Set(it->second, tag);
+        } else {
+          remapped_tags.Set(var, tag);
+        }
+      }
+      device_attrs.Set(tl::kDtypeTagsAttr, std::move(remapped_tags));
     }
-    device_func = WithAttrs(std::move(device_func), device_attrs);
+    if (!local_var_init_.empty()) {
+      device_attrs.Set(tl::attr::kLocalVarInit, local_var_init_);
+    }
+    if (auto has_tma = cur_func_->attrs->dict.Get(tl::kHasTMA)) {
+      device_attrs.Set(tl::kHasTMA, has_tma.value());
+    }
+    if (auto min_blocks = cur_func_->attrs->dict.Get(tl::attr::kMinBlocksPerSM)) {
+      device_attrs.Set(tl::attr::kMinBlocksPerSM, min_blocks.value());
+    }
+    if (auto launch_params = cur_func_->attrs->dict.Get(
+            tirx::attr::kKernelLaunchParams.name)) {
+      device_attrs.Set(tirx::attr::kKernelLaunchParams.name,
+                       launch_params.value());
+    }
+    std::optional<Any> backend_config;
+    if (region != nullptr) {
+      backend_config = region->attrs->dict.Get("backend_config");
+    }
+    if (!backend_config.has_value()) {
+      backend_config = cur_func_->attrs->dict.Get("backend_config");
+    }
+    if (backend_config.has_value()) {
+      device_attrs.Set("backend_config", backend_config.value());
+    }
+    if (auto ns = cur_func_->GetAttr(tvm::attr::kScriptNamespace)) {
+      device_attrs.Set(tvm::attr::kScriptNamespace.name, ns.value());
+    }
+    if (code_block_source.has_value()) {
+      device_attrs.Set(tl::attr::kCodeBlockSource, code_block_source.value());
+    }
+    if (code_block_entry_name.has_value()) {
+      device_attrs.Set(tl::attr::kCodeBlockEntryName,
+                       code_block_entry_name.value());
+    }
+    device_func = WithAttrs(std::move(device_func), std::move(device_attrs));
 
     GlobalVar kernel_symbol_global = var_supply_(kernel_name);
-    if (code_block_entry_name_) {
-      kernel_symbol_global = GlobalVar(code_block_entry_name_.value());
+    if (code_block_entry_name.has_value()) {
+      kernel_symbol_global = GlobalVar(code_block_entry_name.value());
     }
 
     (*device_mod_)->Add(kernel_symbol_global, device_func);
-    // Use old_params as call arguments (host-side variables)
-    Array<PrimExpr> args =
-        old_params.Map([](const tirx::Var &var) -> PrimExpr { return var; });
 
-    Stmt host_call;
-    if (can_propagate_errors) {
-      tirx::Var kernel_error_code("kernel_error_code", success->dtype);
-      tirx::Call kernel_call(success->dtype, kernel_symbol_global, args);
-      tirx::Stmt assert_success = tirx::AssertStmt(
-          kernel_error_code == success, tirx::StringImm("RuntimeError"),
-          Array<tirx::StringImm>(
-              {tirx::StringImm("Error executing compute kernel")}));
-      host_call = tirx::SeqStmt(
-          {tirx::Bind(kernel_error_code, kernel_call), assert_success});
-    } else {
-      host_call = tirx::Evaluate(
-          tirx::Call(DataType::Void(), kernel_symbol_global, args));
-    }
-    return WrapBodyWithRuntimeChecks(std::move(host_call), host_runtime_checks);
+    Stmt host_call = [&]() -> Stmt {
+      if (can_propagate_errors) {
+        PrimVar kernel_error_code("kernel_error_code", success.ty());
+        Call kernel_call(success.ty(), kernel_symbol_global, call_args);
+        AssertStmt assert_success(
+            kernel_error_code == success, StringImm("RuntimeError"),
+            {StringImm("Error executing compute kernel")});
+        return SeqStmt({Bind(kernel_error_code, kernel_call), assert_success});
+      }
+      return Evaluate(
+          Call(PrimType::Void(), kernel_symbol_global, call_args));
+    }();
+    return WrapHostCallWithRuntimeChecks(std::move(host_call),
+                                         host_runtime_checks);
   }
 
-  // target ir module
   IRModule *device_mod_;
-  // Generate new GlobalVar for the kernel
   std::function<GlobalVar(Optional<String>)> var_supply_;
-  // Source span of the host PrimFunc, carried onto split device kernels.
-  Span source_span_;
-  // Collect assumes in host side
-  Array<tirx::AttrStmt> host_assumes_;
+  tirx::Function cur_func_;
+  bool found_device_region_{false};
+  Array<Var> non_restrict_params_;
+  Optional<Array<Any>> cluster_dims_{std::nullopt};
+  Map<String, Any> smem_alignment_map_;
+  Map<Var, String> dtype_tags_;
+  Map<Var, PrimExpr> local_var_init_;
+  std::vector<HostAssumeInfo> host_assumes_;
 };
 
-tirx::PrimFunc
-SplitHostDevice(tirx::PrimFunc func, IRModule *device_mod,
-                std::function<GlobalVar(Optional<String>)> var_supply) {
-  HostDeviceSplitter splitter(device_mod, std::move(var_supply));
-  splitter.SetHostFuncSignature(func);
-  splitter.SetSourceSpan(func->span);
-  // Propagate non-restrict parameter list from host func to device kernels
-  if (auto opt =
-          func->GetAttr<Array<tirx::Var>>(tl::attr::kNonRestrictParams)) {
-    splitter.SetNonRestrictParams(opt.value());
-    // Remove the attribute from host-side PrimFunc; it only matters for device
-    // codegen.
+}  // namespace
+
+tirx::Function SplitHostDevice(
+    tirx::Function func, IRModule *device_mod,
+    std::function<GlobalVar(Optional<String>)> var_supply) {
+  auto splitter =
+      ffi::make_object<HostDeviceSplitter>(device_mod, std::move(var_supply), func);
+
+  // Propagate non-restrict parameter list from host func to device kernels.
+  if (auto opt = func->GetAttr<Array<Var>>(tl::attr::kNonRestrictParams)) {
+    splitter->SetNonRestrictParams(opt.value());
     func = tvm::WithoutAttr(std::move(func), tl::attr::kNonRestrictParams);
   }
   // Propagate cluster_dims from host func to device kernel.
-  // LowerOpaqueBlock sets this attr on the pre-split kernel; after splitting
-  // it must live on the device side so the codegen can emit a cluster launch.
-  if (auto opt = func->GetAttr<Array<Integer>>("cluster_dims")) {
-    splitter.SetClusterDims(opt.value());
+  if (auto opt = func->attrs->dict.Get("cluster_dims")) {
+    if (auto arr = opt.value().try_cast<Array<Any>>()) {
+      splitter->SetClusterDims(arr.value());
+    }
     func = tvm::WithoutAttr(std::move(func), "cluster_dims");
   }
-  // Propagate per-buffer shared-memory alignment requirements collected by
-  // LowerTileOp onto the device kernel, where MergeSharedMemoryAllocations
-  // consumes them.
-  if (auto opt = func->GetAttr<Map<String, IntImm>>(tl::kSmemAlignmentMap)) {
-    splitter.SetSmemAlignmentMap(opt.value());
+  // Propagate per-buffer shared-memory alignment requirements onto the device
+  // kernel, where MergeSharedMemoryAllocations consumes them.
+  if (auto opt = func->GetAttr<Map<String, Any>>(tl::kSmemAlignmentMap)) {
+    splitter->SetSmemAlignmentMap(opt.value());
     func = tvm::WithoutAttr(std::move(func), tl::kSmemAlignmentMap);
   }
+  // Propagate Scheme A dtype tags onto the device kernel.
+  if (auto opt = func->GetAttr<Map<Var, String>>(tl::kDtypeTagsAttr)) {
+    splitter->SetDtypeTags(opt.value());
+  }
+  // Propagate local_var_init map onto the device kernel.
+  if (auto opt = func->GetAttr<Map<Var, PrimExpr>>(tl::attr::kLocalVarInit)) {
+    splitter->SetLocalVarInit(opt.value());
+  }
 
-  if (auto body = splitter(func->body); !body.same_as(func->body)) {
-    func.CopyOnWrite()->body = body;
-  } else if (!splitter.found_device_region()) {
-    if (auto target = func->GetAttr<Target>(tvm::attr::kTarget)) {
-      auto device_target = target.value().WithoutHost();
-      if (device_target.defined() &&
-          func->HasNonzeroAttr(tirx::attr::kIsEntryFunc) &&
-          tirx::is_no_op(func->body)) {
-        if (auto forced = splitter.ForceSplit(func->body, device_target);
-            !forced.same_as(func->body)) {
-          func.CopyOnWrite()->body = forced;
+  auto body_result = splitter->Mutate(
+      func->body,
+      func.unique() ? InplaceMode::kAllow : InplaceMode::kDisallow);
+  if (!body_result.UnchangedOrSameAs(func->body)) {
+    func.CopyOnWrite()->body = SeqStmt(std::move(body_result).ValueUnchecked());
+  } else if (!splitter->found_device_region()) {
+    if (auto target = func->GetAttr(tvm::attr::kTarget)) {
+      if (target.value()->GetHost().has_value()) {
+        Target device_target = target.value().WithoutHost();
+        if (func->GetAttr(tirx::attr::kIsEntryFunc).value_or(false) &&
+            IsNoOpStmt(func->body)) {
+          Stmt forced = splitter->ForceSplit(func->body, device_target);
+          if (!forced.same_as(func->body)) {
+            func.CopyOnWrite()->body = SeqStmt(std::move(forced));
+          }
         }
       }
     }
@@ -647,22 +963,26 @@ namespace transform {
 
 tvm::transform::Pass SplitHostDevice() {
   auto pass_func = [](IRModule mod, tvm::transform::PassContext ctx) {
-    tvm::GlobalVarSupply global_var_supply(mod);
+    (void)ctx;
+    UniqueNameSupply global_names(
+        mod->functions.begin(), mod->functions.end(),
+        [](const auto &kv) { return kv.first->name_hint; });
 
     IRModule device_mod = IRModule(Map<GlobalVar, BaseFunc>({}));
     IRModule updates = IRModule(Map<GlobalVar, BaseFunc>({}));
 
     for (const auto &[gvar, base_func] : mod->functions) {
-      if (auto opt = base_func.as<tirx::PrimFunc>()) {
-        tirx::PrimFunc func = opt.value();
+      if (auto opt = base_func.as<tirx::Function>()) {
+        tirx::Function func = opt.value();
+        if (func->GetAttr(tvm::attr::kDeclaration).value_or(false)) continue;
 
-        auto global_symbol = func->GetAttr<String>(tvm::attr::kGlobalSymbol);
-        auto name_prefix = global_symbol.value_or(gvar->name_hint);
-        auto kernel_name = name_prefix + "_kernel";
-        auto var_supply = [&global_var_supply, &kernel_name](
+        auto global_symbol = func->GetAttr(tvm::attr::kGlobalSymbol);
+        String name_prefix = global_symbol.value_or(gvar->name_hint);
+        String kernel_name = name_prefix + "_kernel";
+        auto var_supply = [&global_names, &kernel_name](
                               Optional<String> requested_name) -> GlobalVar {
-          return global_var_supply->FreshGlobal(
-              requested_name.value_or(kernel_name), false);
+          return GlobalVar(global_names->FreshName(
+              requested_name.value_or(kernel_name), false));
         };
 
         func = ::tvm::tl::SplitHostDevice(std::move(func), &device_mod,
@@ -672,13 +992,12 @@ tvm::transform::Pass SplitHostDevice() {
         }
       }
     }
-    mod->Update(updates);
-    mod->Update(device_mod);
+    mod.CopyOnWrite()->Update(updates);
+    mod.CopyOnWrite()->Update(device_mod);
     return tirx::transform::ConvertSSA()(mod);
   };
 
-  return tvm::transform::CreateModulePass(pass_func, 0, "tl.SplitHostDevice",
-                                          {});
+  return tvm::transform::CreateModulePass(pass_func, 0, "tl.SplitHostDevice");
 }
 
 TVM_FFI_STATIC_INIT_BLOCK() {
@@ -686,6 +1005,6 @@ TVM_FFI_STATIC_INIT_BLOCK() {
   refl::GlobalDef().def("tl.transform.SplitHostDevice", SplitHostDevice);
 }
 
-} // namespace transform
-} // namespace tl
-} // namespace tvm
+}  // namespace transform
+}  // namespace tl
+}  // namespace tvm

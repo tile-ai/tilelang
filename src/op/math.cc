@@ -4,95 +4,112 @@
  *
  */
 
-#include "support/check.h"
+#include <limits>
+#include <string>
+
+#include <tvm/ffi/reflection/registry.h>
+#include <tvm/ir/expr.h>
+#include <tvm/ir/op.h>
+#include <tvm/ir/type.h>
 #include <tvm/runtime/logging.h>
-#include <tvm/tirx/builtin.h>
-#include <tvm/tirx/op.h>
-#include <tvm/tirx/op_attr_types.h>
+#include <tvm/tirx/op/abi.h>
+#include <tvm/tirx/op/attr.h>
+
+#include "support/check.h"
+#include "support/tirx_compat.h"
 
 namespace tvm {
 namespace tl {
 using namespace tirx;
 
-PrimExpr pow_of_int_op(PrimExpr args) {
-  const CallNode *call = args.as<CallNode>();
+PrimExpr pow_of_int_op(PrimExpr args, Target) {
+  const CallObj *call = args.as<CallObj>();
   ICHECK(call != nullptr);
-  const ffi::Array<PrimExpr> &arg = call->args;
+  const ffi::Array<Expr> &arg = call->args;
   ICHECK_EQ(arg.size(), 2);
-  PrimExpr base = arg[0];
-  PrimExpr exp = arg[1];
+  PrimExpr base = arg[0].as_or_throw<PrimExpr>();
+  PrimExpr exp = arg[1].as_or_throw<PrimExpr>();
+  auto exp_val = AsConstInt(exp);
+  ICHECK(exp_val.has_value()) << "pow_of_int requires a constant integer exp";
   ffi::String pow_of_int_name =
-      "tl::pow_of_int<" + std::to_string(exp.as<IntImmNode>()->value) + ">";
-  return tirx::Call(base.dtype(), tirx::builtin::call_extern(),
-                    {StringImm(pow_of_int_name), base});
+      "tl::pow_of_int<" + std::to_string(*exp_val) + ">";
+  return Call(base.ty(), tirx::call_extern_op(),
+              {StringImm(pow_of_int_name), base}, std::nullopt, {}, call->loc)
+      .as_or_throw<PrimExpr>();
 }
 
-TVM_REGISTER_OP("tl.pow_of_int")
-    .set_num_inputs(2)
-    .set_attr<TCallEffectKind>("TCallEffectKind",
-                               Integer(CallEffectKind::kPure))
-    .set_attr<TScriptPrinterName>("TScriptPrinterName", "pow_of_int")
-    .set_attr<FLowerIntrinsic>("hip.FLowerIntrinsic", pow_of_int_op)
-    .set_attr<FLowerIntrinsic>("cuda.FLowerIntrinsic", pow_of_int_op);
-
-PrimExpr infinity_op(PrimExpr args) {
-  const CallNode *call = args.as<CallNode>();
+PrimExpr infinity_op(PrimExpr args, Target) {
+  const CallObj *call = args.as<CallObj>();
   ICHECK(call != nullptr);
-  const DataType &dtype = call->dtype;
+  PrimType dtype = args.ty();
   ICHECK_EQ(dtype.lanes(), 1);
 
-  // NOTE(wt): Codegen for PrintConst:Inf will handle this based on dtype
-  if (dtype.is_float()) {
+  // NOTE(wt): Codegen for PrintConst:Inf will handle this based on dtype.
+  // Under Scheme A, tfloat32 is lowered as float32 with a dtype tag, which is
+  // handled by the kDLFloat / 32-bit branch below.
+  if (dtype.MatchesCode(DLDataTypeCode::kDLFloat)) {
     if (dtype.bits() == 64 || dtype.bits() == 32 || dtype.bits() == 16) {
-      return FloatImm(dtype, std::numeric_limits<float>::infinity(),
-                      call->span);
+      return FloatImm(dtype, std::numeric_limits<double>::infinity(),
+                      call->loc);
     }
-  } else if (dtype.is_bfloat16()) {
-    return FloatImm(dtype, std::numeric_limits<float>::infinity(), call->span);
-  } else if (dtype.is_tfloat32()) {
-    return FloatImm(dtype, std::numeric_limits<float>::infinity(), call->span);
-  } else if (dtype.is_float8_e5m2()) {
+  } else if (dtype.MatchesElementType(DLDataTypeCode::kDLBfloat, 16)) {
+    return FloatImm(dtype, std::numeric_limits<double>::infinity(), call->loc);
+  } else if (dtype.MatchesCode(DLDataTypeCode::kDLFloat8_e5m2)) {
     // e5m2 is the only fp8 format with a representable inf; the rest keep
     // the fatal below.
-    return FloatImm(dtype, std::numeric_limits<float>::infinity(), call->span);
+    return FloatImm(dtype, std::numeric_limits<double>::infinity(), call->loc);
   }
   LOG(FATAL) << "Cannot decide infinity for type " << dtype;
   throw; // Unreachable, keeps compiler happy
 }
 
-TVM_REGISTER_OP("tl.infinity")
-    .set_num_inputs(1)
-    .set_attr<TCallEffectKind>("TCallEffectKind",
-                               Integer(CallEffectKind::kPure))
-    .set_attr<TScriptPrinterName>("TScriptPrinterName", "infinity")
-    .set_attr<FLowerIntrinsic>("cuda.FLowerIntrinsic", infinity_op)
-    .set_attr<FLowerIntrinsic>("hip.FLowerIntrinsic", infinity_op)
-    .set_attr<FLowerIntrinsic>("default.FLowerIntrinsic", infinity_op);
-
-PrimExpr round_ties_away_from_zero_op(PrimExpr args) {
-  const CallNode *call = args.as<CallNode>();
+PrimExpr round_ties_away_from_zero_op(PrimExpr args, Target) {
+  const CallObj *call = args.as<CallObj>();
   ICHECK(call != nullptr);
   ICHECK_EQ(call->args.size(), 1);
-  const DataType &dtype = call->dtype;
-  if (dtype.is_int() || dtype.is_uint() || dtype.is_bool()) {
-    return call->args[0];
+  PrimType dtype = args.ty();
+  if (IsIntType(dtype) || IsUIntType(dtype) || IsBoolType(dtype)) {
+    return call->args[0].as_or_throw<PrimExpr>();
   }
-  return tirx::Call(dtype, tirx::builtin::call_pure_extern(),
-                    {StringImm("tl::RoundTiesAwayFromZero"), call->args[0]},
-                    call->annotations);
+  return Call(dtype, tirx::call_pure_extern_op(),
+              {StringImm("tl::RoundTiesAwayFromZero"), call->args[0]},
+              call->attrs, {}, call->loc)
+      .as_or_throw<PrimExpr>();
 }
 
-TVM_REGISTER_OP("tl.round_ties_away_from_zero")
-    .set_num_inputs(1)
-    .set_attr<TCallEffectKind>("TCallEffectKind",
-                               Integer(CallEffectKind::kPure))
-    .set_attr<TVectorizable>("TVectorizable", true)
-    .set_attr<TScriptPrinterName>("TScriptPrinterName",
-                                  "round_ties_away_from_zero")
-    .set_attr<FLowerIntrinsic>("cuda.FLowerIntrinsic",
-                               round_ties_away_from_zero_op)
-    .set_attr<FLowerIntrinsic>("hip.FLowerIntrinsic",
-                               round_ties_away_from_zero_op);
+TVM_FFI_STATIC_INIT_BLOCK() {
+  OpDef("tl.pow_of_int")
+      .set_attr(tvm::op_attr::kCallEffectKind, CallEffectKind::kPure,
+                /*override=*/true)
+      .set_attr<FLowerIntrinsic>("hip.FLowerIntrinsic", pow_of_int_op,
+                                 /*override=*/true)
+      .set_attr<FLowerIntrinsic>("cuda.FLowerIntrinsic", pow_of_int_op,
+                                 /*override=*/true)
+      .expose();
+
+  OpDef("tl.infinity")
+      .set_attr(tvm::op_attr::kCallEffectKind, CallEffectKind::kPure,
+                /*override=*/true)
+      .set_attr<FLowerIntrinsic>("cuda.FLowerIntrinsic", infinity_op,
+                                 /*override=*/true)
+      .set_attr<FLowerIntrinsic>("hip.FLowerIntrinsic", infinity_op,
+                                 /*override=*/true)
+      .set_attr<FLowerIntrinsic>("default.FLowerIntrinsic", infinity_op,
+                                 /*override=*/true)
+      .expose();
+
+  OpDef("tl.round_ties_away_from_zero")
+      .set_attr(tvm::op_attr::kCallEffectKind, CallEffectKind::kPure,
+                /*override=*/true)
+      .set_attr(tirx::op_attr::kVectorizable, true, /*override=*/true)
+      .set_attr<FLowerIntrinsic>("cuda.FLowerIntrinsic",
+                                 round_ties_away_from_zero_op,
+                                 /*override=*/true)
+      .set_attr<FLowerIntrinsic>("hip.FLowerIntrinsic",
+                                 round_ties_away_from_zero_op,
+                                 /*override=*/true)
+      .expose();
+}
 
 } // namespace tl
 } // namespace tvm

@@ -51,6 +51,7 @@ def tilelang_callback_hip_compile(code, target, pass_config=None):
             *hip_compile_flags(cfg.get(PassConfigKey.TL_DEVICE_COMPILE_FLAGS)),
         ],
         verbose=False,
+        target=target,
     )
 
 

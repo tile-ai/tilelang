@@ -7,10 +7,8 @@ from tilelang.cuda.intrinsics.macro.mma_sm70_macro_generator import (
     TensorCoreIntrinEmitter,
 )
 from tilelang.utils.language import is_full_region
-from tilelang import tvm as tvm
-from tvm.target import Target
-from tvm.ir import Range
-from tvm import tirx
+from tvm_tirx.target import Target
+from tvm_tirx.ir import Expr, Range
 from tilelang import language as T
 from tilelang.transform.simplify import _Simplify
 
@@ -57,12 +55,12 @@ class GemmMMASm70(GemmBase):
         layout_map: dict,
         target: Target,
         thread_bounds: Range,
-        thread_index: tirx.PrimExpr,
-        mbar_phase_expr: tirx.PrimExpr | None = None,
+        thread_index: Expr,
+        mbar_phase_expr: Expr | None = None,
     ):
         thread_nums = thread_bounds.extent
         # Emitter lane/warp math uses zero-based ids within the current thread bounds.
-        local_thread_var = thread_index - thread_bounds.min
+        local_thread_var = thread_index - thread_bounds.begin
         m_warp, n_warp = self.policy.compute_warp_partition(self.M, self.N, thread_nums, target, GEMM_INST_MMA)
         warp_row_tiles = int(self.M // m_warp)
         warp_col_tiles = int(self.N // n_warp)
@@ -93,8 +91,8 @@ class GemmMMASm70(GemmBase):
         B_region = self.BRegion
         C_region = self.CRegion
 
-        A_buf = A_region.buffer
-        C_buf = C_region.buffer
+        A_buf = A_region.source
+        C_buf = C_region.source
 
         clear_accum = self.clear_accum
 

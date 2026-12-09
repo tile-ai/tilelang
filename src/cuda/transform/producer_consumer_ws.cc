@@ -1,42 +1,37 @@
 /*!
  * \file producer_consumer_ws.cc
  * \brief Warp-specialized producer/consumer rewriting at the tile-op level.
- *
- * This pass runs **before** LayoutInference and LowerTileOp, operating on
- * high-level tile ops (`tl.tileop.copy`, `tl.tileop.gemm`, etc.).
- * It recognizes pipelined producer/consumer structure directly from tile-op
- * semantics and splits eligible loops into warp-specialized branches with
- * explicit barrier synchronization.
- *
- * The output IR is equivalent to a hand-written warp-specialized kernel:
- *   - TMA-annotated copies become `tl.tileop.tma_copy` with barrier refs
- *   - Barriers (`mbarrier_wait_parity`, `ptx_arrive_barrier`) are inserted
- *   - The loop body is wrapped in `if (threadIdx.x < producer_extent)`
- *
- * Limitations (v1):
- *   - Pure TMA pipelines only (no mixed TMA + cp.async)
- *   - No conditionally guarded loop bodies (phase counters)
- *   - Single pipelined loop per block
- *   - No pre-loop TMA prefetch / prologue optimizations
  */
 
-#include "support/check.h"
-#include <algorithm>
-#include <tvm/arith/analyzer.h>
 #include <tvm/ffi/extra/structural_equal.h>
-#include <tvm/ir/cast.h>
+#include <tvm/ffi/extra/structural_visit.h>
+#include <tvm/ffi/reflection/registry.h>
+#include <tvm/ir/attrs.h>
+#include <tvm/ir/expr.h>
+#include <tvm/ir/prim/op.h>
+#include <tvm/ir/stmt.h>
+#include <tvm/ir/transform.h>
 #include <tvm/runtime/logging.h>
-#include <tvm/tirx/analysis.h>
-#include <tvm/tirx/builtin.h>
-#include <tvm/tirx/op.h>
-#include <tvm/tirx/stmt.h>
+#include <tvm/runtime/memory_scope.h>
+#include <tvm/target/target.h>
+#include <tvm/tirx/expr.h>
+#include <tvm/tirx/function.h>
+#include <tvm/tirx/op/gpu.h>
+#include <tvm/tirx/op/memory.h>
+#include <tvm/tirx/op/region.h>
 #include <tvm/tirx/stmt_functor.h>
 #include <tvm/tirx/transform.h>
-#include <utility>
 
-#include "backend/common/target_utils.h"
+#include <algorithm>
+#include <string>
+#include <unordered_map>
+#include <unordered_set>
+#include <utility>
+#include <vector>
+
 #include "cuda/op/builtin.h"
 #include "cuda/op/copy.h"
+#include "cuda/target_utils.h"
 #include "layout/cute_layout.h"
 #include "multi_version_buffer_rewriter.h"
 #include "op/copy.h"
@@ -45,7 +40,12 @@
 #include "op/gemm_blockscaled.h"
 #include "op/operator.h"
 #include "op/utils.h"
+#include "support/check.h"
+#include "support/tirx_compat.h"
+#include "transform/common/attr.h"
 #include "transform/common/mbarrier.h"
+#include "transform/common/pipeline_utils.h"
+#include "transform/common/stmt_attr_utils.h"
 #include "ws_analysis.h"
 
 namespace tvm {
@@ -57,11 +57,12 @@ using namespace ffi;
 namespace {
 
 // ---------------------------------------------------------------------------
-// Utility: flatten SeqStmt recursively
+// Utilities
 // ---------------------------------------------------------------------------
+
 void FlattenSeqStmt(const Stmt &s, Array<Stmt> *out) {
-  if (auto *seq = s.as<SeqStmtNode>()) {
-    for (const auto &sub : seq->seq) {
+  if (const auto *seq = s.as<SeqStmtObj>()) {
+    for (const Stmt &sub : seq->seq) {
       FlattenSeqStmt(sub, out);
     }
   } else {
@@ -69,49 +70,44 @@ void FlattenSeqStmt(const Stmt &s, Array<Stmt> *out) {
   }
 }
 
-/// Annotation key marking that this function was transformed by the tiled WS
-/// pass, so downstream passes can skip redundant transformations.
 static constexpr const char *kTiledWSApplied = "tl_tiled_ws_applied";
 
 // ---------------------------------------------------------------------------
 // PhaseCounter: local counter for correct barrier parity in guarded loops
 // ---------------------------------------------------------------------------
 struct PhaseCounter {
-  Buffer buf;
+  TensorVar buf{UnsafeInit{}};
 
   static PhaseCounter Create(const std::string &name) {
-    return {decl_buffer({IntImm(DataType::Int(32), 1)}, DataType::Int(32), name,
-                        "local")};
+    TensorType ty({IntImm::Int32(1)}, PrimType::Int(32),
+                  runtime::MemoryScope::Get("local"));
+    return {TensorVar(name, std::move(ty))};
   }
 
-  PrimExpr Load() const {
-    return BufferLoad(buf, {IntImm(DataType::Int(32), 0)});
-  }
+  PrimExpr Load() const { return TensorLoad(buf, {IntImm::Int32(0)}); }
 
   Stmt Init() const {
-    return BufferStore(buf, IntImm(DataType::Int(32), 0),
-                       {IntImm(DataType::Int(32), 0)});
+    return TensorStore(buf, {IntImm::Int32(0)}, IntImm::Int32(0));
   }
 
   Stmt Increment() const {
-    return BufferStore(buf, Load() + 1, {IntImm(DataType::Int(32), 0)});
+    return TensorStore(buf, {IntImm::Int32(0)}, Load() + IntImm::Int32(1));
   }
 
   Stmt WrapLoopWithAlloc(Stmt loop) const {
-    Stmt body = SeqStmt({Init(), std::move(loop)});
-    return SeqStmt({AllocBuffer(buf), body});
+    return SeqStmt({MakeAllocTensorStmt(buf), Init(), std::move(loop)});
   }
 
-  Stmt AllocOnly() const { return AllocBuffer(buf); }
+  Stmt AllocOnly() const { return MakeAllocTensorStmt(buf); }
   Stmt InitStmt() const { return Init(); }
 
   PrimExpr StageExpr(int num_stages) const {
-    return FloorMod(Load(), IntImm(DataType::Int(32), num_stages));
+    return prim::FloorMod(Load(), IntImm::Int32(num_stages));
   }
 
   PrimExpr ParityExpr(int num_stages) const {
-    PrimExpr stages = IntImm(DataType::Int(32), num_stages);
-    return FloorMod(FloorDiv(Load(), stages), IntImm(DataType::Int(32), 2));
+    PrimExpr stages = IntImm::Int32(num_stages);
+    return prim::FloorMod(prim::FloorDiv(Load(), stages), IntImm::Int32(2));
   }
 };
 
@@ -120,46 +116,48 @@ struct PhaseCounter {
 // ---------------------------------------------------------------------------
 class MVBStageIndexReplacer : public StmtExprMutator {
 public:
-  static Stmt Replace(const Stmt &stmt, Optional<PrimExpr> replacement) {
-    MVBStageIndexReplacer r(std::move(replacement));
-    return r.VisitStmt(stmt);
-  }
+  using StmtExprMutator::Mutate;
+  using StmtExprMutator::Mutate_;
 
-private:
   explicit MVBStageIndexReplacer(Optional<PrimExpr> replacement)
       : replacement_(std::move(replacement)) {}
 
-  PrimExpr VisitExpr_(const CallNode *op) final {
+  static Stmt Replace(const Stmt &stmt, Optional<PrimExpr> replacement) {
+    auto r = ffi::make_object<MVBStageIndexReplacer>(std::move(replacement));
+    return r->Mutate(stmt, InplaceMode::kDisallow).ValueOrUnchanged(stmt);
+  }
+
+private:
+  UnchangedOr<Expr> Mutate_(const CallObj *op, InplaceMode inplace_mode) final {
     if (op->op.same_as(mvb_stage_index())) {
       ICHECK_EQ(op->args.size(), 1U)
           << "tl.mvb_stage_index expects one argument";
-      if (replacement_.defined()) {
+      if (replacement_.has_value()) {
         PrimExpr repl = replacement_.value();
-        if (repl.dtype() != op->dtype) {
-          repl = tvm::cast(op->dtype, repl);
+        PrimType dst_ty = op->ty.as_or_throw<PrimType>();
+        if (repl.ty() != dst_ty) {
+          repl = prim::cast(repl, dst_ty);
         }
         return repl;
       }
-      return VisitExpr(op->args[0]);
+      return this->Mutate(op->args[0], inplace_mode)
+          .ValueOrUnchanged(op->args[0]);
     }
-    return StmtExprMutator::VisitExpr_(op);
+    return StmtExprMutator::Mutate_(op, inplace_mode);
   }
 
   Optional<PrimExpr> replacement_;
 };
 
 // ---------------------------------------------------------------------------
-// Statement classification
+// Statement classification & local access tracking
 // ---------------------------------------------------------------------------
 
-// BufferLayoutMap / TileStmtKind and the statement classifiers live in
-// ws_analysis.h, shared with the automatic schedulers.
 using BufferDataToBufferMap =
-    std::unordered_map<Var, Buffer, ObjectPtrHash, ObjectPtrEqual>;
-using BufferSet = std::unordered_set<Buffer, ObjectPtrHash, ObjectPtrEqual>;
+    std::unordered_map<Var, TensorVar, ObjectPtrHash, ObjectPtrEqual>;
+using BufferSet =
+    std::unordered_set<TensorVar, ObjectPtrHash, ObjectPtrEqual>;
 using VarSet = std::unordered_set<Var, ObjectPtrHash, ObjectPtrEqual>;
-using VarExprMap =
-    std::unordered_map<Var, PrimExpr, ObjectPtrHash, ObjectPtrEqual>;
 using StmtRewriteMap =
     std::unordered_map<Stmt, Stmt, ObjectPtrHash, ObjectPtrEqual>;
 
@@ -198,52 +196,55 @@ struct LocalLiveSet {
   }
 };
 
-static void MergeLocalAccessSummary(LocalAccessSummary *dst,
-                                    const LocalAccessSummary &src) {
+void MergeLocalAccessSummary(LocalAccessSummary *dst,
+                             const LocalAccessSummary &src) {
   dst->read_buffers.insert(src.read_buffers.begin(), src.read_buffers.end());
   dst->write_buffers.insert(src.write_buffers.begin(), src.write_buffers.end());
   dst->read_vars.insert(src.read_vars.begin(), src.read_vars.end());
   dst->def_vars.insert(src.def_vars.begin(), src.def_vars.end());
 }
 
-static Buffer CloneBranchPrivateBuffer(const Buffer &buffer,
-                                       const std::string &suffix) {
-  Type new_type = buffer->data->type_annotation;
-  if (IsFragmentBuffer(buffer)) {
-    const auto *ptr_type = buffer->data->type_annotation.as<PointerTypeNode>();
-    ICHECK(ptr_type);
-    new_type = PointerType(ptr_type->element_type, "local");
+TensorVar CloneBranchPrivateBuffer(const TensorVar &buffer,
+                                   const std::string &suffix) {
+  TensorType old_ty = buffer.ty();
+  runtime::MemoryScope new_scope =
+      IsFragmentBuffer(buffer) ? runtime::MemoryScope::Get("local")
+                               : old_ty->scope;
+  TensorType new_ty(old_ty->shape, old_ty->dtype, new_scope,
+                    old_ty->data_alignment, old_ty->layout, old_ty->loc);
+  return TensorVar(String(std::string(buffer->name) + suffix),
+                   std::move(new_ty), buffer->loc);
+}
+
+Optional<TensorVar> ExtractTensorVarFromData(const Expr &expr) {
+  if (auto tv = expr.as<TensorVar>()) {
+    return tv.value();
   }
-  Var new_var(buffer->data->name_hint + suffix, new_type);
-  return Buffer(new_var, buffer->dtype, buffer->shape, buffer->strides,
-                buffer->elem_offset, buffer->name + suffix,
-                buffer->data_alignment, buffer->offset_factor,
-                buffer->buffer_type);
+  if (const auto *call = expr.as<CallObj>()) {
+    if (call->op.same_as(tirx::tensor_data_ptr_op()) && !call->args.empty()) {
+      return call->args[0].as<TensorVar>();
+    }
+  }
+  return std::nullopt;
 }
 
 class BufferDataToBufferCollector : public StmtExprVisitor {
 public:
+  using StmtExprVisitor::Visit;
+  using StmtExprVisitor::Visit_;
+
   static BufferDataToBufferMap Collect(const Stmt &stmt) {
-    BufferDataToBufferCollector collector;
-    collector.VisitStmt(stmt);
-    return collector.result_;
+    auto collector = ffi::make_object<BufferDataToBufferCollector>();
+    collector->Visit(stmt);
+    return std::move(collector->result_);
   }
 
 private:
-  void VisitStmt_(const SBlockRealizeNode *op) final {
-    CollectBuffers(op->block);
-    StmtExprVisitor::VisitStmt_(op);
-  }
-
-  void VisitStmt_(const SBlockNode *op) final {
-    CollectBuffers(GetRef<SBlock>(op));
-    StmtExprVisitor::VisitStmt_(op);
-  }
-
-  void CollectBuffers(const SBlock &block) {
-    for (const auto &buffer : block->alloc_buffers) {
-      result_.emplace(buffer->data, buffer);
+  ffi::Optional<ffi::VisitInterrupt> Visit_(const BindObj *op) final {
+    if (auto tv = op->var.as<TensorVar>()) {
+      result_.emplace(op->var, tv.value());
     }
+    return StmtExprVisitor::Visit_(op);
   }
 
   BufferDataToBufferMap result_;
@@ -251,58 +252,96 @@ private:
 
 class LocalAccessCollector : public StmtExprVisitor {
 public:
-  static LocalAccessSummary Collect(const Stmt &stmt,
-                                    const BufferDataToBufferMap &buffer_map) {
-    LocalAccessCollector collector(buffer_map);
-    collector.VisitStmt(stmt);
-    return std::move(collector.summary_);
-  }
+  using StmtExprVisitor::Visit;
+  using StmtExprVisitor::Visit_;
 
-private:
   explicit LocalAccessCollector(const BufferDataToBufferMap &buffer_map)
       : buffer_data_to_buffer_(buffer_map) {}
 
-  static bool IsBranchPrivateBuffer(const Buffer &buffer) {
+  static LocalAccessSummary Collect(const Stmt &stmt,
+                                    const BufferDataToBufferMap &buffer_map) {
+    auto collector = ffi::make_object<LocalAccessCollector>(buffer_map);
+    collector->Visit(stmt);
+    return std::move(collector->summary_);
+  }
+
+private:
+  static bool IsBranchPrivateBuffer(const TensorVar &buffer) {
     return IsFragmentBuffer(buffer) || IsLocalBuffer(buffer, true);
   }
 
-  void VisitStmt_(const BindNode *op) final {
-    VisitExpr(op->value);
+  ffi::Optional<ffi::VisitInterrupt> Visit_(const BindObj *op) final {
+    // Tensor allocations are declarations, not executable scalar defs.
+    if (IsPipelineDeclarationStmt(GetRef<Stmt>(op))) {
+      return std::nullopt;
+    }
+    if (auto intr = this->Visit(op->value)) {
+      return intr;
+    }
     summary_.def_vars.insert(op->var);
     bound_vars_.insert(op->var);
+    return std::nullopt;
   }
 
-  void VisitStmt_(const ForNode *op) final {
-    VisitExpr(op->min);
-    VisitExpr(op->extent);
-    bound_vars_.insert(op->loop_var);
-    VisitStmt(op->body);
-    bound_vars_.erase(op->loop_var);
-  }
-
-  void VisitExpr_(const BufferLoadNode *op) final {
-    if (IsBranchPrivateBuffer(op->buffer)) {
-      summary_.read_buffers.insert(op->buffer);
+  ffi::Optional<ffi::VisitInterrupt> Visit_(const ForObj *op) final {
+    if (auto intr = this->Visit(op->begin)) {
+      return intr;
     }
-    StmtExprVisitor::VisitExpr_(op);
-  }
-
-  void VisitStmt_(const BufferStoreNode *op) final {
-    if (IsBranchPrivateBuffer(op->buffer)) {
-      summary_.write_buffers.insert(op->buffer);
+    if (auto intr = this->Visit(op->end)) {
+      return intr;
     }
-    StmtExprVisitor::VisitStmt_(op);
+    if (auto intr = this->Visit(op->step)) {
+      return intr;
+    }
+    bound_vars_.insert(op->var);
+    if (!op->annotations.empty()) {
+      VisitAnnotationsMapWith(
+          op->annotations, [this](const Expr &e) { this->Visit(e); },
+          [this](const Var &v) { this->Visit(v); });
+    }
+    auto intr = this->Visit(op->body);
+    bound_vars_.erase(op->var);
+    return intr;
   }
 
-  void VisitExpr_(const VarNode *op) final {
+  ffi::Optional<ffi::VisitInterrupt> Visit_(const TensorLoadObj *op) final {
+    if (auto tv = op->source.as<TensorVar>()) {
+      if (IsBranchPrivateBuffer(tv.value())) {
+        summary_.read_buffers.insert(tv.value());
+      }
+    }
+    return StmtExprVisitor::Visit_(op);
+  }
+
+  ffi::Optional<ffi::VisitInterrupt> Visit_(const TensorStoreObj *op) final {
+    if (auto tv = op->dest.as<TensorVar>()) {
+      if (IsBranchPrivateBuffer(tv.value())) {
+        summary_.write_buffers.insert(tv.value());
+      }
+    }
+    return StmtExprVisitor::Visit_(op);
+  }
+
+  ffi::Optional<ffi::VisitInterrupt> Visit_(const VarObj *op) final {
     Var var = GetRef<Var>(op);
-    if (bound_vars_.count(var) || buffer_data_to_buffer_.count(var)) {
-      return;
+    if (bound_vars_.count(var) || buffer_data_to_buffer_.count(var) ||
+        var.as<TensorVar>().has_value()) {
+      return std::nullopt;
     }
     summary_.read_vars.insert(var);
+    return std::nullopt;
   }
 
-  void VisitExpr_(const CallNode *op) final {
+  void VisitCallAttrs(const CallObj *op) {
+    if (!op->attrs.has_value()) {
+      return;
+    }
+    VisitCallAttrsWith(
+        op->attrs, [this](const Expr &e) { this->Visit(e); },
+        [this](const Var &v) { this->Visit(v); });
+  }
+
+  ffi::Optional<ffi::VisitInterrupt> Visit_(const CallObj *op) final {
     if (auto tile_op = ParseOperator(GetRef<Call>(op)); tile_op.defined()) {
       if (const auto *copy = tile_op.as<CopyNode>()) {
         if (IsBranchPrivateBuffer(copy->src)) {
@@ -312,124 +351,131 @@ private:
           summary_.write_buffers.insert(copy->dst);
         }
         for (const auto &range : copy->src_range) {
-          VisitExpr(range->min);
-          VisitExpr(range->extent);
+          this->Visit(range->begin);
+          this->Visit(range->extent);
         }
         for (const auto &range : copy->dst_range) {
-          VisitExpr(range->min);
-          VisitExpr(range->extent);
+          this->Visit(range->begin);
+          this->Visit(range->extent);
         }
-        return;
+        VisitCallAttrs(op);
+        return std::nullopt;
       }
       if (const auto *fill = tile_op.as<FillNode>()) {
         if (IsBranchPrivateBuffer(fill->dst)) {
           summary_.write_buffers.insert(fill->dst);
         }
-        VisitExpr(fill->value);
+        this->Visit(fill->value);
         for (const auto &range : fill->region) {
-          VisitExpr(range->min);
-          VisitExpr(range->extent);
+          this->Visit(range->begin);
+          this->Visit(range->extent);
         }
-        return;
+        VisitCallAttrs(op);
+        return std::nullopt;
       }
       if (const auto *gemm = tile_op.as<GemmNode>()) {
-        // Mirrors GemmNode::GetAccessRegions(): a_/b_ (and the optional MX
-        // scale-factor regions) are reads, c_ is always a write and also a
-        // read unless clearAccum_ clears it first. Region mins/extents are
-        // revisited (rather than just offsetA_/offsetB_/cCoords_) so any
-        // loop-variable dependency in a sliced operand or accumulator
-        // sub-block is still captured after the early return below.
-        if (IsBranchPrivateBuffer(gemm->aRegion_->buffer)) {
-          summary_.read_buffers.insert(gemm->aRegion_->buffer);
+        if (IsBranchPrivateBuffer(gemm->a_)) {
+          summary_.read_buffers.insert(gemm->a_);
         }
         for (const auto &range : gemm->aRegion_->region) {
-          VisitExpr(range->min);
-          VisitExpr(range->extent);
+          this->Visit(range->begin);
+          this->Visit(range->extent);
         }
-        if (IsBranchPrivateBuffer(gemm->bRegion_->buffer)) {
-          summary_.read_buffers.insert(gemm->bRegion_->buffer);
+        if (IsBranchPrivateBuffer(gemm->b_)) {
+          summary_.read_buffers.insert(gemm->b_);
         }
         for (const auto &range : gemm->bRegion_->region) {
-          VisitExpr(range->min);
-          VisitExpr(range->extent);
+          this->Visit(range->begin);
+          this->Visit(range->extent);
         }
-        if (IsBranchPrivateBuffer(gemm->cRegion_->buffer)) {
-          summary_.write_buffers.insert(gemm->cRegion_->buffer);
-          if (!is_one(gemm->clearAccum_)) {
-            summary_.read_buffers.insert(gemm->cRegion_->buffer);
+        if (IsBranchPrivateBuffer(gemm->c_)) {
+          summary_.write_buffers.insert(gemm->c_);
+          if (!prim::IsOne(gemm->clearAccum_)) {
+            summary_.read_buffers.insert(gemm->c_);
           }
         }
         for (const auto &range : gemm->cRegion_->region) {
-          VisitExpr(range->min);
-          VisitExpr(range->extent);
+          this->Visit(range->begin);
+          this->Visit(range->extent);
         }
         if (const auto *bs = AsGemmBlockScaled(*gemm)) {
-          if (IsBranchPrivateBuffer(bs->sfaRegion_->buffer)) {
-            summary_.read_buffers.insert(bs->sfaRegion_->buffer);
+          if (auto sfa_tv = bs->sfaRegion_->source.as<TensorVar>()) {
+            if (IsBranchPrivateBuffer(sfa_tv.value())) {
+              summary_.read_buffers.insert(sfa_tv.value());
+            }
           }
           for (const auto &range : bs->sfaRegion_->region) {
-            VisitExpr(range->min);
-            VisitExpr(range->extent);
+            this->Visit(range->begin);
+            this->Visit(range->extent);
           }
-          if (IsBranchPrivateBuffer(bs->sfbRegion_->buffer)) {
-            summary_.read_buffers.insert(bs->sfbRegion_->buffer);
+          if (auto sfb_tv = bs->sfbRegion_->source.as<TensorVar>()) {
+            if (IsBranchPrivateBuffer(sfb_tv.value())) {
+              summary_.read_buffers.insert(sfb_tv.value());
+            }
           }
           for (const auto &range : bs->sfbRegion_->region) {
-            VisitExpr(range->min);
-            VisitExpr(range->extent);
+            this->Visit(range->begin);
+            this->Visit(range->extent);
           }
-          VisitExpr(bs->sfKStart_);
+          this->Visit(bs->sfKStart_);
         }
-        VisitExpr(gemm->clearAccum_);
-        return;
+        this->Visit(gemm->clearAccum_);
+        if (gemm->mbar_.has_value()) {
+          this->Visit(gemm->mbar_.value());
+        }
+        VisitCallAttrs(op);
+        return std::nullopt;
       }
     }
 
     if (op->op.same_as(tl::access_ptr())) {
-      ICHECK_EQ(op->args.size(), 3);
-      const auto *base_load = op->args[0].as<BufferLoadNode>();
-      ICHECK(base_load);
-      if (IsBranchPrivateBuffer(base_load->buffer)) {
-        int rw_mask = GetConstAccessMask(op->args[2]);
-        if (rw_mask & 1) {
-          summary_.read_buffers.insert(base_load->buffer);
-        }
-        if (rw_mask & 2) {
-          summary_.write_buffers.insert(base_load->buffer);
+      ICHECK_EQ(op->args.size(), 3U);
+      const auto *base_load = op->args[0].as<TensorLoadObj>();
+      ICHECK(base_load != nullptr);
+      if (auto tv = base_load->source.as<TensorVar>()) {
+        if (IsBranchPrivateBuffer(tv.value())) {
+          int rw_mask = GetConstAccessMask(op->args[2].as_or_throw<PrimExpr>());
+          if (rw_mask & 1) {
+            summary_.read_buffers.insert(tv.value());
+          }
+          if (rw_mask & 2) {
+            summary_.write_buffers.insert(tv.value());
+          }
         }
       }
       for (const auto &index : base_load->indices) {
-        VisitExpr(index);
+        this->Visit(index);
       }
-      VisitExpr(op->args[1]);
-      return;
+      this->Visit(op->args[1]);
+      VisitCallAttrs(op);
+      return std::nullopt;
     }
 
-    if (op->op.same_as(builtin::tvm_access_ptr())) {
-      ICHECK_EQ(op->args.size(), 5);
-      const auto *var = op->args[1].as<VarNode>();
-      ICHECK(var);
-      auto it = buffer_data_to_buffer_.find(GetRef<Var>(var));
-      if (it != buffer_data_to_buffer_.end() &&
-          IsBranchPrivateBuffer(it->second)) {
-        int rw_mask = GetConstAccessMask(op->args[4]);
-        if (rw_mask & 1) {
-          summary_.read_buffers.insert(it->second);
-        }
-        if (rw_mask & 2) {
-          summary_.write_buffers.insert(it->second);
+    if (op->op.same_as(tl::tvm_access_ptr())) {
+      ICHECK_EQ(op->args.size(), 5U);
+      if (Optional<TensorVar> tv = ExtractTensorVarFromData(op->args[1])) {
+        if (IsBranchPrivateBuffer(tv.value())) {
+          int rw_mask = GetConstAccessMask(op->args[4].as_or_throw<PrimExpr>());
+          if (rw_mask & 1) {
+            summary_.read_buffers.insert(tv.value());
+          }
+          if (rw_mask & 2) {
+            summary_.write_buffers.insert(tv.value());
+          }
         }
       }
-      VisitExpr(op->args[2]);
-      VisitExpr(op->args[3]);
-      return;
+      this->Visit(op->args[2]);
+      this->Visit(op->args[3]);
+      VisitCallAttrs(op);
+      return std::nullopt;
     }
 
-    StmtExprVisitor::VisitExpr_(op);
+    VisitCallAttrs(op);
+    return StmtExprVisitor::Visit_(op);
   }
 
-  int GetConstAccessMask(const PrimExpr &expr) const {
-    if (const int64_t *imm = as_const_int(expr)) {
+  static int GetConstAccessMask(const PrimExpr &expr) {
+    if (auto imm = AsConstInt(expr)) {
       return static_cast<int>(*imm);
     }
     return 3;
@@ -447,16 +493,18 @@ enum class PreludeStmtPlacement : uint8_t {
   kDuplicateToBoth,
 };
 
-static PreludeStmtPlacement
+PreludeStmtPlacement
 ClassifyPreludeStmt(const Stmt &stmt, const BufferDataToBufferMap &buffer_map,
                     const LocalLiveSet &shared_live_seed,
                     const LocalLiveSet &producer_live_seed,
                     const LocalLiveSet &consumer_live_seed) {
+  if (IsPipelineDeclarationStmt(stmt)) {
+    return PreludeStmtPlacement::kKeepSharedPrelude;
+  }
   LocalAccessSummary summary = LocalAccessCollector::Collect(stmt, buffer_map);
   if (!summary.HasTrackedDefs()) {
     return PreludeStmtPlacement::kKeepSharedPrelude;
   }
-
   if (shared_live_seed.NeedsAnyDef(summary)) {
     return PreludeStmtPlacement::kKeepSharedPrelude;
   }
@@ -475,22 +523,21 @@ ClassifyPreludeStmt(const Stmt &stmt, const BufferDataToBufferMap &buffer_map,
   return PreludeStmtPlacement::kKeepSharedPrelude;
 }
 
-static bool HasGlobalToSharedCopyShape(const CopyNode *copy) {
+bool HasGlobalToSharedCopyShape(const CopyNode *copy) {
   return copy != nullptr && IsGlobalBuffer(copy->src) &&
-         IsSharedBuffer(copy->dst) && copy->src->dtype == copy->dst->dtype;
+         IsSharedBuffer(copy->dst) && copy->src.dtype() == copy->dst.dtype();
 }
 
-static bool CheckPipelineManagedCPAsyncCopy(const CopyNode *copy,
-                                            Target target) {
+bool CheckPipelineManagedCPAsyncCopy(const CopyNode *copy, Target target) {
   if (copy == nullptr) {
     return false;
   }
   return cuda::IsPipelineManagedCPAsyncCopy(*copy, target);
 }
 
-static bool IsSyncGlobalToSharedCopyLikeStmt(const Stmt &stmt, Target target) {
+bool IsSyncGlobalToSharedCopyLikeStmt(const Stmt &stmt, Target target) {
   Optional<Call> call = GetEvaluateCallInSimpleWrapper(stmt);
-  if (!call.defined()) {
+  if (!call.has_value()) {
     return false;
   }
   auto tile_op = ParseOperator(call.value());
@@ -510,50 +557,77 @@ static bool IsSyncGlobalToSharedCopyLikeStmt(const Stmt &stmt, Target target) {
          !cuda::CopyInstIsCPAsync(result.inst);
 }
 
-static bool IsProducerMovableLoopPrefixStmt(const Stmt &stmt, Target target) {
+bool IsProducerMovableLoopPrefixStmt(const Stmt &stmt, Target target) {
   if (IsSyncGlobalToSharedCopyLikeStmt(stmt, target)) {
     return true;
   }
 
   bool has_allowed_work = false;
   bool has_disallowed = false;
-  PostOrderVisit(stmt, [&](const ObjectRef &node) {
-    if (has_disallowed) {
-      return;
-    }
-    if (const auto *call = node.as<CallNode>()) {
-      if (call->op.same_as(builtin::tvm_storage_sync())) {
-        const auto *scope = call->args[0].as<StringImmNode>();
-        if (!scope ||
-            (scope->value != "shared" && scope->value != "shared.dyn")) {
-          has_disallowed = true;
-          return;
+
+  ffi::StructuralWalk<ffi::WalkOrder::kPreOrder>(
+      stmt, [&](const CallObj *call) -> ffi::Expected<ffi::WalkResult> {
+        if (has_disallowed) {
+          return ffi::WalkResult::Interrupt();
         }
-        has_allowed_work = true;
-        return;
-      }
-      if (IsBarrierOrTmaControlCall(call)) {
+        if (call->op.same_as(tirx::gpu_storage_sync_op())) {
+          const auto *scope =
+              call->args.empty() ? nullptr : call->args[0].as<StringImmObj>();
+          if (!scope ||
+              (scope->value != "shared" && scope->value != "shared.dyn")) {
+            has_disallowed = true;
+            return ffi::WalkResult::Interrupt();
+          }
+          has_allowed_work = true;
+          return ffi::WalkResult::Advance();
+        }
+        if (IsBarrierOrTmaControlCall(call)) {
+          has_disallowed = true;
+          return ffi::WalkResult::Interrupt();
+        }
+        return ffi::WalkResult::Advance();
+      });
+
+  if (has_disallowed) {
+    return false;
+  }
+
+  ffi::StructuralWalk<ffi::WalkOrder::kPreOrder>(
+      stmt, [&](const TensorLoadObj *ld) -> ffi::Expected<ffi::WalkResult> {
+        if (has_disallowed) {
+          return ffi::WalkResult::Interrupt();
+        }
+        if (auto tv = ld->source.as<TensorVar>()) {
+          if (IsSharedBuffer(tv.value()) || IsLocalBuffer(tv.value(), true)) {
+            has_disallowed = true;
+            return ffi::WalkResult::Interrupt();
+          }
+          if (IsGlobalBuffer(tv.value())) {
+            has_allowed_work = true;
+          }
+        }
+        return ffi::WalkResult::Advance();
+      });
+
+  if (has_disallowed) {
+    return false;
+  }
+
+  ffi::StructuralWalk<ffi::WalkOrder::kPreOrder>(
+      stmt, [&](const TensorStoreObj *st) -> ffi::Expected<ffi::WalkResult> {
+        if (has_disallowed) {
+          return ffi::WalkResult::Interrupt();
+        }
+        if (auto tv = st->dest.as<TensorVar>()) {
+          if (IsSharedBuffer(tv.value())) {
+            has_allowed_work = true;
+            return ffi::WalkResult::Advance();
+          }
+        }
         has_disallowed = true;
-        return;
-      }
-    }
-    if (const auto *ld = node.as<BufferLoadNode>()) {
-      if (IsSharedBuffer(ld->buffer) || IsLocalBuffer(ld->buffer, true)) {
-        has_disallowed = true;
-        return;
-      }
-      if (IsGlobalBuffer(ld->buffer)) {
-        has_allowed_work = true;
-      }
-    }
-    if (const auto *st = node.as<BufferStoreNode>()) {
-      if (IsSharedBuffer(st->buffer)) {
-        has_allowed_work = true;
-        return;
-      }
-      has_disallowed = true;
-    }
-  });
+        return ffi::WalkResult::Interrupt();
+      });
+
   return has_allowed_work && !has_disallowed;
 }
 
@@ -561,73 +635,65 @@ static bool IsProducerMovableLoopPrefixStmt(const Stmt &stmt, Target target) {
 // Helpers: create barrier IR nodes
 // ---------------------------------------------------------------------------
 
-static Stmt MakeParityWait(const Buffer &barrier_buf, PrimExpr barrier_id,
-                           PrimExpr parity) {
-  auto ref = MakeBarrierRef(barrier_buf, std::move(barrier_id));
-  return Evaluate(Call(DataType::Handle(), mbarrier_wait_parity(),
-                       {ref, std::move(parity)}));
-}
-
-static Stmt MakeArriveBarrier(const Buffer &barrier_buf, PrimExpr barrier_id) {
-  auto ref = MakeBarrierRef(barrier_buf, std::move(barrier_id));
+Stmt MakeParityWait(const TensorVar &barrier_buf, PrimExpr barrier_id,
+                    PrimExpr parity) {
+  PrimExpr ref = MakeBarrierRef(barrier_buf, std::move(barrier_id));
   return Evaluate(
-      Call(DataType::Handle(), builtin::ptx_arrive_barrier(), {ref}));
+      Call(PrimType::Void(), mbarrier_wait_parity(), {ref, std::move(parity)}));
 }
 
-// ---------------------------------------------------------------------------
-// Convert tl.tileop.copy → tl.tileop.tma_copy with barrier annotation
-// ---------------------------------------------------------------------------
+Stmt MakeArriveBarrier(const TensorVar &barrier_buf, PrimExpr barrier_id) {
+  PrimExpr ref = MakeBarrierRef(barrier_buf, std::move(barrier_id));
+  return Evaluate(Call(PrimType::Void(), tl::ptx_arrive_barrier(), {ref}));
+}
 
-/// Rewrite a `tl.tileop.copy` Call into a `tl.tileop.tma_copy` Call with
-/// barrier reference.  The args (src/dst regions) are preserved; only the op
-/// and annotations change.
-static PrimExpr RewriteCopyToTmaCopy(const Call &copy_call,
-                                     const Buffer &barrier_buf,
-                                     PrimExpr barrier_id) {
-  static const Op &tma_copy_op = Op::Get("tl.tileop.tma_copy");
-  auto new_annotations = copy_call->annotations;
+Call RewriteCopyToTmaCopy(const Call &copy_call, const TensorVar &barrier_buf,
+                          PrimExpr barrier_id) {
+  static const Op tma_copy_op = Op::Get("tl.tileop.tma_copy");
+  Map<String, Any> new_annotations = GetCallAnnotations(copy_call.get());
   new_annotations.Set("barrier", MakeBarrierRef(barrier_buf, barrier_id));
-  new_annotations.Set("is_tma_copy", IntImm(DataType::Int(32), 1));
-  return Call(copy_call->dtype, tma_copy_op, copy_call->args, new_annotations,
-              copy_call->span);
+  new_annotations.Set("is_tma_copy", IntImm::Int32(1));
+  return Call(copy_call->ty, tma_copy_op, copy_call->args,
+              MakeCallAttrs(new_annotations), copy_call->ty_args,
+              copy_call->loc);
 }
 
-/// Annotate SIMT producer statements so the enclosing transform owns cp.async
-/// synchronization.
-/// - ForNodes get `kParallelAsyncWithoutAsyncCommitWait = true` so
-///   InjectPTXAsyncCopy does not emit commit_group + wait_group(0).
-/// - Tile-op copy calls get `kAsyncCopyNoImplicitCommitWait` so copy.cc does
-///   not emit its own implicit commit/wait either.
-/// This allows the WS pass to emit its own commit_group +
-/// async arrival, tying cp.async completion to the forward mbarrier.
 class SimtProducerAnnotator : public StmtExprMutator {
 public:
+  using StmtExprMutator::Mutate;
+  using StmtExprMutator::Mutate_;
+
+  explicit SimtProducerAnnotator(Target target) : target_(std::move(target)) {}
+
   static Stmt Annotate(const Stmt &stmt, Target target) {
-    SimtProducerAnnotator a(std::move(target));
-    return a.VisitStmt(stmt);
+    auto a = ffi::make_object<SimtProducerAnnotator>(std::move(target));
+    return a->Mutate(stmt, InplaceMode::kDisallow).ValueOrUnchanged(stmt);
   }
 
 private:
-  explicit SimtProducerAnnotator(Target target) : target_(std::move(target)) {}
-
-  Stmt VisitStmt_(const ForNode *op) final {
-    Stmt body = VisitStmt(op->body);
-    auto annotations = op->annotations;
-    annotations.Set(attr::kParallelAsyncWithoutAsyncCommitWait, Bool(true));
-    return For(op->loop_var, op->min, op->extent, op->kind, body,
-               op->thread_binding, annotations, op->step, op->span);
+  UnchangedOr<Stmt> Mutate_(const ForObj *op, InplaceMode inplace_mode) final {
+    SeqStmt body =
+        this->Mutate(op->body, inplace_mode).ValueOrUnchanged(op->body);
+    Map<String, Any> annotations = op->annotations;
+    annotations.Set(attr::kParallelAsyncWithoutAsyncCommitWait, true);
+    return For(op->var, op->begin, op->end, op->step, op->kind, std::move(body),
+               std::move(annotations), op->loc);
   }
 
-  PrimExpr VisitExpr_(const CallNode *op) final {
-    static const Op &copy_op = Op::Get("tl.tileop.copy");
-    Call call = Downcast<Call>(StmtExprMutator::VisitExpr_(op));
+  UnchangedOr<Expr> Mutate_(const CallObj *op, InplaceMode inplace_mode) final {
+    static const Op copy_op = Op::Get("tl.tileop.copy");
+    auto mutated = StmtExprMutator::Mutate_(op, inplace_mode);
+    const bool is_unchanged = mutated.IsUnchanged();
+    Expr e = std::move(mutated).ValueOrUnchanged(GetRef<Expr>(op));
+    Call call = e.as_or_throw<Call>();
     if (!call->op.same_as(copy_op) || !CanUsePipelineManagedCPAsyncCopy(call)) {
-      return call;
+      return is_unchanged ? UnchangedOr<Expr>(ffi::Unchanged())
+                          : UnchangedOr<Expr>(std::move(call));
     }
-    auto annotations = call->annotations;
-    annotations.Set(attr::kAsyncCopyNoImplicitCommitWait,
-                    IntImm(DataType::Int(32), 1));
-    return Call(call->dtype, call->op, call->args, annotations, call->span);
+    Map<String, Any> annotations = GetCallAnnotations(call.get());
+    annotations.Set(attr::kAsyncCopyNoImplicitCommitWait, IntImm::Int32(1));
+    return Call(call->ty, call->op, call->args, MakeCallAttrs(annotations),
+                call->ty_args, call->loc);
   }
 
   bool CanUsePipelineManagedCPAsyncCopy(const Call &call) const {
@@ -644,29 +710,40 @@ private:
 
 class TileOpMbarPhaseAnnotator : public StmtExprMutator {
 public:
-  static Stmt Annotate(const Stmt &stmt, PrimExpr phase_expr) {
-    TileOpMbarPhaseAnnotator annotator(std::move(phase_expr));
-    return annotator.VisitStmt(stmt);
-  }
+  using StmtExprMutator::Mutate;
+  using StmtExprMutator::Mutate_;
 
-private:
   explicit TileOpMbarPhaseAnnotator(PrimExpr phase_expr)
       : phase_expr_(std::move(phase_expr)) {}
 
-  PrimExpr VisitExpr_(const CallNode *op) final {
-    Call call = Downcast<Call>(StmtExprMutator::VisitExpr_(op));
-    if (!IsMbarPhaseConsumer(call)) {
-      return call;
-    }
-    if (call->annotations.count(attr::kPipelineMbarPhaseExpr)) {
-      return call;
-    }
-    auto annotations = call->annotations;
-    annotations.Set(attr::kPipelineMbarPhaseExpr, phase_expr_);
-    return Call(call->dtype, call->op, call->args, annotations, call->span);
+  static Stmt Annotate(const Stmt &stmt, PrimExpr phase_expr) {
+    auto annotator =
+        ffi::make_object<TileOpMbarPhaseAnnotator>(std::move(phase_expr));
+    return annotator->Mutate(stmt, InplaceMode::kDisallow)
+        .ValueOrUnchanged(stmt);
   }
 
-  bool IsMbarPhaseConsumer(const Call &call) const {
+private:
+  UnchangedOr<Expr> Mutate_(const CallObj *op, InplaceMode inplace_mode) final {
+    auto mutated = StmtExprMutator::Mutate_(op, inplace_mode);
+    const bool is_unchanged = mutated.IsUnchanged();
+    Expr e = std::move(mutated).ValueOrUnchanged(GetRef<Expr>(op));
+    Call call = e.as_or_throw<Call>();
+    if (!IsMbarPhaseConsumer(call)) {
+      return is_unchanged ? UnchangedOr<Expr>(ffi::Unchanged())
+                          : UnchangedOr<Expr>(std::move(call));
+    }
+    Map<String, Any> annotations = GetCallAnnotations(call.get());
+    if (annotations.count(attr::kPipelineMbarPhaseExpr)) {
+      return is_unchanged ? UnchangedOr<Expr>(ffi::Unchanged())
+                          : UnchangedOr<Expr>(std::move(call));
+    }
+    annotations.Set(attr::kPipelineMbarPhaseExpr, phase_expr_);
+    return Call(call->ty, call->op, call->args, MakeCallAttrs(annotations),
+                call->ty_args, call->loc);
+  }
+
+  static bool IsMbarPhaseConsumer(const Call &call) {
     auto tile_op = ParseOperator(call);
     return tile_op.defined() && (tile_op.as<CopyNode>() != nullptr ||
                                  tile_op.as<Im2ColOpNode>() != nullptr ||
@@ -676,16 +753,13 @@ private:
   PrimExpr phase_expr_;
 };
 
-/// Annotate a tile-op Call (e.g., im2col) with a barrier reference.
-/// The tile-op's Lower() is expected to check for the "barrier" annotation
-/// and use it instead of allocating its own mbarrier.
-static PrimExpr AnnotateTileOpBarrier(const Call &tile_call,
-                                      const Buffer &barrier_buf,
-                                      PrimExpr barrier_id) {
-  auto new_annotations = tile_call->annotations;
+Call AnnotateTileOpBarrier(const Call &tile_call, const TensorVar &barrier_buf,
+                           PrimExpr barrier_id) {
+  Map<String, Any> new_annotations = GetCallAnnotations(tile_call.get());
   new_annotations.Set("barrier", MakeBarrierRef(barrier_buf, barrier_id));
-  return Call(tile_call->dtype, tile_call->op, tile_call->args, new_annotations,
-              tile_call->span);
+  return Call(tile_call->ty, tile_call->op, tile_call->args,
+              MakeCallAttrs(new_annotations), tile_call->ty_args,
+              tile_call->loc);
 }
 
 struct BufferDataAccessInfo {
@@ -696,70 +770,77 @@ struct BufferDataAccessInfo {
 };
 
 struct PreludeTmaLoadPlan {
-  Stmt stmt;
+  Stmt stmt{UnsafeInit{}};
   int wait_pos{-1};
 };
 
-static BufferDataAccessInfo
-AnalyzeBufferDataAccess(const Stmt &stmt, const Var &buffer_data,
-                        const BufferDataToBufferMap &buffer_map) {
+BufferDataAccessInfo
+AnalyzeBufferDataAccess(const Stmt &stmt, const Var &buffer_data) {
   class BufferDataAccessDetector : public StmtExprVisitor {
   public:
-    BufferDataAccessDetector(const Var &buffer_data,
-                             const BufferDataToBufferMap &buffer_map)
-        : buffer_data_(buffer_data), buffer_map_(buffer_map) {}
+    using StmtExprVisitor::Visit;
+    using StmtExprVisitor::Visit_;
+
+    explicit BufferDataAccessDetector(const Var &buffer_data)
+        : buffer_data_(buffer_data) {}
 
     BufferDataAccessInfo Result() const { return result_; }
 
   private:
-    void VisitExpr_(const BufferLoadNode *op) final {
-      if (op->buffer->data.same_as(buffer_data_)) {
+    ffi::Optional<ffi::VisitInterrupt> Visit_(const TensorLoadObj *op) final {
+      if (op->source.same_as(buffer_data_)) {
         result_.read = true;
       }
-      StmtExprVisitor::VisitExpr_(op);
+      return StmtExprVisitor::Visit_(op);
     }
 
-    void VisitStmt_(const BufferStoreNode *op) final {
-      if (op->buffer->data.same_as(buffer_data_)) {
+    ffi::Optional<ffi::VisitInterrupt> Visit_(const TensorStoreObj *op) final {
+      if (op->dest.same_as(buffer_data_)) {
         result_.write = true;
       }
-      StmtExprVisitor::VisitStmt_(op);
+      return StmtExprVisitor::Visit_(op);
     }
 
-    void VisitExpr_(const CallNode *op) final {
+    ffi::Optional<ffi::VisitInterrupt> Visit_(const TensorRegionObj *op) final {
+      if (op->source.same_as(buffer_data_)) {
+        result_.read = true;
+      }
+      return StmtExprVisitor::Visit_(op);
+    }
+
+    ffi::Optional<ffi::VisitInterrupt> Visit_(const CallObj *op) final {
       if (op->op.same_as(tl::access_ptr())) {
-        ICHECK_EQ(op->args.size(), 3);
-        const auto *base_load = op->args[0].as<BufferLoadNode>();
-        ICHECK(base_load);
-        if (base_load->buffer->data.same_as(buffer_data_)) {
-          MarkAccess(op->args[2]);
+        ICHECK_EQ(op->args.size(), 3U);
+        const auto *base_load = op->args[0].as<TensorLoadObj>();
+        ICHECK(base_load != nullptr);
+        if (base_load->source.same_as(buffer_data_)) {
+          MarkAccess(op->args[2].as_or_throw<PrimExpr>());
         }
         for (const auto &index : base_load->indices) {
-          VisitExpr(index);
+          this->Visit(index);
         }
-        VisitExpr(op->args[1]);
-        return;
+        this->Visit(op->args[1]);
+        return std::nullopt;
       }
 
-      if (op->op.same_as(builtin::tvm_access_ptr())) {
-        ICHECK_EQ(op->args.size(), 5);
-        const auto *var = op->args[1].as<VarNode>();
-        ICHECK(var);
-        auto it = buffer_map_.find(GetRef<Var>(var));
-        if (it != buffer_map_.end() && it->second->data.same_as(buffer_data_)) {
-          MarkAccess(op->args[4]);
+      if (op->op.same_as(tl::tvm_access_ptr())) {
+        ICHECK_EQ(op->args.size(), 5U);
+        if (Optional<TensorVar> tv = ExtractTensorVarFromData(op->args[1])) {
+          if (tv.value().same_as(buffer_data_)) {
+            MarkAccess(op->args[4].as_or_throw<PrimExpr>());
+          }
         }
-        VisitExpr(op->args[2]);
-        VisitExpr(op->args[3]);
-        return;
+        this->Visit(op->args[2]);
+        this->Visit(op->args[3]);
+        return std::nullopt;
       }
 
-      StmtExprVisitor::VisitExpr_(op);
+      return StmtExprVisitor::Visit_(op);
     }
 
     void MarkAccess(const PrimExpr &rw_expr) {
       int rw_mask = 3;
-      if (const int64_t *imm = as_const_int(rw_expr)) {
+      if (auto imm = AsConstInt(rw_expr)) {
         rw_mask = static_cast<int>(*imm);
       }
       if (rw_mask & 1) {
@@ -771,117 +852,93 @@ AnalyzeBufferDataAccess(const Stmt &stmt, const Var &buffer_data,
     }
 
     Var buffer_data_;
-    const BufferDataToBufferMap &buffer_map_;
     BufferDataAccessInfo result_;
   };
 
-  BufferDataAccessDetector detector(buffer_data, buffer_map);
-  detector(stmt);
-  return detector.Result();
+  auto detector = ffi::make_object<BufferDataAccessDetector>(buffer_data);
+  detector->Visit(stmt);
+  return detector->Result();
 }
 
-class PreludeStmtsToPipelineLoopCollector
-    : public StmtFunctor<Optional<Array<Stmt>>(const Stmt &)> {
-public:
-  using Base = StmtFunctor<Optional<Array<Stmt>>(const Stmt &)>;
-
-  explicit PreludeStmtsToPipelineLoopCollector(For pipeline_loop)
-      : pipeline_loop_(std::move(pipeline_loop)) {}
-
-  Optional<Array<Stmt>> VisitStmt(const Stmt &stmt) final {
-    if (stmt.same_as(pipeline_loop_)) {
-      return Array<Stmt>();
-    }
-    return Base::VisitStmt(stmt);
+Optional<Array<Stmt>>
+CollectPreludeStmtsToPipelineLoopImpl(const Stmt &stmt,
+                                      const For &pipeline_loop) {
+  if (stmt.same_as(pipeline_loop)) {
+    return Array<Stmt>();
   }
-
-  Optional<Array<Stmt>> VisitStmt_(const SeqStmtNode *op) final {
-    for (int i = 0; i < static_cast<int>(op->seq.size()); ++i) {
-      Optional<Array<Stmt>> nested_prelude = VisitStmt(op->seq[i]);
-      if (!nested_prelude.defined()) {
+  if (const auto *seq = stmt.as<SeqStmtObj>()) {
+    for (int i = 0; i < static_cast<int>(seq->seq.size()); ++i) {
+      Optional<Array<Stmt>> nested_prelude =
+          CollectPreludeStmtsToPipelineLoopImpl(seq->seq[i], pipeline_loop);
+      if (!nested_prelude.has_value()) {
         continue;
       }
-
       Array<Stmt> prelude_stmts;
       for (int j = 0; j < i; ++j) {
-        prelude_stmts.push_back(op->seq[j]);
+        prelude_stmts.push_back(seq->seq[j]);
       }
-      prelude_stmts.insert(prelude_stmts.end(), nested_prelude.value().begin(),
-                           nested_prelude.value().end());
+      for (const Stmt &s : nested_prelude.value()) {
+        prelude_stmts.push_back(s);
+      }
       return prelude_stmts;
     }
-    return Optional<Array<Stmt>>();
+    return std::nullopt;
   }
-
-  Optional<Array<Stmt>> VisitStmt_(const SBlockRealizeNode *op) final {
-    return VisitStmt(op->block->body);
+  if (const auto *region = stmt.as<RegionStmtObj>()) {
+    return CollectPreludeStmtsToPipelineLoopImpl(region->body, pipeline_loop);
   }
-
-  Optional<Array<Stmt>> VisitStmt_(const SBlockNode *op) final {
-    return VisitStmt(op->body);
-  }
-
-  Optional<Array<Stmt>> VisitStmt_(const AttrStmtNode *op) final {
-    return VisitStmt(op->body);
-  }
-
-  Optional<Array<Stmt>> VisitStmt_(const IfThenElseNode *op) final {
-    Optional<Array<Stmt>> then_prelude = VisitStmt(op->then_case);
-    if (then_prelude.defined()) {
+  if (const auto *if_node = stmt.as<IfObj>()) {
+    Optional<Array<Stmt>> then_prelude =
+        CollectPreludeStmtsToPipelineLoopImpl(if_node->then_case,
+                                              pipeline_loop);
+    if (then_prelude.has_value()) {
       return then_prelude;
     }
-    if (op->else_case.defined()) {
-      return VisitStmt(op->else_case.value());
+    if (if_node->else_case.has_value()) {
+      return CollectPreludeStmtsToPipelineLoopImpl(if_node->else_case.value(),
+                                                   pipeline_loop);
     }
-    return Optional<Array<Stmt>>();
+    return std::nullopt;
   }
-
-  Optional<Array<Stmt>> VisitStmtDefault_(const Object *) final {
-    return Optional<Array<Stmt>>();
-  }
-
-private:
-  For pipeline_loop_;
-};
-
-static Array<Stmt> CollectPreludeStmtsToPipelineLoop(const Stmt &stmt,
-                                                     const For &pipeline_loop) {
-  PreludeStmtsToPipelineLoopCollector collector(pipeline_loop);
-  Optional<Array<Stmt>> prelude_stmts = collector(stmt);
-  return prelude_stmts.defined() ? prelude_stmts.value() : Array<Stmt>();
+  return std::nullopt;
 }
 
-static Optional<Var> ExtractProducerWriteBufferData(const Stmt &stmt) {
+Array<Stmt> CollectPreludeStmtsToPipelineLoop(const Stmt &stmt,
+                                              const For &pipeline_loop) {
+  Optional<Array<Stmt>> prelude_stmts =
+      CollectPreludeStmtsToPipelineLoopImpl(stmt, pipeline_loop);
+  return prelude_stmts.has_value() ? prelude_stmts.value() : Array<Stmt>();
+}
+
+Optional<Var> ExtractProducerWriteBufferData(const Stmt &stmt) {
   Optional<Call> call = GetEvaluateCallInSimpleWrapper(stmt);
-  if (!call.defined()) {
-    return Optional<Var>();
+  if (!call.has_value()) {
+    return std::nullopt;
   }
   auto tile_op = ParseOperator(call.value());
   if (!tile_op.defined()) {
-    return Optional<Var>();
+    return std::nullopt;
   }
   if (const auto *copy = tile_op.as<CopyNode>()) {
     if (IsSharedBuffer(copy->dst)) {
-      return copy->dst->data;
+      return copy->dst;
     }
   }
   if (const auto *im2col = tile_op.as<Im2ColOpNode>()) {
     if (IsSharedBuffer(im2col->dst_)) {
-      return im2col->dst_->data;
+      return im2col->dst_;
     }
   }
-  return Optional<Var>();
+  return std::nullopt;
 }
 
-static int
-FindFirstAsyncProducerConsumerRead(const Stmt &producer_stmt,
-                                   const Array<Stmt> &consumer_compute_stmts,
-                                   const BufferDataToBufferMap &buffer_map) {
+int FindFirstAsyncProducerConsumerRead(
+    const Stmt &producer_stmt, const Array<Stmt> &consumer_compute_stmts) {
   int earliest_read = static_cast<int>(consumer_compute_stmts.size());
   auto update_earliest_read = [&](const Var &buffer_data) {
     for (size_t ci = 0; ci < static_cast<size_t>(earliest_read); ++ci) {
-      BufferDataAccessInfo access = AnalyzeBufferDataAccess(
-          consumer_compute_stmts[ci], buffer_data, buffer_map);
+      BufferDataAccessInfo access =
+          AnalyzeBufferDataAccess(consumer_compute_stmts[ci], buffer_data);
       if (access.read) {
         earliest_read = static_cast<int>(ci);
         return;
@@ -892,92 +949,124 @@ FindFirstAsyncProducerConsumerRead(const Stmt &producer_stmt,
           ExtractProducerWriteBufferData(producer_stmt)) {
     update_earliest_read(write_buffer_data.value());
   }
-  PostOrderVisit(producer_stmt, [&](const ObjectRef &obj) {
-    if (earliest_read == 0) {
-      return;
-    }
-    if (const auto *store = obj.as<BufferStoreNode>()) {
-      if (IsSharedBuffer(store->buffer)) {
-        update_earliest_read(store->buffer->data);
-      }
-      return;
-    }
-    const auto *call = obj.as<CallNode>();
-    if (!call || !(call->op.same_as(builtin::ptx_cp_async()) ||
-                   call->op.same_as(tl::ptx_cp_async()))) {
-      return;
-    }
-    PostOrderVisit(call->args[0], [&](const ObjectRef &ptr_obj) {
-      if (earliest_read == 0) {
-        return;
-      }
-      if (const auto *load = ptr_obj.as<BufferLoadNode>()) {
-        if (IsSharedBuffer(load->buffer)) {
-          update_earliest_read(load->buffer->data);
+  ffi::StructuralWalk<ffi::WalkOrder::kPreOrder>(
+      producer_stmt,
+      [&](const TensorStoreObj *store) -> ffi::Expected<ffi::WalkResult> {
+        if (earliest_read == 0) {
+          return ffi::WalkResult::Interrupt();
         }
-        return;
-      }
-      const auto *ptr_call = ptr_obj.as<CallNode>();
-      if (!ptr_call || !ptr_call->op.same_as(builtin::tvm_access_ptr())) {
-        return;
-      }
-      const auto *var = ptr_call->args[1].as<VarNode>();
-      if (!var) {
-        return;
-      }
-      auto it = buffer_map.find(ffi::GetRef<Var>(var));
-      if (it != buffer_map.end() && IsSharedBuffer(it->second)) {
-        update_earliest_read(it->second->data);
-      }
-    });
-  });
+        if (auto tv = store->dest.as<TensorVar>()) {
+          if (IsSharedBuffer(tv.value())) {
+            update_earliest_read(tv.value());
+          }
+        }
+        return ffi::WalkResult::Advance();
+      });
+  ffi::StructuralWalk<ffi::WalkOrder::kPreOrder>(
+      producer_stmt,
+      [&](const CallObj *call) -> ffi::Expected<ffi::WalkResult> {
+        if (earliest_read == 0) {
+          return ffi::WalkResult::Interrupt();
+        }
+        if (!call->op.same_as(tl::ptx_cp_async()) || call->args.empty()) {
+          return ffi::WalkResult::Advance();
+        }
+        ffi::StructuralWalk<ffi::WalkOrder::kPreOrder>(
+            call->args[0],
+            [&](const TensorLoadObj *load) -> ffi::Expected<ffi::WalkResult> {
+              if (earliest_read == 0) {
+                return ffi::WalkResult::Interrupt();
+              }
+              if (auto tv = load->source.as<TensorVar>()) {
+                if (IsSharedBuffer(tv.value())) {
+                  update_earliest_read(tv.value());
+                }
+              }
+              return ffi::WalkResult::Advance();
+            });
+        ffi::StructuralWalk<ffi::WalkOrder::kPreOrder>(
+            call->args[0],
+            [&](const CallObj *ptr_call) -> ffi::Expected<ffi::WalkResult> {
+              if (earliest_read == 0) {
+                return ffi::WalkResult::Interrupt();
+              }
+              if (ptr_call->op.same_as(tl::tvm_access_ptr()) &&
+                  ptr_call->args.size() >= 2U) {
+                if (Optional<TensorVar> tv =
+                        ExtractTensorVarFromData(ptr_call->args[1])) {
+                  if (IsSharedBuffer(tv.value())) {
+                    update_earliest_read(tv.value());
+                  }
+                }
+              }
+              return ffi::WalkResult::Advance();
+            });
+        return ffi::WalkResult::Advance();
+      });
   return earliest_read;
 }
 
-static Stmt RewritePreludeTmaProducerStmt(const Stmt &stmt,
-                                          const Buffer &barrier_buf,
-                                          PrimExpr barrier_id) {
+Stmt RewritePreludeTmaProducerStmt(const Stmt &stmt,
+                                   const TensorVar &barrier_buf,
+                                   PrimExpr barrier_id) {
   class PreludeTmaProducerRewriter : public StmtExprMutator {
   public:
-    PreludeTmaProducerRewriter(Buffer barrier_buf, PrimExpr barrier_id)
+    using StmtExprMutator::Mutate;
+    using StmtExprMutator::Mutate_;
+
+    PreludeTmaProducerRewriter(TensorVar barrier_buf, PrimExpr barrier_id)
         : barrier_buf_(std::move(barrier_buf)),
           barrier_id_(std::move(barrier_id)) {}
 
-    Stmt Rewrite(const Stmt &stmt) { return VisitStmt(stmt); }
-
   private:
-    PrimExpr VisitExpr_(const CallNode *op) final {
-      Call call = Downcast<Call>(StmtExprMutator::VisitExpr_(op));
+    UnchangedOr<Expr> Mutate_(const CallObj *op,
+                              InplaceMode inplace_mode) final {
+      auto mutated = StmtExprMutator::Mutate_(op, inplace_mode);
+      const bool is_unchanged = mutated.IsUnchanged();
+      Expr e = std::move(mutated).ValueOrUnchanged(GetRef<Expr>(op));
+      Call call = e.as_or_throw<Call>();
       if (rewritten_) {
-        return call;
+        return is_unchanged ? UnchangedOr<Expr>(ffi::Unchanged())
+                            : UnchangedOr<Expr>(std::move(call));
       }
       auto tile_op = ParseOperator(call);
       if (!tile_op.defined()) {
-        return call;
+        return is_unchanged ? UnchangedOr<Expr>(ffi::Unchanged())
+                            : UnchangedOr<Expr>(std::move(call));
       }
-      PrimExpr rewritten_call;
+      Optional<Call> new_call;
       if (tile_op.as<CopyNode>()) {
-        rewritten_call = RewriteCopyToTmaCopy(call, barrier_buf_, barrier_id_);
+        new_call = RewriteCopyToTmaCopy(call, barrier_buf_, barrier_id_);
       } else if (tile_op.as<Im2ColOpNode>()) {
-        rewritten_call = AnnotateTileOpBarrier(call, barrier_buf_, barrier_id_);
+        new_call = AnnotateTileOpBarrier(call, barrier_buf_, barrier_id_);
       } else {
-        return call;
+        return is_unchanged ? UnchangedOr<Expr>(ffi::Unchanged())
+                            : UnchangedOr<Expr>(std::move(call));
       }
-      Call new_call = Downcast<Call>(rewritten_call);
-      auto annotations = new_call->annotations;
-      annotations.Set("emit_arrive", IntImm(DataType::Int(32), 1));
+      Map<String, Any> annotations = GetCallAnnotations(new_call.value().get());
+      annotations.Set("emit_arrive", IntImm::Int32(1));
       rewritten_ = true;
-      return Call(new_call->dtype, new_call->op, new_call->args, annotations,
-                  new_call->span);
+      return Call(new_call.value()->ty, new_call.value()->op,
+                  new_call.value()->args, MakeCallAttrs(annotations),
+                  new_call.value()->ty_args, new_call.value()->loc);
     }
 
-    Buffer barrier_buf_;
+    TensorVar barrier_buf_;
     PrimExpr barrier_id_;
     bool rewritten_{false};
   };
 
-  PreludeTmaProducerRewriter rewriter(barrier_buf, std::move(barrier_id));
-  return rewriter.Rewrite(stmt);
+  auto rewriter = ffi::make_object<PreludeTmaProducerRewriter>(
+      barrier_buf, std::move(barrier_id));
+  return rewriter->Mutate(stmt, InplaceMode::kDisallow).ValueOrUnchanged(stmt);
+}
+
+RegionStmt MakeWSScopeRegion(const Array<IntImm> &ws_partition, Stmt ws_body) {
+  Map<String, Any> attrs;
+  attrs.Set(attr::kWarpSpecializationScope, IntImm::Int32(0));
+  attrs.Set("ws_partition", ws_partition);
+  return RegionStmt(region_op::warp_specialize(), {}, {},
+                    DictAttrs(std::move(attrs)), SeqStmt(std::move(ws_body)));
 }
 
 // ---------------------------------------------------------------------------
@@ -986,198 +1075,217 @@ static Stmt RewritePreludeTmaProducerStmt(const Stmt &stmt,
 
 class ProducerConsumerWSRewriter : public StmtExprMutator {
 public:
-  static PrimFunc Substitute(PrimFunc f) {
+  using StmtExprMutator::Mutate;
+  using StmtExprMutator::Mutate_;
+
+  explicit ProducerConsumerWSRewriter(Target target)
+      : target_(std::move(target)) {}
+
+  static tirx::Function Substitute(tirx::Function f) {
     auto target = f->GetAttr<Target>(tvm::attr::kTarget);
-    ICHECK(target.defined())
+    ICHECK(target.has_value())
         << "ProducerConsumerWS: target attribute is required";
 
-    ProducerConsumerWSRewriter T;
-    T.target_ = target.value();
-    f.CopyOnWrite()->body = T(f->body);
+    auto rewriter =
+        ffi::make_object<ProducerConsumerWSRewriter>(target.value());
+    auto new_body = rewriter->Mutate(
+        f->body, f.unique() ? InplaceMode::kAllow : InplaceMode::kDisallow);
+    if (!new_body.UnchangedOrSameAs(f->body)) {
+      f.CopyOnWrite()->body = std::move(new_body).ValueUnchecked();
+    }
 
-    if (T.ws_transformed_) {
-      f = WithAttr(std::move(f), kTiledWSApplied, IntImm(DataType::Int(32), 1));
+    if (rewriter->ws_transformed_) {
+      f = WithAttr(std::move(f), kTiledWSApplied, true);
     }
     return f;
   }
 
 private:
-  // --- Track threadIdx.x binding ---
-  Stmt VisitStmt_(const AttrStmtNode *op) final {
-    if (op->attr_key == tirx::attr::thread_extent) {
-      IterVar iv = Downcast<IterVar>(op->node);
-      if (iv->thread_tag == "threadIdx.x") {
-        thread_iv_ = iv;
-        Optional<PrimExpr> old_num_threads = num_threads_;
-        num_threads_ = std::nullopt;
-        AttrStmt attr = Downcast<AttrStmt>(StmtExprMutator::VisitStmt_(op));
-        if (num_threads_.defined()) {
-          PrimExpr nt = num_threads_.value();
-          thread_iv_.CopyOnWrite()->dom = {0, nt};
-          attr.CopyOnWrite()->node = thread_iv_;
-          attr.CopyOnWrite()->value = nt;
+  UnchangedOr<Stmt> Mutate_(const RegionStmtObj *op,
+                            InplaceMode inplace_mode) final {
+    if (op->op.same_as(tirx::launch_thread_op()) && op->args.size() >= 2U &&
+        !op->body_params.empty()) {
+      if (const auto *tag_imm = op->args[0].as<StringImmObj>()) {
+        if (tag_imm->value == "threadIdx.x") {
+          Optional<PrimVar> prev_thread_var = thread_var_;
+          Optional<PrimExpr> prev_thread_extent = thread_extent_;
+          Optional<PrimExpr> prev_num_threads = num_threads_;
+
+          thread_var_ = op->body_params[0].as<PrimVar>();
+          thread_extent_ = op->args[1].as<PrimExpr>();
+          num_threads_ = std::nullopt;
+
+          SeqStmt body =
+              this->Mutate(op->body, inplace_mode).ValueOrUnchanged(op->body);
+          Optional<PrimExpr> updated_nt = num_threads_;
+
+          thread_var_ = std::move(prev_thread_var);
+          thread_extent_ = std::move(prev_thread_extent);
+          num_threads_ = std::move(prev_num_threads);
+
+          if (updated_nt.has_value()) {
+            Array<Expr> new_args = op->args;
+            new_args.Set(1, updated_nt.value());
+            return RegionStmt(op->op, std::move(new_args), op->body_params,
+                              op->attrs, std::move(body), op->result_vars,
+                              op->loc);
+          }
+          if (body.same_as(op->body)) {
+            return ffi::Unchanged();
+          }
+          return RegionStmt(op->op, op->args, op->body_params, op->attrs,
+                            std::move(body), op->result_vars, op->loc);
         }
-        num_threads_ = old_num_threads;
-        thread_iv_ = {};
-        return attr;
       }
     }
-    return StmtExprMutator::VisitStmt_(op);
-  }
 
-  // --- Find the block containing the pipeline loop ---
-  Stmt VisitStmt_(const SBlockRealizeNode *op) final {
-    if (!thread_iv_.defined())
-      return StmtExprMutator::VisitStmt_(op);
+    if (!IsKernelRootRegion(op) || !thread_var_.has_value() ||
+        !thread_extent_.has_value()) {
+      return StmtExprMutator::Mutate_(op, inplace_mode);
+    }
 
-    const SBlock &orig_block = op->block;
+    RegionStmt orig_region = GetRef<RegionStmt>(op);
 
     // Find the pipelined loop.
     PipelineLoopFinder::Result loop_result =
-        FindPipelineLoopWithNesting(orig_block->body);
-    if (!loop_result.pipeline_loop.defined())
-      return StmtExprMutator::VisitStmt_(op);
+        FindPipelineLoopWithNesting(orig_region->body);
+    if (!loop_result.pipeline_loop.has_value()) {
+      return StmtExprMutator::Mutate_(op, inplace_mode);
+    }
     For pipeline_loop = loop_result.pipeline_loop.value();
     bool pipeline_under_outer_for = loop_result.under_outer_for;
 
-    auto num_stages_anno = pipeline_loop->annotations.Get("num_stages");
-    if (!num_stages_anno)
-      return StmtExprMutator::VisitStmt_(op);
-    int num_stages =
-        static_cast<int>(Downcast<Integer>(num_stages_anno.value())->value);
-    if (num_stages < 1)
-      return StmtExprMutator::VisitStmt_(op);
-    // The loop finder descends through every statement kind, but the WS block
-    // can only be rebuilt through the kinds ReplacePipelineLoopInStmt handles
-    // (no While yet). Decline so the pass falls back instead of failing.
-    if (!PipelineLoopContainmentChecker::Contains(orig_block->body,
-                                                  pipeline_loop))
-      return StmtExprMutator::VisitStmt_(op);
+    auto num_stages_opt =
+        TryGetIntAnnotation(pipeline_loop->annotations, "num_stages");
+    if (!num_stages_opt.has_value() || *num_stages_opt < 1) {
+      return StmtExprMutator::Mutate_(op, inplace_mode);
+    }
+    int num_stages = static_cast<int>(*num_stages_opt);
+
+    if (!ContainsPipelineLoop(orig_region->body, pipeline_loop)) {
+      return StmtExprMutator::Mutate_(op, inplace_mode);
+    }
 
     // Flatten the loop body.
     Array<Stmt> flat_stmts;
     Stmt loop_body = pipeline_loop->body;
-    if (auto *realize = loop_body.as<SBlockRealizeNode>()) {
-      loop_body = realize->block->body;
-    }
-    // Peel leading BindNodes that dominate the whole loop body.
-    std::vector<std::pair<Var, PrimExpr>> outer_leading_bindings;
-    if (const auto *seq = loop_body.as<SeqStmtNode>()) {
+    // Peel leading scalar BindObj nodes that dominate the whole loop body.
+    std::vector<std::pair<Var, Expr>> outer_leading_bindings;
+    if (const auto *seq = loop_body.as<SeqStmtObj>()) {
       size_t start = 0;
       while (start < seq->seq.size()) {
-        if (const auto *bind = seq->seq[start].as<BindNode>()) {
-          outer_leading_bindings.emplace_back(bind->var, bind->value);
-          ++start;
-        } else {
-          break;
+        if (const auto *bind = seq->seq[start].as<BindObj>()) {
+          if (!IsPipelineDeclarationStmt(seq->seq[start])) {
+            outer_leading_bindings.emplace_back(bind->var, bind->value);
+            ++start;
+            continue;
+          }
         }
+        break;
       }
-      if (start > 0) {
+      if (start > 0 && start < seq->seq.size()) {
         if (start + 1 == seq->seq.size()) {
           loop_body = seq->seq[start];
         } else {
           Array<Stmt> remaining(seq->seq.begin() + start, seq->seq.end());
-          loop_body = SeqStmt(remaining);
+          loop_body = SeqStmt(std::move(remaining));
         }
       }
     }
-    // Unwrap a single IfThenElse wrapper (no else branch) so that
-    // TMA producers inside conditional loop bodies can be classified.
-    // Keep leading BindNodes inside the conditional separate so they stay
-    // dominated by the original guard after rebuilding WS branches.
+
+    // Unwrap a single If (without else) so TMA producers inside conditional
+    // loop bodies can be classified.
     Optional<PrimExpr> loop_body_condition;
-    std::vector<std::pair<Var, PrimExpr>> inner_leading_bindings;
-    if (const auto *if_stmt = loop_body.as<IfThenElseNode>()) {
-      if (!if_stmt->else_case.defined()) {
-        // Peel leading BindNodes from inside the conditional body. These
-        // bindings must remain inside the guarded region.
-        Stmt inner = if_stmt->then_case;
-        if (const auto *seq = inner.as<SeqStmtNode>()) {
-          size_t start = 0;
-          while (start < seq->seq.size()) {
-            if (const auto *bind = seq->seq[start].as<BindNode>()) {
+    std::vector<std::pair<Var, Expr>> inner_leading_bindings;
+    const IfObj *if_stmt = loop_body.as<IfObj>();
+    if (if_stmt == nullptr) {
+      if (const auto *seq = loop_body.as<SeqStmtObj>()) {
+        if (seq->size() == 1U) {
+          if_stmt = seq->seq[0].as<IfObj>();
+        }
+      }
+    }
+    if (if_stmt != nullptr && !if_stmt->else_case.has_value()) {
+      Stmt inner = if_stmt->then_case;
+      if (const auto *seq = inner.as<SeqStmtObj>()) {
+        size_t start = 0;
+        while (start < seq->seq.size()) {
+          if (const auto *bind = seq->seq[start].as<BindObj>()) {
+            if (!IsPipelineDeclarationStmt(seq->seq[start])) {
               inner_leading_bindings.emplace_back(bind->var, bind->value);
               ++start;
-            } else {
-              break;
+              continue;
             }
           }
-          if (start > 0) {
-            if (start + 1 == seq->seq.size()) {
-              inner = seq->seq[start];
-            } else {
-              Array<Stmt> remaining(seq->seq.begin() + start, seq->seq.end());
-              inner = SeqStmt(remaining);
-            }
+          break;
+        }
+        if (start > 0 && start < seq->seq.size()) {
+          if (start + 1 == seq->seq.size()) {
+            inner = seq->seq[start];
+          } else {
+            Array<Stmt> remaining(seq->seq.begin() + start, seq->seq.end());
+            inner = SeqStmt(std::move(remaining));
           }
         }
-        loop_body_condition = if_stmt->condition;
-        loop_body = inner;
       }
+      loop_body_condition = if_stmt->condition;
+      loop_body = inner;
     }
+
     FlattenSeqStmt(loop_body, &flat_stmts);
 
-    // Classify statements into producer (TMA/SIMT copy) and consumer.
     std::vector<TileStmtKind> kinds;
     int num_tma = 0;
-    int num_simt = 0;
     for (const Stmt &s : flat_stmts) {
       auto k = ClassifyStmt(s, target_);
       kinds.push_back(k);
-      if (k == TileStmtKind::kTmaProducer)
+      if (k == TileStmtKind::kTmaProducer) {
         ++num_tma;
-      if (k == TileStmtKind::kSimtProducer)
-        ++num_simt;
+      }
     }
 
-    // Require at least one TMA producer.
-    if (num_tma == 0)
-      return StmtExprMutator::VisitStmt_(op);
+    if (num_tma == 0) {
+      return StmtExprMutator::Mutate_(op, inplace_mode);
+    }
 
-    // --- Build the WS transformation ---
-    return BuildWSBlock(op, orig_block, pipeline_loop, num_stages, flat_stmts,
+    return BuildWSBlock(orig_region, pipeline_loop, num_stages, flat_stmts,
                         kinds, outer_leading_bindings, inner_leading_bindings,
                         loop_body_condition, pipeline_under_outer_for);
   }
 
   Stmt BuildWSBlock(
-      const SBlockRealizeNode *orig_realize, const SBlock &orig_block,
-      const For &pipeline_loop, int num_stages, const Array<Stmt> &flat_stmts,
-      const std::vector<TileStmtKind> &kinds,
-      const std::vector<std::pair<Var, PrimExpr>> &outer_leading_bindings,
-      const std::vector<std::pair<Var, PrimExpr>> &inner_leading_bindings,
-      Optional<PrimExpr> loop_body_condition = Optional<PrimExpr>(),
+      const RegionStmt &orig_region, const For &pipeline_loop, int num_stages,
+      const Array<Stmt> &flat_stmts, const std::vector<TileStmtKind> &kinds,
+      const std::vector<std::pair<Var, Expr>> &outer_leading_bindings,
+      const std::vector<std::pair<Var, Expr>> &inner_leading_bindings,
+      Optional<PrimExpr> loop_body_condition = std::nullopt,
       bool pipeline_under_outer_for = false) {
-    Var loop_var = pipeline_loop->loop_var;
-    PrimExpr loop_min = pipeline_loop->min;
-    PrimExpr loop_extent = pipeline_loop->extent;
-    DataType pipeline_iter_dtype = loop_var.dtype();
-    PrimExpr linear_idx = loop_var - tvm::cast(pipeline_iter_dtype, loop_min);
-    PrimExpr stages = make_const(linear_idx.dtype(), num_stages);
-    PrimExpr base_stage_expr =
-        tvm::cast(DataType::Int(32), FloorMod(linear_idx, stages));
-    PrimExpr two = make_const(linear_idx.dtype(), 2);
-    PrimExpr base_parity_expr = tvm::cast(
-        DataType::Int(32), FloorMod(FloorDiv(linear_idx, stages), two));
+    PrimVar loop_var = pipeline_loop->var;
+    PrimExpr loop_begin = pipeline_loop->begin;
+    PrimExpr loop_end = pipeline_loop->end;
+    PrimExpr loop_step = pipeline_loop->step;
+    PrimType pipeline_iter_dtype = loop_var.ty();
+    PrimExpr typed_begin = loop_begin.ty() == pipeline_iter_dtype
+                               ? loop_begin
+                               : prim::cast(loop_begin, pipeline_iter_dtype);
+    PrimExpr linear_idx = loop_var - typed_begin;
+    PrimExpr stages = MakeConst(linear_idx.ty(), num_stages);
+    PrimExpr mod_stage = prim::FloorMod(linear_idx, stages);
+    PrimExpr base_stage_expr = mod_stage.ty() == PrimType::Int(32)
+                                   ? mod_stage
+                                   : prim::cast(mod_stage, PrimType::Int(32));
+    PrimExpr two = MakeConst(linear_idx.ty(), 2);
+    PrimExpr parity_raw =
+        prim::FloorMod(prim::FloorDiv(linear_idx, stages), two);
+    PrimExpr base_parity_expr =
+        parity_raw.ty() == PrimType::Int(32)
+            ? parity_raw
+            : prim::cast(parity_raw, PrimType::Int(32));
 
-    // When to switch from loop-var-based to counter-based stage/parity:
-    //   (a) `loop_body_condition.defined()`: the pipeline body is guarded
-    //       and some iterations may skip barrier arrive/wait entirely, so
-    //       the loop variable no longer counts real transactions.
-    //   (b) `pipeline_under_outer_for`: the pipeline loop is nested
-    //       inside an outer `T.Persistent` / `T.serial` scheduler.  The
-    //       block-scoped mbarrier phase persists across outer iterations
-    //       while the inner loop variable resets every iteration, so a
-    //       counter that is live across the whole `SBlock` is required
-    //       to keep barrier parity consistent (see PR discussion).
-    // When (b) triggers, the counter's allocation is hoisted out of the
-    // inner pipeline loop into `SBlock::alloc_buffers` and its `Init()`
-    // becomes a one-shot prelude at the top of the block body — see the
-    // assembly block near the end of this function.
     bool needs_phase_counter =
-        loop_body_condition.defined() || pipeline_under_outer_for;
-    Optional<PhaseCounter> producer_phase_counter;
-    Optional<PhaseCounter> consumer_phase_counter;
+        loop_body_condition.has_value() || pipeline_under_outer_for;
+    std::optional<PhaseCounter> producer_phase_counter;
+    std::optional<PhaseCounter> consumer_phase_counter;
     PrimExpr p_stage_expr = base_stage_expr;
     PrimExpr p_parity_expr = base_parity_expr;
     PrimExpr c_stage_expr = base_stage_expr;
@@ -1185,38 +1293,38 @@ private:
     if (needs_phase_counter) {
       producer_phase_counter = PhaseCounter::Create("producer_phase_cnt");
       consumer_phase_counter = PhaseCounter::Create("consumer_phase_cnt");
-      p_stage_expr = producer_phase_counter.value().StageExpr(num_stages);
-      p_parity_expr = producer_phase_counter.value().ParityExpr(num_stages);
-      c_stage_expr = consumer_phase_counter.value().StageExpr(num_stages);
-      c_parity_expr = consumer_phase_counter.value().ParityExpr(num_stages);
+      p_stage_expr = producer_phase_counter->StageExpr(num_stages);
+      p_parity_expr = producer_phase_counter->ParityExpr(num_stages);
+      c_stage_expr = consumer_phase_counter->StageExpr(num_stages);
+      c_parity_expr = consumer_phase_counter->ParityExpr(num_stages);
     }
 
-    PrimExpr consumer_extent = thread_iv_->dom->extent;
-    PrimExpr producer_extent = IntImm(DataType::Int(32), 128);
+    PrimVar tx = thread_var_.value();
+    PrimExpr consumer_extent = thread_extent_.value();
+    PrimExpr producer_extent = MakeConst(consumer_extent.ty(), 128);
     common_prelude_rewrites_.clear();
 
     bool has_simt_producer = false;
     bool has_cp_async_producer = false;
     int num_producer_groups = 0;
     for (auto k : kinds) {
-      if (k == TileStmtKind::kTmaProducer)
+      if (k == TileStmtKind::kTmaProducer) {
         ++num_producer_groups;
-      if (k == TileStmtKind::kSimtProducer)
+      }
+      if (k == TileStmtKind::kSimtProducer) {
         has_simt_producer = true;
-      if (k == TileStmtKind::kCpAsyncProducer || k == TileStmtKind::kCpAsyncRaw)
+      }
+      if (k == TileStmtKind::kCpAsyncProducer ||
+          k == TileStmtKind::kCpAsyncRaw) {
         has_cp_async_producer = true;
+      }
     }
 
-    // --- Barrier allocation ---
-    // Layout: [fwd_0..fwd_{G*S-1}] [bp_0..bp_{G*S-1}]
-    // where G = num_producer_groups (one per TMA copy), S = num_stages.
-    // When SIMT producers are present, all producer types share the same
-    // barrier group — the last forward arrive covers everything.
     int num_fwd = num_producer_groups * num_stages;
     int num_bp = num_producer_groups * num_stages;
 
     buffer_data_to_buffer_ =
-        BufferDataToBufferCollector::Collect(orig_block->body);
+        BufferDataToBufferCollector::Collect(orig_region->body);
     Array<Stmt> consumer_compute_stmts;
     for (size_t i = 0; i < flat_stmts.size(); ++i) {
       if (!IsProducer(kinds[i])) {
@@ -1225,21 +1333,20 @@ private:
     }
 
     Array<Stmt> prelude_stmts =
-        CollectPreludeStmtsToPipelineLoop(orig_block->body, pipeline_loop);
+        CollectPreludeStmtsToPipelineLoop(orig_region->body, pipeline_loop);
     std::vector<PreludeTmaLoadPlan> prelude_tma_plans;
     for (const Stmt &stmt : prelude_stmts) {
       if (ClassifyStmt(stmt, target_) != TileStmtKind::kTmaProducer) {
         continue;
       }
       Optional<Var> write_buffer_data = ExtractProducerWriteBufferData(stmt);
-      if (!write_buffer_data.defined()) {
+      if (!write_buffer_data.has_value()) {
         continue;
       }
       int first_read = -1;
       for (size_t ci = 0; ci < consumer_compute_stmts.size(); ++ci) {
         BufferDataAccessInfo access = AnalyzeBufferDataAccess(
-            consumer_compute_stmts[ci], write_buffer_data.value(),
-            buffer_data_to_buffer_);
+            consumer_compute_stmts[ci], write_buffer_data.value());
         if (access.read) {
           first_read = static_cast<int>(ci);
           break;
@@ -1251,10 +1358,10 @@ private:
       prelude_tma_plans.push_back({stmt, first_read});
     }
 
-    int total_barriers = num_fwd + num_bp + prelude_tma_plans.size();
-    Buffer barrier_buf =
+    int total_barriers =
+        num_fwd + num_bp + static_cast<int>(prelude_tma_plans.size());
+    TensorVar barrier_buf =
         CreateMBarrierBuffer(injected_mbarrier_name_, total_barriers);
-    // arrive_counts are computed later (after producer_extent is finalized).
 
     std::vector<int> wait_insert_pos(num_producer_groups, 0);
     std::vector<int> arrive_insert_pos(
@@ -1266,13 +1373,12 @@ private:
       }
       Optional<Var> write_buffer_data =
           ExtractProducerWriteBufferData(flat_stmts[i]);
-      if (write_buffer_data.defined()) {
+      if (write_buffer_data.has_value()) {
         int first_read = -1;
         int last_access = -1;
         for (size_t ci = 0; ci < consumer_compute_stmts.size(); ++ci) {
           BufferDataAccessInfo access = AnalyzeBufferDataAccess(
-              consumer_compute_stmts[ci], write_buffer_data.value(),
-              buffer_data_to_buffer_);
+              consumer_compute_stmts[ci], write_buffer_data.value());
           if (access.read && first_read < 0) {
             first_read = static_cast<int>(ci);
           }
@@ -1291,10 +1397,6 @@ private:
       ++access_group_idx;
     }
 
-    // --- Adjust wait positions for SIMT/cp.async producers ---
-    // SIMT and cp.async producers tie their completion to all forward barriers.
-    // If a consumer reads any such shared destination before the first TMA
-    // read, pull all waits earlier so the async producer is also covered.
     if (has_simt_producer || has_cp_async_producer) {
       int earliest_async_read = static_cast<int>(consumer_compute_stmts.size());
       for (size_t i = 0; i < flat_stmts.size(); ++i) {
@@ -1304,19 +1406,14 @@ private:
           continue;
         }
         int first_read = FindFirstAsyncProducerConsumerRead(
-            flat_stmts[i], consumer_compute_stmts, buffer_data_to_buffer_);
+            flat_stmts[i], consumer_compute_stmts);
         earliest_async_read = std::min(earliest_async_read, first_read);
       }
-      // Pull all wait positions earlier if needed.
       for (int g = 0; g < num_producer_groups; ++g) {
         wait_insert_pos[g] = std::min(wait_insert_pos[g], earliest_async_read);
       }
     }
 
-    // --- Determine if TMA barriers can be merged ---
-    // When all pure-TMA producers wait at the same consumer position and
-    // release at the same position, forward and back-pressure barriers can
-    // be shared across all TMA copies, reducing from 2*G*S to 2*S barriers.
     bool can_merge_tma_barriers = (num_producer_groups > 1) &&
                                   !has_simt_producer && !has_cp_async_producer;
     if (can_merge_tma_barriers) {
@@ -1329,10 +1426,10 @@ private:
       }
     }
     if (can_merge_tma_barriers) {
-      // Re-compute barrier layout with a single merged group.
       num_fwd = num_stages;
       num_bp = num_stages;
-      total_barriers = num_fwd + num_bp + prelude_tma_plans.size();
+      total_barriers =
+          num_fwd + num_bp + static_cast<int>(prelude_tma_plans.size());
       barrier_buf =
           CreateMBarrierBuffer(injected_mbarrier_name_, total_barriers);
     }
@@ -1363,7 +1460,8 @@ private:
       LocalLiveSet movable_probe_live = producer_body_live;
       for (int ci = compute_cursor; ci < wait_pos; ++ci) {
         const LocalAccessSummary &summary = consumer_compute_summaries[ci];
-        if (consumer_compute_stmts[ci].as<BindNode>()) {
+        if (consumer_compute_stmts[ci].as<BindObj>() &&
+            !IsPipelineDeclarationStmt(consumer_compute_stmts[ci])) {
           if (!movable_probe_live.NeedsAnyDef(summary)) {
             all_movable = false;
             break;
@@ -1391,7 +1489,8 @@ private:
         for (int ci = wait_pos - 1; ci >= compute_cursor; --ci) {
           const LocalAccessSummary &summary = consumer_compute_summaries[ci];
           const bool is_bind =
-              consumer_compute_stmts[ci].as<BindNode>() != nullptr;
+              consumer_compute_stmts[ci].as<BindObj>() != nullptr &&
+              !IsPipelineDeclarationStmt(consumer_compute_stmts[ci]);
           if (!is_bind) {
             add_to_producer[ci] = true;
             moved_compute_stmts[ci] = true;
@@ -1443,47 +1542,49 @@ private:
       }
     }
     if (producer_needs_full_thread_extent) {
-      // LowerTileOp will materialize these producer-side sync copies into
-      // explicit SIMT global->shared loops. Keep the producer partition at the
-      // original thread extent so the lowered thread mapping stays valid.
       producer_extent = consumer_extent;
     }
 
-    // --- Compute arrive_counts (after producer_extent is finalized) ---
     bool has_async_producer = has_simt_producer || has_cp_async_producer;
     bool has_producer_prefix =
         !outer_leading_bindings.empty() || !inner_leading_bindings.empty();
-    for (const auto &prefix : producer_loop_prefix_stmts)
+    for (const auto &prefix : producer_loop_prefix_stmts) {
       has_producer_prefix |= !prefix.empty();
+    }
     bool producer_is_single_warp = !has_async_producer &&
                                    !has_producer_prefix &&
-                                   !loop_body_condition.defined();
-    PrimExpr fwd_arrive_count = producer_is_single_warp
-                                    ? IntImm(DataType::Int(32), 1)
-                                    : producer_extent;
+                                   !loop_body_condition.has_value();
+    PrimExpr fwd_arrive_count =
+        producer_is_single_warp
+            ? IntImm::Int32(1)
+            : (producer_extent.ty() == PrimType::Int(32)
+                   ? producer_extent
+                   : prim::cast(producer_extent, PrimType::Int(32)));
+    PrimExpr bp_arrive_count =
+        consumer_extent.ty() == PrimType::Int(32)
+            ? consumer_extent
+            : prim::cast(consumer_extent, PrimType::Int(32));
     Array<PrimExpr> arrive_counts;
     for (int i = 0; i < num_fwd; ++i) {
       arrive_counts.push_back(fwd_arrive_count);
     }
     for (int i = 0; i < num_bp; ++i) {
-      arrive_counts.push_back(consumer_extent);
+      arrive_counts.push_back(bp_arrive_count);
     }
     for (size_t i = 0; i < prelude_tma_plans.size(); ++i) {
-      arrive_counts.push_back(IntImm(DataType::Int(32), 1));
+      arrive_counts.push_back(IntImm::Int32(1));
     }
 
     std::vector<Array<Stmt>> prelude_waits_before_consumer(
         consumer_compute_stmts.size());
-    PrimExpr prelude_wait_guard;
-    if (needs_phase_counter) {
-      prelude_wait_guard = EQ(consumer_phase_counter.value().Load(),
-                              IntImm(DataType::Int(32), 0));
-    } else {
-      prelude_wait_guard = EQ(loop_var, tvm::cast(loop_var.dtype(), loop_min));
-    }
+    PrimExpr prelude_wait_guard =
+        needs_phase_counter
+            ? (consumer_phase_counter->Load() == IntImm::Int32(0))
+            : (loop_var == typed_begin);
     int prelude_barrier_base = num_fwd + num_bp;
     for (size_t i = 0; i < prelude_tma_plans.size(); ++i) {
-      PrimExpr barrier_id = IntImm(DataType::Int(32), prelude_barrier_base + i);
+      PrimExpr barrier_id =
+          IntImm::Int32(prelude_barrier_base + static_cast<int>(i));
       Stmt rewritten_prelude = RewritePreludeTmaProducerStmt(
           prelude_tma_plans[i].stmt, barrier_buf, barrier_id);
       common_prelude_rewrites_.emplace(prelude_tma_plans[i].stmt,
@@ -1491,25 +1592,16 @@ private:
       int wait_pos = prelude_tma_plans[i].wait_pos;
       ICHECK_GE(wait_pos, 0);
       ICHECK_LT(wait_pos, static_cast<int>(consumer_compute_stmts.size()));
-      prelude_waits_before_consumer[wait_pos].push_back(IfThenElse(
-          prelude_wait_guard, MakeParityWait(barrier_buf, barrier_id,
-                                             IntImm(DataType::Int(32), 0))));
+      prelude_waits_before_consumer[wait_pos].push_back(
+          If(prelude_wait_guard,
+             SeqStmt(MakeParityWait(barrier_buf, barrier_id,
+                                    IntImm::Int32(0)))));
     }
 
     // --- Build producer body ---
-    // Producer structure (mixed TMA + SIMT/cp.async):
-    //   bp_wait → SIMT copies (all threads, async) → TMA copies (leader) →
-    //   completion tracking.
-    // SIMT copies are placed after bp_wait but before TMA so cp.async
-    // and TMA can overlap.
-
-    // First pass: collect SIMT/cp.async producer stmts separately.
     Array<Stmt> simt_producer_stmts;
     for (size_t i = 0; i < flat_stmts.size(); ++i) {
       if (kinds[i] == TileStmtKind::kSimtProducer) {
-        // Annotate ForNodes with kParallelAsyncWithoutAsyncCommitWait so
-        // InjectPTXAsyncCopy (called from LowerTileOp) does not insert
-        // commit+wait — the WS pass will emit its own commit+barrier_noinc.
         simt_producer_stmts.push_back(
             SimtProducerAnnotator::Annotate(flat_stmts[i], target_));
       } else if (kinds[i] == TileStmtKind::kCpAsyncProducer ||
@@ -1518,7 +1610,6 @@ private:
       }
     }
 
-    // Second pass: build the producer body with correct ordering.
     Array<Stmt> producer_stmts;
     int tma_idx = 0;
     int last_tma_idx = num_producer_groups - 1;
@@ -1528,28 +1619,22 @@ private:
         int barrier_group = can_merge_tma_barriers ? 0 : tma_idx;
         int fwd_base = barrier_group * num_stages;
         int bp_base = num_fwd + barrier_group * num_stages;
-        PrimExpr fwd_id = IntImm(DataType::Int(32), fwd_base) + p_stage_expr;
-        PrimExpr bp_id = IntImm(DataType::Int(32), bp_base) + p_stage_expr;
+        PrimExpr fwd_id = IntImm::Int32(fwd_base) + p_stage_expr;
+        PrimExpr bp_id = IntImm::Int32(bp_base) + p_stage_expr;
 
-        // Back-pressure wait (only once when barriers are merged)
         if (!can_merge_tma_barriers || tma_idx == 0) {
           producer_stmts.push_back(MakeParityWait(
               barrier_buf, bp_id,
-              bitwise_xor(p_parity_expr, IntImm(DataType::Int(32), 1))));
+              prim::BitwiseXor(p_parity_expr, IntImm::Int32(1))));
         }
 
-        // After the first bp_wait, emit all SIMT/cp.async producers
-        // followed immediately by commit_group so the hardware can start
-        // the async transfers as early as possible, overlapping with TMA.
         if (!simt_stmts_emitted && !simt_producer_stmts.empty()) {
           for (const auto &s : simt_producer_stmts) {
             producer_stmts.push_back(s);
           }
-          // Commit cp.async group right after issuing — the earlier the
-          // commit, the more overlap with subsequent TMA loads.
           if (has_simt_producer || has_cp_async_producer) {
-            producer_stmts.push_back(Evaluate(
-                Call(DataType::Handle(), builtin::ptx_commit_group(), {})));
+            producer_stmts.push_back(
+                Evaluate(Call(PrimType::Void(), tl::ptx_commit_group(), {})));
           }
           simt_stmts_emitted = true;
         }
@@ -1557,76 +1642,59 @@ private:
         for (const auto &stmt : producer_loop_prefix_stmts[tma_idx]) {
           producer_stmts.push_back(stmt);
         }
-        // Convert copy → tma_copy with barrier, or annotate non-copy
-        // TMA tile-ops (e.g. im2col) with barrier reference.
-        const auto *eval = flat_stmts[i].as<EvaluateNode>();
-        ICHECK(eval);
-        Call tile_call = Downcast<Call>(eval->value);
+
+        const auto *eval = flat_stmts[i].as<EvaluateObj>();
+        ICHECK(eval != nullptr);
+        Call tile_call = eval->value.as_or_throw<Call>();
         auto tile_op = ParseOperator(tile_call);
-        PrimExpr tma_call;
-        // For pure TMA, tell LowerTileOp to emit arrive inside the same
-        // tl_shuffle_elect block (via emit_arrive annotation), producing
-        // arrive_and_expect_tx instead of separate expect_tx + arrive.
-        // When merged barriers, only the last TMA copy should arrive.
         bool emit_arrive_on_this =
             producer_is_single_warp &&
             (!can_merge_tma_barriers || tma_idx == last_tma_idx);
 
-        if (tile_op.defined() && tile_op.as<CopyNode>()) {
-          tma_call = RewriteCopyToTmaCopy(tile_call, barrier_buf, fwd_id);
-        } else {
-          // Non-copy TMA producer (e.g. Im2ColOp): annotate with
-          // barrier so Lower() uses the WS barrier instead of its own.
-          tma_call = AnnotateTileOpBarrier(tile_call, barrier_buf, fwd_id);
-        }
+        Call tma_call = (tile_op.defined() && tile_op.as<CopyNode>())
+                            ? RewriteCopyToTmaCopy(tile_call, barrier_buf, fwd_id)
+                            : AnnotateTileOpBarrier(tile_call, barrier_buf,
+                                                    fwd_id);
         if (emit_arrive_on_this) {
-          auto call = Downcast<Call>(tma_call);
-          auto annos = call->annotations;
-          annos.Set("emit_arrive", IntImm(DataType::Int(32), 1));
-          tma_call = Call(call->dtype, call->op, call->args, annos, call->span);
+          Map<String, Any> annos = GetCallAnnotations(tma_call.get());
+          annos.Set("emit_arrive", IntImm::Int32(1));
+          tma_call = Call(tma_call->ty, tma_call->op, tma_call->args,
+                          MakeCallAttrs(annos), tma_call->ty_args,
+                          tma_call->loc);
         }
-        producer_stmts.push_back(Evaluate(tma_call));
+        producer_stmts.push_back(Evaluate(std::move(tma_call)));
         ++tma_idx;
       }
-      // SIMT/cp.async producers are handled above (after first bp_wait).
-      // Consumer/Other statements are skipped in producer.
     }
-    // Fallback: if there were no TMA producers to anchor the bp_wait,
-    // emit SIMT stmts now (shouldn't happen in the mixed path).
+
     if (!simt_stmts_emitted && !simt_producer_stmts.empty()) {
       for (const auto &s : simt_producer_stmts) {
         producer_stmts.push_back(s);
       }
     }
-    // Async-only producers already contribute one completion per thread.
-    // With a prefix, also publish any synchronous writes by a regular release.
+
     if (!producer_is_single_warp) {
       for (int fwd_base = 0; fwd_base < num_fwd; fwd_base += num_stages) {
-        PrimExpr fwd_id = IntImm(DataType::Int(32), fwd_base) + p_stage_expr;
+        PrimExpr fwd_id = IntImm::Int32(fwd_base) + p_stage_expr;
         if (!has_async_producer) {
-          // No async copy: each thread publishes its writes and arrives.
           producer_stmts.push_back(MakeArriveBarrier(barrier_buf, fwd_id));
         } else if (!has_producer_prefix) {
-          // Async copy only: completion consumes the thread's arrival credit.
           producer_stmts.push_back(Evaluate(
-              Call(DataType::Handle(), tl::ptx_cp_async_barrier_noinc(),
+              Call(PrimType::Void(), tl::ptx_cp_async_barrier_noinc(),
                    {MakeBarrierRef(barrier_buf, fwd_id)})));
         } else {
-          // Async copy with prefix: reserve completion, then publish writes.
           producer_stmts.push_back(
-              Evaluate(Call(DataType::Handle(), builtin::ptx_cp_async_barrier(),
+              Evaluate(Call(PrimType::Void(), tl::ptx_cp_async_barrier(),
                             {MakeBarrierRef(barrier_buf, fwd_id)})));
           producer_stmts.push_back(MakeArriveBarrier(barrier_buf, fwd_id));
         }
       }
     }
-    // Phase counter increment at end of producer guarded iteration
     if (needs_phase_counter) {
-      producer_stmts.push_back(producer_phase_counter.value().Increment());
+      producer_stmts.push_back(producer_phase_counter->Increment());
     }
 
     // --- Build consumer body ---
-    // When barriers are merged, iterate over a single effective group.
     int consumer_barrier_groups =
         can_merge_tma_barriers ? 1 : num_producer_groups;
     Array<Stmt> consumer_stmts;
@@ -1638,7 +1706,7 @@ private:
       for (int g = 0; g < consumer_barrier_groups; ++g) {
         if (wait_insert_pos[g] == static_cast<int>(ci)) {
           int fwd_base = g * num_stages;
-          PrimExpr fwd_id = IntImm(DataType::Int(32), fwd_base) + c_stage_expr;
+          PrimExpr fwd_id = IntImm::Int32(fwd_base) + c_stage_expr;
           consumer_stmts.push_back(
               MakeParityWait(barrier_buf, fwd_id, c_parity_expr));
         }
@@ -1649,7 +1717,7 @@ private:
       for (int g = 0; g < consumer_barrier_groups; ++g) {
         if (arrive_insert_pos[g] == static_cast<int>(ci + 1)) {
           int bp_base = num_fwd + g * num_stages;
-          PrimExpr bp_id = IntImm(DataType::Int(32), bp_base) + c_stage_expr;
+          PrimExpr bp_id = IntImm::Int32(bp_base) + c_stage_expr;
           consumer_stmts.push_back(MakeArriveBarrier(barrier_buf, bp_id));
           arrive_emitted[g] = true;
         }
@@ -1658,7 +1726,7 @@ private:
     if (consumer_compute_stmts.empty()) {
       for (int g = 0; g < consumer_barrier_groups; ++g) {
         int fwd_base = g * num_stages;
-        PrimExpr fwd_id = IntImm(DataType::Int(32), fwd_base) + c_stage_expr;
+        PrimExpr fwd_id = IntImm::Int32(fwd_base) + c_stage_expr;
         consumer_stmts.push_back(
             MakeParityWait(barrier_buf, fwd_id, c_parity_expr));
       }
@@ -1668,63 +1736,63 @@ private:
           arrive_insert_pos[g] ==
               static_cast<int>(consumer_compute_stmts.size())) {
         int bp_base = num_fwd + g * num_stages;
-        PrimExpr bp_id = IntImm(DataType::Int(32), bp_base) + c_stage_expr;
+        PrimExpr bp_id = IntImm::Int32(bp_base) + c_stage_expr;
         consumer_stmts.push_back(MakeArriveBarrier(barrier_buf, bp_id));
       }
     }
-    // Phase counter increment at end of consumer guarded iteration
     if (needs_phase_counter) {
-      consumer_stmts.push_back(consumer_phase_counter.value().Increment());
+      consumer_stmts.push_back(consumer_phase_counter->Increment());
     }
 
-    // --- Prepend leading bindings and optional condition ---
     auto prepend_bindings =
-        [&](Stmt body,
-            const std::vector<std::pair<Var, PrimExpr>> &bindings) -> Stmt {
-      for (auto it = bindings.rbegin(); it != bindings.rend(); ++it) {
-        body = SeqStmt({tirx::Bind(it->first, it->second), body});
+        [](SeqStmt body,
+           const std::vector<std::pair<Var, Expr>> &bindings) -> SeqStmt {
+      if (bindings.empty()) {
+        return body;
       }
-      return body;
+      Array<Stmt> seq;
+      seq.reserve(bindings.size() + body->size());
+      for (const auto &[var, val] : bindings) {
+        seq.push_back(Bind(var, val));
+      }
+      for (const Stmt &s : body->seq) {
+        seq.push_back(s);
+      }
+      return SeqStmt(std::move(seq));
     };
 
-    Stmt producer_body =
-        prepend_bindings(SeqStmt(producer_stmts), inner_leading_bindings);
-    Stmt consumer_body =
-        prepend_bindings(SeqStmt(consumer_stmts), inner_leading_bindings);
+    SeqStmt producer_body =
+        prepend_bindings(SeqStmt(std::move(producer_stmts)),
+                         inner_leading_bindings);
+    SeqStmt consumer_body =
+        prepend_bindings(SeqStmt(std::move(consumer_stmts)),
+                         inner_leading_bindings);
 
-    // Wrap in original condition if the loop body was guarded.
-    if (loop_body_condition.defined()) {
-      producer_body = IfThenElse(loop_body_condition.value(), producer_body);
-      consumer_body = IfThenElse(loop_body_condition.value(), consumer_body);
+    if (loop_body_condition.has_value()) {
+      producer_body = SeqStmt(If(loop_body_condition.value(), producer_body));
+      consumer_body = SeqStmt(If(loop_body_condition.value(), consumer_body));
     }
 
     producer_body = prepend_bindings(producer_body, outer_leading_bindings);
     consumer_body = prepend_bindings(consumer_body, outer_leading_bindings);
 
-    // Rewrite only the shared-buffer version indices marked by MVB. User
-    // expressions that happen to depend on the loop variable must retain their
-    // original semantics.
     Optional<PrimExpr> producer_stage_replacement;
     Optional<PrimExpr> consumer_stage_replacement;
     if (needs_phase_counter) {
       producer_stage_replacement =
-          producer_phase_counter.value().StageExpr(num_stages);
+          producer_phase_counter->StageExpr(num_stages);
       consumer_stage_replacement =
-          consumer_phase_counter.value().StageExpr(num_stages);
+          consumer_phase_counter->StageExpr(num_stages);
     }
-    producer_body = MVBStageIndexReplacer::Replace(
-        producer_body, std::move(producer_stage_replacement));
-    consumer_body = MVBStageIndexReplacer::Replace(
-        consumer_body, std::move(consumer_stage_replacement));
-    producer_body =
-        TileOpMbarPhaseAnnotator::Annotate(producer_body, p_parity_expr);
-    consumer_body =
-        TileOpMbarPhaseAnnotator::Annotate(consumer_body, c_parity_expr);
+    producer_body = SeqStmt(MVBStageIndexReplacer::Replace(
+        producer_body, std::move(producer_stage_replacement)));
+    consumer_body = SeqStmt(MVBStageIndexReplacer::Replace(
+        consumer_body, std::move(consumer_stage_replacement)));
+    producer_body = SeqStmt(
+        TileOpMbarPhaseAnnotator::Annotate(producer_body, p_parity_expr));
+    consumer_body = SeqStmt(
+        TileOpMbarPhaseAnnotator::Annotate(consumer_body, c_parity_expr));
 
-    // --- Build loops (strip pipeline annotations) ---
-    // WS handles pipeline overlap via barriers, so strip all pipeline-
-    // related annotations to prevent PipelinePlanning / InjectSoftware-
-    // Pipeline from re-pipelining the already WS-transformed loops.
     Map<String, Any> loop_annos;
     for (const auto &[key, value] : pipeline_loop->annotations) {
       if (key != "num_stages" && key != "tl_pipeline_order" &&
@@ -1734,35 +1802,37 @@ private:
       }
     }
 
-    For producer_loop(loop_var, loop_min, loop_extent, ForKind::kSerial,
-                      producer_body, Optional<IterVar>(), loop_annos);
-    For consumer_loop(loop_var, loop_min, loop_extent, ForKind::kSerial,
-                      consumer_body, Optional<IterVar>(), loop_annos);
+    // Renew all local definitions in the producer loop so producer and
+    // consumer loops never share Var definitions (strict SSA).
+    For producer_loop(loop_var, loop_begin, loop_end, loop_step,
+                      ForKind::kDefault, std::move(producer_body), loop_annos,
+                      pipeline_loop->loc);
+    Stmt renewed_producer_loop = RenewStmtDefs(producer_loop);
+    For consumer_loop(loop_var, loop_begin, loop_end, loop_step,
+                      ForKind::kDefault, std::move(consumer_body), loop_annos,
+                      pipeline_loop->loc);
 
-    // Wrap loops with phase counter allocation when needed.
-    Stmt final_producer_loop = producer_loop;
+    Stmt final_producer_loop = renewed_producer_loop;
     Stmt final_consumer_loop = consumer_loop;
     if (needs_phase_counter && !pipeline_under_outer_for) {
-      // Local scope: alloc + init live right around the pipeline loop.
       final_producer_loop =
-          producer_phase_counter.value().WrapLoopWithAlloc(producer_loop);
+          producer_phase_counter->WrapLoopWithAlloc(final_producer_loop);
       final_consumer_loop =
-          consumer_phase_counter.value().WrapLoopWithAlloc(consumer_loop);
+          consumer_phase_counter->WrapLoopWithAlloc(final_consumer_loop);
     }
 
-    // --- Rewrite threadIdx.x for WS partitions ---
-    // Producer owns the low partition and already sees [0, producer_extent).
+    PrimExpr typed_prod_ext =
+        producer_extent.ty() == tx.ty()
+            ? producer_extent
+            : prim::cast(producer_extent, tx.ty());
+
     Stmt rewritten_producer = final_producer_loop;
     if (producer_is_single_warp) {
-      rewritten_producer = IfThenElse(
-          LT(thread_iv_->var, make_const(thread_iv_->var.dtype(), 32)),
-          rewritten_producer);
+      rewritten_producer =
+          If(tx < MakeConst(tx.ty(), 32), SeqStmt(rewritten_producer));
     }
-    // Consumer owns the high partition and is remapped back to
-    // [0, consumer_extent) for existing tile-op layout assumptions.
     Stmt rewritten_consumer = PCThreadIdxRewriter::Rewrite(
-        final_consumer_loop, thread_iv_->var, thread_iv_->var - producer_extent,
-        consumer_extent, false);
+        final_consumer_loop, tx, tx - typed_prod_ext);
 
     shared_prelude_live_seed_ = {};
     producer_prelude_live_seed_ = {};
@@ -1773,42 +1843,44 @@ private:
     consumer_prelude_live_seed_.AddUses(LocalAccessCollector::Collect(
         rewritten_consumer, buffer_data_to_buffer_));
 
-    // Move pre-loop branch-private initialization next to the branch that
-    // consumes it. Classification is based on downstream producer/consumer
-    // uses of the values defined by each prelude statement.
     extracted_producer_init_ = {};
     extracted_consumer_init_ = {};
     guarded_producer_prelude_ = {};
+    producer_prelude_var_remap_ = {};
 
-    Array<IntImm> ws_partition = {Downcast<IntImm>(producer_extent),
-                                  Downcast<IntImm>(consumer_extent)};
+    auto prod_ext_imm = AsConstInt(producer_extent);
+    auto cons_ext_imm = AsConstInt(consumer_extent);
+    ICHECK(prod_ext_imm.has_value() && cons_ext_imm.has_value())
+        << "ProducerConsumerWS requires constant thread extents";
+    Array<IntImm> ws_partition = {
+        IntImm::Int32(static_cast<int>(*prod_ext_imm)),
+        IntImm::Int32(static_cast<int>(*cons_ext_imm))};
 
-    // First pass: find and extract consumer-only pre-loop statements
-    // by doing a dry replacement that populates extracted_consumer_init_.
-    Stmt dummy_producer = rewritten_producer;
-    const Stmt &dummy_consumer = rewritten_consumer;
-    Stmt dummy_ws = IfThenElse(LT(thread_iv_->var, producer_extent),
-                               dummy_producer, dummy_consumer);
-    dummy_ws =
-        AttrStmt(ws_partition, attr::kWarpSpecializationScope, 0, dummy_ws);
-    Optional<Stmt> replaced =
-        ReplacePipelineLoopInStmt(orig_block->body, pipeline_loop, dummy_ws,
-                                  producer_extent, consumer_extent);
-    ICHECK(replaced.defined())
+    Stmt dummy_ws = MakeWSScopeRegion(
+        ws_partition,
+        If(tx < typed_prod_ext, SeqStmt(rewritten_producer),
+           SeqStmt(rewritten_consumer)));
+    Optional<Stmt> replaced = ReplacePipelineLoopInStmt(
+        orig_region->body, pipeline_loop, dummy_ws, typed_prod_ext);
+    ICHECK(replaced.has_value())
         << "ProducerConsumerWS: failed to replace pipeline loop";
     Stmt replaced_stmt = replaced.value();
 
-    // Producer and consumer partitions cannot safely share the same block-level
-    // local/fragment buffers after tiled WS is introduced before
-    // LayoutInference: a single fragment layout cannot represent both thread
-    // ranges. Clone every branch-private buffer touched by the producer so
-    // LayoutInference can infer an independent producer-side thread range.
+    // Clone branch-private local/fragment tensors touched by the producer.
     BufferRemap producer_buffer_remap;
-    Array<Buffer> producer_private_buffers;
+    Array<TensorVar> producer_private_buffers;
     {
       BufferSet block_alloc_buffers;
-      for (const auto &buffer : orig_block->alloc_buffers) {
-        block_alloc_buffers.insert(buffer);
+      for (const Stmt &s : orig_region->body->seq) {
+        if (const auto *bind = s.as<BindObj>()) {
+          if (const auto *call = bind->value.as<CallObj>()) {
+            if (call->op.same_as(tirx::alloc_tensor_op())) {
+              if (auto tv = bind->var.as<TensorVar>()) {
+                block_alloc_buffers.insert(tv.value());
+              }
+            }
+          }
+        }
       }
       LocalAccessSummary producer_access = LocalAccessCollector::Collect(
           rewritten_producer, buffer_data_to_buffer_);
@@ -1818,11 +1890,12 @@ private:
             LocalAccessCollector::Collect(stmt, buffer_data_to_buffer_));
       }
       for (const auto &guard : guarded_producer_prelude_) {
-        MergeLocalAccessSummary(&producer_access,
-                                LocalAccessCollector::Collect(
-                                    guard->then_case, buffer_data_to_buffer_));
+        MergeLocalAccessSummary(
+            &producer_access,
+            LocalAccessCollector::Collect(guard->then_case,
+                                          buffer_data_to_buffer_));
       }
-      auto maybe_clone = [&](const Buffer &buffer) {
+      auto maybe_clone = [&](const TensorVar &buffer) {
         if (!buffer.defined() ||
             !(IsFragmentBuffer(buffer) || IsLocalBuffer(buffer)) ||
             !block_alloc_buffers.count(buffer) ||
@@ -1830,7 +1903,7 @@ private:
             producer_buffer_remap.count(buffer)) {
           return;
         }
-        Buffer cloned = CloneBranchPrivateBuffer(buffer, "_producer_ws");
+        TensorVar cloned = CloneBranchPrivateBuffer(buffer, "_producer_ws");
         producer_buffer_remap.emplace(buffer, cloned);
         producer_private_buffers.push_back(cloned);
       };
@@ -1841,6 +1914,7 @@ private:
         maybe_clone(buffer);
       }
     }
+
     if (!producer_buffer_remap.empty()) {
       rewritten_producer =
           RemapBuffers(rewritten_producer, producer_buffer_remap);
@@ -1849,237 +1923,240 @@ private:
         remapped_producer_init.push_back(
             RemapBuffers(stmt, producer_buffer_remap));
       }
-      extracted_producer_init_ = remapped_producer_init;
+      extracted_producer_init_ = std::move(remapped_producer_init);
     }
 
-    // Placeholder statements of the first-pass result and their final form.
     StmtRewriteMap final_stmts;
     if (!producer_buffer_remap.empty()) {
       for (const auto &guard : guarded_producer_prelude_) {
         final_stmts.emplace(
             guard,
-            IfThenElse(guard->condition,
-                       RemapBuffers(guard->then_case, producer_buffer_remap)));
+            If(guard->condition,
+               SeqStmt(RemapBuffers(guard->then_case, producer_buffer_remap)),
+               std::nullopt, guard->loc));
       }
     }
 
-    // If branch-local prelude init/copy was extracted, rebuild with it inside
-    // the corresponding WS branch so each branch initializes its own local
-    // state before entering the pipelined loop. The same rebuild is needed
-    // when only the producer's buffers were cloned: the placeholder still
-    // holds the pre-remap loop, which would read the original buffers while
-    // the guarded prelude writes the clones.
     if (!producer_buffer_remap.empty() || !extracted_producer_init_.empty() ||
-        !extracted_consumer_init_.empty()) {
-      Stmt enriched_producer = rewritten_producer;
-      if (!extracted_producer_init_.empty()) {
-        Array<Stmt> producer_parts;
-        for (const auto &s : extracted_producer_init_) {
-          producer_parts.push_back(s);
-        }
-        producer_parts.push_back(rewritten_producer);
-        enriched_producer = producer_parts.size() == 1
-                                ? producer_parts[0]
-                                : SeqStmt(producer_parts);
+        !extracted_consumer_init_.empty() ||
+        !producer_prelude_var_remap_.empty()) {
+      if (!producer_prelude_var_remap_.empty()) {
+        rewritten_producer = SubstituteStmtWithCallAttrs(
+            rewritten_producer, producer_prelude_var_remap_);
       }
+      Array<Stmt> producer_parts;
+      for (const auto &s : extracted_producer_init_) {
+        producer_parts.push_back(s);
+      }
+      producer_parts.push_back(rewritten_producer);
+      SeqStmt enriched_producer(std::move(producer_parts));
+
       Array<Stmt> consumer_parts;
       for (const auto &s : extracted_consumer_init_) {
-        consumer_parts.push_back(PCThreadIdxRewriter::Rewrite(
-            s, thread_iv_->var, thread_iv_->var - producer_extent,
-            consumer_extent, false));
+        consumer_parts.push_back(
+            PCThreadIdxRewriter::Rewrite(s, tx, tx - typed_prod_ext));
       }
       consumer_parts.push_back(rewritten_consumer);
-      Stmt enriched_consumer = consumer_parts.size() == 1
-                                   ? consumer_parts[0]
-                                   : SeqStmt(consumer_parts);
-      Stmt scoped_producer = enriched_producer;
-      const Stmt &scoped_consumer = enriched_consumer;
-      Stmt ws_body = IfThenElse(LT(thread_iv_->var, producer_extent),
-                                scoped_producer, scoped_consumer);
-      ws_body =
-          AttrStmt(ws_partition, attr::kWarpSpecializationScope, 0, ws_body);
-      final_stmts.emplace(dummy_ws, ws_body);
+      SeqStmt enriched_consumer(std::move(consumer_parts));
+
+      Stmt ws_body = MakeWSScopeRegion(
+          ws_partition, If(tx < typed_prod_ext, std::move(enriched_producer),
+                           std::move(enriched_consumer)));
+      final_stmts.emplace(dummy_ws, std::move(ws_body));
     }
-    // Second pass: substitute the placeholders in the first-pass result.
-    // Each of them appears exactly once there.
+
     if (!final_stmts.empty()) {
       class SubstPlaceholders : public StmtExprMutator {
       public:
+        using StmtExprMutator::Mutate;
+        using StmtExprMutator::Mutate_;
+
         explicit SubstPlaceholders(const StmtRewriteMap &final_stmts)
             : final_stmts_(final_stmts) {}
-        Stmt VisitStmt(const Stmt &stmt) final {
-          if (auto it = final_stmts_.find(stmt); it != final_stmts_.end()) {
-            return it->second;
+
+        UnchangedOr<Any> Mutate(AnyView input, InplaceMode inplace_mode) final {
+          if (auto s = input.try_cast<Stmt>()) {
+            if (auto it = final_stmts_.find(s.value());
+                it != final_stmts_.end()) {
+              return Any(it->second);
+            }
           }
-          return StmtExprMutator::VisitStmt(stmt);
+          return StmtExprMutator::Mutate(input, inplace_mode);
         }
+
         const StmtRewriteMap &final_stmts_;
       };
-      replaced_stmt = SubstPlaceholders(final_stmts)(replaced_stmt);
+      auto subst = ffi::make_object<SubstPlaceholders>(final_stmts);
+      replaced_stmt = subst->Mutate(replaced_stmt, InplaceMode::kDisallow)
+                          .ValueOrUnchanged(replaced_stmt);
     }
+
     Stmt new_block_body = SinkGuardedConsumerPostlude::Rewrite(
-        replaced_stmt, thread_iv_->var, producer_extent);
+        replaced_stmt, tx, typed_prod_ext);
 
+    // Prepend newly allocated TensorVar declarations at the top of the
+    // kernel_root region so they strictly dominate all uses.
+    Array<Stmt> final_region_stmts;
+    for (const TensorVar &buffer : producer_private_buffers) {
+      final_region_stmts.push_back(MakeAllocTensorStmt(buffer));
+    }
+    final_region_stmts.push_back(MakeAllocTensorStmt(barrier_buf));
     if (needs_phase_counter && pipeline_under_outer_for) {
-      Array<Stmt> block_prelude;
-      block_prelude.push_back(producer_phase_counter.value().InitStmt());
-      block_prelude.push_back(consumer_phase_counter.value().InitStmt());
-      block_prelude.push_back(new_block_body);
-      new_block_body = SeqStmt(block_prelude);
+      final_region_stmts.push_back(producer_phase_counter->AllocOnly());
+      final_region_stmts.push_back(consumer_phase_counter->AllocOnly());
+      final_region_stmts.push_back(producer_phase_counter->InitStmt());
+      final_region_stmts.push_back(consumer_phase_counter->InitStmt());
     }
+    FlattenSeqStmt(new_block_body, &final_region_stmts);
 
-    // --- Update block ---
-    SBlock new_block = orig_block;
-    auto *block_ptr = new_block.CopyOnWrite();
-    block_ptr->body = new_block_body;
-    for (const auto &buffer : producer_private_buffers) {
-      block_ptr->alloc_buffers.push_back(buffer);
-    }
-
-    // Add barrier buffer to alloc_buffers.
-    block_ptr->alloc_buffers.push_back(barrier_buf);
-    if (needs_phase_counter && pipeline_under_outer_for) {
-      block_ptr->alloc_buffers.push_back(producer_phase_counter.value().buf);
-      block_ptr->alloc_buffers.push_back(consumer_phase_counter.value().buf);
-    }
-
-    // Add barrier_init annotation.
+    // Update barrier_init annotation on kernel_root.
     Map<Var, Array<PrimExpr>> barrier_init_map;
-    barrier_init_map.Set(barrier_buf->data, arrive_counts);
-    auto ann = block_ptr->annotations;
+    barrier_init_map.Set(barrier_buf, arrive_counts);
+    Map<String, Any> ann = orig_region->attrs.defined()
+                               ? orig_region->attrs->dict
+                               : Map<String, Any>();
     if (ann.count("barrier_init")) {
-      auto existing =
-          Downcast<Map<Var, Array<PrimExpr>>>(ann.Get("barrier_init").value());
-      for (auto [k, v] : existing) {
-        barrier_init_map.Set(k, v);
+      if (auto existing =
+              ann.at("barrier_init").try_cast<Map<Var, Array<PrimExpr>>>()) {
+        for (const auto &[k, v] : existing.value()) {
+          barrier_init_map.Set(k, v);
+        }
       }
     }
-    ann.Set("barrier_init", barrier_init_map);
-    block_ptr->annotations = std::move(ann);
+    ann.Set("barrier_init", std::move(barrier_init_map));
 
-    // Update thread extent at the tiled WS level so LayoutInference sees
-    // the producer branch as live and can analyze explicit TMA copies.
     num_threads_ = consumer_extent + producer_extent;
     ws_transformed_ = true;
 
-    // Rebuild SBlockRealize.
-    SBlockRealize new_realize = GetRef<SBlockRealize>(orig_realize);
-    new_realize.CopyOnWrite()->block = new_block;
-    return new_realize;
+    return RegionStmt(orig_region->op, orig_region->args,
+                      orig_region->body_params, DictAttrs(std::move(ann)),
+                      SeqStmt(std::move(final_region_stmts),
+                              orig_region->body->loc),
+                      orig_region->result_vars, orig_region->loc);
   }
 
-  class PipelineLoopFinder : public StmtVisitor {
+  class PipelineLoopFinder : public StmtExprVisitor {
   public:
+    using StmtExprVisitor::Visit;
+    using StmtExprVisitor::Visit_;
+
     struct Result {
       Optional<For> pipeline_loop;
       bool under_outer_for = false;
     };
 
     static Result Find(const Stmt &stmt) {
-      PipelineLoopFinder finder;
-      finder(stmt);
-      return {finder.pipeline_loop_, finder.under_outer_for_};
+      auto finder = ffi::make_object<PipelineLoopFinder>();
+      finder->Visit(stmt);
+      return {finder->pipeline_loop_, finder->under_outer_for_};
     }
 
   private:
-    void VisitStmt(const Stmt &stmt) final {
-      if (pipeline_loop_.defined()) {
-        return;
+    ffi::Optional<ffi::VisitInterrupt> Visit_(const ForObj *op) final {
+      if (pipeline_loop_.has_value()) {
+        return std::nullopt;
       }
-      StmtVisitor::VisitStmt(stmt);
-    }
-
-    void VisitStmt_(const ForNode *op) final {
-      if (op->annotations.Get("num_stages")) {
-        pipeline_loop_ = ffi::GetRef<For>(op);
-        return;
+      if (op->annotations.Get("num_stages").has_value()) {
+        pipeline_loop_ = GetRef<For>(op);
+        return std::nullopt;
       }
       bool prev_under_outer = under_outer_for_;
       under_outer_for_ = true;
-      StmtVisitor::VisitStmt_(op);
-      if (!pipeline_loop_.defined()) {
+      auto intr = StmtExprVisitor::Visit_(op);
+      if (!pipeline_loop_.has_value()) {
         under_outer_for_ = prev_under_outer;
       }
+      return intr;
     }
 
     Optional<For> pipeline_loop_;
     bool under_outer_for_ = false;
   };
 
-  Optional<For> FindPipelineLoop(const Stmt &stmt) {
-    return PipelineLoopFinder::Find(stmt).pipeline_loop;
-  }
-
-  PipelineLoopFinder::Result FindPipelineLoopWithNesting(const Stmt &stmt) {
+  static PipelineLoopFinder::Result
+  FindPipelineLoopWithNesting(const Stmt &stmt) {
     return PipelineLoopFinder::Find(stmt);
   }
 
   class SinkGuardedConsumerPostlude : public StmtExprMutator {
   public:
-    static Stmt Rewrite(const Stmt &stmt, Var thread_var,
-                        PrimExpr producer_extent) {
-      SinkGuardedConsumerPostlude sinker(std::move(thread_var),
-                                         std::move(producer_extent));
-      return sinker.VisitStmt(stmt);
-    }
+    using StmtExprMutator::Mutate;
+    using StmtExprMutator::Mutate_;
 
-  private:
-    SinkGuardedConsumerPostlude(Var thread_var, PrimExpr producer_extent)
+    SinkGuardedConsumerPostlude(PrimVar thread_var, PrimExpr producer_extent)
         : thread_var_(std::move(thread_var)),
           producer_extent_(std::move(producer_extent)) {}
 
-    static bool SameExpr(const PrimExpr &lhs, const PrimExpr &rhs) {
-      return ExprDeepEqual()(lhs, rhs);
+    static Stmt Rewrite(const Stmt &stmt, PrimVar thread_var,
+                        PrimExpr producer_extent) {
+      auto sinker = ffi::make_object<SinkGuardedConsumerPostlude>(
+          std::move(thread_var), std::move(producer_extent));
+      return sinker->Mutate(stmt, InplaceMode::kDisallow)
+          .ValueOrUnchanged(stmt);
     }
 
-    bool IsWSBranchStmt(const Stmt &stmt, IfThenElse *branch) const {
-      const auto *if_node = stmt.as<IfThenElseNode>();
-      if (!if_node || !if_node->else_case.defined()) {
+  private:
+    static bool SameExpr(const PrimExpr &lhs, const PrimExpr &rhs) {
+      return prim::ExprDeepEqual()(lhs, rhs);
+    }
+
+    bool IsWSBranchStmt(const Stmt &stmt, Optional<If> *branch) const {
+      const auto *if_node = stmt.as<IfObj>();
+      if (if_node == nullptr) {
+        if (const auto *seq = stmt.as<SeqStmtObj>()) {
+          if (seq->size() == 1U) {
+            if_node = seq->seq[0].as<IfObj>();
+          }
+        }
+      }
+      if (!if_node || !if_node->else_case.has_value()) {
         return false;
       }
-      const auto *lt = if_node->condition.as<LTNode>();
+      const auto *lt = if_node->condition.as<prim::LTObj>();
       if (!lt) {
         return false;
       }
-      const auto *lhs = lt->a.as<VarNode>();
-      if (!lhs || !ffi::GetRef<Var>(lhs).same_as(thread_var_)) {
+      const auto *lhs = lt->a.as<VarObj>();
+      if (!lhs || !GetRef<Var>(lhs).same_as(thread_var_)) {
         return false;
       }
       if (!SameExpr(lt->b, producer_extent_)) {
         return false;
       }
-      *branch = GetRef<IfThenElse>(if_node);
+      *branch = GetRef<If>(if_node);
       return true;
     }
 
-    bool IsWSBranch(const Stmt &stmt, Stmt *container,
-                    IfThenElse *branch) const {
+    bool IsWSBranch(const Stmt &stmt, Optional<Stmt> *container,
+                    Optional<If> *branch) const {
       if (IsWSBranchStmt(stmt, branch)) {
         *container = stmt;
         return true;
       }
-      const auto *attr_node = stmt.as<AttrStmtNode>();
-      if (!attr_node || attr_node->attr_key != attr::kWarpSpecializationScope) {
+      const auto *region = stmt.as<RegionStmtObj>();
+      if (!region || !region->op.same_as(region_op::warp_specialize()) ||
+          !region->attrs.defined() ||
+          !region->attrs->dict.count(attr::kWarpSpecializationScope)) {
         return false;
       }
-      if (!IsWSBranchStmt(attr_node->body, branch)) {
+      if (!IsWSBranchStmt(region->body, branch)) {
         return false;
       }
       *container = stmt;
       return true;
     }
 
-    bool IsGuardedConsumerStmt(const Stmt &stmt, Stmt *body) const {
-      const auto *if_node = stmt.as<IfThenElseNode>();
-      if (!if_node || if_node->else_case.defined()) {
+    bool IsGuardedConsumerStmt(const Stmt &stmt, Optional<SeqStmt> *body) const {
+      const auto *if_node = stmt.as<IfObj>();
+      if (!if_node || if_node->else_case.has_value()) {
         return false;
       }
-      const auto *ge = if_node->condition.as<GENode>();
+      const auto *ge = if_node->condition.as<prim::GEObj>();
       if (!ge) {
         return false;
       }
-      const auto *lhs = ge->a.as<VarNode>();
-      if (!lhs || !ffi::GetRef<Var>(lhs).same_as(thread_var_)) {
+      const auto *lhs = ge->a.as<VarObj>();
+      if (!lhs || !GetRef<Var>(lhs).same_as(thread_var_)) {
         return false;
       }
       if (!SameExpr(ge->b, producer_extent_)) {
@@ -2089,49 +2166,51 @@ private:
       return true;
     }
 
-    static Stmt AppendToStmt(const Stmt &stmt, const Array<Stmt> &suffix) {
+    static SeqStmt AppendToSeq(const SeqStmt &stmt,
+                               const Array<Stmt> &suffix) {
       if (suffix.empty()) {
         return stmt;
       }
       Array<Stmt> seq;
-      if (const auto *seq_stmt = stmt.as<SeqStmtNode>()) {
-        for (const auto &s : seq_stmt->seq) {
-          seq.push_back(s);
-        }
-      } else {
-        seq.push_back(stmt);
-      }
-      for (const auto &s : suffix) {
+      for (const Stmt &s : stmt->seq) {
         seq.push_back(s);
       }
-      return seq.size() == 1 ? seq[0] : SeqStmt(seq);
-    }
-
-    Stmt UpdateWSBranchContainer(const Stmt &container,
-                                 const IfThenElse &branch,
-                                 const Array<Stmt> &consumer_postlude) const {
-      auto *branch_ptr = const_cast<IfThenElse &>(branch).CopyOnWrite();
-      ICHECK(branch_ptr->else_case.defined());
-      branch_ptr->else_case =
-          AppendToStmt(branch_ptr->else_case.value(), consumer_postlude);
-      if (container.same_as(branch)) {
-        return branch;
+      for (const Stmt &s : suffix) {
+        FlattenSeqStmt(s, &seq);
       }
-      AttrStmt attr = Downcast<AttrStmt>(container);
-      attr.CopyOnWrite()->body = branch;
-      return attr;
+      return SeqStmt(std::move(seq), stmt->loc);
     }
 
-    Stmt VisitStmt_(const SeqStmtNode *op) final {
+    static Stmt UpdateWSBranchContainer(const Stmt &container, const If &branch,
+                                        const Array<Stmt> &consumer_postlude) {
+      ICHECK(branch->else_case.has_value());
+      SeqStmt new_else =
+          AppendToSeq(branch->else_case.value(), consumer_postlude);
+      If new_branch(branch->condition, branch->then_case, std::move(new_else),
+                    branch->loc);
+      if (container.same_as(branch)) {
+        return new_branch;
+      }
+      const auto *region = container.as<RegionStmtObj>();
+      ICHECK(region != nullptr);
+      return RegionStmt(region->op, region->args, region->body_params,
+                        region->attrs, SeqStmt(std::move(new_branch)),
+                        region->result_vars, region->loc);
+    }
+
+    UnchangedOr<Stmt> Mutate_(const SeqStmtObj *op,
+                              InplaceMode inplace_mode) final {
       Array<Stmt> visited;
-      for (const auto &stmt : op->seq) {
-        visited.push_back(VisitStmt(stmt));
+      visited.reserve(op->seq.size());
+      for (const Stmt &stmt : op->seq) {
+        visited.push_back(
+            this->Mutate(stmt, inplace_mode).ValueOrUnchanged(stmt));
       }
 
       Array<Stmt> rebuilt;
       for (int i = 0; i < static_cast<int>(visited.size()); ++i) {
-        Stmt ws_container;
-        IfThenElse ws_branch;
+        Optional<Stmt> ws_container;
+        Optional<If> ws_branch;
         if (!IsWSBranch(visited[i], &ws_container, &ws_branch)) {
           rebuilt.push_back(visited[i]);
           continue;
@@ -2140,128 +2219,135 @@ private:
         Array<Stmt> consumer_postlude;
         int j = i + 1;
         for (; j < static_cast<int>(visited.size()); ++j) {
-          Stmt body;
+          Optional<SeqStmt> body;
           if (!IsGuardedConsumerStmt(visited[j], &body)) {
             break;
           }
-          consumer_postlude.push_back(body);
+          consumer_postlude.push_back(body.value());
         }
         if (consumer_postlude.empty()) {
           rebuilt.push_back(visited[i]);
           continue;
         }
 
-        rebuilt.push_back(UpdateWSBranchContainer(ws_container, ws_branch,
-                                                  consumer_postlude));
+        rebuilt.push_back(UpdateWSBranchContainer(
+            ws_container.value(), ws_branch.value(), consumer_postlude));
         i = j - 1;
       }
 
-      return rebuilt.size() == 1 ? rebuilt[0] : SeqStmt(rebuilt);
+      return SeqStmt(std::move(rebuilt), op->loc);
     }
 
-    Var thread_var_;
+    PrimVar thread_var_;
     PrimExpr producer_extent_;
   };
 
-  class PipelineLoopContainmentChecker
-      : public StmtFunctor<bool(const Stmt &)> {
-  public:
-    using Base = StmtFunctor<bool(const Stmt &)>;
-
-    static bool Contains(const Stmt &stmt, const For &pipeline_loop) {
-      PipelineLoopContainmentChecker checker(pipeline_loop);
-      return checker(stmt);
+  static bool ContainsPipelineLoop(const Stmt &stmt, const For &pipeline_loop) {
+    if (stmt.same_as(pipeline_loop)) {
+      return true;
     }
-
-    explicit PipelineLoopContainmentChecker(For pipeline_loop)
-        : pipeline_loop_(std::move(pipeline_loop)) {}
-
-    bool VisitStmt(const Stmt &stmt) final {
-      if (stmt.same_as(pipeline_loop_)) {
-        return true;
-      }
-      return Base::VisitStmt(stmt);
-    }
-
-    bool VisitStmt_(const SeqStmtNode *op) final {
-      for (const Stmt &stmt : op->seq) {
-        if (VisitStmt(stmt)) {
+    if (const auto *seq = stmt.as<SeqStmtObj>()) {
+      for (const Stmt &s : seq->seq) {
+        if (ContainsPipelineLoop(s, pipeline_loop)) {
           return true;
         }
       }
       return false;
     }
-
-    bool VisitStmt_(const SBlockRealizeNode *op) final {
-      return VisitStmt(op->block->body);
+    if (const auto *region = stmt.as<RegionStmtObj>()) {
+      return ContainsPipelineLoop(region->body, pipeline_loop);
     }
-
-    bool VisitStmt_(const SBlockNode *op) final { return VisitStmt(op->body); }
-
-    bool VisitStmt_(const AttrStmtNode *op) final {
-      return VisitStmt(op->body);
-    }
-
-    bool VisitStmt_(const IfThenElseNode *op) final {
-      if (VisitStmt(op->then_case)) {
+    if (const auto *if_node = stmt.as<IfObj>()) {
+      if (ContainsPipelineLoop(if_node->then_case, pipeline_loop)) {
         return true;
       }
-      return op->else_case.defined() && VisitStmt(op->else_case.value());
+      return if_node->else_case.has_value() &&
+             ContainsPipelineLoop(if_node->else_case.value(), pipeline_loop);
     }
+    if (const auto *loop = stmt.as<ForObj>()) {
+      return ContainsPipelineLoop(loop->body, pipeline_loop);
+    }
+    return false;
+  }
 
-    bool VisitStmt_(const ForNode *op) final { return VisitStmt(op->body); }
-
-    bool VisitStmtDefault_(const Object *) final { return false; }
-
-  private:
-    For pipeline_loop_;
-  };
-
-  class PipelineLoopInStmtReplacer
-      : public StmtFunctor<Optional<Stmt>(const Stmt &)> {
+  class PipelineLoopInStmtReplacer {
   public:
-    using Base = StmtFunctor<Optional<Stmt>(const Stmt &)>;
-
     PipelineLoopInStmtReplacer(ProducerConsumerWSRewriter *rewriter,
                                For pipeline_loop, Stmt ws_body,
-                               PrimExpr producer_extent,
-                               PrimExpr consumer_extent)
+                               PrimExpr producer_extent)
         : rewriter_(rewriter), pipeline_loop_(std::move(pipeline_loop)),
           ws_body_(std::move(ws_body)),
-          producer_extent_(std::move(producer_extent)),
-          consumer_extent_(std::move(consumer_extent)) {}
+          producer_extent_(std::move(producer_extent)) {}
 
-    Optional<Stmt> VisitStmt(const Stmt &stmt) final {
+    Optional<Stmt> Replace(const Stmt &stmt) {
       if (stmt.same_as(pipeline_loop_)) {
         return ws_body_;
       }
-      return Base::VisitStmt(stmt);
+      if (const auto *seq = stmt.as<SeqStmtObj>()) {
+        return ReplaceSeq(seq);
+      }
+      if (const auto *region = stmt.as<RegionStmtObj>()) {
+        Optional<Stmt> body = Replace(region->body);
+        if (!body.has_value()) {
+          return std::nullopt;
+        }
+        return RegionStmt(region->op, region->args, region->body_params,
+                          region->attrs, SeqStmt(std::move(body).value()),
+                          region->result_vars, region->loc);
+      }
+      if (const auto *if_node = stmt.as<IfObj>()) {
+        Optional<Stmt> then_result = Replace(if_node->then_case);
+        Optional<SeqStmt> new_else = if_node->else_case;
+        bool found = then_result.has_value();
+        if (!found && if_node->else_case.has_value()) {
+          Optional<Stmt> else_result = Replace(if_node->else_case.value());
+          if (else_result.has_value()) {
+            new_else = SeqStmt(std::move(else_result).value());
+            found = true;
+          }
+        }
+        if (!found) {
+          return std::nullopt;
+        }
+        crossed_control_flow_ = true;
+        SeqStmt new_then = then_result.has_value()
+                               ? SeqStmt(std::move(then_result).value())
+                               : if_node->then_case;
+        return If(if_node->condition, std::move(new_then), std::move(new_else),
+                  if_node->loc);
+      }
+      if (const auto *loop = stmt.as<ForObj>()) {
+        Optional<Stmt> body = Replace(loop->body);
+        if (!body.has_value()) {
+          return std::nullopt;
+        }
+        crossed_control_flow_ = true;
+        return For(loop->var, loop->begin, loop->end, loop->step, loop->kind,
+                   SeqStmt(std::move(body).value()), loop->annotations,
+                   loop->loc);
+      }
+      return std::nullopt;
     }
 
-    Optional<Stmt> VisitStmt_(const SeqStmtNode *op) final {
+  private:
+    Optional<Stmt> ReplaceSeq(const SeqStmtObj *op) {
       Array<Stmt> new_seq;
       int loop_idx = -1;
       for (int i = 0; i < static_cast<int>(op->seq.size()); ++i) {
-        if (PipelineLoopContainmentChecker::Contains(op->seq[i],
-                                                     pipeline_loop_)) {
+        if (ContainsPipelineLoop(op->seq[i], pipeline_loop_)) {
           loop_idx = i;
           break;
         }
       }
       if (loop_idx < 0) {
-        return Optional<Stmt>();
+        return std::nullopt;
       }
 
-      Optional<Stmt> rewritten_loop = VisitStmt(op->seq[loop_idx]);
-      ICHECK(rewritten_loop.defined())
+      Optional<Stmt> rewritten_loop = Replace(op->seq[loop_idx]);
+      ICHECK(rewritten_loop.has_value())
           << "ProducerConsumerWS: failed to replace pipeline loop child";
       bool across_control_flow = crossed_control_flow_;
 
-      // Rewrite the child containing the pipeline loop before classifying this
-      // level's prelude.  The recursive rewrite propagates liveness from
-      // nested post-loop consumers, which outer prelude BindNodes need in
-      // order to stay shared when they feed both pre-loop shared work and the
-      // producer/consumer branches.
       PropagatePreludeLiveness(op, loop_idx, across_control_flow);
       AppendClassifiedPrelude(op, loop_idx, across_control_flow, &new_seq);
 
@@ -2270,97 +2356,22 @@ private:
       for (int i = loop_idx + 1; i < static_cast<int>(op->seq.size()); ++i) {
         new_seq.push_back(GuardConsumerOnly(op->seq[i]));
       }
-      return new_seq.size() == 1 ? new_seq[0] : SeqStmt(new_seq);
+      return SeqStmt(std::move(new_seq), op->loc);
     }
 
-    Optional<Stmt> VisitStmt_(const SBlockRealizeNode *op) final {
-      Optional<Stmt> body = VisitStmt(op->block->body);
-      if (!body.defined()) {
-        return Optional<Stmt>();
-      }
-      SBlock block = op->block;
-      block.CopyOnWrite()->body = body.value();
-      SBlockRealize new_realize = GetRef<SBlockRealize>(op);
-      new_realize.CopyOnWrite()->block = block;
-      return new_realize;
-    }
-
-    Optional<Stmt> VisitStmt_(const SBlockNode *op) final {
-      Optional<Stmt> body = VisitStmt(op->body);
-      if (!body.defined()) {
-        return Optional<Stmt>();
-      }
-      SBlock new_block = GetRef<SBlock>(op);
-      new_block.CopyOnWrite()->body = body.value();
-      return new_block;
-    }
-
-    Optional<Stmt> VisitStmt_(const AttrStmtNode *op) final {
-      Optional<Stmt> body = VisitStmt(op->body);
-      if (!body.defined()) {
-        return Optional<Stmt>();
-      }
-      AttrStmt new_attr = GetRef<AttrStmt>(op);
-      new_attr.CopyOnWrite()->body = body.value();
-      return new_attr;
-    }
-
-    Optional<Stmt> VisitStmt_(const IfThenElseNode *op) final {
-      Optional<Stmt> then_result = VisitStmt(op->then_case);
-      Optional<Stmt> new_else = op->else_case;
-      bool found = then_result.defined();
-      if (!found && op->else_case.defined()) {
-        Optional<Stmt> else_result = VisitStmt(op->else_case.value());
-        if (else_result.defined()) {
-          new_else = else_result.value();
-          found = true;
-        }
-      }
-      if (!found) {
-        return Optional<Stmt>();
-      }
-      crossed_control_flow_ = true;
-      Stmt new_then =
-          then_result.defined() ? then_result.value() : op->then_case;
-      return IfThenElse(op->condition, new_then, new_else, op->span);
-    }
-
-    Optional<Stmt> VisitStmt_(const ForNode *op) final {
-      Optional<Stmt> body = VisitStmt(op->body);
-      if (!body.defined()) {
-        return Optional<Stmt>();
-      }
-      crossed_control_flow_ = true;
-      For new_for = GetRef<For>(op);
-      new_for.CopyOnWrite()->body = body.value();
-      return new_for;
-    }
-
-    Optional<Stmt> VisitStmtDefault_(const Object *) final {
-      return Optional<Stmt>();
-    }
-
-  private:
     Stmt GuardConsumerOnly(const Stmt &stmt) const {
+      PrimVar tx = rewriter_->thread_var_.value();
       Stmt rewritten = PCThreadIdxRewriter::Rewrite(
-          stmt, rewriter_->thread_iv_->var,
-          rewriter_->thread_iv_->var - producer_extent_, consumer_extent_,
-          false);
-      return IfThenElse(GE(rewriter_->thread_iv_->var, producer_extent_),
-                        rewritten);
+          stmt, tx, tx - producer_extent_);
+      return If(tx >= producer_extent_, SeqStmt(std::move(rewritten)));
     }
 
-    void PropagatePreludeLiveness(const SeqStmtNode *op, int loop_idx,
+    void PropagatePreludeLiveness(const SeqStmtObj *op, int loop_idx,
                                   bool across_control_flow) {
       LocalLiveSet shared_live = rewriter_->shared_prelude_live_seed_;
       LocalLiveSet producer_live = rewriter_->producer_prelude_live_seed_;
       LocalLiveSet consumer_live = rewriter_->consumer_prelude_live_seed_;
       for (int i = loop_idx + 1; i < static_cast<int>(op->seq.size()); ++i) {
-        // Post-loop siblings are later sunk into the consumer branch by
-        // SinkGuardedConsumerPostlude.  Keep scalar/index dependencies in
-        // the enclosing prelude so existing shared-prelude index math stays
-        // common, but treat branch-private buffer uses as consumer-only so
-        // their local/fragment initialization does not leak into producer.
         LocalAccessSummary summary = LocalAccessCollector::Collect(
             op->seq[i], rewriter_->buffer_data_to_buffer_);
         shared_live.vars.insert(summary.read_vars.begin(),
@@ -2369,12 +2380,13 @@ private:
                                      summary.read_buffers.end());
       }
       for (int i = loop_idx - 1; i >= 0; --i) {
+        if (IsPipelineDeclarationStmt(op->seq[i])) {
+          continue;
+        }
         LocalAccessSummary summary = LocalAccessCollector::Collect(
             op->seq[i], rewriter_->buffer_data_to_buffer_);
-        // Across control flow, bindings stay in place for every thread (see
-        // AppendClassifiedPrelude), so whatever they read is shared too.
         if (!summary.HasTrackedDefs() ||
-            (across_control_flow && op->seq[i].as<BindNode>())) {
+            (across_control_flow && op->seq[i].as<BindObj>() != nullptr)) {
           shared_live.AddUses(summary);
           continue;
         }
@@ -2391,47 +2403,43 @@ private:
           consumer_live.AddUses(summary);
         }
       }
-      rewriter_->shared_prelude_live_seed_ = shared_live;
-      rewriter_->producer_prelude_live_seed_ = producer_live;
-      rewriter_->consumer_prelude_live_seed_ = consumer_live;
+      rewriter_->shared_prelude_live_seed_ = std::move(shared_live);
+      rewriter_->producer_prelude_live_seed_ = std::move(producer_live);
+      rewriter_->consumer_prelude_live_seed_ = std::move(consumer_live);
     }
 
-    void AppendClassifiedPrelude(const SeqStmtNode *op, int loop_idx,
+    void AppendClassifiedPrelude(const SeqStmtObj *op, int loop_idx,
                                  bool across_control_flow,
                                  Array<Stmt> *new_seq) {
-      // Classify pre-loop statements using branch-private def/use sets.
-      // Shared-prelude statements stay in place; branch-private definitions
-      // move next to the branch that consumes them, or are duplicated when
-      // both producer and consumer need the same definition.
-      //
-      // Moving a statement into the WS branches is only valid when no loop or
-      // condition separates it from the pipeline loop: otherwise it would run
-      // once per outer iteration (after that iteration's own prelude) or be
-      // skipped together with the loop.  Such statements stay in place and
-      // are guarded to the partition that needs them instead.
+      PrimVar tx = rewriter_->thread_var_.value();
       for (int i = 0; i < loop_idx; ++i) {
         const Stmt &stmt = op->seq[i];
+        // Keep flat TIRx tensor allocation declarations in place without
+        // marking them as shared-prelude accesses.
+        if (IsPipelineDeclarationStmt(stmt)) {
+          new_seq->push_back(stmt);
+          continue;
+        }
         PreludeStmtPlacement placement =
             ClassifyPreludeStmt(stmt, rewriter_->buffer_data_to_buffer_,
                                 rewriter_->shared_prelude_live_seed_,
                                 rewriter_->producer_prelude_live_seed_,
                                 rewriter_->consumer_prelude_live_seed_);
-        if (across_control_flow && stmt.as<BindNode>()) {
+        if (across_control_flow && stmt.as<BindObj>() != nullptr) {
           placement = PreludeStmtPlacement::kKeepSharedPrelude;
         }
         bool to_producer = placement == PreludeStmtPlacement::kProducerOnly ||
                            placement == PreludeStmtPlacement::kDuplicateToBoth;
         bool to_consumer = placement == PreludeStmtPlacement::kConsumerOnly ||
                            placement == PreludeStmtPlacement::kDuplicateToBoth;
+        bool duplicated = placement == PreludeStmtPlacement::kDuplicateToBoth;
+
         if (placement == PreludeStmtPlacement::kKeepSharedPrelude) {
           Stmt kept = stmt;
           if (auto it = rewriter_->common_prelude_rewrites_.find(stmt);
               it != rewriter_->common_prelude_rewrites_.end()) {
             kept = it->second;
           }
-          // The statement runs for every thread before the split, so the
-          // buffers it touches keep their block-wide layout and must not be
-          // cloned for the producer.
           LocalAccessSummary kept_access = LocalAccessCollector::Collect(
               kept, rewriter_->buffer_data_to_buffer_);
           rewriter_->shared_prelude_buffers_.insert(
@@ -2442,9 +2450,32 @@ private:
           new_seq->push_back(kept);
           continue;
         }
+        auto build_producer_stmt = [&](const Stmt &s) -> Stmt {
+          Stmt prod_stmt =
+              rewriter_->producer_prelude_var_remap_.empty()
+                  ? s
+                  : SubstituteStmtWithCallAttrs(
+                        s, rewriter_->producer_prelude_var_remap_);
+          if (duplicated) {
+            Stmt renewed = RenewStmtDefs(prod_stmt);
+            if (const auto *orig_bind = prod_stmt.as<BindObj>()) {
+              if (const auto *new_bind = renewed.as<BindObj>()) {
+                if (!new_bind->var.same_as(orig_bind->var)) {
+                  if (auto new_pv = new_bind->var.as<PrimExpr>()) {
+                    rewriter_->producer_prelude_var_remap_.Set(
+                        orig_bind->var, new_pv.value());
+                  }
+                }
+              }
+            }
+            prod_stmt = std::move(renewed);
+          }
+          return prod_stmt;
+        };
         if (!across_control_flow) {
           if (to_producer) {
-            rewriter_->extracted_producer_init_.push_back(stmt);
+            rewriter_->extracted_producer_init_.push_back(
+                build_producer_stmt(stmt));
           }
           if (to_consumer) {
             rewriter_->extracted_consumer_init_.push_back(stmt);
@@ -2452,12 +2483,10 @@ private:
           continue;
         }
         if (to_producer) {
-          // Producer-private buffers are cloned only after replacement, so
-          // BuildWSBlock remaps the body of this guard afterwards.
-          IfThenElse guard(LT(rewriter_->thread_iv_->var, producer_extent_),
-                           stmt);
+          Stmt prod_stmt = build_producer_stmt(stmt);
+          If guard(tx < producer_extent_, SeqStmt(std::move(prod_stmt)));
           rewriter_->guarded_producer_prelude_.push_back(guard);
-          new_seq->push_back(guard);
+          new_seq->push_back(std::move(guard));
         }
         if (to_consumer) {
           new_seq->push_back(GuardConsumerOnly(stmt));
@@ -2469,55 +2498,70 @@ private:
     For pipeline_loop_;
     Stmt ws_body_;
     PrimExpr producer_extent_;
-    PrimExpr consumer_extent_;
-    // Set once the pipeline loop was found under a For or IfThenElse below
-    // the statement being visited.
     bool crossed_control_flow_{false};
   };
 
   Optional<Stmt> ReplacePipelineLoopInStmt(const Stmt &stmt,
                                            const For &pipeline_loop,
                                            const Stmt &ws_body,
-                                           PrimExpr producer_extent,
-                                           PrimExpr consumer_extent) {
+                                           PrimExpr producer_extent) {
     PipelineLoopInStmtReplacer replacer(this, pipeline_loop, ws_body,
-                                        std::move(producer_extent),
-                                        std::move(consumer_extent));
-    return replacer(stmt);
+                                        std::move(producer_extent));
+    return replacer.Replace(stmt);
   }
 
-  // --- PCThreadIdxRewriter (simplified for tile-op level) ---
   class PCThreadIdxRewriter : public StmtExprMutator {
   public:
-    static Stmt Rewrite(Stmt stmt, Var thread_var, PrimExpr replaced,
-                        PrimExpr thread_extent, bool do_shuffle) {
-      PCThreadIdxRewriter r(std::move(thread_var), std::move(replaced),
-                            std::move(thread_extent));
-      return r(std::move(stmt));
+    using StmtExprMutator::Mutate;
+    using StmtExprMutator::Mutate_;
+
+    PCThreadIdxRewriter(PrimVar thread_var, PrimExpr replaced)
+        : thread_var_(std::move(thread_var)), replaced_(std::move(replaced)) {}
+
+    static Stmt Rewrite(Stmt stmt, PrimVar thread_var, PrimExpr replaced) {
+      auto r = ffi::make_object<PCThreadIdxRewriter>(std::move(thread_var),
+                                                     std::move(replaced));
+      return r->Mutate(stmt, InplaceMode::kDisallow).ValueOrUnchanged(stmt);
     }
 
   private:
-    PCThreadIdxRewriter(Var thread_var, PrimExpr replaced,
-                        PrimExpr thread_extent)
-        : thread_var_(std::move(thread_var)), replaced_(std::move(replaced)),
-          thread_extent_(std::move(thread_extent)) {}
-
-    PrimExpr VisitExpr_(const VarNode *var) final {
-      if (ffi::GetRef<Var>(var).same_as(thread_var_)) {
+    UnchangedOr<Expr> Mutate_(const VarObj *var,
+                              InplaceMode inplace_mode) final {
+      (void)inplace_mode;
+      if (GetRef<Var>(var).same_as(thread_var_)) {
         return replaced_;
       }
-      return StmtExprMutator::VisitExpr_(var);
+      return ffi::Unchanged();
     }
 
-    Var thread_var_;
+    UnchangedOr<Expr> Mutate_(const CallObj *op,
+                              InplaceMode inplace_mode) final {
+      return MutateCallWithAttrs(
+          StmtExprMutator::Mutate_(op, inplace_mode), op,
+          [this](const Expr &e) {
+            return Mutate(e, InplaceMode::kDisallow).ValueOrUnchanged(e);
+          },
+          [](const Var &) -> Optional<Var> { return std::nullopt; });
+    }
+
+    UnchangedOr<Stmt> Mutate_(const ForObj *op,
+                              InplaceMode inplace_mode) final {
+      return MutateForWithAnnotations(
+          StmtExprMutator::Mutate_(op, inplace_mode), op,
+          [this](const Expr &e) {
+            return Mutate(e, InplaceMode::kDisallow).ValueOrUnchanged(e);
+          },
+          [](const Var &) -> Optional<Var> { return std::nullopt; });
+    }
+
+    PrimVar thread_var_;
     PrimExpr replaced_;
-    PrimExpr thread_extent_;
   };
 
-  // State
   Target target_;
-  IterVar thread_iv_;
-  Optional<PrimExpr> num_threads_; // total (consumer + producer)
+  Optional<PrimVar> thread_var_;
+  Optional<PrimExpr> thread_extent_;
+  Optional<PrimExpr> num_threads_;
   bool ws_transformed_{false};
   BufferDataToBufferMap buffer_data_to_buffer_;
   StmtRewriteMap common_prelude_rewrites_;
@@ -2526,78 +2570,69 @@ private:
   LocalLiveSet consumer_prelude_live_seed_;
   Array<Stmt> extracted_producer_init_;
   Array<Stmt> extracted_consumer_init_;
-  Array<IfThenElse> guarded_producer_prelude_;
-  // Buffers touched by statements that stay in the shared prelude. They cannot
-  // be cloned for the producer: the shared statement runs before the partition
-  // split, so both branches must keep pointing at the same buffer.
+  Array<If> guarded_producer_prelude_;
+  Map<Var, PrimExpr> producer_prelude_var_remap_;
   BufferSet shared_prelude_buffers_;
 };
 
 // ---------------------------------------------------------------------------
-// Detect if manual WS is already present (skip if so)
+// Pre-scan candidate check
 // ---------------------------------------------------------------------------
 
-/// Quick pre-scan: check if the function contains a pipelined loop (num_stages
-/// >= 1) with at least one TMA load producer tile op and no manual layout
-/// annotations (which are incompatible with early MVB expansion).
 class TiledWSCandidate : public StmtExprVisitor {
 public:
+  using StmtExprVisitor::Visit;
+  using StmtExprVisitor::Visit_;
+
+  explicit TiledWSCandidate(Target target) : target_(std::move(target)) {}
+
   static bool Check(const Stmt &stmt, Target target) {
-    TiledWSCandidate c;
-    c.target_ = target;
-    c(stmt);
-    return c.has_pipeline_loop_ && c.has_tma_tile_op_;
+    auto c = ffi::make_object<TiledWSCandidate>(std::move(target));
+    c->Visit(stmt);
+    return c->has_pipeline_loop_ && c->has_tma_tile_op_;
   }
 
 private:
-  void VisitStmt_(const ForNode *op) final {
+  ffi::Optional<ffi::VisitInterrupt> Visit_(const ForObj *op) final {
     bool old = in_pipeline_;
-    if (auto anno = op->annotations.Get("num_stages")) {
-      if (auto *imm = anno->as<IntImmNode>()) {
-        if (imm->value >= 1) {
-          has_pipeline_loop_ = true;
-          in_pipeline_ = true;
-        }
+    if (auto num = TryGetIntAnnotation(op->annotations, "num_stages")) {
+      if (*num >= 1) {
+        has_pipeline_loop_ = true;
+        in_pipeline_ = true;
       }
     }
-    StmtExprVisitor::VisitStmt_(op);
+    auto intr = StmtExprVisitor::Visit_(op);
     in_pipeline_ = old;
+    return intr;
   }
 
-  void VisitExpr_(const CallNode *op) final {
+  ffi::Optional<ffi::VisitInterrupt> Visit_(const CallObj *op) final {
     if (in_pipeline_ && !has_tma_tile_op_) {
       auto tile_op = ParseOperator(GetRef<Call>(op));
-      if (auto *copy = tile_op.as<CopyNode>()) {
+      if (const auto *copy = tile_op.as<CopyNode>()) {
         if (ClassifyCopy(copy, target_) == TileStmtKind::kTmaProducer) {
-          // If the destination buffer has a layout annotation, verify
-          // that the layout is TMA-compatible (swizzle or linear).
-          // Copies whose layout is incompatible with TMA cannot become
-          // TMA producers.
           if (HasTmaCompatibleLayout(copy->dst)) {
             has_tma_tile_op_ = true;
           }
         }
       }
     }
-    StmtExprVisitor::VisitExpr_(op);
+    return StmtExprVisitor::Visit_(op);
   }
 
-  void VisitStmt_(const SBlockNode *op) final {
-    // Collect layout_map entries so we can cross-check TMA copy targets.
-    CollectAnnotatedLayouts(GetRef<SBlock>(op), layout_map_);
-    StmtExprVisitor::VisitStmt_(op);
+  ffi::Optional<ffi::VisitInterrupt> Visit_(const RegionStmtObj *op) final {
+    CollectAnnotatedLayouts(GetRef<RegionStmt>(op), layout_map_);
+    return StmtExprVisitor::Visit_(op);
   }
 
-  /// A copy destination is TMA-compatible if it has no layout annotation,
-  /// or its annotated layout is a recognised swizzle / linear layout.
-  bool HasTmaCompatibleLayout(const Buffer &dst) const {
-    auto it = layout_map_.find(dst->data);
+  bool HasTmaCompatibleLayout(const TensorVar &dst) const {
+    auto it = layout_map_.find(dst);
     if (it == layout_map_.end()) {
-      return true; // no annotation → identity layout → TMA OK
+      return true;
     }
     const auto &[buf, layout] = it->second;
     if (!layout.defined()) {
-      return false; // annotation present but layout not parseable
+      return false;
     }
     return IsTmaCompatibleLayout(layout, buf);
   }
@@ -2606,8 +2641,28 @@ private:
   bool in_pipeline_{false};
   bool has_pipeline_loop_{false};
   bool has_tma_tile_op_{false};
-  // Map from buffer data Var to (Buffer, Layout) for layout_map entries.
   BufferLayoutMap layout_map_;
+};
+
+class StripPipelineAnnotation : public StmtExprMutator {
+public:
+  using StmtExprMutator::Mutate;
+  using StmtExprMutator::Mutate_;
+
+  UnchangedOr<Stmt> Mutate_(const ForObj *op, InplaceMode inplace_mode) final {
+    auto mutated = StmtExprMutator::Mutate_(op, inplace_mode);
+    const bool is_unchanged = mutated.IsUnchanged();
+    Stmt s = std::move(mutated).ValueOrUnchanged(GetRef<Stmt>(op));
+    For loop = s.as_or_throw<For>();
+    if (loop->annotations.count("num_stages")) {
+      Map<String, Any> ann = loop->annotations;
+      ann.erase("num_stages");
+      return For(loop->var, loop->begin, loop->end, loop->step, loop->kind,
+                 loop->body, std::move(ann), loop->loc);
+    }
+    return is_unchanged ? UnchangedOr<Stmt>(ffi::Unchanged())
+                        : UnchangedOr<Stmt>(std::move(loop));
+  }
 };
 
 } // namespace
@@ -2618,69 +2673,45 @@ private:
 
 tvm::transform::Pass ProducerConsumerWarpSpecialized() {
   using namespace tirx::transform;
-  auto pass_func = [=](PrimFunc f, const IRModule &m, const PassContext &ctx) {
-    // Skip if disabled.
-    if (ctx->GetConfig(kDisableWarpSpecialized, Optional<Bool>())
-            .value_or(false)) {
+  auto pass_func = [](tirx::Function f, IRModule m, const PassContext &ctx) {
+    (void)m;
+    if (ctx->GetConfig<bool>(kDisableWarpSpecialized).value_or(false)) {
       return f;
     }
-    // Skip if the function already has manual WS.
     if (HasManualWarpSpecialization(f->body)) {
       return f;
     }
-    // Skip if TMA is not available.
     auto target = f->GetAttr<Target>(tvm::attr::kTarget);
-    if (!target.defined() || !TargetHasBulkCopy(target.value())) {
+    if (!target.has_value() || !TargetHasBulkCopy(target.value())) {
       return f;
     }
-    // Only apply MVB + WS if the function is a tiled WS candidate.
     if (!TiledWSCandidate::Check(f->body, target.value())) {
       DLOG(WARNING) << "[WS] skipped: no TMA copies in pipeline loop";
       return f;
     }
     DLOG(WARNING) << "[WS] candidate found, applying MVB + WS";
-    // Expand shared buffers for pipelining before the WS split.
-    // Keep the original so we can fall back if the WS rewriter doesn't fire
-    // (e.g. non-tile-op consumers in the loop body).
-    PrimFunc original_f = f;
+    tirx::Function original_f = f;
     f = ApplyMultiVersionBufferRewriter(std::move(f));
-    PrimFunc result = ProducerConsumerWSRewriter::Substitute(std::move(f));
+    tirx::Function result =
+        ProducerConsumerWSRewriter::Substitute(std::move(f));
     if (!result->HasNonzeroAttr(kTiledWSApplied)) {
       DLOG(WARNING) << "[WS] rewriter did not fire, falling back";
-      // The TMA kernel needs warp specialization for correct pipelined
-      // execution.  Since the tiled rewriter could not apply WS (e.g.
-      // conditional loop body), strip pipeline annotations so that
-      // PipelinePlanning / InjectSoftwarePipeline do not generate
-      // broken non-WS TMA pipeline code.
-      class StripPipelineAnnotation : public tirx::StmtExprMutator {
-      public:
-        tirx::Stmt VisitStmt_(const tirx::ForNode *op) final {
-          auto stmt = tirx::StmtExprMutator::VisitStmt_(op);
-          const auto *for_node = stmt.as<tirx::ForNode>();
-          ICHECK(for_node);
-          if (for_node->annotations.count("num_stages")) {
-            tirx::For new_for = Downcast<tirx::For>(stmt);
-            auto *n = new_for.CopyOnWrite();
-            n->annotations.erase("num_stages");
-            return std::move(new_for);
-          }
-          return stmt;
-        }
-      };
-      StripPipelineAnnotation stripper;
-      auto stripped = stripper(original_f->body);
-      auto *fn = original_f.CopyOnWrite();
-      fn->body = stripped;
+      auto stripper = ffi::make_object<StripPipelineAnnotation>();
+      auto stripped = stripper->Mutate(
+          original_f->body, original_f.unique() ? InplaceMode::kAllow
+                                                : InplaceMode::kDisallow);
+      if (!stripped.UnchangedOrSameAs(original_f->body)) {
+        original_f.CopyOnWrite()->body = std::move(stripped).ValueUnchecked();
+      }
       return original_f;
     }
     Stmt cleaned_body =
-        MVBStageIndexReplacer::Replace(result->body, Optional<PrimExpr>());
-    result.CopyOnWrite()->body = std::move(cleaned_body);
+        MVBStageIndexReplacer::Replace(result->body, std::nullopt);
+    result.CopyOnWrite()->body = SeqStmt(std::move(cleaned_body));
     DLOG(WARNING) << "[WS] transformation applied successfully";
     return result;
   };
-  return CreatePrimFuncPass(pass_func, 0, "tl.ProducerConsumerWarpSpecialized",
-                            {});
+  return CreateFunctionPass(pass_func, 0, "tl.ProducerConsumerWarpSpecialized");
 }
 
 TVM_FFI_STATIC_INIT_BLOCK() {

@@ -1,10 +1,8 @@
-from tilelang import tvm as tvm
-from tvm import tirx
-from tvm.target import Target
-from tvm.ir.base import Node
-from tvm.ir import Range
-from tvm.runtime import Scriptable
 import tvm_ffi
+import tvm_tirx as tvm
+from tvm_tirx import ir, tirx
+from tvm_tirx.target import Target
+from tvm_tirx.ir import Expr, Node, Range, Scriptable
 from .registry import resolve_gemm_impl
 from tilelang import _ffi_api
 
@@ -21,8 +19,8 @@ def gemm_lower(
     layout_map,
     target: Target,
     thread_bounds: Range,
-    thread_index: tirx.PrimExpr,
-    mbar_phase_expr: tirx.PrimExpr,
+    thread_index: Expr,
+    mbar_phase_expr: Expr,
 ):
     # We pass thread_bounds rather than thread_extents because tcgen5mma need to check this
     stmt = gemm.lower(layout_map, target, thread_bounds, thread_index, mbar_phase_expr)
@@ -109,8 +107,8 @@ class Gemm(Node, Scriptable):
         layout_map: dict,
         target: Target,
         thread_bounds: Range,
-        thread_index: tirx.PrimExpr,
-        mbar_phase_expr: tirx.PrimExpr,
+        thread_index: Expr,
+        mbar_phase_expr: Expr,
     ):
         """Lower the GEMM operation to TIR statements based on target architecture."""
         thread_nums = thread_bounds.extent

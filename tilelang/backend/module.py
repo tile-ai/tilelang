@@ -8,8 +8,8 @@ from dataclasses import dataclass, field
 from types import MappingProxyType
 from typing import TYPE_CHECKING, TypeVar
 
-from tvm import IRModule
-from tvm.target import Target
+from tvm_tirx import IRModule
+from tvm_tirx.target import Target
 
 if TYPE_CHECKING:
     from tilelang.backend.device_codegen import DeviceCodegen
@@ -346,7 +346,7 @@ def create_backend_context(
 ) -> BackendContext:
     """Resolve user inputs into the immutable context for one compilation."""
 
-    from tilelang import tvm
+    import tvm_tirx as tvm
     from tilelang.backend.target import determine_target, normalize_target_for_execution
 
     normalized_target = determine_target(target, return_object=True)

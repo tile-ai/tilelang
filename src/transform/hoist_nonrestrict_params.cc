@@ -1,21 +1,27 @@
 /*
- * Hoist tl.non_restrict_params block annotation(s) to PrimFunc attribute.
+ * Hoist tl.non_restrict_params region annotation(s) to tirx::Function attribute.
  *
- * Previously, we only looked at the root block. This version recursively
- * scans all blocks, unions any tl.non_restrict_params entries it finds,
- * merges with any existing PrimFunc-level attribute, then writes the
- * deduplicated result back to the PrimFunc attrs. This makes annotation
- * placement within the function body flexible for frontends.
+ * Recursively scans all RegionStmt nodes, unions any tl.non_restrict_params
+ * entries it finds, merges with any existing Function-level attribute, then
+ * writes the deduplicated result back to the Function attrs.
  */
-#include "support/check.h"
-#include <tvm/ir/cast.h>
+
+#include <tvm/ffi/container/array.h>
+#include <tvm/ffi/reflection/registry.h>
+#include <tvm/ir/attrs.h>
 #include <tvm/ir/transform.h>
 #include <tvm/tirx/function.h>
 #include <tvm/tirx/stmt.h>
 #include <tvm/tirx/stmt_functor.h>
 #include <tvm/tirx/transform.h>
 
+#include <string>
+#include <unordered_set>
+#include <utility>
+#include <vector>
+
 #include "../op/builtin.h"
+#include "support/check.h"
 
 namespace tvm {
 namespace tl {
@@ -23,103 +29,114 @@ namespace tl {
 using namespace ffi;
 using namespace tvm::tirx;
 
-class NonRestrictCollector : public StmtVisitor {
-public:
-  void Collect(const Stmt &stmt) { VisitStmt(stmt); }
+namespace {
 
+class NonRestrictCollector : public StmtExprVisitor {
+ public:
+  using StmtExprVisitor::Visit;
+  using StmtExprVisitor::Visit_;
+
+  static Array<Var> Collect(const Stmt& stmt) {
+    auto collector = ffi::make_object<NonRestrictCollector>();
+    collector->Visit(stmt);
+    return collector->Result();
+  }
+
+ private:
   Array<Var> Result() const {
     Array<Var> out;
     out.reserve(collected_.size());
-    for (const Var &v : collected_)
+    for (const Var& v : collected_) {
       out.push_back(v);
+    }
     return out;
   }
 
-private:
-  void MaybeInsert(const Var &v) {
-    if (!v.defined())
+  void MaybeInsert(const Var& v) {
+    if (!v.defined()) {
       return;
-    const VarNode *p = v.get();
-    if (seen_ptr_.count(p))
+    }
+    const VarObj* p = v.get();
+    if (seen_ptr_.count(p)) {
       return;
+    }
     // Exact-name dedup handles recreated Vars without conflating a user
-    // buffer named "A_handle" with a distinct buffer named "A".
-    if (seen_name_.count(v->name_hint))
+    // tensor named "A_handle" with a distinct tensor named "A".
+    std::string name(v->name);
+    if (seen_name_.count(name)) {
       return;
+    }
     seen_ptr_.insert(p);
-    seen_name_.insert(v->name_hint);
+    seen_name_.insert(std::move(name));
     collected_.push_back(v);
   }
 
-  void VisitStmt_(const SBlockNode *op) final {
-    auto it = op->annotations.find(attr::kNonRestrictParams);
-    if (it != op->annotations.end()) {
-      if (const auto *arr = (*it).second.as<ArrayObj>()) {
-        // Downcast directly to Array<Var> for convenience
-        Array<Var> vars = tvm::Downcast<Array<Var>>((*it).second);
-        for (const Var &v : vars) {
-          MaybeInsert(v);
+  ffi::Optional<ffi::VisitInterrupt> Visit_(const RegionStmtObj* op) final {
+    if (op->attrs.defined()) {
+      auto it = op->attrs->dict.find(attr::kNonRestrictParams);
+      if (it != op->attrs->dict.end()) {
+        if (auto vars = (*it).second.try_cast<Array<Var>>()) {
+          for (const Var& v : vars.value()) {
+            MaybeInsert(v);
+          }
         }
       }
     }
-    // Recurse into child statements
-    StmtVisitor::VisitStmt_(op);
+    return StmtExprVisitor::Visit_(op);
   }
 
   std::vector<Var> collected_;
-  std::unordered_set<const VarNode *> seen_ptr_;
+  std::unordered_set<const VarObj*> seen_ptr_;
   std::unordered_set<std::string> seen_name_;
 };
 
-static PrimFunc HoistNonRestrictParams(PrimFunc f) {
-  if (!f.defined())
+tirx::Function HoistNonRestrictParams(tirx::Function f) {
+  if (!f.defined()) {
     return f;
+  }
 
-  NonRestrictCollector collector;
-  collector.Collect(f->body);
-  Array<Var> from_blocks = collector.Result();
+  Array<Var> from_blocks = NonRestrictCollector::Collect(f->body);
 
-  // Merge with any existing PrimFunc-level attribute if present
+  // Merge with any existing Function-level attribute if present.
   if (auto opt_existing = f->GetAttr<Array<Var>>(attr::kNonRestrictParams)) {
-    for (const Var &v : opt_existing.value()) {
-      // Reuse the collector's dedup logic by temporarily constructing a new
-      // collector Alternatively, do a small inline dedup mirroring MaybeInsert
-      // Here we inline a simplified pointer-based dedup plus name-based
-      // fallback
+    for (const Var& v : opt_existing.value()) {
       bool exists = false;
-      for (const Var &cur : from_blocks) {
-        if (cur.get() == v.get() || cur->name_hint == v->name_hint) {
+      for (const Var& cur : from_blocks) {
+        if (cur.get() == v.get() || cur->name == v->name) {
           exists = true;
           break;
         }
       }
-      if (!exists)
+      if (!exists) {
         from_blocks.push_back(v);
+      }
     }
   }
 
-  if (from_blocks.empty())
+  if (from_blocks.empty()) {
     return f;
+  }
 
-  return WithAttr(std::move(f), attr::kNonRestrictParams,
-                  std::move(from_blocks));
+  return WithAttr(std::move(f), attr::kNonRestrictParams, std::move(from_blocks));
 }
+
+}  // namespace
 
 namespace transform {
 
 tvm::transform::Pass HoistNonRestrictParams() {
-  auto pass_func = [](PrimFunc f, const IRModule &,
-                      const tvm::transform::PassContext &) {
+  auto pass_func = [](tirx::Function f, IRModule m, tvm::transform::PassContext ctx) {
+    (void)m;
+    (void)ctx;
     return tvm::tl::HoistNonRestrictParams(std::move(f));
   };
-  return tvm::tirx::transform::CreatePrimFuncPass(
-      pass_func, 0, "tl.HoistNonRestrictParams", {});
+  return tvm::tirx::transform::CreateFunctionPass(pass_func, 0, "tl.HoistNonRestrictParams");
 }
 
-} // namespace transform
+}  // namespace transform
 
-} // namespace tl
-} // namespace tvm
+}  // namespace tl
+}  // namespace tvm
 
 TVM_FFI_STATIC_INIT_BLOCK() {
   namespace refl = tvm::ffi::reflection;

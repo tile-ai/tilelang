@@ -1,18 +1,31 @@
-#include "support/check.h"
+/*!
+ * \file pipeline_planning.cc
+ * \brief Software pipeline planning for TileLang loops on TIRx.
+ */
+
+#include <tvm/ffi/extra/structural_visit.h>
+#include <tvm/ffi/reflection/registry.h>
+#include <tvm/ir/expr.h>
+#include <tvm/ir/function.h>
+#include <tvm/ir/prim/expr.h>
+#include <tvm/ir/prim/op.h>
+#include <tvm/ir/stmt.h>
+#include <tvm/ir/transform.h>
+#include <tvm/runtime/logging.h>
+#include <tvm/sym/analyzer.h>
+#include <tvm/sym/int_set.h>
+#include <tvm/target/target.h>
+#include <tvm/tirx/expr.h>
+#include <tvm/tirx/function.h>
+#include <tvm/tirx/op/memory.h>
+#include <tvm/tirx/stmt.h>
+#include <tvm/tirx/stmt_functor.h>
+#include <tvm/tirx/transform.h>
+
 #include <algorithm>
 #include <deque>
 #include <map>
 #include <numeric>
-#include <tvm/arith/analyzer.h>
-#include <tvm/ir/cast.h>
-#include <tvm/runtime/logging.h>
-#include <tvm/s_tir/stmt.h>
-#include <tvm/target/target.h>
-#include <tvm/tirx/builtin.h>
-#include <tvm/tirx/op.h>
-#include <tvm/tirx/stmt.h>
-#include <tvm/tirx/stmt_functor.h>
-#include <tvm/tirx/transform.h>
 #include <unordered_map>
 #include <unordered_set>
 #include <utility>
@@ -26,7 +39,8 @@
 #include "backend/common/target_utils.h"
 #include "common/bind_utils.h"
 #include "common/pipeline_utils.h"
-#include "tvm/ir/expr.h"
+#include "support/check.h"
+#include "support/tirx_compat.h"
 
 namespace tvm {
 namespace tl {
@@ -34,29 +48,275 @@ namespace tl {
 using namespace tirx;
 using namespace ffi;
 
+namespace {
+
+Array<IntImm> ExtractIntImmArray(const Any &val) {
+  if (auto arr = val.try_cast<Array<IntImm>>()) {
+    return arr.value();
+  }
+  auto any_arr = val.try_cast<Array<Any>>();
+  ICHECK(any_arr.has_value()) << "Expected an array of integers, got "
+                              << val.GetTypeKey();
+  Array<IntImm> result;
+  result.reserve(any_arr.value().size());
+  for (const Any &elem : any_arr.value()) {
+    if (const auto *imm = elem.as<IntImmObj>()) {
+      result.push_back(GetRef<IntImm>(imm));
+    } else if (auto i = elem.try_cast<int64_t>()) {
+      result.push_back(IntImm::Int32(*i));
+    } else {
+      LOG(FATAL) << "Expected integer element in pipeline annotation array, "
+                    "got "
+                 << elem.GetTypeKey();
+    }
+  }
+  return result;
+}
+
+TensorRegion PointTensorRegion(const TensorVar &tv,
+                               const Array<PrimExpr> &indices,
+                               const Location &loc) {
+  Array<Range> ranges;
+  ranges.reserve(indices.size());
+  for (const PrimExpr &idx : indices) {
+    ranges.push_back(Range::FromMinExtent(idx, MakeOne(idx.ty()), loc));
+  }
+  return TensorRegion(tv, std::move(ranges), TensorRegionType(), loc);
+}
+
+Optional<TensorVar> ResolveTensorFromExpr(
+    const Expr &expr, const Map<Var, TensorVar> &buffer_data_to_buffer) {
+  if (auto tv = expr.as<TensorVar>()) {
+    return tv.value();
+  }
+  if (const auto *var = expr.as<VarObj>()) {
+    if (auto it = buffer_data_to_buffer.Get(GetRef<Var>(var))) {
+      return it.value();
+    }
+  }
+  if (const auto *call = expr.as<CallObj>()) {
+    if (call->op.same_as(tirx::tensor_data_ptr_op()) && !call->args.empty()) {
+      return ResolveTensorFromExpr(call->args[0], buffer_data_to_buffer);
+    }
+  }
+  return std::nullopt;
+}
+
 class BufferRegionCollector : public StmtExprVisitor {
-public:
-  BufferRegionCollector(Map<Var, Buffer> buffer_data_to_buffer, Target target);
+ public:
+  using StmtExprVisitor::Visit;
+  using StmtExprVisitor::Visit_;
 
-  Array<BufferRegion> GetReads() const;
-  Array<BufferRegion> GetWrites() const;
-  bool GetGlobalCopyPattern() const;
-  bool GetTmaCopyPattern() const;
-  bool HasNonCopyTileOp() const;
+  BufferRegionCollector(Map<Var, TensorVar> buffer_data_to_buffer,
+                        Target target)
+      : buffer_data_to_buffer_(std::move(buffer_data_to_buffer)),
+        target_(std::move(target)) {}
 
-private:
-  static bool IsGlobalLikeBuffer(const Buffer &buffer);
+  Array<TensorRegion> GetReads() const { return reads_; }
+  Array<TensorRegion> GetWrites() const { return writes_; }
+  bool GetGlobalCopyPattern() const { return is_global_copy_pattern_; }
+  bool GetTmaCopyPattern() const { return is_tma_copy_; }
+  bool HasNonCopyTileOp() const { return has_non_copy_tile_op_; }
 
-  void HandleTileOp(const TileOperator &tile_op);
-  void VisitStmt_(const BufferStoreNode *op) final;
-  void VisitExpr_(const BufferLoadNode *op) final;
-  void VisitExpr_(const CallNode *op) final;
-  void VisitStmt_(const IfThenElseNode *op) final;
+ private:
+  static bool IsGlobalLikeBuffer(const TensorVar &buffer) {
+    return IsGlobalBuffer(buffer) ||
+           (buffer.defined() && buffer.scope().name().empty());
+  }
 
-  Map<Var, Buffer> buffer_data_to_buffer_;
+  void HandleTileOp(const TileOperator &tile_op) {
+    if (const auto *parallel = tile_op.as<ParallelOpNode>()) {
+      auto nested = ffi::make_object<BufferRegionCollector>(
+          buffer_data_to_buffer_, target_);
+      nested->Visit(parallel->GetRoot());
+      for (const TensorRegion &r : nested->GetReads()) reads_.push_back(r);
+      for (const TensorRegion &w : nested->GetWrites()) writes_.push_back(w);
+      is_global_copy_pattern_ =
+          is_global_copy_pattern_ || nested->GetGlobalCopyPattern();
+      is_tma_copy_ = is_tma_copy_ || nested->GetTmaCopyPattern();
+      has_non_copy_tile_op_ =
+          has_non_copy_tile_op_ || nested->HasNonCopyTileOp();
+      return;
+    }
+    AccessRegions access = tile_op->GetAccessRegions();
+    for (const TensorRegion &r : access.reads) reads_.push_back(r);
+    for (const TensorRegion &w : access.writes) writes_.push_back(w);
+    if (const auto *copy = tile_op.as<CopyNode>()) {
+      if (IsGlobalLikeBuffer(copy->src) && IsSharedBuffer(copy->dst)) {
+        is_global_copy_pattern_ = true;
+      }
+    }
+    // Im2Col always uses TMA on Hopper.
+    if (const auto *im2col = tile_op.as<Im2ColOpNode>()) {
+      if (IsGlobalLikeBuffer(im2col->src_) && IsSharedBuffer(im2col->dst_)) {
+        is_global_copy_pattern_ = true;
+        if (TargetIsHopper(target_)) {
+          is_tma_copy_ = true;
+        }
+      }
+      return;
+    }
+    if (!tile_op.as<CopyNode>()) {
+      has_non_copy_tile_op_ = true;
+    }
+  }
+
+  Optional<VisitInterrupt> Visit_(const TensorStoreObj *op) final {
+    if (auto tv = op->dest.as<TensorVar>()) {
+      writes_.push_back(PointTensorRegion(tv.value(), op->indices, op->loc));
+      is_global_read_ = false;
+      Visit(op->value);
+      if (is_global_read_ && IsSharedBuffer(tv.value())) {
+        is_global_copy_pattern_ = true;
+      }
+      for (const PrimExpr &index : op->indices) {
+        Visit(index);
+      }
+      is_global_read_ = false;
+      return std::nullopt;
+    }
+    return StmtExprVisitor::Visit_(op);
+  }
+
+  Optional<VisitInterrupt> Visit_(const TensorLoadObj *op) final {
+    if (auto tv = op->source.as<TensorVar>()) {
+      reads_.push_back(PointTensorRegion(tv.value(), op->indices, op->loc));
+      if (IsGlobalLikeBuffer(tv.value()) && !within_condition_expr_) {
+        is_global_read_ = true;
+      }
+      bool saved_global_read = is_global_read_;
+      for (const PrimExpr &index : op->indices) {
+        Visit(index);
+      }
+      is_global_read_ = saved_global_read;
+      return std::nullopt;
+    }
+    return StmtExprVisitor::Visit_(op);
+  }
+
+  Optional<VisitInterrupt> Visit_(const CallObj *op) final {
+    if (op->op.same_as(tirx::masked_store_op()) && op->args.size() >= 4) {
+      if (auto tv = op->args[0].as<TensorVar>()) {
+        Array<PrimExpr> indices;
+        for (size_t i = 2; i + 1 < op->args.size(); ++i) {
+          indices.push_back(op->args[i].as_or_throw<PrimExpr>());
+        }
+        writes_.push_back(PointTensorRegion(tv.value(), indices, op->loc));
+        is_global_read_ = false;
+        Visit(op->args[1]);
+        if (is_global_read_ && IsSharedBuffer(tv.value())) {
+          is_global_copy_pattern_ = true;
+        }
+        for (size_t i = 2; i < op->args.size(); ++i) {
+          Visit(op->args[i]);
+        }
+        is_global_read_ = false;
+        return std::nullopt;
+      }
+    }
+    if (op->op.same_as(tirx::masked_load_op()) && op->args.size() >= 3) {
+      if (auto tv = op->args[0].as<TensorVar>()) {
+        Array<PrimExpr> indices;
+        for (size_t i = 1; i + 1 < op->args.size(); ++i) {
+          indices.push_back(op->args[i].as_or_throw<PrimExpr>());
+        }
+        reads_.push_back(PointTensorRegion(tv.value(), indices, op->loc));
+        if (IsGlobalLikeBuffer(tv.value()) && !within_condition_expr_) {
+          is_global_read_ = true;
+        }
+        bool saved_global_read = is_global_read_;
+        for (size_t i = 1; i < op->args.size(); ++i) {
+          Visit(op->args[i]);
+        }
+        is_global_read_ = saved_global_read;
+        return std::nullopt;
+      }
+    }
+    if (auto tile_op = ParseOperator(GetRef<Call>(op)); tile_op.defined()) {
+      HandleTileOp(tile_op);
+      return StmtExprVisitor::Visit_(op);
+    }
+    if (op->op.same_as(tirx::address_of_op()) && !op->args.empty()) {
+      Optional<TensorVar> tv;
+      if (const auto *load = op->args[0].as<TensorLoadObj>()) {
+        tv = load->source.as<TensorVar>();
+      } else {
+        tv = ResolveTensorFromExpr(op->args[0], buffer_data_to_buffer_);
+      }
+      if (tv.has_value()) {
+        reads_.push_back(FullTensorRegion(tv.value(), op->loc));
+      }
+      return std::nullopt;
+    }
+    if (op->op.same_as(tl::access_ptr())) {
+      ICHECK_EQ(op->args.size(), 3U);
+      const auto *load = op->args[0].as<TensorLoadObj>();
+      ICHECK(load) << "tl.access_ptr base must be a TensorLoad";
+      TensorVar tv = load->source.as_or_throw<TensorVar>();
+      const TensorRegion full_region = FullTensorRegion(tv, op->loc);
+      const int access_mask =
+          GetConservativeAccessMask(op->args[2].as_or_throw<PrimExpr>());
+      if (access_mask & kAccessRead) {
+        reads_.push_back(full_region);
+      }
+      if (access_mask & kAccessWrite) {
+        writes_.push_back(full_region);
+      }
+      for (const PrimExpr &index : load->indices) {
+        Visit(index);
+      }
+      Visit(op->args[1]);
+      Visit(op->args[2]);
+      return std::nullopt;
+    }
+    if (op->op.same_as(tl::tvm_access_ptr()) && op->args.size() >= 2) {
+      if (auto tv = ResolveTensorFromExpr(op->args[1], buffer_data_to_buffer_)) {
+        const TensorRegion full_region = FullTensorRegion(tv.value(), op->loc);
+        const int access_mask =
+            op->args.size() == 5U
+                ? GetConservativeAccessMask(op->args[4].as_or_throw<PrimExpr>())
+                : kAccessReadWrite;
+        if (access_mask & kAccessRead) {
+          reads_.push_back(full_region);
+        }
+        if (access_mask & kAccessWrite) {
+          writes_.push_back(full_region);
+        }
+      }
+      for (size_t i = 2; i < op->args.size(); ++i) {
+        Visit(op->args[i]);
+      }
+      return std::nullopt;
+    }
+    if (op->op.same_as(prim::if_then_else_op()) && !op->args.empty()) {
+      within_condition_expr_ = true;
+      Visit(op->args[0]);
+      within_condition_expr_ = false;
+      for (size_t i = 1; i < op->args.size(); ++i) {
+        Visit(op->args[i]);
+      }
+      return std::nullopt;
+    }
+    return StmtExprVisitor::Visit_(op);
+  }
+
+  Optional<VisitInterrupt> Visit_(const IfObj *op) final {
+    within_condition_expr_ = true;
+    Visit(op->condition);
+    within_condition_expr_ = false;
+    Visit(op->then_case);
+    if (op->else_case.has_value()) {
+      within_condition_expr_ = true;
+      Visit(op->else_case.value());
+      within_condition_expr_ = false;
+    }
+    return std::nullopt;
+  }
+
+  Map<Var, TensorVar> buffer_data_to_buffer_;
   Target target_;
-  Array<BufferRegion> reads_;
-  Array<BufferRegion> writes_;
+  Array<TensorRegion> reads_;
+  Array<TensorRegion> writes_;
   bool is_global_read_ = false;
   bool is_global_copy_pattern_ = false;
   bool is_tma_copy_ = false;
@@ -64,237 +324,36 @@ private:
   bool within_condition_expr_ = false;
 };
 
-BufferRegionCollector::BufferRegionCollector(
-    Map<Var, Buffer> buffer_data_to_buffer, Target target)
-    : buffer_data_to_buffer_(buffer_data_to_buffer), target_(target) {}
-
-Array<BufferRegion> BufferRegionCollector::GetReads() const { return reads_; }
-
-Array<BufferRegion> BufferRegionCollector::GetWrites() const { return writes_; }
-
-bool BufferRegionCollector::GetGlobalCopyPattern() const {
-  return is_global_copy_pattern_;
-}
-
-bool BufferRegionCollector::GetTmaCopyPattern() const { return is_tma_copy_; }
-
-bool BufferRegionCollector::HasNonCopyTileOp() const {
-  return has_non_copy_tile_op_;
-}
-
-bool BufferRegionCollector::IsGlobalLikeBuffer(const Buffer &buffer) {
-  return IsGlobalBuffer(buffer) || (buffer.defined() && buffer.scope().empty());
-}
-
-void BufferRegionCollector::HandleTileOp(const TileOperator &tile_op) {
-  if (const auto *parallel = tile_op.as<ParallelOpNode>()) {
-    BufferRegionCollector nested(buffer_data_to_buffer_, target_);
-    nested(parallel->GetRoot());
-    reads_.insert(reads_.end(), nested.GetReads().begin(),
-                  nested.GetReads().end());
-    writes_.insert(writes_.end(), nested.GetWrites().begin(),
-                   nested.GetWrites().end());
-    is_global_copy_pattern_ =
-        is_global_copy_pattern_ || nested.GetGlobalCopyPattern();
-    is_tma_copy_ = is_tma_copy_ || nested.GetTmaCopyPattern();
-    has_non_copy_tile_op_ = has_non_copy_tile_op_ || nested.HasNonCopyTileOp();
-    return;
-  }
-  AccessRegions access = tile_op->GetAccessRegions();
-  reads_.insert(reads_.end(), access.reads.begin(), access.reads.end());
-  writes_.insert(writes_.end(), access.writes.begin(), access.writes.end());
-  if (const auto *copy = tile_op.as<CopyNode>()) {
-    if (IsGlobalLikeBuffer(copy->src) && IsSharedBuffer(copy->dst)) {
-      is_global_copy_pattern_ = true;
-    }
-  }
-  // Im2Col always uses TMA on Hopper.
-  if (const auto *im2col = tile_op.as<Im2ColOpNode>()) {
-    if (IsGlobalLikeBuffer(im2col->src_) && IsSharedBuffer(im2col->dst_)) {
-      is_global_copy_pattern_ = true;
-      if (TargetIsHopper(target_)) {
-        is_tma_copy_ = true;
-      }
-    }
-    return;
-  }
-  if (!tile_op.as<CopyNode>()) {
-    has_non_copy_tile_op_ = true;
-  }
-}
-
-void BufferRegionCollector::VisitStmt_(const BufferStoreNode *op) {
-  Buffer store_buffer = op->buffer;
-  Array<PrimExpr> indices = op->indices;
-  // convert indices to region
-  Array<Range> region;
-  for (const auto &index : indices) {
-    region.push_back(Range::FromMinExtent(index, 1));
-  }
-  auto store_region = BufferRegion(store_buffer, region);
-  writes_.push_back(store_region);
-
-  is_global_read_ = false;
-  this->VisitExpr(op->value);
-  if (is_global_read_ && IsSharedBuffer(store_buffer)) {
-    is_global_copy_pattern_ = true;
-  }
-  for (const PrimExpr &index : op->indices) {
-    this->VisitExpr(index);
-  }
-  if (op->predicate.defined()) {
-    this->VisitExpr(op->predicate.value());
-  }
-  is_global_read_ = false;
-}
-
-void BufferRegionCollector::VisitExpr_(const BufferLoadNode *op) {
-  auto load_buffer = op->buffer;
-  Array<PrimExpr> indices = op->indices;
-  // convert indices to region
-  Array<Range> region;
-  for (const auto &index : indices) {
-    region.push_back(Range::FromMinExtent(index, 1));
-  }
-  auto load_region = BufferRegion(load_buffer, region);
-  reads_.push_back(load_region);
-
-  if (IsGlobalLikeBuffer(op->buffer) && !within_condition_expr_) {
-    // skip condition expr of if_then_else node
-    // shared[i] = T.if_then_else(global[i] < n, register_a[i], register_b[i])
-    // is not a global read shared[i] = T.if_then_else(global[i] < n,
-    // global_a[i], global_b[i]) is a global read
-    is_global_read_ = true;
-  }
-  // Address expressions can themselves load a buffer, e.g. A[index[0]].
-  // Record those dependencies without classifying the address as copied data.
-  bool is_global_read = is_global_read_;
-  for (const PrimExpr &index : op->indices) {
-    this->VisitExpr(index);
-  }
-  if (op->predicate.defined()) {
-    this->VisitExpr(op->predicate.value());
-  }
-  is_global_read_ = is_global_read;
-}
-
-void BufferRegionCollector::VisitExpr_(const CallNode *op) {
-  if (auto tile_op = ParseOperator(GetRef<Call>(op)); tile_op.defined()) {
-    HandleTileOp(tile_op);
-    StmtExprVisitor::VisitExpr_(op);
-    return;
-  }
-  if (op->op.same_as(builtin::address_of())) {
-    BufferRegion buffer_region;
-    if (const auto *load = op->args[0].as<BufferLoadNode>()) {
-      buffer_region = BufferRegion::FullRegion(load->buffer);
-    } else if (const auto *var_node = op->args[0].as<VarNode>()) {
-      Var data_var = GetRef<Var>(var_node);
-      auto it = buffer_data_to_buffer_.find(data_var);
-      if (it != buffer_data_to_buffer_.end()) {
-        buffer_region = BufferRegion::FullRegion((*it).second);
-      }
-    }
-    if (buffer_region.defined()) {
-      // because we only care about the buffer itself instead of indices
-      reads_.push_back(buffer_region);
-    }
-  } else if (op->op.same_as(tl::access_ptr())) {
-    ICHECK_EQ(op->args.size(), 3U);
-    const auto *load = op->args[0].as<BufferLoadNode>();
-    ICHECK(load) << "tl.access_ptr base must be a BufferLoad";
-    const BufferRegion buffer_region = BufferRegion::FullRegion(load->buffer);
-    const int access_mask = GetConservativeAccessMask(op->args[2]);
-    // because we only care about the buffer itself instead of indices
-    if (access_mask & kAccessRead) {
-      reads_.push_back(buffer_region);
-    }
-    if (access_mask & kAccessWrite) {
-      writes_.push_back(buffer_region);
-    }
-    for (const PrimExpr &index : load->indices) {
-      this->VisitExpr(index);
-    }
-    if (load->predicate.defined()) {
-      this->VisitExpr(load->predicate.value());
-    }
-    this->VisitExpr(op->args[1]);
-    this->VisitExpr(op->args[2]);
-  } else if (op->op.same_as(builtin::tvm_access_ptr())) {
-    const VarNode *buffer_var = op->args[1].as<VarNode>();
-    ICHECK(buffer_var);
-    auto it = buffer_data_to_buffer_.find(GetRef<Var>(buffer_var));
-    if (it != buffer_data_to_buffer_.end()) {
-      const Buffer &buffer = (*it).second;
-      const BufferRegion buffer_region = BufferRegion::FullRegion(buffer);
-      const int access_mask = op->args.size() == 5U
-                                  ? GetConservativeAccessMask(op->args[4])
-                                  : kAccessReadWrite;
-      // because we only care about the buffer itself instead of indices
-      if (access_mask & kAccessRead) {
-        reads_.push_back(buffer_region);
-      }
-      if (access_mask & kAccessWrite) {
-        writes_.push_back(buffer_region);
-      }
-    }
-    for (size_t i = 2; i < op->args.size(); ++i) {
-      this->VisitExpr(op->args[i]);
-    }
-  } else if (op->op.same_as(builtin::if_then_else())) {
-    within_condition_expr_ = true;
-    this->VisitExpr(op->args[0]);
-    within_condition_expr_ = false;
-    for (auto i = 1; i < op->args.size(); i++) {
-      this->VisitExpr(op->args[i]);
-    }
-  } else {
-    StmtExprVisitor::VisitExpr_(op);
-  }
-}
-
-void BufferRegionCollector::VisitStmt_(const IfThenElseNode *op) {
-  within_condition_expr_ = true;
-  this->VisitExpr(op->condition);
-  within_condition_expr_ = false;
-  this->VisitStmt(op->then_case);
-  if (op->else_case.defined()) {
-    within_condition_expr_ = true;
-    this->VisitStmt(op->else_case.value());
-    within_condition_expr_ = false;
-  }
-}
-
 class PipelinePlanningBodyAnalyzer {
-public:
-  PipelinePlanningBodyAnalyzer(Map<Var, Buffer> buffer_data_to_buffer,
+ public:
+  PipelinePlanningBodyAnalyzer(Map<Var, TensorVar> buffer_data_to_buffer,
                                Target target)
       : buffer_data_to_buffer_(std::move(buffer_data_to_buffer)),
         target_(std::move(target)) {}
 
-  std::pair<Array<BufferRegion>, Array<BufferRegion>>
-  CollectStmtAccessRegions(const Stmt &stmt) const {
-    SBlock block(/*iter_vars=*/{}, /*reads=*/{}, /*writes=*/{},
-                 /*name_hint=*/"", /*body*/ stmt);
-    auto collector = BufferRegionCollector(buffer_data_to_buffer_, target_);
-    collector(block);
-    return {collector.GetReads(), collector.GetWrites()};
+  std::pair<Array<TensorRegion>, Array<TensorRegion>> CollectStmtAccessRegions(
+      const Stmt &stmt) const {
+    auto collector = ffi::make_object<BufferRegionCollector>(
+        buffer_data_to_buffer_, target_);
+    collector->Visit(stmt);
+    return {collector->GetReads(), collector->GetWrites()};
   }
 
   BufferSet CollectPipelineWriteBuffers(const Array<Stmt> &stmts) const {
     BufferSet write_buffers;
     for (const Stmt &stmt : stmts) {
       auto [_, writes] = CollectStmtAccessRegions(stmt);
-      for (const BufferRegion &write : writes) {
-        write_buffers.insert(write->buffer);
+      for (const TensorRegion &write : writes) {
+        if (auto tv = write->source.as<TensorVar>()) {
+          write_buffers.insert(tv.value());
+        }
       }
     }
     return write_buffers;
   }
 
-  bool
-  IsReplayableScalarBindStmt(const Stmt &stmt,
-                             const BufferSet &pipeline_write_buffers) const {
+  bool IsReplayableScalarBindStmt(
+      const Stmt &stmt, const BufferSet &pipeline_write_buffers) const {
     auto [reads, _] = CollectStmtAccessRegions(stmt);
     return IsReplayableScalarBind(stmt, reads, pipeline_write_buffers);
   }
@@ -305,7 +364,7 @@ public:
     Array<Stmt> scheduled_stmts;
     std::vector<size_t> scheduled_indices;
     std::vector<size_t> scheduled_stage_indices;
-    Array<Integer> replayable_bind_mask;
+    Array<IntImm> replayable_bind_mask;
   };
 
   ScheduledStmtAnalysis AnalyzeScheduledStmts(const Array<Stmt> &stmts) const {
@@ -321,7 +380,8 @@ public:
       }
       bool replayable =
           IsReplayableScalarBindStmt(stmt, pipeline_write_buffers);
-      analysis.replayable_bind_mask.push_back(Integer(replayable ? 1 : 0));
+      analysis.replayable_bind_mask.push_back(
+          IntImm::Int32(replayable ? 1 : 0));
       if (replayable) {
         ++stage_stmt_index;
         continue;
@@ -335,14 +395,14 @@ public:
     return analysis;
   }
 
-  Array<Integer> FilterAnnotationsForScheduledStmts(
-      const Array<Integer> &annotations,
+  Array<IntImm> FilterAnnotationsForScheduledStmts(
+      const Array<IntImm> &annotations,
       const ScheduledStmtAnalysis &analysis) const {
     if (annotations.size() == analysis.scheduled_stmts.size()) {
       return annotations;
     }
 
-    Array<Integer> filtered;
+    Array<IntImm> filtered;
     if (annotations.size() == analysis.stage_stmt_count) {
       for (size_t index : analysis.scheduled_stage_indices) {
         filtered.push_back(annotations[index]);
@@ -360,79 +420,43 @@ public:
     return filtered;
   }
 
-  class SeqStmtFlattener : public StmtFunctor<Array<Stmt>(const Stmt &)> {
-  public:
-    using Base = StmtFunctor<Array<Stmt>(const Stmt &)>;
-
-    static Array<Stmt> Flatten(const Array<Stmt> &stmts) {
-      SeqStmtFlattener flattener;
-      Array<Stmt> flattened;
-      for (const Stmt &stmt : stmts) {
-        Array<Stmt> nested = flattener(stmt);
-        flattened.insert(flattened.end(), nested.begin(), nested.end());
+  static Array<Stmt> FlattenStmts(const Array<Stmt> &stmts) {
+    Array<Stmt> flattened;
+    std::function<void(const Stmt &)> append = [&](const Stmt &s) {
+      if (const auto *seq = s.as<SeqStmtObj>()) {
+        for (const Stmt &child : seq->seq) {
+          append(child);
+        }
+      } else {
+        flattened.push_back(s);
       }
-      return flattened;
+    };
+    for (const Stmt &stmt : stmts) {
+      append(stmt);
     }
+    return flattened;
+  }
 
-    Array<Stmt> VisitStmt(const Stmt &stmt) final {
-      if (!stmt.as<SeqStmtNode>()) {
-        return Array<Stmt>{stmt};
-      }
-      return Base::VisitStmt(stmt);
-    }
-
-    Array<Stmt> VisitStmt_(const SeqStmtNode *op) final {
-      Array<Stmt> flattened;
-      for (const Stmt &stmt : op->seq) {
-        Array<Stmt> nested = VisitStmt(stmt);
-        flattened.insert(flattened.end(), nested.begin(), nested.end());
-      }
-      return flattened;
-    }
-
-    Array<Stmt> VisitStmtDefault_(const Object *) final {
-      return Array<Stmt>();
-    }
-  };
-
-private:
-  Map<Var, Buffer> buffer_data_to_buffer_;
+ private:
+  Map<Var, TensorVar> buffer_data_to_buffer_;
   Target target_;
 };
 
 using ScalarVarSet = std::unordered_set<Var, ObjectPtrHash, ObjectPtrEqual>;
 
-/*! \brief Information about a pipeline stage
- *
- * \param reads Array of buffer regions read by this stage
- * \param writes Array of buffer regions written by this stage
- * \param original_stmt_index Original position of this stage in the pipeline
- * before reordering \param order Current position of this stage in the
- * pipeline after reordering (-1 if not yet assigned) \param stage Pipeline
- * stage number this operation belongs to (-1 if not yet assigned) \param
- * copy_stage Whether this stage is a memory copy operation \param
- * last_use_stmt_index Resolved scheduling anchor for first-stage statements
- * (-1 if not yet determined), used to keep a copy and all of its transitive
- * producers before the earliest downstream non-first-stage consumer \param
- * direct_copy_last_use_stmt_index Last direct buffer consumer of a real copy
- * (-1 for non-copy statements or copies with no consumer), preserved
- * independently for async commit-group formation
- */
 struct PipelineStageInfo {
-  Array<BufferRegion> reads, writes;
+  Array<TensorRegion> reads, writes;
   ScalarVarSet scalar_defs;
   ScalarVarSet scalar_uses;
   int original_stmt_index{};
   int order = -1, stage = -1;
   bool copy_stage = false;
-  bool tma_copy = false; // true if this copy stage uses TMA (not cp.async)
+  bool tma_copy = false;
   bool conditional_execution = false;
   bool producer_for_copy = false;
-  int last_use_stmt_index =
-      -1; // Initialized to -1, indicating no consumers found yet
+  int last_use_stmt_index = -1;
   int direct_copy_last_use_stmt_index = -1;
 
-public:
   bool IsFirstStage() const { return copy_stage || producer_for_copy; }
   bool IsCopyStage() const { return copy_stage; }
   bool IsTmaCopy() const { return tma_copy; }
@@ -440,79 +464,88 @@ public:
   bool IsLastUseStmtIndexValid() const { return last_use_stmt_index != -1; }
 };
 
-class PipelineStageAnalyzer {
-public:
-  PipelineStageAnalyzer(Map<Var, Buffer> buffer_data_to_buffer, Target target,
-                        bool use_async_copy,
-                        Map<Var, arith::IntSet> thread_domains)
-      : buffer_data_to_buffer_(std::move(buffer_data_to_buffer)),
-        target_(std::move(target)), use_async_copy_(use_async_copy),
-        thread_domains_(std::move(thread_domains)) {}
+class ScalarUseDefCollector : public StmtExprVisitor {
+ public:
+  using StmtExprVisitor::Visit;
+  using StmtExprVisitor::Visit_;
 
-  class ScalarUseDefCollector : public StmtExprVisitor {
-  public:
-    static std::pair<ScalarVarSet, ScalarVarSet> Collect(const Stmt &stmt) {
-      ScalarUseDefCollector collector;
-      collector(stmt);
-      return {std::move(collector.scalar_defs_),
-              std::move(collector.scalar_uses_)};
-    }
+  static std::pair<ScalarVarSet, ScalarVarSet> Collect(const Stmt &stmt) {
+    auto collector = ffi::make_object<ScalarUseDefCollector>();
+    collector->Visit(stmt);
+    return {std::move(collector->scalar_defs_),
+            std::move(collector->scalar_uses_)};
+  }
 
-  private:
-    void VisitStmt_(const BindNode *op) final {
-      this->VisitExpr(op->value);
+ private:
+  Optional<VisitInterrupt> Visit_(const BindObj *op) final {
+    Visit(op->value);
+    if (op->var->ty.as<TensorTypeObj>() == nullptr) {
       scalar_defs_.insert(op->var);
     }
+    return std::nullopt;
+  }
 
-    void VisitExpr_(const VarNode *op) final {
+  Optional<VisitInterrupt> Visit_(const VarObj *op) final {
+    if (def_region_kind() == kTVMFFIDefRegionKindNone) {
       scalar_uses_.insert(GetRef<Var>(op));
     }
+    return std::nullopt;
+  }
 
-    ScalarVarSet scalar_defs_;
-    ScalarVarSet scalar_uses_;
-  };
+  ScalarVarSet scalar_defs_;
+  ScalarVarSet scalar_uses_;
+};
+
+class PipelineStageAnalyzer {
+ public:
+  PipelineStageAnalyzer(Map<Var, TensorVar> buffer_data_to_buffer,
+                        Target target, bool use_async_copy,
+                        Map<Var, sym::IntSet> thread_domains)
+      : buffer_data_to_buffer_(std::move(buffer_data_to_buffer)),
+        target_(std::move(target)),
+        use_async_copy_(use_async_copy),
+        thread_domains_(std::move(thread_domains)) {}
 
   bool MayBeConditionallyExecuted(const Stmt &stmt) const {
     bool conditional = false;
-    PostOrderVisit(stmt, [&](const ObjectRef &node) {
-      if (conditional) {
-        return;
-      }
-      if (const auto *if_then_else = node.as<IfThenElseNode>()) {
-        conditional = true;
-        return;
-      }
-      if (const auto *realize = node.as<SBlockRealizeNode>()) {
-        if (!is_one(realize->predicate)) {
+    ffi::StructuralWalk<ffi::WalkOrder::kPreOrder>(
+        stmt, [&](const IfObj *) -> ffi::Expected<ffi::WalkResult> {
           conditional = true;
-        }
-      }
-    });
+          return ffi::WalkResult::Interrupt();
+        });
     return conditional;
   }
 
   bool IsAsyncProducerCandidate(const PipelineStageInfo &pinfo) const {
-    if (pinfo.conditional_execution) {
-      return false;
-    }
-    if (pinfo.IsTmaCopy()) {
+    if (pinfo.conditional_execution || pinfo.IsTmaCopy()) {
       return false;
     }
     return pinfo.IsCopyStage();
   }
 
+  static bool IsGlobalLikeBuffer(const TensorVar &buffer) {
+    return IsGlobalBuffer(buffer) ||
+           (buffer.defined() && buffer.scope().name().empty());
+  }
+
   bool IsPureCopyStmt(const Stmt &stmt) const {
-    auto is_global_like_buffer = [](const Buffer &buffer) {
-      return IsGlobalBuffer(buffer) ||
-             (buffer.defined() && buffer.scope().empty());
-    };
     auto is_pure_raw_copy_value = [&](const PrimExpr &expr,
                                       const auto &self) -> bool {
-      if (const auto *load = expr.as<BufferLoadNode>()) {
-        return is_global_like_buffer(load->buffer);
+      if (const auto *load = expr.as<TensorLoadObj>()) {
+        if (auto tv = load->source.as<TensorVar>()) {
+          return IsGlobalLikeBuffer(tv.value());
+        }
+        return false;
       }
-      if (const auto *cast = expr.as<CastNode>()) {
+      if (const auto *cast = expr.as<prim::CastObj>()) {
         return self(cast->value, self);
+      }
+      if (const auto *call = expr.as<CallObj>()) {
+        if (call->op.same_as(tl_cast_op()) && !call->args.empty()) {
+          if (auto pe = call->args[0].as<PrimExpr>()) {
+            return self(pe.value(), self);
+          }
+        }
       }
       return false;
     };
@@ -520,41 +553,47 @@ public:
     bool saw_copy = false;
     bool saw_non_copy_tile_op = false;
     bool saw_non_copy_buffer_store = false;
-    PostOrderVisit(stmt, [&](const ObjectRef &node) {
-      if (saw_non_copy_tile_op || saw_non_copy_buffer_store) {
-        return;
-      }
-      if (const auto *store = node.as<BufferStoreNode>()) {
-        saw_copy = true;
-        if ((!IsSharedBuffer(store->buffer) &&
-             !IsLocalBuffer(store->buffer, /*allow_var=*/true)) ||
-            !is_pure_raw_copy_value(store->value, is_pure_raw_copy_value)) {
-          saw_non_copy_buffer_store = true;
-        }
-        return;
-      }
-      const auto *call = node.as<CallNode>();
-      if (call == nullptr) {
-        return;
-      }
-      auto tile_op = ParseOperator(GetRef<Call>(call));
-      if (!tile_op.defined()) {
-        return;
-      }
-      if (const auto *parallel = tile_op.as<ParallelOpNode>()) {
-        if (IsPureCopyStmt(parallel->GetRoot())) {
+    ffi::StructuralWalk<ffi::WalkOrder::kPreOrder>(
+        stmt,
+        [&](const TensorStoreObj *store) -> ffi::Expected<ffi::WalkResult> {
+          if (saw_non_copy_tile_op || saw_non_copy_buffer_store) {
+            return ffi::WalkResult::Interrupt();
+          }
           saw_copy = true;
-        } else {
+          auto tv = store->dest.as<TensorVar>();
+          if (!tv.has_value() ||
+              (!IsSharedBuffer(tv.value()) &&
+               !IsLocalBuffer(tv.value(), /*allow_var=*/true)) ||
+              !is_pure_raw_copy_value(store->value, is_pure_raw_copy_value)) {
+            saw_non_copy_buffer_store = true;
+            return ffi::WalkResult::Interrupt();
+          }
+          return ffi::WalkResult::Advance();
+        },
+        [&](const CallObj *call) -> ffi::Expected<ffi::WalkResult> {
+          if (saw_non_copy_tile_op || saw_non_copy_buffer_store) {
+            return ffi::WalkResult::Interrupt();
+          }
+          auto tile_op = ParseOperator(GetRef<Call>(call));
+          if (!tile_op.defined()) {
+            return ffi::WalkResult::Advance();
+          }
+          if (const auto *parallel = tile_op.as<ParallelOpNode>()) {
+            if (IsPureCopyStmt(parallel->GetRoot())) {
+              saw_copy = true;
+            } else {
+              saw_non_copy_tile_op = true;
+              return ffi::WalkResult::Interrupt();
+            }
+            return ffi::WalkResult::Skip();
+          }
+          if (tile_op.as<CopyNode>() || tile_op.as<Im2ColOpNode>()) {
+            saw_copy = true;
+            return ffi::WalkResult::Skip();
+          }
           saw_non_copy_tile_op = true;
-        }
-        return;
-      }
-      if (tile_op.as<CopyNode>() || tile_op.as<Im2ColOpNode>()) {
-        saw_copy = true;
-      } else {
-        saw_non_copy_tile_op = true;
-      }
-    });
+          return ffi::WalkResult::Interrupt();
+        });
     return saw_copy && !saw_non_copy_tile_op && !saw_non_copy_buffer_store;
   }
 
@@ -562,56 +601,43 @@ public:
     Optional<TileOperator> copy_tile_op;
     bool saw_non_copy_tile_op = false;
     bool saw_multiple_copy_ops = false;
-    PostOrderVisit(stmt, [&](const ObjectRef &node) {
-      if (saw_non_copy_tile_op || saw_multiple_copy_ops) {
-        return;
-      }
-      const auto *call = node.as<CallNode>();
-      if (call == nullptr) {
-        return;
-      }
-      auto tile_op = ParseOperator(GetRef<Call>(call));
-      if (!tile_op.defined()) {
-        return;
-      }
-      if (tile_op.as<CopyNode>() || tile_op.as<Im2ColOpNode>()) {
-        if (copy_tile_op.defined()) {
-          saw_multiple_copy_ops = true;
-          copy_tile_op = Optional<TileOperator>();
-        } else {
-          copy_tile_op = tile_op;
-        }
-      } else {
-        saw_non_copy_tile_op = true;
-        copy_tile_op = Optional<TileOperator>();
-      }
-    });
+    ffi::StructuralWalk<ffi::WalkOrder::kPreOrder>(
+        stmt, [&](const CallObj *call) -> ffi::Expected<ffi::WalkResult> {
+          if (saw_non_copy_tile_op || saw_multiple_copy_ops) {
+            return ffi::WalkResult::Interrupt();
+          }
+          auto tile_op = ParseOperator(GetRef<Call>(call));
+          if (!tile_op.defined()) {
+            return ffi::WalkResult::Advance();
+          }
+          if (tile_op.as<CopyNode>() || tile_op.as<Im2ColOpNode>()) {
+            if (copy_tile_op.has_value()) {
+              saw_multiple_copy_ops = true;
+              copy_tile_op = std::nullopt;
+              return ffi::WalkResult::Interrupt();
+            }
+            copy_tile_op = tile_op;
+            return ffi::WalkResult::Skip();
+          }
+          saw_non_copy_tile_op = true;
+          copy_tile_op = std::nullopt;
+          return ffi::WalkResult::Interrupt();
+        });
     if (saw_non_copy_tile_op || saw_multiple_copy_ops) {
-      return Optional<TileOperator>();
+      return std::nullopt;
     }
     return copy_tile_op;
   }
 
-  static bool IsGlobalLikeBuffer(const Buffer &buffer) {
-    return IsGlobalBuffer(buffer) ||
-           (buffer.defined() && buffer.scope().empty());
-  }
-
   void ClassifyCopyLikeStage(const Stmt &stmt, PipelineStageInfo *pinfo) const {
     ICHECK(pinfo != nullptr);
-    if (pinfo->conditional_execution) {
+    if (pinfo->conditional_execution || pinfo->copy_stage) {
       return;
     }
-
-    if (pinfo->copy_stage) {
-      return;
-    }
-
     auto copy_tile_op = GetSinglePureCopyTileOp(stmt);
-    if (!copy_tile_op.defined()) {
+    if (!copy_tile_op.has_value()) {
       return;
     }
-
     if (const auto *copy = copy_tile_op.value().as<CopyNode>()) {
       if (!IsGlobalLikeBuffer(copy->src) || !IsSharedBuffer(copy->dst)) {
         return;
@@ -619,7 +645,6 @@ public:
       pinfo->copy_stage = true;
       return;
     }
-
     if (const auto *im2col = copy_tile_op.value().as<Im2ColOpNode>()) {
       if (!IsGlobalLikeBuffer(im2col->src_) || !IsSharedBuffer(im2col->dst_)) {
         return;
@@ -638,9 +663,9 @@ public:
 
       for (int i = pinfo.original_stmt_index + 1;
            i < static_cast<int>(pipeline_stage_infos->size()); ++i) {
-        for (const BufferRegion &read : (*pipeline_stage_infos)[i].reads) {
+        for (const TensorRegion &read : (*pipeline_stage_infos)[i].reads) {
           if (std::find_if(pinfo.writes.begin(), pinfo.writes.end(),
-                           [&](const BufferRegion &r) {
+                           [&](const TensorRegion &r) {
                              return PipelineRegionsMayConflict(r, read,
                                                                thread_domains_);
                            }) != pinfo.writes.end()) {
@@ -648,17 +673,20 @@ public:
           }
         }
 
-        for (const BufferRegion &write : (*pipeline_stage_infos)[i].writes) {
+        for (const TensorRegion &write : (*pipeline_stage_infos)[i].writes) {
           if (std::find_if(pinfo.writes.begin(), pinfo.writes.end(),
-                           [&](const BufferRegion &r) {
+                           [&](const TensorRegion &r) {
                              return PipelineRegionsMayConflict(r, write,
                                                                thread_domains_);
                            }) != pinfo.writes.end()) {
+            String buf_name = "<tensor>";
+            if (auto tv = write->source.as<TensorVar>()) {
+              buf_name = tv.value()->name;
+            }
             LOG(FATAL) << "Pipeline planning error: Multiple writes to "
                           "overlapping buffer regions detected. "
                        << "Stage " << pinfo.original_stmt_index << " and stage "
-                       << i << " are both writing to buffer '"
-                       << write->buffer->name
+                       << i << " are both writing to buffer '" << buf_name
                        << "' with overlapping regions. This is not supported "
                           "in pipeline planning.";
           }
@@ -690,8 +718,8 @@ public:
     for (int producer_idx = 0; producer_idx < consumer_idx; ++producer_idx) {
       const auto &producer = pipeline_stage_infos[producer_idx];
       bool conflicts = false;
-      for (const BufferRegion &write : producer.writes) {
-        for (const BufferRegion &read : consumer.reads) {
+      for (const TensorRegion &write : producer.writes) {
+        for (const TensorRegion &read : consumer.reads) {
           if (PipelineRegionsMayConflict(write, read, thread_domains_)) {
             conflicts = true;
             break;
@@ -744,8 +772,6 @@ public:
     auto relax_producer = [&](int producer_idx, int root_anchor) {
       auto &producer = (*pipeline_stage_infos)[producer_idx];
       if (producer.IsTmaCopy()) {
-        // A stage-0 consumer needs an explicit wait that this schedule cannot
-        // insert. Let the ordinary sequential lowering provide that wait.
         return false;
       }
       if (!producer.IsCopyStage()) {
@@ -867,8 +893,6 @@ public:
       if (!IsAsyncProducerCandidate(pinfo)) {
         continue;
       }
-      // Wait insertion currently handles synchronous consumers only. A copy
-      // whose index reads another copy's output must take that path too.
       auto producers =
           FindBufferProducerIndices(stmt_idx, pipeline_stage_infos);
       if (std::any_of(producers.begin(), producers.end(),
@@ -892,40 +916,39 @@ public:
       return false;
     }
 
-    std::vector<Integer> async_producers;
-    std::vector<Integer> async_producer_groups;
+    Array<IntImm> async_producers;
+    Array<IntImm> async_producer_groups;
     async_producers.reserve(pipeline_stage_infos.size());
     async_producer_groups.reserve(pipeline_stage_infos.size());
     std::unordered_set<int> async_stage_ids;
     for (size_t i = 0; i < pipeline_stage_infos.size(); ++i) {
       bool is_async_producer = async_group_ids[i] != -1;
-      async_producers.push_back(Integer(is_async_producer ? 1 : 0));
-      async_producer_groups.push_back(Integer(async_group_ids[i]));
+      async_producers.push_back(IntImm::Int32(is_async_producer ? 1 : 0));
+      async_producer_groups.push_back(IntImm::Int32(async_group_ids[i]));
       if (is_async_producer) {
         async_stage_ids.insert(pipeline_stage_infos[i].stage);
       }
     }
 
-    annotations->Set(kPipelineAsyncProducers, Array<Integer>(async_producers));
+    annotations->Set(kPipelineAsyncProducers, std::move(async_producers));
     annotations->Set(kPipelineAsyncProducerGroups,
-                     Array<Integer>(async_producer_groups));
+                     std::move(async_producer_groups));
 
     std::vector<int> sorted_async_stage_ids(async_stage_ids.begin(),
                                             async_stage_ids.end());
     std::sort(sorted_async_stage_ids.begin(), sorted_async_stage_ids.end());
-    std::vector<Integer> async_stages;
+    Array<IntImm> async_stages;
     async_stages.reserve(sorted_async_stage_ids.size());
     for (int stage_id : sorted_async_stage_ids) {
-      async_stages.push_back(Integer(stage_id));
+      async_stages.push_back(IntImm::Int32(stage_id));
     }
-    annotations->Set(s_tir::attr::software_pipeline_async_stages,
-                     Array<Integer>(async_stages));
+    annotations->Set(kSoftwarePipelineAsyncStages, std::move(async_stages));
     return true;
   }
 
   void MaybeAnnotateLegacyAsyncPipelineLoop(const Array<Stmt> &pipeline_stmts,
-                                            const Array<Integer> &order_array,
-                                            const Array<Integer> &stage_array,
+                                            const Array<IntImm> &order_array,
+                                            const Array<IntImm> &stage_array,
                                             Map<String, Any> *annotations) {
     if (!TargetHasAsyncCopy(target_) || !use_async_copy_) {
       return;
@@ -936,22 +959,25 @@ public:
     std::vector<PipelineStageInfo> pipeline_stage_infos;
     pipeline_stage_infos.reserve(pipeline_stmts.size());
     for (size_t i = 0; i < pipeline_stmts.size(); ++i) {
-      auto pinfo = MakePipelineStageInfo(pipeline_stmts[i], i);
+      auto pinfo =
+          MakePipelineStageInfo(pipeline_stmts[i], static_cast<int>(i));
       ClassifyCopyLikeStage(pipeline_stmts[i], &pinfo);
-      pinfo.order = static_cast<int>(order_array[i]->value);
-      pinfo.stage = static_cast<int>(stage_array[i]->value);
+      pinfo.order = static_cast<int>(IntImmVal(order_array[i]));
+      pinfo.stage = static_cast<int>(IntImmVal(stage_array[i]));
       if (!pinfo.IsCopyStage() && !pinfo.conditional_execution &&
           pinfo.stage == 0) {
         bool reads_global = false;
         bool writes_shared = false;
-        for (const BufferRegion &read : pinfo.reads) {
-          if (IsGlobalLikeBuffer(read->buffer)) {
+        for (const TensorRegion &read : pinfo.reads) {
+          if (auto tv = read->source.as<TensorVar>();
+              tv.has_value() && IsGlobalLikeBuffer(tv.value())) {
             reads_global = true;
             break;
           }
         }
-        for (const BufferRegion &write : pinfo.writes) {
-          if (IsSharedBuffer(write->buffer)) {
+        for (const TensorRegion &write : pinfo.writes) {
+          if (auto tv = write->source.as<TensorVar>();
+              tv.has_value() && IsSharedBuffer(tv.value())) {
             writes_shared = true;
             break;
           }
@@ -967,121 +993,96 @@ public:
     EmitImplicitAsyncAnnotations(pipeline_stage_infos, annotations);
   }
 
-  PipelineStageInfo MakePipelineStageInfo(Stmt stmt, int idx) {
-    SBlock block(/*iter_vars=*/{}, /*reads=*/{}, /*writes=*/{},
-                 /*name_hint=*/"",
-                 /*body*/ std::move(stmt));
-    auto collector = BufferRegionCollector(buffer_data_to_buffer_, target_);
-    collector(block);
+  PipelineStageInfo MakePipelineStageInfo(const Stmt &stmt, int idx) {
+    auto collector = ffi::make_object<BufferRegionCollector>(
+        buffer_data_to_buffer_, target_);
+    collector->Visit(stmt);
     PipelineStageInfo pinfo;
-    pinfo.reads = std::move(collector.GetReads());
-    pinfo.writes = std::move(collector.GetWrites());
-    auto [scalar_defs, scalar_uses] =
-        ScalarUseDefCollector::Collect(block->body);
+    pinfo.reads = collector->GetReads();
+    pinfo.writes = collector->GetWrites();
+    auto [scalar_defs, scalar_uses] = ScalarUseDefCollector::Collect(stmt);
     pinfo.scalar_defs = std::move(scalar_defs);
     pinfo.scalar_uses = std::move(scalar_uses);
     pinfo.original_stmt_index = idx;
-    pinfo.conditional_execution = MayBeConditionallyExecuted(block->body);
+    pinfo.conditional_execution = MayBeConditionallyExecuted(stmt);
     bool pure_copy_stage =
-        collector.GetGlobalCopyPattern() && IsPureCopyStmt(block->body);
+        collector->GetGlobalCopyPattern() && IsPureCopyStmt(stmt);
     pinfo.copy_stage = pure_copy_stage;
     pinfo.tma_copy = pure_copy_stage && !pinfo.conditional_execution &&
-                     collector.GetTmaCopyPattern();
-    ClassifyCopyLikeStage(block->body, &pinfo);
+                     collector->GetTmaCopyPattern();
+    ClassifyCopyLikeStage(stmt, &pinfo);
     return pinfo;
   }
 
-private:
-  Map<Var, Buffer> buffer_data_to_buffer_;
+ private:
+  Map<Var, TensorVar> buffer_data_to_buffer_;
   Target target_;
   bool use_async_copy_{};
-  Map<Var, arith::IntSet> thread_domains_;
+  Map<Var, sym::IntSet> thread_domains_;
 };
 
 class PipelinePlanner : public StmtExprMutator {
-public:
-  static Stmt Substitute(const PrimFunc &f, bool use_async_copy = true) {
-    PipelinePlanner substituter(use_async_copy);
-    substituter.thread_domains_ = CollectPipelineThreadDomains(f->body);
-    for (const auto &[_, buffer] : f->buffer_map) {
-      substituter.buffer_data_to_buffer_.Set(buffer->data, buffer);
+ public:
+  using StmtExprMutator::Mutate;
+  using StmtExprMutator::Mutate_;
+
+  static SeqStmt Substitute(const tirx::Function &f,
+                            bool use_async_copy = true) {
+    auto target_opt = f->GetAttr(tvm::attr::kTarget);
+    ICHECK(target_opt.has_value())
+        << "PipelinePlanning: Require the target attribute";
+    auto substituter =
+        ffi::make_object<PipelinePlanner>(target_opt.value(), use_async_copy);
+    substituter->thread_domains_ = CollectPipelineThreadDomains(f->body);
+    for (const Var &param : f->params) {
+      if (auto tv = param.as<TensorVar>()) {
+        substituter->buffer_data_to_buffer_.Set(param, tv.value());
+      }
     }
-    auto target = f->GetAttr<Target>(tvm::attr::kTarget);
-    ICHECK(target.defined())
-        << "Pipeline_Planning: Require the target attribute";
-    substituter.target_ = target.value();
-    return substituter.VisitStmt(f->body);
+    return substituter->Mutate(f->body, InplaceMode::kDisallow)
+        .ValueOrUnchanged(f->body);
   }
 
-private:
-  PipelinePlanner() = default;
-  PipelinePlanner(bool use_async_copy) : use_async_copy_(use_async_copy) {}
+  PipelinePlanner(Target target, bool use_async_copy)
+      : target_(std::move(target)), use_async_copy_(use_async_copy) {}
+
+ private:
+  using ScheduledStmtAnalysis =
+      PipelinePlanningBodyAnalyzer::ScheduledStmtAnalysis;
 
   PipelineStageAnalyzer MakeStageAnalyzer() const {
     return PipelineStageAnalyzer(buffer_data_to_buffer_, target_,
                                  use_async_copy_, thread_domains_);
   }
 
-  void AnalyzeCopyLastUse(
-      std::vector<PipelineStageInfo> *pipeline_stage_infos) const {
-    MakeStageAnalyzer().AnalyzeCopyLastUse(pipeline_stage_infos);
-  }
-
-  bool PropagateProducersForCopy(
-      std::vector<PipelineStageInfo> *pipeline_stage_infos) const {
-    return MakeStageAnalyzer().PropagateProducersForCopy(pipeline_stage_infos);
-  }
-
-  void ValidateScalarDependencies(
-      const std::vector<PipelineStageInfo> &pipeline_stage_infos) const {
-    MakeStageAnalyzer().ValidateScalarDependencies(pipeline_stage_infos);
-  }
-
-  void MaybeAnnotateLegacyAsyncPipelineLoop(const Array<Stmt> &pipeline_stmts,
-                                            const Array<Integer> &order_array,
-                                            const Array<Integer> &stage_array,
-                                            Map<String, Any> *annotations) {
-    MakeStageAnalyzer().MaybeAnnotateLegacyAsyncPipelineLoop(
-        pipeline_stmts, order_array, stage_array, annotations);
-  }
-
-  void EmitImplicitAsyncAnnotations(
-      const std::vector<PipelineStageInfo> &pipeline_stage_infos,
-      Map<String, Any> *annotations) const {
-    MakeStageAnalyzer().EmitImplicitAsyncAnnotations(pipeline_stage_infos,
-                                                     annotations);
-  }
-
-  PipelineStageInfo MakePipelineStageInfo(Stmt stmt, int idx) {
-    return MakeStageAnalyzer().MakePipelineStageInfo(std::move(stmt), idx);
-  }
-
-  using ScheduledStmtAnalysis =
-      PipelinePlanningBodyAnalyzer::ScheduledStmtAnalysis;
-  using SeqStmtFlattener = PipelinePlanningBodyAnalyzer::SeqStmtFlattener;
-
   PipelinePlanningBodyAnalyzer MakeBodyAnalyzer() const {
     return PipelinePlanningBodyAnalyzer(buffer_data_to_buffer_, target_);
   }
 
-  ScheduledStmtAnalysis AnalyzeScheduledStmts(const Array<Stmt> &stmts) const {
-    return MakeBodyAnalyzer().AnalyzeScheduledStmts(stmts);
+  UnchangedOr<Any> Mutate(AnyView input, InplaceMode inplace_mode) override {
+    if (input.as<ExprObj>()) return ffi::Unchanged();
+    return StmtExprMutator::Mutate(input, inplace_mode);
   }
 
-  Array<Integer> FilterAnnotationsForScheduledStmts(
-      const Array<Integer> &annotations,
-      const ScheduledStmtAnalysis &analysis) const {
-    return MakeBodyAnalyzer().FilterAnnotationsForScheduledStmts(annotations,
-                                                                 analysis);
+  UnchangedOr<Stmt> Mutate_(const BindObj *op,
+                            InplaceMode inplace_mode) final {
+    if (auto tv = op->var.as<TensorVar>()) {
+      buffer_data_to_buffer_.Set(op->var, tv.value());
+    }
+    return StmtExprMutator::Mutate_(op, inplace_mode);
   }
 
-  Stmt VisitStmt_(const ForNode *loop) final {
+  UnchangedOr<Stmt> Mutate_(const ForObj *loop,
+                            InplaceMode inplace_mode) final {
     auto order_anno = loop->annotations.Get("tl_pipeline_order");
     auto stage_anno = loop->annotations.Get("tl_pipeline_stage");
     auto num_stages_anno = loop->annotations.Get("num_stages");
-    if (order_anno && stage_anno) {
-      auto order_array = Downcast<Array<Integer>>(order_anno.value());
-      auto stage_array = Downcast<Array<Integer>>(stage_anno.value());
+    auto body_analyzer = MakeBodyAnalyzer();
+    auto stage_analyzer = MakeStageAnalyzer();
+
+    if (order_anno.has_value() && stage_anno.has_value()) {
+      Array<IntImm> order_array = ExtractIntImmArray(order_anno.value());
+      Array<IntImm> stage_array = ExtractIntImmArray(stage_anno.value());
 
       Map<String, Any> annotations;
       for (const auto &[key, value] : loop->annotations) {
@@ -1090,28 +1091,27 @@ private:
         }
       }
       if (TargetHasAsyncCopy(target_) && use_async_copy_) {
-        // Legacy explicit stage/order annotations do not carry per-statement
-        // async producer metadata yet, so keep the previous stage-level
-        // behavior as a fallback for these loops.
-        annotations.Set(s_tir::attr::software_pipeline_async_stages,
-                        Array<Integer>{0});
+        annotations.Set(kSoftwarePipelineAsyncStages,
+                        Array<IntImm>{IntImm::Int32(0)});
       }
       Array<Stmt> pipeline_body_stmts = NormalizePipelineBody(loop->body);
       Array<Stmt> pipeline_stmts =
-          SeqStmtFlattener::Flatten(pipeline_body_stmts);
-      ScheduledStmtAnalysis analysis = AnalyzeScheduledStmts(pipeline_stmts);
+          PipelinePlanningBodyAnalyzer::FlattenStmts(pipeline_body_stmts);
+      ScheduledStmtAnalysis analysis =
+          body_analyzer.AnalyzeScheduledStmts(pipeline_stmts);
       ICHECK(!analysis.scheduled_stmts.empty())
           << "PipelinePlanning: explicit pipeline annotations have no "
              "schedulable statements after removing replayable scalar Bind "
              "statements";
-      Array<Integer> filtered_order_array =
-          FilterAnnotationsForScheduledStmts(order_array, analysis);
-      Array<Integer> filtered_stage_array =
-          FilterAnnotationsForScheduledStmts(stage_array, analysis);
-      annotations.Set(s_tir::attr::software_pipeline_order,
-                      filtered_order_array);
-      annotations.Set(s_tir::attr::software_pipeline_stage,
-                      filtered_stage_array);
+      Array<IntImm> filtered_order_array =
+          body_analyzer.FilterAnnotationsForScheduledStmts(order_array,
+                                                           analysis);
+      Array<IntImm> filtered_stage_array =
+          body_analyzer.FilterAnnotationsForScheduledStmts(stage_array,
+                                                           analysis);
+      annotations.Set(kSoftwarePipelineOrder, filtered_order_array);
+      annotations.Set(kSoftwarePipelineStage, filtered_stage_array);
+
       if (pipeline_stmts.size() == pipeline_body_stmts.size()) {
         bool flatten_preserved_original_order = true;
         for (size_t i = 0; i < pipeline_stmts.size(); ++i) {
@@ -1123,124 +1123,102 @@ private:
         if (flatten_preserved_original_order &&
             std::any_of(analysis.replayable_bind_mask.begin(),
                         analysis.replayable_bind_mask.end(),
-                        [](const Integer &value) { return !is_zero(value); })) {
+                        [](const IntImm &v) { return IntImmVal(v) != 0; })) {
           annotations.Set(kPipelineReplayableScalarBinds,
                           analysis.replayable_bind_mask);
         }
       }
-      MaybeAnnotateLegacyAsyncPipelineLoop(analysis.scheduled_stmts,
-                                           filtered_order_array,
-                                           filtered_stage_array, &annotations);
+      stage_analyzer.MaybeAnnotateLegacyAsyncPipelineLoop(
+          analysis.scheduled_stmts, filtered_order_array, filtered_stage_array,
+          &annotations);
       auto for_node = GetRef<For>(loop);
       auto *n = for_node.CopyOnWrite();
-      n->annotations = annotations;
-      n->body = MakePipelineBody(pipeline_body_stmts);
+      n->annotations = std::move(annotations);
+      n->body = SeqStmt(MakePipelineBody(pipeline_body_stmts));
       return for_node;
     }
 
-    if (!num_stages_anno)
-      return StmtExprMutator::VisitStmt_(loop);
-    int num_stages = num_stages_anno->as<IntImmNode>()->value;
-    // Skip software pipelining on ROCm targets where async-copy pipelining
-    // has not been validated.  Currently only gfx950 (CDNA4 / MI350) supports
-    // the full HIP async-copy pipeline path.  gfx942 (CDNA3 / MI300X) has
-    // async-copy hardware but the software pipeline for that target has not
-    // been validated yet, so it falls back to a plain sequential loop as well.
-    // RDNA targets have no async-copy support at all and also fall back.
+    if (!num_stages_anno.has_value()) {
+      return StmtExprMutator::Mutate_(loop, inplace_mode);
+    }
+    auto num_stages_opt = TryGetIntAnnotation(loop->annotations, "num_stages");
+    ICHECK(num_stages_opt.has_value());
+    int num_stages = static_cast<int>(*num_stages_opt);
+
     if (TargetIsRocm(target_) && !TargetIsGfx950(target_) && num_stages >= 1) {
-      // Strip the "num_stages" annotation before recursing so that downstream
-      // passes (InjectSoftwarePipeline, MultiVersionBufferRewriter, etc.) do
-      // not treat this loop as pipelined.  Leaving the annotation in place
-      // would cause those passes to multi-version shared buffers and inject
-      // cp.async / barrier code that is incompatible with the plain sequential
-      // execution path chosen here.
-      auto stripped = GetRef<For>(loop);
+      For stripped = GetRef<For>(loop);
       Map<String, Any> annotations;
       for (const auto &[key, value] : loop->annotations) {
         if (key != "num_stages") {
           annotations.Set(key, value);
         }
       }
-      stripped.CopyOnWrite()->annotations = annotations;
-      return StmtExprMutator::VisitStmt_(stripped.get());
+      stripped.CopyOnWrite()->annotations = std::move(annotations);
+      auto body_mut =
+          StmtExprMutator::Mutate_(stripped.get(), InplaceMode::kDisallow);
+      return std::move(body_mut).ValueOrUnchanged(stripped);
     }
+
     Array<Stmt> pipeline_body_stmts = NormalizePipelineBody(loop->body);
-
     ICHECK(num_stages >= 1);
-    ICHECK(loop->kind == ForKind::kSerial);
+    ICHECK(loop->kind == ForKind::kDefault);
 
-    // Flatten nested SeqStmts so pipeline planning can assign stages to the
-    // normalized top-level statement list.
-    Array<Stmt> flat_stmts = SeqStmtFlattener::Flatten(pipeline_body_stmts);
-    ScheduledStmtAnalysis analysis = AnalyzeScheduledStmts(flat_stmts);
+    Array<Stmt> flat_stmts =
+        PipelinePlanningBodyAnalyzer::FlattenStmts(pipeline_body_stmts);
+    ScheduledStmtAnalysis analysis =
+        body_analyzer.AnalyzeScheduledStmts(flat_stmts);
     ICHECK(!analysis.scheduled_stmts.empty())
         << "PipelinePlanning: loop has no schedulable statements after "
            "removing replayable scalar Bind statements";
 
     std::vector<PipelineStageInfo> pipeline_stage_infos;
-    for (size_t i = 0; i < analysis.scheduled_stmts.size(); i++) {
-      auto pinfo = MakePipelineStageInfo(analysis.scheduled_stmts[i], i);
-      pipeline_stage_infos.push_back(std::move(pinfo));
+    pipeline_stage_infos.reserve(analysis.scheduled_stmts.size());
+    for (size_t i = 0; i < analysis.scheduled_stmts.size(); ++i) {
+      pipeline_stage_infos.push_back(stage_analyzer.MakePipelineStageInfo(
+          analysis.scheduled_stmts[i], static_cast<int>(i)));
     }
 
-    // Determine each real copy's scheduling anchor before extending the
-    // producer group. Non-copy producers inherit this anchor rather than
-    // replacing it with their direct consumer.
-    AnalyzeCopyLastUse(&pipeline_stage_infos);
+    stage_analyzer.AnalyzeCopyLastUse(&pipeline_stage_infos);
 
-    // Follow scalar use-def and buffer RAW edges in one backward worklist.
-    // This reaches mixed chains such as buffer store -> Bind -> copy and keeps
-    // every transitive producer in the same first-stage scheduling group.
-    if (!PropagateProducersForCopy(&pipeline_stage_infos)) {
+    if (!stage_analyzer.PropagateProducersForCopy(&pipeline_stage_infos)) {
       For sequential = GetRef<For>(loop);
       sequential.CopyOnWrite()->annotations.erase("num_stages");
-      return StmtExprMutator::VisitStmt_(sequential.get());
+      auto body_mut =
+          StmtExprMutator::Mutate_(sequential.get(), InplaceMode::kDisallow);
+      return std::move(body_mut).ValueOrUnchanged(sequential);
     }
 
-    // Making stages and orders
+    // Stage 1: create pipeline stages and assign order.
     int order_idx = 0;
-    // Stage 1. Create pipeline stages and assign order
     for (auto &pinfo : pipeline_stage_infos) {
-      // Skip elements that must be in first stage:
-      // 1. Copy stages (with active last_use_stmt_index) - these need special
-      // handling
-      //    because they have consumers that depend on their data
-      // 2. All Producer stages for copy stages.
       if (pinfo.IsFirstStage() && pinfo.IsLastUseStmtIndexValid()) {
         continue;
       }
-
-      // Main logic stage assignment:
-      // - Increment order index
-      // - Assign to new stage (current num_stages)
       pinfo.order = order_idx++;
       pinfo.stage = num_stages;
 
-      // Schedule copy stages that have this stage as their last consumer
-      // This ensures copy operations are placed right before their final
-      // consumer for optimal pipeline efficiency
       for (auto &pinfo_1 : pipeline_stage_infos) {
-        if ((pinfo_1.IsFirstStage() &&
-             pinfo_1.last_use_stmt_index == pinfo.original_stmt_index)) {
+        if (pinfo_1.IsFirstStage() &&
+            pinfo_1.last_use_stmt_index == pinfo.original_stmt_index) {
           pinfo_1.order = order_idx++;
-          pinfo_1.stage = 0; // Copy stages are typically assigned to stage 0
+          pinfo_1.stage = 0;
         }
       }
     }
 
-    ICHECK(size_t(order_idx) == pipeline_stage_infos.size())
+    ICHECK(static_cast<size_t>(order_idx) == pipeline_stage_infos.size())
         << "The number of stages should be equal to the number of pipeline "
-           "stages. "
-        << "Got " << order_idx << " stages and " << pipeline_stage_infos.size()
+           "stages. Got "
+        << order_idx << " stages and " << pipeline_stage_infos.size()
         << " pipeline stages.";
 
-    // Step 2. if all the copy is at the end of the order, we can move these
-    // copy to the beginning of the order and shrink the stage offset by 1.
+    // Step 2: if all copies are at the end, rotate them to the start and
+    // decrement non-copy stage indices.
     int copy_stage_at_end = [&]() {
       int copy_stage_cnt = 0;
-      int copy_order_min = pipeline_stage_infos.size();
+      int copy_order_min = static_cast<int>(pipeline_stage_infos.size());
       int non_copy_order_max = 0;
-      for (auto &pinfo : pipeline_stage_infos) {
+      for (const auto &pinfo : pipeline_stage_infos) {
         if (pinfo.IsFirstStage()) {
           copy_stage_cnt++;
           copy_order_min = std::min(copy_order_min, pinfo.order);
@@ -1248,107 +1226,91 @@ private:
           non_copy_order_max = std::max(non_copy_order_max, pinfo.order);
         }
       }
-      if (copy_order_min > non_copy_order_max)
+      if (copy_order_min > non_copy_order_max) {
         return copy_stage_cnt;
+      }
       return -1;
     }();
     if (copy_stage_at_end > 0 && num_stages >= 2) {
-      for (auto &pinfo : pipeline_stage_infos) { // move copy to the beginning
-        pinfo.order =
-            (pinfo.order + copy_stage_at_end) % pipeline_stage_infos.size();
-        if (!pinfo.IsCopyStage() && !pinfo.IsProducerForCopy())
+      for (auto &pinfo : pipeline_stage_infos) {
+        pinfo.order = (pinfo.order + copy_stage_at_end) %
+                      static_cast<int>(pipeline_stage_infos.size());
+        if (!pinfo.IsCopyStage() && !pinfo.IsProducerForCopy()) {
           pinfo.stage--;
+        }
       }
     }
 
-    ValidateScalarDependencies(pipeline_stage_infos);
+    stage_analyzer.ValidateScalarDependencies(pipeline_stage_infos);
 
-    // Finally, make the pipeline annotation
     Map<String, Any> annotations;
     for (const auto &[key, value] : loop->annotations) {
       if (key != "num_stages") {
         annotations.Set(key, value);
       }
     }
-    // Preserve the original TileLang pipelining depth for downstream scheduling
-    // (e.g. generated async-copy wait placement). We intentionally do NOT
-    // keep the legacy key "num_stages" here because multiple downstream passes
-    // (e.g. internal buffer versioning / warp specialization) treat it as an
-    // active pipeline marker and do not support nested pipelines.
-    annotations.Set("tl_pipelined_num_stages", Integer(num_stages));
+    annotations.Set("tl_pipelined_num_stages", IntImm::Int32(num_stages));
 
-    std::vector<Integer> orders, stages;
+    Array<IntImm> orders, stages;
     orders.reserve(pipeline_stage_infos.size());
     stages.reserve(pipeline_stage_infos.size());
-    for (auto &pinfo : pipeline_stage_infos) {
-      orders.push_back(pinfo.order);
-      stages.push_back(pinfo.stage);
+    for (const auto &pinfo : pipeline_stage_infos) {
+      orders.push_back(IntImm::Int32(pinfo.order));
+      stages.push_back(IntImm::Int32(pinfo.stage));
     }
 
-    annotations.Set(s_tir::attr::software_pipeline_stage,
-                    Array<Integer>(stages));
-    annotations.Set(s_tir::attr::software_pipeline_order,
-                    Array<Integer>(orders));
+    annotations.Set(kSoftwarePipelineStage, std::move(stages));
+    annotations.Set(kSoftwarePipelineOrder, std::move(orders));
     if (std::any_of(analysis.replayable_bind_mask.begin(),
                     analysis.replayable_bind_mask.end(),
-                    [](const Integer &value) { return !is_zero(value); })) {
+                    [](const IntImm &v) { return IntImmVal(v) != 0; })) {
       annotations.Set(kPipelineReplayableScalarBinds,
                       analysis.replayable_bind_mask);
     }
 
-    // Propagate per-statement TMA eligibility so InjectSoftwarePipeline can
-    // rewrite TMA copies to use pipeline-level barrier management.
     {
-      std::vector<Integer> tma_copies;
+      Array<IntImm> tma_copies;
       tma_copies.reserve(pipeline_stage_infos.size());
       bool has_tma_copy = false;
-      for (auto &pinfo : pipeline_stage_infos) {
-        bool IsTmaCopy = pinfo.IsTmaCopy();
-        has_tma_copy = has_tma_copy || IsTmaCopy;
-        tma_copies.push_back(Integer(IsTmaCopy ? 1 : 0));
+      for (const auto &pinfo : pipeline_stage_infos) {
+        bool is_tma = pinfo.IsTmaCopy();
+        has_tma_copy = has_tma_copy || is_tma;
+        tma_copies.push_back(IntImm::Int32(is_tma ? 1 : 0));
       }
       if (has_tma_copy) {
-        annotations.Set(kPipelineTmaCopies, Array<Integer>(tma_copies));
+        annotations.Set(kPipelineTmaCopies, std::move(tma_copies));
       }
     }
 
-    EmitImplicitAsyncAnnotations(pipeline_stage_infos, &annotations);
+    stage_analyzer.EmitImplicitAsyncAnnotations(pipeline_stage_infos,
+                                                &annotations);
 
-    // Reconstruct the loop body with the flattened SeqStmt so that
-    // InjectSoftwarePipeline sees the correct number of pipeline stages.
-    Stmt new_body = MakePipelineBody(flat_stmts);
-
-    return For(loop->loop_var, loop->min, loop->extent, loop->kind, new_body,
-               loop->thread_binding, annotations, loop->step, loop->span);
+    SeqStmt new_body = SeqStmt(MakePipelineBody(flat_stmts));
+    return For(loop->var, loop->begin, loop->end, loop->step, loop->kind,
+               std::move(new_body), std::move(annotations), loop->loc);
   }
 
-  Stmt VisitStmt_(const SBlockNode *op) final {
-    for (const auto &buffer : op->alloc_buffers) {
-      buffer_data_to_buffer_.Set(buffer->data, buffer);
-    }
-    SBlock block = Downcast<SBlock>(StmtExprMutator::VisitStmt_(op));
-    for (const auto &buffer : op->alloc_buffers) {
-      buffer_data_to_buffer_.erase(buffer->data);
-    }
-    return block;
-  }
-
-  Map<Var, Buffer> buffer_data_to_buffer_;
+  Map<Var, TensorVar> buffer_data_to_buffer_;
   Target target_;
-  bool use_async_copy_{};
-  Map<Var, arith::IntSet> thread_domains_;
+  bool use_async_copy_{true};
+  Map<Var, sym::IntSet> thread_domains_;
 };
+
+}  // namespace
 
 tvm::transform::Pass PipelinePlanning() {
   using namespace tirx::transform;
-  auto pass_func = [=](PrimFunc f, const IRModule &m, PassContext ctx) {
+  auto pass_func = [=](tirx::Function f, const IRModule &m, PassContext ctx) {
+    (void)m;
     bool use_async_copy =
-        ctx->GetConfig<Bool>("tirx.use_async_copy", Bool(true)).value();
-    PrimFuncNode *fptr = f.CopyOnWrite();
-    fptr->body = PipelinePlanner::Substitute(f, use_async_copy);
+        ctx->GetConfig<bool>("tirx.use_async_copy").value_or(true);
+    SeqStmt new_body = PipelinePlanner::Substitute(f, use_async_copy);
+    if (!new_body.same_as(f->body)) {
+      f.CopyOnWrite()->body = std::move(new_body);
+    }
     return f;
   };
-  return CreatePrimFuncPass(pass_func, 0, "tl.PipelinePlanning", {});
+  return CreateFunctionPass(pass_func, 0, "tl.PipelinePlanning");
 }
 
 TVM_FFI_STATIC_INIT_BLOCK() {
@@ -1356,5 +1318,5 @@ TVM_FFI_STATIC_INIT_BLOCK() {
   refl::GlobalDef().def("tl.transform.PipelinePlanning", PipelinePlanning);
 }
 
-} // namespace tl
-} // namespace tvm
+}  // namespace tl
+}  // namespace tvm

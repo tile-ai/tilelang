@@ -5,18 +5,19 @@ import tilelang.language as T
 import tilelang.testing
 from tilelang.transform import PassConfigKey
 
-from tvm import te, tirx
+from tvm_tirx import ir, prim, tirx
+from tvm_tirx.tirx.layout import Axis, Iter, TileLayout
 import pytest
 
 
 def bind_then(var, value, body):
-    return tvm.tirx.SeqStmt([tvm.tirx.Bind(var, value), body])
+    return ir.SeqStmt([ir.Bind(var, value), body])
 
 
 def buffer_pair(shape=(16,)):
     return (
-        tvm.tirx.decl_buffer(shape, "float32", name="A"),
-        tvm.tirx.decl_buffer(shape, "float32", name="C"),
+        tirx.Var("A", tirx.TensorType(shape, "float32")),
+        tirx.Var("C", tirx.TensorType(shape, "float32")),
     )
 
 
@@ -40,44 +41,48 @@ def simplify_and_compare(before, expected, config=None):
 
 def test_stmt_simplify():
     A, C = buffer_pair()
-    n = te.size_var("n")
-    i = tvm.tirx.Var("i", "int32")
+    n = tirx.Var("n", "int32")
+    i = tirx.Var("i", "int32")
 
-    store = tvm.tirx.BufferStore(A, tvm.tirx.BufferLoad(C, [i]), [i])
-    loop = tvm.tirx.For(i, 0, n, tvm.tirx.ForKind.SERIAL, tvm.tirx.IfThenElse(i < 12, store, None))
-    mod = tvm.IRModule.from_expr(tvm.tirx.PrimFunc([A, C], bind_then(n, 10, loop)))
+    store = ir.TensorStore(A, [i], ir.TensorLoad(C, [i]))
+    loop = ir.For(i, 0, n, 1, ir.ForKind.DEFAULT, ir.SeqStmt([ir.If(i < 12, ir.SeqStmt([store]), None)]))
+    mod = tvm.IRModule.from_expr(tirx.Function([A, C], bind_then(n, 10, loop)))
     body = tl.transform.Simplify()(mod)["main"].body
-    assert isinstance(body.body, tvm.tirx.BufferStore)
+    loop_after = next(s for s in body.seq if isinstance(s, ir.For))
+    assert isinstance(loop_after.body.seq[0], ir.TensorStore)
 
 
 def test_thread_extent_simplify():
     A, C = buffer_pair()
-    n = te.size_var("n")
-    tx = te.thread_axis("threadIdx.x")
-    ty = te.thread_axis("threadIdx.y")
+    n = tirx.Var("n", "int32")
+    tx_outer = tirx.Var("tx_outer", "int32")
+    tx = tirx.Var("tx", "int32")
+    ty = tirx.Var("ty", "int32")
+    launch_op = ir.Op.get("tirx.launch_thread")
 
-    store = tvm.tirx.BufferStore(A, tvm.tirx.BufferLoad(C, [tx.var + ty.var]), [tx.var])
-    stmt = tvm.tirx.IfThenElse(tx.var + ty.var < 12, store, None)
-    stmt = tvm.tirx.AttrStmt(ty, "thread_extent", 1, stmt)
-    stmt = tvm.tirx.AttrStmt(tx, "thread_extent", n, stmt)
-    stmt = tvm.tirx.AttrStmt(tx, "thread_extent", n, stmt)
-    mod = tvm.IRModule.from_expr(tvm.tirx.PrimFunc([A, C], bind_then(n, 10, stmt)))
+    store = ir.TensorStore(A, [tx], ir.TensorLoad(C, [tx + ty]))
+    stmt = ir.SeqStmt([ir.If(tx + ty < 12, ir.SeqStmt([store]), None)])
+    stmt = ir.SeqStmt([ir.RegionStmt(launch_op, [ir.StringImm("threadIdx.y"), 1], [ty], None, stmt)])
+    stmt = ir.SeqStmt([ir.RegionStmt(launch_op, [ir.StringImm("threadIdx.x"), n], [tx], None, stmt)])
+    stmt = ir.SeqStmt([ir.RegionStmt(launch_op, [ir.StringImm("threadIdx.x"), n], [tx_outer], None, stmt)])
+    mod = tvm.IRModule.from_expr(tirx.Function([A, C], bind_then(n, 10, stmt)))
     body = tl.transform.Simplify()(mod)["main"].body
-    assert isinstance(body.body.body.body, tvm.tirx.BufferStore)
+    outer = next(s for s in body.seq if isinstance(s, ir.RegionStmt))
+    assert isinstance(outer.body.seq[0].body.seq[0].body.seq[0], ir.TensorStore)
 
 
 def test_dynamic_reduction_tail_guard():
-    batch = tvm.tirx.Var("batch", "int32")
-    i = tvm.tirx.Var("i", "int32")
-    tx = te.thread_axis("threadIdx.x")
-    source = tvm.tirx.decl_buffer((batch, 192), "float32", name="A")
-    output = tvm.tirx.decl_buffer((128,), "float32", name="C")
-    offset = i * 128 + tx.var
-    store = tvm.tirx.BufferStore(output, tvm.tirx.BufferLoad(source, [offset // 192, offset % 192]), [tx.var])
-    guard = tvm.tirx.IfThenElse(offset < batch * 192, store, None)
-    loop = tvm.tirx.For(i, 0, (batch * 192 - 1) // 128 + 1, tvm.tirx.ForKind.SERIAL, guard)
-    body = tvm.tirx.AttrStmt(tx, "thread_extent", 128, loop)
-    mod = tvm.IRModule.from_expr(tvm.tirx.PrimFunc([source, output], body))
+    batch = tirx.Var("batch", "int32")
+    i = tirx.Var("i", "int32")
+    tx = tirx.Var("tx", "int32")
+    source = tirx.Var("A", tirx.TensorType((batch, 192), "float32"))
+    output = tirx.Var("C", tirx.TensorType((128,), "float32"))
+    offset = i * 128 + tx
+    store = ir.TensorStore(output, [tx], ir.TensorLoad(source, [offset // 192, offset % 192]))
+    guard = ir.If(offset < batch * 192, ir.SeqStmt([store]), None)
+    loop = ir.For(i, 0, (batch * 192 - 1) // 128 + 1, 1, ir.ForKind.DEFAULT, ir.SeqStmt([guard]))
+    body = ir.SeqStmt([ir.RegionStmt(ir.Op.get("tirx.launch_thread"), [ir.StringImm("threadIdx.x"), 128], [tx], None, ir.SeqStmt([loop]))])
+    mod = tvm.IRModule.from_expr(tirx.Function([source, output, batch], body))
 
     # For batch=1, i=1 and tx=64, the offset is 192 and the guard is false.
     # Incorrect modular bounds used to prove it true without a batch > 0 assume.
@@ -86,90 +91,115 @@ def test_dynamic_reduction_tail_guard():
 
 def test_context_singleton_floordiv_index():
     A, C = buffer_pair((128,))
-    tx = te.thread_axis("threadIdx.x")
-    i = tvm.tirx.Var("i", "int32")
-    vec = tvm.tirx.Var("vec", "int32")
+    tx = tirx.Var("tx", "int32")
+    i = tirx.Var("i", "int32")
+    vec = tirx.Var("vec", "int32")
 
-    before_index = tx.var // 128 * 64 + i * 4 + vec - 64
+    before_index = tx // 128 * 64 + i * 4 + vec - 64
     expected_index = i * 4 + vec
-    before_accum_index = (tx.var - 128) // 128 * 64 + i
+    before_accum_index = (tx - 128) // 128 * 64 + i
     expected_accum_index = i
-    before_store = tvm.tirx.BufferStore(A, tvm.tirx.const(0, "float32"), [before_index])
-    expected_store = tvm.tirx.BufferStore(A, tvm.tirx.const(0, "float32"), [expected_index])
-    before_accum_store = tvm.tirx.BufferStore(C, tvm.tirx.const(0, "float32"), [before_accum_index])
-    expected_accum_store = tvm.tirx.BufferStore(C, tvm.tirx.const(0, "float32"), [expected_accum_index])
+    before_store = ir.TensorStore(A, [before_index], ir.const(0, "float32"))
+    expected_store = ir.TensorStore(A, [expected_index], ir.const(0, "float32"))
+    before_accum_store = ir.TensorStore(C, [before_accum_index], ir.const(0, "float32"))
+    expected_accum_store = ir.TensorStore(C, [expected_accum_index], ir.const(0, "float32"))
 
-    before_body = tvm.tirx.For(
+    before_body = ir.For(
         i,
         0,
         32,
-        tvm.tirx.ForKind.SERIAL,
-        tvm.tirx.For(
-            vec,
-            0,
-            4,
-            tvm.tirx.ForKind.SERIAL,
-            tvm.tirx.SeqStmt([before_store, before_accum_store]),
+        1,
+        ir.ForKind.DEFAULT,
+        ir.SeqStmt(
+            [
+                ir.For(
+                    vec,
+                    0,
+                    4,
+                    1,
+                    ir.ForKind.DEFAULT,
+                    ir.SeqStmt([before_store, before_accum_store]),
+                )
+            ]
         ),
     )
-    expected_body = tvm.tirx.For(
+    expected_body = ir.For(
         i,
         0,
         32,
-        tvm.tirx.ForKind.SERIAL,
-        tvm.tirx.For(
-            vec,
-            0,
-            4,
-            tvm.tirx.ForKind.SERIAL,
-            tvm.tirx.SeqStmt([expected_store, expected_accum_store]),
+        1,
+        ir.ForKind.DEFAULT,
+        ir.SeqStmt(
+            [
+                ir.For(
+                    vec,
+                    0,
+                    4,
+                    1,
+                    ir.ForKind.DEFAULT,
+                    ir.SeqStmt([expected_store, expected_accum_store]),
+                )
+            ]
         ),
     )
-    before_stmt = tvm.tirx.AttrStmt(
-        tx,
-        "thread_extent",
-        256,
-        tvm.tirx.IfThenElse(tx.var < 128, tvm.tirx.Evaluate(0), before_body),
+    launch_op = ir.Op.get("tirx.launch_thread")
+    before_stmt = ir.SeqStmt(
+        [
+            ir.RegionStmt(
+                launch_op,
+                [ir.StringImm("threadIdx.x"), 256],
+                [tx],
+                None,
+                ir.SeqStmt([ir.If(tx < 128, ir.SeqStmt([ir.Evaluate(0)]), ir.SeqStmt([before_body]))]),
+            )
+        ]
     )
-    expected_stmt = tvm.tirx.AttrStmt(
-        tx,
-        "thread_extent",
-        256,
-        tvm.tirx.IfThenElse(tx.var < 128, tvm.tirx.Evaluate(0), expected_body),
+    expected_stmt = ir.SeqStmt(
+        [
+            ir.RegionStmt(
+                launch_op,
+                [ir.StringImm("threadIdx.x"), 256],
+                [tx],
+                None,
+                ir.SeqStmt([ir.If(tx < 128, ir.SeqStmt([ir.Evaluate(0)]), ir.SeqStmt([expected_body]))]),
+            )
+        ]
     )
 
-    mod_before = tvm.IRModule.from_expr(tvm.tirx.PrimFunc([A, C], before_stmt))
-    mod_expected = tvm.IRModule.from_expr(tvm.tirx.PrimFunc([A, C], expected_stmt))
+    mod_before = tvm.IRModule.from_expr(tirx.Function([A, C], before_stmt))
+    mod_expected = tvm.IRModule.from_expr(tirx.Function([A, C], expected_stmt))
     simplify_and_compare(mod_before, mod_expected)
 
 
 def test_if_likely():
     A, C = buffer_pair((1024,))
-    n = te.size_var("n")
-    tx = te.thread_axis("threadIdx.x")
-    ty = te.thread_axis("threadIdx.y")
+    n = tirx.Var("n", "int32")
+    tx = tirx.Var("tx", "int32")
+    ty = tirx.Var("ty", "int32")
+    launch_op = ir.Op.get("tirx.launch_thread")
 
-    idx = tx.var * 32 + ty.var
-    store = tvm.tirx.BufferStore(A, tvm.tirx.BufferLoad(C, [idx]), [tx.var])
-    cond = tvm.tirx.likely(idx < n)
-    stmt = tvm.tirx.IfThenElse(cond, tvm.tirx.IfThenElse(cond, store, None), None)
-    stmt = tvm.tirx.AttrStmt(ty, "thread_extent", 32, stmt)
-    stmt = tvm.tirx.AttrStmt(tx, "thread_extent", 32, stmt)
-    mod = tvm.IRModule.from_expr(tvm.tirx.PrimFunc([A, C, n], stmt))
+    idx = tx * 32 + ty
+    store = ir.TensorStore(A, [tx], ir.TensorLoad(C, [idx]))
+    cond = tirx.likely(idx < n)
+    stmt = ir.SeqStmt([ir.If(cond, ir.SeqStmt([ir.If(cond, ir.SeqStmt([store]), None)]), None)])
+    stmt = ir.SeqStmt([ir.RegionStmt(launch_op, [ir.StringImm("threadIdx.y"), 32], [ty], None, stmt)])
+    stmt = ir.SeqStmt([ir.RegionStmt(launch_op, [ir.StringImm("threadIdx.x"), 32], [tx], None, stmt)])
+    mod = tvm.IRModule.from_expr(tirx.Function([A, C, n], stmt))
     body = tl.transform.Simplify()(mod)["main"].body
-    assert isinstance(body.body.body, tvm.tirx.IfThenElse)
-    assert not isinstance(body.body.body.then_case, tvm.tirx.IfThenElse)
+    inner_if = body.seq[0].body.seq[0].body.seq[0]
+    assert isinstance(inner_if, ir.If)
+    assert not isinstance(inner_if.then_case.seq[0], ir.If)
 
 
 def test_load_store_noop():
     """Store of a value that was just read from the same location is a no-op."""
 
     @T.prim_func
-    def before(A: T.Buffer((1,), "float32")):
+    def before(A: T.Tensor((1,), "float32")):
         A[0] = A[0]
 
     @T.prim_func
-    def expected(A: T.Buffer((1,), "float32")):
+    def expected(A: T.Tensor((1,), "float32")):
         T.evaluate(0)
 
     mod_before = tvm.IRModule({"main": before})
@@ -181,11 +211,12 @@ def test_load_store_noop_after_simplify():
     """As test_load_store_noop, but requiring simplification to identify."""
 
     @T.prim_func
-    def before(A: T.Buffer((1,), "float32")):
-        A[0] = A[0] + (5.0 - 5.0)
+    def before(A: T.Tensor((1,), "float32")):
+        # x * 1.0 is an identity for every x; x + 0.0 is not (-0.0 + 0.0 == +0.0).
+        A[0] = A[0] * (5.0 - 4.0)
 
     @T.prim_func
-    def expected(A: T.Buffer((1,), "float32")):
+    def expected(A: T.Tensor((1,), "float32")):
         T.evaluate(0)
 
     mod_before = tvm.IRModule({"main": before})
@@ -197,14 +228,14 @@ def test_nested_condition():
     """Nested IfThenElse with the same condition can be simplified."""
 
     @T.prim_func
-    def before(A: T.Buffer((16,), "float32")):
+    def before(A: T.Tensor((16,), "float32")):
         for i in T.serial(16):
             if i == 5:
                 if i == 5:
                     A[i] = 0.0
 
     @T.prim_func
-    def expected(A: T.Buffer((16,), "float32")):
+    def expected(A: T.Tensor((16,), "float32")):
         for i in T.serial(16):
             if i == 5:
                 A[i] = 0.0
@@ -218,14 +249,14 @@ def test_nested_provable_condition():
     """Simplify inner conditional using constraint from outer."""
 
     @T.prim_func
-    def before(A: T.Buffer((16,), "float32")):
+    def before(A: T.Tensor((16,), "float32")):
         for i in T.serial(16):
             if i == 5:
                 if i < 7:
                     A[i] = 0.0
 
     @T.prim_func
-    def expected(A: T.Buffer((16,), "float32")):
+    def expected(A: T.Tensor((16,), "float32")):
         for i in T.serial(16):
             if i == 5:
                 A[i] = 0.0
@@ -239,14 +270,14 @@ def test_nested_var_condition():
     """Simplify inner conditional using constraint from outer."""
 
     @T.prim_func
-    def before(A: T.Buffer((16,), "float32"), n: T.int32):
+    def before(A: T.Tensor((16,), "float32"), n: T.int32):
         for i in T.serial(16):
             if i == n:
                 if i == n:
                     A[i] = 0.0
 
     @T.prim_func
-    def expected(A: T.Buffer((16,), "float32"), n: T.int32):
+    def expected(A: T.Tensor((16,), "float32"), n: T.int32):
         for i in T.serial(16):
             if i == n:
                 A[i] = 0.0
@@ -260,7 +291,7 @@ def test_altered_buffer_contents():
     """No simplification of data-dependent conditionals."""
 
     @T.prim_func
-    def before(A: T.Buffer((1,), "int32"), n: T.int32):
+    def before(A: T.Tensor((1,), "int32"), n: T.int32):
         if A[0] == n:
             A[0] = A[0] + 1
             if A[0] == n:
@@ -275,7 +306,7 @@ def test_negation_of_condition():
     """Use negation of outer condition to simplify inner."""
 
     @T.prim_func
-    def before(A: T.Buffer((16,), "int32")):
+    def before(A: T.Tensor((16,), "int32")):
         for i in T.serial(16):
             if i == 5:
                 if i != 5:
@@ -284,7 +315,7 @@ def test_negation_of_condition():
                     A[i] = 1
 
     @T.prim_func
-    def expected(A: T.Buffer((16,), "int32")):
+    def expected(A: T.Tensor((16,), "int32")):
         for i in T.serial(16):
             if i == 5:
                 A[i] = 1
@@ -298,7 +329,7 @@ def test_negation_of_not_equal():
     """Test negation with != outer condition."""
 
     @T.prim_func
-    def before(A: T.Buffer((16,), "int32")):
+    def before(A: T.Tensor((16,), "int32")):
         for i in T.serial(16):
             if i != 5:
                 if i == 5:
@@ -307,7 +338,7 @@ def test_negation_of_not_equal():
                     A[i] = 1
 
     @T.prim_func
-    def expected(A: T.Buffer((16,), "int32")):
+    def expected(A: T.Tensor((16,), "int32")):
         for i in T.serial(16):
             if i != 5:
                 A[i] = 1
@@ -321,7 +352,7 @@ def test_negation_of_var_condition():
     """Test negation with dynamic condition."""
 
     @T.prim_func
-    def before(A: T.Buffer((16,), "int32"), n: T.int32):
+    def before(A: T.Tensor((16,), "int32"), n: T.int32):
         for i in T.serial(16):
             if i == n:
                 if i != n:
@@ -330,7 +361,7 @@ def test_negation_of_var_condition():
                     A[i] = 1
 
     @T.prim_func
-    def expected(A: T.Buffer((16,), "int32"), n: T.int32):
+    def expected(A: T.Tensor((16,), "int32"), n: T.int32):
         for i in T.serial(16):
             if i == n:
                 A[i] = 1
@@ -344,14 +375,14 @@ def test_literal_constraint_split_boolean_and():
     """Split a boolean AND into independent constraints."""
 
     @T.prim_func
-    def before(A: T.Buffer((16, 16), "int32"), n: T.int32):
+    def before(A: T.Tensor((16, 16), "int32"), n: T.int32):
         for i, j in T.grid(16, 16):
             if i == n and j == n:
                 if i == n:
                     A[i, j] = 0
 
     @T.prim_func
-    def expected(A: T.Buffer((16, 16), "int32"), n: T.int32):
+    def expected(A: T.Tensor((16, 16), "int32"), n: T.int32):
         for i, j in T.grid(16, 16):
             if i == n and j == n:
                 A[i, j] = 0
@@ -365,7 +396,7 @@ def test_literal_constraint_split_boolean_or():
     """Split a boolean OR into independent constraints."""
 
     @T.prim_func
-    def before(A: T.Buffer((16, 16), "int32"), n: T.int32):
+    def before(A: T.Tensor((16, 16), "int32"), n: T.int32):
         for i, j in T.grid(16, 16):
             if i == n or j == n:
                 A[i, j] = 0
@@ -376,7 +407,7 @@ def test_literal_constraint_split_boolean_or():
                     A[i, j] = 2
 
     @T.prim_func
-    def expected(A: T.Buffer((16, 16), "int32"), n: T.int32):
+    def expected(A: T.Tensor((16, 16), "int32"), n: T.int32):
         for i, j in T.grid(16, 16):
             if i == n or j == n:
                 A[i, j] = 0
@@ -390,13 +421,13 @@ def test_literal_constraint_split_boolean_or():
 
 def test_if_then_else_expr():
     @T.prim_func
-    def before(A: T.Buffer(16, "float32")):
+    def before(A: T.Tensor(16, "float32")):
         for i in T.serial(16):
             if i < 12:
                 A[i] = T.if_then_else(i < 12, 1.0, 2.0, dtype="float32")
 
     @T.prim_func
-    def expected(A: T.Buffer(16, "float32")):
+    def expected(A: T.Tensor(16, "float32")):
         for i in T.serial(16):
             if i < 12:
                 A[i] = 1.0
@@ -410,11 +441,11 @@ def test_ceil_log2_int():
     """Simplify expressions resulting from topi.math.ceil_log2"""
 
     @T.prim_func
-    def before(A: T.Buffer(1, "int32")):
+    def before(A: T.Tensor(1, "int32")):
         A[0] = T.cast(T.ceil(T.log2(T.cast(14, "float64"), dtype="float64"), dtype="float64"), dtype="int32")
 
     @T.prim_func
-    def expected(A: T.Buffer(1, "int32")):
+    def expected(A: T.Tensor(1, "int32")):
         A[0] = 4
 
     mod_before = tvm.IRModule({"main": before})
@@ -426,13 +457,13 @@ def test_left_shift_lower_bound():
     """Integer bounds are propagated through left shift."""
 
     @T.prim_func
-    def before(A: T.Buffer(16, "float32")):
+    def before(A: T.Tensor(16, "float32")):
         for i in T.serial(16):
             if T.shift_left(1, i, dtype="int32") >= 1:
                 A[i] = 0.0
 
     @T.prim_func
-    def expected(A: T.Buffer(16, "float32")):
+    def expected(A: T.Tensor(16, "float32")):
         for i in T.serial(16):
             A[i] = 0.0
 
@@ -445,13 +476,13 @@ def test_left_shift_upper_bound():
     """Integer bounds are propagated through left shift."""
 
     @T.prim_func
-    def before(A: T.Buffer(16, "float32")):
+    def before(A: T.Tensor(16, "float32")):
         for i in T.serial(16):
             if T.shift_left(31, i, dtype="int32") <= 1015808:
                 A[i] = 0.0
 
     @T.prim_func
-    def expected(A: T.Buffer(16, "float32")):
+    def expected(A: T.Tensor(16, "float32")):
         for i in T.serial(16):
             A[i] = 0.0
 
@@ -464,12 +495,12 @@ def test_conditional_floor_mod():
     """A regression test for negative floormod denominator."""
 
     @T.prim_func
-    def before(A: T.Buffer(1, "bool"), i: T.int32):
+    def before(A: T.Tensor(1, "bool"), i: T.int32):
         if T.floormod(0 - i, 2) == 0:
             A[0] = T.floormod(i, 2) == 0
 
     @T.prim_func
-    def expected(A: T.Buffer(1, "bool"), i: T.int32):
+    def expected(A: T.Tensor(1, "bool"), i: T.int32):
         if T.floormod(i, -2) == 0:
             A[0] = True
 
@@ -482,11 +513,11 @@ def test_simplify_rhs_of_boolean_and_using_lhs():
     """Boolean expressions can introduce contexts."""
 
     @T.prim_func
-    def before(A: T.Buffer(1, "bool"), n: T.int32):
+    def before(A: T.Tensor(1, "bool"), n: T.int32):
         A[0] = n < 5 and n < 10
 
     @T.prim_func
-    def expected(A: T.Buffer(1, "bool"), n: T.int32):
+    def expected(A: T.Tensor(1, "bool"), n: T.int32):
         A[0] = n < 5
 
     mod_before = tvm.IRModule({"main": before})
@@ -498,11 +529,11 @@ def test_simplify_lhs_of_boolean_and_using_rhs():
     """Boolean expressions can introduce contexts for their arguments."""
 
     @T.prim_func
-    def before(A: T.Buffer(1, "bool"), n: T.int32):
+    def before(A: T.Tensor(1, "bool"), n: T.int32):
         A[0] = n < 10 and n < 5
 
     @T.prim_func
-    def expected(A: T.Buffer(1, "bool"), n: T.int32):
+    def expected(A: T.Tensor(1, "bool"), n: T.int32):
         A[0] = n < 5
 
     mod_before = tvm.IRModule({"main": before})
@@ -514,11 +545,11 @@ def test_simplify_rhs_of_boolean_or_using_lhs():
     """Boolean expressions can introduce contexts."""
 
     @T.prim_func
-    def before(A: T.Buffer(1, "bool"), n: T.int32):
+    def before(A: T.Tensor(1, "bool"), n: T.int32):
         A[0] = n < 10 or n < 5
 
     @T.prim_func
-    def expected(A: T.Buffer(1, "bool"), n: T.int32):
+    def expected(A: T.Tensor(1, "bool"), n: T.int32):
         A[0] = n < 10
 
     mod_before = tvm.IRModule({"main": before})
@@ -530,11 +561,11 @@ def test_simplify_lhs_of_boolean_or_using_rhs():
     """Boolean expressions can introduce contexts for their arguments."""
 
     @T.prim_func
-    def before(A: T.Buffer(1, "bool"), n: T.int32):
+    def before(A: T.Tensor(1, "bool"), n: T.int32):
         A[0] = n < 5 or n < 10
 
     @T.prim_func
-    def expected(A: T.Buffer(1, "bool"), n: T.int32):
+    def expected(A: T.Tensor(1, "bool"), n: T.int32):
         A[0] = n < 10
 
     mod_before = tvm.IRModule({"main": before})
@@ -546,13 +577,13 @@ def test_simplify_conditional_using_buffer_value():
     """Simplify a conditional using the known value in the buffer."""
 
     @T.prim_func
-    def before(A: T.Buffer(1, "int32")):
+    def before(A: T.Tensor(1, "int32")):
         A[0] = 0
         if A[0] == 0:
             A[0] = 42
 
     @T.prim_func
-    def expected(A: T.Buffer(1, "int32")):
+    def expected(A: T.Tensor(1, "int32")):
         A[0] = 0
         A[0] = 42
 
@@ -565,12 +596,12 @@ def test_simplify_non_conditional():
     """Propagate a known value to later expressions."""
 
     @T.prim_func
-    def before(A: T.Buffer(1, "int32")):
+    def before(A: T.Tensor(1, "int32")):
         A[0] = 0
         A[0] = A[0] + 1
 
     @T.prim_func
-    def expected(A: T.Buffer(1, "int32")):
+    def expected(A: T.Tensor(1, "int32")):
         A[0] = 0
         A[0] = 1
 
@@ -583,7 +614,7 @@ def test_suppress_simplify_non_conditional():
     """Propagate a known value to later expressions - disabled."""
 
     @T.prim_func
-    def before(A: T.Buffer(1, "int32")):
+    def before(A: T.Tensor(1, "int32")):
         A[0] = 0
         A[0] = A[0] + 1
 
@@ -595,12 +626,12 @@ def test_simplify_buffer_store():
     """Simplification using prior known."""
 
     @T.prim_func
-    def before(A: T.Buffer(1, "int32")):
+    def before(A: T.Tensor(1, "int32")):
         A[0] = 5
         A[0] = A[0] + 7
 
     @T.prim_func
-    def expected(A: T.Buffer(1, "int32")):
+    def expected(A: T.Tensor(1, "int32")):
         A[0] = 5
         A[0] = 12
 
@@ -613,11 +644,11 @@ def test_rewrite_as_and_of_ors():
     """If enabled, rewrite boolean expressions into AND of OR."""
 
     @T.prim_func
-    def before(A: T.Buffer(3, "bool")):
+    def before(A: T.Tensor(3, "bool")):
         T.evaluate(A[0] or (A[1] and A[2]))
 
     @T.prim_func
-    def expected(A: T.Buffer(3, "bool")):
+    def expected(A: T.Tensor(3, "bool")):
         T.evaluate((A[0] or A[1]) and (A[0] or A[2]))
 
     mod_before = tvm.IRModule({"main": before})
@@ -629,7 +660,7 @@ def test_suppress_rewrite_as_and_of_ors():
     """Only rewrite into AND of OR when allowed."""
 
     @T.prim_func
-    def before(A: T.Buffer(3, "bool")):
+    def before(A: T.Tensor(3, "bool")):
         T.evaluate(A[0] or (A[1] and A[2]))
 
     mod_before = tvm.IRModule({"main": before})
@@ -637,16 +668,14 @@ def test_suppress_rewrite_as_and_of_ors():
 
 
 def test_buffer_shape_constraint():
+    n = T.dynamic("n", "int64")
+
     @T.prim_func
-    def before(a: T.handle):
-        n = T.int64()
-        A = T.match_buffer(a, (n * 32,), "float32")
+    def before(A: T.Tensor((n * 32,), "float32")):
         A[T.min(T.int64(0), n)] = T.float32(0)
 
     @T.prim_func
-    def expected(a: T.handle):
-        n = T.int64()
-        A = T.match_buffer(a, (n * 32,), "float32")
+    def expected(A: T.Tensor((n * 32,), "float32")):
         A[T.int64(0)] = T.float32(0)
 
     mod_before = tvm.IRModule({"main": before})
@@ -658,13 +687,13 @@ def test_tilelang_enable_simplify_let_inline_true():
     """Test that let statements are inlined when tilelang_enable_simplify_let_inline=True (default)."""
 
     @T.prim_func
-    def before(A: T.Buffer((16,), "int32")):
+    def before(A: T.Tensor((16,), "int32")):
         for i in T.serial(16):
             x = i + 1
             A[i] = x
 
     @T.prim_func
-    def expected(A: T.Buffer((16,), "int32")):
+    def expected(A: T.Tensor((16,), "int32")):
         for i in T.serial(16):
             A[i] = i + 1
 
@@ -678,7 +707,7 @@ def test_tilelang_enable_simplify_let_inline_false():
     """Test that let statements are NOT inlined when tilelang_enable_simplify_let_inline=False."""
 
     @T.prim_func
-    def before(A: T.Buffer((16,), "int32")):
+    def before(A: T.Tensor((16,), "int32")):
         for i in T.serial(16):
             x = i + 1
             A[i] = x
@@ -764,7 +793,7 @@ def test_simplify_keeps_bind_read_before_write():
     """The stored value is the old A[0]; the read must stay before the write."""
 
     @T.prim_func
-    def before(A: T.Buffer((1,), "float32"), C: T.Buffer((1,), "float32")):
+    def before(A: T.Tensor((1,), "float32"), C: T.Tensor((1,), "float32")):
         value = A[0]
         A[0] = 2.0
         C[0] = value
@@ -776,11 +805,17 @@ def test_simplify_keeps_bind_read_before_write():
 @pytest.mark.parametrize(
     "make_value",
     [
-        pytest.param(lambda A: tirx.call_extern("float32", "update_state", A.data), id="extern_call"),
-        pytest.param(lambda A: T.atomic_add(A[0], 1.0, return_prev=True), id="atomic_add"),
-        pytest.param(lambda A: T.tvm_storage_sync("shared"), id="storage_sync"),
         pytest.param(
-            lambda A: tirx.BufferLoad(A, [0], predicate=tirx.call_extern("bool", "predicate_effect")),
+            lambda A: tirx.call_extern("update_state", ir.Call(ir.Op.get("tirx.tensor_data_ptr"), [A], ty=ir.PtrType(ir.PrimType("float32"))), ty="float32"),
+            id="extern_call",
+        ),
+        pytest.param(lambda A: T.atomic_add(A[0], 1.0, return_prev=True), id="atomic_add"),
+        pytest.param(
+            lambda A: ir.Call(ir.Op.get("tirx.gpu_storage_sync"), [ir.StringImm("shared")], ty=ir.PrimType("int32")),
+            id="storage_sync",
+        ),
+        pytest.param(
+            lambda A: ir.Call(ir.Op.get("tirx.masked_load"), [A, 0, tirx.call_extern("predicate_effect", ty="bool")], ty=ir.PrimType("float32")),
             id="buffer_load_predicate",
         ),
     ],
@@ -789,118 +824,125 @@ def test_simplify_keeps_bind_with_side_effects(make_value):
     """Delete the unused consumer, but keep the operation with side effects."""
     A, _ = buffer_pair()
     value = make_value(A)
-    result = tirx.Var("result", value.dtype)
-    effectful_bind = tirx.Bind(result, value)
-    unused_consumer = tirx.Bind(tirx.Var("unused", value.dtype), result + 1)
+    result = tirx.Var("result", value.ty)
+    effectful_bind = ir.Bind(result, value)
+    unused_consumer = ir.Bind(tirx.Var("unused", value.ty), result + 1)
 
-    before_body = tirx.SeqStmt([effectful_bind, unused_consumer])
-    mod_before = tvm.IRModule.from_expr(tirx.PrimFunc([A], before_body))
-    mod_expected = tvm.IRModule.from_expr(tirx.PrimFunc([A], effectful_bind))
+    before_body = ir.SeqStmt([effectful_bind, unused_consumer])
+    mod_before = tvm.IRModule.from_expr(tirx.Function([A], before_body))
+    mod_expected = tvm.IRModule.from_expr(tirx.Function([A], ir.SeqStmt([effectful_bind])))
     simplify_and_compare(mod_before, mod_expected)
 
 
 @pytest.mark.parametrize("annotation", ["volatile_scope", "tirx.volatile"])
 def test_simplify_keeps_bind_reading_volatile_buffer(annotation):
     """A read through an alias still observes the original buffer's volatility."""
-    A = tirx.decl_buffer((1,), "float32", scope="local")
-    alias = tirx.decl_buffer((1,), "float32", data=A.data, scope="local")
+    local_scope = tvm.runtime.MemoryScope("local")
+    a_ty = tirx.TensorType((1,), "float32", local_scope)
+    A = tirx.Var("A", a_ty)
+    alias = tirx.Var("alias", a_ty)
+    data_ptr = ir.Call(ir.Op.get("tirx.tensor_data_ptr"), [A], ty=ir.PtrType(ir.PrimType("float32"), local_scope))
+    alias_bind = ir.Bind(alias, ir.Call(ir.Op.get("tirx.decl_tensor"), [data_ptr], ty_args=[a_ty]))
     value = tirx.Var("value", "float32")
 
     def wrap_volatile(body):
         if annotation == "volatile_scope":
-            body = tirx.AttrStmt(A.data, "volatile_scope", 1, body)
+            wrapped = ir.SeqStmt([ir.Bind(A, ir.Call(ir.Op.get("tirx.alloc_tensor"), [], ty_args=[a_ty])), alias_bind, ir.RegionStmt(ir.Op.get("tl.volatile_scope"), [A], [], None, body)])
         else:
-            body = tirx.SeqStmt([tirx.AllocBuffer(A, annotations={"tirx.volatile": True}), body])
-        return tvm.IRModule.from_expr(tirx.PrimFunc([], body))
+            wrapped = ir.SeqStmt([ir.Bind(A, ir.Call(ir.Op.get("tirx.alloc_tensor"), [], ir.DictAttrs({"tirx.volatile": True}), ty_args=[a_ty])), alias_bind, body])
+        return tvm.IRModule.from_expr(tirx.Function([], wrapped))
 
-    volatile_read = tirx.Bind(value, alias[0])
-    unused_consumer = tirx.Bind(tirx.Var("unused", "float32"), value + 1.0)
-    mod_before = wrap_volatile(tirx.SeqStmt([volatile_read, unused_consumer]))
-    mod_expected = wrap_volatile(volatile_read)
+    volatile_read = ir.Bind(value, ir.TensorLoad(alias, [0]))
+    unused_consumer = ir.Bind(tirx.Var("unused", "float32"), value + 1.0)
+    mod_before = wrap_volatile(ir.SeqStmt([volatile_read, unused_consumer]))
+    mod_expected = wrap_volatile(ir.SeqStmt([volatile_read]))
     simplify_and_compare(mod_before, mod_expected)
 
 
 def test_simplify_keeps_binds_used_in_buffer_metadata():
     """Buffer shape, strides, offset and data pointer all count as variable uses."""
-    source = tirx.decl_buffer((3,), "int32")
+    source = tirx.Var("source", tirx.TensorType((3,), "int32"))
     size = tirx.Var("size", "int32")
     stride = tirx.Var("stride", "int32")
     offset = tirx.Var("offset", "int32")
-    data = tirx.Var("data", tvm.ir.PointerType(tvm.ir.PrimType("float32")))
-    view = tirx.decl_buffer((size,), "float32", data=data, strides=[stride], elem_offset=offset)
+    data = tirx.Var("data", ir.PtrType(ir.PrimType("float32")))
+    layout = TileLayout.from_iters([Iter(size, stride, Axis.m)], [], {Axis.m: offset})
+    view_ty = tirx.TensorType((size,), "float32", layout=layout)
+    view = tirx.Var("view", view_ty)
 
-    body = tirx.SeqStmt(
+    body = ir.SeqStmt(
         [
-            tirx.Bind(size, source[0]),
-            tirx.Bind(stride, source[1]),
-            tirx.Bind(offset, source[2]),
-            tirx.Bind(data, tirx.call_pure_extern("handle", "get_pointer")),
-            tirx.BufferStore(view, 1.0, [0]),
+            ir.Bind(size, ir.TensorLoad(source, [0])),
+            ir.Bind(stride, ir.TensorLoad(source, [1])),
+            ir.Bind(offset, ir.TensorLoad(source, [2])),
+            ir.Bind(data, tirx.call_pure_extern("get_pointer", ty=ir.PtrType(ir.PrimType("float32")))),
+            ir.Bind(view, ir.Call(ir.Op.get("tirx.decl_tensor"), [data], ty_args=[view_ty])),
+            ir.TensorStore(view, [0], 1.0),
         ]
     )
-    mod_before = tvm.IRModule.from_expr(tirx.PrimFunc([source], body))
+    mod_before = tvm.IRModule.from_expr(tirx.Function([source], body))
     simplify_and_compare(mod_before, mod_before)
 
 
 def test_simplify_keeps_bind_used_in_nested_annotation():
     """A variable referenced only through annotation maps/arrays is still live."""
-    source = tirx.decl_buffer((1,), "int32")
-    output = tirx.decl_buffer((2,), "float32")
+    source = tirx.Var("source", tirx.TensorType((1,), "int32"))
+    output = tirx.Var("output", tirx.TensorType((2,), "float32"))
     tag = tirx.Var("tag", "int32")
     i = tirx.Var("i", "int32")
-    loop = tirx.For(
+    loop = ir.For(
         i,
         0,
         2,
-        tirx.ForKind.SERIAL,
-        tirx.BufferStore(output, 1.0, [i]),
+        1,
+        ir.ForKind.DEFAULT,
+        ir.SeqStmt([ir.TensorStore(output, [i], 1.0)]),
         annotations={"test.metadata": {"nested": [tag]}},
     )
-    body = bind_then(tag, source[0], loop)
-    mod_before = tvm.IRModule.from_expr(tirx.PrimFunc([source, output], body))
+    body = bind_then(tag, ir.TensorLoad(source, [0]), loop)
+    mod_before = tvm.IRModule.from_expr(tirx.Function([source, output], body))
     simplify_and_compare(mod_before, mod_before)
 
 
 def test_simplify_inlines_constant_but_keeps_annotation_binding():
     """Inline ordinary uses, but keep the definition still used by an annotation."""
-    output = tirx.decl_buffer((2,), "int32")
+    output = tirx.Var("output", tirx.TensorType((2,), "int32"))
     tag = tirx.Var("tag", "int32")
     i = tirx.Var("i", "int32")
     annotations = {"test.metadata": {"nested": [tag]}}
 
     # tag = 4; for (..., annotation=[tag]): output[i] = tag + 1
-    before_loop = tirx.For(i, 0, 2, tirx.ForKind.SERIAL, tirx.BufferStore(output, tag + 1, [i]), annotations=annotations)
+    before_loop = ir.For(i, 0, 2, 1, ir.ForKind.DEFAULT, ir.SeqStmt([ir.TensorStore(output, [i], tag + 1)]), annotations=annotations)
     # The store simplifies to 5, while the annotation still requires tag = 4.
-    expected_loop = tirx.For(i, 0, 2, tirx.ForKind.SERIAL, tirx.BufferStore(output, 5, [i]), annotations=annotations)
-    mod_before = tvm.IRModule.from_expr(tirx.PrimFunc([output], bind_then(tag, 4, before_loop)))
-    mod_expected = tvm.IRModule.from_expr(tirx.PrimFunc([output], bind_then(tag, 4, expected_loop)))
+    expected_loop = ir.For(i, 0, 2, 1, ir.ForKind.DEFAULT, ir.SeqStmt([ir.TensorStore(output, [i], 5)]), annotations=annotations)
+    mod_before = tvm.IRModule.from_expr(tirx.Function([output], bind_then(tag, 4, before_loop)))
+    mod_expected = tvm.IRModule.from_expr(tirx.Function([output], bind_then(tag, 4, expected_loop)))
     simplify_and_compare(mod_before, mod_expected)
 
 
 @pytest.mark.parametrize("site", ["function", "block", "allocation", "call", "cast"])
 def test_simplify_keeps_bind_used_in_metadata_objects(site):
     """References outside ordinary expression children must keep bindings live."""
-    source = tirx.decl_buffer((2,), "int32")
-    output = tirx.decl_buffer((1,), "float32")
+    source = tirx.Var("source", tirx.TensorType((2,), "int32"))
+    output = tirx.Var("output", tirx.TensorType((1,), "float32"))
     tag = tirx.Var("tag", "int32")
     metadata = {"test.metadata": {"nested": [tag]}}
-    body = tirx.BufferStore(output, 1.0, [0])
+    body = ir.TensorStore(output, [0], 1.0)
 
     if site == "block":
-        block = tirx.SBlock([], [], [], "metadata", body, annotations=metadata)
-        body = tirx.SBlockRealize([], True, block)
+        body = ir.RegionStmt(ir.Op.get("tl.code_block"), [], [], ir.DictAttrs(metadata), ir.SeqStmt([body]))
     elif site == "allocation":
-        scratch = tirx.decl_buffer((1,), "float32", scope="local")
-        body = tirx.SeqStmt([tirx.AllocBuffer(scratch, annotations=metadata), body])
+        scratch_ty = tirx.TensorType((1,), "float32", "local")
+        scratch = tirx.Var("scratch", scratch_ty)
+        body = ir.SeqStmt([ir.Bind(scratch, ir.Call(ir.Op.get("tirx.alloc_tensor"), [], ir.DictAttrs(metadata), ty_args=[scratch_ty])), body])
     elif site == "call":
-        call = tirx.call_extern("float32", "observe")
-        call = tirx.Call(call.dtype, call.op, call.args, annotations=metadata)
-        body = tirx.BufferStore(output, call, [0])
+        call = ir.Call(ir.Op.get("tirx.call_extern"), [ir.StringImm("observe")], ir.DictAttrs(metadata), ty=ir.PrimType("float32"))
+        body = ir.TensorStore(output, [0], call)
     elif site == "cast":
-        value = tirx.Cast("float32", source[1], annotations=metadata)
-        body = tirx.BufferStore(output, value, [0])
+        value = ir.Call(ir.Op.get("tl.cast"), [ir.TensorLoad(source, [1])], ir.DictAttrs(metadata), ty=ir.PrimType("float32"))
+        body = ir.TensorStore(output, [0], value)
 
-    func = tirx.PrimFunc([source, output], bind_then(tag, source[0], body))
+    func = tirx.Function([source, output], bind_then(tag, ir.TensorLoad(source, [0]), body))
     if site == "function":
         func = func.with_attr("test.metadata", metadata["test.metadata"])
     mod_before = tvm.IRModule.from_expr(func)
@@ -910,15 +952,16 @@ def test_simplify_keeps_bind_used_in_metadata_objects(site):
 @pytest.mark.parametrize("access", ["load", "store"])
 def test_simplify_keeps_bind_used_only_in_buffer_predicate(access):
     """Both load and store predicates are uses even when the index is constant."""
-    source = tirx.decl_buffer((1,), "int32")
+    source = tirx.Var("source", tirx.TensorType((1,), "int32"))
     A, C = buffer_pair()
     predicate = tirx.Var("predicate", "bool")
     if access == "load":
-        body = tirx.BufferStore(C, tirx.BufferLoad(A, [0], predicate=predicate), [0])
+        val = ir.Call(ir.Op.get("tirx.masked_load"), [A, 0, predicate], ty=ir.PrimType("float32"))
+        body = ir.TensorStore(C, [0], val)
     else:
-        body = tirx.BufferStore(C, 1.0, [0], predicate=predicate)
-    body = bind_then(predicate, tirx.LT(0, source[0]), body)
-    mod_before = tvm.IRModule.from_expr(tirx.PrimFunc([source, A, C], body))
+        body = ir.Evaluate(ir.Call(ir.Op.get("tirx.masked_store"), [C, ir.FloatImm("float32", 1.0), 0, predicate], ty=ir.PrimType("void")))
+    body = bind_then(predicate, prim.LT(0, ir.TensorLoad(source, [0])), body)
+    mod_before = tvm.IRModule.from_expr(tirx.Function([source, A, C], body))
     simplify_and_compare(mod_before, mod_before)
 
 
@@ -932,18 +975,18 @@ def test_simplify_dead_bind_with_shared_nodes(store_uses_shared_value):
     cond = tirx.Var("cond", "bool")
     value = tirx.Var("value", "float32")
     shared = value + 1.0
-    dead = tirx.Bind(tirx.Var("dead", "float32"), shared)
-    store = tirx.BufferStore(C, shared if store_uses_shared_value else 0.0, [0])
+    dead = ir.Bind(tirx.Var("dead", "float32"), shared)
+    store = ir.TensorStore(C, [0], shared if store_uses_shared_value else 0.0)
 
     # Reuse the exact same Bind in both branches, and the same expression in the live store.
-    before_body = bind_then(value, A[0], tirx.SeqStmt([tirx.IfThenElse(cond, dead, dead), store]))
+    before_body = bind_then(value, ir.TensorLoad(A, [0]), ir.SeqStmt([ir.If(cond, ir.SeqStmt([dead]), ir.SeqStmt([dead])), store]))
     # Bind cleanup currently leaves the empty branches in place.
-    expected_body = tirx.SeqStmt([tirx.IfThenElse(cond, tirx.Evaluate(0), tirx.Evaluate(0)), store])
+    expected_body = ir.SeqStmt([ir.If(cond, ir.SeqStmt([ir.Evaluate(0)]), ir.SeqStmt([ir.Evaluate(0)])), store])
     if store_uses_shared_value:
-        expected_body = bind_then(value, A[0], expected_body)
+        expected_body = bind_then(value, ir.TensorLoad(A, [0]), expected_body)
 
-    mod_before = tvm.IRModule.from_expr(tirx.PrimFunc([A, C, cond], before_body))
-    mod_expected = tvm.IRModule.from_expr(tirx.PrimFunc([A, C, cond], expected_body))
+    mod_before = tvm.IRModule.from_expr(tirx.Function([A, C, cond], before_body))
+    mod_expected = tvm.IRModule.from_expr(tirx.Function([A, C, cond], expected_body))
     simplify_and_compare(mod_before, mod_expected)
 
 

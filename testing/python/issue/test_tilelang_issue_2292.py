@@ -69,7 +69,7 @@ def test_eager_jit_binds_logical_stride_for_packed_fp4_tensor():
     packed = torch.empty((512, 256), dtype=torch.int8)[::2, :]
 
     prim_func = _fp4_eager_strided_kernel.get_tir(packed)
-    buffer = next(iter(prim_func.buffer_map.values()))
+    tensor = prim_func.params[0]
 
-    assert list(buffer.shape) == [256, 512]
-    assert list(buffer.strides) == [1024, 1]
+    assert list(tensor.shape) == [256, 512]
+    assert [int(it.stride) for it in tensor.ty.layout.shard] == [1024, 1]

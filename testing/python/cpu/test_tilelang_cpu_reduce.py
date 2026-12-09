@@ -11,7 +11,6 @@ import torch
 
 import tilelang
 import tilelang.cpu.language as T
-from tilelang import tvm
 
 _FLOAT_OPS = ("sum", "max", "min", "abssum", "absmax")
 _BIT_OPS = ("bitand", "bitor", "bitxor")
@@ -126,14 +125,13 @@ def _make_kernel_3d(op: str, P: int, Q: int, R: int, dim: int, dtype: str):
 
 
 def _compile_c(func):
-    with tvm.target.Target("c"):
-        return tilelang.compile(
-            func,
-            out_idx=[2],
-            target="c",
-            target_host="c",
-            execution_backend="cython",
-        )
+    return tilelang.compile(
+        func,
+        out_idx=[2],
+        target="c",
+        target_host="c",
+        execution_backend="cython",
+    )
 
 
 def _make_input(shape, dtype, op):
@@ -181,14 +179,13 @@ def test_cpu_reduce_3d(op, dim):
     P, Q, R = 2, 3, 4
     dtype = "float32" if op != "bitand" else "int32"
     func = _make_kernel_3d(op, P, Q, R, dim, dtype)
-    with tvm.target.Target("c"):
-        kernel = tilelang.compile(
-            func,
-            out_idx=[1],
-            target="c",
-            target_host="c",
-            execution_backend="cython",
-        )
+    kernel = tilelang.compile(
+        func,
+        out_idx=[1],
+        target="c",
+        target_host="c",
+        execution_backend="cython",
+    )
 
     A = _make_input((P, Q, R), dtype, op)
     out = kernel(A)

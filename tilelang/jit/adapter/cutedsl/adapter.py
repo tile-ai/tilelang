@@ -5,11 +5,12 @@ from typing import Any
 from collections.abc import Callable
 
 import torch
-from tvm import tirx
-from tvm.target import Target
+import tvm_tirx as tvm
+from tvm_tirx import ir, tirx
+from tvm_tirx.target import Target
 
-from tilelang import tvm as tvm
 from tilelang.engine.param import KernelParam
+from tilelang.jit.adapter.utils import get_tensor_strides
 from tilelang.jit.adapter.wrapper import TLPyWrapper
 from tilelang.jit.adapter.cutedsl.checks import check_cutedsl_available, fp8_conversion_compile_hint
 from tilelang.jit.adapter.cutedsl.libgen import CuTeDSLLibraryGenerator
@@ -30,7 +31,7 @@ class CuTeDSLKernelAdapter(BaseKernelAdapter):
         params: list[KernelParam],
         result_idx: list[int],
         target: str | dict[str, object] | Target,
-        func_or_mod: tirx.PrimFunc | tvm.IRModule,
+        func_or_mod: tirx.Function | tvm.IRModule,
         host_mod: tvm.IRModule | None = None,
         device_mod: tvm.IRModule | None = None,
         host_kernel_source: str | None = None,
@@ -49,10 +50,10 @@ class CuTeDSLKernelAdapter(BaseKernelAdapter):
         self.kernel_global_source = device_kernel_source
         self.generated_module_source: str | None = None
 
-        if isinstance(func_or_mod, tirx.PrimFunc):
+        if isinstance(func_or_mod, tirx.Function):
             gsym = func_or_mod.attrs.get("global_symbol")
             if gsym is None:
-                raise ValueError("PrimFunc is missing required attr 'global_symbol'")
+                raise ValueError("Function is missing required attr 'global_symbol'")
             self.ir_module = tvm.IRModule({gsym: func_or_mod})
         else:
             self.ir_module = func_or_mod
@@ -63,10 +64,10 @@ class CuTeDSLKernelAdapter(BaseKernelAdapter):
         for param in params:
             native_shape = []
             for dim in param.shape:
-                if isinstance(dim, tirx.IntImm):
+                if isinstance(dim, ir.IntImm):
                     native_shape.append(int(dim))
-                elif isinstance(dim, tirx.Var):
-                    # Keep tirx.Var for dynamic dimensions
+                elif isinstance(dim, ir.Var):
+                    # Keep ir.Var for dynamic dimensions
                     native_shape.append(dim)
                 else:
                     native_shape.append(dim)
@@ -111,7 +112,7 @@ class CuTeDSLKernelAdapter(BaseKernelAdapter):
         params: list[KernelParam],
         result_idx: list[int],
         target: str | dict[str, object] | Target,
-        func_or_mod: tirx.PrimFunc | tvm.IRModule,
+        func_or_mod: tirx.Function | tvm.IRModule,
         host_kernel_source: CachedTextSource,
         device_kernel_source: CachedTextSource,
         kernel_lib_path: str,
@@ -128,10 +129,10 @@ class CuTeDSLKernelAdapter(BaseKernelAdapter):
         adapter.host_func = host_kernel_source.text
         adapter.generated_module_source = None
 
-        if isinstance(func_or_mod, tirx.PrimFunc):
+        if isinstance(func_or_mod, tirx.Function):
             gsym = func_or_mod.attrs.get("global_symbol")
             if gsym is None:
-                raise ValueError("PrimFunc is missing required attr 'global_symbol'")
+                raise ValueError("Function is missing required attr 'global_symbol'")
             adapter.ir_module = tvm.IRModule({gsym: func_or_mod})
         else:
             adapter.ir_module = func_or_mod
@@ -142,10 +143,10 @@ class CuTeDSLKernelAdapter(BaseKernelAdapter):
         for param in params:
             native_shape = []
             for dim in param.shape:
-                if isinstance(dim, tirx.IntImm):
+                if isinstance(dim, ir.IntImm):
                     native_shape.append(int(dim))
-                elif isinstance(dim, tirx.Var):
-                    # Keep tirx.Var for dynamic dimensions
+                elif isinstance(dim, ir.Var):
+                    # Keep ir.Var for dynamic dimensions
                     native_shape.append(dim)
                 else:
                     native_shape.append(dim)
@@ -172,12 +173,12 @@ class CuTeDSLKernelAdapter(BaseKernelAdapter):
         adapter._post_init()
         return adapter
 
-    def _process_dynamic_symbolic(self) -> tuple[dict[tirx.Var, tuple[int, int, int]], list[tirx.Var]]:
+    def _process_dynamic_symbolic(self) -> tuple[dict[ir.Var, tuple[int, int, int]], list[ir.Var]]:
         """Extract information about dynamic symbols from the TIR function.
 
         We follow the same ordering semantics as `TLCUDASourceWrapper.get_dynamic_symbolic_set()`:
-        1) dynamic symbols in buffer shapes (in prim_func param order)
-        2) then dynamic symbols in buffer strides
+        1) dynamic symbols in tensor shapes (in prim_func param order)
+        2) then dynamic symbols in tensor strides
 
         The mapping encodes:
         - id=0: shape var -> (0, buffer_param_index, dim_index)
@@ -189,17 +190,16 @@ class CuTeDSLKernelAdapter(BaseKernelAdapter):
         """
         func = self.prim_func
         params = func.params
-        buffer_map = func.buffer_map
-        dynamic_symbolic_map: dict[tirx.Var, tuple[int, int, int]] = {}
-        dynamic_symbolic_order: list[tirx.Var] = []
-        self._dynamic_symbolic_candidates_map: dict[tirx.Var, list[tuple[int, int, int]]] = {}
+        dynamic_symbolic_map: dict[ir.Var, tuple[int, int, int]] = {}
+        dynamic_symbolic_order: list[ir.Var] = []
+        self._dynamic_symbolic_candidates_map: dict[ir.Var, list[tuple[int, int, int]]] = {}
         self._dynamic_symbolic_name_candidates_map: dict[str, list[tuple[int, int, int]]] = {}
-        # Secondary index by variable name for fallback lookup when tirx.Var
+        # Secondary index by variable name for fallback lookup when ir.Var
         # object identity differs (e.g. params created from a different
-        # PrimFunc instance than the one stored in ir_module).
+        # Function instance than the one stored in ir_module).
         self._dynamic_symbolic_name_map: dict[str, tuple[int, int, int]] = {}
 
-        def unique_push_back(v: tirx.Var, entry: tuple[int, int, int]):
+        def unique_push_back(v: ir.Var, entry: tuple[int, int, int]):
             """Append one symbolic variable unless it has already been seen."""
             self._dynamic_symbolic_candidates_map.setdefault(v, []).append(entry)
             self._dynamic_symbolic_name_candidates_map.setdefault(v.name, []).append(entry)
@@ -211,29 +211,25 @@ class CuTeDSLKernelAdapter(BaseKernelAdapter):
             self._dynamic_symbolic_name_map[v.name] = entry
 
         # Explicit scalars already occupy a primary wrapper argument. They
-        # can supply a buffer's dynamic shape without being appended again.
+        # can supply a tensor's dynamic shape without being appended again.
         for i, param in enumerate(params):
-            if param not in buffer_map:
+            if not tirx.is_tensor_var(param):
                 unique_push_back(param, (2, i, -1))
 
         # 1) Shapes
         for i, param in enumerate(params):
-            if param not in buffer_map:
+            if not tirx.is_tensor_var(param):
                 continue
-            buffer = buffer_map[param]
-            for j, shape in enumerate(buffer.shape):
-                if isinstance(shape, tirx.Var):
+            for j, shape in enumerate(param.shape):
+                if isinstance(shape, ir.Var):
                     unique_push_back(shape, (0, i, j))
 
         # 2) Strides
         for i, param in enumerate(params):
-            if param not in buffer_map:
+            if not tirx.is_tensor_var(param):
                 continue
-            buffer = buffer_map[param]
-            if buffer.strides is None:
-                continue
-            for j, stride in enumerate(buffer.strides):
-                if isinstance(stride, tirx.Var):
+            for j, stride in enumerate(get_tensor_strides(param)):
+                if isinstance(stride, ir.Var):
                     unique_push_back(stride, (1, i, j))
 
         return dynamic_symbolic_map, dynamic_symbolic_order
@@ -564,6 +560,6 @@ class CuTeDSLKernelAdapter(BaseKernelAdapter):
         self._cleanup_module(self.pymodule)
 
     @property
-    def prim_func(self) -> tirx.PrimFunc:
+    def prim_func(self) -> tirx.Function:
         """Returns the primary TIR function from the IR module."""
         return retrieve_func_from_module(self.ir_module)

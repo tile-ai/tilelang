@@ -1,247 +1,302 @@
 /*!
  * \file inject_assumes.cc
- * \brief Inject assumes on buffer's shape boundary check. Also convert
- * user-authored assumes to optimizer and runtime-check AttrNodes.
+ * \brief Inject assumes on tensor shape boundary checks and sub-byte stride
+ *        divisibility. Also convert user-authored evaluate-form `prim.assume`
+ *        calls into `tirx.assume_always` statements with runtime-check metadata.
  */
 
-#include "common/assume.h"
-#include "common/attr.h"
-#include "support/check.h"
-#include "tvm/arith/analyzer.h"
-#include "tvm/ir/expr.h"
-#include "tvm/ir/transform.h"
 #include <tvm/ffi/extra/structural_equal.h>
 #include <tvm/ffi/extra/structural_hash.h>
+#include <tvm/ffi/reflection/registry.h>
+#include <tvm/ir/expr.h>
+#include <tvm/ir/prim/op.h>
+#include <tvm/ir/stmt.h>
+#include <tvm/ir/transform.h>
 #include <tvm/runtime/logging.h>
-#include <tvm/tirx/builtin.h>
+#include <tvm/sym/analyzer.h>
 #include <tvm/tirx/expr.h>
-#include <tvm/tirx/op.h>
-#include <tvm/tirx/stmt.h>
+#include <tvm/tirx/function.h>
+#include <tvm/tirx/op/annotation.h>
+#include <tvm/tirx/op/memory.h>
 #include <tvm/tirx/stmt_functor.h>
 #include <tvm/tirx/transform.h>
+#include <tvm/tirx/type.h>
 
 #include <algorithm>
 #include <sstream>
 #include <unordered_map>
+#include <utility>
 #include <vector>
 
+#include "common/assume.h"
+#include "common/attr.h"
+#include "support/check.h"
+#include "support/tirx_compat.h"
+
 namespace tvm::tl {
+
 using namespace tirx;
 
-class AssumeInjector : public tvm::tirx::StmtExprMutator {
-  using Base = tvm::tirx::StmtExprMutator;
+namespace {
 
-public:
-  AssumeInjector(PrimFunc f) : f(f) {}
-  static PrimFunc Substitute(PrimFunc f) {
-    auto injector = AssumeInjector(f);
-    f.CopyOnWrite()->body = injector(f->body);
+struct AssumeCreator {
+  struct Item {
+    PrimExpr expr;
+    std::vector<TensorVar> tensors;
+  };
+
+  struct StrideDivisibilityItem {
+    PrimExpr stride;
+    int pack_factor;
+    std::vector<TensorVar> tensors;
+  };
+
+  ffi::StructuralHash sh;
+  ffi::StructuralEqual se;
+  // Grouped by expr, since the amount of variadic shape symbols is usually
+  // much smaller than tensors.
+  std::vector<Item> items;
+  std::unordered_map<size_t, std::vector<size_t>> buckets;
+
+  std::vector<StrideDivisibilityItem> stride_div_items;
+  std::unordered_map<size_t, std::vector<size_t>> stride_div_buckets;
+
+  void AddExpr(const PrimExpr& e, const TensorVar& tensor) {
+    size_t h = static_cast<size_t>(sh(e));
+    auto& bucket = buckets[h];
+    auto it = std::find_if(bucket.begin(), bucket.end(),
+                           [&](size_t y) { return se(e, items[y].expr); });
+    if (it == bucket.end()) {
+      size_t index = items.size();
+      items.push_back({e, {tensor}});
+      bucket.push_back(index);
+    } else {
+      items[*it].tensors.push_back(tensor);
+    }
+  }
+
+  void AddTensor(const TensorVar& tensor) {
+    for (const PrimExpr& shape : tensor.shape()) {
+      if (shape.as<IntImmObj>() != nullptr) continue;
+      AddExpr(shape, tensor);
+    }
+  }
+
+  void AddStrideExpr(const PrimExpr& stride, int pack_factor, const TensorVar& tensor) {
+    size_t h = static_cast<size_t>(sh(stride));
+    auto& bucket = stride_div_buckets[h];
+    auto it = std::find_if(bucket.begin(), bucket.end(),
+                           [&](size_t y) { return se(stride, stride_div_items[y].stride); });
+    if (it == bucket.end()) {
+      size_t index = stride_div_items.size();
+      stride_div_items.push_back({stride, pack_factor, {tensor}});
+      bucket.push_back(index);
+    } else {
+      auto& item = stride_div_items[*it];
+      item.tensors.push_back(tensor);
+      // Use the largest pack_factor (strongest constraint).
+      item.pack_factor = std::max(item.pack_factor, pack_factor);
+    }
+  }
+
+  void AddTensorStrides(const TensorVar& tensor) {
+    int element_bits = tensor.dtype().bits() * tensor.dtype().lanes();
+    if (element_bits >= 8 || !tensor.ty()->layout.has_value()) return;
+    auto pattern = tirx::MatchShapeStridePattern(tensor.ty());
+    if (!pattern.has_value()) return;
+    const auto& strides = pattern.value().get<1>();
+    if (strides.empty()) return;
+    int pack_factor = 8 / element_bits;
+    for (size_t k = 0; k + 1 < strides.size(); ++k) {
+      const PrimExpr& stride = strides[k];
+      if (stride.as<IntImmObj>() != nullptr) continue;
+      AddStrideExpr(stride, pack_factor, tensor);
+    }
+  }
+
+  bool Empty() const { return items.empty() && stride_div_items.empty(); }
+
+  std::vector<Stmt> BuildAssumes() const {
+    std::vector<Stmt> stmts;
+    stmts.reserve(items.size() + stride_div_items.size());
+    sym::Analyzer analyzer;
+    for (const auto& e : items) {
+      PrimExpr simplified = analyzer->Simplify(prim::GE(e.expr, MakeZero(e.expr.ty())));
+      std::stringstream ss;
+      ss << "Buffer shape should be greater than or equal to 0: shape `" << e.expr
+         << "` from buffer ";
+      for (size_t i = 0; i < e.tensors.size(); ++i) {
+        if (i) ss << ", ";
+        ss << "`" << e.tensors[i]->name << "`";
+      }
+      stmts.push_back(MakeAssumeAlwaysStmt(std::move(simplified), /*requires_runtime_check=*/false,
+                                           ffi::String(ss.str())));
+    }
+    // Inject stride divisibility assumes for sub-byte dtypes.
+    // E.g. for fp4 (pack_factor=2), non-last-dim strides must be even.
+    for (const auto& e : stride_div_items) {
+      PrimExpr cond =
+          prim::EQ(floormod(e.stride, MakeConst(e.stride.ty(), e.pack_factor)), MakeZero(e.stride.ty()));
+      std::stringstream ss;
+      ss << "Sub-byte buffer stride must be divisible by " << e.pack_factor << ": stride `"
+         << e.stride << "` from buffer ";
+      for (size_t i = 0; i < e.tensors.size(); ++i) {
+        if (i) ss << ", ";
+        ss << "`" << e.tensors[i]->name << "`";
+      }
+      stmts.push_back(MakeAssumeAlwaysStmt(std::move(cond), /*requires_runtime_check=*/false,
+                                           ffi::String(ss.str())));
+    }
+    return stmts;
+  }
+};
+
+class AssumeInjector : public tirx::StmtExprMutator {
+ public:
+  using Base = tirx::StmtExprMutator;
+  using Base::Mutate;
+  using Base::Mutate_;
+
+  explicit AssumeInjector(Function f) : func_(std::move(f)) {}
+
+  static Function Substitute(Function f) {
+    auto injector = ffi::make_object<AssumeInjector>(f);
+    auto body_res = injector->Mutate(
+        f->body, f.unique() ? ffi::InplaceMode::kAllow : ffi::InplaceMode::kDisallow);
+    SeqStmt body = body_res.UnchangedOrSameAs(f->body) ? f->body : std::move(body_res).ValueUnchecked();
+
+    // If the function had no explicit host root RegionStmt, inject parameter
+    // assumes at the entry of the function body.
+    if (!injector->injected_func_params_) {
+      AssumeCreator creator;
+      injector->CollectFuncParamTensors(&creator);
+      if (!creator.Empty()) {
+        std::vector<Stmt> assumes = creator.BuildAssumes();
+        ffi::Array<Stmt> new_seq;
+        new_seq.reserve(assumes.size() + body->seq.size());
+        for (Stmt& s : assumes) new_seq.push_back(std::move(s));
+        for (const Stmt& s : body->seq) new_seq.push_back(s);
+        body = SeqStmt(std::move(new_seq), body->loc);
+      }
+    }
+
+    if (!body.same_as(f->body)) {
+      f.CopyOnWrite()->body = std::move(body);
+    }
     return f;
   }
 
-private:
-  struct AssumeCreator {
-    struct Item {
-      PrimExpr expr;
-      std::vector<Buffer> buffers;
-    };
-
-    ffi::StructuralHash sh;
-    ffi::StructuralEqual se;
-    // grouped by expr, since the amount of variadic shape symbols is usually
-    // much smaller than buffer
-    std::vector<Item> items;
-    // hash => index in items
-    std::unordered_map<size_t, std::vector<size_t>> buckets;
-    void addExpr(PrimExpr e, Buffer buffer) {
-      size_t h = sh(e);
-      auto &bucket = buckets[h];
-      auto it = std::find_if(bucket.begin(), bucket.end(),
-                             [&](size_t y) { return se(e, items[y].expr); });
-      if (it == bucket.end()) {
-        auto index = items.size();
-        items.push_back({e, {buffer}});
-        bucket.push_back(index);
-      } else {
-        items[*it].buffers.push_back(buffer);
+ private:
+  void CollectFuncParamTensors(AssumeCreator* creator) const {
+    for (const Var& param : func_->params) {
+      if (auto tv = param.as<TensorVar>()) {
+        creator->AddTensor(tv.value());
+        creator->AddTensorStrides(tv.value());
       }
     }
+  }
 
-    void addBuffer(Buffer buf) {
-      for (auto shape : buf->shape) {
-        if (shape->IsInstance<IntImmNode>())
-          continue;
-        addExpr(shape, buf);
-      }
+  static bool IsTensorBinding(const Stmt& stmt, ffi::Optional<TensorVar>* out_tensor) {
+    const auto* bind = stmt.as<BindObj>();
+    if (bind == nullptr) return false;
+    const auto* call = bind->value.as<CallObj>();
+    if (call == nullptr) return false;
+    if (!call->op.same_as(tirx::alloc_tensor_op()) && !call->op.same_as(tirx::decl_tensor_op())) {
+      return false;
     }
-
-    // --- Stride divisibility for sub-byte dtypes ---
-    struct StrideDivisibilityItem {
-      PrimExpr stride;
-      int pack_factor;
-      std::vector<Buffer> buffers;
-    };
-    std::vector<StrideDivisibilityItem> stride_div_items;
-    std::unordered_map<size_t, std::vector<size_t>> stride_div_buckets;
-
-    void addStrideExpr(PrimExpr stride, int pack_factor, Buffer buffer) {
-      size_t h = sh(stride);
-      auto &bucket = stride_div_buckets[h];
-      auto it = std::find_if(bucket.begin(), bucket.end(), [&](size_t y) {
-        return se(stride, stride_div_items[y].stride);
-      });
-      if (it == bucket.end()) {
-        auto index = stride_div_items.size();
-        stride_div_items.push_back({stride, pack_factor, {buffer}});
-        bucket.push_back(index);
-      } else {
-        auto &item = stride_div_items[*it];
-        item.buffers.push_back(buffer);
-        // Use the largest pack_factor (strongest constraint)
-        item.pack_factor = std::max(item.pack_factor, pack_factor);
-      }
+    if (auto tv = bind->var.as<TensorVar>()) {
+      *out_tensor = tv.value();
+      return true;
     }
+    return false;
+  }
 
-    void addBufferStrides(Buffer buf) {
-      int element_bits = buf->dtype.bits() * buf->dtype.lanes();
-      if (element_bits >= 8 || buf->strides.empty())
-        return;
-      int pack_factor = 8 / element_bits;
-      for (size_t k = 0; k + 1 < buf->strides.size(); ++k) {
-        auto stride = buf->strides[k];
-        if (stride->IsInstance<IntImmNode>())
-          continue;
-        addStrideExpr(stride, pack_factor, buf);
+  ffi::UnchangedOr<Stmt> Mutate_(const SeqStmtObj* op, ffi::InplaceMode inplace_mode) final {
+    ffi::Array<Stmt> new_seq;
+    new_seq.reserve(op->seq.size());
+    bool changed = false;
+
+    for (const Stmt& orig_stmt : op->seq) {
+      auto mutated = Mutate(orig_stmt, inplace_mode);
+      Stmt stmt = mutated.UnchangedOrSameAs(orig_stmt) ? orig_stmt : std::move(mutated).ValueUnchecked();
+      if (!stmt.same_as(orig_stmt)) {
+        changed = true;
       }
-    }
 
-    Stmt build(Stmt body) {
-      auto analyzer = arith::Analyzer{};
-      for (const auto &e : items) {
-        auto simplified =
-            analyzer.Simplify(GE(e.expr, make_zero(e.expr->dtype)));
+      // Convert user-authored evaluate-form `prim.assume(cond)` into
+      // `tirx.assume_always(cond)` carrying the runtime-check marker.
+      if (auto assume_expr = GetAssumeExprInEvaluateForm(stmt)) {
         std::stringstream ss;
-        ss << "Buffer shape should be greater than or equal to 0: shape `"
-           << e.expr << "` from buffer ";
-        for (size_t i = 0; i < e.buffers.size(); i++) {
-          if (i)
-            ss << ", ";
-          ss << "`" << e.buffers[i]->name << "`";
+        ss << "Assume: " << assume_expr.value();
+        new_seq.push_back(MakeAssumeAlwaysStmt(
+            assume_expr.value(), /*requires_runtime_check=*/true, ffi::String(ss.str()), stmt->loc));
+        changed = true;
+        continue;
+      }
+
+      new_seq.push_back(stmt);
+
+      // Inject shape/stride assumes immediately after tensor alloc/decl bindings
+      // so they are in scope for all subsequent statements in this sequence.
+      ffi::Optional<TensorVar> bound_tensor;
+      if (IsTensorBinding(stmt, &bound_tensor)) {
+        AssumeCreator c;
+        c.AddTensor(bound_tensor.value());
+        c.AddTensorStrides(bound_tensor.value());
+        if (!c.Empty()) {
+          for (Stmt& assume_stmt : c.BuildAssumes()) {
+            new_seq.push_back(std::move(assume_stmt));
+          }
+          changed = true;
         }
-        body = AttrStmt(simplified, tirx::attr::tilelang_assume,
-                        StringImm(ss.str()), body);
       }
-      // Inject stride divisibility assumes for sub-byte dtypes.
-      // E.g. for fp4 (pack_factor=2), non-last-dim strides must be even.
-      for (const auto &e : stride_div_items) {
-        auto cond =
-            EQ(floormod(e.stride, make_const(e.stride.dtype(), e.pack_factor)),
-               make_zero(e.stride.dtype()));
-        std::stringstream ss;
-        ss << "Sub-byte buffer stride must be divisible by " << e.pack_factor
-           << ": stride `" << e.stride << "` from buffer ";
-        for (size_t i = 0; i < e.buffers.size(); i++) {
-          if (i)
-            ss << ", ";
-          ss << "`" << e.buffers[i]->name << "`";
-        }
-        body = AttrStmt(cond, tirx::attr::tilelang_assume, StringImm(ss.str()),
-                        body);
-      }
-      return body;
     }
-  };
 
-  Stmt VisitStmt_(const DeclBufferNode *op) final {
-    AssumeCreator c;
-    c.addBuffer(op->buffer);
-    c.addBufferStrides(op->buffer);
-    return SeqStmt({DeclBuffer(op->buffer, op->span), c.build(Evaluate(0))});
+    if (!changed) return ffi::Unchanged();
+    return SeqStmt(std::move(new_seq), op->loc);
   }
 
-  Stmt VisitStmt_(const SeqStmtNode *op) final {
-    struct AssumeGroup {
-      std::optional<PrimExpr> e;
-      std::vector<Stmt> stmts;
-    };
-    std::vector<AssumeGroup> groups = {AssumeGroup{std::nullopt, {}}};
-    for (size_t i = 0; i < op->seq.size(); i++) {
-      auto stmt = VisitStmt(op->seq[i]);
-      // Convert assume in evaluate form to assume attribute.
-      // By default, we have the following IR:
-      //    T.assume(cond1)
-      //    Stmt1
-      //    Stmt2
-      //    T.assume(cond2)
-      // Each user-authored assume is converted into two nested attributes:
-      // the outer runtime-check marker is consumed by MakePackedAPI, while the
-      // inner tilelang_assume remains available to optimization passes. Buffer
-      // shape/stride assumptions created by AssumeCreator intentionally do not
-      // receive the runtime-check marker because nullable buffers bind missing
-      // symbolic shapes to zero.
-      if (auto e = GetAssumeExprInEvaluateForm(stmt)) {
-        groups.push_back(AssumeGroup{*e, {}});
-      } else {
-        groups.back().stmts.push_back(stmt);
+  ffi::UnchangedOr<Stmt> Mutate_(const RegionStmtObj* op, ffi::InplaceMode inplace_mode) final {
+    auto res = Base::Mutate_(op, inplace_mode);
+    RegionStmt region = res.UnchangedOrSameAs(ffi::GetRef<Stmt>(op))
+                            ? ffi::GetRef<RegionStmt>(op)
+                            : std::move(res).ValueUnchecked().as_or_throw<RegionStmt>();
+
+    if (IsHostMainBlock(region.get())) {
+      injected_func_params_ = true;
+      AssumeCreator c;
+      CollectFuncParamTensors(&c);
+      if (!c.Empty()) {
+        std::vector<Stmt> assumes = c.BuildAssumes();
+        ffi::Array<Stmt> new_seq;
+        new_seq.reserve(assumes.size() + region->body->seq.size());
+        for (Stmt& s : assumes) new_seq.push_back(std::move(s));
+        for (const Stmt& s : region->body->seq) new_seq.push_back(s);
+        return RegionStmt(region->op, region->args, region->body_params, region->attrs,
+                          SeqStmt(std::move(new_seq), region->body->loc), region->result_vars,
+                          region->loc);
       }
     }
-    for (size_t i = groups.size(); i--;) {
-      auto &g = groups[i];
-      if (g.e) {
-        Stmt body = g.stmts.size() == 1 ? g.stmts[0] : SeqStmt(g.stmts);
-        std::stringstream ss;
-        ss << "Assume: " << *(g.e);
-        StringImm message(ss.str());
-        body = AttrStmt(*g.e, tirx::attr::tilelang_assume, message,
-                        std::move(body));
-        body = AttrStmt(*g.e, tl::attr::kAssumeRequiresRuntimeCheck, message,
-                        std::move(body));
-        groups[i - 1].stmts.push_back(std::move(body));
-      } else {
-        ICHECK(i == 0) << "only the first group can have no assume";
-      }
-    }
-    return groups[0].stmts.size() == 1 ? groups[0].stmts[0]
-                                       : SeqStmt(groups[0].stmts);
-    // return SeqStmt(groups[0].stmts);
+
+    if (region.same_as(ffi::GetRef<Stmt>(op))) return ffi::Unchanged();
+    return region;
   }
 
-  Stmt VisitStmt_(const SBlockNode *op) final {
-    auto body = VisitStmt(op->body);
-    AssumeCreator c;
-
-    // NOTE(chaofan): We only inject assumes from function arguments in the
-    // root block.
-    if (IsHostMainBlock(op)) {
-      for (auto item : f->buffer_map) {
-        c.addBuffer(item.second);
-        c.addBufferStrides(item.second);
-      }
-    }
-    for (auto item : op->alloc_buffers) {
-      c.addBuffer(item);
-      c.addBufferStrides(item);
-    }
-    for (auto item : op->match_buffers) {
-      c.addBuffer(item->buffer);
-      c.addBufferStrides(item->buffer);
-    }
-
-    return SBlock(op->iter_vars, op->reads, op->writes, op->name_hint,
-                  c.build(body), op->init, op->alloc_buffers, op->match_buffers,
-                  op->annotations, op->span);
-  }
-
-  PrimFunc f;
+  Function func_;
+  bool injected_func_params_{false};
 };
+
+}  // namespace
 
 using namespace tirx::transform;
 
 tvm::transform::Pass InjectAssumes() {
-  auto pass_func = [=](PrimFunc f, IRModule m, PassContext ctx) {
-    return AssumeInjector::Substitute(f);
+  auto pass_func = [](Function f, IRModule m, PassContext ctx) {
+    (void)m;
+    (void)ctx;
+    return AssumeInjector::Substitute(std::move(f));
   };
-  return CreatePrimFuncPass(pass_func, 0, "tl.InjectAssumes", {});
+  return CreateFunctionPass(pass_func, 0, "tl.InjectAssumes");
 }
 
 TVM_FFI_STATIC_INIT_BLOCK() {
@@ -249,4 +304,4 @@ TVM_FFI_STATIC_INIT_BLOCK() {
   refl::GlobalDef().def("tl.transform.InjectAssumes", InjectAssumes);
 }
 
-} // namespace tvm::tl
+}  // namespace tvm::tl

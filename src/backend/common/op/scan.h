@@ -6,15 +6,14 @@
 #ifndef TVM_TL_BACKEND_COMMON_OP_SCAN_H_
 #define TVM_TL_BACKEND_COMMON_OP_SCAN_H_
 
-#include "op/scan.h"
-#include "support/check.h"
-
-#include "op/utils.h"
+#include <sstream>
 
 #include <tvm/runtime/logging.h>
-#include <tvm/tirx/builtin.h>
+#include <tvm/tirx/op/abi.h>
 
-#include <sstream>
+#include "op/scan.h"
+#include "op/utils.h"
+#include "support/check.h"
 
 namespace tvm {
 namespace tl {
@@ -36,12 +35,12 @@ Stmt LowerSharedScan(const ScanOpNode &op, const LowerArgs &lower_args,
   } else if (IsSharedBuffer(op.src)) {
     ICHECK(IsSharedBuffer(op.dst));
     std::stringstream ss;
-    auto threads = lower_args.thread_bounds->extent;
-    auto thread_offset = lower_args.thread_bounds->min;
-    Array<PrimExpr> args;
+    PrimExpr threads = lower_args.thread_bounds->extent;
+    PrimExpr thread_offset = lower_args.thread_bounds->begin;
+    Array<Expr> args;
 
-    PrimExpr src_ptr = MakeAccessPtrFromRegion(op.srcRegion_, 1);
-    PrimExpr dst_ptr = MakeAccessPtrFromRegion(op.dstRegion_, 2);
+    Expr src_ptr = MakeAccessPtrFromRegion(op.srcRegion_, 1);
+    Expr dst_ptr = MakeAccessPtrFromRegion(op.dstRegion_, 2);
 
     Array<PrimExpr> src_extents;
     for (const auto &range : op.srcRegion_->region) {
@@ -60,8 +59,10 @@ Stmt LowerSharedScan(const ScanOpNode &op, const LowerArgs &lower_args,
       ss << "tl::" << symbol_prefix << "2D<" << threads << ", " << op.dim
          << ", " << (op.reverse ? "true" : "false") << ", " << thread_offset
          << ">::run";
-      PrimExpr src_stride = op.src->shape[op.src->shape.size() - 1];
-      PrimExpr dst_stride = op.dst->shape[op.dst->shape.size() - 1];
+      Array<PrimExpr> src_shape = op.src.shape();
+      Array<PrimExpr> dst_shape = op.dst.shape();
+      PrimExpr src_stride = src_shape[src_shape.size() - 1];
+      PrimExpr dst_stride = dst_shape[dst_shape.size() - 1];
       args = {StringImm(ss.str()), src_ptr,    dst_ptr,   src_extents[0],
               src_extents[1],      src_stride, dst_stride};
     } else {
@@ -69,23 +70,23 @@ Stmt LowerSharedScan(const ScanOpNode &op, const LowerArgs &lower_args,
                  << " currently supports only 1D or 2D buffers, got " << ndim
                  << "D.";
     }
-    return Evaluate(Call(op.dst->dtype, builtin::call_extern(), args));
+    return Evaluate(Call(op.dst.dtype(), tirx::call_extern_op(), args));
   } else {
     ICHECK(false) << "Cannot lower " << op_name << " for " << op.src.scope()
                   << " and " << op.dst.scope();
   }
 
-  return Stmt();
+  return SeqStmt({});
 }
 
 inline Stmt LowerCumSum(const CumSumOpNode &op, const LowerArgs &lower_args,
-                        arith::Analyzer *) {
+                        AnalyzerContext *) {
   return LowerSharedScan(op, lower_args, "cumsum", "CumSum", "CumSum",
                          "Cumulative sum");
 }
 
 inline Stmt LowerCumMax(const CumMaxOpNode &op, const LowerArgs &lower_args,
-                        arith::Analyzer *) {
+                        AnalyzerContext *) {
   return LowerSharedScan(op, lower_args, "cummax", "CumMax", "CumMax",
                          "Cumulative maximum");
 }

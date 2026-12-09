@@ -8,10 +8,12 @@
  * Loads and stores share one shape per width.
  */
 
+#include "support/analyzer_context.h"
 #include "support/check.h"
+#include "support/tirx_compat.h"
 #include <algorithm>
 #include <tvm/ffi/reflection/registry.h>
-#include <tvm/tirx/op.h>
+#include <tvm/ir/prim/op.h>
 #include <tvm/tirx/stmt_functor.h>
 
 #include "layout.h"
@@ -27,11 +29,6 @@ const cute::Layout kDpOnly = cute::Layout::Parse("(1,1):(1,0)");
 const cute::Layout kColOnly = cute::Layout::Parse("(1,1):(0,1)");
 
 namespace {
-
-IterVar MakeIterVar(std::string name, Range dom) {
-  Var var = Var(name, dom->min->dtype);
-  return IterVar(dom, var, IterVarType::kDataPar);
-}
 
 // kSerialize: (datapath, column) -> serialized TMEM, the flat address
 // datapath + 128 * column.
@@ -316,16 +313,19 @@ Tcgen05CopyPlan ExpandTcgen05Layout(const Tcgen05Meta &meta,
 
 Fragment FragmentToTileLang(const cute::Layout &layout) {
   int64_t r = cute::Rank(layout);
-  Array<IterVar> ivs;
+  Array<PrimExpr> shape;
+  Array<PrimVar> vars;
   Array<cute::IntTuple> coords;
-  arith::Analyzer analyzer;
+  AnalyzerContext analyzer;
+  PrimType dtype = PrimType::Int(32);
   for (int64_t i = 0; i < r; ++i) {
     int64_t size = cute::AsConst(cute::Product(layout->shape[i]));
-    IterVar iv =
-        MakeIterVar("i" + std::to_string(i), Range(0, static_cast<int>(size)));
-    analyzer.Bind(iv->var, iv->dom);
-    ivs.push_back(iv);
-    coords.push_back(iv->var);
+    PrimVar v("i" + std::to_string(i), dtype);
+    analyzer.Bind(v, Range::FromMinExtent(IntImm::Int32(0),
+                                          IntImm::Int32(size)));
+    shape.push_back(IntImm::Int32(size));
+    vars.push_back(v);
+    coords.push_back(v);
   }
   // Normalize the (thread@0, value@1) coordinate by adding the rank-2 zero
   // ArithmeticTuple, so an untouched axis materializes as a plain zero slot.
@@ -334,17 +334,19 @@ Fragment FragmentToTileLang(const cute::Layout &layout) {
   Array<cute::IntTuple> fields = cute::TupleFields(tv_coord);
   ICHECK_EQ(fields.size(), 2U)
       << "Fragment must map into (thread@0, value@1), got " << tv_coord;
-  DataType dtype = DataType::Int(32);
   PrimExpr thread =
       analyzer.Simplify(cute::AsConstOrPrimExpr(fields[0], dtype));
   PrimExpr value = analyzer.Simplify(cute::AsConstOrPrimExpr(fields[1], dtype));
-  return Fragment(ivs, {value}, thread, MakeIterVar("rep", Range(0, 1)));
+  return Fragment(shape, vars, {value}, thread, IntImm::Int32(1),
+                  MakeReplicateVar());
 }
 
 TVM_FFI_STATIC_INIT_BLOCK() {
   namespace refl = tvm::ffi::reflection;
   Tcgen05MetaNode::RegisterReflection();
   Tcgen05CopyPlanNode::RegisterReflection();
+  RegisterMetadataDocTranslate<Tcgen05MetaNode>();
+  RegisterMetadataDocTranslate<Tcgen05CopyPlanNode>();
   refl::GlobalDef()
       .def("tl.get_tcgen05_meta_ld_32dp32b", GetTcgen05MetaLd32Dp32B)
       .def("tl.get_tcgen05_meta_ld_16dp64b", GetTcgen05MetaLd16Dp64B)

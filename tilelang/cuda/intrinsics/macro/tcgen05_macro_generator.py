@@ -9,18 +9,19 @@ from ..layout.mma_sm100_layout import (
     make_tmem_frg_c,
     validate_tcgen05_ts_instruction,
 )
-from tvm import DataType
-from tvm.tirx import PrimExpr, Buffer, Var, BufferLoad, BufferRegion, handle_add_byte_offset
-from tilelang import tvm as tvm
+from tvm_ffi import convert
+from tvm_tirx import ir, prim, sym, tirx
+from tvm_tirx.ir import Expr as PrimExpr, TensorLoad, TensorRegion, Var
+from tvm_tirx.tirx import handle_add_byte_offset
 from tilelang import _ffi_api
 from tilelang.language.dtypes import get_tvm_dtype
 from tilelang.utils import is_tensor_memory
+from tilelang.utils.language import tensor_access_ptr
 from tilelang.layout import (
     Layout,
     SwizzleMode,
     cute,
 )
-from tvm.runtime import convert
 
 lift = convert
 
@@ -99,7 +100,7 @@ class TCGEN05TensorMemoryParams:
     """Bit width of one value; converts value columns to raw b32 columns."""
 
     @classmethod
-    def from_region(cls, fragment: cute.Layout, region: BufferRegion) -> TCGEN05TensorMemoryParams:
+    def from_region(cls, fragment: cute.Layout, region: TensorRegion) -> TCGEN05TensorMemoryParams:
         """Restrict a TMEM fragment to one operand Region.
 
         ``cute.restrict`` applies the Region exactly like the shared-memory
@@ -107,7 +108,7 @@ class TCGEN05TensorMemoryParams:
         column)`` plus the sliced sublayout, and each atom origin is then one
         evaluation of that sublayout.
         """
-        buffer, ranges = region.buffer, list(region.region)
+        buffer, ranges = region.source, list(region.region)
         assert cute.rank(fragment) == len(ranges), (
             f"TCGEN5MMA region rank {len(ranges)} does not match its TMEM fragment rank {cute.rank(fragment)}"
         )
@@ -185,7 +186,7 @@ def compute_umma_descriptor(tl_layout, buffer, transposed: bool, micro_size_k: i
         slice_off_elems, tile = cute.restrict(composed_elem.layout, region)
         slice_byte_offset = slice_off_elems * elem_bits // 8
         if not isinstance(slice_byte_offset, int):
-            slice_byte_offset = tvm.arith.Analyzer().simplify(slice_byte_offset)
+            slice_byte_offset = sym.Analyzer().simplify(slice_byte_offset)
     assert cute.rank(tile) == 2, f"UMMA operand tile must be rank-2 (MN, K), got rank {cute.rank(tile)}"
     # Present in UMMA (MN, K) order, then recast the swizzled element layout to
     # uint128_t (exactly CuTe's recast<uint128_t const>(tensor)).
@@ -354,8 +355,7 @@ class TensorCoreIntrinEmitter(MMAIntrinEmitter):
         self.micro_size_k = k_dim
 
     def _initialize_k_dim(self, a_dtype="float16"):
-        if isinstance(a_dtype, str):
-            a_dtype = DataType(a_dtype)
+        a_dtype = get_tvm_dtype(a_dtype)
         if a_dtype.bits == 6 or a_dtype.is_float4():
             if self.chunk % 32 != 0:
                 raise ValueError(f"TCGEN5MMA FP{a_dtype.bits} requires chunk to be a multiple of 32, got {self.chunk}")
@@ -365,37 +365,23 @@ class TensorCoreIntrinEmitter(MMAIntrinEmitter):
 
     @staticmethod
     def _as_buffer(buf_or_region):
-        if isinstance(buf_or_region, BufferRegion):
-            return buf_or_region.buffer
+        if isinstance(buf_or_region, TensorRegion):
+            return buf_or_region.source
         return buf_or_region
 
     def validate_tcgen05_operand_regions(
-        self, A_region: BufferRegion, B_region: BufferRegion, C_region: BufferRegion, *, is_ts: bool
+        self, A_region: TensorRegion, B_region: TensorRegion, C_region: TensorRegion, *, is_ts: bool
     ) -> None:
-        """Enforce the TCGEN5MMA operand contract at the emitter boundary.
-
-        Every operand is a complete BufferRegion whose leading modes are
-        pinned to one element and whose two trailing matrix modes are an
-        exact union of instruction atoms, atom-aligned in origin.  CUTLASS
-        forms sliced views only after partitioning into atoms; enforcing the
-        same contract here — once, before any address math — prevents
-        descriptor-aligned but atom-misaligned windows (for example BF16 K16
-        at K=8) from silently producing incorrect results, and lets the rest
-        of the lowering assume well-formed Regions without re-checking.
-        """
+        """Enforce the TCGEN5MMA operand contract at the emitter boundary."""
         meta = self.tcgen05_meta
         if is_ts:
             validate_tcgen05_ts_instruction(meta, self.a_dtype, self.a_transposed)
         if meta.enable_2cta:
-            # Each CTA holds an N/2 shard of B, so how a second cooperative
-            # instruction's window maps into the shard depends on how the
-            # shard was produced; that contract is not defined yet.  Reject
-            # instead of silently walking B's descriptor out of the shard.
             assert self.tcgen05_num_inst_n == 1, (
                 f"2CTA TCGEN5MMA currently supports a single instruction along N; "
                 f"got N={self.block_col_warps * self.warp_col_tiles} with instruction N={meta.atom_n}"
             )
-        analyzer = tvm.arith.Analyzer()
+        analyzer = sym.Analyzer()
 
         def check(region, operand, transposed, mn_atom, k_atom, mn_axis_name, k_axis_name):
             ranges = region.region
@@ -407,8 +393,8 @@ class TensorCoreIntrinEmitter(MMAIntrinEmitter):
             row_range, col_range = ranges[-2:]
             mn_range, k_range = (col_range, row_range) if transposed else (row_range, col_range)
             for mode_name, mode_range, atom in ((mn_axis_name, mn_range, mn_atom), (k_axis_name, k_range, k_atom)):
-                assert analyzer.can_prove_equal(mode_range.min % atom, 0), (
-                    f"TCGEN5MMA {operand} {mode_name} origin {mode_range.min} must be aligned to the selected atom {atom}"
+                assert analyzer.can_prove_equal(mode_range.begin % atom, 0), (
+                    f"TCGEN5MMA {operand} {mode_name} origin {mode_range.begin} must be aligned to the selected atom {atom}"
                 )
                 assert analyzer.can_prove_equal(mode_range.extent % atom, 0), (
                     f"TCGEN5MMA {operand} {mode_name} extent {mode_range.extent} must be a multiple of the selected atom {atom}"
@@ -421,46 +407,23 @@ class TensorCoreIntrinEmitter(MMAIntrinEmitter):
         check(B_region, "B", not self.b_transposed, meta.b_atom_n_per_cta, meta.atom_k, "N", "K")
         check(C_region, "C", False, meta.atom_m_per_cta, meta.atom_n, "M", "N")
 
-    def compute_tcgen05_c_tmem_params(self, C_region: BufferRegion) -> TCGEN05TensorMemoryParams:
-        """Compute accumulator TMEM addressing for one operand Region.
-
-        The TMEM analog of ``compute_tcgen05_*_desc_params``: shared by the
-        SS, TS, and block-scaled emitters so the accumulator addressing
-        convention lives in exactly one place.
-        """
+    def compute_tcgen05_c_tmem_params(self, C_region: TensorRegion) -> TCGEN05TensorMemoryParams:
+        """Compute accumulator TMEM addressing for one operand Region."""
         assert self.c_tmem_layout is not None, "TCGEN05 C operand has no assigned TMEM layout"
         return TCGEN05TensorMemoryParams.from_region(self.c_tmem_layout, C_region)
 
-    def compute_tcgen05_a_tmem_params(self, A_region: BufferRegion) -> TCGEN05TensorMemoryParams:
+    def compute_tcgen05_a_tmem_params(self, A_region: TensorRegion) -> TCGEN05TensorMemoryParams:
         """Compute TS A TMEM addressing for one operand Region."""
         assert self.a_tmem_layout is not None, "TCGEN05 TS A operand has no assigned TMEM layout"
         return TCGEN05TensorMemoryParams.from_region(self.a_tmem_layout, A_region)
 
-    def tcgen05mma(self, A_region: BufferRegion, B_region: BufferRegion, C_region: BufferRegion, mbar, clear_accum: PrimExpr = False):
-        """Emit a TCGEN5MMA operation, dispatching to SS or TS variant based on A's memory scope.
-
-        If *A_region* resides in tensor memory (``shared.tmem``), the TS
-        variant is emitted; otherwise the SS variant is used (both A and B
-        from shared memory).
-
-        Parameters
-        ----------
-        A_region : BufferRegion
-            Operand A — either in shared memory (SS) or tensor memory (TS).
-        B_region : BufferRegion
-            Operand B in shared memory.
-        C_region : BufferRegion
-            Accumulator Region in tensor memory.
-        mbar : PrimExpr
-            Memory barrier used for MMA completion signalling.
-        clear_accum : PrimExpr
-            Whether to zero the accumulator before the first MMA.
-        """
+    def tcgen05mma(self, A_region: TensorRegion, B_region: TensorRegion, C_region: TensorRegion, mbar, clear_accum: PrimExpr = False):
+        """Emit a TCGEN5MMA operation, dispatching to SS or TS variant based on A's memory scope."""
         if is_tensor_memory(A_region):
             return self.tcgen05mma_ts(A_region, B_region, C_region, mbar, clear_accum)
         return self.tcgen05mma_ss(A_region, B_region, C_region, mbar, clear_accum)
 
-    def tcgen05mma_ss(self, A_region: BufferRegion, B_region: BufferRegion, C_region: BufferRegion, mbar, clear_accum: PrimExpr = False):
+    def tcgen05mma_ss(self, A_region: TensorRegion, B_region: TensorRegion, C_region: TensorRegion, mbar, clear_accum: PrimExpr = False):
         """Emit the SS (Shared-Shared) variant of TCGEN5MMA.
 
         Reads operand A and B from shared memory via a descriptor.
@@ -508,7 +471,7 @@ class TensorCoreIntrinEmitter(MMAIntrinEmitter):
 
         return _warp_mma_ss(A_region, B_region, mbar)
 
-    def tcgen05mma_ts(self, A_region: BufferRegion, B_region: BufferRegion, C_region: BufferRegion, mbar, clear_accum: PrimExpr = False):
+    def tcgen05mma_ts(self, A_region: TensorRegion, B_region: TensorRegion, C_region: TensorRegion, mbar, clear_accum: PrimExpr = False):
         """Emit the TS (TensorMemory-Shared) variant of TCGEN5MMA.
 
         Reads operand A directly from tensor memory (TMEM) and operand B from
@@ -558,9 +521,9 @@ class TensorCoreIntrinEmitter(MMAIntrinEmitter):
 
     def tcgen05mma_blockscaled(
         self,
-        A_region: BufferRegion,
-        B_region: BufferRegion,
-        C_region: BufferRegion,
+        A_region: TensorRegion,
+        B_region: TensorRegion,
+        C_region: TensorRegion,
         SFA_tmem,
         SFB_tmem,
         mbar,
@@ -622,7 +585,7 @@ class TensorCoreIntrinEmitter(MMAIntrinEmitter):
             self.init_tcgen05_a_desc(desc_a, A_region, a_params)
             self.init_tcgen05_b_desc(desc_b, B_region, b_params)
 
-            _sf_k_start = tvm.tirx.const(sf_k_start, "int32") if isinstance(sf_k_start, int) else sf_k_start
+            _sf_k_start = ir.const(sf_k_start, "int32") if isinstance(sf_k_start, int) else sf_k_start
             for j in T.unroll(num_inst_n):
                 for i in T.unroll(num_inst_m):
                     for ki in T.unroll(0, num_k_atoms):
@@ -663,8 +626,8 @@ class TensorCoreIntrinEmitter(MMAIntrinEmitter):
         desc = _ffi_api.get_tcgen5_blockscaled_instr_desc(
             atom_m,
             atom_n,
-            self.a_dtype,
-            self.b_dtype,
+            self.a_dtype.dtype_tag if hasattr(self.a_dtype, "dtype_tag") else self.a_dtype,
+            self.b_dtype.dtype_tag if hasattr(self.b_dtype, "dtype_tag") else self.b_dtype,
             a_is_k_major,
             b_is_k_major,
             scale_in_a,
@@ -674,10 +637,10 @@ class TensorCoreIntrinEmitter(MMAIntrinEmitter):
         )
         return lift(desc)
 
-    def make_mma_load_layout(self, local_buf: Buffer, matrix: str = "A") -> T.Fragment:
+    def make_mma_load_layout(self, local_buf: Var, matrix: str = "A") -> T.Fragment:
         raise NotImplementedError
 
-    def make_mma_store_layout(self, tmem_buf: Buffer, *, operand: str = "C", is_ts: bool = False) -> Layout:
+    def make_mma_store_layout(self, tmem_buf: Var, *, operand: str = "C", is_ts: bool = False) -> Layout:
         """Create the TMEM layout of one TCGEN5MMA operand for the layout map.
 
         Requires ``self.meta`` initialized via ``get_tcgen5_mma_meta()``; the
@@ -704,8 +667,8 @@ class TensorCoreIntrinEmitter(MMAIntrinEmitter):
             int(m),
             int(n),
             int(k),
-            self.a_dtype,
-            self.accum_dtype,
+            self.a_dtype.dtype_tag if hasattr(self.a_dtype, "dtype_tag") else self.a_dtype,
+            self.accum_dtype.dtype_tag if hasattr(self.accum_dtype, "dtype_tag") else self.accum_dtype,
             bool(disable_2cta),
             bool(disable_ws),
         )
@@ -718,9 +681,9 @@ class TensorCoreIntrinEmitter(MMAIntrinEmitter):
             atom_m,
             atom_n,
             atom_k,
-            self.a_dtype,
-            self.b_dtype,
-            self.accum_dtype,
+            self.a_dtype.dtype_tag if hasattr(self.a_dtype, "dtype_tag") else self.a_dtype,
+            self.b_dtype.dtype_tag if hasattr(self.b_dtype, "dtype_tag") else self.b_dtype,
+            self.accum_dtype.dtype_tag if hasattr(self.accum_dtype, "dtype_tag") else self.accum_dtype,
             a_is_k_major,
             b_is_k_major,
             scale_in_a,
@@ -756,31 +719,31 @@ class TensorCoreIntrinEmitter(MMAIntrinEmitter):
 
     @staticmethod
     def _access_ptr_from(buffer_or_load_or_region, access_type: str = "r"):
-        """Resolve an access pointer from a Buffer, BufferLoad, or BufferRegion."""
-        if isinstance(buffer_or_load_or_region, Buffer):
-            return buffer_or_load_or_region.access_ptr(access_type)
-        elif isinstance(buffer_or_load_or_region, BufferLoad):
+        """Resolve an access pointer from a TensorVar, TensorLoad, or TensorRegion."""
+        if tirx.is_tensor_var(buffer_or_load_or_region):
+            return tensor_access_ptr(buffer_or_load_or_region, access_type)
+        elif isinstance(buffer_or_load_or_region, TensorLoad):
             buffer_load = buffer_or_load_or_region
             offset, stride = 0, 1
-            buffer = buffer_load.buffer
+            buffer = buffer_load.source
             for i, shape in enumerate(reversed(buffer.shape)):
                 indice = buffer_load.indices[len(buffer_load.indices) - i - 1]
-                if isinstance(indice, tvm.tirx.Ramp):
+                if isinstance(indice, prim.Ramp):
                     offset += indice.base * stride
-                elif isinstance(indice, (tvm.tirx.IntImm, tvm.tirx.PrimExpr)):
+                elif isinstance(indice, (ir.IntImm, PrimExpr)):
                     offset += indice * stride
                 else:
                     raise ValueError(f"Unsupported index type: {type(indice)}")
                 stride *= shape
-            return buffer.access_ptr(access_type, offset=offset)
-        elif isinstance(buffer_or_load_or_region, BufferRegion):
+            return tensor_access_ptr(buffer, access_type, offset=offset)
+        elif isinstance(buffer_or_load_or_region, TensorRegion):
             buffer_region = buffer_or_load_or_region
-            buffer = buffer_region.buffer
+            buffer = buffer_region.source
             offset, stride = 0, 1
             for i, shape in enumerate(reversed(buffer.shape)):
-                offset += buffer_region.region[len(buffer_region.region) - i - 1].min * stride
+                offset += buffer_region.region[len(buffer_region.region) - i - 1].begin * stride
                 stride *= shape
-            return buffer.access_ptr(access_type, offset=offset)
+            return tensor_access_ptr(buffer, access_type, offset=offset)
         else:
             raise ValueError(f"Unsupported buffer type: {type(buffer_or_load_or_region)}")
 
@@ -790,58 +753,38 @@ class TensorCoreIntrinEmitter(MMAIntrinEmitter):
         """Compute B descriptor parameters from the B shared buffer via the CuTe
         ``make_umma_desc`` port. The returned ``TCGEN05DescriptorParams`` is passed
         to ``init_tcgen05_b_desc()`` and ``tcgen05_*_atom()``.
-
-        Parameters
-        ----------
-        B_buf : Buffer or BufferRegion
-            The B operand in shared memory.
         """
         assert self.b_shared_layout is not None, "TCGEN05 B operand has no shared layout to decode"
         return compute_umma_descriptor(
             self.b_shared_layout,
-            B_buf.buffer if isinstance(B_buf, BufferRegion) else B_buf,
+            B_buf.source if isinstance(B_buf, TensorRegion) else B_buf,
             transposed=not self.b_transposed,
             micro_size_k=self.micro_size_k,
-            region=list(B_buf.region) if isinstance(B_buf, BufferRegion) else None,
+            region=list(B_buf.region) if isinstance(B_buf, TensorRegion) else None,
         )
 
     def compute_tcgen05_a_desc_params(self, A_buf) -> TCGEN05DescriptorParams:
         """Compute A descriptor parameters from the A shared buffer (SS variant)
         via the CuTe ``make_umma_desc`` port.
-
-        Parameters
-        ----------
-        A_buf : Buffer or BufferRegion
-            The A operand in shared memory.
         """
         assert self.a_shared_layout is not None, "TCGEN05 A operand has no shared layout to decode"
         return compute_umma_descriptor(
             self.a_shared_layout,
-            A_buf.buffer if isinstance(A_buf, BufferRegion) else A_buf,
+            A_buf.source if isinstance(A_buf, TensorRegion) else A_buf,
             transposed=self.a_transposed,
             micro_size_k=self.micro_size_k,
-            region=list(A_buf.region) if isinstance(A_buf, BufferRegion) else None,
+            region=list(A_buf.region) if isinstance(A_buf, TensorRegion) else None,
         )
 
     # -- Descriptor initialization (emit TIR) --
 
     def init_tcgen05_b_desc(self, desc_b, B_buf, b_params: TCGEN05DescriptorParams):
-        """Emit TIR to initialize a pre-allocated TCGEN05 B descriptor.
-
-        Parameters
-        ----------
-        desc_b : Buffer
-            A descriptor buffer allocated via ``T.alloc_tcgen05_smem_desc()``.
-        B_buf : Buffer or BufferRegion
-            The B operand in shared memory.
-        b_params : TCGEN05DescriptorParams
-            Pre-computed parameters from ``compute_tcgen05_b_desc_params()``.
-        """
+        """Emit TIR to initialize a pre-allocated TCGEN05 B descriptor."""
         lbo = b_params.leading_byte_offset
         sbo = b_params.stride_byte_offset
         swizzle_mode = b_params.swizzle_mode.tcgen05_layout_type()
         slice_byte_offset = b_params.slice_byte_offset
-        B_base_ptr = self._as_buffer(B_buf).access_ptr("r")
+        B_base_ptr = tensor_access_ptr(self._as_buffer(B_buf), "r")
         if not isinstance(slice_byte_offset, int):
             # A dynamic slice. Use `increase_descriptor_offset` to represent the dynamic offset, to share a common base pointer.
             is_sliced = True
@@ -862,22 +805,12 @@ class TensorCoreIntrinEmitter(MMAIntrinEmitter):
         return _init_b(desc_b, B_base_ptr)
 
     def init_tcgen05_a_desc(self, desc_a, A_buf, a_params: TCGEN05DescriptorParams):
-        """Emit TIR to initialize a pre-allocated TCGEN05 A descriptor (SS variant).
-
-        Parameters
-        ----------
-        desc_a : Buffer
-            A descriptor buffer allocated via ``T.alloc_tcgen05_smem_desc()``.
-        A_buf : Buffer or BufferRegion
-            The A operand in shared memory.
-        a_params : TCGEN05DescriptorParams
-            Pre-computed parameters from ``compute_tcgen05_a_desc_params()``.
-        """
+        """Emit TIR to initialize a pre-allocated TCGEN05 A descriptor (SS variant)."""
         lbo = a_params.leading_byte_offset
         sbo = a_params.stride_byte_offset
         swizzle_mode = a_params.swizzle_mode.tcgen05_layout_type()
         slice_byte_offset = a_params.slice_byte_offset
-        A_base_ptr = self._as_buffer(A_buf).access_ptr("r")
+        A_base_ptr = tensor_access_ptr(self._as_buffer(A_buf), "r")
         if not isinstance(slice_byte_offset, int):
             is_sliced = True
         elif slice_byte_offset != 0:

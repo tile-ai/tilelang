@@ -4,14 +4,18 @@ import torch
 import tilelang
 import tilelang.language as T
 import tilelang.testing
-from tvm import tirx
+from tilelang import tvm
+
+ir = tvm.ir
+prim = tvm.prim
+tirx = tvm.tirx
 
 
 def test_shuffle_is_reexported_from_tir_ir():
     from tilelang.language.tir import ir as tir_ir
 
-    assert tir_ir.Shuffle is tirx.Shuffle
-    assert T.Shuffle is tirx.Shuffle
+    assert tir_ir.Shuffle is prim.Shuffle
+    assert T.Shuffle is prim.Shuffle
     assert "Shuffle" in tir_ir.__all__
 
 
@@ -27,15 +31,15 @@ def test_extract_lane_builds_shuffle(dtype, lane, expected_dtype):
     vector = tirx.Var("vector", dtype)
     result = T.extract_lane(vector, lane)
 
-    assert isinstance(result, tirx.Shuffle)
-    assert str(result.dtype) == expected_dtype
+    assert isinstance(result, prim.Shuffle)
+    assert str(result.ty) == expected_dtype
     assert result.vectors[0].same_as(vector)
     assert result.indices[0].value == lane
 
 
 def test_extract_lane_accepts_int_imm():
     vector = tirx.Var("vector", "bfloat16x2")
-    result = T.extract_lane(vector, tirx.IntImm("int32", 1))
+    result = T.extract_lane(vector, ir.IntImm("int32", 1))
 
     assert result.indices[0].value == 1
 
@@ -43,7 +47,7 @@ def test_extract_lane_accepts_int_imm():
 def test_extract_lane_validates_inputs():
     vector = tirx.Var("vector", "bfloat16x2")
 
-    with pytest.raises(TypeError, match="expects a PrimExpr"):
+    with pytest.raises(TypeError, match=r"expects a (?:PrimExpr|primitive Expr)"):
         T.extract_lane(1, 0)
     with pytest.raises(ValueError, match="expects a vector expression"):
         T.extract_lane(tirx.Var("scalar", "bfloat16"), 0)

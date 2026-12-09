@@ -140,16 +140,17 @@ def load_example(path: str) -> ModuleType:
 
 
 def discover_prim_func(module: ModuleType):
-    """Return the first ``@tilelang.jit`` / PrimFunc in module order (D2, 古法: one piece)."""
+    """Return the first ``@tilelang.jit`` / Function in module order (D2, 古法: one piece)."""
+    from tvm_tirx import tirx
     from tilelang.jit import JITImpl
     from tilelang.language.eager import PrimFunc
 
     for obj in vars(module).values():
         if isinstance(obj, JITImpl):
             return obj.get_tir()
-        if isinstance(obj, PrimFunc):
+        if isinstance(obj, (PrimFunc, tirx.Function)):
             return obj
-    raise RuntimeError("no @tilelang.jit kernel or PrimFunc found")
+    raise RuntimeError("no @tilelang.jit kernel or Function found")
 
 
 def _pass_context_config() -> dict:
@@ -179,8 +180,8 @@ def compile_kernel_source(func, target: str | dict[str, str] = DEFAULT_TARGET) -
 
     Parameters
     ----------
-    func : PrimFunc or IRModule
-        Kernel from ``JITImpl.get_tir()`` or a PrimFunc. No tensor args.
+    func : tirx.Function or IRModule
+        Kernel from ``JITImpl.get_tir()`` or a tirx.Function. No tensor args.
     target : str or dict, optional
         Explicit target. Strings go through :func:`resolve_target`. Default ``c``.
 
@@ -190,7 +191,7 @@ def compile_kernel_source(func, target: str | dict[str, str] = DEFAULT_TARGET) -
         Non-empty ``CompiledArtifact.kernel_source`` from existing ``lower()``.
     """
     import tilelang
-    from tvm.target import Target
+    from tvm_tirx.target import Target
 
     if isinstance(target, str):
         target = resolve_target(target)
@@ -198,9 +199,8 @@ def compile_kernel_source(func, target: str | dict[str, str] = DEFAULT_TARGET) -
     # of leaking AttributeError from AnnotateDeviceBoundTmaCopies.
     if _is_cuda_target(target) and not cuda_codegen_available():
         raise RuntimeError(_CUDA_FFI_MISSING)
-    # Match JITKernel._compile_artifact: LayoutInference reads Target.current().
     resolved = target if isinstance(target, Target) else Target(target)
-    with tilelang.transform.PassContext(opt_level=3, config=_pass_context_config()), resolved:
+    with tilelang.transform.PassContext(opt_level=3, config=_pass_context_config()):
         artifact = tilelang.lower(func, target=resolved, enable_device_compile=False)
     source = artifact.kernel_source
     if not source or not str(source).strip():

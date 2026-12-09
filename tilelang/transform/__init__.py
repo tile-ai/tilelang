@@ -4,8 +4,8 @@
 from . import _ffi_api
 from .simplify import Simplify, simplify_prim_func, LetInline  # noqa: F401
 from .pass_config import PassConfigKey  # noqa: F401
-from tilelang import tvm as tvm  # noqa: F401
-from tvm.ir.transform import PassContext  # noqa: F401
+import tvm_tirx as tvm  # noqa: F401
+from tvm_tirx.ir.transform import PassContext  # noqa: F401
 from .add_bufstore_wrapper import AddWrapperForSingleBufStore  # noqa: F401
 from .hoist_broadcast_values import HoistBroadcastValues  # noqa: F401
 from .decouple_type_cast import DecoupleTypeCast  # noqa: F401
@@ -470,6 +470,11 @@ def VerifyReducerConsumed():
         tvm.transform.Pass: The verification pass.
     """
     return _ffi_api.VerifyReducerConsumed()  # type: ignore
+
+
+def UnwrapLexicalAllocScope():
+    """Unwrap tl.lexical_alloc_scope RegionStmts before host/LLVM/C codegen."""
+    return _ffi_api.UnwrapLexicalAllocScope()  # type: ignore
 
 
 def UnrollLoop():

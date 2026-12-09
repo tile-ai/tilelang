@@ -1,10 +1,12 @@
 import pytest
+import tvm_ffi
 
 import tilelang as tl
 import tilelang.language as T
+from tilelang.language.proxy import _make_tile_layout
 import tilelang.testing
 from tilelang import tvm
-from tvm.tirx.stmt_functor import post_order_visit
+from tvm_tirx import ir, prim, tirx
 
 
 _TARGET = tvm.target.Target({"kind": "cuda", "arch": "sm_80"})
@@ -14,40 +16,38 @@ _SM90_TARGET = tvm.target.Target({"kind": "cuda", "arch": "sm_90"})
 
 def _run_layout_inference(func):
     mod = tvm.IRModule({"main": func})
-    with _TARGET:
-        mod = tvm.tirx.transform.BindTarget(_TARGET)(mod)
-        mod = tl.transform.MaterializeKernelLaunch()(mod)
-        return tl.transform.LayoutInference()(mod)
+    mod = tirx.transform.BindTarget(_TARGET)(mod)
+    mod = tl.transform.MaterializeKernelLaunch()(mod)
+    return tl.transform.LayoutInference()(mod)
 
 
 def _run_vectorized_loop_legalizer(func):
     mod = tvm.IRModule({"main": func})
-    with _TARGET:
-        return tl.transform.LegalizeVectorizedLoop()(mod)
+    mod = tirx.transform.BindTarget(_TARGET)(mod)
+    return tl.transform.LegalizeVectorizedLoop()(mod)
 
 
 def _run_vectorize_loop(func, target=_SM90_TARGET):
     mod = tvm.IRModule.from_expr(func.with_attr("global_symbol", "main"))
-    with target:
-        mod = tvm.tirx.transform.BindTarget(target)(mod)
-        mod = tl.transform.LowerAccessPtr()(mod)
-        mod = tl.transform.FlattenBuffer()(mod)
-        return tl.transform.VectorizeLoop()(mod)
+    mod = tirx.transform.BindTarget(target)(mod)
+    mod = tl.transform.LowerAccessPtr()(mod)
+    mod = tl.transform.FlattenBuffer()(mod)
+    return tl.transform.VectorizeLoop()(mod)
 
 
 @tilelang.testing.requires_cuda
 def test_nested_vectorized_loop_uses_inner_min():
-    tir = tvm.tirx
-    a = tir.decl_buffer((16,), "int32", name="A")
-    b = tir.decl_buffer((16,), "int32", name="B")
-    outer, inner = tir.Var("j", "int32"), tir.Var("i", "int32")
+    a = ir.Var("A", tirx.TensorType((16,), "int32", scope="global"))
+    b = ir.Var("B", tirx.TensorType((16,), "int32", scope="global"))
+    outer, inner = ir.Var("j", "int32"), ir.Var("i", "int32")
     index = outer * 8 + inner
-    body = tir.BufferStore(b, tir.BufferLoad(a, [index]) + 1, [index])
-    inner_loop = tir.For(inner, 2, 4, tir.ForKind.SERIAL, body)
-    main = tir.PrimFunc(
-        [a.data, b.data],
-        tir.For(outer, 0, 2, tir.ForKind.VECTORIZED, inner_loop),
-        buffer_map={a.data: a, b.data: b},
+    body = ir.TensorStore(b, [index], ir.TensorLoad(a, [index]) + 1)
+    inner_loop = ir.For(inner, 2, 6, 1, ir.ForKind.DEFAULT, ir.SeqStmt([body]))
+    main = tirx.Function(
+        [a, b],
+        ir.SeqStmt([ir.For(outer, 0, 2, 1, ir.ForKind.VECTORIZED, ir.SeqStmt([inner_loop]))]),
+        ir.PrimType("void"),
+        ir.DictAttrs({"global_symbol": "main"}),
     )
 
     transformed = _run_vectorized_loop_legalizer(main)
@@ -59,10 +59,10 @@ def _atomic_op_names(func):
     names = []
 
     def collect(node):
-        if isinstance(node, tvm.tirx.Call) and hasattr(node.op, "name") and node.op.name.startswith("tl.atomic_add"):
+        if isinstance(node, ir.Call) and isinstance(node.op, ir.Op) and node.op.name.startswith("tl.atomic_add"):
             names.append(node.op.name)
 
-    post_order_visit(func.body, collect)
+    tvm_ffi.structural_walk(func.body, collect, order="post")
     return names
 
 
@@ -70,29 +70,28 @@ def _loop_kinds(func):
     kinds = []
 
     def collect(node):
-        if isinstance(node, tvm.tirx.For):
+        if isinstance(node, ir.For):
             kinds.append(node.kind)
 
-    post_order_visit(func.body, collect)
+    tvm_ffi.structural_walk(func.body, collect, order="post")
     return kinds
 
 
 def _undefined_local_vars(func):
-    defined_vars = [*func.params, *(buffer.data for buffer in func.buffer_map.values())]
-    return tvm.tirx.analysis.undefined_vars(func.body, defined_vars)
+    return tirx.analysis.undefined_vars(func.body, list(func.params))
 
 
 def test_fp32_shared_atomic_stays_scalar_on_sm90():
     @T.prim_func
     def main(A: T.Tensor((4,), T.float32)):
-        shared = T.alloc_buffer((4,), "float32", scope="shared")
+        shared = T.alloc_shared((4,), "float32", scope="shared")
         for i in T.vectorized(4):
             T.atomic_add(shared[i], A[i])
 
     transformed = _run_vectorize_loop(main)
 
     assert _atomic_op_names(transformed["main"]) == ["tl.atomic_add_elem_op"]
-    assert _loop_kinds(transformed["main"]) == [tvm.tirx.ForKind.SERIAL]
+    assert _loop_kinds(transformed["main"]) == [ir.ForKind.DEFAULT]
     assert not _undefined_local_vars(transformed["main"])
 
 
@@ -105,7 +104,7 @@ def test_fp32_atomic_stays_scalar_on_sm89():
     transformed = _run_vectorize_loop(main, _SM89_TARGET)
 
     assert _atomic_op_names(transformed["main"]) == ["tl.atomic_add_elem_op"]
-    assert _loop_kinds(transformed["main"]) == [tvm.tirx.ForKind.SERIAL]
+    assert _loop_kinds(transformed["main"]) == [ir.ForKind.DEFAULT]
     assert not _undefined_local_vars(transformed["main"])
 
 
@@ -123,7 +122,7 @@ def test_fp32_global_atomic_keeps_x4_vectorization_on_sm90():
 def test_fp16_shared_atomic_keeps_x2_vectorization_on_sm90():
     @T.prim_func
     def main(A: T.Tensor((2,), T.float16)):
-        shared = T.alloc_buffer((2,), "float16", scope="shared")
+        shared = T.alloc_shared((2,), "float16", scope="shared")
         for i in T.vectorized(2):
             T.atomic_add(shared[i], A[i])
 
@@ -136,10 +135,10 @@ def _vectorized_extents(func):
     extents = []
 
     def collect(node):
-        if isinstance(node, tvm.tirx.For) and node.kind == tvm.tirx.ForKind.VECTORIZED:
-            extents.append(int(node.extent))
+        if isinstance(node, ir.For) and node.kind == ir.ForKind.VECTORIZED:
+            extents.append(int(node.end) - int(node.begin))
 
-    post_order_visit(func.body, collect)
+    tvm_ffi.structural_walk(func.body, collect, order="post")
     return extents
 
 
@@ -147,25 +146,25 @@ def _plan_atomic_loop(
     index, pointer_form="access_ptr", dtype="float32", scope="global", shape=(64,), strides=None, elem_offset=0, loop_min=0
 ):
     """Check the planner before the execution vectorizer can scalarize anything."""
-    tir = tvm.tirx
-    i = tir.Var("i", "int32")
-    offset = tir.Var("offset", "int64")
-    source = tir.decl_buffer((8,), dtype, name="source")
-    output = tir.decl_buffer(shape, dtype, name="output", scope=scope, strides=strides, elem_offset=elem_offset)
+    i = ir.Var("i", "int32")
+    offset = ir.Var("offset", "int64")
+    layout = _make_tile_layout(shape, strides, elem_offset if elem_offset != 0 else None)
+    source = ir.Var("source", tirx.TensorType((8,), dtype, scope="global"))
+    output = ir.Var("output", tirx.TensorType(shape, dtype, scope=scope or "global", layout=layout))
     indices = index(i, offset)
     if not isinstance(indices, list):
         indices = [indices]
-    load = tir.BufferLoad(output, indices)
+    load = ir.TensorLoad(output, indices)
     if pointer_form == "access_ptr":
-        ptr = tir.call_intrin("handle", tvm.ir.Op.get("tl.access_ptr"), load, 1, 3)
+        ptr = T.call_intrin("handle", "tl.access_ptr", load, 1, 3)
     elif pointer_form == "address_of":
-        ptr = tir.call_intrin("handle", tvm.ir.Op.get("tirx.address_of"), load)
+        ptr = T.call_intrin("handle", "tirx.address_of", load)
     else:
         assert len(indices) == 1
-        ptr = tir.tvm_access_ptr(tir.type_annotation(dtype), output.data, indices[0], 1, 3)
-    atomic = tir.call_intrin("handle", tvm.ir.Op.get("tl.atomic_add_elem_op"), ptr, source[i - loop_min], 0)
-    body = tir.For(i, loop_min, 8, tir.ForKind.VECTORIZED, tir.Evaluate(atomic))
-    func = tir.PrimFunc([source, output, offset], body).with_attr("global_symbol", "main")
+        ptr = T.tvm_access_ptr(ir.Call(ir.Op.get("tl.type_annotation"), [], ty=ir.PrimType(dtype)), output.data, indices[0], 1, 3)
+    atomic = T.call_intrin("handle", "tl.atomic_add_elem_op", ptr, ir.TensorLoad(source, [i - loop_min]), 0)
+    body = ir.For(i, loop_min, loop_min + 8, 1, ir.ForKind.VECTORIZED, ir.SeqStmt([ir.Evaluate(atomic)]))
+    func = tirx.Function([source, output, offset], ir.SeqStmt([body]), ir.PrimType("void"), ir.DictAttrs({"global_symbol": "main"}))
     return tvm.IRModule({"main": func})
 
 
@@ -177,28 +176,32 @@ def _plan_atomic_loop(
 )
 def test_atomic_plan_uses_loop_min(loop_min, index, width, pointer_form):
     mod = _plan_atomic_loop(index, pointer_form, loop_min=loop_min)
-    with _SM90_TARGET:
-        planned = tl.transform.LegalizeVectorizedLoop()(mod)
-        assert _vectorized_extents(planned["main"]) == [width]
-        lowered = tl.transform.FlattenBuffer()(tl.transform.LowerAccessPtr()(planned))
-        emitted = tl.transform.VectorizeLoop()(lowered)
+    mod = tirx.transform.BindTarget(_SM90_TARGET)(mod)
+    planned = tl.transform.LegalizeVectorizedLoop()(mod)
+    assert _vectorized_extents(planned["main"]) == [width]
+    lowered = tl.transform.FlattenBuffer()(tl.transform.LowerAccessPtr()(planned))
+    emitted = tl.transform.VectorizeLoop()(lowered)
     assert _atomic_op_names(emitted["main"]) == [f"tl.atomic_addx{width}_elem_op"]
     assert not _undefined_local_vars(emitted["main"])
 
 
 @pytest.mark.parametrize("access", ["broadcast", "condition"])
 def test_vector_group_boundary_is_relative_to_min(access):
-    tir = tvm.tirx
-    a = tir.decl_buffer((2,), "int32", name="A")
-    b = tir.decl_buffer((4,), "int32", name="B")
-    i = tir.Var("i", "int32")
+    a = ir.Var("A", tirx.TensorType((2,), "int32", scope="global"))
+    b = ir.Var("B", tirx.TensorType((4,), "int32", scope="global"))
+    i = ir.Var("i", "int32")
     if access == "broadcast":
-        body = tir.BufferStore(b, a[i // 4], [i - 2])
+        body = ir.TensorStore(b, [i - 2], ir.TensorLoad(a, [prim.floordiv(i, 4)]))
     else:
-        body = tir.IfThenElse(i // 4 == 0, tir.BufferStore(b, i, [i - 2]), None)
-    func = tir.PrimFunc([a, b], tir.For(i, 2, 4, tir.ForKind.VECTORIZED, body))
-    with tvm.target.Target("c"):
-        planned = tl.transform.LegalizeVectorizedLoop()(tvm.IRModule.from_expr(func))
+        body = ir.If(prim.floordiv(i, 4) == 0, ir.SeqStmt([ir.TensorStore(b, [i - 2], i)]), None)
+    func = tirx.Function(
+        [a, b],
+        ir.SeqStmt([ir.For(i, 2, 6, 1, ir.ForKind.VECTORIZED, ir.SeqStmt([body]))]),
+        ir.PrimType("void"),
+        ir.DictAttrs({"global_symbol": "main"}),
+    )
+    mod = tirx.transform.BindTarget(tvm.target.Target("c"))(tvm.IRModule.from_expr(func))
+    planned = tl.transform.LegalizeVectorizedLoop()(mod)
     # At width 4 the lane values of i // 4 are [0, 0, 1, 1], not uniform.
     assert _vectorized_extents(planned["main"]) == [2]
 
@@ -224,12 +227,12 @@ def test_vector_group_boundary_is_relative_to_min(access):
 )
 def test_atomic_destination_width_is_planned(index, width, pointer_form):
     mod = _plan_atomic_loop(index, pointer_form)
-    with _SM90_TARGET:
-        planned = tl.transform.LegalizeVectorizedLoop()(mod)
-        assert _vectorized_extents(planned["main"]) == ([width] if width > 1 else [])
-        lowered = tl.transform.LowerAccessPtr()(planned)
-        lowered = tl.transform.FlattenBuffer()(lowered)
-        emitted = tl.transform.VectorizeLoop()(lowered)
+    mod = tirx.transform.BindTarget(_SM90_TARGET)(mod)
+    planned = tl.transform.LegalizeVectorizedLoop()(mod)
+    assert _vectorized_extents(planned["main"]) == ([width] if width > 1 else [])
+    lowered = tl.transform.LowerAccessPtr()(planned)
+    lowered = tl.transform.FlattenBuffer()(lowered)
+    emitted = tl.transform.VectorizeLoop()(lowered)
     op = f"tl.atomic_addx{width}_elem_op" if width > 1 else "tl.atomic_add_elem_op"
     assert _atomic_op_names(emitted["main"]) == [op]
     assert not _undefined_local_vars(emitted["main"])
@@ -251,12 +254,12 @@ def test_atomic_destination_width_is_planned(index, width, pointer_form):
 )
 def test_atomic_capability_limits_the_plan(dtype, scope, target, width, pointer_form):
     mod = _plan_atomic_loop(lambda i, _: i, pointer_form=pointer_form, dtype=dtype, scope=scope)
-    with target:
-        planned = tl.transform.LegalizeVectorizedLoop()(mod)
-        assert _vectorized_extents(planned["main"]) == ([width] if width > 1 else [])
-        lowered = tl.transform.LowerAccessPtr()(planned)
-        lowered = tl.transform.FlattenBuffer()(lowered)
-        emitted = tl.transform.VectorizeLoop()(lowered)
+    mod = tirx.transform.BindTarget(target)(mod)
+    planned = tl.transform.LegalizeVectorizedLoop()(mod)
+    assert _vectorized_extents(planned["main"]) == ([width] if width > 1 else [])
+    lowered = tl.transform.LowerAccessPtr()(planned)
+    lowered = tl.transform.FlattenBuffer()(lowered)
+    emitted = tl.transform.VectorizeLoop()(lowered)
     op = f"tl.atomic_addx{width}_elem_op" if width > 1 else "tl.atomic_add_elem_op"
     assert _atomic_op_names(emitted["main"]) == [op]
 
@@ -265,8 +268,8 @@ def test_atomic_capability_limits_the_plan(dtype, scope, target, width, pointer_
 @pytest.mark.parametrize("strides,elem_offset,width", [(None, 0, 4), ((4, 2), 0, 1), (None, 2, 2)])
 def test_atomic_plan_uses_physical_offset(strides, elem_offset, width):
     mod = _plan_atomic_loop(lambda i, _: [i // 2, i % 2], shape=(4, 2), strides=strides, elem_offset=elem_offset)
-    with _SM90_TARGET:
-        planned = tl.transform.LegalizeVectorizedLoop()(mod)
+    mod = tirx.transform.BindTarget(_SM90_TARGET)(mod)
+    planned = tl.transform.LegalizeVectorizedLoop()(mod)
     assert _vectorized_extents(planned["main"]) == ([width] if width > 1 else [])
 
 
@@ -362,9 +365,9 @@ def test_large_int32_bounded_residual_access_ptr_does_not_abort():
                 T.evaluate(
                     T.call_intrin(
                         "float32",
-                        tvm.tirx.op.Op.get("tl.atomic_add_elem_op"),
+                        "tl.atomic_add_elem_op",
                         T.tvm_access_ptr(
-                            T.type_annotation("float32"),
+                            T.call_intrin("float32", "tl.type_annotation"),
                             A.data,
                             (i - (i // group_size) * group_size) * stride,
                             1,
@@ -382,31 +385,30 @@ def test_overflow_promotion_preserves_let_var_binding():
     """Promoted Let bodies must reference the rewritten binder."""
     extent = 4
     stride = 600_000_000
-    loop_var = tvm.tirx.Var("i", "int32")
-    let_var = tvm.tirx.Var("offset", "int32")
-    input_buffer = tvm.tirx.decl_buffer((2_000_000_000,), "float32", name="A")
-    output_buffer = tvm.tirx.decl_buffer((extent,), "float32", name="output")
+    loop_var = ir.Var("i", "int32")
+    let_var = ir.Var("offset", "int32")
+    input_buffer = ir.Var("A", tirx.TensorType((2_000_000_000,), "float32", scope="global"))
+    output_buffer = ir.Var("output", tirx.TensorType((extent,), "float32", scope="global"))
     scaled_offset = loop_var * stride
-    index = tvm.tirx.Let(let_var, scaled_offset, let_var - scaled_offset)
-    body = tvm.tirx.BufferStore(
+    index = prim.Let(let_var, scaled_offset, let_var - scaled_offset)
+    body = ir.TensorStore(
         output_buffer,
-        tvm.tirx.BufferLoad(input_buffer, [index]),
         [loop_var],
+        ir.TensorLoad(input_buffer, [index]),
     )
-    loop = tvm.tirx.For(
+    loop = ir.For(
         loop_var,
         0,
         extent,
-        tvm.tirx.ForKind.VECTORIZED,
-        body,
+        1,
+        ir.ForKind.VECTORIZED,
+        ir.SeqStmt([body]),
     )
-    func = tvm.tirx.PrimFunc(
-        [input_buffer.data, output_buffer.data],
-        loop,
-        buffer_map={
-            input_buffer.data: input_buffer,
-            output_buffer.data: output_buffer,
-        },
+    func = tirx.Function(
+        [input_buffer, output_buffer],
+        ir.SeqStmt([loop]),
+        ir.PrimType("void"),
+        ir.DictAttrs({"global_symbol": "main"}),
     )
 
     transformed = _run_vectorized_loop_legalizer(func)
@@ -437,19 +439,19 @@ def test_large_int32_affine_index_under_int64_cast_does_not_abort():
     bindings = []
 
     def collect(node):
-        if isinstance(node, tvm.tirx.BufferLoad) and node.buffer.name == "A":
+        if isinstance(node, ir.TensorLoad) and node.source.name == "A":
             load_indices.append(node.indices[0])
-        elif isinstance(node, tvm.tirx.Bind):
+        elif isinstance(node, ir.Bind):
             bindings.append((node.var, node.value))
 
-    post_order_visit(main.body, collect)
+    tvm_ffi.structural_walk(main.body, collect, order="post")
     assert len(load_indices) == 1
-    assert isinstance(load_indices[0], tvm.tirx.Var)
+    assert isinstance(load_indices[0], ir.Var)
     cast_values = [value for var, value in bindings if var.same_as(load_indices[0])]
     assert len(cast_values) == 1
-    assert isinstance(cast_values[0], tvm.tirx.Cast)
-    assert str(cast_values[0].dtype) == "int64"
-    assert str(cast_values[0].value.dtype) == "int32"
+    assert isinstance(cast_values[0], prim.Cast)
+    assert str(cast_values[0].ty) == "int64"
+    assert str(cast_values[0].value.ty) == "int32"
 
     _run_layout_inference(main)
 

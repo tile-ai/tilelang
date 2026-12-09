@@ -5,18 +5,14 @@
  */
 
 #include "./atomic_reduce.h"
-#include "support/check.h"
-#include "utils.h"
-#include <tvm/ir/cast.h>
-#include <tvm/tirx/builtin.h>
-#include <tvm/tirx/op.h>
-#include <tvm/tirx/op_attr_types.h>
-
-#include "../layout/layout.h"
-
-#include "builtin.h"
 
 #include <vector>
+
+#include "../layout/layout.h"
+#include "builtin.h"
+#include "support/check.h"
+#include "support/tirx_compat.h"
+#include "utils.h"
 
 namespace tvm {
 namespace tl {
@@ -65,7 +61,7 @@ void RegisterAtomicReduceImpl(AtomicReduceImpl impl) {
 // AtomicMax Implementation
 // ============================================================================
 
-AtomicMax::AtomicMax(Array<PrimExpr> args, Map<String, ObjectRef> annotations) {
+AtomicMax::AtomicMax(Array<Expr> args, OpAnnotations annotations) {
   ICHECK(args.size() >= 2)
       << "AtomicMax expects at least 2 arguments (src, dst), got "
       << args.size();
@@ -74,28 +70,28 @@ AtomicMax::AtomicMax(Array<PrimExpr> args, Map<String, ObjectRef> annotations) {
 
   if (IsBufferLikeExpr(args[0])) {
     auto src_access = NormalizeToAccessRegion(args[0], kAccessRead);
-    node->src = src_access.region->buffer;
+    node->src = src_access.region->source.as_or_throw<tirx::TensorVar>();
     node->src_range = src_access.region->region;
     access_regions.push_back(std::move(src_access));
   } else {
-    node->src_value = args[0];
+    node->src_value = args[0].as_or_throw<PrimExpr>();
   }
 
   auto dst_access = NormalizeToAccessRegion(args[1], kAccessReadWrite);
   dst_access.access_mask = kAccessReadWrite;
-  node->dst = dst_access.region->buffer;
+  node->dst = dst_access.region->source.as_or_throw<tirx::TensorVar>();
   node->dst_range = dst_access.region->region;
   access_regions.push_back(std::move(dst_access));
   node->SetAccessRegions(std::move(access_regions));
 
-  node->annotations = annotations;
+  node->annotations = std::move(annotations);
   data_ = std::move(node);
 }
 
 TileOperator AtomicMaxNode::Clone() const {
   auto op = make_object<AtomicMaxNode>(*this);
   if (par_op_.defined()) {
-    op->par_op_ = Downcast<ParallelOp>(par_op_->Clone());
+    op->par_op_ = par_op_->Clone().as_or_throw<ParallelOp>();
   }
   return AtomicMax(op);
 }
@@ -106,7 +102,7 @@ const Op &AtomicMaxNode::GetElemOp() const { return atomic_max_elem_op(); }
 // AtomicMin Implementation
 // ============================================================================
 
-AtomicMin::AtomicMin(Array<PrimExpr> args, Map<String, ObjectRef> annotations) {
+AtomicMin::AtomicMin(Array<Expr> args, OpAnnotations annotations) {
   ICHECK(args.size() >= 2)
       << "AtomicMin expects at least 2 arguments (src, dst), got "
       << args.size();
@@ -115,28 +111,28 @@ AtomicMin::AtomicMin(Array<PrimExpr> args, Map<String, ObjectRef> annotations) {
 
   if (IsBufferLikeExpr(args[0])) {
     auto src_access = NormalizeToAccessRegion(args[0], kAccessRead);
-    node->src = src_access.region->buffer;
+    node->src = src_access.region->source.as_or_throw<tirx::TensorVar>();
     node->src_range = src_access.region->region;
     access_regions.push_back(std::move(src_access));
   } else {
-    node->src_value = args[0];
+    node->src_value = args[0].as_or_throw<PrimExpr>();
   }
 
   auto dst_access = NormalizeToAccessRegion(args[1], kAccessReadWrite);
   dst_access.access_mask = kAccessReadWrite;
-  node->dst = dst_access.region->buffer;
+  node->dst = dst_access.region->source.as_or_throw<tirx::TensorVar>();
   node->dst_range = dst_access.region->region;
   access_regions.push_back(std::move(dst_access));
   node->SetAccessRegions(std::move(access_regions));
 
-  node->annotations = annotations;
+  node->annotations = std::move(annotations);
   data_ = std::move(node);
 }
 
 TileOperator AtomicMinNode::Clone() const {
   auto op = make_object<AtomicMinNode>(*this);
   if (par_op_.defined()) {
-    op->par_op_ = Downcast<ParallelOp>(par_op_->Clone());
+    op->par_op_ = par_op_->Clone().as_or_throw<ParallelOp>();
   }
   return AtomicMin(op);
 }
@@ -150,7 +146,7 @@ LayoutMap AtomicOpBaseNode::InferLayout(const LayoutInferArgs &layout_args,
 }
 
 Stmt AtomicOpBaseNode::Lower(const LowerArgs &lower_args,
-                             arith::Analyzer *analyzer) const {
+                             AnalyzerContext *analyzer) const {
   return ResolveAtomicReduceImpl(lower_args.target)
       .lower(*this, lower_args, analyzer);
 }
@@ -160,18 +156,14 @@ Stmt AtomicOpBaseNode::Lower(const LowerArgs &lower_args,
 // ============================================================================
 
 TIR_REGISTER_TL_TILE_OP(AtomicMax, atomicmax)
-    .set_num_inputs(2)
-    .set_attr<TCallEffectKind>("TCallEffectKind",
-                               Integer(CallEffectKind::kOpaque));
 
 TIR_REGISTER_TL_TILE_OP(AtomicMin, atomicmin)
-    .set_num_inputs(2)
-    .set_attr<TCallEffectKind>("TCallEffectKind",
-                               Integer(CallEffectKind::kOpaque));
 
 TVM_FFI_STATIC_INIT_BLOCK() {
   AtomicMaxNode::RegisterReflection();
   AtomicMinNode::RegisterReflection();
+  RegisterMetadataDocTranslate<AtomicMaxNode>();
+  RegisterMetadataDocTranslate<AtomicMinNode>();
 }
 
 } // namespace tl

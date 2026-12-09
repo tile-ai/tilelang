@@ -2,12 +2,11 @@ from __future__ import annotations
 import tilelang.language as T
 from typing import Literal
 from collections.abc import Callable
-from tvm import DataType
-from tvm import tirx
-from tvm.ir import Range
-from tvm.tirx import PrimExpr, IndexMap, Buffer, Var, BufferRegion, BufferLoad
-from tilelang import tvm as tvm
-from tvm.runtime import convert
+from tvm_ffi import convert
+from tvm_tirx import ir, tirx
+from tvm_tirx.ir import Expr as PrimExpr, Range, TensorLoad, TensorRegion, Var
+from tvm_tirx.tirx import IndexMap
+from tilelang.language.dtypes import get_tvm_dtype
 from tilelang.utils import is_fragment, get_buffer_region_from_load
 from tilelang.cuda.intrinsics.layout.mma_sm70_layout import (
     shared_16x4_to_mma_a_32x4_layout,
@@ -187,7 +186,7 @@ class TensorCoreIntrinEmitter:
             )
             return lane_id, warp_n, warp_m
 
-    def ldmatrix_a(self, A_local_buf: Buffer, A_shared_buf: Buffer | BufferRegion, ki: PrimExpr, rk: PrimExpr | None = 0):
+    def ldmatrix_a(self, A_local_buf: Var, A_shared_buf: Var | TensorRegion, ki: PrimExpr, rk: PrimExpr | None = 0):
         """Load matrix A fragments from shared memory into per-thread local storage."""
         warp_row_tiles = self.warp_row_tiles
         warp_rows = self.warp_rows
@@ -205,10 +204,10 @@ class TensorCoreIntrinEmitter:
 
         # legalize shared buffer to region
         A_region = self._legalize_to_buffer_region(A_shared_buf)
-        A_buf = A_region.buffer
-        A_base0 = A_region.region[-2].min
-        A_base1 = A_region.region[-1].min
-        A_other = [r.min for r in A_region.region[:-2]]
+        A_buf = A_region.source
+        A_base0 = A_region.region[-2].begin
+        A_base1 = A_region.region[-1].begin
+        A_other = [r.begin for r in A_region.region[:-2]]
 
         @T.macro
         def _warp_ldmatrix_a(
@@ -229,7 +228,7 @@ class TensorCoreIntrinEmitter:
 
         return _warp_ldmatrix_a(A_local_buf, A_region, ki, thread_binding, rk)
 
-    def ldmatrix_b(self, B_local_buf: Buffer, B_shared_buf: Buffer | BufferRegion, ki: PrimExpr, rk: PrimExpr | None = 0):
+    def ldmatrix_b(self, B_local_buf: Var, B_shared_buf: Var | TensorRegion, ki: PrimExpr, rk: PrimExpr | None = 0):
         """Load matrix B fragments from shared memory into per-thread local storage."""
         warp_col_tiles = self.warp_col_tiles
         warp_cols = self.warp_cols
@@ -244,10 +243,10 @@ class TensorCoreIntrinEmitter:
 
         # legalize shared buffer to region
         B_region = self._legalize_to_buffer_region(B_shared_buf)
-        B_buf = B_region.buffer
-        B_base0 = B_region.region[-2].min
-        B_base1 = B_region.region[-1].min
-        B_other = [r.min for r in B_region.region[:-2]]
+        B_buf = B_region.source
+        B_base0 = B_region.region[-2].begin
+        B_base1 = B_region.region[-1].begin
+        B_other = [r.begin for r in B_region.region[:-2]]
 
         @T.macro
         def _warp_ldmatrix_b(
@@ -277,7 +276,7 @@ class TensorCoreIntrinEmitter:
 
         return _warp_ldmatrix_b(B_local_buf, B_region, ki, thread_binding, rk)
 
-    def mma(self, A_local_buf: Buffer, B_local_buf: Buffer, C_local_buf: Buffer, k_inner: PrimExpr | None = 0):
+    def mma(self, A_local_buf: Var, B_local_buf: Var, C_local_buf: Var, k_inner: PrimExpr | None = 0):
         """Issue SM70 MMA operations using the loaded A/B fragments."""
         warp_rows = self.warp_rows
         warp_cols = self.warp_cols
@@ -317,27 +316,11 @@ class TensorCoreIntrinEmitter:
 
         return _warp_mma(A_local_buf, B_local_buf, C_local_buf)
 
-    def make_mma_load_layout(self, local_buf: Buffer, matrix: Literal["A", "B"] = "A") -> T.Fragment:
+    def make_mma_load_layout(self, local_buf: Var, matrix: Literal["A", "B"] = "A") -> T.Fragment:
         """
         Create a layout function for storing MMA results into a fragment buffer.
         This layout is used in conjunction with `inverse_mma_store_layout` to
         map fragment indices to threads and local indices.
-
-        Parameters
-        ----------
-        local_buf : tirx.Buffer
-            The local buffer representing a fragment of a matrix.
-
-        Returns
-        -------
-        T.Fragment
-            A fragment object that describes how threads and indices
-            in `local_buf` are laid out.
-
-        Raises
-        ------
-        AssertionError
-            If `local_buf` is not detected to be a fragment buffer.
         """
         from tilelang.utils import is_fragment
 
@@ -345,7 +328,7 @@ class TensorCoreIntrinEmitter:
         matrix_is_a: bool = matrix == "A"
         matrix_is_b: bool = matrix == "B"
         dtype = self.a_dtype if matrix_is_a else self.b_dtype
-        dtype_bits = DataType(dtype).bits
+        dtype_bits = get_tvm_dtype(dtype).bits
         transposed = self.a_transposed if matrix_is_a else self.b_transposed
 
         # s represents spatial axis
@@ -431,7 +414,7 @@ class TensorCoreIntrinEmitter:
 
         return block_fragment
 
-    def make_mma_store_layout(self, local_buf: Buffer) -> T.Fragment:
+    def make_mma_store_layout(self, local_buf: Var) -> T.Fragment:
         """
         Create a layout function for storing MMA results into a fragment buffer.
         This layout is used in conjunction with `inverse_mma_store_layout` to
@@ -503,28 +486,23 @@ class TensorCoreIntrinEmitter:
         )
 
     @staticmethod
-    def _legalize_to_buffer_region(obj: Buffer | BufferLoad | BufferRegion) -> BufferRegion:
+    def _legalize_to_buffer_region(obj: Var | TensorLoad | TensorRegion) -> TensorRegion:
         """
-        Convert Buffer/BufferRegion/BufferLoad to a BufferRegion.
-
-        - Buffer -> full-region BufferRegion covering entire shape
-        - BufferRegion -> returned as-is
-        - BufferLoad -> best-effort convert via get_buffer_region_from_load;
-        if scalar, fall back to 1-sized ranges at given indices
+        Convert TensorVar/TensorRegion/TensorLoad to a TensorRegion.
         """
-        if isinstance(obj, BufferRegion):
+        if isinstance(obj, TensorRegion):
             return obj
-        if isinstance(obj, Buffer):
-            mins = [tirx.IntImm("int32", 0) for _ in obj.shape]
+        if tirx.is_tensor_var(obj):
+            mins = [ir.IntImm("int32", 0) for _ in obj.shape]
             ranges = [Range.from_min_extent(m, e) for m, e in zip(mins, obj.shape)]
-            return BufferRegion(obj, ranges)
-        if isinstance(obj, BufferLoad):
+            return TensorRegion(obj, ranges, obj.ty)
+        if isinstance(obj, TensorLoad):
             region = get_buffer_region_from_load(obj)
             if region is not None:
                 return region
             # Fallback: scalar load -> 1-sized ranges at indices
             mins = [idx for idx in obj.indices]
-            ones = [tirx.IntImm("int32", 1) for _ in obj.indices]
+            ones = [ir.IntImm("int32", 1) for _ in obj.indices]
             ranges = [Range.from_min_extent(m, e) for m, e in zip(mins, ones)]
-            return BufferRegion(obj.buffer, ranges)
-        raise ValueError(f"Unsupported argument type for BufferRegion: {type(obj)}")
+            return TensorRegion(obj.source, ranges, obj.source.ty)
+        raise ValueError(f"Unsupported argument type for TensorRegion: {type(obj)}")

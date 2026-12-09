@@ -7,9 +7,12 @@
 #ifndef TVM_TL_OP_GEMM_SP_H_
 #define TVM_TL_OP_GEMM_SP_H_
 
+#include <utility>
+
 #include "gemm.h"
 #include "operator.h"
 #include "support/check.h"
+#include "support/tirx_compat.h"
 
 namespace tvm {
 
@@ -22,7 +25,7 @@ class GemmSPWarpPolicyNode : public Object {
 public:
   mutable int m_warp{0};
   mutable int n_warp{0};
-  int policy_type;
+  int policy_type{0};
 
   TVM_FFI_DECLARE_OBJECT_INFO("tl.GemmSPWarpPolicy", GemmSPWarpPolicyNode,
                               Object);
@@ -79,16 +82,19 @@ public:
 
 class GemmSPNode : public TileOperatorNode {
 public:
-  tirx::Buffer A, E, B, C;
-  // pointer to the A, E, B, C
-  BufferRegion aRegion_, eRegion_, bRegion_, cRegion_;
-  bool trans_A, trans_B, trans_E;
-  int M, N, K;
-  PrimExpr clear_accum = const_false();
+  tirx::TensorVar A{ffi::UnsafeInit{}}, E{ffi::UnsafeInit{}},
+      B{ffi::UnsafeInit{}}, C{ffi::UnsafeInit{}};
+  // regions for A, E, B, C
+  TensorRegion aRegion_{ffi::UnsafeInit{}}, eRegion_{ffi::UnsafeInit{}},
+      bRegion_{ffi::UnsafeInit{}}, cRegion_{ffi::UnsafeInit{}};
+  bool trans_A{false}, trans_B{false}, trans_E{false};
+  int M{0}, N{0}, K{0};
+  PrimExpr clear_accum = IntImm::Bool(false);
   int wg_wait = 0;
   bool isWgmma_ = false;
   bool isTcgen05_ = false;
   mutable GemmSPWarpPolicy policy;
+  Map<Var, String> dtype_tags_;
 
   TVM_FFI_DECLARE_OBJECT_INFO_FINAL("tl.GemmSP", GemmSPNode, TileOperatorNode);
 
@@ -113,17 +119,22 @@ public:
         .def_ro("wg_wait", &GemmSPNode::wg_wait)
         .def_ro("isWgmma", &GemmSPNode::isWgmma_)
         .def_ro("isTcgen05", &GemmSPNode::isTcgen05_)
-        .def_ro("policy", &GemmSPNode::policy);
+        .def_ro("policy", &GemmSPNode::policy)
+        .def_ro("dtype_tags", &GemmSPNode::dtype_tags_);
   }
 
   Stmt Lower(const LowerArgs &lower_args,
-             arith::Analyzer *analyzer) const override;
+             AnalyzerContext *analyzer) const override;
   LayoutMap InferLayout(const LayoutInferArgs &layout_args,
                         InferLevel level) const override;
   AccessRegions GetAccessRegions() const override;
-  ffi::Array<tirx::BufferRegion> GetReadBeforeWriteRegions() const override;
+  ffi::Array<TensorRegion> GetReadBeforeWriteRegions() const override;
 
-  TileOperator Clone() const;
+  TileOperator Clone() const override;
+
+  Optional<String> GetDtypeTag(const tirx::TensorVar &buf) const {
+    return GetTensorDtypeTag(dtype_tags_, buf);
+  }
 
   // Target-specific GEMM SP instruction key.
   String GetGemmSPInstructionKey(int block_size, Target target) const;
@@ -147,13 +158,12 @@ struct GemmSPImpl {
   bool (*reuse_existing_shared_layout)(String gemm_inst);
 };
 
-void RegisterGemmSPImpl(GemmSPImpl impl);
+TL_DLL void RegisterGemmSPImpl(GemmSPImpl impl);
 
 class GemmSP : public TileOperator {
 public:
   TVM_FFI_DEFINE_OBJECT_REF_METHODS_NULLABLE(GemmSP, TileOperator, GemmSPNode);
-  TVM_DLL GemmSP(Array<PrimExpr> args,
-                 Map<String, ObjectRef> annotations = Map<String, ObjectRef>());
+  TL_DLL GemmSP(Array<Expr> args, OpAnnotations annotations = OpAnnotations());
   static const Op &Get();
 };
 

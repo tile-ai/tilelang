@@ -6,6 +6,7 @@
 #ifndef TVM_TL_BACKEND_METAL_OP_UTILS_H_
 #define TVM_TL_BACKEND_METAL_OP_UTILS_H_
 
+#include <algorithm>
 #include <cmath>
 #include <limits>
 #include <utility>
@@ -16,16 +17,15 @@ namespace tvm {
 namespace tl {
 namespace metal {
 
-inline bool IsSIMDGroupBuffer(const Buffer &buffer) {
-  return buffer.defined() && buffer.scope() == "metal.simdgroup";
+inline bool IsSIMDGroupBuffer(const tirx::TensorVar& buffer) {
+  return buffer.scope().name() == "metal.simdgroup";
 }
 
-inline bool IsCooperativeTensorBuffer(const Buffer &buffer) {
-  return buffer.defined() && buffer.scope() == "metal.cooperative_tensor";
+inline bool IsCooperativeTensorBuffer(const tirx::TensorVar& buffer) {
+  return buffer.scope().name() == "metal.cooperative_tensor";
 }
 
-inline std::pair<int, int> ComputeSquareWarpPartition(int num_warps, int M,
-                                                      int N, int kMPerWarp,
+inline std::pair<int, int> ComputeSquareWarpPartition(int num_warps, int M, int N, int kMPerWarp,
                                                       int kNPerWarp) {
   int max_m = M / kMPerWarp;
   int max_n = N / kNPerWarp;
@@ -34,13 +34,10 @@ inline std::pair<int, int> ComputeSquareWarpPartition(int num_warps, int M,
   int best_m = 1, best_n = 1;
   float best_balance = std::numeric_limits<float>::max();
   for (int m = 1; m <= std::min(num_warps, max_m); ++m) {
-    if (num_warps % m != 0)
-      continue;
+    if (num_warps % m != 0) continue;
     int n = num_warps / m;
-    if (n > max_n)
-      continue;
-    if (M % (m * kMPerWarp) != 0 || N % (n * kNPerWarp) != 0)
-      continue;
+    if (n > max_n) continue;
+    if (M % (m * kMPerWarp) != 0 || N % (n * kNPerWarp) != 0) continue;
 
     float m_per = static_cast<float>(M) / (m * kMPerWarp);
     float n_per = static_cast<float>(N) / (n * kNPerWarp);
@@ -54,8 +51,8 @@ inline std::pair<int, int> ComputeSquareWarpPartition(int num_warps, int M,
   return {best_m, best_n};
 }
 
-} // namespace metal
-} // namespace tl
-} // namespace tvm
+}  // namespace metal
+}  // namespace tl
+}  // namespace tvm
 
-#endif // TVM_TL_BACKEND_METAL_OP_UTILS_H_
+#endif  // TVM_TL_BACKEND_METAL_OP_UTILS_H_

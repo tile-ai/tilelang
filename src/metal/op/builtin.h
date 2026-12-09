@@ -11,12 +11,19 @@
 namespace tvm {
 namespace tl {
 
+// Metal simdgroup matrix operations (owned by TileLang on external tvm-tirx).
+
+TL_DLL const Op &make_filled_simdgroup_matrix();
+TL_DLL const Op &simdgroup_load();
+TL_DLL const Op &simdgroup_store();
+TL_DLL const Op &simdgroup_multiply_accumulate();
+
 // Metal cooperative tensor operations.
 
-TVM_DLL const Op &cooperative_tensor_fill();
-TVM_DLL const Op &cooperative_tensor_load();
-TVM_DLL const Op &cooperative_tensor_store();
-TVM_DLL const Op &cooperative_tensor_multiply_accumulate();
+TL_DLL const Op &cooperative_tensor_fill();
+TL_DLL const Op &cooperative_tensor_load();
+TL_DLL const Op &cooperative_tensor_store();
+TL_DLL const Op &cooperative_tensor_multiply_accumulate();
 
 } // namespace tl
 } // namespace tvm

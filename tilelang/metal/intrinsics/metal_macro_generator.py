@@ -1,9 +1,9 @@
 from __future__ import annotations
 
 import tilelang.metal.language as T
-from tvm import arith
-from tvm import tirx as tir
-from tvm.tirx import Buffer, BufferRegion
+from tilelang.language.utils import get_tensor_strides
+from tvm_tirx import sym
+from tvm_tirx.ir import Expr, TensorRegion, Var
 
 OPERAND_LEFT = 0
 OPERAND_RIGHT = 1
@@ -27,7 +27,7 @@ class MPSIntrinEmitter:
         warp_row_tiles: int = 8,
         warp_col_tiles: int = 8,
         chunk: int = 32,
-        thread_var: tir.PrimExpr | None = None,
+        thread_var: Expr | None = None,
         a_stride_override: int | None = None,
         b_stride_override: int | None = None,
         inner_k_steps: int = 1,
@@ -79,7 +79,7 @@ class MPSIntrinEmitter:
 
     @staticmethod
     def _parse_buffer_nd(buf):
-        """Extract (buffer, extra_indices, row_offset, col_offset, stride) from Buffer or BufferRegion.
+        """Extract (buffer, extra_indices, row_offset, col_offset, stride) from TensorVar or TensorRegion.
 
         For 2D buffers, extra_indices is an empty tuple.
         For 3D+ buffers (e.g. after pipeline expansion), extra_indices contains
@@ -87,28 +87,29 @@ class MPSIntrinEmitter:
         Metal matrix operations accept a row stride but require the
         innermost dimension to be contiguous.
         """
-        if isinstance(buf, BufferRegion):
-            buffer = buf.buffer
-            extra = tuple(r.min for r in buf.region[:-2])
-            off_row = buf.region[-2].min
-            off_col = buf.region[-1].min
+        if isinstance(buf, TensorRegion):
+            buffer = buf.source
+            extra = tuple(r.begin for r in buf.region[:-2])
+            off_row = buf.region[-2].begin
+            off_col = buf.region[-1].begin
         else:
             buffer = buf
             extra = ()
             off_row = 0
             off_col = 0
-        if buffer.strides:
-            inner_stride = buffer.strides[-1]
-            if not arith.Analyzer().can_prove_equal(inner_stride, 1):
+        strides = get_tensor_strides(buffer)
+        if strides:
+            inner_stride = strides[-1]
+            if not sym.Analyzer().can_prove_equal(inner_stride, 1):
                 raise ValueError(
                     f"Metal matrix operations require a contiguous innermost dimension (stride 1), but got stride {inner_stride}"
                 )
-            stride = buffer.strides[-2]
+            stride = strides[-2]
         else:
             stride = buffer.shape[-1]
         return buffer, extra, off_row, off_col, stride
 
-    def ldmatrix_a(self, A_local_buf, A_shared_buf: Buffer | BufferRegion, ki, k_inner: int = 0):
+    def ldmatrix_a(self, A_local_buf, A_shared_buf: Var | TensorRegion, ki, k_inner: int = 0):
         """Load matrix A tiles from memory into simdgroup/cooperative tensor buffers."""
         warp_rows = self.warp_rows
         warp_row_tiles = self.warp_row_tiles
@@ -160,7 +161,7 @@ class MPSIntrinEmitter:
 
         return _warp_ldmatrix_a(A_local_buf, buffer, offset_row, offset_col, stride, warp_m, ki)
 
-    def ldmatrix_b(self, B_local_buf, B_shared_buf: Buffer | BufferRegion, ki, k_inner: int = 0):
+    def ldmatrix_b(self, B_local_buf, B_shared_buf: Var | TensorRegion, ki, k_inner: int = 0):
         """Load matrix B tiles from memory into simdgroup/cooperative tensor buffers."""
         warp_cols = self.warp_cols
         warp_col_tiles = self.warp_col_tiles

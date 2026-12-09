@@ -14,39 +14,39 @@ import tilelang.language as T
 import tilelang
 import tilelang.testing
 from tilelang import tvm
-from tvm.tirx.stmt_functor import post_order_visit
+from tilelang.testing.ir import collect_nodes
+from tvm_tirx import ir, prim
 
 
 def _collect(root, kind):
-    found = []
-
-    def _visit(node):
-        if isinstance(node, kind):
-            found.append(node)
-
-    post_order_visit(root.body if hasattr(root, "body") else root, _visit)
-    return found
+    return collect_nodes(root, kind)
 
 
 def _launch_placeholders(func):
     return [
         stmt
-        for stmt in _collect(func, tvm.tirx.Bind)
-        if isinstance(stmt.value, tvm.tirx.Call) and str(stmt.value.op.name) == "tl.launch_thread_idx"
+        for stmt in _collect(func, ir.Bind)
+        if isinstance(stmt.value, ir.Call) and str(stmt.value.op.name) == "tl.launch_thread_idx"
     ]
 
 
 def _thread_extents(func):
-    """{thread_tag: extent} of every thread_extent AttrStmt in `func`."""
+    """{thread_tag: extent} of every tirx.launch_thread RegionStmt in `func`."""
+    launch_op = ir.Op.get("tirx.launch_thread")
     extents = {}
-    for attr in _collect(func, tvm.tirx.AttrStmt):
-        if attr.attr_key == "thread_extent":
-            extents[str(attr.node.thread_tag)] = int(attr.value)
+    for region in _collect(func, ir.RegionStmt):
+        if region.op.same_as(launch_op):
+            extents[str(region.args[0].value)] = int(region.args[1])
     return extents
 
 
 def _root_block(func):
-    blocks = [b for b in _collect(func, tvm.tirx.SBlock) if b.name_hint == "tilelang_root"]
+    root_op = ir.Op.get("tl.kernel_root")
+    blocks = [
+        b
+        for b in _collect(func, ir.RegionStmt)
+        if b.op.same_as(root_op) and b.attrs and str(b.attrs.get("tl.block_name", "")) == "tilelang_root"
+    ]
     assert len(blocks) == 1
     return blocks[0]
 
@@ -121,7 +121,7 @@ def test_materialize_launch_preserves_existing_grid_annotations():
             A[bx] = 1
 
     materialized = _materialize(main, "c", lower_thread_binding=False)
-    loop = _collect(materialized, tvm.tirx.For)[0]
+    loop = _collect(materialized, ir.For)[0]
     assert int(loop.annotations["backend.grid_axis"]) == 7
     assert bool(loop.annotations["backend.parallel_grid"])
 
@@ -129,27 +129,27 @@ def test_materialize_launch_preserves_existing_grid_annotations():
 def test_materialize_launch_does_not_read_cpu_parallel_config():
     with tvm.transform.PassContext(config={"tl.cpu_parallel": True}):
         materialized = _materialize(_parallel_kernel(), "c", lower_thread_binding=False)
-    assert all("tl.cpu_grid_dim" not in loop.annotations for loop in _collect(materialized, tvm.tirx.For))
+    assert all("tl.cpu_grid_dim" not in loop.annotations for loop in _collect(materialized, ir.For))
 
 
 def test_traced_launch_records_grid_and_thread_placeholders():
     func = _parallel_kernel()
 
-    grid = [f for f in _collect(func, tvm.tirx.For) if f.kind == tvm.tirx.ForKind.THREAD_BINDING]
-    assert [str(f.thread_binding.thread_tag) for f in grid] == ["blockIdx.x"]
+    grid = [r for r in _collect(func, ir.RegionStmt) if r.op.same_as(ir.Op.get("tl.grid_launch"))]
+    assert [str(r.args[0].value) for r in grid] == ["blockIdx.x"]
 
     placeholders = _launch_placeholders(func)
     assert [p.var.name for p in placeholders] == ["tx", "ty", "tz"]
     assert [int(p.value.args[0]) for p in placeholders] == [0, 1, 2]
 
     # No threads= means no SIMT hint is recorded; the backend picks.
-    assert "tl.launch_threads" not in _root_block(func).annotations
+    assert "tl.launch_threads" not in _root_block(func).attrs
     assert _thread_extents(func) == {}
 
 
 def test_traced_launch_records_requested_threads_as_annotation():
     func = _parallel_kernel(threads=(64, 2))
-    threads = _root_block(func).annotations["tl.launch_threads"]
+    threads = _root_block(func).attrs["tl.launch_threads"]
     assert [int(x) for x in threads] == [64, 2, 1]
     # Still only placeholders: the frontend does not bind threadIdx itself.
     assert _thread_extents(func) == {}
@@ -161,7 +161,7 @@ def test_kernel_launch_annotations_are_recorded_on_the_root_block():
         with T.Kernel(1, threads=64, prelude="// hi", cluster_dims=2):
             A[0] = 0
 
-    annotations = _root_block(main).annotations
+    annotations = _root_block(main).attrs
     assert [int(x) for x in annotations["tl.launch_threads"]] == [64, 1, 1]
     assert [int(x) for x in annotations["cluster_dims"]] == [2, 1, 1]
     assert str(annotations["pragma_import_c"]) == "// hi"
@@ -223,7 +223,7 @@ def test_cpu_dialect_kernel_has_no_threads():
         with Tcpu.Kernel(1, prelude="// cpu"):
             A[0] = 0
 
-    assert str(_root_block(ok).annotations["pragma_import_c"]) == "// cpu"
+    assert str(_root_block(ok).attrs["pragma_import_c"]) == "// cpu"
 
 
 def test_simt_binds_requested_threads():
@@ -252,9 +252,12 @@ def test_simt_preserves_thread_var_identity():
     (placeholder,) = [p for p in _launch_placeholders(func) if p.var.name == "tx"]
 
     lowered = _materialize(func, "cuda")
-    (attr,) = [a for a in _collect(lowered, tvm.tirx.AttrStmt) if str(a.node.thread_tag) == "threadIdx.x"]
-    assert attr.node.var.same_as(placeholder.var)
-    body_vars = [v for v in _collect(lowered, tvm.tirx.Var) if v.name == "tx"]
+    launch_op = ir.Op.get("tirx.launch_thread")
+    (region,) = [
+        r for r in _collect(lowered, ir.RegionStmt) if r.op.same_as(launch_op) and str(r.args[0].value) == "threadIdx.x"
+    ]
+    assert region.body_params[0].same_as(placeholder.var)
+    body_vars = [v for v in _collect(lowered, ir.Var) if v.name == "tx"]
     assert body_vars and all(v.same_as(placeholder.var) for v in body_vars)
 
 
@@ -262,9 +265,9 @@ def test_non_simt_drops_thread_placeholders():
     func = _materialize(_parallel_kernel(threads=128), "c", lower_thread_binding=False)
     assert _thread_extents(func) == {}
     assert _launch_placeholders(func) == []
-    grid = [f for f in _collect(func, tvm.tirx.For) if f.loop_var.name == "bx"]
-    assert len(grid) == 1 and grid[0].kind == tvm.tirx.ForKind.SERIAL and int(grid[0].extent) == 2
-    assert not any(v.name in ("tx", "ty", "tz") for v in _collect(func, tvm.tirx.Var))
+    grid = [f for f in _collect(func, ir.For) if f.var.name == "bx"]
+    assert len(grid) == 1 and grid[0].kind == ir.ForKind.DEFAULT and int(grid[0].end - grid[0].begin) == 2
+    assert not any(v.name in ("tx", "ty", "tz") for v in _collect(func, ir.Var))
 
 
 def test_non_simt_rejects_thread_index_use():
@@ -287,7 +290,7 @@ def test_get_thread_extent_with_threads_at_trace_time():
         with T.Kernel(1, threads=(32, 4)):
             A[0] = T.get_thread_extent(0) * T.get_thread_extent(1)
 
-    (store,) = _collect(main, tvm.tirx.BufferStore)
+    (store,) = _collect(main, ir.TensorStore)
     assert int(store.value) == 128
 
 
@@ -330,7 +333,7 @@ def _cluster_kernel():
 
 
 def test_cluster_dims_is_a_launch_annotation():
-    dims = _root_block(_cluster_kernel()).annotations["cluster_dims"]
+    dims = _root_block(_cluster_kernel()).attrs["cluster_dims"]
     assert [int(d) for d in dims] == [2, 1, 1]
 
 
@@ -350,14 +353,14 @@ def test_cluster_id_is_program_space_arithmetic():
             A[0] = T.get_cluster_id(0)
 
     cx, cy = captured["ids"]
-    assert isinstance(cx, tvm.tirx.FloorDiv) and cx.a.same_as(captured["bx"]) and int(cx.b) == 2
+    assert isinstance(cx, prim.FloorDiv) and cx.a.same_as(captured["bx"]) and int(cx.b) == 2
     # A unit cluster axis is the program index itself.
     assert cy.same_as(captured["by"])
     assert captured["dims"] == [2, 1, 1]
     assert captured["size"] == 2
     assert captured["extents"] == [4, 4, 1]
-    (store,) = _collect(main, tvm.tirx.BufferStore)
-    assert isinstance(store.value, tvm.tirx.FloorDiv)
+    (store,) = _collect(main, ir.TensorStore)
+    assert isinstance(store.value, prim.FloorDiv)
 
 
 def test_cluster_id_without_clusters_is_the_program_index():
@@ -380,7 +383,7 @@ def test_cluster_id_without_clusters_is_the_program_index():
 
 def test_cluster_dims_accepted_by_default_and_rejected_when_unsupported():
     func = _materialize(_cluster_kernel(), "cuda")
-    assert "cluster_dims" in _root_block(func).annotations
+    assert "cluster_dims" in _root_block(func).attrs
 
     with pytest.raises(Exception, match="`cluster_dims` is not supported on target `c`"):
         _materialize(_cluster_kernel(), "c", lower_thread_binding=False, unsupported_annotations=["cluster_dims"])

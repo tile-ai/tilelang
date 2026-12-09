@@ -8,6 +8,8 @@
 
 #include <string>
 
+#include "support/tl_export.h"
+
 namespace tvm {
 namespace codegen {
 
@@ -17,7 +19,7 @@ namespace codegen {
  * \return true if the first character is '(' and the last character is ')'
  *         and they form a matching pair
  */
-bool CheckOutermostParenthesesMatch(const std::string &s);
+TL_DLL bool CheckOutermostParenthesesMatch(const std::string &s);
 
 /*!
  * \brief Remove outermost parentheses if they match
@@ -25,7 +27,7 @@ bool CheckOutermostParenthesesMatch(const std::string &s);
  * \return The string with outermost parentheses removed if they match,
  *         otherwise return the original string
  */
-std::string RemoveOutermostParentheses(const std::string &s);
+TL_DLL std::string RemoveOutermostParentheses(const std::string &s);
 
 /*!
  * \brief Format a floating point value as a C++ hexfloat literal.
@@ -34,7 +36,7 @@ std::string RemoveOutermostParentheses(const std::string &s);
  * shorter form. Normalize the spelling to the libstdc++/Linux style while
  * preserving the value represented by std::hexfloat.
  */
-std::string FlexibleHexFormat(double value);
+TL_DLL std::string FlexibleHexFormat(double value);
 
 } // namespace codegen
 } // namespace tvm

@@ -25,20 +25,25 @@
  * diagnostics point at code the user wrote.
  */
 
-#include "support/check.h"
-#include <tvm/tirx/analysis.h>
-#include <tvm/tirx/op.h>
+#include <tvm/ffi/reflection/registry.h>
+#include <tvm/ir/expr.h>
+#include <tvm/ir/stmt.h>
+#include <tvm/ir/transform.h>
+#include <tvm/runtime/logging.h>
+#include <tvm/tirx/expr.h>
+#include <tvm/tirx/function.h>
 #include <tvm/tirx/stmt.h>
 #include <tvm/tirx/stmt_functor.h>
 #include <tvm/tirx/transform.h>
 
-#include <sstream>
 #include <unordered_map>
-#include <unordered_set>
 #include <vector>
 
 #include "../op/builtin.h"
 #include "../op/reducer.h"
+#include "../op/utils.h"
+#include "support/check.h"
+#include "support/tirx_compat.h"
 
 namespace tvm {
 namespace tl {
@@ -51,9 +56,12 @@ namespace {
 enum class EpochState : int { kAllocated = 0, kActive = 1, kFinalized = 2 };
 
 class ReducerEpochVerifier : public StmtExprVisitor {
-public:
-  void Run(const PrimFunc &f) {
-    VisitStmt(f->body);
+ public:
+  using StmtExprVisitor::Visit;
+  using StmtExprVisitor::Visit_;
+
+  void Run(const tirx::Function &f) {
+    Visit(f->body);
     for (const auto &[var, state] : state_) {
       if (state == EpochState::kAllocated) {
         LOG(FATAL) << "reducer `" << var
@@ -69,11 +77,11 @@ public:
     }
   }
 
-private:
+ private:
   // ---- allocation / annotation collection -------------------------------
 
-  void VisitStmt_(const SBlockNode *op) final {
-    if (auto anno = op->annotations.Get(attr::kReducerInfoV2)) {
+  Optional<VisitInterrupt> Visit_(const RegionStmtObj *op) final {
+    if (auto anno = op->attrs->dict.Get(attr::kReducerInfoV2)) {
       auto map = anno.value().as<Map<Var, Map<String, Any>>>();
       ICHECK(map) << "malformed reducer_info_v2 annotation";
       for (const auto &[var, info] : map.value()) {
@@ -86,17 +94,26 @@ private:
         state_.emplace(var, EpochState::kAllocated);
       }
     }
-    for (const auto &buffer : op->alloc_buffers) {
-      if (IsReducerV2Buffer(buffer)) {
-        ICHECK(info_.count(buffer->data.get()))
-            << "buffer `" << buffer
+    // Visit operands and body without visiting op->attrs (which holds the
+    // reducer_info_v2 map keyed by reducer TensorVars).
+    for (const Expr &arg : op->args) {
+      if (auto intr = Visit(arg)) return intr;
+    }
+    return Visit(op->body);
+  }
+
+  Optional<VisitInterrupt> Visit_(const BindObj *op) final {
+    if (auto tv = op->var.as<TensorVar>()) {
+      if (IsReducerV2Buffer(tv.value())) {
+        ICHECK(info_.count(tv.value().get()))
+            << "buffer `" << tv.value()
             << "` is allocated in scope local.reducer but has no "
                "reducer_info_v2 annotation; allocate reducers with "
                "T.alloc_reducer.";
-        var_to_buffer_.emplace(buffer->data.get(), buffer);
+        var_to_buffer_.emplace(tv.value().get(), tv.value());
       }
     }
-    StmtExprVisitor::VisitStmt_(op);
+    return StmtExprVisitor::Visit_(op);
   }
 
   // ---- control-flow tracking ---------------------------------------------
@@ -112,39 +129,56 @@ private:
     }
   };
 
-  void VisitStmt_(const ForNode *op) final {
+  Optional<VisitInterrupt> Visit_(const ForObj *op) final {
     bool is_parallel = op->kind == ForKind::kParallel;
     parallel_depth_ += is_parallel;
-    VisitExpr(op->min);
-    VisitExpr(op->extent);
+    if (auto intr = Visit(op->begin)) {
+      parallel_depth_ -= is_parallel;
+      return intr;
+    }
+    if (auto intr = Visit(op->end)) {
+      parallel_depth_ -= is_parallel;
+      return intr;
+    }
+    if (auto intr = Visit(op->step)) {
+      parallel_depth_ -= is_parallel;
+      return intr;
+    }
     ctx_stack_.push_back({op, 0});
-    VisitStmt(op->body);
+    auto intr = Visit(op->body);
     ctx_stack_.pop_back();
     parallel_depth_ -= is_parallel;
+    return intr;
   }
 
-  void VisitStmt_(const IfThenElseNode *op) final {
-    VisitExpr(op->condition);
+  Optional<VisitInterrupt> Visit_(const IfObj *op) final {
+    if (auto intr = Visit(op->condition)) return intr;
     ctx_stack_.push_back({op, 0});
-    VisitStmt(op->then_case);
-    ctx_stack_.pop_back();
-    if (op->else_case) {
-      ctx_stack_.push_back({op, 1});
-      VisitStmt(op->else_case.value());
+    if (auto intr = Visit(op->then_case)) {
       ctx_stack_.pop_back();
+      return intr;
     }
+    ctx_stack_.pop_back();
+    if (op->else_case.has_value()) {
+      ctx_stack_.push_back({op, 1});
+      auto intr = Visit(op->else_case.value());
+      ctx_stack_.pop_back();
+      return intr;
+    }
+    return std::nullopt;
   }
 
-  void VisitStmt_(const WhileNode *op) final {
-    VisitExpr(op->condition);
+  Optional<VisitInterrupt> Visit_(const WhileObj *op) final {
+    if (auto intr = Visit(op->condition)) return intr;
     ctx_stack_.push_back({op, 0});
-    VisitStmt(op->body);
+    auto intr = Visit(op->body);
     ctx_stack_.pop_back();
+    return intr;
   }
 
   // ---- reducer op events / opaque-access enforcement ---------------------
 
-  void VisitExpr_(const CallNode *op) final {
+  Optional<VisitInterrupt> Visit_(const CallObj *op) final {
     if (op->op.same_as(ReducerInitOp::Get())) {
       Var var = RegionArgBufferVar(op->args[0], "reducer_init");
       RequireReducer(var, "reducer_init");
@@ -154,11 +188,12 @@ private:
       }
       epoch_ctx_[var.get()] = ctx_stack_;
       if (op->args.size() >= 2) {
-        const Buffer &buffer = var_to_buffer_.at(var.get());
-        ICHECK(op->args[1].dtype() == buffer->dtype)
-            << "T.reducer_init init value dtype " << op->args[1].dtype()
+        const TensorVar &buffer = var_to_buffer_.at(var.get());
+        PrimExpr seed = op->args[1].as_or_throw<PrimExpr>();
+        ICHECK(seed.ty() == buffer.dtype())
+            << "T.reducer_init init value dtype " << seed.ty()
             << " does not match reducer `" << var << "` dtype "
-            << buffer->dtype;
+            << buffer.dtype();
       }
       auto &state = state_.at(var);
       if (state != EpochState::kAllocated) {
@@ -168,16 +203,16 @@ private:
       state = EpochState::kActive;
       // The optional init value is an ordinary read expression.
       for (size_t i = 1; i < op->args.size(); ++i) {
-        VisitExpr(op->args[i]);
+        if (auto intr = Visit(op->args[i])) return intr;
       }
-      return;
+      return std::nullopt;
     }
     if (op->op.same_as(reducer_update())) {
-      const auto *load = op->args[0].as<BufferLoadNode>();
+      const auto *load = op->args[0].as<TensorLoadObj>();
       ICHECK(load) << "reducer_update target must be written as "
                       "`acc[indices]` in the first argument position, got "
                    << op->args[0];
-      Var var = load->buffer->data;
+      Var var = load->source.as_or_throw<Var>();
       RequireReducer(var, "reducer_update");
       auto &state = state_.at(var);
       if (state == EpochState::kAllocated) {
@@ -197,13 +232,12 @@ private:
                "T.Parallel loop.";
       }
       // Only the target's indices and the contribution expression are real
-      // reads; the target BufferLoad itself is an update descriptor, not a
+      // reads; the target TensorLoad itself is an update descriptor, not a
       // load of the reducer (visiting it would trip the illegal-read check).
       for (const auto &index : load->indices) {
-        VisitExpr(index);
+        if (auto intr = Visit(index)) return intr;
       }
-      VisitExpr(op->args[1]);
-      return;
+      return Visit(op->args[1]);
     }
     if (op->op.same_as(FinalizeReducerV2Op::Get())) {
       Var var = RegionArgBufferVar(op->args[0], "finalize_reducer");
@@ -226,39 +260,43 @@ private:
         LOG(FATAL) << "double T.finalize_reducer on reducer `" << var << "`.";
       }
       state = EpochState::kFinalized;
-      return; // both region args consumed
+      return std::nullopt;  // both region args consumed
     }
-    StmtExprVisitor::VisitExpr_(op);
+    return StmtExprVisitor::Visit_(op);
   }
 
-  void VisitExpr_(const BufferLoadNode *op) final {
-    if (info_.count(op->buffer->data.get())) {
-      LOG(FATAL) << "illegal read of reducer `" << op->buffer
-                 << "`: a reducer has no readable value before "
-                    "T.finalize_reducer; read the finalize destination "
-                    "instead.";
+  Optional<VisitInterrupt> Visit_(const TensorLoadObj *op) final {
+    if (const auto *var = op->source.as<VarObj>()) {
+      if (info_.count(var)) {
+        LOG(FATAL) << "illegal read of reducer `" << op->source
+                   << "`: a reducer has no readable value before "
+                      "T.finalize_reducer; read the finalize destination "
+                      "instead.";
+      }
     }
-    StmtExprVisitor::VisitExpr_(op);
+    return StmtExprVisitor::Visit_(op);
   }
 
-  void VisitStmt_(const BufferStoreNode *op) final {
-    if (info_.count(op->buffer->data.get())) {
-      LOG(FATAL) << "illegal store to reducer `" << op->buffer
-                 << "`: use T.reducer_update(acc[indices], value) instead of "
-                    "ordinary writes (including `acc[i] += v`, T.clear and "
-                    "T.fill).";
+  Optional<VisitInterrupt> Visit_(const TensorStoreObj *op) final {
+    if (const auto *var = op->dest.as<VarObj>()) {
+      if (info_.count(var)) {
+        LOG(FATAL) << "illegal store to reducer `" << op->dest
+                   << "`: use T.reducer_update(acc[indices], value) instead of "
+                      "ordinary writes (including `acc[i] += v`, T.clear and "
+                      "T.fill).";
+      }
     }
-    StmtExprVisitor::VisitStmt_(op);
+    return StmtExprVisitor::Visit_(op);
   }
 
-  void VisitExpr_(const VarNode *op) final {
-    if (info_.count(op)) {
-      LOG(FATAL) << "illegal use of reducer handle `" << op->name_hint
+  Optional<VisitInterrupt> Visit_(const VarObj *op) final {
+    if (def_region_kind() == kTVMFFIDefRegionKindNone && info_.count(op)) {
+      LOG(FATAL) << "illegal use of reducer handle `" << op->name
                  << "` (address-of / aliasing / unsupported op): a reducer "
                     "may only appear in T.reducer_init, T.reducer_update and "
                     "T.finalize_reducer.";
     }
-    StmtExprVisitor::VisitExpr_(op);
+    return StmtExprVisitor::Visit_(op);
   }
 
   // ---- helpers ------------------------------------------------------------
@@ -278,7 +316,7 @@ private:
       if (i < init_ctx.size()) {
         ok = init_ctx[i] == ctx_stack_[i];
       } else {
-        ok = ctx_stack_[i].node->IsInstance<IfThenElseNode>();
+        ok = ctx_stack_[i].node->IsInstance<IfObj>();
       }
     }
     if (!ok) {
@@ -290,18 +328,25 @@ private:
     }
   }
 
-  Var RegionArgBufferVar(const PrimExpr &arg, const char *who) const {
-    if (auto call = arg.as<CallNode>()) {
-      if (call->op.same_as(region())) {
-        if (auto load = call->args[0].as<BufferLoadNode>()) {
-          return load->buffer->data;
+  Var RegionArgBufferVar(const Expr &arg, const char *who) const {
+    if (const auto *reg = arg.as<TensorRegionObj>()) {
+      return reg->source.as_or_throw<Var>();
+    }
+    if (const auto *call = arg.as<CallObj>()) {
+      if (call->op.same_as(region()) && !call->args.empty()) {
+        if (const auto *load = call->args[0].as<TensorLoadObj>()) {
+          return load->source.as_or_throw<Var>();
         }
       }
     }
+    if (const auto *load = arg.as<TensorLoadObj>()) {
+      return load->source.as_or_throw<Var>();
+    }
     LOG(FATAL) << who
-               << ": expected a tl.region argument wrapping a buffer, got "
+               << ": expected a tl.region / TensorRegion argument wrapping a "
+                  "buffer, got "
                << arg;
-    return Var(); // unreachable
+    return Var(ffi::UnsafeInit{});  // unreachable
   }
 
   void RequireReducer(const Var &var, const char *who) const {
@@ -311,25 +356,27 @@ private:
     }
   }
 
-  std::unordered_map<const VarNode *, Map<String, Any>> info_;
-  std::unordered_map<const VarNode *, Buffer> var_to_buffer_;
+  std::unordered_map<const VarObj *, Map<String, Any>> info_;
+  std::unordered_map<const VarObj *, TensorVar> var_to_buffer_;
   std::unordered_map<Var, EpochState, ObjectPtrHash, ObjectPtrEqual> state_;
-  std::unordered_map<const VarNode *, std::vector<ContextFrame>> epoch_ctx_;
+  std::unordered_map<const VarObj *, std::vector<ContextFrame>> epoch_ctx_;
   std::vector<ContextFrame> ctx_stack_;
   int parallel_depth_ = 0;
 };
 
-} // namespace
+}  // namespace
 
 using namespace tirx::transform;
 
 tvm::transform::Pass VerifyReducerEpoch() {
-  auto pass_func = [=](PrimFunc f, IRModule m, PassContext ctx) {
-    ReducerEpochVerifier verifier;
-    verifier.Run(f);
+  auto pass_func = [=](tirx::Function f, IRModule m, PassContext ctx) {
+    (void)m;
+    (void)ctx;
+    auto verifier = ffi::make_object<ReducerEpochVerifier>();
+    verifier->Run(f);
     return f;
   };
-  return CreatePrimFuncPass(pass_func, 0, "tl.VerifyReducerEpoch", {});
+  return CreateFunctionPass(pass_func, 0, "tl.VerifyReducerEpoch");
 }
 
 TVM_FFI_STATIC_INIT_BLOCK() {
@@ -337,5 +384,5 @@ TVM_FFI_STATIC_INIT_BLOCK() {
   refl::GlobalDef().def("tl.transform.VerifyReducerEpoch", VerifyReducerEpoch);
 }
 
-} // namespace tl
-} // namespace tvm
+}  // namespace tl
+}  // namespace tvm

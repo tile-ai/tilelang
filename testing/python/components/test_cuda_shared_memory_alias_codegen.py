@@ -30,8 +30,8 @@ def test_dynamic_shared_memory_merge_emits_named_aliases():
     source = artifact.kernel_source
 
     assert "extern __shared__ __align__(1024) uchar buf_dyn_shmem[];" in source
-    assert "void* A_shared = ((void*)((char*)buf_dyn_shmem + 0));" in source
-    assert "void* B_shared = ((void*)((char*)buf_dyn_shmem + 64));" in source
+    assert "half_t* A_shared = ((half_t*)((half_t*)(((char*)buf_dyn_shmem) + 0)));" in source
+    assert "half_t* B_shared = ((half_t*)((half_t*)(((char*)buf_dyn_shmem) + 64)));" in source
     assert "A_shared" in source
     assert "B_shared" in source
     assert "((half_t*)buf_dyn_shmem)" not in source
@@ -84,8 +84,8 @@ def test_merged_dynamic_fp4_allocations_use_packed_sizes_and_offsets():
     source = artifact.kernel_source
 
     assert "extern __shared__ __align__(1024) uchar buf_dyn_shmem[];" in source
-    assert "void* A_shared = ((void*)((char*)buf_dyn_shmem + 0));" in source
-    assert "void* B_shared = ((void*)((char*)buf_dyn_shmem + 64));" in source
+    assert "fp4_e2_t* A_shared = ((fp4_e2_t*)((fp4_e2_t*)(((char*)buf_dyn_shmem) + 0)));" in source
+    assert "fp4_e2_t* B_shared = ((fp4_e2_t*)((fp4_e2_t*)(((char*)buf_dyn_shmem) + 64)));" in source
     assert _get_dynamic_shared_memory_bytes(artifact) == 128
 
 
@@ -121,8 +121,11 @@ def test_single_dynamic_packed_int4_allocation_uses_packed_size(dtype):
 
 
 @tilelang.testing.requires_cuda
-@pytest.mark.parametrize("dtype", [T.int4, T.dtype("uint4")])
-def test_merged_dynamic_packed_int4_allocations_use_packed_sizes_and_offsets(dtype):
+@pytest.mark.parametrize(
+    "dtype,storage_type",
+    [(T.int4, "signed char"), (T.dtype("uint4"), "uchar")],
+)
+def test_merged_dynamic_packed_int4_allocations_use_packed_sizes_and_offsets(dtype, storage_type):
     @T.prim_func
     def kernel():
         with T.Kernel(1, threads=1):
@@ -136,8 +139,8 @@ def test_merged_dynamic_packed_int4_allocations_use_packed_sizes_and_offsets(dty
     artifact = tilelang.lower(kernel, target="cuda")
     source = artifact.kernel_source
 
-    assert "void* A_shared = ((void*)((char*)buf_dyn_shmem + 0));" in source
-    assert "void* B_shared = ((void*)((char*)buf_dyn_shmem + 64));" in source
+    assert f"{storage_type}* A_shared = (({storage_type}*)(({storage_type}*)(((char*)buf_dyn_shmem) + 0)));" in source
+    assert f"{storage_type}* B_shared = (({storage_type}*)(({storage_type}*)(((char*)buf_dyn_shmem) + 64)));" in source
     assert _get_dynamic_shared_memory_bytes(artifact) == 128
 
 

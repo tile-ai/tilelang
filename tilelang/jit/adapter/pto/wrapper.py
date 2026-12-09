@@ -6,19 +6,19 @@ import ast
 from dataclasses import dataclass
 from typing import Any
 
-from tilelang import tvm
-from tvm import IRModule
-from tvm.target import Target
-from tvm.tirx.stmt_functor import post_order_visit
+import tvm_ffi
+import tvm_tirx as tvm
+from tvm_tirx import IRModule, ir, prim, tirx
+from tvm_tirx.target import Target
 
-from tilelang.jit.adapter.utils import pythonic_expr
+from tilelang.jit.adapter.utils import get_expr_dtype, get_tensor_strides, pythonic_expr, unwrap_tensor_var
 from tilelang.jit.adapter.wrapper import PREDEF_INIT_FUNC, TLWrapper
 
 
 @dataclass(frozen=True)
 class _PTOKernelDescriptor:
     name: str
-    device_func: tvm.tirx.PrimFunc
+    device_func: tirx.Function
     ptodsl_arg_names: tuple[str, ...]
     prototype_types: tuple[str, ...]
     launch_param_tags: tuple[str, ...] | None
@@ -27,63 +27,49 @@ class _PTOKernelDescriptor:
 @dataclass(frozen=True)
 class _PTOKernelCallSite:
     kernel: _PTOKernelDescriptor
-    function_args: tuple[tvm.tirx.PrimExpr, ...]
-    launch_args: tuple[tvm.tirx.PrimExpr, ...]
+    function_args: tuple[ir.Expr, ...]
+    launch_args: tuple[ir.Expr, ...]
 
 
 @dataclass(frozen=True)
 class _PTOHostKernelCall:
     name: str
-    args: tuple[tvm.tirx.PrimExpr, ...]
+    args: tuple[ir.Expr, ...]
 
 
-@tvm.tirx.functor.visitor
-class _PTOHostCallCollector(tvm.tirx.functor.PyStmtExprVisitor):
+class _PTOHostCallCollector:
     """Collect direct PTO kernel launches while preserving host statement order."""
 
-    def __init__(self, device_func_by_name: dict[str, tvm.tirx.PrimFunc]):
-        super().__init__()
+    def __init__(self, device_func_by_name: dict[str, tirx.Function]):
         self.device_func_by_name = device_func_by_name
         self.kernel_calls: list[_PTOHostKernelCall] = []
         self.control_flow_depth = 0
+        self._call_packed_op = ir.Op.get("tirx.call_packed")
 
     @staticmethod
     def _packed_call_name(arg: Any) -> str | None:
         if isinstance(arg, str):
             return arg
-        if isinstance(arg, tvm.tirx.StringImm):
+        if isinstance(arg, ir.StringImm):
             return arg.value
         return None
 
-    def _kernel_from_call(self, call: tvm.tirx.Call) -> str | None:
-        if not call.op.same_as(tvm.ir.Op.get("tirx.tvm_call_packed")) or not call.args:
+    def _kernel_from_call(self, call: ir.Call) -> str | None:
+        if not call.op.same_as(self._call_packed_op) or not call.args:
             return None
         name = self._packed_call_name(call.args[0])
         if name is None or name not in self.device_func_by_name:
             return None
         return name
 
-    def visit_evaluate_(self, op: tvm.tirx.Evaluate) -> None:
-        value = op.value
-        if isinstance(value, tvm.tirx.Call):
-            kernel_name = self._kernel_from_call(value)
-            if kernel_name is not None:
-                if self.control_flow_depth:
-                    raise RuntimeError("PTO JIT multi-kernel host launcher does not yet support kernel calls under host control flow.")
-                self.kernel_calls.append(_PTOHostKernelCall(kernel_name, tuple(value.args[1:])))
-                return
-        self.visit_expr(value)
+    def _check_expr_for_nested_kernel_call(self, expr) -> None:
+        def _visit(node):
+            if isinstance(node, ir.Call):
+                kernel_name = self._kernel_from_call(node)
+                if kernel_name is not None:
+                    raise RuntimeError(f"PTO kernel call `{kernel_name}` must be a direct host Evaluate statement.")
 
-    def visit_call_(self, op: tvm.tirx.Call) -> None:
-        kernel_name = self._kernel_from_call(op)
-        if kernel_name is not None:
-            raise RuntimeError(f"PTO kernel call `{kernel_name}` must be a direct host Evaluate statement.")
-        for arg in op.args:
-            self.visit_expr(arg)
-
-    def visit_seq_stmt_(self, op: tvm.tirx.SeqStmt) -> None:
-        for stmt in op.seq:
-            self.visit_stmt(stmt)
+        tvm_ffi.structural_walk(expr, _visit)
 
     def _visit_control_flow_body(self, body) -> None:
         self.control_flow_depth += 1
@@ -92,20 +78,48 @@ class _PTOHostCallCollector(tvm.tirx.functor.PyStmtExprVisitor):
         finally:
             self.control_flow_depth -= 1
 
-    def visit_if_then_else_(self, op: tvm.tirx.IfThenElse) -> None:
-        self.visit_expr(op.condition)
-        self._visit_control_flow_body(op.then_case)
-        if op.else_case is not None:
-            self._visit_control_flow_body(op.else_case)
-
-    def visit_for_(self, op: tvm.tirx.For) -> None:
-        self.visit_expr(op.min)
-        self.visit_expr(op.extent)
-        self._visit_control_flow_body(op.body)
-
-    def visit_while_(self, op: tvm.tirx.While) -> None:
-        self.visit_expr(op.condition)
-        self._visit_control_flow_body(op.body)
+    def visit_stmt(self, stmt) -> None:
+        if stmt is None:
+            return
+        if isinstance(stmt, ir.SeqStmt):
+            for s in stmt.seq:
+                self.visit_stmt(s)
+        elif isinstance(stmt, ir.Evaluate):
+            value = stmt.value
+            if isinstance(value, ir.Call):
+                kernel_name = self._kernel_from_call(value)
+                if kernel_name is not None:
+                    if self.control_flow_depth:
+                        raise RuntimeError(
+                            "PTO JIT multi-kernel host launcher does not yet support kernel calls under host control flow."
+                        )
+                    self.kernel_calls.append(_PTOHostKernelCall(kernel_name, tuple(value.args[1:])))
+                    return
+            self._check_expr_for_nested_kernel_call(value)
+        elif isinstance(stmt, ir.If):
+            self._check_expr_for_nested_kernel_call(stmt.condition)
+            self._visit_control_flow_body(stmt.then_case)
+            if stmt.else_case is not None:
+                self._visit_control_flow_body(stmt.else_case)
+        elif isinstance(stmt, ir.For):
+            self._check_expr_for_nested_kernel_call(stmt.begin)
+            self._check_expr_for_nested_kernel_call(stmt.end)
+            self._check_expr_for_nested_kernel_call(stmt.step)
+            self._visit_control_flow_body(stmt.body)
+        elif isinstance(stmt, ir.While):
+            self._check_expr_for_nested_kernel_call(stmt.condition)
+            self._visit_control_flow_body(stmt.body)
+        elif isinstance(stmt, ir.RegionStmt):
+            for arg in stmt.args:
+                self._check_expr_for_nested_kernel_call(arg)
+            self.visit_stmt(stmt.body)
+        elif isinstance(stmt, ir.Bind):
+            self._check_expr_for_nested_kernel_call(stmt.value)
+        elif isinstance(stmt, ir.AssertStmt):
+            self._check_expr_for_nested_kernel_call(stmt.condition)
+            self.visit_stmt(stmt.body)
+        else:
+            self._check_expr_for_nested_kernel_call(stmt)
 
 
 class TLPTOSourceWrapper:
@@ -169,18 +183,18 @@ class TLPTOSourceWrapper:
         self.lib_code = self._generate_host_source(prim_func, self.pto_kernel_names, kernel_call_sites)
 
     @staticmethod
-    def _select_scheduled_entry_func(mod: IRModule) -> tvm.tirx.PrimFunc:
+    def _select_scheduled_entry_func(mod: IRModule) -> tirx.Function:
         if len(mod.get_global_vars()) == 1:
             return mod[mod.get_global_vars()[0]]
         if "main" in mod:
             return mod["main"]
         for _, function in mod.functions.items():
             attr = function.attrs
-            if "tir.is_global_func" in attr and attr["tir.is_global_func"]:
+            if attr and (attr.get("tirx.is_global_func") or attr.get("tir.is_global_func")):
                 return function
         raise ValueError("Cannot find primary function in the module.")
 
-    def _pythonic_expr(self, expr: tvm.tirx.PrimExpr) -> str:
+    def _pythonic_expr(self, expr: ir.Expr) -> str:
         return pythonic_expr(
             expr,
             self._TYPE_MAP,
@@ -209,30 +223,38 @@ class TLPTOSourceWrapper:
             signatures[node.name] = arg_names
         return signatures
 
-    def _device_param_prototype_type(self, kernel_name: str, param: tvm.tirx.Var) -> str:
-        annotation = param.type_annotation
-        if isinstance(annotation, tvm.ir.PointerType):
-            storage_scope = str(annotation.storage_scope)
+    def _device_param_prototype_type(self, kernel_name: str, param: ir.Var) -> str:
+        if tirx.is_tensor_var(param):
+            storage_scope = str(param.scope())
             if storage_scope != "global":
                 raise RuntimeError(
                     f"PTO kernel `{kernel_name}` parameter `{param.name}` uses unsupported pointer storage scope `{storage_scope}`."
                 )
-            element_type = annotation.element_type
-            if not isinstance(element_type, tvm.ir.PrimType):
-                raise RuntimeError(f"PTO kernel `{kernel_name}` parameter `{param.name}` has unsupported pointer type `{annotation}`.")
+            return self._gm_cast_type(param.dtype)
+        ty = param.ty
+        if isinstance(ty, ir.PtrType):
+            storage_scope = str(ty.scope)
+            if storage_scope != "global":
+                raise RuntimeError(
+                    f"PTO kernel `{kernel_name}` parameter `{param.name}` uses unsupported pointer storage scope `{storage_scope}`."
+                )
+            element_type = ty.element_type
+            if not isinstance(element_type, ir.PrimType):
+                raise RuntimeError(f"PTO kernel `{kernel_name}` parameter `{param.name}` has unsupported pointer type `{ty}`.")
             return self._gm_cast_type(element_type.dtype)
-        if str(param.dtype) == "handle":
+        param_dtype = get_expr_dtype(param)
+        if str(param_dtype) == "handle":
             raise RuntimeError(f"PTO kernel `{kernel_name}` parameter `{param.name}` has an unsupported opaque handle type.")
-        return self._lookup_type(param.dtype)
+        return self._lookup_type(param_dtype)
 
     @staticmethod
-    def _collect_device_functions(device_mod: IRModule | None) -> dict[str, tvm.tirx.PrimFunc]:
+    def _collect_device_functions(device_mod: IRModule | None) -> dict[str, tirx.Function]:
         if device_mod is None:
             raise RuntimeError("PTO wrapper requires a device module.")
 
-        device_funcs: dict[str, tvm.tirx.PrimFunc] = {}
+        device_funcs: dict[str, tirx.Function] = {}
         for gvar, func in device_mod.functions.items():
-            if not isinstance(func, tvm.tirx.PrimFunc):
+            if not isinstance(func, tirx.Function):
                 continue
             name = str(func.attrs["global_symbol"]) if "global_symbol" in func.attrs else gvar.name_hint
             if name in device_funcs:
@@ -246,7 +268,7 @@ class TLPTOSourceWrapper:
     def _build_kernel_descriptors(
         self,
         kernel_names: list[str],
-        device_func_by_name: dict[str, tvm.tirx.PrimFunc],
+        device_func_by_name: dict[str, tirx.Function],
         ptodsl_signatures: dict[str, tuple[str, ...]],
     ) -> dict[str, _PTOKernelDescriptor]:
         kernels: dict[str, _PTOKernelDescriptor] = {}
@@ -273,10 +295,10 @@ class TLPTOSourceWrapper:
         return kernels
 
     @staticmethod
-    def _select_host_entry_func(host_mod: IRModule | None) -> tvm.tirx.PrimFunc:
+    def _select_host_entry_func(host_mod: IRModule | None) -> tirx.Function:
         if host_mod is None:
             raise RuntimeError("PTO wrapper requires a host module to determine kernel launch order.")
-        functions = [(gvar, func) for gvar, func in host_mod.functions.items() if isinstance(func, tvm.tirx.PrimFunc)]
+        functions = [(gvar, func) for gvar, func in host_mod.functions.items() if isinstance(func, tirx.Function)]
         if len(functions) == 1:
             return functions[0][1]
 
@@ -309,8 +331,8 @@ class TLPTOSourceWrapper:
 
     @staticmethod
     def _collect_host_kernel_calls(
-        host_func: tvm.tirx.PrimFunc,
-        device_func_by_name: dict[str, tvm.tirx.PrimFunc],
+        host_func: tirx.Function,
+        device_func_by_name: dict[str, tirx.Function],
     ) -> list[_PTOHostKernelCall]:
         collector = _PTOHostCallCollector(device_func_by_name)
         collector.visit_stmt(host_func.body)
@@ -368,19 +390,17 @@ class TLPTOSourceWrapper:
                 assert dtype == dynamic_symbolic_set[name]
 
         for param in prim_func.params:
-            if param in prim_func.buffer_map:
-                buffer = prim_func.buffer_map[param]
-                for dim in buffer.shape:
-                    if isinstance(dim, tvm.tirx.Var):
-                        unique_push_back(dim.name, str(dim.dtype))
+            if tirx.is_tensor_var(param):
+                for dim in param.shape:
+                    if isinstance(dim, ir.Var):
+                        unique_push_back(dim.name, str(get_expr_dtype(dim)))
 
-        # Note: In buffer definitions, any dynamic symbols appearing in strides are listed after those in the shape.
+        # Note: In tensor definitions, any dynamic symbols appearing in strides are listed after those in the shape.
         for param in prim_func.params:
-            if param in prim_func.buffer_map:
-                buffer = prim_func.buffer_map[param]
-                for stride in buffer.strides:
-                    if isinstance(stride, tvm.tirx.Var):
-                        unique_push_back(stride.name, str(stride.dtype))
+            if tirx.is_tensor_var(param):
+                for stride in get_tensor_strides(param):
+                    if isinstance(stride, ir.Var):
+                        unique_push_back(stride.name, str(get_expr_dtype(stride)))
 
         return list(dynamic_symbolic_set.items())
 
@@ -395,9 +415,8 @@ class TLPTOSourceWrapper:
             arg_by_name[alias] = info
 
         for param in func.params:
-            if param in func.buffer_map:
-                buffer = func.buffer_map[param]
-                name = buffer.data.name
+            if tirx.is_tensor_var(param):
+                name = param.name
                 info = {
                     "name": name,
                     "host_type": "void *",
@@ -405,11 +424,9 @@ class TLPTOSourceWrapper:
                 }
                 host_args.append(info)
                 add_alias(name, info)
-                add_alias(param.name, info)
-                add_alias(buffer.name, info)
-            elif isinstance(param, tvm.tirx.Var):
+            elif isinstance(param, ir.Var):
                 name = param.name
-                c_type = self._lookup_type(param.dtype)
+                c_type = self._lookup_type(get_expr_dtype(param))
                 info = {
                     "name": name,
                     "host_type": c_type,
@@ -441,58 +458,58 @@ class TLPTOSourceWrapper:
         return host_args, arg_by_name
 
     @staticmethod
-    def _is_pointer_param(param: tvm.tirx.Var) -> bool:
-        return isinstance(param.type_annotation, tvm.ir.PointerType)
+    def _is_pointer_param(param: ir.Var) -> bool:
+        return tirx.is_tensor_var(param) or isinstance(param.ty, ir.PtrType)
 
     def _render_scalar_expr(
         self,
-        expr: tvm.tirx.PrimExpr | int,
+        expr: ir.Expr | int,
         host_arg_by_name: dict[str, dict[str, Any]],
         context: str,
     ) -> str:
-        if not isinstance(expr, tvm.tirx.PrimExpr):
+        if not isinstance(expr, ir.Expr):
             return str(expr)
 
         allowed_types = (
-            tvm.tirx.Var,
-            tvm.tirx.IntImm,
-            tvm.tirx.FloatImm,
-            tvm.tirx.Cast,
-            tvm.tirx.Mul,
-            tvm.tirx.FloorDiv,
-            tvm.tirx.Add,
-            tvm.tirx.Sub,
-            tvm.tirx.FloorMod,
-            tvm.tirx.Min,
-            tvm.tirx.Max,
-            tvm.tirx.LT,
-            tvm.tirx.LE,
-            tvm.tirx.GT,
-            tvm.tirx.GE,
-            tvm.tirx.EQ,
-            tvm.tirx.NE,
-            tvm.tirx.And,
-            tvm.tirx.Or,
+            ir.Var,
+            ir.IntImm,
+            ir.FloatImm,
+            prim.Cast,
+            prim.Mul,
+            prim.FloorDiv,
+            prim.Add,
+            prim.Sub,
+            prim.FloorMod,
+            prim.Min,
+            prim.Max,
+            prim.LT,
+            prim.LE,
+            prim.GT,
+            prim.GE,
+            prim.EQ,
+            prim.NE,
+            prim.And,
+            prim.Or,
         )
         substitutions = {}
         unsupported = []
 
         def visitor(node):
-            if isinstance(node, tvm.tirx.Var):
+            if isinstance(node, ir.Var):
                 info = host_arg_by_name.get(node.name)
                 if info is None:
                     raise RuntimeError(f"{context} references unknown host variable `{node.name}`.")
                 if info["kind"] != "scalar":
                     raise RuntimeError(f"{context} uses pointer host variable `{node.name}` as a scalar expression.")
-                substitutions[node] = tvm.tirx.Var(info["name"], node.dtype)
-            elif isinstance(node, tvm.tirx.PrimExpr) and not isinstance(node, allowed_types):
+                substitutions[node] = ir.Var(info["name"], node.ty)
+            elif isinstance(node, ir.Expr) and not isinstance(node, allowed_types):
                 unsupported.append(type(node).__name__)
 
-        post_order_visit(expr, visitor)
+        tvm_ffi.structural_walk(expr, visitor, order="post")
         if unsupported:
             raise RuntimeError(f"{context} contains unsupported expression nodes: {sorted(set(unsupported))}.")
         if substitutions:
-            expr = tvm.tirx.stmt_functor.substitute(expr, substitutions)
+            expr = tvm_ffi.structural_map(expr, (ir.Var, lambda v: substitutions.get(v, v)))
         return self._pythonic_expr(expr)
 
     def _render_call_arg(
@@ -507,7 +524,8 @@ class TLPTOSourceWrapper:
         prototype_type = kernel.prototype_types[index]
         context = f"PTO kernel `{kernel.name}` argument {index} (`{kernel.ptodsl_arg_names[index]}`)"
         if self._is_pointer_param(param):
-            if not isinstance(expr, tvm.tirx.Var):
+            expr = unwrap_tensor_var(expr)
+            if not isinstance(expr, ir.Var):
                 raise RuntimeError(f"{context} requires a direct host pointer variable, got `{expr}`.")
             info = host_arg_by_name.get(expr.name)
             if info is None or info["kind"] != "pointer":
@@ -553,7 +571,7 @@ class TLPTOSourceWrapper:
 
     def _generate_host_source(
         self,
-        func: tvm.tirx.PrimFunc,
+        func: tirx.Function,
         kernel_names: list[str],
         call_sites: list[_PTOKernelCallSite],
     ) -> str:

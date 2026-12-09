@@ -10,6 +10,7 @@ byte-for-byte unchanged.
 """
 
 import pytest
+import tvm_ffi
 
 import tilelang
 import tilelang.testing
@@ -45,24 +46,23 @@ def _root_schedule(func):
 
     def visit(node):
         nonlocal result
-        if isinstance(node, tvm.tirx.SBlock) and node.name_hint == "tilelang_root":
-            result = node.annotations.get("tl.ws_schedule")
+        if isinstance(node, tvm.ir.RegionStmt) and node.op.name == "tl.kernel_root" and node.attrs is not None:
+            result = node.attrs.get("tl.ws_schedule")
 
-    tvm.tirx.stmt_functor.post_order_visit(func.body, visit)
+    tvm_ffi.structural_walk(func.body, visit)
     return result
 
 
 def _alloc_buffers(mod):
-    """name -> Buffer allocated by the scheduled kernel's root block, for
+    """name -> TensorVar allocated by the scheduled kernel's root block, for
     building expected schedules that structurally match the emitted one."""
     out = {}
 
     def visit(node):
-        if isinstance(node, tvm.tirx.SBlock):
-            for buffer in node.alloc_buffers:
-                out[str(buffer.name)] = buffer
+        if isinstance(node, tvm.ir.Bind) and tvm.tirx.is_tensor_var(node.var):
+            out[str(node.var.name)] = node.var
 
-    tvm.tirx.stmt_functor.post_order_visit(mod["main"].body, visit)
+    tvm_ffi.structural_walk(mod["main"].body, visit)
     return out
 
 
@@ -386,7 +386,7 @@ def test_worker_gemm_topology_materializes():
 
     script = str(tilelang.cuda.transform.MaterializeWSSchedule()(mod)["main"])
     assert 'T.launch_thread("threadIdx.x", 256)' in script
-    assert "T.tma_copy" in script
+    assert "tl.tileop.tma_copy" in script
     assert "ws_schedule" not in script
 
 
@@ -623,7 +623,7 @@ def test_guarded_write_into_versioned_pipeline_declines():
     pipelines (FA's rescale) keep source semantics and stay schedulable."""
     prepared = _prepare(_guarded_producer_kernel())
     scheduled = _auto_warp_specialization(prepared)
-    assert tvm.ir.structural_equal(scheduled["main"], prepared["main"])
+    assert tvm_ffi.structural_equal(scheduled["main"], prepared["main"])
 
 
 def _rmw_accumulator_kernel():
@@ -876,7 +876,7 @@ def test_read_before_nested_cycle_declines():
 
     prepared = _prepare(kernel)
     scheduled = _auto_warp_specialization(prepared)
-    assert tvm.ir.structural_equal(scheduled["main"], prepared["main"])
+    assert tvm_ffi.structural_equal(scheduled["main"], prepared["main"])
 
 
 @tilelang.testing.requires_cuda
@@ -898,10 +898,7 @@ def test_post_loop_read_numerical():
 def test_pipeline_opt_in_runs_automatic_ws():
     func = _local_accumulator_gemm().with_attr("global_symbol", "main")
     mod = tvm.IRModule.from_expr(func)
-    with (
-        _TARGET,
-        tvm.transform.PassContext(config={"tl.enable_auto_warp_specialization": "role_based"}),
-    ):
+    with tvm.transform.PassContext(config={"tl.enable_auto_warp_specialization": "role_based"}):
         out = tilelang.cuda.pipeline.CUDAPassPipelineBodyPrologue(mod, _TARGET)["main"]
 
     script = str(out)
@@ -921,7 +918,7 @@ def test_no_shared_handoff_is_left_unchanged():
 
     prepared = _prepare(kernel)
     scheduled = _auto_warp_specialization(prepared)
-    assert tvm.ir.structural_equal(scheduled["main"], prepared["main"])
+    assert tvm_ffi.structural_equal(scheduled["main"], prepared["main"])
 
 
 def _persistent_while_kernel():
@@ -1098,7 +1095,7 @@ def test_storage_cycling_in_sibling_loops_declines():
     data the first loop's consumer still reads. The kernel declines."""
     prepared = _prepare(_two_loop_kernel())
     scheduled = _auto_warp_specialization(prepared)
-    assert tvm.ir.structural_equal(scheduled["main"], prepared["main"])
+    assert tvm_ffi.structural_equal(scheduled["main"], prepared["main"])
 
 
 def _non_tma_layout_kernel():
@@ -1262,7 +1259,7 @@ def test_async_wgmma_wait_kernel_is_left_unchanged():
 
     prepared = _prepare(kernel)
     scheduled = _auto_warp_specialization(prepared)
-    assert tvm.ir.structural_equal(scheduled["main"], prepared["main"])
+    assert tvm_ffi.structural_equal(scheduled["main"], prepared["main"])
 
 
 @tilelang.testing.requires_cuda
@@ -1289,7 +1286,7 @@ def test_raw_cp_async_kernel_is_left_unchanged():
 
     prepared = _prepare(kernel)
     scheduled = _auto_warp_specialization(prepared)
-    assert tvm.ir.structural_equal(scheduled["main"], prepared["main"])
+    assert tvm_ffi.structural_equal(scheduled["main"], prepared["main"])
 
 
 def _pointer_table_kernel():
@@ -1372,7 +1369,7 @@ def test_unschedulable_constructs_decline():
     for kernel in (atomic_kernel, hosted_async_kernel, sync_threads_kernel):
         prepared = _prepare(kernel)
         scheduled = _auto_warp_specialization(prepared)
-        assert tvm.ir.structural_equal(scheduled["main"], prepared["main"])
+        assert tvm_ffi.structural_equal(scheduled["main"], prepared["main"])
 
 
 @tilelang.testing.requires_cuda
@@ -1409,7 +1406,7 @@ def test_thread_budget_exceeded_declines():
 
     prepared = _prepare(kernel)
     scheduled = _auto_warp_specialization(prepared)
-    assert tvm.ir.structural_equal(scheduled["main"], prepared["main"])
+    assert tvm_ffi.structural_equal(scheduled["main"], prepared["main"])
 
 
 def _waved_rmw_accumulator_kernel(depth=None, inner_depth=None):
@@ -1502,7 +1499,7 @@ def test_annotated_ws_pipeline_depth_on_inner_binding_declines():
     depth declines."""
     prepared = _prepare(_waved_rmw_accumulator_kernel(inner_depth=2))
     scheduled = _auto_warp_specialization(prepared)
-    assert tvm.ir.structural_equal(scheduled["main"], prepared["main"])
+    assert tvm_ffi.structural_equal(scheduled["main"], prepared["main"])
 
 
 @tilelang.testing.requires_cuda

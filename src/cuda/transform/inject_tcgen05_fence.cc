@@ -3,43 +3,24 @@
  * \brief Inject tcgen05.fence::before_thread_sync / after_thread_sync at
  *        conservative TCGEN05/TMEM synchronization boundaries on Blackwell
  *        (SM100+) targets.
- *
- * On Blackwell, the tcgen05 accumulator (TMEM) lives in its own address
- * space. Regular thread synchronization barriers (__syncthreads, mbarrier)
- * do NOT automatically make TMEM writes visible across threads. Two PTX
- * fence instructions bridge this gap:
- *
- *   tcgen05.fence::before_thread_sync  — flush TMEM state before barrier
- *   tcgen05.fence::after_thread_sync   — pull TMEM state after barrier
- *
- * This pass currently handles three patterns when the function targets SM100+
- * and contains tcgen05/TMEM operations:
- *
- *   1. Wrap every tvm_storage_sync("shared") / ("shared.dyn") with
- *      before+after fences.
- *   2. Insert after_thread_sync after mbarrier_wait_parity when a linear
- *      scan of following statements reaches tcgen05/TMEM use before another
- *      synchronization boundary.
- *   3. Insert before_thread_sync before ptx_arrive_barrier /
- *      ptx_arrive_cluster_barrier when a linear reverse scan reaches
- *      tcgen05/TMEM use before another synchronization boundary.
- *
- * It intentionally does not add an extra before_thread_sync around
- * tcgen05_mma_arrive(), because the underlying tcgen05.commit.*.mbarrier
- * already carries the producer-side ordering.
  */
 
-#include "support/check.h"
+#include <tvm/ffi/extra/structural_visit.h>
+#include <tvm/ffi/reflection/registry.h>
+#include <tvm/ir/expr.h>
+#include <tvm/ir/stmt.h>
 #include <tvm/ir/transform.h>
-#include <tvm/tirx/builtin.h>
-#include <tvm/tirx/op.h>
+#include <tvm/target/target.h>
+#include <tvm/tirx/function.h>
+#include <tvm/tirx/op/gpu.h>
 #include <tvm/tirx/stmt_functor.h>
 #include <tvm/tirx/transform.h>
 
 #include <utility>
 
-#include "backend/common/target_utils.h"
 #include "cuda/op/builtin.h"
+#include "cuda/target_utils.h"
+#include "support/check.h"
 
 namespace tvm {
 namespace tl {
@@ -50,47 +31,45 @@ using tvm::transform::PassContext;
 
 namespace {
 
-/*!
- * \brief Check if a call is tvm_storage_sync("shared") or
- *        tvm_storage_sync("shared.dyn").
- */
-bool IsSharedStorageSync(const CallNode *call) {
-  if (!call || !call->op.same_as(builtin::tvm_storage_sync())) {
+bool IsSharedStorageSync(const CallObj *call) {
+  if (!call || !call->op.same_as(tirx::gpu_storage_sync_op())) {
     return false;
   }
-  if (call->args.empty())
+  if (call->args.empty()) {
     return false;
-  const auto *scope = call->args[0].as<StringImmNode>();
-  if (!scope)
+  }
+  const auto *scope = call->args[0].as<StringImmObj>();
+  if (!scope) {
     return false;
+  }
   return scope->value == "shared" || scope->value == "shared.dyn";
 }
 
-bool IsMbarrierWaitParity(const CallNode *call) {
+bool IsMbarrierWaitParity(const CallObj *call) {
   return call && call->op.same_as(mbarrier_wait_parity());
 }
 
-bool IsPlainBarrierArrive(const CallNode *call) {
-  return call && (call->op.same_as(builtin::ptx_arrive_barrier()) ||
+bool IsPlainBarrierArrive(const CallObj *call) {
+  return call && (call->op.same_as(tl::ptx_arrive_barrier()) ||
                   call->op.same_as(ptx_arrive_cluster_barrier()));
 }
 
-bool IsBeforeFenceCall(const CallNode *call) {
+bool IsBeforeFenceCall(const CallObj *call) {
   return call && call->op.same_as(tcgen05_before_thread_sync());
 }
 
-bool IsAfterFenceCall(const CallNode *call) {
+bool IsAfterFenceCall(const CallObj *call) {
   return call && call->op.same_as(tcgen05_after_thread_sync());
 }
 
-const CallNode *GetEvaluateCall(const Stmt &stmt) {
-  if (const auto *eval = stmt.as<EvaluateNode>()) {
-    return eval->value.as<CallNode>();
+const CallObj *GetEvaluateCall(const Stmt &stmt) {
+  if (const auto *eval = stmt.as<EvaluateObj>()) {
+    return eval->value.as<CallObj>();
   }
   return nullptr;
 }
 
-bool IsTcgen05OrTmemCall(const CallNode *call) {
+bool IsTcgen05OrTmemCall(const CallObj *call) {
   if (!call || IsBeforeFenceCall(call) || IsAfterFenceCall(call)) {
     return false;
   }
@@ -106,14 +85,17 @@ bool IsTcgen05OrTmemCall(const CallNode *call) {
 
 bool StmtUsesTcgen05OrTmem(const Stmt &stmt) {
   bool found = false;
-  PostOrderVisit(stmt, [&](const ObjectRef &node) {
-    if (found) {
-      return;
-    }
-    if (const auto *call = node.as<CallNode>()) {
-      found = IsTcgen05OrTmemCall(call);
-    }
-  });
+  ffi::StructuralWalk<ffi::WalkOrder::kPreOrder>(
+      stmt, [&](const CallObj *call) -> ffi::Expected<ffi::WalkResult> {
+        if (found) {
+          return ffi::WalkResult::Interrupt();
+        }
+        if (IsTcgen05OrTmemCall(call)) {
+          found = true;
+          return ffi::WalkResult::Interrupt();
+        }
+        return ffi::WalkResult::Advance();
+      });
   return found;
 }
 
@@ -125,7 +107,7 @@ bool IsAfterFenceStmt(const Stmt &stmt) {
   return IsAfterFenceCall(GetEvaluateCall(stmt));
 }
 
-bool IsFenceSyncBoundary(const CallNode *call) {
+bool IsFenceSyncBoundary(const CallObj *call) {
   return IsSharedStorageSync(call) || IsMbarrierWaitParity(call) ||
          IsPlainBarrierArrive(call) ||
          (call && call->op.same_as(tcgen05_mma_arrive()));
@@ -163,27 +145,23 @@ bool HasPriorTcgen05Use(const Array<Stmt> &seq, int start_index) {
   return false;
 }
 
-/*!
- * \brief Check whether the function body contains any tcgen05 / TMEM
- *        operations that warrant fence insertion.
- */
 bool HasTcgen05Operations(const Stmt &body) {
   return StmtUsesTcgen05OrTmem(body);
 }
 
 inline Stmt MakeBeforeFenceStmt() {
-  return Evaluate(Call(DataType::Void(), tcgen05_before_thread_sync(), {}));
+  return Evaluate(Call(PrimType::Void(), tcgen05_before_thread_sync(), {}));
 }
 
 inline Stmt MakeAfterFenceStmt() {
-  return Evaluate(Call(DataType::Void(), tcgen05_after_thread_sync(), {}));
+  return Evaluate(Call(PrimType::Void(), tcgen05_after_thread_sync(), {}));
 }
 
 inline void AppendFlattened(Array<Stmt> *out, const Stmt &stmt) {
   if (!stmt.defined()) {
     return;
   }
-  if (const auto *seq = stmt.as<SeqStmtNode>()) {
+  if (const auto *seq = stmt.as<SeqStmtObj>()) {
     for (const Stmt &inner : seq->seq) {
       out->push_back(inner);
     }
@@ -192,31 +170,21 @@ inline void AppendFlattened(Array<Stmt> *out, const Stmt &stmt) {
   out->push_back(stmt);
 }
 
-/*!
- * \brief Rewriter for conservative TCGEN05/TMEM handoff points.
- *
- * Supported rewrites:
- *
- *   tcgen05_before_thread_sync();
- *   __syncthreads();               // tvm_storage_sync("shared")
- *   tcgen05_after_thread_sync();
- *
- *   mbarrier_wait_parity(...);
- *   tcgen05_after_thread_sync();   // when the subsequent linear region uses
- *                                  // tcgen05/TMEM before another sync point
- *
- *   tcgen05_before_thread_sync();  // when the prior linear region used
- *   ptx_arrive_barrier(...);       // tcgen05/TMEM after the previous sync
- */
 class Tcgen05FenceRewriter : public StmtExprMutator {
 public:
-  Stmt VisitStmt_(const SeqStmtNode *op) final {
+  using StmtExprMutator::Mutate;
+  using StmtExprMutator::Mutate_;
+
+  UnchangedOr<Stmt> Mutate_(const SeqStmtObj *op,
+                            InplaceMode inplace_mode) final {
     bool saved_in_seq = in_seq_rewrite_;
     in_seq_rewrite_ = true;
 
     Array<Stmt> mutated_children;
+    mutated_children.reserve(op->seq.size());
     for (const Stmt &stmt : op->seq) {
-      mutated_children.push_back(VisitStmt(stmt));
+      mutated_children.push_back(
+          this->Mutate(stmt, inplace_mode).ValueOrUnchanged(stmt));
     }
 
     in_seq_rewrite_ = saved_in_seq;
@@ -229,7 +197,7 @@ public:
     Array<Stmt> rewritten;
     for (int i = 0; i < static_cast<int>(flat_seq.size()); ++i) {
       const Stmt &stmt = flat_seq[i];
-      const CallNode *call = GetEvaluateCall(stmt);
+      const CallObj *call = GetEvaluateCall(stmt);
 
       if (IsSharedStorageSync(call)) {
         if (i == 0 || !IsBeforeFenceStmt(flat_seq[i - 1])) {
@@ -265,23 +233,25 @@ public:
       rewritten.push_back(stmt);
     }
 
-    if (rewritten.size() == 1) {
-      return rewritten[0];
-    }
-    return SeqStmt(std::move(rewritten));
+    return SeqStmt(std::move(rewritten), op->loc);
   }
 
-  Stmt VisitStmt_(const EvaluateNode *op) final {
-    Stmt stmt = StmtExprMutator::VisitStmt_(op);
+  UnchangedOr<Stmt> Mutate_(const EvaluateObj *op,
+                            InplaceMode inplace_mode) final {
+    auto mutated = StmtExprMutator::Mutate_(op, inplace_mode);
+    const bool is_unchanged = mutated.IsUnchanged();
+    Stmt stmt = std::move(mutated).ValueOrUnchanged(GetRef<Stmt>(op));
     if (in_seq_rewrite_) {
-      return stmt;
+      return is_unchanged ? UnchangedOr<Stmt>(ffi::Unchanged())
+                          : UnchangedOr<Stmt>(std::move(stmt));
     }
     const auto *call = GetEvaluateCall(stmt);
     if (IsSharedStorageSync(call)) {
       return SeqStmt(
           {MakeBeforeFenceStmt(), std::move(stmt), MakeAfterFenceStmt()});
     }
-    return stmt;
+    return is_unchanged ? UnchangedOr<Stmt>(ffi::Unchanged())
+                        : UnchangedOr<Stmt>(std::move(stmt));
   }
 
 private:
@@ -291,10 +261,10 @@ private:
 } // namespace
 
 tvm::transform::Pass InjectTcgen05Fence() {
-  auto pass_func = [](PrimFunc f, const IRModule &, const PassContext &) {
+  auto pass_func = [](tirx::Function f, IRModule, const PassContext &) {
     // Only apply on SM100+ (Blackwell) targets.
     Optional<Target> opt_target = f->GetAttr<Target>(tvm::attr::kTarget);
-    if (!opt_target.defined() ||
+    if (!opt_target.has_value() ||
         !TargetHasSMVersionGE(opt_target.value(), 100)) {
       return f;
     }
@@ -302,12 +272,16 @@ tvm::transform::Pass InjectTcgen05Fence() {
     if (!HasTcgen05Operations(f->body)) {
       return f;
     }
-    Tcgen05FenceRewriter rewriter;
-    f.CopyOnWrite()->body = rewriter(f->body);
+    auto rewriter = ffi::make_object<Tcgen05FenceRewriter>();
+    auto new_body = rewriter->Mutate(
+        f->body, f.unique() ? InplaceMode::kAllow : InplaceMode::kDisallow);
+    if (!new_body.UnchangedOrSameAs(f->body)) {
+      f.CopyOnWrite()->body = std::move(new_body).ValueUnchecked();
+    }
     return f;
   };
-  return tirx::transform::CreatePrimFuncPass(pass_func, 0,
-                                             "tl.InjectTcgen05Fence", {});
+  return tirx::transform::CreateFunctionPass(pass_func, 0,
+                                             "tl.InjectTcgen05Fence");
 }
 
 TVM_FFI_STATIC_INIT_BLOCK() {

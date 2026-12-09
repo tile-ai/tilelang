@@ -1,6 +1,6 @@
 from __future__ import annotations
 
-from tilelang import tvm as tvm
+from tilelang.language.dtypes import get_tvm_dtype
 from tilelang.layout import Layout
 from tilelang.metal import language as T
 from tilelang.metal.utils import (
@@ -15,9 +15,8 @@ from tilelang.utils.language import (
     is_global,
     is_shared,
 )
-from tvm import tirx as tir
-from tvm.ir import Range
-from tvm.target import Target
+from tvm_tirx.ir import Expr, Range
+from tvm_tirx.target import Target
 
 
 GEMM_INST_METAL = "metal.simdgroup"
@@ -28,7 +27,7 @@ def _make_padded_layout(buffer):
     shape = buffer.shape
     stride = int(shape[-2])
     continuous = int(shape[-1])
-    element_bits = int(tvm.DataType(buffer.dtype).bits)
+    element_bits = int(get_tvm_dtype(buffer.dtype).bits)
     padded = continuous
     if (element_bits * continuous) % 256 == 0:
         padded += 128 // element_bits
@@ -47,8 +46,8 @@ class GemmMetalSimdGroup(GemmBase):
         layout_map: dict,
         target: Target,
         thread_bounds: Range,
-        thread_index: tir.PrimExpr,
-        mbar_phase_expr: tir.PrimExpr | None = None,
+        thread_index: Expr,
+        mbar_phase_expr: Expr | None = None,
     ):
         thread_nums = thread_bounds.extent
         m_warp, n_warp = self.policy.compute_warp_partition(self.M, self.N, thread_nums, target, GEMM_INST_METAL)
@@ -84,7 +83,7 @@ class GemmMetalSimdGroup(GemmBase):
         A_region = self.ARegion
         B_region = self.BRegion
         C_region = self.CRegion
-        C_buf = C_region.buffer
+        C_buf = C_region.source
         clear_accum = self.clear_accum
         c_in_register = is_fragment(C_buf) or is_metal_simdgroup(C_buf)
 
@@ -207,7 +206,7 @@ class GemmMetal(GemmBase):
     @staticmethod
     def _get_padded_stride(buffer):
         continuous = int(buffer.shape[-1])
-        element_bits = int(tvm.DataType(buffer.dtype).bits)
+        element_bits = int(get_tvm_dtype(buffer.dtype).bits)
         padded = continuous
         if (element_bits * continuous) % 256 == 0:
             padded += 128 // element_bits
@@ -218,8 +217,8 @@ class GemmMetal(GemmBase):
         layout_map: dict,
         target: Target,
         thread_bounds: Range,
-        thread_index: tir.PrimExpr,
-        mbar_phase_expr: tir.PrimExpr | None = None,
+        thread_index: Expr,
+        mbar_phase_expr: Expr | None = None,
     ):
         thread_nums = thread_bounds.extent
         _, m_warp, n_warp = self._make_mps_emitter(target, int(thread_nums))
@@ -269,7 +268,7 @@ class GemmMetal(GemmBase):
         A_region = self.ARegion
         B_region = self.BRegion
         C_region = self.CRegion
-        C_buf = C_region.buffer
+        C_buf = C_region.source
         clear_accum = self.clear_accum
         c_in_cooperative_tensor = is_metal_cooperative_tensor(C_buf) or is_fragment(C_buf)
         assert block_K >= micro_size_k, f"block_K ({block_K}) must be >= micro_size_k ({micro_size_k})"

@@ -6,12 +6,13 @@ import torch
 import tilelang
 import tilelang.language as T
 import tilelang.testing
-from tvm import IRModule, arith, tirx
+import tvm_ffi
+from tvm_tirx import IRModule, ir, sym, tirx
 
 
 def stores(func):
     result = []
-    tirx.stmt_functor.post_order_visit(func.body, lambda node: result.append(node) if isinstance(node, tirx.BufferStore) else None)
+    tvm_ffi.structural_walk(func.body, (ir.TensorStore, lambda node: result.append(node)))
     return result
 
 
@@ -39,8 +40,7 @@ def forbid_device_iteration(monkeypatch):
     def unexpected_iteration(self):
         pytest.fail("Device values must be rejected before acquiring a Python iterator")
 
-    monkeypatch.setattr(tirx.Buffer, "__iter__", unexpected_iteration, raising=False)
-    monkeypatch.setattr(tirx.Var, "__iter__", unexpected_iteration)
+    monkeypatch.setattr(ir.Var, "__iter__", unexpected_iteration)
 
 
 def test_comprehensions(check_kernel):
@@ -124,10 +124,9 @@ def test_dynamic_serial(loop, check_kernel):
                 B[i] = i
 
     loops = []
-    tirx.stmt_functor.post_order_visit(main.body, lambda node: loops.append(node) if isinstance(node, tirx.For) else None)
-    loops = [loop for loop in loops if loop.thread_binding is None]
+    tvm_ffi.structural_walk(main.body, (ir.For, lambda node: loops.append(node)))
     assert len(loops) == 1
-    assert loops[0].extent.same_as(main.buffer_map[main.params[0]].shape[0])
+    assert loops[0].end.same_as(main.params[0].shape[0])
     for size in [1, 7, 33]:
         check_kernel(main, list(range(size)))
 
@@ -288,8 +287,7 @@ def test_serial_inside_python_loop(check_kernel):
                 B[3] = offset
 
     loops = []
-    tirx.stmt_functor.post_order_visit(main.body, lambda node: loops.append(node) if isinstance(node, tirx.For) else None)
-    loops = [loop for loop in loops if loop.thread_binding is None]
+    tvm_ffi.structural_walk(main.body, (ir.For, lambda node: loops.append(node)))
     assert len(loops) == 2
     assert all("break" in loop.script() for loop in loops)
     check_kernel(main, [1, 1, -9999, 1])
@@ -376,8 +374,8 @@ def test_symbolic_comprehension_elements(check_kernel):
     inlined = tilelang.transform.LetInline()(IRModule.from_expr(main))["main"]
     results = stores(inlined)
     assert len(results) == 3
-    a = inlined.buffer_map[inlined.params[0]]
-    analyzer = arith.Analyzer()
+    a = inlined.params[0]
+    analyzer = sym.Analyzer()
     assert all(analyzer.can_prove_equal(store.value, a[0] + 3 * i) for i, store in enumerate(results))
     for value in [-7, 13]:
         check_kernel(main, [value + 3 * i for i in range(3)], [value])
@@ -395,11 +393,11 @@ def test_comprehensions_accept_shape_and_buffer_containers(check_kernel):
                 C[i] = value
 
     inlined = tilelang.transform.LetInline()(IRModule.from_expr(main))["main"]
-    a, b = (inlined.buffer_map[p] for p in inlined.params[:2])
+    a, b = inlined.params[:2]
     expected = [a.shape[0], a[0], b[0]]
     results = stores(inlined)
     assert len(results) == len(expected)
-    analyzer = arith.Analyzer()
+    analyzer = sym.Analyzer()
     assert all(analyzer.can_prove_equal(store.value, value) for store, value in zip(results, expected))
     for size in [1, 7, 33]:
         check_kernel(main, [size, -3, 11], [-3] * size, [11] * size)
@@ -440,7 +438,7 @@ def test_comprehension_unwraps_mutable_values(check_kernel):
 
     initialization, output = stores(main)
     assert int(initialization.value) == 3
-    assert arith.Analyzer().can_prove_equal(output.value, initialization.buffer[0] + 1)
+    assert sym.Analyzer().can_prove_equal(output.value, initialization.dest[0] + 1)
     check_kernel(main, [4])
 
 
@@ -455,7 +453,7 @@ def test_python_loop_preserves_value_scope(stop_early, check_kernel):
                     break
             B[0] = value
 
-    defined = [buffer.data for buffer in main.buffer_map.values()]
+    defined = list(main.params)
     assert not tirx.analysis.undefined_vars(main.body, defined)
     check_kernel(main, [8 if stop_early else 14], [7, 13])
 
@@ -548,13 +546,18 @@ def test_python_container_construction(consumer, args, kwargs, check_kernel):
                 B[i] = value
 
     assert [int(s.value) for s in stores(main)] == expected
+    alloc_op = ir.Op.get("tirx.alloc_tensor")
     device_nodes = []
-    tirx.stmt_functor.post_order_visit(
+    tvm_ffi.structural_walk(
         main.body,
-        lambda node: (
-            device_nodes.append(node)
-            if isinstance(node, tirx.AllocBuffer) or (isinstance(node, tirx.For) and node.thread_binding is None)
-            else None
+        (
+            (ir.Bind, ir.For),
+            lambda node: (
+                device_nodes.append(node)
+                if (isinstance(node, ir.Bind) and isinstance(node.value, ir.Call) and node.value.op == alloc_op)
+                or isinstance(node, ir.For)
+                else None
+            ),
         ),
     )
     assert not device_nodes, "Python container construction must not allocate storage or emit a device loop"
@@ -588,7 +591,7 @@ def test_python_container_construction(consumer, args, kwargs, check_kernel):
 def test_python_builtin_iterable_checks(consumer, operands):
     # Cover argument conventions and rejected types, not their Cartesian product.
     # Calls do not consume lazy results, so a regression cannot loop over a Buffer.
-    args, kwargs = operands(T.dynamic("n"), tirx.decl_buffer((4,), "int32"))
+    args, kwargs = operands(T.dynamic("n"), ir.Var("A", tirx.TensorType((4,), "int32")))
     with pytest.raises(TypeError, match=rf"{consumer.__name__}\(\):.*not .*iterable"):
 
         @T.prim_func
@@ -630,7 +633,7 @@ def test_enumerate_rejects_device_loop_source(use_buffer):
 def test_zip_strict_preserves_errors_and_builder_state(form, check_kernel):
     from tilelang.language.eager.builder import Builder
     from tilelang.language.kernel import KernelLaunchFrame
-    from tvm.script.ir_builder import IRBuilder
+    from tvm_tirx.script.ir_builder import IRBuilder
 
     def make_main(mismatched):
         @T.prim_func
@@ -657,7 +660,7 @@ def test_zip_strict_preserves_errors_and_builder_state(form, check_kernel):
     main = make_main(False)
     inlined = tilelang.transform.LetInline()(IRModule.from_expr(main))["main"]
     (output,) = stores(inlined)
-    assert arith.Analyzer().can_prove_equal(output.value, output.buffer[0] + 4)
+    assert sym.Analyzer().can_prove_equal(output.value, output.dest[0] + 4)
     check_kernel(main, [11], initial=[7])
 
 

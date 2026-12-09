@@ -7,10 +7,11 @@
 #ifndef TVM_TL_OP_GEMM_H_
 #define TVM_TL_OP_GEMM_H_
 
+#include <utility>
+
 #include "operator.h"
 #include "support/check.h"
-
-#include <utility>
+#include "support/tirx_compat.h"
 
 namespace tvm {
 
@@ -46,7 +47,7 @@ class GemmWarpPolicyNode : public Object {
 public:
   mutable int m_warp{0};
   mutable int n_warp{0};
-  int policy_type;
+  int policy_type{0};
 
   TVM_FFI_DECLARE_OBJECT_INFO("tl.GemmWarpPolicy", GemmWarpPolicyNode, Object);
 
@@ -102,13 +103,15 @@ public:
 
 class GemmNode : public TileOperatorNode {
 public:
-  tirx::Buffer a_, b_, c_;
-  // BufferRegion for A, B and C
-  BufferRegion aRegion_, bRegion_, cRegion_;
-  bool transA_, transB_;
-  int m_, n_, k_;
-  PrimExpr clearAccum_ = const_false();
-  tirx::BufferLoad mbar_; // mbar is optional, only used for TCGEN5MMA
+  tirx::TensorVar a_{ffi::UnsafeInit{}}, b_{ffi::UnsafeInit{}},
+      c_{ffi::UnsafeInit{}};
+  // TensorRegion for A, B and C
+  TensorRegion aRegion_{ffi::UnsafeInit{}}, bRegion_{ffi::UnsafeInit{}},
+      cRegion_{ffi::UnsafeInit{}};
+  bool transA_{false}, transB_{false};
+  int m_{0}, n_{0}, k_{0};
+  PrimExpr clearAccum_ = IntImm::Bool(false);
+  Optional<TensorLoad> mbar_; // mbar is optional, only used for TCGEN5MMA
   Array<PrimExpr> cCoords_;
   // k_pack please ref to bitblas/tl/mfma_macro_generator.py::k_pack
   // only will be enabled under cdna mfma instructions
@@ -117,7 +120,10 @@ public:
   bool isWgmma_ = false;
   bool isTcgen05_ = false;
   mutable GemmWarpPolicy policy_;
-  Map<String, ObjectRef> annotations_;
+  OpAnnotations annotations_;
+  // Scheme A dtype tags (e.g. "tfloat32", "float4_e2m1_unpacked") keyed by
+  // TensorVar, propagated from block annotations or LowerArgs/LayoutInferArgs.
+  Map<Var, String> dtype_tags_;
 
   TVM_FFI_DECLARE_OBJECT_INFO("tl.Gemm", GemmNode, TileOperatorNode);
 
@@ -143,17 +149,23 @@ public:
         .def_ro("isWgmma", &GemmNode::isWgmma_)
         .def_ro("isTcgen05", &GemmNode::isTcgen05_)
         .def_ro("policy", &GemmNode::policy_)
-        .def_ro("annotations", &GemmNode::annotations_);
+        .def_ro("annotations", &GemmNode::annotations_)
+        .def_ro("dtype_tags", &GemmNode::dtype_tags_);
   }
 
   Stmt Lower(const LowerArgs &lower_args,
-             arith::Analyzer *analyzer) const override;
+             AnalyzerContext *analyzer) const override;
   LayoutMap InferLayout(const LayoutInferArgs &layout_args,
                         InferLevel level) const override;
   AccessRegions GetAccessRegions() const override;
-  ffi::Array<tirx::BufferRegion> GetReadBeforeWriteRegions() const override;
+  ffi::Array<TensorRegion> GetReadBeforeWriteRegions() const override;
 
   TileOperator Clone() const override;
+
+  // Query Scheme A dtype tag for an operand tensor.
+  Optional<String> GetDtypeTag(const tirx::TensorVar &buf) const {
+    return GetTensorDtypeTag(dtype_tags_, buf);
+  }
 
   // Target-specific GEMM instruction key.
   virtual String GetGemmInstructionKey(int block_size, Target target) const;
@@ -161,8 +173,8 @@ public:
   // Parse the 13 positional slots shared by every GEMM flavour
   // (see the protocol documented at Gemm::Gemm) into `node`. Shared by the
   // constructors of every GEMM flavour.
-  static void InitFromDenseArgs(GemmNode *node, const Array<PrimExpr> &args,
-                                const Map<String, ObjectRef> &annotations);
+  static void InitFromDenseArgs(GemmNode *node, const Array<Expr> &args,
+                                const OpAnnotations &annotations);
 
 private:
   mutable bool completed_ = false;
@@ -184,21 +196,20 @@ struct GemmImpl {
 
   // Validate the actual operand layout before suppressing an inferred layout.
   bool (*reuse_existing_shared_layout)(String gemm_inst, const Gemm &op,
-                                       const tirx::Buffer &buffer,
+                                       const tirx::TensorVar &buffer,
                                        const Layout &layout,
                                        const Target &target);
 };
 
-void RegisterGemmImpl(GemmImpl impl);
+TL_DLL void RegisterGemmImpl(GemmImpl impl);
 
 /*! \brief Resolve the shared backend implementation for the GEMM family. */
-const GemmImpl &ResolveGemmImpl(const Target &target);
+TL_DLL const GemmImpl &ResolveGemmImpl(const Target &target);
 
 class Gemm : public TileOperator {
 public:
   TVM_FFI_DEFINE_OBJECT_REF_METHODS_NULLABLE(Gemm, TileOperator, GemmNode);
-  TVM_DLL Gemm(Array<PrimExpr> args,
-               Map<String, ObjectRef> annotations = Map<String, ObjectRef>());
+  TL_DLL Gemm(Array<Expr> args, OpAnnotations annotations = OpAnnotations());
   static const Op &Get();
 };
 

@@ -1,9 +1,8 @@
 """Ascend storage placement, multi-buffer versions and scheduling capacity annotations."""
 
-from tvm.tirx import IntImm
-from tvm.tirx.script.builder.ir import sblock_attr
+from tvm_tirx.ir import IntImm
 
-from tilelang.language.annotations import _normalize_layout_map
+from tilelang.language.annotations import _normalize_layout_map, annotate_region
 
 _VALID_MEMORY_SCOPES = ("shared", "shared.l1", "shared.l0c", "shared.l0a", "shared.l0b")
 
@@ -44,7 +43,7 @@ def annotate_layout(layout_map: dict):
     normal inference or their ordinary dense/strided addressing. Fragment
     aliases must always agree on thread ownership.
     """
-    return sblock_attr({"layout_map": _normalize_layout_map(layout_map)})
+    return annotate_region({"layout_map": _normalize_layout_map(layout_map)})
 
 
 def annotate_buffer_addresses(buffer_addresses: dict):
@@ -80,7 +79,7 @@ def annotate_buffer_addresses(buffer_addresses: dict):
         raise ValueError("annotate_buffer_addresses requires a non-empty placement map")
     addresses = {}
     for buffer, address in buffer_addresses.items():
-        scope = buffer.scope()
+        scope = str(buffer.scope())
         if scope not in _BUFFER_PLACEMENT_SCOPES:
             raise ValueError(
                 f"annotate_buffer_addresses does not support storage scope {scope!r}; "
@@ -91,11 +90,11 @@ def annotate_buffer_addresses(buffer_addresses: dict):
             raise ValueError(f"{scope} byte address must be a non-negative integer divisible by {alignment}, got {address!r}")
         if address >= capacity:
             raise ValueError(f"{scope} byte address must be below the {capacity}-byte capacity, got {address}")
-        data = buffer.data
+        data = buffer
         if data in addresses and int(addresses[data]) != address:
             raise ValueError(f"Aliases of one storage require the same byte address: {buffer}")
         addresses[data] = IntImm("int64", address)
-    return sblock_attr({"tl.ascend_buffer_addresses": addresses})
+    return annotate_region({"tl.ascend_buffer_addresses": addresses})
 
 
 def annotate_buffer_versions(buffer_versions_map: dict):
@@ -170,7 +169,7 @@ def annotate_buffer_versions(buffer_versions_map: dict):
             has_num_versions = True
             has_mode = False
 
-        data = buffer.data
+        data = buffer
         if has_num_versions:
             if not isinstance(num_versions, int) or num_versions < 1:
                 raise ValueError(f"num_versions must be a positive integer, got {num_versions} for buffer {buffer}")
@@ -192,7 +191,7 @@ def annotate_buffer_versions(buffer_versions_map: dict):
         annotations["tl.buffer_versions_map"] = versions
     if modes:
         annotations["tl.buffer_version_mode"] = modes
-    return sblock_attr(annotations)
+    return annotate_region(annotations)
 
 
 def annotate_manual_multi_buffer(*items):
@@ -240,7 +239,7 @@ def annotate_manual_multi_buffer(*items):
     for item in items:
         if isinstance(item, dict):
             for buffer, num_versions in item.items():
-                _buffer_versions_map[buffer.data] = _as_count(num_versions, buffer)
+                _buffer_versions_map[buffer] = _as_count(num_versions, buffer)
             continue
         buffer = item
         shape0 = buffer.shape[0]
@@ -249,8 +248,8 @@ def annotate_manual_multi_buffer(*items):
                 f"annotate_manual_multi_buffer needs a constant leading (version) dimension "
                 f"to infer N for buffer {buffer}; pass {{buffer: N}} to specify it explicitly"
             )
-        _buffer_versions_map[buffer.data] = _as_count(shape0, buffer)
-    return sblock_attr({"tl.manual_multi_buffer": _buffer_versions_map})
+        _buffer_versions_map[buffer] = _as_count(shape0, buffer)
+    return annotate_region({"tl.manual_multi_buffer": _buffer_versions_map})
 
 
 def annotate_unlimit_memory(*scopes: str):
@@ -276,4 +275,4 @@ def annotate_unlimit_memory(*scopes: str):
     for scope in scopes:
         if scope not in valid:
             raise ValueError(f"Invalid memory scope {scope!r}, must be one of {valid}")
-    return sblock_attr({"tl.unlimit_memory_scopes": list(scopes)})
+    return annotate_region({"tl.unlimit_memory_scopes": list(scopes)})

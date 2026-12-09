@@ -1,15 +1,11 @@
 /*!
  * \file ws_analysis.h
  * \brief Statement analysis shared by the warp-specialization passes.
- *
- * Extracted from producer_consumer_ws.cc so automatic schedulers reuse the
- * same classification the legacy producer/consumer rewriter has been
- * validated with.
  */
 #pragma once
 
 #include <tvm/target/target.h>
-#include <tvm/tirx/buffer.h>
+#include <tvm/tirx/expr.h>
 #include <tvm/tirx/stmt.h>
 
 #include <optional>
@@ -19,6 +15,7 @@
 #include "layout/layout.h"
 #include "op/copy.h"
 #include "op/operator.h"
+#include "support/tl_export.h"
 
 namespace tvm {
 namespace tl {
@@ -26,65 +23,64 @@ namespace tl {
 using namespace tirx;
 
 using BufferRemap =
-    std::unordered_map<Buffer, Buffer, ObjectPtrHash, ObjectPtrEqual>;
-using BufferLayoutMap = std::unordered_map<Var, std::pair<Buffer, Layout>,
-                                           ObjectPtrHash, ObjectPtrEqual>;
+    std::unordered_map<TensorVar, TensorVar, ffi::ObjectPtrHash,
+                       ffi::ObjectPtrEqual>;
+using BufferLayoutMap =
+    std::unordered_map<Var, std::pair<TensorVar, Layout>, ffi::ObjectPtrHash,
+                       ffi::ObjectPtrEqual>;
 
 enum class TileStmtKind {
   kTmaProducer,     // TMA load (global->shared tile-op copy)
   kCpAsyncProducer, // tile-op copy selecting cp.async
   kCpAsyncRaw,      // raw ptx_cp_async / commit_group / wait_group statement
-  kSimtProducer, // Non-tile-op SIMT copy: For loop writing shared from global
-  kTmaStore,     // TMA bulk store (shared->global tile-op copy)
-  kTcgen05Mma,   // tcgen05 GEMM accumulating in tensor memory
-  kConsumer,     // Everything else (compute, wgmma, plain copies)
+  kSimtProducer,    // Non-tile-op SIMT copy: For loop writing shared from global
+  kTmaStore,        // TMA bulk store (shared->global tile-op copy)
+  kTcgen05Mma,      // tcgen05 GEMM accumulating in tensor memory
+  kConsumer,        // Everything else (compute, wgmma, plain copies)
 };
 
-/// The Evaluate(Call) inside else-less if / attribute / block wrappers, if
-/// the statement has that shape.
-Optional<Call> GetEvaluateCallInSimpleWrapper(const Stmt &stmt);
+/// The Evaluate(Call) inside else-less if / region wrappers, if the statement
+/// has that shape.
+TL_DLL ffi::Optional<Call> GetEvaluateCallInSimpleWrapper(const Stmt &stmt);
 
 /// Hand-written synchronization or TMA control: barriers, arrives, waits,
-/// raw TMA instructions, and block-wide syncs. A kernel using these
-/// manages a protocol the schedule cannot see.
-bool IsBarrierOrTmaControlCall(const CallNode *call);
+/// raw TMA instructions, and block-wide syncs.
+TL_DLL bool IsBarrierOrTmaControlCall(const CallObj *call);
 
 /// Classify a tile-op copy as TMA load producer, cp.async producer, TMA
 /// store, or consumer using coarse pre-layout checks.
-TileStmtKind ClassifyCopy(const CopyNode *copy, Target target);
+TL_DLL TileStmtKind ClassifyCopy(const CopyNode *copy, Target target);
 
 /// Classify a single statement in a pipeline loop body.
-TileStmtKind ClassifyStmt(const Stmt &stmt, Target target);
+TL_DLL TileStmtKind ClassifyStmt(const Stmt &stmt, Target target);
 
 struct GemmInfo {
-  Buffer accumulator;
-  int wg_wait;
+  TensorVar accumulator{ffi::UnsafeInit{}};
+  int wg_wait{0};
 };
 
 /// The accumulator and wg_wait of a dense or sparse gemm tile op;
 /// nullopt for any other operator.
-std::optional<GemmInfo> GetGemmInfo(const TileOperator &op);
+TL_DLL std::optional<GemmInfo> GetGemmInfo(const TileOperator &op);
 
-bool IsProducer(TileStmtKind kind);
+TL_DLL bool IsProducer(TileStmtKind kind);
 
-/// Both the T.ws() language-level attr ("warp_specialize") and the
-/// compiler-level attr (kWarpSpecializationScope).
-bool HasManualWarpSpecialization(const Stmt &stmt);
+/// Both the T.ws() language-level region and the compiler-level
+/// warp-specialization region.
+TL_DLL bool HasManualWarpSpecialization(const Stmt &stmt);
 
-/// Check whether a layout annotation on a shared buffer is compatible with
-/// TMA. TMA supports identity (linear) layouts and the three standard
-/// swizzle modes (32B / 64B / 128B). Any other layout (e.g. padded,
-/// Volta-style) cannot be used with TMA.
-bool IsTmaCompatibleLayout(const Layout &layout, const Buffer &buffer);
+/// Check whether a layout annotation on a shared tensor is compatible with TMA.
+TL_DLL bool IsTmaCompatibleLayout(const Layout &layout,
+                                  const TensorVar &buffer);
 
-/// Merge one block's "layout_map" annotation into `layouts`, keyed by the
-/// buffer's data var. Var-keyed entries are resolved against the block's
-/// allocations.
-void CollectAnnotatedLayouts(const SBlock &block, BufferLayoutMap &layouts);
+/// Merge one region's "layout_map" annotation into `layouts`, keyed by the
+/// tensor var.
+TL_DLL void CollectAnnotatedLayouts(const RegionStmt &region,
+                                    BufferLayoutMap &layouts);
 
-/// Rewrite every use of a remapped buffer (loads, stores, region roots) to
-/// the replacement, including bare uses of the old data vars.
-Stmt RemapBuffers(Stmt stmt, const BufferRemap &remap);
+/// Rewrite every use of a remapped tensor (loads, stores, regions, bare vars)
+/// to the replacement.
+TL_DLL Stmt RemapBuffers(Stmt stmt, const BufferRemap &remap);
 
 } // namespace tl
 } // namespace tvm

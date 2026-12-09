@@ -5,21 +5,27 @@
  */
 
 #include "utils.h"
-#include "support/check.h"
-#include "tvm/arith/iter_affine_map.h"
-#include <tvm/ffi/extra/structural_equal.h>
-#include <tvm/ffi/extra/structural_hash.h>
 
 #include <sstream>
-#include <tvm/tirx/op.h>
+#include <unordered_map>
+#include <unordered_set>
+
+#include <tvm/ffi/extra/structural_equal.h>
+#include <tvm/ffi/extra/structural_hash.h>
+#include <tvm/ir/prim/expr.h>
+#include <tvm/ir/prim/op.h>
+#include <tvm/sym/iter_affine_map.h>
 #include <tvm/tirx/stmt_functor.h>
+
+#include "support/check.h"
+#include "support/tirx_compat.h"
 
 namespace tvm {
 namespace tl {
 
 using namespace tirx;
 using namespace ffi;
-using namespace arith;
+using namespace sym;
 
 Fragment ComputeReducerLayout(const Fragment &src_layout, int dim) {
   ICHECK_GE(dim, 0) << "ReduceOp: reduction axis must be non-negative";
@@ -29,15 +35,15 @@ Fragment ComputeReducerLayout(const Fragment &src_layout, int dim) {
   PrimExpr reduce_extent = src_layout->InputShape()[dim];
   Array<PrimExpr> shape = src_layout->InputShape();
   shape.erase(shape.begin() + dim);
-  Array<Var> vars = MakeLayoutVars(shape.empty() ? 1 : shape.size());
-  Var rep = MakeReplicateVar();
+  Array<PrimVar> vars = MakeLayoutVars(shape.empty() ? 1 : shape.size());
+  PrimVar rep = MakeReplicateVar();
   Array<PrimExpr> fwd;
   for (size_t i = 0; i + 1 < src_layout->InputDim(); ++i) {
     fwd.push_back(vars[i]);
   }
-  fwd.insert(fwd.begin() + dim, FloorMod(rep, reduce_extent));
+  fwd.insert(fwd.begin() + dim, prim::FloorMod(rep, reduce_extent));
   PrimExpr thread =
-      src_layout->ForwardThread(fwd, FloorDiv(rep, reduce_extent));
+      src_layout->ForwardThread(fwd, prim::FloorDiv(rep, reduce_extent));
 
   if (shape.empty()) {
     shape.push_back(1);
@@ -48,7 +54,7 @@ Fragment ComputeReducerLayout(const Fragment &src_layout, int dim) {
 }
 
 std::optional<int64_t> EvaluateConstantInteger(const PrimExpr &expr) {
-  if (const int64_t *constant = as_const_int(expr)) {
+  if (auto constant = AsConstInt(expr)) {
     return *constant;
   }
 
@@ -63,75 +69,83 @@ std::optional<int64_t> EvaluateConstantInteger(const PrimExpr &expr) {
     return lhs - floor_div(lhs, rhs) * rhs;
   };
 
-  if (const auto *op = expr.as<AddNode>()) {
+  if (const auto *op = expr.as<prim::AddObj>()) {
     auto lhs = EvaluateConstantInteger(op->a);
     auto rhs = EvaluateConstantInteger(op->b);
     if (lhs && rhs) {
       return *lhs + *rhs;
     }
-  } else if (const auto *op = expr.as<SubNode>()) {
+  } else if (const auto *op = expr.as<prim::SubObj>()) {
     auto lhs = EvaluateConstantInteger(op->a);
     auto rhs = EvaluateConstantInteger(op->b);
     if (lhs && rhs) {
       return *lhs - *rhs;
     }
-  } else if (const auto *op = expr.as<MulNode>()) {
+  } else if (const auto *op = expr.as<prim::MulObj>()) {
     auto lhs = EvaluateConstantInteger(op->a);
     auto rhs = EvaluateConstantInteger(op->b);
     if (lhs && rhs) {
       return *lhs * *rhs;
     }
-  } else if (const auto *op = expr.as<FloorDivNode>()) {
+  } else if (const auto *op = expr.as<prim::FloorDivObj>()) {
     auto lhs = EvaluateConstantInteger(op->a);
     auto rhs = EvaluateConstantInteger(op->b);
     if (lhs && rhs && *rhs != 0) {
       return floor_div(*lhs, *rhs);
     }
-  } else if (const auto *op = expr.as<FloorModNode>()) {
+  } else if (const auto *op = expr.as<prim::FloorModObj>()) {
     auto lhs = EvaluateConstantInteger(op->a);
     auto rhs = EvaluateConstantInteger(op->b);
     if (lhs && rhs && *rhs != 0) {
       return floor_mod(*lhs, *rhs);
     }
-  } else if (const auto *op = expr.as<CallNode>()) {
-    if (op->args.size() == 2) {
-      auto lhs = EvaluateConstantInteger(op->args[0]);
-      auto rhs = EvaluateConstantInteger(op->args[1]);
-      if (lhs && rhs) {
-        if (op->op.same_as(builtin::bitwise_xor())) {
-          return *lhs ^ *rhs;
-        }
-        if (op->op.same_as(builtin::bitwise_and())) {
-          return *lhs & *rhs;
-        }
-        if (op->op.same_as(builtin::bitwise_or())) {
-          return *lhs | *rhs;
-        }
-        if (op->op.same_as(builtin::shift_left())) {
-          ICHECK(*rhs >= 0 && *rhs < 64);
-          return *lhs << *rhs;
-        }
-        if (op->op.same_as(builtin::shift_right())) {
-          ICHECK(*rhs >= 0 && *rhs < 64);
-          return *lhs >> *rhs;
-        }
-      }
-    } else if (op->args.size() == 1 && op->op.same_as(builtin::bitwise_not())) {
-      if (auto value = EvaluateConstantInteger(op->args[0])) {
-        return ~*value;
-      }
+  } else if (const auto *op = expr.as<prim::BitwiseXorObj>()) {
+    auto lhs = EvaluateConstantInteger(op->a);
+    auto rhs = EvaluateConstantInteger(op->b);
+    if (lhs && rhs) {
+      return *lhs ^ *rhs;
+    }
+  } else if (const auto *op = expr.as<prim::BitwiseAndObj>()) {
+    auto lhs = EvaluateConstantInteger(op->a);
+    auto rhs = EvaluateConstantInteger(op->b);
+    if (lhs && rhs) {
+      return *lhs & *rhs;
+    }
+  } else if (const auto *op = expr.as<prim::BitwiseOrObj>()) {
+    auto lhs = EvaluateConstantInteger(op->a);
+    auto rhs = EvaluateConstantInteger(op->b);
+    if (lhs && rhs) {
+      return *lhs | *rhs;
+    }
+  } else if (const auto *op = expr.as<prim::LShiftObj>()) {
+    auto lhs = EvaluateConstantInteger(op->a);
+    auto rhs = EvaluateConstantInteger(op->b);
+    if (lhs && rhs) {
+      ICHECK(*rhs >= 0 && *rhs < 64);
+      return *lhs << *rhs;
+    }
+  } else if (const auto *op = expr.as<prim::RShiftObj>()) {
+    auto lhs = EvaluateConstantInteger(op->a);
+    auto rhs = EvaluateConstantInteger(op->b);
+    if (lhs && rhs) {
+      ICHECK(*rhs >= 0 && *rhs < 64);
+      return *lhs >> *rhs;
+    }
+  } else if (const auto *op = expr.as<prim::BitwiseNotObj>()) {
+    if (auto value = EvaluateConstantInteger(op->a)) {
+      return ~*value;
     }
   }
   return std::nullopt;
 }
 
 bool CanProveDivisible(const PrimExpr &lhs, const PrimExpr &rhs) {
-  const auto *clhs = lhs.as<IntImmNode>();
-  const auto *crhs = rhs.as<IntImmNode>();
-  if (crhs && crhs->value == 0) {
+  auto clhs = AsConstInt(lhs);
+  auto crhs = AsConstInt(rhs);
+  if (crhs && *crhs == 0) {
     return false;
   } else if (clhs && crhs) {
-    return clhs->value % crhs->value == 0;
+    return *clhs % *crhs == 0;
   }
 
   return false;
@@ -168,7 +182,7 @@ public:
     if (visited_.count(mark))
       return;
     visited_.insert(mark);
-    if (auto *op = mark->source.as<IterSumExprNode>()) {
+    if (auto *op = mark->source.as<IterSumExprObj>()) {
       for (IterSplitExpr split : op->args) {
         this->CollectInternal(split->source);
         mark2splits_[split->source].push_back(split);
@@ -179,8 +193,8 @@ public:
 
 Array<IterSplitExpr> get_unused_iters(const IterMark &mark,
                                       const std::vector<IterSplitExpr> &splits,
-                                      Analyzer *analyzer) {
-  PrimExpr expected_lower_factor = make_const(mark->source->dtype, 1);
+                                      AnalyzerContext *analyzer) {
+  PrimExpr expected_lower_factor = MakeConst(mark->source.ty(), 1);
   std::vector<bool> used(splits.size(), false);
   std::vector<IterSplitExpr> results;
   size_t i = 0;
@@ -208,9 +222,9 @@ Array<IterSplitExpr> get_unused_iters(const IterMark &mark,
           << " and " << expected_lower_factor;
       results.emplace_back(
           mark, expected_lower_factor,
-          analyzer->Simplify(
-              FloorDiv(splits[lowest]->lower_factor, expected_lower_factor)),
-          1);
+          analyzer->Simplify(prim::FloorDiv(splits[lowest]->lower_factor,
+                                            expected_lower_factor)),
+          MakeConst(mark->source.ty(), 1));
       expected_lower_factor = splits[lowest]->lower_factor;
     } else {
       used[j] = true;
@@ -228,27 +242,27 @@ Array<IterSplitExpr> get_unused_iters(const IterMark &mark,
   if (!covers_full_iter) {
     results.emplace_back(
         mark, expected_lower_factor,
-        analyzer->Simplify(FloorDiv(mark->extent, expected_lower_factor)), 1);
+        analyzer->Simplify(prim::FloorDiv(mark->extent, expected_lower_factor)),
+        MakeConst(mark->source.ty(), 1));
   }
   return results;
 }
 
 struct IterExprPP {
-  // std::vector<std::pair<std::string, PrimExpr>> marks;
   Map<String, PrimExpr> marks;
   std::string data;
 
-  IterExprPP(const PrimExpr &expr) { data = Visit(expr); }
+  explicit IterExprPP(const PrimExpr &expr) { data = Visit(expr); }
 
-  IterExprPP(const IterMark &mark) { data = Visit_(mark.get()); }
+  explicit IterExprPP(const IterMark &mark) { data = Visit_(mark.get()); }
 
   std::string Visit(const PrimExpr &expr) {
-    if (auto *sum = expr.as<IterSumExprNode>()) {
+    if (auto *sum = expr.as<IterSumExprObj>()) {
       return Visit_(sum);
-    } else if (auto *split = expr.as<IterSplitExprNode>()) {
+    } else if (auto *split = expr.as<IterSplitExprObj>()) {
       return Visit_(split);
-    } else if (auto *var = expr.as<VarNode>()) {
-      return var->name_hint;
+    } else if (auto *var = expr.as<VarObj>()) {
+      return std::string(var->name);
     } else {
       std::stringstream ss;
       ss << "<UNKNOWN: " << expr << ">";
@@ -256,7 +270,7 @@ struct IterExprPP {
     }
   }
 
-  std::string Visit_(const IterMarkNode *op) {
+  std::string Visit_(const IterMarkObj *op) {
     std::stringstream ss;
     ss << "(";
     ss << Visit(op->source);
@@ -266,28 +280,28 @@ struct IterExprPP {
     return res;
   }
 
-  std::string Visit_(const IterSumExprNode *op) {
+  std::string Visit_(const IterSumExprObj *op) {
     std::stringstream ss;
     bool first = true;
-    for (const auto args : op->args) {
+    for (const auto &arg : op->args) {
       if (!first) {
         ss << " + ";
       } else {
         first = false;
       }
-      ss << Visit_(args.get());
+      ss << Visit_(arg.get());
     }
     return ss.str();
   }
 
-  std::string Visit_(const IterSplitExprNode *op) {
+  std::string Visit_(const IterSplitExprObj *op) {
     std::stringstream ss;
     ss << Visit_(op->source.get());
-    if (!is_one(op->lower_factor)) {
+    if (!prim::IsOne(op->lower_factor)) {
       ss << " / " << op->lower_factor;
     }
     ss << " % " << op->extent;
-    if (!is_one(op->scale)) {
+    if (!prim::IsOne(op->scale)) {
       ss << " * " << op->scale;
     }
     return ss.str();
@@ -315,11 +329,13 @@ struct IterExprPP {
 // appears in fused forms across multiple index expressions. We first normalize
 // every index into IterSumExpr, collect all splits per source Var, then
 // consolidate them to avoid misclassifying a used split as unused.
-Array<IterSplitExpr> DivideUnusedIterators(const Array<PrimExpr> &exprs,
-                                           const Array<IterVar> input_iters,
-                                           Analyzer *analyzer) {
+Array<IterSplitExpr>
+DivideUnusedIterators(const Array<PrimExpr> &exprs,
+                      const std::vector<std::pair<PrimVar, Range>> &input_iters,
+                      AnalyzerContext *analyzer) {
+  Map<PrimVar, Range> vmap = ToVMap(input_iters);
   auto iter_sum = exprs.Map([&](const PrimExpr &e) {
-    return NormalizeToIterSum(e, ToVMap(input_iters), analyzer);
+    return NormalizeToIterSum(e, vmap, analyzer->RawAnalyzer());
   });
   IterMarkSplitCollector collector;
   collector.Collect(iter_sum);
@@ -331,14 +347,14 @@ Array<IterSplitExpr> DivideUnusedIterators(const Array<PrimExpr> &exprs,
 
   // Step. 1: force add all input_iters to marks (some may not appear in
   // collector)
-  for (auto &iter : input_iters) {
-    IterMark mark(iter->var, iter->dom->extent);
+  for (const auto &[var, range] : input_iters) {
+    IterMark mark(var, range->extent);
     mark_splits[mark] = {};
     mark_order.push_back(mark);
   }
 
   // Step. 2: add all collected marks and their splits
-  for (auto &mark : collector.visited_) {
+  for (const auto &mark : collector.visited_) {
     if (!mark_splits.count(mark)) {
       mark_splits[mark] = {};
       mark_order.push_back(mark);
@@ -360,24 +376,23 @@ Array<IterSplitExpr> DivideUnusedIterators(const Array<PrimExpr> &exprs,
   return results;
 }
 
-PrimExpr MakeFlattenedExpression(const Array<arith::IterSplitExpr> &splits) {
-  Array<arith::IterSplitExpr> lists;
+PrimExpr MakeFlattenedExpression(const Array<sym::IterSplitExpr> &splits) {
+  Array<sym::IterSplitExpr> lists;
   PrimExpr scale = 1;
-  for (int i = splits.size() - 1; i >= 0; i--) {
-    auto scaled_split = arith::IterSplitExpr(
+  for (int i = static_cast<int>(splits.size()) - 1; i >= 0; i--) {
+    auto scaled_split = sym::IterSplitExpr(
         splits[i]->source, splits[i]->lower_factor, splits[i]->extent, scale);
     lists.push_back(scaled_split);
     scale *= splits[i]->extent;
   }
-  return arith::NormalizeIterMapToExpr(arith::IterSumExpr(lists, 0));
+  return sym::NormalizeIterMapToExpr(sym::IterSumExpr(lists, 0));
 }
 
 class IterSumMutator {
 public:
-  IterSumMutator(const Map<IterSplitExpr, IterSplitExpr> &replace_map)
+  explicit IterSumMutator(const Map<IterSplitExpr, IterSplitExpr> &replace_map)
       : replace_map_(replace_map) {}
 
-  // override the original mutate function.
   IterSumExpr Mutate(const IterSumExpr &iter_sum) {
     Array<IterSplitExpr> args;
     for (const auto &split : iter_sum->args) {
@@ -393,7 +408,7 @@ public:
   }
 
   IterMark Mutate(const IterMark &mark) {
-    if (auto *op = mark->source.as<IterSumExprNode>()) {
+    if (auto *op = mark->source.as<IterSumExprObj>()) {
       return IterMark(Mutate(GetRef<IterSumExpr>(op)), mark->extent);
     } else {
       return mark;
@@ -404,25 +419,23 @@ private:
   Map<IterSplitExpr, IterSplitExpr> replace_map_;
 };
 
-std::pair<PrimExpr, IterVar> CompressIterator(const PrimExpr &expr,
-                                              const Array<IterVar> input_iters,
-                                              const Var &var,
-                                              arith::Analyzer *analyzer) {
+std::tuple<PrimExpr, PrimVar, Range>
+CompressIterator(const PrimExpr &expr, const Map<PrimVar, Range> &input_iters,
+                 const PrimVar &var, AnalyzerContext *analyzer) {
   auto iter_sum =
-      arith::NormalizeToIterSum(expr, ToVMap(input_iters), analyzer);
+      sym::NormalizeToIterSum(expr, input_iters, analyzer->RawAnalyzer());
   IterMarkSplitCollector collector;
   collector.Collect({iter_sum});
-  IterMark mark;
+  Optional<IterMark> mark;
   for (const IterMark &m : collector.visited_) {
-    auto v = m->source.as<Var>();
-    if (v && v.value().same_as(var)) {
+    if (const auto *v = m->source.as<VarObj>(); v && v == var.get()) {
       mark = m;
       break;
     }
   }
-  std::vector<tvm::arith::IterSplitExpr> splits;
-  if (mark.defined()) {
-    splits = collector.mark2splits_[mark];
+  std::vector<sym::IterSplitExpr> splits;
+  if (mark.has_value()) {
+    splits = collector.mark2splits_[mark.value()];
   }
 
   PrimExpr extent = 1;
@@ -431,37 +444,29 @@ std::pair<PrimExpr, IterVar> CompressIterator(const PrimExpr &expr,
   }
   extent = analyzer->Simplify(extent);
 
-  auto new_var = Var(var->name_hint, var->type_annotation);
-  auto new_iter_var = IterVar(Range(0, extent), new_var, IterVarType::kDataPar);
-  auto new_mark = IterMark(new_var, extent);
+  PrimVar new_var(var->name, var.ty());
+  Range new_range(0, extent);
+  IterMark new_mark(new_var, extent);
   PrimExpr scale = 1;
   Map<IterSplitExpr, IterSplitExpr> replace_map;
   for (const auto &split : splits) {
     auto rescaled =
-        arith::IterSplitExpr(new_mark, scale, split->extent, split->scale);
+        sym::IterSplitExpr(new_mark, scale, split->extent, split->scale);
     replace_map.Set(split, rescaled);
     scale *= split->extent;
   }
 
   IterSumMutator mutator(replace_map);
-  PrimExpr reaplced =
+  PrimExpr replaced =
       analyzer->Simplify(NormalizeIterMapToExpr(mutator.Mutate(iter_sum)));
 
-  return {reaplced, new_iter_var};
+  return {replaced, new_var, new_range};
 }
 
-Array<IterVar> ToIterVars(const Map<Var, Range> &vmap) {
-  Array<IterVar> result;
-  for (const auto &[var, range] : vmap) {
-    result.push_back(IterVar(range, var, IterVarType::kDataPar));
-  }
-  return result;
-}
-
-Map<Var, Range> ToVMap(const Array<IterVar> &ivs) {
-  Map<Var, Range> result;
-  for (const auto &iv : ivs) {
-    result.Set(iv->var, iv->dom);
+Map<PrimVar, Range> ToVMap(const std::vector<std::pair<PrimVar, Range>> &ivs) {
+  Map<PrimVar, Range> result;
+  for (const auto &[var, range] : ivs) {
+    result.Set(var, range);
   }
   return result;
 }
@@ -490,7 +495,8 @@ Map<Var, Range> ToVMap(const Array<IterVar> &ivs) {
 bool ProveFragmentContains(Fragment small_frag, Fragment large_frag,
                            Array<PrimExpr> small_frag_indices,
                            Array<PrimExpr> large_frag_indices,
-                           Analyzer &analyzer, bool check_forward_index) {
+                           AnalyzerContext &analyzer,
+                           bool check_forward_index) {
   // When check_forward_index is true, verify that the physical indices
   // (forward index) of both fragments are equal. This is required when
   // validating loop layout against buffer fragment, as code generation
@@ -510,15 +516,17 @@ bool ProveFragmentContains(Fragment small_frag, Fragment large_frag,
     // Check each physical index component for equality.
     for (size_t i = 0; i < small_physical.size(); i++) {
       auto diff = analyzer.Simplify(small_physical[i] - large_physical[i]);
-      if (!analyzer.CanProve(diff == 0)) {
+      if (!analyzer.CanProve(diff == MakeZero(diff.ty()))) {
         return false;
       }
     }
   }
 
-  Var rep_small("__checking_frag_contains_rep");
+  auto scope = analyzer.WithScope();
+  PrimVar rep_small("__checking_frag_contains_rep",
+                    small_frag->ReplicateExtent().ty());
   analyzer.Bind(rep_small,
-                Range(IntImm(small_frag->ReplicateExtent()->dtype, 0),
+                Range(MakeZero(small_frag->ReplicateExtent().ty()),
                       small_frag->ReplicateExtent()),
                 true); // Bind the replicate extent of small_frag.
   // Derive thread for small_frag.
@@ -545,7 +553,7 @@ bool ProveFragmentContains(Fragment small_frag, Fragment large_frag,
   // Simplify the difference between the threads.
   auto diff = analyzer.Simplify(thread - check_thread);
   // If the difference is zero, the threads match and the access is valid.
-  return analyzer.CanProve(diff == 0);
+  return analyzer.CanProve(diff == MakeZero(diff.ty()));
 }
 
 } // namespace tl

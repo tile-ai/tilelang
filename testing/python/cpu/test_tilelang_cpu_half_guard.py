@@ -11,7 +11,6 @@ import torch
 
 import tilelang
 import tilelang.cpu.language as T
-from tilelang import tvm
 from tilelang.contrib.cc import get_cplus_compiler
 from tilelang.env import TILELANG_TEMPLATE_PATH
 
@@ -49,13 +48,11 @@ def _call_helper_kernel(prelude):
 
 
 def _compile(func, **kwargs):
-    with tvm.target.Target("c"):
-        return tilelang.compile(func, out_idx=[1], target="c", target_host="c", execution_backend="cython", **kwargs)
+    return tilelang.compile(func, out_idx=[1], target="c", target_host="c", execution_backend="cython", **kwargs)
 
 
 def _source(func) -> str:
-    with tvm.target.Target("c"):
-        return tilelang.lower(func, target="c").kernel_source
+    return tilelang.lower(func, target="c").kernel_source
 
 
 def _run_compiler(source: str, *flags: str) -> subprocess.CompletedProcess:

@@ -1,81 +1,115 @@
 /*!
  * \file annotate_device_regions.cc
- * \brief Split device function from host.
+ * \brief Annotate device-side regions with their target for host/device splitting.
  */
-#include "common/attr.h"
-#include "support/check.h"
-#include "tir/transforms/ir_utils.h"
+#include <tvm/ffi/reflection/registry.h>
+#include <tvm/ir/attrs.h>
+#include <tvm/ir/function.h>
+#include <tvm/ir/op.h>
 #include <tvm/ir/transform.h>
 #include <tvm/target/target.h>
-#include <tvm/tirx/builtin.h>
-#include <tvm/tirx/expr.h>
+#include <tvm/tirx/function.h>
+#include <tvm/tirx/op/region.h>
 #include <tvm/tirx/stmt_functor.h>
 #include <tvm/tirx/transform.h>
 
 #include <utility>
+
+#include "common/attr.h"
+#include "support/check.h"
+#include "support/tirx_compat.h"
 
 namespace tvm {
 namespace tl {
 
 using namespace tirx;
 
-class DeviceRegionAnnotater : public StmtMutator {
-public:
+namespace {
+
+const Op& DeviceScopeOp() {
+  static const Op op = Op::Get("tirx.device_scope");
+  return op;
+}
+
+class DeviceRegionAnnotater : public StmtExprMutator {
+ public:
+  using StmtExprMutator::Mutate;
+  using StmtExprMutator::Mutate_;
+
   explicit DeviceRegionAnnotater(Target device_target)
       : device_target_(std::move(device_target)) {}
 
-  Stmt VisitStmt_(const AttrStmtNode *op) final {
-    if (op->attr_key == tvm::attr::kTarget) {
-      // If a target attribute already exists, use it as-is.
-      return tvm::ffi::GetRef<Stmt>(op);
-    } else if (op->attr_key == tirx::attr::thread_extent ||
-               op->attr_key == tl::attr::pipeline_exec_scope ||
-               op->attr_key == tirx::attr::device_scope) {
-      // These attributes are only allowed in device-side code, so
-      // they should be annotated with the function's default target.
-      Stmt body = tvm::ffi::GetRef<Stmt>(op);
-      return AttrStmt(device_target_, tvm::attr::kTarget, 0, body);
-    } else {
-      // All other annotations are ignored
-      return StmtMutator::VisitStmt_(op);
-    }
+  ffi::UnchangedOr<ffi::Any> Mutate(ffi::AnyView input, ffi::InplaceMode inplace_mode) override {
+    if (input.as<ExprObj>()) return ffi::Unchanged();
+    return StmtExprMutator::Mutate(input, inplace_mode);
   }
 
-private:
+  ffi::UnchangedOr<Stmt> Mutate_(const RegionStmtObj* op, ffi::InplaceMode inplace_mode) final {
+    const Op& device_scope = DeviceScopeOp();
+    if (op->op.same_as(device_scope)) {
+      if (op->attrs->dict.count(tvm::attr::kTarget.name)) {
+        // If a target attribute already exists, use it as-is.
+        return ffi::Unchanged();
+      }
+      auto attrs = op->attrs->dict;
+      attrs.Set(tvm::attr::kTarget.name, device_target_);
+      return RegionStmt(op->op, op->args, op->body_params, DictAttrs(attrs), op->body,
+                        op->result_vars, op->loc);
+    }
+    if (op->op.same_as(tirx::launch_thread_op()) || op->op.same_as(tirx::device_entry_op()) ||
+        op->op.same_as(tl::region_op::pipeline_exec_scope()) ||
+        op->op.same_as(tl::region_op::grid_launch())) {
+      // These regions are only allowed in device-side code, so wrap them in a
+      // tirx.device_scope annotated with the function's default device target.
+      return RegionStmt(device_scope, {}, {},
+                        DictAttrs({{tvm::attr::kTarget.name, device_target_}}),
+                        SeqStmt(ffi::GetRef<Stmt>(op)), {}, op->loc);
+    }
+    return StmtExprMutator::Mutate_(op, inplace_mode);
+  }
+
+ private:
   Target device_target_;
 };
 
+}  // namespace
+
 tvm::transform::Pass AnnotateDeviceRegions() {
   using namespace tirx::transform;
-  auto pass_func = [](PrimFunc func, const IRModule &mod,
-                      const tvm::transform::PassContext &ctx) -> PrimFunc {
-    auto opt_target = func->GetAttr<Target>(tvm::attr::kTarget);
-    ICHECK(opt_target) << "AnnotateDeviceRegions: Require the target attribute";
+  auto pass_func = [](Function func, IRModule mod, PassContext ctx) -> Function {
+    (void)mod;
+    (void)ctx;
+    auto opt_target = func->GetAttr(tvm::attr::kTarget);
+    ICHECK(opt_target.has_value()) << "AnnotateDeviceRegions: Require the target attribute";
     Target target = opt_target.value();
     Target device_target = target.WithoutHost();
 
-    if (target->GetHost()) {
+    if (target->GetHost().has_value()) {
       if (device_target->kind->name == "c") {
-        // Annotate the function with the device target
-        auto func_body = func->body;
-        func.CopyOnWrite()->body =
-            AttrStmt(device_target, tvm::attr::kTarget, 0, func_body);
+        // Annotate the entire function body with the C device target.
+        SeqStmt func_body = func->body;
+        func.CopyOnWrite()->body = SeqStmt(
+            RegionStmt(DeviceScopeOp(), {}, {},
+                       DictAttrs({{tvm::attr::kTarget.name, device_target}}), func_body));
       }
 
-      DeviceRegionAnnotater mutator(target.WithoutHost());
-      func.CopyOnWrite()->body = mutator(func->body);
+      auto mutator = ffi::make_object<DeviceRegionAnnotater>(device_target);
+      auto body_result = mutator->Mutate(
+          func->body, func.unique() ? ffi::InplaceMode::kAllow : ffi::InplaceMode::kDisallow);
+      if (!body_result.UnchangedOrSameAs(func->body)) {
+        func.CopyOnWrite()->body = std::move(body_result).ValueUnchecked();
+      }
     }
     return func;
   };
 
-  return CreatePrimFuncPass(pass_func, 0, "tl.AnnotateDeviceRegions", {});
+  return CreateFunctionPass(pass_func, 0, "tl.AnnotateDeviceRegions");
 }
 
 TVM_FFI_STATIC_INIT_BLOCK() {
   namespace refl = tvm::ffi::reflection;
-  refl::GlobalDef().def("tl.transform.AnnotateDeviceRegions",
-                        AnnotateDeviceRegions);
+  refl::GlobalDef().def("tl.transform.AnnotateDeviceRegions", AnnotateDeviceRegions);
 }
 
-} // namespace tl
-} // namespace tvm
+}  // namespace tl
+}  // namespace tvm

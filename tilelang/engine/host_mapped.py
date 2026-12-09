@@ -2,22 +2,22 @@
 
 from __future__ import annotations
 
-from tvm import tirx
+from tvm_tirx import ir, tirx
 
 HOST_MAPPED_PARAMS_ATTR = "tl.host_mapped_params"
 
 
-def get_host_mapped_params(func: tirx.PrimFunc) -> tuple[int, ...]:
+def get_host_mapped_params(func: tirx.Function) -> tuple[int, ...]:
     """Read and validate parameter indices, including on cache restoration."""
     indices = []
     attrs = getattr(func, "attrs", None)
     for index in attrs.get(HOST_MAPPED_PARAMS_ATTR, []) if attrs else []:
-        if not isinstance(index, (int, tirx.IntImm)):
+        if not isinstance(index, (int, ir.IntImm)):
             raise ValueError(f"{HOST_MAPPED_PARAMS_ATTR} must contain parameter indices")
         index = int(index)
-        if index < 0 or index >= len(func.params) or func.params[index] not in func.buffer_map:
+        if index < 0 or index >= len(func.params) or not tirx.is_tensor_var(func.params[index]):
             raise ValueError(f"Invalid host-mapped buffer parameter index: {index}")
-        if func.buffer_map[func.params[index]].scope() != "global":
+        if str(func.params[index].scope()) != "global":
             raise ValueError("Host-mapped parameters must be global buffers")
         if index not in indices:
             indices.append(index)

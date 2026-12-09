@@ -20,78 +20,179 @@
 /*!
  * \file thread_storage_sync.cc
  */
-#include "./common/constr_visitor.h"
-#include "./common/thread_sync_types.h"
-#include "arith/ir_mutator_with_analyzer.h"
-#include "common/attr.h"
-#include "cuda/op/builtin.h"
-#include "runtime/thread_storage_scope.h"
-#include "support/check.h"
-#include "tir/transforms/ir_utils.h"
-#include "tvm/ir/expr.h"
-#include <algorithm>
-#include <array>
-#include <map>
-#include <optional>
-#include <string>
-#include <tuple>
-#include <tvm/arith/analyzer.h>
-#include <tvm/arith/int_set.h>
+#include <tvm/ffi/cast.h>
+#include <tvm/ffi/container/array.h>
+#include <tvm/ffi/container/map.h>
 #include <tvm/ffi/container/variant.h>
+#include <tvm/ffi/extra/structural_visit.h>
+#include <tvm/ffi/optional.h>
+#include <tvm/ffi/reflection/registry.h>
+#include <tvm/ffi/string.h>
+#include <tvm/ir/analysis.h>
 #include <tvm/ir/attrs.h>
-#include <tvm/ir/cast.h>
+#include <tvm/ir/expr.h>
+#include <tvm/ir/prim/expr.h>
+#include <tvm/ir/prim/op.h>
+#include <tvm/ir/stmt.h>
+#include <tvm/ir/type.h>
 #include <tvm/runtime/logging.h>
+#include <tvm/runtime/memory_scope.h>
+#include <tvm/sym/analyzer.h>
+#include <tvm/sym/int_set.h>
+#include <tvm/target/target.h>
 #include <tvm/tirx/analysis.h>
-#include <tvm/tirx/builtin.h>
 #include <tvm/tirx/expr.h>
-#include <tvm/tirx/op.h>
+#include <tvm/tirx/function.h>
+#include <tvm/tirx/op/gpu.h>
+#include <tvm/tirx/op/memory.h>
+#include <tvm/tirx/op/region.h>
 #include <tvm/tirx/stmt.h>
 #include <tvm/tirx/stmt_functor.h>
+#include <tvm/tirx/stmt_functor_with_constraint_context.h>
 #include <tvm/tirx/transform.h>
+#include <tvm/tirx/type.h>
+
+#include <algorithm>
+#include <array>
+#include <cstdint>
+#include <exception>
+#include <map>
+#include <optional>
+#include <sstream>
+#include <string>
+#include <string_view>
+#include <tuple>
 #include <unordered_map>
 #include <unordered_set>
+#include <utility>
 #include <vector>
+
+#include "common/attr.h"
+#include "common/constr_visitor.h"
+#include "common/thread_sync_types.h"
+#include "cuda/op/builtin.h"
+#include "op/builtin.h"
+#include "support/analyzer_context.h"
+#include "support/check.h"
+#include "support/tirx_compat.h"
 
 namespace tvm {
 namespace tl {
 
 using namespace tirx;
 using namespace ffi;
-using arith::IRMutatorWithAnalyzer;
-using runtime::StorageRank;
-using runtime::StorageScope;
+using runtime::MemoryScope;
 
-// Similar to ThreadSyncAfterWaitQueueInserter, but for explicit cp.async
-// synchronization intrinsics (ptx_wait_group).
-//
-// In TileLang, cp.async copies may be lowered to explicit ptx_cp_async +
-// ptx_commit_group, and pipelining can move ptx_wait_group away from the copy
-// statement it originally guarded. tvm_storage_sync barriers inserted by
-// ThreadSyncPlanner are based on memory conflicts and may end up *before* the
-// wait_group, which is incorrect for cp.async because __syncthreads() does not
-// wait for outstanding asynchronous copies.
-//
-// Correct usage requires:
-//   ptx_wait_group(N);
-//   tvm_storage_sync("shared");   // __syncthreads()
-// before any cross-thread consumption of the shared memory written by cp.async.
-//
-// This rewriter conservatively inserts a shared-memory storage sync
-// immediately after every ptx_wait_group statement unless an identical sync
-// already follows.
+namespace {
+
+struct ThreadAxis {
+  Var var;
+  Range dom;
+  std::string thread_tag;
+};
+
+bool IsThreadIdxTag(std::string_view tag) {
+  return tag == "threadIdx.x" || tag == "threadIdx.y" || tag == "threadIdx.z";
+}
+
+bool IsGlobalScope(const MemoryScope &scope) {
+  std::string_view name(scope.name().data(), scope.name().size());
+  return name == "global" || name.rfind("global.", 0) == 0;
+}
+
+bool IsStaticSharedScope(const MemoryScope &scope) {
+  return scope.name() == "shared";
+}
+
+bool IsDynamicSharedScope(const MemoryScope &scope) {
+  return scope.name() == "shared.dyn";
+}
+
+ffi::Optional<MemoryScope> GetVarMemoryScope(const VarObj *var) {
+  if (var == nullptr) {
+    return std::nullopt;
+  }
+  if (const auto *tt = var->ty.as<TensorTypeObj>()) {
+    return tt->scope;
+  }
+  if (const auto *pt = var->ty.as<PtrTypeObj>()) {
+    return pt->scope;
+  }
+  return std::nullopt;
+}
+
+ffi::Optional<Var> GetBufferDataVar(const Expr &data) {
+  if (auto var = data.as<Var>()) {
+    return var;
+  }
+  if (const auto *call = data.as<CallObj>()) {
+    if (call->op.same_as(tirx::tensor_data_ptr_op()) &&
+        call->args.size() == 1U) {
+      return call->args[0].as<Var>();
+    }
+    if (call->op.same_as(tirx::reinterpret_op()) && !call->args.empty()) {
+      return GetBufferDataVar(call->args[0]);
+    }
+  }
+  return std::nullopt;
+}
+
+int64_t ElemBytes(const PrimType &dtype) {
+  return (static_cast<int64_t>(dtype.bits()) + 7) / 8;
+}
+
+bool IsPackedScalarFp4(const PrimType &dtype) {
+  return dtype.MatchesCode(DLDataTypeCode::kDLFloat4_e2m1fn) &&
+         dtype.IsScalar();
+}
+
+Stmt MakeStorageSyncStmt(const MemoryScope &sync_scope,
+                         Location loc = UnknownLoc()) {
+  return Evaluate(Call(PrimType::Void(), tirx::gpu_storage_sync_op(),
+                       {StringImm(sync_scope.name(), loc)}, std::nullopt, {},
+                       loc),
+                  loc);
+}
+
+std::array<ffi::Optional<Var>, 3> ExtractThreadIdxVars(
+    const std::vector<ThreadAxis> &threads) {
+  std::array<ffi::Optional<Var>, 3> result;
+  for (const ThreadAxis &ta : threads) {
+    if (ta.thread_tag == "threadIdx.x") {
+      result[0] = ta.var;
+    } else if (ta.thread_tag == "threadIdx.y") {
+      result[1] = ta.var;
+    } else if (ta.thread_tag == "threadIdx.z") {
+      result[2] = ta.var;
+    }
+  }
+  return result;
+}
+
+// Conservatively inserts a shared-memory storage sync immediately after every
+// ptx_wait_group statement unless an identical sync already follows.
 class ThreadSyncAfterWaitGroupInserter : public StmtExprMutator {
-public:
-  explicit ThreadSyncAfterWaitGroupInserter(StorageScope sync_scope)
+ public:
+  using StmtExprMutator::Mutate;
+  using StmtExprMutator::Mutate_;
+
+  explicit ThreadSyncAfterWaitGroupInserter(MemoryScope sync_scope)
       : sync_scope_(std::move(sync_scope)) {}
 
-  Stmt VisitStmt_(const SeqStmtNode *op) final {
-    Array<Stmt> visited;
+  ffi::UnchangedOr<Stmt> Mutate_(const SeqStmtObj *op,
+                                 InplaceMode inplace_mode) final {
+    ffi::Array<Stmt> visited;
     visited.reserve(op->seq.size());
+    bool changed = false;
     for (const Stmt &stmt : op->seq) {
-      visited.push_back(this->VisitStmt(stmt));
+      auto res = Mutate(stmt, inplace_mode);
+      if (!res.UnchangedOrSameAs(stmt)) {
+        changed = true;
+      }
+      visited.push_back(std::move(res).ValueOrUnchanged(stmt));
     }
 
-    Array<Stmt> rewritten;
+    ffi::Array<Stmt> rewritten;
     rewritten.reserve(visited.size());
     for (int i = 0, n = static_cast<int>(visited.size()); i < n; ++i) {
       const Stmt &stmt = visited[i];
@@ -102,273 +203,314 @@ public:
           next_is_sync = true;
         }
         if (!next_is_sync) {
-          rewritten.push_back(MakeStorageSyncStmt());
+          rewritten.push_back(MakeStorageSyncStmt(sync_scope_, stmt->loc));
+          changed = true;
         }
       }
     }
 
-    if (rewritten.empty()) {
-      return Evaluate(0);
+    if (!changed) {
+      return ffi::Unchanged();
     }
-    if (rewritten.size() == 1) {
-      return rewritten[0];
-    }
-    return SeqStmt(rewritten);
+    return SeqStmt(std::move(rewritten), op->loc);
   }
 
-private:
-  StorageScope sync_scope_;
-
-  Stmt MakeStorageSyncStmt() const {
-    return Evaluate(Call(DataType::Int(32), builtin::tvm_storage_sync(),
-                         {StringImm(sync_scope_.to_string())}));
-  }
+ private:
+  MemoryScope sync_scope_;
 
   bool IsWaitGroupStmt(const Stmt &stmt) const {
-    if (stmt.as<BindNode>()) {
+    if (stmt.as<BindObj>()) {
       return false;
     }
-    if (const auto *attr = stmt.as<AttrStmtNode>()) {
-      return IsWaitGroupStmt(attr->body);
+    if (const auto *region = stmt.as<RegionStmtObj>()) {
+      return IsWaitGroupStmt(region->body);
     }
-    if (const auto *seq = stmt.as<SeqStmtNode>()) {
-      if (seq->seq.size() == 1) {
+    if (const auto *seq = stmt.as<SeqStmtObj>()) {
+      if (seq->seq.size() == 1U) {
         return IsWaitGroupStmt(seq->seq[0]);
       }
       return false;
     }
-    if (const auto *block = stmt.as<SBlockNode>()) {
-      return IsWaitGroupStmt(block->body);
-    }
-    if (const auto *realize = stmt.as<SBlockRealizeNode>()) {
-      if (is_one(realize->predicate)) {
-        return IsWaitGroupStmt(realize->block->body);
-      }
-      return false;
-    }
-    if (const auto *iff = stmt.as<IfThenElseNode>()) {
-      if (!iff->else_case.defined()) {
+    if (const auto *iff = stmt.as<IfObj>()) {
+      if (!iff->else_case.has_value()) {
         return IsWaitGroupStmt(iff->then_case);
       }
       return false;
     }
-
-    const auto *eval = stmt.as<EvaluateNode>();
+    const auto *eval = stmt.as<EvaluateObj>();
     if (!eval) {
       return false;
     }
-    const auto *call = eval->value.as<CallNode>();
+    const auto *call = eval->value.as<CallObj>();
     if (!call) {
       return false;
     }
-    return call->op.same_as(builtin::ptx_wait_group());
+    return call->op.same_as(tl::ptx_wait_group());
   }
 
   bool IsStorageSyncStmt(const Stmt &stmt) const {
-    if (stmt.as<BindNode>()) {
+    if (stmt.as<BindObj>()) {
       return false;
     }
-    if (const auto *attr = stmt.as<AttrStmtNode>()) {
-      return IsStorageSyncStmt(attr->body);
+    if (const auto *region = stmt.as<RegionStmtObj>()) {
+      return IsStorageSyncStmt(region->body);
     }
-    if (const auto *seq = stmt.as<SeqStmtNode>()) {
-      if (seq->seq.size() == 1) {
+    if (const auto *seq = stmt.as<SeqStmtObj>()) {
+      if (seq->seq.size() == 1U) {
         return IsStorageSyncStmt(seq->seq[0]);
       }
       return false;
     }
-    if (const auto *block = stmt.as<SBlockNode>()) {
-      return IsStorageSyncStmt(block->body);
-    }
-    if (const auto *realize = stmt.as<SBlockRealizeNode>()) {
-      if (is_one(realize->predicate)) {
-        return IsStorageSyncStmt(realize->block->body);
-      }
-      return false;
-    }
-    if (const auto *iff = stmt.as<IfThenElseNode>()) {
-      if (!iff->else_case.defined()) {
+    if (const auto *iff = stmt.as<IfObj>()) {
+      if (!iff->else_case.has_value()) {
         return IsStorageSyncStmt(iff->then_case);
       }
       return false;
     }
-
-    const auto *eval = stmt.as<EvaluateNode>();
+    const auto *eval = stmt.as<EvaluateObj>();
     if (!eval) {
       return false;
     }
-    const auto *call = eval->value.as<CallNode>();
-    if (!call) {
+    const auto *call = eval->value.as<CallObj>();
+    if (!call || !call->op.same_as(tirx::gpu_storage_sync_op()) ||
+        call->args.size() != 1U) {
       return false;
     }
-    if (!call->op.same_as(builtin::tvm_storage_sync())) {
-      return false;
-    }
-    if (call->args.size() != 1) {
-      return false;
-    }
-    const auto *scope = call->args[0].as<StringImmNode>();
+    const auto *scope = call->args[0].as<StringImmObj>();
     if (!scope) {
       return false;
     }
-    return scope->value == sync_scope_.to_string();
+    return scope->value == sync_scope_.name();
   }
 };
 
 class ThreadSyncInserter : public StmtExprMutator {
-public:
-  ThreadSyncInserter(StorageScope sync_scope,
-                     const std::unordered_set<const Object *> &syncs)
+ public:
+  using StmtExprMutator::Mutate;
+  using StmtExprMutator::Mutate_;
+
+  ThreadSyncInserter(MemoryScope sync_scope,
+                     const std::unordered_set<const ffi::Object *> &syncs)
       : sync_scope_(std::move(sync_scope)), syncs_(syncs) {}
 
-  Stmt VisitStmt(const Stmt &stmt) final {
-    if (syncs_.empty())
+  Stmt Apply(Stmt stmt) {
+    if (syncs_.empty()) {
       return stmt;
-    if (syncs_.count(stmt.get())) {
-      Stmt barrier =
-          Evaluate(Call(DataType::Int(32), builtin::tvm_storage_sync(),
-                        {StringImm(sync_scope_.to_string())}));
-      // Mutate after query, to avoid stmt change.
-      auto ret = StmtExprMutator::VisitStmt(stmt);
-      ret = SeqStmt({barrier, ret});
-      return ret;
-    } else {
-      return StmtExprMutator::VisitStmt(stmt);
     }
+    return Mutate(stmt, InplaceMode::kDisallow).ValueOrUnchanged(stmt);
   }
 
-private:
-  // data structure.
-  StorageScope sync_scope_;
-  const std::unordered_set<const Object *> &syncs_;
+  ffi::UnchangedOr<Stmt> Mutate_(const SeqStmtObj *op,
+                                 InplaceMode inplace_mode) final {
+    ffi::Array<Stmt> out;
+    out.reserve(op->seq.size());
+    bool changed = false;
+    for (const Stmt &s : op->seq) {
+      auto res = Mutate(s, inplace_mode);
+      if (!res.UnchangedOrSameAs(s)) {
+        changed = true;
+      }
+      Stmt mutated = std::move(res).ValueOrUnchanged(s);
+      if (const auto *nested = mutated.as<SeqStmtObj>()) {
+        for (const Stmt &sub : nested->seq) {
+          out.push_back(sub);
+        }
+        changed = true;
+      } else {
+        out.push_back(std::move(mutated));
+      }
+    }
+    if (!changed) {
+      return ffi::Unchanged();
+    }
+    return SeqStmt(std::move(out), op->loc);
+  }
+
+  ffi::UnchangedOr<Stmt> Mutate_(const ForObj *op,
+                                 InplaceMode inplace_mode) final {
+    return WrapIfSynced(op, StmtExprMutator::Mutate_(op, inplace_mode));
+  }
+
+  ffi::UnchangedOr<Stmt> Mutate_(const IfObj *op,
+                                 InplaceMode inplace_mode) final {
+    return WrapIfSynced(op, StmtExprMutator::Mutate_(op, inplace_mode));
+  }
+
+  ffi::UnchangedOr<Stmt> Mutate_(const WhileObj *op,
+                                 InplaceMode inplace_mode) final {
+    return WrapIfSynced(op, StmtExprMutator::Mutate_(op, inplace_mode));
+  }
+
+  ffi::UnchangedOr<Stmt> Mutate_(const RegionStmtObj *op,
+                                 InplaceMode inplace_mode) final {
+    return WrapIfSynced(op, StmtExprMutator::Mutate_(op, inplace_mode));
+  }
+
+  ffi::UnchangedOr<Stmt> Mutate_(const EvaluateObj *op,
+                                 InplaceMode inplace_mode) final {
+    return WrapIfSynced(op, StmtExprMutator::Mutate_(op, inplace_mode));
+  }
+
+  ffi::UnchangedOr<Stmt> Mutate_(const TensorStoreObj *op,
+                                 InplaceMode inplace_mode) final {
+    return WrapIfSynced(op, StmtExprMutator::Mutate_(op, inplace_mode));
+  }
+
+  ffi::UnchangedOr<Stmt> Mutate_(const BindObj *op,
+                                 InplaceMode inplace_mode) final {
+    return WrapIfSynced(op, StmtExprMutator::Mutate_(op, inplace_mode));
+  }
+
+  ffi::UnchangedOr<Stmt> Mutate_(const AssertStmtObj *op,
+                                 InplaceMode inplace_mode) final {
+    return WrapIfSynced(op, StmtExprMutator::Mutate_(op, inplace_mode));
+  }
+
+ private:
+  ffi::UnchangedOr<Stmt> WrapIfSynced(const StmtObj *orig,
+                                      ffi::UnchangedOr<Stmt> mutated) const {
+    if (!syncs_.count(orig)) {
+      return mutated;
+    }
+    Stmt s = std::move(mutated).ValueOrUnchanged(ffi::GetRef<Stmt>(orig));
+    Stmt barrier = MakeStorageSyncStmt(sync_scope_, orig->loc);
+    return SeqStmt({std::move(barrier), std::move(s)}, orig->loc);
+  }
+
+  MemoryScope sync_scope_;
+  const std::unordered_set<const ffi::Object *> &syncs_;
 };
 
-namespace {
-
-PrimExpr MakeLinearThreadId(const Array<IterVar> &thread_vars) {
-  DataType index_dtype = DataType::Int(64);
-  PrimExpr linear_thread_id = make_const(index_dtype, 0);
-  PrimExpr stride = make_const(index_dtype, 1);
+PrimExpr MakeLinearThreadId(const std::vector<ThreadAxis> &thread_vars) {
+  PrimType index_dtype = PrimType::Int(64);
+  PrimExpr linear_thread_id = MakeConst(index_dtype, 0);
+  PrimExpr stride = MakeConst(index_dtype, 1);
   static const char *kThreadTags[] = {"threadIdx.x", "threadIdx.y",
                                       "threadIdx.z"};
   for (const char *thread_tag : kThreadTags) {
-    for (const auto &iv : thread_vars) {
-      if (iv->thread_tag != thread_tag)
+    for (const ThreadAxis &iv : thread_vars) {
+      if (iv.thread_tag != thread_tag) {
         continue;
-      PrimExpr index = Cast(index_dtype, iv->var - iv->dom->min);
+      }
+      PrimExpr index =
+          prim::cast(iv.var.as_or_throw<PrimExpr>() - iv.dom->begin, index_dtype);
       linear_thread_id = linear_thread_id + index * stride;
-      stride = stride * Cast(index_dtype, iv->dom->extent);
+      stride = stride * prim::cast(iv.dom->extent, index_dtype);
       break;
     }
   }
   return linear_thread_id;
 }
 
-using SyncConstraintMap = std::unordered_map<Call, std::vector<ConstrSet>,
-                                             ObjectPtrHash, ObjectPtrEqual>;
+using SyncConstraintMap =
+    std::unordered_map<Call, std::vector<ConstrSet>, ffi::ObjectPtrHash,
+                       ffi::ObjectPtrEqual>;
 
 class SyncConstraintCollector : public ConstrVisitor {
-public:
+ public:
+  using ConstrVisitor::Visit_;
+
   static SyncConstraintMap Collect(const Stmt &stmt) {
-    SyncConstraintCollector collector;
-    collector(stmt);
-    return std::move(collector.constraints_);
+    auto collector = ffi::make_object<SyncConstraintCollector>();
+    collector->Visit(stmt);
+    return std::move(collector->constraints_);
   }
 
-private:
-  void VisitExpr_(const CallNode *op) final {
-    if (op->op.same_as(builtin::tvm_storage_sync()) && op->args.size() == 1) {
-      // A shared Call node can occur under different predicates. Keep every
-      // occurrence so that proving one context cannot authorize another.
-      constraints_[GetRef<Call>(op)].push_back(GetConstrSet());
+ private:
+  ffi::Optional<VisitInterrupt> Visit_(const CallObj *op) final {
+    if (op->op.same_as(tirx::gpu_storage_sync_op()) && op->args.size() == 1U) {
+      constraints_[ffi::GetRef<Call>(op)].push_back(GetConstrSet());
     }
-    ConstrVisitor::VisitExpr_(op);
-  }
-
-  void VisitStmt_(const SBlockNode *op) final {
-    size_t old_size = constr_stack_.size();
-    for (const IterVar &iv : op->iter_vars) {
-      constr_stack_.emplace_back(iv->var, iv->dom);
-    }
-    ConstrVisitor::VisitStmt_(op);
-    constr_stack_.resize(old_size);
-  }
-
-  void VisitStmt_(const SBlockRealizeNode *op) final {
-    auto guard = MakeGuard(op->predicate);
-    ConstrVisitor::VisitStmt_(op);
+    return ConstrVisitor::Visit_(op);
   }
 
   SyncConstraintMap constraints_;
 };
 
-} // namespace
+class ThreadPartialSyncRewriter : public StmtExprMutatorWithConstraintContext {
+ public:
+  using StmtExprMutatorWithConstraintContext::Mutate;
+  using StmtExprMutatorWithConstraintContext::Mutate_;
 
-class ThreadPartialSyncRewriter : public IRMutatorWithAnalyzer {
-public:
   static Stmt Rewrite(Stmt stmt, int warp_size = 32) {
-    arith::Analyzer analyzer;
-    ThreadPartialSyncRewriter rewriter(&analyzer, warp_size);
-    rewriter.sync_constraints_ = SyncConstraintCollector::Collect(stmt);
+    auto rewriter = ffi::make_object<ThreadPartialSyncRewriter>(warp_size);
+    rewriter->sync_constraints_ = SyncConstraintCollector::Collect(stmt);
+
     // Reserve ids from earlier ThreadSync invocations and explicit partial
-    // syncs. Reusing one for a disjoint thread range would let the two groups
-    // complete each other's barrier phases.
-    PostOrderVisit(stmt, [&rewriter](const ObjectRef &node) {
-      const auto *call = node.as<CallNode>();
-      if (call && call->op.same_as(builtin::tvm_storage_sync()) &&
-          call->args.size() == 3) {
-        if (const auto *id = call->args[1].as<IntImmNode>()) {
-          rewriter.used_barrier_ids_.insert(static_cast<size_t>(id->value));
-        }
-      }
-    });
-    return rewriter(std::move(stmt));
+    // syncs.
+    ffi::StructuralWalk<ffi::WalkOrder::kPreOrder>(
+        stmt, [&rewriter](const CallObj *call) -> ffi::Expected<ffi::WalkResult> {
+          if (call->op.same_as(tirx::gpu_storage_sync_op()) &&
+              call->args.size() == 3U) {
+            if (const auto *id = call->args[1].as<IntImmObj>()) {
+              rewriter->used_barrier_ids_.insert(
+                  static_cast<size_t>(IntImmVal(id)));
+            }
+          }
+          return ffi::WalkResult::Advance();
+        });
+    return rewriter->Mutate(stmt, InplaceMode::kDisallow).ValueOrUnchanged(stmt);
   }
 
-private:
-  // Thread bounds, participant count, and scope identify a barrier. Proven
-  // dense groups use an empty scope to allow reuse across storage scopes.
+  explicit ThreadPartialSyncRewriter(int warp_size) : warp_size_(warp_size) {}
+
+ private:
   using BarrierKey = std::tuple<std::array<int64_t, 6>, size_t, std::string>;
 
-  explicit ThreadPartialSyncRewriter(arith::Analyzer *analyzer, int warp_size)
-      : IRMutatorWithAnalyzer(analyzer), warp_size_(warp_size) {}
-
-  Stmt VisitStmt_(const EvaluateNode *op) final {
-    const CallNode *call = nullptr;
-    if (op->value->IsInstance<CallNode>()) {
-      call = op->value.as<CallNode>();
-      if (call->op.same_as(builtin::tvm_storage_sync())) {
-        const auto &args = call->args;
-        ICHECK(!args.empty());
-        const auto *scope_node = args[0].as<StringImmNode>();
-        ICHECK(scope_node != nullptr);
-        const std::string &scope = scope_node->value;
-
-        if (args.size() != 1 || (scope != "shared" && scope != "shared.dyn")) {
-          return IRMutatorWithAnalyzer::VisitStmt_(op);
+  ffi::UnchangedOr<Stmt> Mutate_(const RegionStmtObj *op,
+                                 InplaceMode inplace_mode) final {
+    if (op->op.same_as(tirx::launch_thread_op()) && op->args.size() >= 2U &&
+        !op->body_params.empty()) {
+      if (const auto *tag_imm = op->args[0].as<StringImmObj>()) {
+        PrimExpr extent = op->args[1].as_or_throw<PrimExpr>();
+        ThreadAxis axis{op->body_params[0],
+                        Range::FromMinExtent(MakeZero(extent.ty()), extent),
+                        std::string(tag_imm->value)};
+        if (axis.thread_tag == "threadIdx.x") {
+          tx_ = axis;
+        } else if (axis.thread_tag == "threadIdx.y") {
+          ty_ = axis;
+        } else if (axis.thread_tag == "threadIdx.z") {
+          tz_ = axis;
         }
-
-        return ProcessSharedSync_(GetRef<Call>(call), scope);
       }
     }
-    return IRMutatorWithAnalyzer::VisitStmt_(op);
+    return StmtExprMutatorWithConstraintContext::Mutate_(op, inplace_mode);
   }
 
-  Stmt ProcessSharedSync_(const Call &call, const std::string &scope) {
-    // Get thread bounds
-    auto bound_tx = analyzer_->const_int_bound(tx_);
-    auto bound_ty = analyzer_->const_int_bound(ty_);
-    auto bound_tz = analyzer_->const_int_bound(tz_);
+  ffi::UnchangedOr<Stmt> Mutate_(const EvaluateObj *op,
+                                 InplaceMode inplace_mode) final {
+    if (const auto *call = op->value.as<CallObj>();
+        call && call->op.same_as(tirx::gpu_storage_sync_op())) {
+      const auto &args = call->args;
+      ICHECK(!args.empty());
+      const auto *scope_node = args[0].as<StringImmObj>();
+      ICHECK(scope_node != nullptr);
+      std::string scope(scope_node->value);
+      if (args.size() != 1U || (scope != "shared" && scope != "shared.dyn")) {
+        return StmtExprMutatorWithConstraintContext::Mutate_(op, inplace_mode);
+      }
+      analyzer_->SyncConstraintContext(this->constraints);
+      return ProcessSharedSync_(ffi::GetRef<Call>(call), scope, op->loc);
+    }
+    return StmtExprMutatorWithConstraintContext::Mutate_(op, inplace_mode);
+  }
 
-    // Check if all threads are participating (full extent)
+  Stmt ProcessSharedSync_(const Call &call, const std::string &scope,
+                          const Location &loc) {
+    sym::ConstIntBound bound_tx =
+        analyzer_->const_int_bound(tx_.var.as_or_throw<PrimExpr>());
+    sym::ConstIntBound bound_ty =
+        analyzer_->const_int_bound(ty_.var.as_or_throw<PrimExpr>());
+    sym::ConstIntBound bound_tz =
+        analyzer_->const_int_bound(tz_.var.as_or_throw<PrimExpr>());
+
     if (IsFullThreadExtent(tx_, bound_tx) &&
         IsFullThreadExtent(ty_, bound_ty) &&
         IsFullThreadExtent(tz_, bound_tz)) {
-      return Evaluate(IRMutatorWithAnalyzer::VisitExpr_(call.get()));
+      return Evaluate(call, loc);
     }
 
-    // Prove that every thread in the bounding box participates before sharing
-    // an ID across scopes. A successful proof also avoids enumeration.
     auto dense_count =
         TryGetDenseThreadCount_(call, {bound_tx, bound_ty, bound_tz});
     size_t thread_count = dense_count
@@ -382,31 +524,26 @@ private:
                    thread_count,
                    dense_count ? "" : scope};
     if (thread_count % warp_size_ != 0) {
-      // TODO(lei): This is a workaround for the case where the thread count is
-      // not a multiple of the warp size. we should enhance the pass to analysis
-      // index instead of buffer expression etc. bar.sync requires a
-      // warp-multiple thread count; silently dropping the barrier causes a data
-      // race.
       LOG(FATAL) << "[ThreadSync] Cannot lower a required shared-memory sync "
                  << "inside a divergent region with " << thread_count
                  << " participating threads (not a multiple of " << warp_size_
-                 << "). "
-                 << "Make the guarded thread range a warp multiple.";
+                 << "). Make the guarded thread range a warp multiple.";
     }
 
-    // Create new sync call with barrier info
     size_t barrier_id = GetOrCreateBarrierId_(key);
-    Array<PrimExpr> new_args = {StringImm(scope),
-                                IntImm(DataType::Int(32), barrier_id),
-                                IntImm(DataType::Int(32), thread_count)};
-    return Evaluate(Call(call->dtype, call->op, new_args));
+    ffi::Array<Expr> new_args = {
+        StringImm(scope, call->loc),
+        IntImm::Int32(static_cast<int64_t>(barrier_id), call->loc),
+        IntImm::Int32(static_cast<int64_t>(thread_count), call->loc)};
+    return Evaluate(Call(PrimType::Void(), call->op, std::move(new_args),
+                         std::nullopt, {}, call->loc),
+                    loc);
   }
 
   size_t GetOrCreateBarrierId_(const BarrierKey &key) {
     if (auto it = barrier_ids_.find(key); it != barrier_ids_.end()) {
       return it->second;
     }
-
     size_t barrier_id =
         static_cast<size_t>(ReservedNamedBarriers::kFirstUsedBarrier);
     while (used_barrier_ids_.count(barrier_id)) {
@@ -419,83 +556,87 @@ private:
 
   std::optional<size_t> TryGetDenseThreadCount_(
       const Call &call,
-      const std::array<arith::ConstIntBound, 3> &bounds) const {
+      const std::array<sym::ConstIntBound, 3> &bounds) const {
     auto it = sync_constraints_.find(call);
     if (it == sync_constraints_.end()) {
       return std::nullopt;
     }
-    std::array<IterVar, 3> thread_vars{tx_, ty_, tz_};
+    std::array<ThreadAxis, 3> thread_vars{tx_, ty_, tz_};
     size_t thread_count = 1;
-    Array<Range> ranges;
+    ffi::Array<Range> ranges;
     for (size_t i = 0; i < thread_vars.size(); ++i) {
-      int64_t min = 0, extent = 1;
-      if (analyzer_->const_int_bound.IsBound(thread_vars[i]->var)) {
+      int64_t min_val = 0;
+      int64_t extent_val = 1;
+      if (analyzer_->const_int_bound.IsBound(thread_vars[i].var)) {
         const auto &bound = bounds[i];
-        if (bound->min_value == arith::ConstIntBound::kNegInf ||
-            bound->max_value == arith::ConstIntBound::kPosInf ||
+        if (bound->min_value == sym::ConstIntBound::kNegInf ||
+            bound->max_value == sym::ConstIntBound::kPosInf ||
             bound->min_value > bound->max_value) {
           return std::nullopt;
         }
-        min = bound->min_value;
-        extent = bound->max_value - min + 1;
+        min_val = bound->min_value;
+        extent_val = bound->max_value - min_val + 1;
       }
-      DataType dtype = thread_vars[i]->var.dtype();
-      ranges.push_back(Range::FromMinExtent(make_const(dtype, min),
-                                            make_const(dtype, extent)));
-      thread_count *= extent;
+      PrimType dtype = thread_vars[i].var->ty.as_or_throw<PrimType>();
+      ranges.push_back(Range::FromMinExtent(MakeConst(dtype, min_val),
+                                            MakeConst(dtype, extent_val)));
+      thread_count *= static_cast<size_t>(extent_val);
     }
 
     for (const ConstrSet &context : it->second) {
-      // The current analyzer already assumes the branch predicates. Proving
-      // them there would be circular; start with only the bounding box.
-      arith::Analyzer proof;
-      std::unordered_set<Var, ObjectPtrHash, ObjectPtrEqual> varying_vars;
+      AnalyzerContext proof;
+      std::unordered_set<Var, ffi::ObjectPtrHash, ffi::ObjectPtrEqual>
+          varying_vars;
       for (size_t i = 0; i < thread_vars.size(); ++i) {
-        proof.Bind(thread_vars[i]->var, ranges[i]);
-        varying_vars.insert(thread_vars[i]->var);
+        proof.Bind(thread_vars[i].var, ranges[i]);
+        varying_vars.insert(thread_vars[i].var);
       }
+
       auto is_uniform = [&](const PrimExpr &expr) {
         bool uniform = true;
-        PostOrderVisit(expr, [&](const ObjectRef &node) {
-          if (const auto *var = node.as<VarNode>()) {
-            uniform &= !var->dtype.is_handle() &&
-                       !varying_vars.count(GetRef<Var>(var));
-          } else if (const auto *call = node.as<CallNode>()) {
-            // Pure calls can still read implicit thread state, e.g.
-            // get_warp_idx(). Only look through the identity hint likely().
-            uniform &= call->op.same_as(builtin::likely());
-          }
-        });
+        ffi::StructuralWalk<ffi::WalkOrder::kPreOrder>(
+            expr,
+            [&](const ffi::Object *node) -> ffi::Expected<ffi::WalkResult> {
+              if (node->IsInstance<VarObj>()) {
+                const auto *var = static_cast<const VarObj *>(node);
+                uniform &= !IsHandleType(var->ty) &&
+                           !var->ty.as<TensorTypeObj>() &&
+                           !varying_vars.count(ffi::GetRef<Var>(var));
+              } else if (node->IsInstance<CallObj>()) {
+                const auto *c = static_cast<const CallObj *>(node);
+                uniform &= c->op.same_as(prim::likely_op());
+              }
+              return uniform ? ffi::WalkResult::Advance()
+                             : ffi::WalkResult::Interrupt();
+            });
         return uniform;
       };
-      Array<PrimExpr> predicates;
+
+      ffi::Array<PrimExpr> predicates;
       for (const Constr &c : context.constrs_) {
         if (c.kind == Constr::kConstr) {
-          if (!c.value.dtype().is_scalar() ||
-              SideEffect(c.value) > CallEffectKind::kPure) {
+          if (!c.value.value().ty().IsScalar() ||
+              SideEffect(c.value.value()) > CallEffectKind::kPure) {
             return std::nullopt;
           }
-          predicates.push_back(c.value);
+          predicates.push_back(c.value.value());
         } else if (c.kind == Constr::kBindValue) {
-          if (!c.value.dtype().is_scalar() ||
-              SideEffect(c.value) > CallEffectKind::kPure) {
-            // A captured memory read is not a block-uniform parameter.
-            varying_vars.insert(c.var);
+          if (!c.value.value().ty().IsScalar() ||
+              SideEffect(c.value.value()) > CallEffectKind::kPure) {
+            varying_vars.insert(c.var.value());
             continue;
           }
-          if (!is_uniform(c.value)) {
-            varying_vars.insert(c.var);
+          if (!is_uniform(c.value.value())) {
+            varying_vars.insert(c.var.value());
           }
-          proof.Bind(c.var, c.value);
-        } else if (!c.var.same_as(tx_->var) && !c.var.same_as(ty_->var) &&
-                   !c.var.same_as(tz_->var)) {
-          // Conservatively keep loop/block iterators in the proof obligation.
-          varying_vars.insert(c.var);
+          proof.Bind(c.var.value(), c.value.value());
+        } else if (!c.var.value().same_as(tx_.var) &&
+                   !c.var.value().same_as(ty_.var) &&
+                   !c.var.value().same_as(tz_.var)) {
+          varying_vars.insert(c.var.value());
           c.Populate(proof);
         }
       }
-      // Scalar arithmetic on uniform parameters is uniform across the group.
-      // Thread-dependent predicates remain conclusions, never assumptions.
       for (const PrimExpr &predicate : predicates) {
         if (is_uniform(predicate)) {
           proof.EnterConstraint(predicate);
@@ -510,83 +651,50 @@ private:
     return thread_count;
   }
 
-  /*!
-   * \brief Calculate the number of threads that satisfy current constraints.
-   *
-   * This method uses Z3's model enumeration (AllSAT) to precisely count
-   * how many thread IDs satisfy all current constraints. This is essential
-   * for cases like `if (threadIdx.x % 4 == 0)` where const_int_bound only
-   * gives us the range [0, 127] but the actual number of satisfying threads
-   * is 32 (i.e., 0, 4, 8, ..., 124).
-   *
-   * Falls back to range-based calculation if Z3 enumeration fails or returns
-   * an invalid result.
-   */
-  size_t CalculateThreadExtent(const IterVar &iv,
-                               const arith::ConstIntBound &bound) {
-    if (!analyzer_->const_int_bound.IsBound(iv->var)) {
+  size_t CalculateThreadExtent(const ThreadAxis &iv,
+                               const sym::ConstIntBound &bound) {
+    if (!analyzer_->const_int_bound.IsBound(iv.var)) {
       return 1;
     }
-    auto extent = *as_const_int(iv->dom->extent);
-    // Always use Z3 enumeration to count satisfying values.
-    // This handles constraints like `tx % 4 == 0` that const_int_bound cannot
-    // detect. Z3 enumeration will return the exact count of satisfying values.
-    int64_t z3_count =
-        analyzer_->z3_prover.CountSatisfyingValues(iv->var, extent);
-    if (z3_count > 0) {
-      return static_cast<size_t>(z3_count);
+    auto extent = AsConstInt(iv.dom->extent);
+    if (extent.has_value()) {
+      int64_t z3_count =
+          analyzer_->z3_prover.CountSatisfyingValues(iv.var, *extent);
+      if (z3_count > 0) {
+        return static_cast<size_t>(z3_count);
+      }
     }
-
-    // Fallback to range-based calculation if Z3 enumeration failed
     return static_cast<size_t>(bound->max_value - bound->min_value + 1);
   }
 
-  Stmt VisitStmt_(const AttrStmtNode *op) final {
-    if (op->attr_key == tvm::tirx::attr::thread_extent) {
-      IterVar iv = Downcast<IterVar>(op->node);
-      if (iv->thread_tag == "threadIdx.x") {
-        tx_ = iv;
-      } else if (iv->thread_tag == "threadIdx.y") {
-        ty_ = iv;
-      } else if (iv->thread_tag == "threadIdx.z") {
-        tz_ = iv;
-      }
-    }
-    return IRMutatorWithAnalyzer::VisitStmt_(op);
-  }
-
-  bool IsFullThreadExtent(const IterVar &iv,
-                          const arith::ConstIntBound &bound) {
-    if (!analyzer_->const_int_bound.IsBound(iv->var)) {
+  bool IsFullThreadExtent(const ThreadAxis &iv,
+                          const sym::ConstIntBound &bound) const {
+    if (!analyzer_->const_int_bound.IsBound(iv.var)) {
       return true;
     }
-
-    if (!iv->dom.defined()) {
+    auto min_opt = AsConstInt(iv.dom->begin);
+    auto extent_opt = AsConstInt(iv.dom->extent);
+    if (!min_opt.has_value() || !extent_opt.has_value()) {
       return true;
     }
-
-    const auto *min_node = iv->dom->min.as<IntImmNode>();
-    const auto *extent_node = iv->dom->extent.as<IntImmNode>();
-
-    int64_t min = min_node->value;
-    int64_t extent = extent_node->value;
-    int64_t max = min + extent - 1;
-
-    return min == bound->min_value && max == bound->max_value;
+    int64_t min_val = *min_opt;
+    int64_t max_val = min_val + *extent_opt - 1;
+    return min_val == bound->min_value && max_val == bound->max_value;
   }
 
-  // Member variables
-  IterVar tx_ =
-      IterVar(Range::FromMinExtent(0, 1), Var("tx"), IterVarType::kDataPar);
-  IterVar ty_ =
-      IterVar(Range::FromMinExtent(0, 1), Var("ty"), IterVarType::kDataPar);
-  IterVar tz_ =
-      IterVar(Range::FromMinExtent(0, 1), Var("tz"), IterVarType::kDataPar);
+  ThreadAxis tx_{PrimVar("tx", PrimType::Int(32)),
+                 Range::FromMinExtent(IntImm::Int32(0), IntImm::Int32(1)),
+                 "threadIdx.x"};
+  ThreadAxis ty_{PrimVar("ty", PrimType::Int(32)),
+                 Range::FromMinExtent(IntImm::Int32(0), IntImm::Int32(1)),
+                 "threadIdx.y"};
+  ThreadAxis tz_{PrimVar("tz", PrimType::Int(32)),
+                 Range::FromMinExtent(IntImm::Int32(0), IntImm::Int32(1)),
+                 "threadIdx.z"};
   std::map<BarrierKey, size_t> barrier_ids_;
   SyncConstraintMap sync_constraints_;
-  // Named-barrier ids already taken in this function, including those assigned
-  // by an earlier ThreadSync run for another storage scope.
   std::unordered_set<size_t> used_barrier_ids_;
+  sym::Analyzer analyzer_;
   int warp_size_;
 };
 
@@ -602,311 +710,247 @@ struct ConditionThreadProperty {
   }
 };
 
-/*!
- * \brief Analyze whether an if-condition is runtime-dependent and/or uniform
- * across all threads in a block.
- *
- * For sync hoisting decisions we care about two independent properties:
- *
- * 1. Does the condition depend on runtime values such as memory loads?
- * 2. Even if it does, is it still block-uniform, i.e. identical for every
- *    thread in the block?
- *
- * Example:
- * - `token_ids[tx] != -1` is runtime-dependent and non-uniform.
- * - `batch_sizes[bx] > 0` is runtime-dependent but block-uniform.
- *
- * Runtime-dependent, non-uniform conditions use the existing conservative
- * hoisting path. Thread-only conditions that otherwise remain in place need a
- * warp-uniformity proof before ThreadPartialSyncRewriter can lower them safely.
- */
-class ConditionThreadPropertyChecker : public IRMutatorWithAnalyzer {
-public:
-  explicit ConditionThreadPropertyChecker(
-      arith::Analyzer *analyzer, const Array<IterVar> &env_threads,
-      const std::unordered_map<const VarNode *, ConditionThreadProperty>
+class ConditionThreadPropertyChecker : public StmtExprVisitor {
+ public:
+  using StmtExprVisitor::Visit_;
+
+  ConditionThreadPropertyChecker(
+      AnalyzerContext *analyzer, const std::vector<ThreadAxis> &env_threads,
+      const std::unordered_map<const VarObj *, ConditionThreadProperty>
           &let_var_properties,
       int warp_size = 32)
-      : IRMutatorWithAnalyzer(analyzer), env_threads_(env_threads),
-        let_var_properties_(let_var_properties), warp_size_(warp_size) {}
+      : analyzer_(analyzer),
+        env_threads_(env_threads),
+        let_var_properties_(let_var_properties),
+        warp_size_(warp_size) {}
 
-  /*!
-   * \brief Analyze condition properties relevant to thread-sync hoisting.
-   */
   ConditionThreadProperty AnalyzeExpr(const PrimExpr &expr) {
     current_ = ConditionThreadProperty();
-    this->VisitExpr(expr);
+    this->Visit(expr);
     return current_;
   }
 
   ConditionThreadProperty AnalyzeCondition(const PrimExpr &expr,
-                                           const IterVar &iv) {
+                                           const ThreadAxis &iv) {
     current_ = ConditionThreadProperty();
-    this->VisitExpr(expr);
-    auto extent_opt = as_const_int(iv->dom->extent);
-    ICHECK(extent_opt != nullptr)
-        << "AnalyzeCondition: thread extent must be a "
-           "constant, but got: "
-        << iv->dom->extent;
+    this->Visit(expr);
+    auto extent_opt = AsConstInt(iv.dom->extent);
+    ICHECK(extent_opt.has_value())
+        << "AnalyzeCondition: thread extent must be a constant, but got: "
+        << iv.dom->extent;
     int64_t thread_extent = *extent_opt;
     {
-      With<arith::ConstraintContext> ctx(analyzer_, expr);
-      auto count = analyzer_->z3_prover.CountSatisfyingValues(
-          iv->var, thread_extent, /*min_consecutive=*/warp_size_);
+      auto guard = analyzer_->WithConstraint(expr);
+      auto count = analyzer_->Sync()->z3_prover.CountSatisfyingValues(
+          iv.var, thread_extent, /*min_consecutive=*/warp_size_);
       if (count < 0) {
-        // ThreadPartialSyncRewriter cannot safely lower this condition.
         current_.requires_hoist = true;
       }
     }
     return current_;
   }
 
-private:
-  StorageScope GetScope(Var buffer_var) const {
-    return StorageScope::Create(GetPtrStorageScope(std::move(buffer_var)));
-  }
-
-  bool IsThreadVar(const VarNode *op) const {
-    for (const auto &iv : env_threads_) {
-      if (iv->var.get() == op &&
-          runtime::ThreadScope::Create(iv->thread_tag).rank == 1) {
+ private:
+  bool IsThreadVar(const VarObj *op) const {
+    for (const ThreadAxis &iv : env_threads_) {
+      if (iv.var.get() == op && IsThreadIdxTag(iv.thread_tag)) {
         return true;
       }
     }
     return false;
   }
 
-  bool IsThreadLocalScope(const StorageScope &scope) const {
-    switch (scope.rank) {
-    case StorageRank::kWarp:
-    case StorageRank::kLocal:
-    case StorageRank::kWMMAMatrixA:
-    case StorageRank::kWMMAMatrixB:
-    case StorageRank::kWMMAAccumulator:
-    case StorageRank::kAMXTMM:
-    case StorageRank::kMMAMatrixA:
-    case StorageRank::kMMAMatrixB:
-    case StorageRank::kMMAMatrixC:
-    case StorageRank::kMetalSimdGroup:
-      return true;
-    case StorageRank::kGlobal:
-    case StorageRank::kShared:
-    case StorageRank::kTexture:
-      return false;
+  ffi::Optional<VisitInterrupt> Visit_(const VarObj *op) final {
+    if (def_region_kind() != kTVMFFIDefRegionKindNone) {
+      return StmtExprVisitor::Visit_(op);
     }
-    return false;
-  }
-
-  PrimExpr VisitExpr_(const VarNode *op) final {
     if (IsThreadVar(op)) {
       current_.is_block_uniform = false;
-      return GetRef<Var>(op);
+      return std::nullopt;
     }
     auto it = let_var_properties_.find(op);
     if (it != let_var_properties_.end()) {
       current_.Merge(it->second);
-    } else {
-      // A kernel parameter, blockIdx or an enclosing serial loop var has no
-      // compile-time value, so the participating set is unknown. Leave
-      // is_block_uniform alone, so a condition built only from these
-      // (`bx < 2`, `flags[bx] > 0`) keeps its sync in place.
+    } else if (!op->ty.as<TensorTypeObj>() && !IsHandleType(op->ty)) {
       current_.depends_on_runtime = true;
     }
-    return GetRef<Var>(op);
+    return std::nullopt;
   }
 
-  PrimExpr VisitExpr_(const BufferLoadNode *op) final {
+  ffi::Optional<VisitInterrupt> Visit_(const TensorLoadObj *op) final {
     current_.depends_on_runtime = true;
-    // Do not mark local-scope loads as non-block-uniform solely based on
-    // storage scope. Thread-local buffers (fragments) commonly hold
-    // block-uniform data when populated from block-uniform global addresses
-    // (e.g., T.copy(BlockMask[blockIdx.y, :], fragment)). If the load
-    // indices actually depend on threadIdx, the recursive visit of indices
-    // below (via IRMutatorWithAnalyzer::VisitExpr_) will correctly set
-    // is_block_uniform = false through VisitExpr_(VarNode*).
-    return IRMutatorWithAnalyzer::VisitExpr_(op);
-  }
-
-  PrimExpr VisitExpr_(const CallNode *op) final {
-    if (op->op.same_as(builtin::tvm_access_ptr()) ||
-        op->op.same_as(builtin::address_of())) {
-      current_.depends_on_runtime = true;
-      // Do not mark local-scope tvm_access_ptr loads as non-block-uniform
-      // solely based on storage scope. Thread-local buffers (fragments)
-      // commonly hold block-uniform data when populated from block-uniform
-      // global addresses (e.g., a per-thread fragment that every thread
-      // fills with the same global value). If the access indices actually
-      // depend on threadIdx, the recursive visit of args below (via
-      // IRMutatorWithAnalyzer::VisitExpr_) will correctly mark the
-      // condition as non-block-uniform through VisitExpr_(VarNode*).
-      //
-      // Mirrors the BufferLoadNode handling above(#90299d68); without this,
-      // conditions like `T.any_of(local_fragment[:])` get hoisted out of the
-      // if-body and break write-before-read sync between shared-memory loads
-      // and mma/tma reads.
+    for (const PrimExpr &index : op->indices) {
+      TVM_FFI_S_VISIT_MAYBE_EARLY_RETURN(this->Visit(index));
     }
-    return IRMutatorWithAnalyzer::VisitExpr_(op);
+    return std::nullopt;
   }
 
-private:
+  ffi::Optional<VisitInterrupt> Visit_(const CallObj *op) final {
+    if (op->op.same_as(tl::tvm_access_ptr()) ||
+        op->op.same_as(tl::access_ptr()) ||
+        op->op.same_as(tirx::address_of_op()) ||
+        op->op.same_as(tirx::masked_load_op())) {
+      current_.depends_on_runtime = true;
+    }
+    return StmtExprVisitor::Visit_(op);
+  }
+
+  AnalyzerContext *analyzer_;
   ConditionThreadProperty current_;
-  const Array<IterVar> &env_threads_;
-  const std::unordered_map<const VarNode *, ConditionThreadProperty>
+  const std::vector<ThreadAxis> &env_threads_;
+  const std::unordered_map<const VarObj *, ConditionThreadProperty>
       &let_var_properties_;
   int warp_size_;
 };
 
 struct TileLangThreadSyncPlanner : public ConstrVisitor {
-  explicit TileLangThreadSyncPlanner(StorageScope sync_scope,
-                                     int warp_size = 32)
+  using ConstrVisitor::Visit_;
+
+  explicit TileLangThreadSyncPlanner(MemoryScope sync_scope, int warp_size = 32)
       : sync_scope_(std::move(sync_scope)), warp_size_(warp_size) {
     scope_.push_back(std::vector<StmtEntry>());
   }
 
-  /*! \brief Storage access type */
   enum AccessType : uint8_t {
     kRead,
     kWrite,
     kSync,
     kAlloc,
-    // acquired version of read, only need to handle WAR dep.
     kReadAcquire
   };
-  /*! \brief An access entry */
+
   struct AccessEntry {
-    /*! \brief The thread index that access this entry */
-    Array<IterVar> threads;
-    /*! \brief The buffer variable, if any */
-    Array<PrimExpr> buffer_indices;
+    std::vector<ThreadAxis> threads;
+    ffi::Array<PrimExpr> buffer_indices;
     ConstrSet cset;
-    /*! \brief The buffer ranges for pointer access */
-    Array<Range> buffer_ranges;
-    Var buffer = NullValue<Var>();
-    Buffer buffer_name;
-    /*! \brief The access data type */
-    DataType dtype;
-    /*! \brief The touched access range
-     *
-     * Has one IntSet for each index in the buffer being accessed.
-     */
-    Array<arith::IntSet> touched;
-    /*! \brief The type of access */
-    AccessType type;
-    /*! \brief The storage scope */
-    StorageScope scope;
-    /*! \brief Whether the access is pointer access */
-    bool is_pointer_access = false;
-    /*! \brief Whether this access originates from an async copy context
-     *         (e.g., inside a TMA load) and therefore multiple writes
-     *         among themselves should not force barriers between them. */
-    bool is_async_copy = false;
-    /*! \brief Whether this access is part of an atomic RMW (e.g., atomic_add).
-     *
-     * If both sides of a dependency are atomic, we should not insert a thread
-     * barrier between them. A barrier would artificially serialize atomics
-     * across threads (and can even change observable results for atomics with
-     * return values).
-     */
-    bool is_atomic = false;
+    ffi::Array<Range> buffer_ranges;
+    ffi::Optional<Var> buffer;
+    ffi::Optional<TensorVar> tensor_var;
+    PrimType dtype{PrimType::Void()};
+    ffi::Array<sym::IntSet> touched;
+    AccessType type{kRead};
+    MemoryScope scope;
+    bool is_pointer_access{false};
+    bool is_async_copy{false};
+    bool is_atomic{false};
   };
-  /*! \brief Access pattern about a single statement */
+
   struct StmtEntry {
-    /*! \brief The statement */
-    const Object *stmt{};
-    /*! \brief access patterns in the statement */
+    const ffi::Object *stmt{nullptr};
     std::vector<AccessEntry> access;
   };
-  // access scope
+
   std::vector<std::vector<StmtEntry>> scope_;
-  std::unordered_map<const VarNode *, PrimExpr>
-      shared_memory_alias_byte_offsets_;
-  StorageScope GetScope(Var buffer_var) const {
-    return StorageScope::Create(GetPtrStorageScope(std::move(buffer_var)));
+  std::unordered_map<const VarObj *, PrimExpr> shared_memory_alias_byte_offsets_;
+
+  bool IsSharedDynVar(const VarObj *var) const {
+    auto scope = GetVarMemoryScope(var);
+    return scope.has_value() && IsDynamicSharedScope(scope.value());
   }
-  bool IsSharedDynPointer(const Var &buffer_var) const {
-    return buffer_var->type_annotation.as<PointerTypeNode>() &&
-           GetPtrStorageScope(buffer_var) == "shared.dyn";
-  }
-  PrimExpr AliasElemOffset(Var buffer_var, DataType dtype,
-                           DataType index_dtype) const {
-    auto it = shared_memory_alias_byte_offsets_.find(buffer_var.get());
+
+  PrimExpr AliasElemOffset(const VarObj *buffer_var, const PrimType &dtype,
+                           const PrimType &index_dtype) const {
+    auto it = shared_memory_alias_byte_offsets_.find(buffer_var);
     if (it == shared_memory_alias_byte_offsets_.end()) {
-      return make_const(index_dtype, 0);
+      return MakeConst(index_dtype, 0);
     }
-    int elem_bytes = dtype.bytes() * dtype.lanes();
-    ICHECK_GT(elem_bytes, 0);
     PrimExpr byte_offset = it->second;
-    if (byte_offset.dtype() != index_dtype) {
-      byte_offset = Cast(index_dtype, byte_offset);
+    if (byte_offset.ty() != index_dtype) {
+      byte_offset = prim::cast(byte_offset, index_dtype);
     }
-    return indexdiv(byte_offset, make_const(index_dtype, elem_bytes));
+    if (IsPackedScalarFp4(dtype)) {
+      return byte_offset * MakeConst(index_dtype, 2);
+    }
+    int64_t elem_bytes = ElemBytes(dtype) * dtype.lanes();
+    ICHECK_GT(elem_bytes, 0);
+    return tvm::indexdiv(byte_offset, MakeConst(index_dtype, elem_bytes));
   }
-  PrimExpr AddAliasElemOffset(Var buffer_var, DataType dtype,
+
+  PrimExpr AddAliasElemOffset(const VarObj *buffer_var, const PrimType &dtype,
                               PrimExpr index) const {
-    DataType index_dtype = index.dtype();
-    DataType scalar_index_dtype =
-        index_dtype.is_scalar() ? index_dtype : index_dtype.element_of();
+    PrimType index_dtype = index.ty();
+    PrimType scalar_index_dtype =
+        index_dtype.IsScalar() ? index_dtype : ElementOf(index_dtype);
     PrimExpr elem_offset =
-        AliasElemOffset(std::move(buffer_var), dtype, scalar_index_dtype);
-    if (is_zero(elem_offset)) {
+        AliasElemOffset(buffer_var, dtype, scalar_index_dtype);
+    if (IsConstInt(elem_offset, 0)) {
       return index;
     }
-    if (!index_dtype.is_scalar()) {
-      elem_offset = Broadcast(elem_offset,
-                              IntImm(DataType::Int(32), index_dtype.lanes()));
+    if (!index_dtype.IsScalar()) {
+      elem_offset = prim::Broadcast(
+          elem_offset, IntImm::Int32(static_cast<int64_t>(index_dtype.lanes())));
     }
     return index + elem_offset;
   }
-  void RecordSharedMemoryAlias(const Var &alias_var, const PrimExpr &value) {
-    const auto *call = value.as<CallNode>();
-    if (call == nullptr ||
-        !call->op.same_as(builtin::handle_add_byte_offset()) ||
-        call->args.size() != 2U) {
+
+  void RecordSharedMemoryAlias(const Var &alias_var, const Expr &value) {
+    if (!IsSharedDynVar(alias_var.get())) {
       return;
     }
-    if (!IsSharedDynPointer(alias_var)) {
-      return;
+    Expr ptr_expr = value;
+    if (const auto *decl_call = ptr_expr.as<CallObj>();
+        decl_call && decl_call->op.same_as(tirx::decl_tensor_op()) &&
+        !decl_call->args.empty()) {
+      ptr_expr = decl_call->args[0];
     }
-    const auto *base = call->args[0].as<VarNode>();
-    if (base == nullptr) {
-      return;
+    if (const auto *call = ptr_expr.as<CallObj>()) {
+      if ((call->op.same_as(tirx::ptr_byte_offset_op()) ||
+           call->op.same_as(tirx::handle_add_byte_offset_op())) &&
+          call->args.size() == 2U) {
+        auto base = GetBufferDataVar(call->args[0]);
+        if (!base.has_value()) {
+          return;
+        }
+        PrimExpr byte_offset = call->args[1].as_or_throw<PrimExpr>();
+        if (auto base_it = shared_memory_alias_byte_offsets_.find(
+                base.value().get());
+            base_it != shared_memory_alias_byte_offsets_.end()) {
+          PrimExpr base_off = base_it->second;
+          if (base_off.ty() != byte_offset.ty()) {
+            base_off = prim::cast(base_off, byte_offset.ty());
+          }
+          byte_offset = byte_offset + base_off;
+        }
+        shared_memory_alias_byte_offsets_.insert_or_assign(alias_var.get(),
+                                                           byte_offset);
+        return;
+      }
     }
-    PrimExpr byte_offset = call->args[1];
-    auto base_it = shared_memory_alias_byte_offsets_.find(base);
-    if (base_it != shared_memory_alias_byte_offsets_.end()) {
-      byte_offset = byte_offset + base_it->second;
+    if (auto base = GetBufferDataVar(ptr_expr); base.has_value()) {
+      if (auto base_it =
+              shared_memory_alias_byte_offsets_.find(base.value().get());
+          base_it != shared_memory_alias_byte_offsets_.end()) {
+        shared_memory_alias_byte_offsets_.insert_or_assign(alias_var.get(),
+                                                           base_it->second);
+      }
     }
-    shared_memory_alias_byte_offsets_[alias_var.get()] = byte_offset;
   }
-  IterVar GetThreadVar(const std::string &tag) const {
-    for (const auto &iv : env_threads_) {
-      if (iv->thread_tag == tag) {
+
+  ffi::Optional<ThreadAxis> GetThreadVar(const std::string &tag) const {
+    for (const ThreadAxis &iv : env_threads_) {
+      if (iv.thread_tag == tag) {
         return iv;
       }
     }
-    LOG(FATAL) << "Thread variable " << tag << " not found";
-    return IterVar();
+    for (const ThreadAxis &iv : env_threads_) {
+      if (IsThreadIdxTag(iv.thread_tag)) {
+        return iv;
+      }
+    }
+    return std::nullopt;
   }
-  /*!
-   * \brief Try to prove that every thread reaches the same verdict on
-   *        \p condition, using the live constraint set as premises.
-   *
-   * `CanProve` quantifies over the free variables, so this is the
-   * `forall unknowns, forall tx1, tx2` question -- which is how `tx < n` comes
-   * out uniform under `assume(n % 128 == 0)`. Only ever *adds* uniformity to
-   * the syntactic estimate: failing to prove agreement is not a proof of the
-   * reverse.
-   */
-  bool IsBlockUniformCondition(const PrimExpr &condition) {
-    Map<Var, PrimExpr> sub1, sub2;
-    for (const auto &iv : env_threads_) {
-      if (runtime::ThreadScope::Create(iv->thread_tag).rank != 1)
+
+  bool IsBlockUniformCondition(const PrimExpr &condition) const {
+    ffi::Map<Var, PrimExpr> sub1, sub2;
+    for (const ThreadAxis &iv : env_threads_) {
+      if (!IsThreadIdxTag(iv.thread_tag)) {
         continue;
-      sub1.Set(iv->var, Var(iv->var->name_hint + "<T1>", iv->var.dtype()));
-      sub2.Set(iv->var, Var(iv->var->name_hint + "<T2>", iv->var.dtype()));
+      }
+      PrimType ty = iv.var->ty.as_or_throw<PrimType>();
+      sub1.Set(iv.var, PrimVar(iv.var->name + "<T1>", ty));
+      sub2.Set(iv.var, PrimVar(iv.var->name + "<T2>", ty));
     }
     if (sub1.empty()) {
-      // Nothing is indexed by a thread, so the condition cannot diverge.
       return true;
     }
     ConstrSet cset = GetConstrSet();
@@ -914,30 +958,30 @@ struct TileLangThreadSyncPlanner : public ConstrVisitor {
         cset.RenameFrom("<T1>", sub1, std::nullopt, /*rename_ranges=*/false);
     ConstrSet c2 =
         cset.RenameFrom("<T2>", sub2, std::nullopt, /*rename_ranges=*/false);
-    arith::Analyzer analyzer;
+    AnalyzerContext analyzer;
     c1.ToConstraints().Merge(c2.ToConstraints()).Populate(analyzer);
-    PrimExpr lhs = Substitute(condition, sub1);
-    PrimExpr rhs = Substitute(condition, sub2);
-    // Spelled out rather than as an equality so that it stays a boolean query.
-    PrimExpr agree = tirx::Or(tirx::And(lhs, rhs),
-                              tirx::And(tirx::Not(lhs), tirx::Not(rhs)));
+    PrimExpr lhs = detail::SubstituteVarsInPrimExpr(condition, sub1);
+    PrimExpr rhs = detail::SubstituteVarsInPrimExpr(condition, sub2);
+    PrimExpr agree = prim::Or(prim::And(lhs, rhs),
+                              prim::And(prim::Not(lhs), prim::Not(rhs)));
     return analyzer.CanProve(agree);
   }
 
-  /*! \brief Return whether every hardware warp agrees on \p condition. */
-  bool IsWarpUniformCondition(const PrimExpr &condition) {
-    Map<Var, PrimExpr> sub1, sub2;
-    for (const auto &iv : env_threads_) {
-      if (runtime::ThreadScope::Create(iv->thread_tag).rank != 1)
+  bool IsWarpUniformCondition(const PrimExpr &condition) const {
+    ffi::Map<Var, PrimExpr> sub1, sub2;
+    for (const ThreadAxis &iv : env_threads_) {
+      if (!IsThreadIdxTag(iv.thread_tag)) {
         continue;
-      sub1.Set(iv->var, Var(iv->var->name_hint + "<T1>", iv->var.dtype()));
-      sub2.Set(iv->var, Var(iv->var->name_hint + "<T2>", iv->var.dtype()));
+      }
+      PrimType ty = iv.var->ty.as_or_throw<PrimType>();
+      sub1.Set(iv.var, PrimVar(iv.var->name + "<T1>", ty));
+      sub2.Set(iv.var, PrimVar(iv.var->name + "<T2>", ty));
     }
     if (sub1.empty()) {
       return true;
     }
 
-    DataType index_dtype = DataType::Int(64);
+    PrimType index_dtype = PrimType::Int(64);
     PrimExpr linear_thread_id = MakeLinearThreadId(env_threads_);
 
     ConstrSet cset = GetConstrSet();
@@ -945,336 +989,304 @@ struct TileLangThreadSyncPlanner : public ConstrVisitor {
         cset.RenameFrom("<T1>", sub1, std::nullopt, /*rename_ranges=*/false);
     ConstrSet c2 =
         cset.RenameFrom("<T2>", sub2, std::nullopt, /*rename_ranges=*/false);
-    arith::Analyzer analyzer;
+    AnalyzerContext analyzer;
     c1.ToConstraints().Merge(c2.ToConstraints()).Populate(analyzer);
 
-    PrimExpr lhs = Substitute(condition, sub1);
-    PrimExpr rhs = Substitute(condition, sub2);
-    PrimExpr linear1 = Substitute(linear_thread_id, sub1);
-    PrimExpr linear2 = Substitute(linear_thread_id, sub2);
-    PrimExpr warp_size = make_const(index_dtype, warp_size_);
+    PrimExpr lhs = detail::SubstituteVarsInPrimExpr(condition, sub1);
+    PrimExpr rhs = detail::SubstituteVarsInPrimExpr(condition, sub2);
+    PrimExpr linear1 = detail::SubstituteVarsInPrimExpr(linear_thread_id, sub1);
+    PrimExpr linear2 = detail::SubstituteVarsInPrimExpr(linear_thread_id, sub2);
+    PrimExpr warp_size = MakeConst(index_dtype, warp_size_);
     PrimExpr same_warp =
-        FloorDiv(linear1, warp_size) == FloorDiv(linear2, warp_size);
-    PrimExpr agree = tirx::Or(tirx::And(lhs, rhs),
-                              tirx::And(tirx::Not(lhs), tirx::Not(rhs)));
-    return analyzer.CanProve(tirx::Or(tirx::Not(same_warp), agree));
+        tvm::floordiv(linear1, warp_size) == tvm::floordiv(linear2, warp_size);
+    PrimExpr agree = prim::Or(prim::And(lhs, rhs),
+                              prim::And(prim::Not(lhs), prim::Not(rhs)));
+    return analyzer.CanProve(prim::Or(prim::Not(same_warp), agree));
   }
 
-  void VisitExpr_(const BufferLoadNode *op) final {
-    Var buf = op->buffer->data;
-    buffer_data_to_buffer_.Set(GetRef<Var>(buf.get()), op->buffer);
-    StorageScope scope = GetScope(buf);
-    if (Enabled(buf.get(), scope)) {
-      ICHECK(allow_append_)
-          << GetRef<BufferLoad>(op) << " " << scope.to_string();
-      AccessEntry e{.cset = {constr_stack_}};
-      e.threads = env_threads();
-      e.buffer = buf;
-      e.buffer_name = op->buffer;
-      e.dtype = op->dtype.element_of();
-      for (const auto &index : op->indices) {
-        PrimExpr physical_index =
-            AddAliasElemOffset(buf, op->buffer->dtype, index);
-        e.buffer_indices.push_back(physical_index);
-        e.touched.push_back(arith::IntSet::Vector(physical_index));
-      }
-      e.type = kRead;
-      e.scope = scope;
-      curr_stmt_.access.emplace_back(std::move(e));
+  void RecordTensorAccess(const TensorVar &tensor,
+                          const ffi::Array<PrimExpr> &indices,
+                          const PrimType &val_dtype, AccessType type) {
+    tensor_vars_.insert_or_assign(tensor.get(), tensor);
+    MemoryScope scope = tensor.scope();
+    if (!Enabled(tensor.get(), scope)) {
+      return;
     }
-    // traverse child
-    ConstrVisitor::VisitExpr_(op);
+    ICHECK(allow_append_) << tensor->name << " " << scope.name();
+    AccessEntry e;
+    e.cset = GetConstrSet();
+    e.threads = env_threads_;
+    e.buffer = tensor;
+    e.tensor_var = tensor;
+    e.dtype = ElementOf(val_dtype);
+    for (const PrimExpr &index : indices) {
+      PrimExpr physical_index =
+          AddAliasElemOffset(tensor.get(), tensor.dtype(), index);
+      e.buffer_indices.push_back(physical_index);
+      e.touched.push_back(sym::IntSet::Vector(physical_index));
+    }
+    e.type = type;
+    e.scope = scope;
+    curr_stmt_.access.emplace_back(std::move(e));
   }
-  void VisitStmt_(const BufferStoreNode *op) final {
+
+  ffi::Optional<VisitInterrupt> Visit_(const TensorLoadObj *op) final {
+    TensorVar tensor = op->source.as_or_throw<TensorVar>();
+    RecordTensorAccess(tensor, op->indices, op->ty.as_or_throw<PrimType>(),
+                       kRead);
+    return ConstrVisitor::Visit_(op);
+  }
+
+  ffi::Optional<VisitInterrupt> Visit_(const TensorStoreObj *op) final {
     allow_append_ = true;
     ICHECK_EQ(curr_stmt_.access.size(), 0U);
     curr_stmt_.stmt = op;
 
-    Var buf = op->buffer->data;
-    buffer_data_to_buffer_.Set(GetRef<Var>(buf.get()), op->buffer);
-    StorageScope scope = GetScope(buf);
-    if (Enabled(buf.get(), scope)) {
-      AccessEntry e{.cset = {constr_stack_}};
-      e.threads = env_threads();
-      e.buffer = buf;
-      e.buffer_name = op->buffer;
-      e.dtype = op->value.dtype().element_of();
-      for (const auto &index : op->indices) {
-        PrimExpr physical_index =
-            AddAliasElemOffset(buf, op->buffer->dtype, index);
-        e.buffer_indices.push_back(physical_index);
-        e.touched.push_back(arith::IntSet::Vector(physical_index));
-      }
-      e.type = kWrite;
-      e.scope = scope;
-      curr_stmt_.access.emplace_back(std::move(e));
-    }
-    // traverse child
-    ConstrVisitor::VisitStmt_(op);
-    // push to the scope
-    scope_.back().push_back(curr_stmt_);
-    // clear access entry.
-    curr_stmt_.access.clear();
+    TensorVar tensor = op->dest.as_or_throw<TensorVar>();
+    RecordTensorAccess(tensor, op->indices, op->value.ty(), kWrite);
+    auto intr = ConstrVisitor::Visit_(op);
+    scope_.back().push_back(std::move(curr_stmt_));
+    curr_stmt_ = StmtEntry();
     allow_append_ = false;
+    return intr;
   }
-  void VisitStmt_(const EvaluateNode *op) final {
+
+  ffi::Optional<VisitInterrupt> Visit_(const EvaluateObj *op) final {
     allow_append_ = true;
     ICHECK_EQ(curr_stmt_.access.size(), 0U);
     curr_stmt_.stmt = op;
-    ConstrVisitor::VisitStmt_(op);
-    // push to the scope
+    auto intr = ConstrVisitor::Visit_(op);
     if (!curr_stmt_.access.empty()) {
-      scope_.back().push_back(curr_stmt_);
-      curr_stmt_.access.clear();
+      scope_.back().push_back(std::move(curr_stmt_));
+      curr_stmt_ = StmtEntry();
     }
     allow_append_ = false;
+    return intr;
   }
 
-  void VisitStmt_(const BindNode *op) final {
+  ffi::Optional<VisitInterrupt> Visit_(const BindObj *op) final {
     allow_append_ = true;
     ICHECK_EQ(curr_stmt_.access.size(), 0U);
     curr_stmt_.stmt = op;
-    RecordSharedMemoryAlias(op->var, op->value);
-    this->VisitExpr(op->value);
-    // push to the scope
-    scope_.back().push_back(curr_stmt_);
-    // clear access entry.
-    curr_stmt_.access.clear();
-    allow_append_ = false;
-    // Record let var properties
-    auto let_prop = AnalyzeExprProperty(op->value);
-    let_var_properties_[op->var.get()] = let_prop;
-  }
-  void VisitStmt_(const SBlockNode *op) final {
-    auto block = Downcast<SBlock>(op);
-    for (const auto &buffer : block->alloc_buffers) {
-      ICHECK(buffer->IsInstance<BufferNode>());
-      buffer_data_to_buffer_.Set(buffer->data, buffer);
+    if (auto tv = op->var.as<TensorVar>()) {
+      tensor_vars_.insert_or_assign(op->var.get(), tv.value());
     }
-    ConstrVisitor::VisitStmt_(op);
+    RecordSharedMemoryAlias(op->var, op->value);
+    auto intr = this->Visit(op->value);
+    scope_.back().push_back(std::move(curr_stmt_));
+    curr_stmt_ = StmtEntry();
+    allow_append_ = false;
+    if (auto prim_val = op->value.as<PrimExpr>()) {
+      let_var_properties_[op->var.get()] =
+          AnalyzeExprProperty(prim_val.value());
+    }
+    return intr;
   }
-  void VisitStmt_(const AttrStmtNode *op) override {
-    if (op->attr_key == tvm::tl::attr::coproc_scope) {
-      IterVar iv = Downcast<IterVar>(op->node);
-      env_threads_.push_back(iv);
-      ConstrVisitor::VisitStmt_(op);
-      env_threads_.pop_back();
-    } else if (op->attr_key == tvm::tirx::attr::thread_extent) {
-      IterVar iv = Downcast<IterVar>(op->node);
-      env_threads_.push_back(iv);
-      ICHECK_NE(iv->thread_tag.length(), 0U);
 
+  ffi::Optional<VisitInterrupt> Visit_(const RegionStmtObj *op) final {
+    if (op->op.same_as(tl::region_op::coproc_scope())) {
+      bool pushed = false;
+      if (op->args.size() >= 2U && !op->body_params.empty()) {
+        std::string tag = "coproc";
+        if (const auto *s = op->args[0].as<StringImmObj>()) {
+          tag = std::string(s->value);
+        }
+        if (auto ext = op->args[1].as<PrimExpr>()) {
+          env_threads_.push_back(ThreadAxis{
+              op->body_params[0],
+              Range::FromMinExtent(MakeZero(ext.value().ty()), ext.value()),
+              std::move(tag)});
+          pushed = true;
+        }
+      }
+      auto intr = ConstrVisitor::Visit_(op);
+      if (pushed) {
+        env_threads_.pop_back();
+      }
+      return intr;
+    }
+
+    if (op->op.same_as(tirx::launch_thread_op()) && op->args.size() >= 2U &&
+        !op->body_params.empty()) {
+      std::string tag(op->args[0].as_or_throw<StringImm>()->value);
+      PrimExpr extent = op->args[1].as_or_throw<PrimExpr>();
+      ICHECK(!tag.empty());
+      env_threads_.push_back(
+          ThreadAxis{op->body_params[0],
+                     Range::FromMinExtent(MakeZero(extent.ty()), extent),
+                     std::move(tag)});
+      ffi::Optional<VisitInterrupt> intr;
       if (!in_device_env_) {
         in_device_env_ = true;
         scope_.push_back(std::vector<StmtEntry>());
-        ConstrVisitor::VisitStmt_(op);
-        // no need to take the result as the thread barrier automatically syncs.
+        intr = ConstrVisitor::Visit_(op);
         Summarize(std::move(scope_.back()), nullptr);
         in_device_env_ = false;
         scope_.pop_back();
       } else {
-        ConstrVisitor::VisitStmt_(op);
+        intr = ConstrVisitor::Visit_(op);
       }
       env_threads_.pop_back();
-    } else {
-      ConstrVisitor::VisitStmt_(op);
+      return intr;
     }
+
+    return ConstrVisitor::Visit_(op);
   }
 
-  void VisitStmt_(const ForNode *op) final {
+  ffi::Optional<VisitInterrupt> Visit_(const ForObj *op) final {
     scope_.push_back(std::vector<StmtEntry>());
-    ConstrVisitor::VisitStmt_(op);
+    auto intr = ConstrVisitor::Visit_(op);
     StmtEntry s;
     s.stmt = op;
     s.access = Summarize(std::move(scope_.back()), op);
     scope_.pop_back();
     if (!s.access.empty()) {
-      // relax the touched set to contain all ranges in the loop.
-      std::unordered_map<const VarNode *, arith::IntSet> relax_map;
-      relax_map[op->loop_var.get()] =
-          arith::IntSet::FromRange(Range::FromMinExtent(op->min, op->extent));
+      ffi::Map<Var, sym::IntSet> relax_map;
+      PrimExpr extent = Range::GetExtentFromBeginEnd(op->begin, op->end);
+      relax_map.Set(
+          op->var, sym::IntSet::FromRange(Range::FromMinExtent(op->begin, extent)));
       for (AccessEntry &e : s.access) {
-        if (e.buffer.defined()) {
+        if (e.buffer.has_value()) {
           ICHECK(!e.touched.empty());
-          Array<arith::IntSet> new_touched;
-          for (const auto &touched : e.touched) {
-            new_touched.push_back(arith::EvalSet(touched, relax_map));
+          ffi::Array<sym::IntSet> new_touched;
+          for (const sym::IntSet &touched : e.touched) {
+            new_touched.push_back(sym::EvalSet(touched, relax_map));
           }
           e.touched = std::move(new_touched);
         }
       }
-    }
-    if (!s.access.empty()) {
       scope_.back().emplace_back(std::move(s));
     }
+    return intr;
   }
 
-  /**
-   * @brief Visit an IfThenElse statement and collect storage access summaries
-   * for its branches.
-   *
-   * Visits the if-then-else node's condition and both branches to summarize
-   * buffer reads, writes, and synchronization events under the condition's
-   * constraints.
-   *
-   * IMPORTANT: Before preserving a partial barrier in a thread-divergent
-   * branch, prove that every hardware warp agrees on branch participation.
-   * Conditions already handled by the legacy conservative hoisting path keep
-   * that behavior for compatibility.
-   */
-  void VisitStmt_(const IfThenElseNode *op) final {
+  ffi::Optional<VisitInterrupt> Visit_(const IfObj *op) final {
     StmtEntry s;
-    // Track syncs inserted before visiting the if body
-    std::unordered_set<const Object *> syncs_before_then;
-    std::unordered_set<const Object *> syncs_before_else;
-    for (const auto &sync : syncs_inserted_) {
-      syncs_before_then.insert(sync);
-    }
+    std::unordered_set<const ffi::Object *> syncs_before_then = syncs_inserted_;
 
     {
       auto guard = MakeGuard(op->condition);
       allow_append_ = true;
-      this->VisitExpr(op->condition);
+      TVM_FFI_S_VISIT_MAYBE_EARLY_RETURN(this->Visit(op->condition));
 
-      // Preserve accesses collected from the condition expression so they
-      // participate in dependency analysis. Otherwise, a write to shared memory
-      // immediately followed by an if-condition reading that memory would not
-      // trigger a sync before the if-statement.
       std::vector<AccessEntry> cond_access = std::move(curr_stmt_.access);
+      curr_stmt_.access.clear();
       allow_append_ = false;
 
       scope_.push_back(std::vector<StmtEntry>());
-      {
-        this->VisitStmt(op->then_case);
-      }
+      TVM_FFI_S_VISIT_MAYBE_EARLY_RETURN(this->Visit(op->then_case));
 
       s.stmt = op;
       s.access = Summarize(std::move(scope_.back()), nullptr);
       scope_.pop_back();
-      // Merge the condition's access summary into the if-statement's access
-      // list so the planner can insert a sync before the if when necessary.
       if (!cond_access.empty()) {
         s.access.insert(s.access.begin(), cond_access.begin(),
                         cond_access.end());
       }
     }
 
-    // Track syncs inserted after visiting then branch
-    for (const auto &sync : syncs_inserted_) {
-      syncs_before_else.insert(sync);
-    }
+    std::unordered_set<const ffi::Object *> syncs_before_else = syncs_inserted_;
 
-    if (op->else_case) {
-      auto guard = MakeGuard(tirx::Not(op->condition));
+    if (op->else_case.has_value()) {
+      auto guard = MakeGuard(prim::Not(op->condition));
       scope_.push_back(std::vector<StmtEntry>());
-      {
-        this->VisitStmt(op->else_case.value());
-      }
+      TVM_FFI_S_VISIT_MAYBE_EARLY_RETURN(this->Visit(op->else_case.value()));
       auto v = Summarize(std::move(scope_.back()), nullptr);
       scope_.pop_back();
       s.access.insert(s.access.end(), v.begin(), v.end());
     }
 
-    // Check if any syncs were inserted inside the if-then-else
-    std::vector<const Object *> syncs_in_then;
-    std::vector<const Object *> syncs_in_else;
-
-    for (const auto &sync : syncs_inserted_) {
+    std::vector<const ffi::Object *> syncs_in_then;
+    std::vector<const ffi::Object *> syncs_in_else;
+    for (const ffi::Object *sync : syncs_inserted_) {
       if (syncs_before_then.count(sync) == 0 &&
           syncs_before_else.count(sync) != 0) {
-        // Sync was inserted during then branch processing
         syncs_in_then.push_back(sync);
       } else if (syncs_before_else.count(sync) == 0) {
-        // Sync was inserted during else branch processing
         syncs_in_else.push_back(sync);
       }
     }
 
     bool has_syncs_inside = !syncs_in_then.empty() || !syncs_in_else.empty();
-
     if (has_syncs_inside) {
-      // Runtime-dependent conditions are only problematic when they can differ
-      // across threads in the same block. Block-uniform runtime conditions
-      // such as `batch_sizes[blockIdx.z] > 0` are safe to keep in-place.
-      //
-      // Separately, some threadIdx-only non-uniform conditions still need
-      // hoisting when ThreadPartialSyncRewriter cannot lower them safely.
-      arith::Analyzer analyzer;
-      ConstrSet constr_set = GetConstrSet();
-      constr_set.Populate(analyzer);
-      ConditionThreadPropertyChecker checker(&analyzer, env_threads_,
-                                             let_var_properties_, warp_size_);
-      IterVar tx = GetThreadVar("threadIdx.x");
-      auto must_hoist = [&](const PrimExpr &branch_condition,
-                            const char *branch_name) {
-        auto condition_prop = checker.AnalyzeCondition(branch_condition, tx);
-        bool may_hoist =
-            condition_prop.depends_on_runtime || condition_prop.requires_hoist;
-        bool proven_uniform =
-            may_hoist && IsBlockUniformCondition(branch_condition);
-        bool is_block_uniform =
-            condition_prop.is_block_uniform || proven_uniform;
-        bool should_hoist =
-            (condition_prop.depends_on_runtime && !is_block_uniform) ||
-            (condition_prop.requires_hoist && !proven_uniform);
+      AnalyzerContext analyzer;
+      GetConstrSet().Populate(analyzer);
+      auto checker = ffi::make_object<ConditionThreadPropertyChecker>(
+          &analyzer, env_threads_, let_var_properties_, warp_size_);
+      auto tx_opt = GetThreadVar("threadIdx.x");
+      if (tx_opt.has_value()) {
+        const ThreadAxis &tx = tx_opt.value();
+        auto must_hoist = [&](const PrimExpr &branch_condition,
+                              const char *branch_name) {
+          auto condition_prop = checker->AnalyzeCondition(branch_condition, tx);
+          bool may_hoist = condition_prop.depends_on_runtime ||
+                           condition_prop.requires_hoist;
+          bool proven_uniform =
+              may_hoist && IsBlockUniformCondition(branch_condition);
+          bool is_block_uniform =
+              condition_prop.is_block_uniform || proven_uniform;
+          bool should_hoist =
+              (condition_prop.depends_on_runtime && !is_block_uniform) ||
+              (condition_prop.requires_hoist && !proven_uniform);
 
-        if (!should_hoist && !is_block_uniform &&
-            !IsWarpUniformCondition(branch_condition)) {
-          LOG(FATAL)
-              << "[ThreadSync] Cannot lower a required shared-memory sync "
-                 "inside the "
-              << branch_name
-              << " branch: its participating threads are not warp-uniform. "
-                 "A partial barrier requires every non-exited thread in each "
-                 "participating warp to reach the barrier. Condition: "
-              << branch_condition;
-        }
-        return should_hoist;
-      };
+          if (!should_hoist && !is_block_uniform &&
+              !IsWarpUniformCondition(branch_condition)) {
+            LOG(FATAL)
+                << "[ThreadSync] Cannot lower a required shared-memory sync "
+                   "inside the "
+                << branch_name
+                << " branch: its participating threads are not warp-uniform. "
+                   "A partial barrier requires every non-exited thread in each "
+                   "participating warp to reach the barrier. Condition: "
+                << branch_condition;
+          }
+          return should_hoist;
+        };
 
-      bool hoist_then =
-          !syncs_in_then.empty() && must_hoist(op->condition, "then");
-      bool hoist_else = !syncs_in_else.empty() &&
-                        must_hoist(tirx::Not(op->condition), "else");
-      if (hoist_then || hoist_else) {
-        LOG(WARNING)
-            << "[ThreadSync] Hoisting sync out of an if whose condition is not "
-               "safe for an in-if sync. This is not a fix: both ends of the "
-               "conflict are inside the branch, so the hoisted barrier no "
-               "longer separates them and the race remains. Constraining the "
-               "condition -- a T.assume on the parameters it reads -- keeps "
-               "the barrier in place instead. Condition: "
-            << op->condition;
-        if (hoist_then) {
-          for (const auto &sync : syncs_in_then) {
-            syncs_inserted_.erase(sync);
+        bool hoist_then =
+            !syncs_in_then.empty() && must_hoist(op->condition, "then");
+        bool hoist_else = !syncs_in_else.empty() &&
+                          must_hoist(prim::Not(op->condition), "else");
+        if (hoist_then || hoist_else) {
+          LOG(WARNING)
+              << "[ThreadSync] Hoisting sync out of an if whose condition is "
+                 "not safe for an in-if sync. This is not a fix: both ends of "
+                 "the conflict are inside the branch, so the hoisted barrier "
+                 "no longer separates them and the race remains. Constraining "
+                 "the condition -- a T.assume on the parameters it reads -- "
+                 "keeps the barrier in place instead. Condition: "
+              << op->condition;
+          if (hoist_then) {
+            for (const ffi::Object *sync : syncs_in_then) {
+              syncs_inserted_.erase(sync);
+            }
           }
-        }
-        if (hoist_else) {
-          for (const auto &sync : syncs_in_else) {
-            syncs_inserted_.erase(sync);
+          if (hoist_else) {
+            for (const ffi::Object *sync : syncs_in_else) {
+              syncs_inserted_.erase(sync);
+            }
           }
+          insert_syncs(op);
         }
-        insert_syncs(op);
       }
     }
 
     scope_.back().emplace_back(std::move(s));
+    return std::nullopt;
   }
 
-  void VisitStmt_(const WhileNode *op) final {
+  ffi::Optional<VisitInterrupt> Visit_(const WhileObj *op) final {
     StmtEntry s;
     {
       auto guard = MakeGuard(op->condition);
       allow_append_ = true;
-      this->VisitExpr(op->condition);
+      TVM_FFI_S_VISIT_MAYBE_EARLY_RETURN(this->Visit(op->condition));
       std::vector<AccessEntry> cond_access = std::move(curr_stmt_.access);
+      curr_stmt_.access.clear();
       allow_append_ = false;
 
       scope_.push_back(std::vector<StmtEntry>());
-      {
-        this->VisitStmt(op->body);
-      }
+      TVM_FFI_S_VISIT_MAYBE_EARLY_RETURN(this->Visit(op->body));
       s.stmt = op;
       s.access = Summarize(std::move(scope_.back()), nullptr);
       scope_.pop_back();
@@ -1284,242 +1296,306 @@ struct TileLangThreadSyncPlanner : public ConstrVisitor {
       }
     }
     scope_.back().emplace_back(std::move(s));
+    return std::nullopt;
   }
 
-  void VisitExpr_(const CallNode *op) final {
-    // Mark async TMA load context so that tvm_access_ptr within the call
-    // can be tagged accordingly.
-    auto is_tma_load = [&]() {
-      if (auto opt = op->op.as<Op>()) {
-        const Op &call_op = opt.value();
-        return call_op.same_as(tl::tma_load()) ||
-               call_op.same_as(tl::tma_load_im2col()) ||
-               call_op.same_as(tl::tma_load_multicast()) ||
-               call_op.same_as(tl::tma_load_gather4());
-      }
-      return false;
-    }();
-    if (is_tma_load) {
+  ffi::Optional<VisitInterrupt> Visit_(const CallObj *op) final {
+    if (op->op.same_as(tl::tma_load()) ||
+        op->op.same_as(tl::tma_load_im2col()) ||
+        op->op.same_as(tl::tma_load_multicast()) ||
+        op->op.same_as(tl::tma_load_gather4())) {
       tma_depth_++;
-      for (const auto &a : op->args) {
-        this->VisitExpr(a);
+      for (const Expr &a : op->args) {
+        if (auto intr = this->Visit(a)) {
+          tma_depth_--;
+          return intr;
+        }
       }
       tma_depth_--;
-      return;
+      return std::nullopt;
     }
 
-    // Mark async cp.async load context so that tvm_access_ptr within the call
-    // can be tagged accordingly. This allows the sync planner to avoid
-    // inserting unnecessary barriers between back-to-back cp.async writes.
-    auto is_cp_async = [&]() {
-      if (auto opt = op->op.as<Op>()) {
-        const Op &call_op = opt.value();
-        return call_op.same_as(builtin::ptx_cp_async()) ||
-               call_op.same_as(tl::ptx_cp_async());
-      }
-      return false;
-    }();
-    if (is_cp_async) {
+    if (op->op.same_as(tl::ptx_cp_async())) {
       cp_async_depth_++;
-      for (const auto &a : op->args) {
-        this->VisitExpr(a);
+      for (const Expr &a : op->args) {
+        if (auto intr = this->Visit(a)) {
+          cp_async_depth_--;
+          return intr;
+        }
       }
       cp_async_depth_--;
-      return;
+      return std::nullopt;
     }
 
-    // Mark the pointer argument of atomic ops as atomic so the sync planner
-    // doesn't insert barriers between atomics.
-    auto is_atomic_op = [&]() {
-      if (auto opt = op->op.as<Op>()) {
-        const Op &call_op = opt.value();
-        return call_op.same_as(tl::atomic_add_elem_op()) ||
-               call_op.same_as(tl::atomic_add_ret_elem_op()) ||
-               call_op.same_as(tl::atomic_addx2_elem_op()) ||
-               call_op.same_as(tl::atomic_addx4_elem_op()) ||
-               call_op.same_as(tl::atomic_load_elem_op()) ||
-               call_op.same_as(tl::atomic_store_elem_op()) ||
-               call_op.same_as(tl::atomic_max_elem_op()) ||
-               call_op.same_as(tl::atomic_max_ret_elem_op()) ||
-               call_op.same_as(tl::atomic_min_elem_op()) ||
-               call_op.same_as(tl::atomic_min_ret_elem_op());
-      }
-      return false;
-    }();
+    bool is_atomic_op =
+        op->op.same_as(tirx::atomic_add_op()) ||
+        op->op.same_as(tl::atomic_add_elem_op()) ||
+        op->op.same_as(tl::atomic_add_ret_elem_op()) ||
+        op->op.same_as(tl::atomic_addx2_elem_op()) ||
+        op->op.same_as(tl::atomic_addx2_ret_elem_op()) ||
+        op->op.same_as(tl::atomic_addx4_elem_op()) ||
+        op->op.same_as(tl::atomic_addx4_ret_elem_op()) ||
+        op->op.same_as(tl::atomic_load_elem_op()) ||
+        op->op.same_as(tl::atomic_store_elem_op()) ||
+        op->op.same_as(tl::atomic_or_elem_op()) ||
+        op->op.same_as(tl::atomic_max_elem_op()) ||
+        op->op.same_as(tl::atomic_max_ret_elem_op()) ||
+        op->op.same_as(tl::atomic_min_elem_op()) ||
+        op->op.same_as(tl::atomic_min_ret_elem_op());
     if (is_atomic_op) {
       if (!op->args.empty()) {
         atomic_dst_ptr_depth_++;
-        this->VisitExpr(op->args[0]);
+        if (auto intr = this->Visit(op->args[0])) {
+          atomic_dst_ptr_depth_--;
+          return intr;
+        }
         atomic_dst_ptr_depth_--;
         for (size_t i = 1; i < op->args.size(); ++i) {
-          this->VisitExpr(op->args[i]);
+          TVM_FFI_S_VISIT_MAYBE_EARLY_RETURN(this->Visit(op->args[i]));
         }
       }
-      return;
+      return std::nullopt;
     }
-    if (op->op.same_as(builtin::address_of())) {
+
+    if (op->op.same_as(tirx::masked_load_op()) && op->args.size() >= 3U) {
+      TensorVar tensor = op->args[0].as_or_throw<TensorVar>();
+      ffi::Array<PrimExpr> indices;
+      for (size_t i = 1; i + 1 < op->args.size(); ++i) {
+        indices.push_back(op->args[i].as_or_throw<PrimExpr>());
+      }
+      RecordTensorAccess(tensor, indices, op->ty.as_or_throw<PrimType>(),
+                         kRead);
+      return ConstrVisitor::Visit_(op);
+    }
+
+    if (op->op.same_as(tirx::masked_store_op()) && op->args.size() >= 4U) {
+      TensorVar tensor = op->args[0].as_or_throw<TensorVar>();
+      PrimType val_ty = op->args[1].as_or_throw<PrimExpr>().ty();
+      ffi::Array<PrimExpr> indices;
+      for (size_t i = 2; i + 1 < op->args.size(); ++i) {
+        indices.push_back(op->args[i].as_or_throw<PrimExpr>());
+      }
+      RecordTensorAccess(tensor, indices, val_ty, kWrite);
+      return ConstrVisitor::Visit_(op);
+    }
+
+    if (op->op.same_as(tirx::address_of_op())) {
       ICHECK_EQ(op->args.size(), 1U);
-      if (auto load = op->args[0].as<BufferLoadNode>()) {
-        Buffer buffer = load->buffer;
-        DataType dtype = buffer->dtype;
-        const VarNode *buffer_var = buffer->data.as<VarNode>();
-        buffer_data_to_buffer_.Set(GetRef<Var>(buffer_var), buffer);
-        StorageScope scope = GetScope(GetRef<Var>(buffer_var));
-        Array<Range> buffer_ranges;
-        // from indices to buffer indices
-        ICHECK(buffer->shape.size() == load->indices.size());
-        // Use buffer shape and indices to compute the buffer_ranges for each
-        // dimension.
-        for (size_t i = 0; i < buffer->shape.size(); ++i) {
-          PrimExpr min = AddAliasElemOffset(GetRef<Var>(buffer_var),
-                                            buffer->dtype, load->indices[i]);
-          PrimExpr extent = make_const(buffer->shape[i].dtype(), 1);
-          buffer_ranges.push_back(Range::FromMinExtent(min, extent));
+      if (const auto *load = op->args[0].as<TensorLoadObj>()) {
+        TensorVar tensor = load->source.as_or_throw<TensorVar>();
+        tensor_vars_.insert_or_assign(tensor.get(), tensor);
+        PrimType dtype = tensor.dtype();
+        MemoryScope scope = tensor.scope();
+        const ffi::Array<PrimExpr> &shape = tensor.shape();
+        ffi::Array<Range> buffer_ranges;
+        ICHECK_EQ(shape.size(), load->indices.size());
+        for (size_t i = 0; i < shape.size(); ++i) {
+          PrimExpr min_idx =
+              AddAliasElemOffset(tensor.get(), dtype, load->indices[i]);
+          PrimExpr extent = MakeConst(shape[i].ty(), 1);
+          buffer_ranges.push_back(Range::FromMinExtent(min_idx, extent));
         }
-        if (Enabled(buffer_var, scope)) {
+        if (Enabled(tensor.get(), scope)) {
           ICHECK(allow_append_);
-          AccessEntry e{.cset = {constr_stack_}};
-          e.threads = env_threads();
+          AccessEntry e;
+          e.cset = GetConstrSet();
+          e.threads = env_threads_;
           e.dtype = dtype;
-          e.buffer = Downcast<Var>(buffer->data);
-          e.buffer_name = buffer;
-          e.buffer_ranges = buffer_ranges;
-          for (const auto &index : load->indices) {
-            PrimExpr physical_index = AddAliasElemOffset(
-                GetRef<Var>(buffer_var), buffer->dtype, index);
-            e.touched.push_back(arith::IntSet::Vector(physical_index));
+          e.buffer = tensor;
+          e.tensor_var = tensor;
+          e.buffer_ranges = std::move(buffer_ranges);
+          for (const PrimExpr &index : load->indices) {
+            PrimExpr physical_index =
+                AddAliasElemOffset(tensor.get(), dtype, index);
+            e.touched.push_back(sym::IntSet::Vector(physical_index));
           }
           e.is_pointer_access = true;
           e.is_atomic = (atomic_dst_ptr_depth_ > 0);
           e.scope = scope;
-          // address_of does not specify how its consumer uses the pointer, so
-          // conservatively record both reads and writes. Keeping the read is
-          // necessary to preserve loop-carried barriers: a write-only summary
-          // can hoist the sync needed by the next iteration's opaque read.
           e.type = kRead;
           curr_stmt_.access.emplace_back(e);
           e.type = kWrite;
-          curr_stmt_.access.emplace_back(e);
+          curr_stmt_.access.emplace_back(std::move(e));
         }
-        ConstrVisitor::VisitExpr_(load);
-      } else {
-        ConstrVisitor::VisitExpr_(op);
+        for (const PrimExpr &index : load->indices) {
+          TVM_FFI_S_VISIT_MAYBE_EARLY_RETURN(this->Visit(index));
+        }
+        return std::nullopt;
       }
-    } else if (op->op.same_as(builtin::tvm_access_ptr())) {
+      return ConstrVisitor::Visit_(op);
+    }
+
+    if (op->op.same_as(tl::tvm_access_ptr())) {
       ICHECK_EQ(op->args.size(), 5U);
-      DataType dtype = op->args[0].dtype();
-      const VarNode *buffer_var = op->args[1].as<VarNode>();
-      PrimExpr offset =
-          AddAliasElemOffset(GetRef<Var>(buffer_var), dtype, op->args[2]);
-      PrimExpr extent = op->args[3];
-      const IntImmNode *flag = op->args[4].as<IntImmNode>();
-      StorageScope scope = GetScope(GetRef<Var>(buffer_var));
-      // The buffer scope.
-      if (Enabled(buffer_var, scope)) {
-        ICHECK(allow_append_);
-        Array<Range> buffer_ranges;
-        if (buffer_data_to_buffer_.find(GetRef<Var>(buffer_var)) ==
-            buffer_data_to_buffer_.end()) {
-          // cannot find buffer map, use the default buffer
-          buffer_ranges = {Range::FromMinExtent(offset, extent)};
-        } else {
-          Buffer buffer = buffer_data_to_buffer_.at(GetRef<Var>(buffer_var));
-          auto buffer_shape = buffer->shape;
-          // convert 1d offset to multi-dimensional index
-          auto linear_to_indices = [](PrimExpr offset,
-                                      const Array<PrimExpr> &shape) {
-            Array<PrimExpr> indices;
-            DataType index_dtype = offset.dtype();
-            ICHECK(index_dtype.is_int() || index_dtype.is_uint())
-                << "Expected integer offset dtype in tvm_access_ptr, but got "
-                << index_dtype;
-            PrimExpr remaining = std::move(offset);
-            for (size_t i = 0; i < shape.size(); ++i) {
-              PrimExpr stride = make_const(index_dtype, 1);
-              for (size_t j = i + 1; j < shape.size(); ++j) {
-                PrimExpr dim = shape[j];
-                if (dim.dtype() != index_dtype) {
-                  dim = tirx::Cast(index_dtype, dim);
+      PrimType dtype = op->args[0].as_or_throw<PrimExpr>().ty();
+      auto data_var_opt = GetBufferDataVar(op->args[1]);
+      if (data_var_opt.has_value()) {
+        Var buffer_var = data_var_opt.value();
+        PrimExpr offset = AddAliasElemOffset(
+            buffer_var.get(), dtype, op->args[2].as_or_throw<PrimExpr>());
+        PrimExpr extent = op->args[3].as_or_throw<PrimExpr>();
+        const auto *flag = op->args[4].as<IntImmObj>();
+        auto scope_opt = GetVarMemoryScope(buffer_var.get());
+        if (flag && scope_opt.has_value() &&
+            Enabled(buffer_var.get(), scope_opt.value())) {
+          ICHECK(allow_append_);
+          MemoryScope scope = scope_opt.value();
+          ffi::Array<Range> buffer_ranges;
+          auto tv_it = tensor_vars_.find(buffer_var.get());
+          if (tv_it == tensor_vars_.end()) {
+            buffer_ranges = {Range::FromMinExtent(offset, extent)};
+          } else {
+            const ffi::Array<PrimExpr> &buffer_shape = tv_it->second.shape();
+            auto linear_to_indices = [](PrimExpr off,
+                                        const ffi::Array<PrimExpr> &shape) {
+              ffi::Array<PrimExpr> indices;
+              PrimType index_dtype = off.ty();
+              ICHECK(IsIntType(index_dtype) || IsUIntType(index_dtype))
+                  << "Expected integer offset dtype in tvm_access_ptr, got "
+                  << index_dtype;
+              PrimExpr remaining = std::move(off);
+              for (size_t i = 0; i < shape.size(); ++i) {
+                PrimExpr stride = MakeConst(index_dtype, 1);
+                for (size_t j = i + 1; j < shape.size(); ++j) {
+                  PrimExpr dim = shape[j];
+                  if (dim.ty() != index_dtype) {
+                    dim = prim::cast(dim, index_dtype);
+                  }
+                  stride = stride * dim;
                 }
-                stride = stride * dim;
+                PrimExpr idx = tvm::floordiv(remaining, stride);
+                remaining = tvm::floormod(remaining, stride);
+                indices.push_back(idx);
               }
-              PrimExpr idx = FloorDiv(remaining, stride);
-              remaining = FloorMod(remaining, stride);
-              indices.push_back(idx);
+              return indices;
+            };
+            ffi::Array<PrimExpr> start_indices =
+                linear_to_indices(offset, buffer_shape);
+            ffi::Array<PrimExpr> end_indices =
+                linear_to_indices(offset + extent, buffer_shape);
+            for (size_t i = 0; i < buffer_shape.size(); ++i) {
+              buffer_ranges.push_back(Range::FromMinExtent(
+                  start_indices[i], end_indices[i] - start_indices[i]));
             }
-            return indices;
-          };
-          Array<PrimExpr> start_indices =
-              linear_to_indices(offset, buffer_shape);
-          Array<PrimExpr> end_indices =
-              linear_to_indices(offset + extent, buffer_shape);
-          for (size_t i = 0; i < buffer_shape.size(); ++i) {
-            buffer_ranges.push_back(Range::FromMinExtent(
-                start_indices[i], end_indices[i] - start_indices[i]));
+          }
+          AccessEntry e;
+          e.cset = GetConstrSet();
+          e.threads = env_threads_;
+          e.dtype = dtype;
+          e.buffer = buffer_var;
+          if (tv_it != tensor_vars_.end()) {
+            e.tensor_var = tv_it->second;
+          }
+          e.buffer_ranges = std::move(buffer_ranges);
+          e.is_pointer_access = true;
+          e.is_atomic = (atomic_dst_ptr_depth_ > 0);
+          e.touched = {
+              sym::IntSet::FromRange(Range::FromMinExtent(offset, extent))};
+          e.scope = scope;
+          int64_t flag_val = IntImmVal(flag);
+          if (flag_val & 1) {
+            e.type = kRead;
+            e.is_async_copy = (tma_depth_ > 0 || cp_async_depth_ > 0);
+            curr_stmt_.access.emplace_back(e);
+          }
+          if (flag_val & 2) {
+            e.type = kWrite;
+            e.is_async_copy = (tma_depth_ > 0 || cp_async_depth_ > 0);
+            curr_stmt_.access.emplace_back(e);
           }
         }
-        AccessEntry e{.cset = {constr_stack_}};
-        e.threads = env_threads();
-        e.dtype = dtype;
-        e.buffer = GetRef<Var>(buffer_var);
-        e.buffer_ranges = buffer_ranges;
-        e.is_pointer_access = true;
-        e.is_atomic = (atomic_dst_ptr_depth_ > 0);
-        e.touched = {
-            arith::IntSet::FromRange(Range::FromMinExtent(offset, extent))};
-        e.scope = scope;
-        if (flag->value & 1) {
-          e.type = kRead;
-          e.is_async_copy = (tma_depth_ > 0 || cp_async_depth_ > 0);
-          curr_stmt_.access.emplace_back(e);
-        }
-        if (flag->value & 2) {
-          e.type = kWrite;
-          e.is_async_copy = (tma_depth_ > 0 || cp_async_depth_ > 0);
-          curr_stmt_.access.emplace_back(e);
-        }
       }
-      ConstrVisitor::VisitExpr_(op);
-    } else if (op->op.same_as(builtin::tvm_storage_sync())) {
+      return ConstrVisitor::Visit_(op);
+    }
+
+    if (op->op.same_as(tl::access_ptr()) && op->args.size() == 3U) {
+      if (const auto *load = op->args[0].as<TensorLoadObj>()) {
+        TensorVar tensor = load->source.as_or_throw<TensorVar>();
+        tensor_vars_.insert_or_assign(tensor.get(), tensor);
+        MemoryScope scope = tensor.scope();
+        PrimExpr extent = op->args[1].as_or_throw<PrimExpr>();
+        const auto *flag = op->args[2].as<IntImmObj>();
+        if (flag && Enabled(tensor.get(), scope)) {
+          ICHECK(allow_append_);
+          ffi::Array<PrimExpr> offsets = tensor.ty()->ElemOffset(load->indices);
+          PrimExpr offset =
+              offsets.empty()
+                  ? MakeConst(PrimType::Int(32), 0)
+                  : AddAliasElemOffset(tensor.get(), tensor.dtype(), offsets[0]);
+          AccessEntry e;
+          e.cset = GetConstrSet();
+          e.threads = env_threads_;
+          e.dtype = tensor.dtype();
+          e.buffer = tensor;
+          e.tensor_var = tensor;
+          e.buffer_ranges = {Range::FromMinExtent(offset, extent)};
+          e.is_pointer_access = true;
+          e.is_atomic = (atomic_dst_ptr_depth_ > 0);
+          e.touched = {
+              sym::IntSet::FromRange(Range::FromMinExtent(offset, extent))};
+          e.scope = scope;
+          int64_t flag_val = IntImmVal(flag);
+          if (flag_val & 1) {
+            e.type = kRead;
+            e.is_async_copy = (tma_depth_ > 0 || cp_async_depth_ > 0);
+            curr_stmt_.access.emplace_back(e);
+          }
+          if (flag_val & 2) {
+            e.type = kWrite;
+            e.is_async_copy = (tma_depth_ > 0 || cp_async_depth_ > 0);
+            curr_stmt_.access.emplace_back(e);
+          }
+        }
+        for (const PrimExpr &index : load->indices) {
+          TVM_FFI_S_VISIT_MAYBE_EARLY_RETURN(this->Visit(index));
+        }
+        TVM_FFI_S_VISIT_MAYBE_EARLY_RETURN(this->Visit(op->args[1]));
+        return std::nullopt;
+      }
+      return ConstrVisitor::Visit_(op);
+    }
+
+    if (op->op.same_as(tirx::gpu_storage_sync_op())) {
       ICHECK(allow_append_);
-      const std::string &s = op->args[0].as<StringImmNode>()->value;
+      const std::string s(op->args[0].as_or_throw<StringImm>()->value);
       if (s != "warp" && s != "cluster") {
-        StorageScope scope = StorageScope::Create(s);
-        AccessEntry e{.cset = {constr_stack_}};
-        e.threads = env_threads();
+        AccessEntry e;
+        e.cset = GetConstrSet();
+        e.threads = env_threads_;
         e.type = kSync;
-        e.scope = StorageScope::Create(s);
+        e.scope = MemoryScope::Get(s);
         curr_stmt_.access.emplace_back(std::move(e));
       }
-    } else if (op->op.same_as(tl::sync_grid())) {
-      // grid.sync() synchronizes every thread of every block and is a full
-      // memory fence, so it subsumes a block-level barrier for any storage
-      // scope planned here.
+      return std::nullopt;
+    }
+
+    if (op->op.same_as(tl::sync_grid())) {
       ICHECK(allow_append_);
-      AccessEntry e{.cset = {constr_stack_}};
-      e.threads = env_threads();
+      AccessEntry e;
+      e.cset = GetConstrSet();
+      e.threads = env_threads_;
       e.type = kSync;
       e.scope = sync_scope_;
       curr_stmt_.access.emplace_back(std::move(e));
-    } else {
-      ConstrVisitor::VisitExpr_(op);
+      return std::nullopt;
     }
+
+    return ConstrVisitor::Visit_(op);
   }
 
-  void SetBufferDataToBuffer(const Var &buffer_var, const Buffer &buffer) {
-    buffer_data_to_buffer_.Set(buffer_var, buffer);
+  void RegisterTensorVar(const TensorVar &tensor) {
+    tensor_vars_.insert_or_assign(tensor.get(), tensor);
   }
 
   std::vector<AccessEntry> Summarize(std::vector<StmtEntry> seq,
-                                     const ForNode *loop) {
-    // Redirect all "shared.dyn" buffer access to the same buffer var
-    // so that the accesses can be planned together.
-    Var shared_dyn_buf;
+                                     const ForObj *loop) {
+    // Redirect all "shared.dyn" buffer accesses to the same buffer var
+    // so that accesses across aliased dynamic smem buffers are planned together.
+    ffi::Optional<Var> shared_dyn_buf;
     for (StmtEntry &entry : seq) {
       for (AccessEntry &access : entry.access) {
-        if (access.scope.rank == StorageRank::kShared &&
-            access.scope.tag == ".dyn" && access.buffer.defined()) {
-          if (!shared_dyn_buf.defined()) {
+        if (IsDynamicSharedScope(access.scope) && access.buffer.has_value()) {
+          if (!shared_dyn_buf.has_value()) {
             shared_dyn_buf = access.buffer;
           } else {
             access.buffer = shared_dyn_buf;
@@ -1528,31 +1604,22 @@ struct TileLangThreadSyncPlanner : public ConstrVisitor {
       }
     }
 
-    // Unsynced reads and writes
     std::vector<AccessEntry> reads;
     std::vector<AccessEntry> writes;
-    // if it is a loop, rotate two times to consider effect of loop.
-    // simulation based approach to find dependencies
     for (size_t i = 0; i < seq.size(); ++i) {
       const StmtEntry &s = seq[i];
-      // check if sync before statement is needed.
       bool sync_before_stmt = (syncs_inserted_.count(s.stmt) != 0);
-      // Apply the syncs added already.
-
       if (sync_before_stmt) {
         reads.clear();
         writes.clear();
       }
-
       for (const AccessEntry &acc : s.access) {
         if (acc.type == kRead) {
-          // Same-iteration conflict: loop=nullptr
           if (FindConflict(writes, acc, nullptr)) {
             sync_before_stmt = true;
             break;
           }
         } else if (acc.type == kWrite) {
-          // Same-iteration conflict: loop=nullptr
           if (FindConflict(reads, acc, nullptr) ||
               FindConflict(writes, acc, nullptr)) {
             sync_before_stmt = true;
@@ -1563,12 +1630,10 @@ struct TileLangThreadSyncPlanner : public ConstrVisitor {
           writes.clear();
         }
       }
-      // If sync is inserted. remove the irrelevant things.
       if (sync_before_stmt) {
         reads.clear();
         writes.clear();
       }
-      // Add the read/write of current statement
       for (const AccessEntry &acc : s.access) {
         if (acc.type == kRead) {
           reads.push_back(acc);
@@ -1579,17 +1644,12 @@ struct TileLangThreadSyncPlanner : public ConstrVisitor {
           writes.clear();
         }
       }
-
       if (sync_before_stmt) {
         insert_syncs(s.stmt);
       }
     }
+
     if (loop != nullptr) {
-      // Check if the loop body contains any reads in the same sync scope.
-      // If there are reads, we conservatively keep the sync within the loop
-      // body to preserve per-iteration ordering when needed. If there are no
-      // reads (e.g., only writes to shared.dyn), we can safely hoist the sync
-      // to before the loop to avoid redundant barriers.
       bool has_read_in_scope = false;
       for (const StmtEntry &s : seq) {
         for (const AccessEntry &acc : s.access) {
@@ -1598,41 +1658,27 @@ struct TileLangThreadSyncPlanner : public ConstrVisitor {
             break;
           }
         }
-        if (has_read_in_scope)
+        if (has_read_in_scope) {
           break;
+        }
       }
-      // Loop-carried dependency analysis using symbolic iteration shift.
-      // We compare accesses at iteration i (end of loop, stored in
-      // reads/writes) with accesses at iteration i+step (beginning of next
-      // iteration). By substituting loop_var -> loop_var + step in the "next
-      // iteration" indices, we can precisely determine if there's a true
-      // dependency.
-      //
-      // Examples:
-      // - A[i] write, A[i] read: No loop-carry (same iteration access)
-      // - A[i] write, A[i+1] read: After shift, comparing A[i] vs A[i+1],
-      // disjoint
-      // - A[i] write, A[i-1] read: After shift, comparing A[i] vs A[i],
-      // conflict!
-      // - A[i%2] write, A[i%2] read: After shift, comparing A[i%2] vs
-      // A[(i+1)%2],
-      //   which are disjoint for modulo buffering
+
       for (size_t i = 0; i < seq.size(); ++i) {
         const StmtEntry &s = seq[i];
-        if (syncs_inserted_.count(s.stmt) != 0)
+        if (syncs_inserted_.count(s.stmt) != 0) {
           break;
-        if (reads.empty() && writes.empty())
+        }
+        if (reads.empty() && writes.empty()) {
           break;
+        }
         bool need_loop_sync = false;
         for (const AccessEntry &acc : s.access) {
           if (acc.type == kRead) {
-            // Loop-carry conflict: pass loop for iteration shift analysis
             if (FindConflict(writes, acc, loop)) {
               need_loop_sync = true;
               break;
             }
           } else if (acc.type == kWrite) {
-            // Loop-carry conflict: pass loop for iteration shift analysis
             if (FindConflict(reads, acc, loop) ||
                 FindConflict(writes, acc, loop)) {
               need_loop_sync = true;
@@ -1645,25 +1691,20 @@ struct TileLangThreadSyncPlanner : public ConstrVisitor {
         }
         if (need_loop_sync) {
           if (!has_read_in_scope) {
-            // Mark the loop itself to receive a sync before it, instead of
-            // inserting inside the loop body. This ensures a single sync is
-            // emitted outside the loop and avoids per-iteration overhead.
             insert_syncs(loop);
           } else {
-            // Fall back to inserting before the first conflicting statement
-            // inside the loop to maintain correctness when reads are present.
             insert_syncs(s.stmt);
           }
           break;
         }
       }
     }
-    // return the exposed entries, remove unnecessary ones.
+
     int sync_count = 0;
-    // head are before first sync, tail are after last sync
     std::vector<AccessEntry> head, tail;
-    AccessEntry esync{.cset = {constr_stack_}};
-    esync.threads = this->env_threads();
+    AccessEntry esync;
+    esync.cset = GetConstrSet();
+    esync.threads = env_threads_;
     esync.type = kSync;
     esync.scope = sync_scope_;
 
@@ -1696,401 +1737,208 @@ struct TileLangThreadSyncPlanner : public ConstrVisitor {
     head.insert(head.end(), tail.begin(), tail.end());
     return head;
   }
-  // The syncs inserted before each statement
-  std::unordered_set<const Object *> syncs_inserted_;
-  const Array<IterVar> &env_threads() const { return env_threads_; }
 
-private:
+  std::unordered_set<const ffi::Object *> syncs_inserted_;
+
+ private:
   ConditionThreadProperty AnalyzeExprProperty(const PrimExpr &expr) const {
-    arith::Analyzer analyzer;
-    ConstrSet constr_set = GetConstrSet();
-    constr_set.Populate(analyzer);
-    ConditionThreadPropertyChecker checker(&analyzer, env_threads_,
-                                           let_var_properties_, warp_size_);
-    return checker.AnalyzeExpr(expr);
+    AnalyzerContext analyzer;
+    GetConstrSet().Populate(analyzer);
+    auto checker = ffi::make_object<ConditionThreadPropertyChecker>(
+        &analyzer, env_threads_, let_var_properties_, warp_size_);
+    return checker->AnalyzeExpr(expr);
   }
 
-  bool Enabled(const VarNode *buf, const StorageScope &scope) {
-    return in_device_env() && scope == sync_scope_;
+  bool Enabled(const VarObj *buf, const MemoryScope &scope) const {
+    (void)buf;
+    return in_device_env_ && scope == sync_scope_;
   }
-  /*! \return whether we are in device environment. */
-  bool in_device_env() const { return in_device_env_; }
 
-  // whether access appending is enabled.
-  bool allow_append_{false};
-  // Whether we are in device environment
-  bool in_device_env_{false};
-  // Nesting depth of tma_load/tma_load_im2col calls
-  int tma_depth_{0};
-  // Nesting depth of cp.async calls (ptx_cp_async)
-  int cp_async_depth_{0};
-  // Whether we're visiting the pointer argument expression of an atomic call
-  // (e.g., atomic_add/atomic_max/atomic_load). When > 0, accesses produced by
-  // the pointer metadata ops are tagged as atomic.
-  int atomic_dst_ptr_depth_{0};
-  // the current free stmt entry.
-  StmtEntry curr_stmt_;
-  // The involving threads
-  Array<IterVar> env_threads_;
-  // Thread-uniform/runtime properties for let-bound vars visible in the
-  // current lexical scope.
-  std::unordered_map<const VarNode *, ConditionThreadProperty>
-      let_var_properties_;
-  // The buffer map
-  Map<Var, Buffer> buffer_data_to_buffer_;
-  // synchronization scope
-  StorageScope sync_scope_;
-  // warp size from target
-  int warp_size_;
+  void insert_syncs(const ffi::Object *obj) { syncs_inserted_.insert(obj); }
 
-  void insert_syncs(const Object *obj) {
-    if (syncs_inserted_.count(obj))
-      return;
-    syncs_inserted_.insert(obj);
-  }
   bool PointerAccessIsDisjoint(const AccessEntry &lhs, const AccessEntry &rhs) {
-    if (lhs.touched.size() != 1 || rhs.touched.size() != 1) {
+    if (lhs.touched.size() != 1U || rhs.touched.size() != 1U) {
+      return false;
+    }
+    if (!lhs.touched[0].HasLowerBound() || !lhs.touched[0].HasUpperBound() ||
+        !rhs.touched[0].HasLowerBound() || !rhs.touched[0].HasUpperBound()) {
       return false;
     }
     ConstrSet prev_cset{lhs.cset};
     ConstrSet curr_cset{rhs.cset};
-    arith::Analyzer analyzer;
+    AnalyzerContext analyzer;
 
-    struct ThreadVarInfo {
-      const char *name_prev;
-      const char *name_curr;
-    } thread_vars[] = {
-        {"tx1", "tx2"},
-        {"ty1", "ty2"},
-        {"tz1", "tz2"},
-    };
     PrimExpr lhs_min = analyzer.Simplify(lhs.touched[0].min());
     PrimExpr lhs_max = analyzer.Simplify(lhs.touched[0].max());
     PrimExpr rhs_min = analyzer.Simplify(rhs.touched[0].min());
     PrimExpr rhs_max = analyzer.Simplify(rhs.touched[0].max());
-    // A touched interval relaxed to (half-)unbounded carries TVM's symbolic
-    // infinity sentinels, which are handle-typed vars: comparing them against
-    // integer offsets throws a dtype mismatch inside tvm::less. An unbounded
-    // side can never prove disjointness anyway (e.g. an atomic whose index is
-    // a data-dependent load), so answer conservatively.
     for (const PrimExpr &bound : {lhs_min, lhs_max, rhs_min, rhs_max}) {
-      if (!bound.dtype().is_int() && !bound.dtype().is_uint()) {
+      if (!IsIntType(bound.ty()) && !IsUIntType(bound.ty())) {
         return false;
       }
     }
-    Map<Var, PrimExpr> prev_sub, curr_sub;
-    for (unsigned idx = 0; idx != 3; ++idx) {
-      auto &info = thread_vars[idx];
-      Var old_prev_var = lhs.threads[lhs.threads.size() + idx - 3]->var;
-      Var old_curr_var = rhs.threads[rhs.threads.size() + idx - 3]->var;
-      prev_sub.Set(old_prev_var, Var(info.name_prev, old_prev_var.dtype()));
-      curr_sub.Set(old_curr_var, Var(info.name_curr, old_curr_var.dtype()));
+
+    auto prev_tvars = ExtractThreadIdxVars(lhs.threads);
+    auto curr_tvars = ExtractThreadIdxVars(rhs.threads);
+    static const char *kPrevNames[] = {"tx1", "ty1", "tz1"};
+    static const char *kCurrNames[] = {"tx2", "ty2", "tz2"};
+    ffi::Map<Var, PrimExpr> prev_sub, curr_sub;
+    for (size_t idx = 0; idx < 3; ++idx) {
+      if (prev_tvars[idx].has_value()) {
+        const Var &v = prev_tvars[idx].value();
+        prev_sub.Set(v, PrimVar(kPrevNames[idx], v->ty.as_or_throw<PrimType>()));
+      }
+      if (curr_tvars[idx].has_value()) {
+        const Var &v = curr_tvars[idx].value();
+        curr_sub.Set(v, PrimVar(kCurrNames[idx], v->ty.as_or_throw<PrimType>()));
+      }
     }
-    // Two threads here as well, so every per-thread bind needs its own copy;
-    // sharing one would force the two thread variables to agree. Ranges stay
-    // shared: an enclosing iteration variable is the same for both sides.
+
     prev_cset = prev_cset.RenameFrom("<PREV>", prev_sub, std::nullopt,
                                      /*rename_ranges=*/false);
     curr_cset = curr_cset.RenameFrom("<CURR>", curr_sub, std::nullopt,
                                      /*rename_ranges=*/false);
-    lhs_min = Substitute(lhs_min, prev_sub);
-    lhs_max = Substitute(lhs_max, prev_sub);
-    rhs_min = Substitute(rhs_min, curr_sub);
-    rhs_max = Substitute(rhs_max, curr_sub);
-    // Lower to predicates before merging so that a variable bound to different
-    // values on the two sides does not trip the analyzer's re-bind check.
+    lhs_min = detail::SubstituteVarsInPrimExpr(lhs_min, prev_sub);
+    lhs_max = detail::SubstituteVarsInPrimExpr(lhs_max, prev_sub);
+    rhs_min = detail::SubstituteVarsInPrimExpr(rhs_min, curr_sub);
+    rhs_max = detail::SubstituteVarsInPrimExpr(rhs_max, curr_sub);
     prev_cset.ToConstraints()
         .Merge(curr_cset.ToConstraints())
         .Populate(analyzer);
 
     if (analyzer.CanProve(lhs_max < rhs_min,
-                          arith::ProofStrength::kSymbolicBound)) {
+                          sym::ProofStrength::kSymbolicBound)) {
       return true;
     }
     if (analyzer.CanProve(rhs_max < lhs_min,
-                          arith::ProofStrength::kSymbolicBound)) {
+                          sym::ProofStrength::kSymbolicBound)) {
       return true;
     }
     return false;
   }
-  void print_access_tentry(const AccessEntry &access,
-                           bool print_constr = false) {
-    std::ostringstream output;
 
-    output << "Access Entry Information:\n";
-    output << "  Buffer: " << access.buffer << "\n";
-    output << "  Buffer Name: " << access.buffer_name << "\n";
-    output << "  Data Type: " << access.dtype << "\n";
-
-    std::string type_str;
-    switch (access.type) {
-    case kRead:
-      type_str = "Read";
-      break;
-    case kWrite:
-      type_str = "Write";
-      break;
-    case kSync:
-      type_str = "Sync";
-      break;
-    case kAlloc:
-      type_str = "Alloc";
-      break;
-    case kReadAcquire:
-      type_str = "ReadAcquire";
-      break;
-    default:
-      type_str = "Unknown";
-      break;
-    }
-    output << "  Access Type: " << type_str << "\n";
-
-    output << "  Storage Scope: " << access.scope.to_string() << "\n";
-
-    output << "  Threads: [";
-    for (size_t i = 0; i < access.threads.size(); ++i) {
-      if (i > 0)
-        output << ", ";
-      output << access.threads[i]->thread_tag;
-    }
-    output << "]\n";
-
-    if (print_constr) {
-      output << "  Constraint: {";
-      arith::Analyzer analyzer_;
-      access.cset.Populate(analyzer_);
-      output << analyzer_.z3_prover.GetSMTLIB2(std::nullopt);
-      output << "}\n";
-    }
-
-    output << "  Buffer Indices: [";
-    for (size_t i = 0; i < access.buffer_indices.size(); ++i) {
-      if (i > 0)
-        output << ", ";
-      output << access.buffer_indices[i];
-    }
-    output << "]\n";
-
-    if (!access.buffer_ranges.empty()) {
-      output << "  Buffer Ranges: [";
-      for (size_t i = 0; i < access.buffer_ranges.size(); ++i) {
-        if (i > 0)
-          output << ", ";
-        output << "[" << access.buffer_ranges[i]->min << ", "
-               << access.buffer_ranges[i]->extent << "]";
-      }
-      output << "]\n";
-    }
-
-    if (!access.touched.empty()) {
-      output << "  Touched Ranges: [";
-      for (size_t i = 0; i < access.touched.size(); ++i) {
-        if (i > 0)
-          output << ", ";
-        output << access.touched[i];
-      }
-      output << "]\n";
-    }
-
-    output << "  Flags: ";
-    output << "is_pointer_access="
-           << (access.is_pointer_access ? "true" : "false");
-    output << ", is_async_copy=" << (access.is_async_copy ? "true" : "false");
-
-    LOG(WARNING) << output.str();
-  }
-  /*!
-   * \brief Check if two access entries conflict, considering loop-carried
-   * dependencies.
-   *
-   * For loop-carry analysis, we use symbolic iteration shift: instead of
-   * treating loop_carry as a simple flag, we substitute loop_var with
-   * loop_var + step in the "next iteration" access indices and check if they
-   * overlap with the "current iteration" access indices.
-   *
-   * For unit-step loops, this proves that A[i] and A[i+1] are disjoint and
-   * detects the distance-one dependency between A[i] and A[i-1].
-   *
-   * \param prev The access entry from the previous/current iteration
-   * \param curr The access entry to check against
-   * \param loop The loop node for loop-carry analysis, nullptr for
-   * same-iteration
-   * \return true if the accesses conflict and need synchronization
-   */
   bool FindConflict(const AccessEntry &prev, const AccessEntry &curr,
-                    const ForNode *loop) {
-    // Special case: ignore conflicts between async-copy writes (e.g., TMA
-    // loads into shared memory). Multiple async writes do not require
-    // interspersed barriers among themselves. We still respect conflicts with
-    // reads to ensure visibility before consumption.
+                    const ForObj *loop) {
     if (prev.type == kWrite && curr.type == kWrite && prev.is_async_copy &&
         curr.is_async_copy) {
       return false;
     }
-    // Access to different buffers does not conflict.
-    if (!prev.buffer.same_as(curr.buffer)) {
+    if (!prev.buffer.has_value() || !curr.buffer.has_value() ||
+        !prev.buffer.value().same_as(curr.buffer.value())) {
       return false;
     }
-
-    // Atomic ops already provide correctness for concurrent access.
-    // Inserting a barrier between atomics is unnecessary and can change
-    // program behavior (e.g., atomics with return values).
     if (prev.is_atomic && curr.is_atomic) {
       return false;
     }
-
     if (prev.buffer_indices.size() != curr.buffer_indices.size()) {
-      // They are not the same indices, should be conflict.
       return true;
     }
-
     if (prev.is_pointer_access || curr.is_pointer_access) {
-      // For accesses created via tvm_access_ptr we may still be able to prove
-      // disjointness using their byte ranges. If both sides expose a touched
-      // interval and we can show they don't overlap, skip the conflict.
       if (prev.is_pointer_access && curr.is_pointer_access &&
           PointerAccessIsDisjoint(prev, curr)) {
         return false;
       }
-      // Otherwise fall back to the conservative answer: treat them as
-      // overlapping.
       return true;
     }
 
-    // Build substitution map for loop-carry analysis
-    // For loop-carry, we compare: Iter(i) vs Iter(i+step)
-    // prev represents access at iteration i (end of loop body)
-    // curr represents access at iteration i+step (beginning of next iteration)
-    Map<Var, PrimExpr> loop_shift_sub;
-    PrimExpr adjusted_extent;
+    ffi::Map<Var, PrimExpr> loop_shift_sub;
+    ffi::Optional<PrimExpr> adjusted_extent;
     if (loop != nullptr) {
-      PrimExpr step =
-          loop->step.value_or(make_const(loop->loop_var.dtype(), 1));
-      loop_shift_sub.Set(loop->loop_var, loop->loop_var + step);
-      // Only iterations with i + step < min + extent have a successor.
-      adjusted_extent = loop->extent - step;
+      PrimExpr step = loop->step;
+      loop_shift_sub.Set(loop->var, loop->var.as_or_throw<PrimExpr>() + step);
+      PrimExpr full_extent = Range::GetExtentFromBeginEnd(loop->begin, loop->end);
+      adjusted_extent = full_extent - step;
     }
 
-    // Check if indices are the same (considering loop shift)
     bool has_same_index = true;
-    for (size_t i = 0; i < prev.buffer_indices.size(); i++) {
-      const auto &prev_indice = prev.buffer_indices[i];
+    for (size_t i = 0; i < prev.buffer_indices.size(); ++i) {
+      const PrimExpr &prev_indice = prev.buffer_indices[i];
       PrimExpr curr_indice = curr.buffer_indices[i];
-
-      // For loop-carry, shift the curr index to represent next iteration
       if (loop != nullptr) {
-        curr_indice = Substitute(curr_indice, loop_shift_sub);
+        curr_indice =
+            detail::SubstituteVarsInPrimExpr(curr_indice, loop_shift_sub);
       }
-
-      if (!ExprDeepEqual()(prev_indice, curr_indice)) {
+      if (!prim::ExprDeepEqual()(prev_indice, curr_indice)) {
         has_same_index = false;
         break;
       }
     }
 
-    // When shared-memory allocation reuse aliases buffers with different
-    // element sizes, equal logical indices do not imply equal byte addresses
-    // (e.g. float32 index i aliases fp8 index 4*i). Fall through to byte-range
-    // analysis in that case so cross-thread WAR/RAW hazards are not missed.
-    bool same_index_means_same_byte = prev.dtype.bytes() == curr.dtype.bytes();
+    bool same_index_means_same_byte =
+        ElemBytes(prev.dtype) == ElemBytes(curr.dtype);
     if (has_same_index && same_index_means_same_byte) {
-      // Use Z3 to check if prev and curr constraints are equivalent.
-      // If equivalent, the same set of threads execute both accesses, so no
-      // sync is needed.
       PrimExpr prev_constr = prev.cset.ToConjunction();
       PrimExpr curr_constr = curr.cset.ToConjunction();
 
-      arith::Analyzer analyzer;
-      for (const auto &iv : prev.threads) {
-        if (iv->dom.defined()) {
-          analyzer.Bind(iv->var, iv->dom);
-        }
+      AnalyzerContext analyzer;
+      for (const ThreadAxis &iv : prev.threads) {
+        analyzer.Bind(iv.var, iv.dom);
       }
-      // Add loop variable constraint for loop-carry analysis
       if (loop != nullptr) {
-        analyzer.Bind(loop->loop_var,
-                      Range::FromMinExtent(loop->min, adjusted_extent));
+        analyzer.Bind(loop->var,
+                      Range::FromMinExtent(loop->begin, adjusted_extent.value()));
       }
-
-      // Check P => C: ¬P ∨ C
-      bool prev_implies_curr = analyzer.z3_prover.CanProve(
-          tirx::Or(tirx::Not(prev_constr), curr_constr));
-      // Check C => P: ¬C ∨ P
-      bool curr_implies_prev = analyzer.z3_prover.CanProve(
-          tirx::Or(tirx::Not(curr_constr), prev_constr));
-
+      bool prev_implies_curr = analyzer.Sync()->z3_prover.CanProve(
+          prim::Or(prim::Not(prev_constr), curr_constr));
+      bool curr_implies_prev = analyzer.Sync()->z3_prover.CanProve(
+          prim::Or(prim::Not(curr_constr), prev_constr));
       if (prev_implies_curr && curr_implies_prev) {
-        // Same index, same participants: a collision would mean two threads
-        // wrote one location (RAR never reaches FindConflict), which is
-        // undefined behaviour rather than a hazard to order.
         return false;
       }
-      // Unequal participation alone says nothing about two threads reaching the
-      // same address; a real same-index hazard needs a non-injective index too,
-      // which the cross-thread proof below decides. Fall through.
     }
 
-    // Proving the addresses unequal shows the index is injective over the
-    // participating threads, which rules out a hazard for any pair of indices.
     bool range_is_overlap = true;
+    auto prev_tvars = ExtractThreadIdxVars(prev.threads);
+    auto curr_tvars = ExtractThreadIdxVars(curr.threads);
 
-    for (size_t i = 0; i < prev.buffer_indices.size(); i++) {
-      auto prev_dtype = prev.dtype;
-      auto curr_dtype = curr.dtype;
+    for (size_t i = 0; i < prev.buffer_indices.size(); ++i) {
+      int64_t prev_bytes = ElemBytes(prev.dtype);
+      int64_t curr_bytes = ElemBytes(curr.dtype);
 
-      const auto &prev_indice = prev.buffer_indices[i];
+      const PrimExpr &prev_indice = prev.buffer_indices[i];
       PrimExpr curr_indice = curr.buffer_indices[i];
-
-      // For loop-carry, shift the curr index to represent next iteration
       if (loop != nullptr) {
-        curr_indice = Substitute(curr_indice, loop_shift_sub);
+        curr_indice =
+            detail::SubstituteVarsInPrimExpr(curr_indice, loop_shift_sub);
       }
 
-      PrimExpr prev_indice_bytes = prev_indice * prev_dtype.bytes();
-      PrimExpr curr_indice_bytes = curr_indice * curr_dtype.bytes();
+      PrimExpr prev_indice_bytes =
+          prev_indice * MakeConst(ElementOf(prev_indice.ty()), prev_bytes);
+      PrimExpr curr_indice_bytes =
+          curr_indice * MakeConst(ElementOf(curr_indice.ty()), curr_bytes);
 
       ConstrSet prev_cset{prev.cset};
       ConstrSet curr_cset{curr.cset};
-      arith::Analyzer analyzer;
+      AnalyzerContext analyzer;
 
-      // Add loop variable constraint for loop-carry analysis
       if (loop != nullptr) {
-        analyzer.Bind(loop->loop_var,
-                      Range::FromMinExtent(loop->min, adjusted_extent));
+        analyzer.Bind(loop->var,
+                      Range::FromMinExtent(loop->begin, adjusted_extent.value()));
       }
 
-      // A same-iteration WAW must model two distinct threads: program order
-      // already orders writes from one thread, while writes from different
-      // threads may target the same address and require a barrier. Keep the
-      // existing loop-carried WAW model unchanged; correctly extending that
-      // case also requires shifting its constraints and placing the barrier
-      // inside the loop.
       bool is_same_iteration_waw =
           loop == nullptr && prev.type == kWrite && curr.type == kWrite;
       bool use_distinct_threads =
           prev.type != curr.type || is_same_iteration_waw;
 
-      PrimExpr thread_condition = Bool(false);
-      Map<Var, PrimExpr> prev_sub, curr_sub;
-
-      const char *thread_names[] = {"tx", "ty", "tz"};
-      for (unsigned idx = 0; idx != 3; ++idx) {
-        Var old_prev_var = prev.threads[prev.threads.size() + idx - 3]->var;
-        Var old_curr_var = curr.threads[curr.threads.size() + idx - 3]->var;
-
+      PrimExpr thread_condition = IntImm::Bool(false);
+      ffi::Map<Var, PrimExpr> prev_sub, curr_sub;
+      static const char *kThreadNames[] = {"tx", "ty", "tz"};
+      for (size_t idx = 0; idx < 3; ++idx) {
+        if (!prev_tvars[idx].has_value() || !curr_tvars[idx].has_value()) {
+          continue;
+        }
+        const Var &old_prev_var = prev_tvars[idx].value();
+        const Var &old_curr_var = curr_tvars[idx].value();
+        PrimType ty = old_prev_var->ty.as_or_throw<PrimType>();
         if (!use_distinct_threads) {
-          // For RAR/loop-carried WAW, share the thread instance.
-          Var shared_var(thread_names[idx], old_prev_var.dtype());
+          PrimVar shared_var(kThreadNames[idx], ty);
           prev_sub.Set(old_prev_var, shared_var);
           curr_sub.Set(old_curr_var, shared_var);
         } else {
-          // For RAW/WAR/same-iteration WAW: model cross-thread access.
-          Var prev_var(std::string(thread_names[idx]) + "1",
-                       old_prev_var.dtype());
-          Var curr_var(std::string(thread_names[idx]) + "2",
-                       old_curr_var.dtype());
-          thread_condition =
-              tirx::Or(thread_condition, tirx::NE(prev_var, curr_var));
+          PrimVar prev_var(std::string(kThreadNames[idx]) + "1", ty);
+          PrimVar curr_var(std::string(kThreadNames[idx]) + "2", ty);
+          thread_condition = prim::Or(thread_condition, prev_var != curr_var);
           prev_sub.Set(old_prev_var, prev_var);
           curr_sub.Set(old_curr_var, curr_var);
         }
@@ -2098,10 +1946,6 @@ private:
       if (use_distinct_threads) {
         analyzer.EnterConstraint(thread_condition);
       }
-      // Two instances in one analyzer, so per-instance binds need their own
-      // copy; see ConstrSet::RenameFrom. They differ for cross-thread proofs
-      // (RAW/WAR/same-iteration WAW) or for two loop iterations. Otherwise the
-      // pair represents one execution, where renaming would only lose the bind.
       if (use_distinct_threads || loop != nullptr) {
         prev_cset = prev_cset.RenameFrom("<PREV>", prev_sub, std::nullopt,
                                          /*rename_ranges=*/false);
@@ -2111,80 +1955,79 @@ private:
         prev_cset = prev_cset.Substitute(prev_sub);
         curr_cset = curr_cset.Substitute(curr_sub);
       }
-      // Lower to predicates before merging: the analyzer already binds the loop
-      // variable to an adjusted range above while each side still carries its
-      // full range, so keeping the binds would trip the re-bind check.
       prev_cset.ToConstraints()
           .Merge(curr_cset.ToConstraints())
           .Populate(analyzer);
+
       bool provably_disjoint = false;
+      prev_indice_bytes = analyzer.Simplify(
+          detail::SubstituteVarsInPrimExpr(prev_indice_bytes, prev_sub));
+      curr_indice_bytes = analyzer.Simplify(
+          detail::SubstituteVarsInPrimExpr(curr_indice_bytes, curr_sub));
 
-      prev_indice_bytes =
-          analyzer.Simplify(Substitute(prev_indice_bytes, prev_sub));
-      curr_indice_bytes =
-          analyzer.Simplify(Substitute(curr_indice_bytes, curr_sub));
-
-      // Handle Ramp expressions by creating a new index variable
-      if (const RampNode *prev_ramp = prev_indice_bytes.as<RampNode>()) {
-        DataType prev_index_dtype = prev_ramp->base.dtype();
-        Var prev_idx("prev_idx", prev_index_dtype);
-        analyzer.Bind(prev_idx, Range::FromMinExtent(0, prev_ramp->lanes));
-
+      if (const auto *prev_ramp = prev_indice_bytes.as<prim::RampObj>()) {
+        PrimType prev_index_dtype = prev_ramp->base.ty();
+        PrimVar prev_idx("prev_idx", prev_index_dtype);
+        analyzer.Bind(prev_idx,
+                      Range::FromMinExtent(MakeZero(prev_index_dtype),
+                                           prev_ramp->lanes));
         prev_indice_bytes = prev_ramp->base + prev_idx * prev_ramp->stride;
       }
-
-      if (const RampNode *curr_ramp = curr_indice_bytes.as<RampNode>()) {
-        DataType curr_index_dtype = curr_ramp->base.dtype();
-        Var curr_idx("curr_idx", curr_index_dtype);
-        analyzer.Bind(curr_idx, Range::FromMinExtent(0, curr_ramp->lanes));
+      if (const auto *curr_ramp = curr_indice_bytes.as<prim::RampObj>()) {
+        PrimType curr_index_dtype = curr_ramp->base.ty();
+        PrimVar curr_idx("curr_idx", curr_index_dtype);
+        analyzer.Bind(curr_idx,
+                      Range::FromMinExtent(MakeZero(curr_index_dtype),
+                                           curr_ramp->lanes));
         curr_indice_bytes = curr_ramp->base + curr_idx * curr_ramp->stride;
       }
 
-      // Now handle the simplified expressions
-      if (prev_indice_bytes.dtype().is_scalar() &&
-          curr_indice_bytes.dtype().is_scalar()) {
-        if (prev_indice_bytes.dtype() != curr_indice_bytes.dtype()) {
-          if (prev_indice_bytes.dtype().bits() <
-              curr_indice_bytes.dtype().bits()) {
+      if (prev_indice_bytes.ty().IsScalar() &&
+          curr_indice_bytes.ty().IsScalar()) {
+        if (prev_indice_bytes.ty() != curr_indice_bytes.ty()) {
+          if (prev_indice_bytes.ty().bits() < curr_indice_bytes.ty().bits()) {
             prev_indice_bytes =
-                tirx::Cast(curr_indice_bytes.dtype(), prev_indice_bytes);
+                prim::cast(prev_indice_bytes, curr_indice_bytes.ty());
           } else {
             curr_indice_bytes =
-                tirx::Cast(prev_indice_bytes.dtype(), curr_indice_bytes);
+                prim::cast(curr_indice_bytes, prev_indice_bytes.ty());
           }
         }
-        ICHECK(prev_indice_bytes.dtype() == curr_indice_bytes.dtype());
+        ICHECK(prev_indice_bytes.ty() == curr_indice_bytes.ty());
         provably_disjoint =
-            analyzer.CanProve(tirx::NE(prev_indice_bytes, curr_indice_bytes));
+            analyzer.CanProve(prev_indice_bytes != curr_indice_bytes);
       } else {
         try {
-          auto prev_min = analyzer.Simplify(
-              Substitute(prev.touched[i].min() * prev_dtype.bytes(), prev_sub));
-          auto prev_max = analyzer.Simplify(
-              Substitute(prev.touched[i].max() * prev_dtype.bytes(), prev_sub));
-          auto curr_min = analyzer.Simplify(
-              Substitute(curr.touched[i].min() * curr_dtype.bytes(), curr_sub));
-          auto curr_max = analyzer.Simplify(
-              Substitute(curr.touched[i].max() * curr_dtype.bytes(), curr_sub));
-          provably_disjoint = analyzer.CanProve(analyzer.Simplify(
-              tirx::Or(prev_min > curr_max, curr_min > prev_max)));
-        } catch (const std::exception &e) {
-          auto prev_bound = analyzer.const_int_bound(prev_indice_bytes);
-          auto curr_bound = analyzer.const_int_bound(curr_indice_bytes);
-          if (prev_bound.defined() && curr_bound.defined()) {
-            if ((prev_bound->min_value) > (curr_bound->max_value) ||
-                (curr_bound->min_value) > (prev_bound->max_value)) {
-              range_is_overlap = false;
-              break;
-            }
+          if (prev.touched[i].HasLowerBound() &&
+              prev.touched[i].HasUpperBound() &&
+              curr.touched[i].HasLowerBound() &&
+              curr.touched[i].HasUpperBound()) {
+            PrimExpr pmin = prev.touched[i].min();
+            PrimExpr pmax = prev.touched[i].max();
+            PrimExpr cmin = curr.touched[i].min();
+            PrimExpr cmax = curr.touched[i].max();
+            auto prev_min = analyzer.Simplify(detail::SubstituteVarsInPrimExpr(
+                pmin * MakeConst(pmin.ty(), prev_bytes), prev_sub));
+            auto prev_max = analyzer.Simplify(detail::SubstituteVarsInPrimExpr(
+                pmax * MakeConst(pmax.ty(), prev_bytes), prev_sub));
+            auto curr_min = analyzer.Simplify(detail::SubstituteVarsInPrimExpr(
+                cmin * MakeConst(cmin.ty(), curr_bytes), curr_sub));
+            auto curr_max = analyzer.Simplify(detail::SubstituteVarsInPrimExpr(
+                cmax * MakeConst(cmax.ty(), curr_bytes), curr_sub));
+            provably_disjoint = analyzer.CanProve(analyzer.Simplify(
+                prim::Or(prev_min > curr_max, curr_min > prev_max)));
+          }
+        } catch (const std::exception &) {
+          sym::ConstIntBound prev_bound =
+              analyzer.ConstIntBound(prev_indice_bytes);
+          sym::ConstIntBound curr_bound =
+              analyzer.ConstIntBound(curr_indice_bytes);
+          if ((prev_bound->min_value) > (curr_bound->max_value) ||
+              (curr_bound->min_value) > (prev_bound->max_value)) {
+            range_is_overlap = false;
+            break;
           }
         }
-        // if (!provably_disjoint) {
-        //   LOG(WARNING) << analyzer.z3_prover.GetStats();
-        //   LOG(WARNING) <<
-        //   analyzer.z3_prover.GetSMTLIB2(tirx::Not(tirx::Or(prev_min >
-        //   curr_max, curr_min > prev_max)));
-        // }
       }
 
       if (provably_disjoint) {
@@ -2192,12 +2035,11 @@ private:
         break;
       }
     }
-
     return range_is_overlap;
   }
 
   bool FindConflict(const std::vector<AccessEntry> &prev,
-                    const AccessEntry &curr, const ForNode *loop) {
+                    const AccessEntry &curr, const ForObj *loop) {
     for (const AccessEntry &x : prev) {
       if (FindConflict(x, curr, loop)) {
         return true;
@@ -2205,73 +2047,92 @@ private:
     }
     return false;
   }
+
+  bool allow_append_{false};
+  bool in_device_env_{false};
+  int tma_depth_{0};
+  int cp_async_depth_{0};
+  int atomic_dst_ptr_depth_{0};
+  StmtEntry curr_stmt_;
+  std::vector<ThreadAxis> env_threads_;
+  std::unordered_map<const VarObj *, ConditionThreadProperty>
+      let_var_properties_;
+  std::unordered_map<const VarObj *, TensorVar> tensor_vars_;
+  MemoryScope sync_scope_;
+  int warp_size_;
 };
 
-PrimFunc TileLangThreadSync(PrimFunc func,
-                            const std::vector<StorageScope> &sync_scopes) {
+}  // namespace
+
+tirx::Function TileLangThreadSync(tirx::Function func,
+                                  const std::vector<MemoryScope> &sync_scopes) {
   if (sync_scopes.empty()) {
     return func;
   }
   Stmt stmt = func->body;
-  // Get warp size from target, defaulting to 32 if not available
   int warp_size = 32;
-  if (auto target = func->GetAttr<Target>(tvm::attr::kTarget)) {
-    warp_size = target.value()
-                    ->GetAttr<Integer>("thread_warp_size", 32)
-                    .value()
-                    .IntValue();
+  if (auto target = func->GetAttr(tvm::attr::kTarget); target.has_value()) {
+    warp_size = static_cast<int>(
+        target.value()->GetAttr<int64_t>("thread_warp_size").value_or(32));
   }
-  for (const StorageScope &sync_scope : sync_scopes) {
-    if (sync_scope.rank == StorageRank::kShared && sync_scope.tag.empty()) {
-      stmt = ThreadSyncAfterWaitGroupInserter(sync_scope)(stmt);
+  for (const MemoryScope &sync_scope : sync_scopes) {
+    if (IsStaticSharedScope(sync_scope)) {
+      auto wait_inserter =
+          ffi::make_object<ThreadSyncAfterWaitGroupInserter>(sync_scope);
+      stmt =
+          wait_inserter->Mutate(stmt, InplaceMode::kDisallow).ValueOrUnchanged(stmt);
     }
-    TileLangThreadSyncPlanner planner(sync_scope, warp_size);
-    for (const auto &[_, buffer] : func->buffer_map) {
-      planner.SetBufferDataToBuffer(buffer->data, buffer);
+    auto planner =
+        ffi::make_object<TileLangThreadSyncPlanner>(sync_scope, warp_size);
+    for (const Var &param : func->params) {
+      if (auto tv = param.as<TensorVar>()) {
+        planner->RegisterTensorVar(tv.value());
+      }
     }
-    planner(stmt);
-    stmt = ThreadSyncInserter(sync_scope,
-                              planner.syncs_inserted_)(std::move(stmt));
+    planner->Visit(stmt);
+    auto inserter =
+        ffi::make_object<ThreadSyncInserter>(sync_scope, planner->syncs_inserted_);
+    stmt = inserter->Apply(std::move(stmt));
   }
-  // Assign partial-sync ids only after all scopes have been planned. The same
-  // thread group can then reuse an id across scopes, while disjoint groups and
-  // explicitly numbered barriers remain isolated.
   func.CopyOnWrite()->body =
       ThreadPartialSyncRewriter::Rewrite(std::move(stmt), warp_size);
   return func;
 }
 
-using namespace tirx::transform;
-
 namespace transform {
 
-tvm::transform::Pass
-ThreadSync(const ffi::Variant<String, Array<String>> &storage_scope) {
-  Array<String> storage_scopes;
-  if (auto scope = storage_scope.as<String>()) {
+tvm::transform::Pass ThreadSync(
+    const ffi::Variant<ffi::String, ffi::Array<ffi::String>> &storage_scope) {
+  RegisterTileLangMemoryScopes();
+  ffi::Array<ffi::String> storage_scopes;
+  if (auto scope = storage_scope.as<ffi::String>()) {
     storage_scopes.push_back(scope.value());
   } else {
-    storage_scopes = storage_scope.get<Array<String>>();
+    storage_scopes = storage_scope.get<ffi::Array<ffi::String>>();
   }
 
-  std::vector<StorageScope> sync_scopes;
-  for (const String &scope : storage_scopes) {
-    StorageScope sync_scope = StorageScope::Create(scope);
-    if (sync_scope.rank != StorageRank::kGlobal) {
+  std::vector<MemoryScope> sync_scopes;
+  for (const ffi::String &scope : storage_scopes) {
+    MemoryScope sync_scope = MemoryScope::Get(scope);
+    if (!IsGlobalScope(sync_scope)) {
       sync_scopes.push_back(std::move(sync_scope));
     }
   }
   auto pass_func = [sync_scopes = std::move(sync_scopes)](
-                       PrimFunc f, const IRModule &m, const PassContext &ctx) {
-    // Check if thread storage sync is disabled
+                       tirx::Function f, IRModule m,
+                       tvm::transform::PassContext ctx) {
+    (void)m;
+    if (f->GetAttr(tvm::attr::kDeclaration).value_or(false)) {
+      return f;
+    }
     bool disable_syncthreads =
-        ctx->GetConfig(kDisableThreadStorageSync, Bool(false)).value()->value;
+        ctx->GetConfig<bool>(kDisableThreadStorageSync).value_or(false);
     if (disable_syncthreads) {
       return f;
     }
     return tl::TileLangThreadSync(std::move(f), sync_scopes);
   };
-  return CreatePrimFuncPass(pass_func, 0, "tl.ThreadSync", {});
+  return tirx::transform::CreateFunctionPass(pass_func, 0, "tl.ThreadSync");
 }
 
 TVM_FFI_STATIC_INIT_BLOCK() {
@@ -2279,6 +2140,6 @@ TVM_FFI_STATIC_INIT_BLOCK() {
   refl::GlobalDef().def("tl.transform.ThreadSync", ThreadSync);
 }
 
-} // namespace transform
-} // namespace tl
-} // namespace tvm
+}  // namespace transform
+}  // namespace tl
+}  // namespace tvm

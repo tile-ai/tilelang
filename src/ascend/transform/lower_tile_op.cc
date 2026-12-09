@@ -1518,7 +1518,7 @@ private:
 
     Stmt lowered = LowerParallelLoop(
         for_node, loop_layout, CurrentThreadIndex(), analyzer_, layout_map_,
-        predicate, parallel_loop, require_padding_guard);
+        predicate, parallel_loop, require_padding_guard, target_);
 
     // The shared pass runs CUDA's PTX cp.async injection here; Ascend has no
     // async-copy post-processing for lowered parallel loops.

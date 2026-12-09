@@ -5,10 +5,10 @@ from __future__ import annotations
 from collections.abc import Callable
 from contextlib import nullcontext
 import tilelang.transform
-from tilelang import tvm as tvm
-from tvm import tirx
-from tvm.ir import CallingConv
-from tvm.target import Target
+import tvm_tirx as tvm
+from tvm_tirx import tirx
+from tvm_tirx.ir import CallingConv
+from tvm_tirx.target import Target
 from tilelang.engine.param import KernelParam, CompiledArtifact
 from tilelang.engine.semantic_check import PreLowerSemanticCheck
 from tilelang.backend.module import BackendContext, create_backend_context
@@ -28,7 +28,7 @@ def has_device_kernel_launch(attrs) -> bool:
     return bool(attrs and "calling_conv" in attrs and attrs["calling_conv"] == CallingConv.DEVICE_KERNEL_LAUNCH)
 
 
-def is_device_call_c_device(func: tirx.PrimFunc):
+def is_device_call_c_device(func: tirx.Function):
     attrs = func.attrs
     calling_conv = attrs.get("calling_conv", CallingConv.DEFAULT)
     is_cpacked = calling_conv == CallingConv.C_PACKED_FUNC
@@ -40,23 +40,27 @@ def is_device_call_c_device(func: tirx.PrimFunc):
     return has_device_kernel_launch(attrs)
 
 
-def is_device_call(func: tirx.PrimFunc):
+def is_device_call(func: tirx.Function):
     return has_device_kernel_launch(func.attrs)
 
 
-def get_device_call(is_device_c: bool = False) -> Callable[[tirx.PrimFunc], bool]:
+def get_device_call(is_device_c: bool = False) -> Callable[[tirx.Function], bool]:
     return is_device_call_c_device if is_device_c else is_device_call
 
 
-def get_host_call(is_device_c: bool = False) -> Callable[[tirx.PrimFunc], bool]:
+def get_host_call(is_device_c: bool = False) -> Callable[[tirx.Function], bool]:
     return lambda func: not get_device_call(is_device_c)(func)
 
 
-def extrac_params(func: tirx.PrimFunc) -> list[KernelParam]:
+def extrac_params(func: tirx.Function) -> list[KernelParam]:
+    dtype_tags = func.attrs.get("tl.dtype_tags", {}) if func.attrs else {}
     tensor_types = []
     for var in func.params:
-        if var in func.buffer_map:
-            tensor_types.append(KernelParam.from_buffer(func.buffer_map[var]))
+        if tirx.is_tensor_var(var):
+            dtype_tag = dtype_tags.get(var) if dtype_tags else None
+            if dtype_tag is None and dtype_tags:
+                dtype_tag = dtype_tags.get(var.name)
+            tensor_types.append(KernelParam.from_tensor_var(var, dtype_tag=str(dtype_tag) if dtype_tag is not None else None))
         else:
             tensor_types.append(KernelParam.from_var(var))
     return tensor_types
@@ -80,18 +84,20 @@ def host_codegen(
     host_mod = tirx.transform.FP8StorageLegalize()(host_mod)
     host_mod = tirx.transform.BF16StorageLegalize()(host_mod)
     host_mod = tirx.transform.LowerTVMBuiltin()(host_mod)
-    host_mod = tirx.transform.LowerCustomDatatypes()(host_mod)
+    host_mod = tirx.transform.LowerFFIABI()(host_mod)
     host_mod = tilelang.transform.LowerIntrin()(host_mod)
     combine_context_call = getattr(tirx.transform, "CombineContextCall", None)
     if combine_context_call is not None:
         host_mod = combine_context_call()(host_mod)
+    if target_host.kind.name == "llvm":
+        host_mod = tilelang.transform.UnwrapLexicalAllocScope()(host_mod)
     host_mod = context.preprocess_host_codegen(host_mod)
     return context.codegen_host(host_mod)
 
 
 def _prepare_device_codegen_mod(device_mod: tvm.IRModule) -> tvm.IRModule:
     device_mod = tilelang.transform.LowerIntrin()(device_mod)
-    device_mod = tirx.transform.Simplify()(device_mod)
+    device_mod = tirx.transform.StmtSimplify()(device_mod)
     device_mod = tilelang.transform.HoistBroadcastValues()(device_mod)
     return device_mod
 
@@ -107,7 +113,7 @@ def device_codegen_without_compile(device_mod: tvm.IRModule, context: BackendCon
 
 
 def lower_to_host_device_ir(
-    func_or_mod: tirx.PrimFunc | tvm.IRModule,
+    func_or_mod: tirx.Function | tvm.IRModule,
     context: BackendContext,
     runtime_only: bool = False,
 ) -> tuple[tvm.IRModule, tvm.IRModule, list[KernelParam] | None, Target, Target]:
@@ -119,7 +125,7 @@ def lower_to_host_device_ir(
         with attach_instruments:
             mod = func_or_mod
             params = None
-            if isinstance(func_or_mod, tirx.PrimFunc):
+            if isinstance(func_or_mod, tirx.Function):
                 func = func_or_mod
                 params = extrac_params(func) if not runtime_only else None
                 mod = tvm.IRModule({func.attrs["global_symbol"]: func})
@@ -130,7 +136,7 @@ def lower_to_host_device_ir(
             from tilelang.engine.host_mapped import validate_host_mapped_params
 
             for func in mod.functions.values():
-                if isinstance(func, tirx.PrimFunc):
+                if isinstance(func, tirx.Function):
                     validate_host_mapped_params(func, target, context.execution_backend.name)
 
             _is_host_call = get_host_call(is_device_c=is_cpu_device_backend(target))
@@ -148,7 +154,7 @@ def lower_to_host_device_ir(
 
 
 def lower_with_context(
-    func_or_mod: tirx.PrimFunc | tvm.IRModule,
+    func_or_mod: tirx.Function | tvm.IRModule,
     context: BackendContext,
     *,
     runtime_only: bool = False,
@@ -178,7 +184,7 @@ def lower_with_context(
 
 
 def _lower_with_context_impl(
-    func_or_mod: tirx.PrimFunc | tvm.IRModule,
+    func_or_mod: tirx.Function | tvm.IRModule,
     context: BackendContext,
     *,
     runtime_only: bool,
@@ -220,7 +226,7 @@ def _lower_with_context_impl(
 
 
 def lower(
-    func_or_mod: tirx.PrimFunc | tvm.IRModule,
+    func_or_mod: tirx.Function | tvm.IRModule,
     target: str | Target = "auto",
     target_host: str | Target | None = None,
     runtime_only: bool = False,

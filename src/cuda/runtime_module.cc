@@ -205,16 +205,39 @@ class TLCUDAModuleObj : public ffi::ModuleObj {
     return func;
   }
 
+  struct SmemState {
+    bool initialized{false};
+    uint32_t static_bytes{0};
+    uint32_t portable_bytes{0};
+    uint32_t configured{0};
+  };
+
   void PrepareDynamicSmem(int device_id, CUfunction func, const std::string& func_name,
                           uint32_t dyn_smem_bytes) {
-    if (dyn_smem_bytes <= 48 * 1024) return;
+    if (dyn_smem_bytes == 0) return;
     std::lock_guard<std::mutex> lock(mutex_);
-    uint32_t& configured = max_smem_configured_[device_id][func_name];
-    if (dyn_smem_bytes > configured) {
+    SmemState& state = smem_state_[device_id][func_name];
+    if (!state.initialized) {
+      int static_bytes = 0;
+      int portable_bytes = 48 * 1024;
+      CUdevice cu_dev = 0;
+      TL_CUDA_DRIVER_CALL(cuCtxGetDevice(&cu_dev));
+      TL_CUDA_DRIVER_CALL(cuFuncGetAttribute(
+          &static_bytes, CU_FUNC_ATTRIBUTE_SHARED_SIZE_BYTES, func));
+      TL_CUDA_DRIVER_CALL(cuDeviceGetAttribute(
+          &portable_bytes, CU_DEVICE_ATTRIBUTE_MAX_SHARED_MEMORY_PER_BLOCK, cu_dev));
+      state.static_bytes = static_bytes > 0 ? static_cast<uint32_t>(static_bytes) : 0U;
+      state.portable_bytes =
+          portable_bytes > 0 ? static_cast<uint32_t>(portable_bytes) : 48U * 1024U;
+      state.initialized = true;
+    }
+    uint64_t total_smem =
+        static_cast<uint64_t>(dyn_smem_bytes) + static_cast<uint64_t>(state.static_bytes);
+    if (total_smem > state.portable_bytes && dyn_smem_bytes > state.configured) {
       TL_CUDA_DRIVER_CALL(cuFuncSetAttribute(
           func, CU_FUNC_ATTRIBUTE_MAX_DYNAMIC_SHARED_SIZE_BYTES,
           static_cast<int>(dyn_smem_bytes)));
-      configured = dyn_smem_bytes;
+      state.configured = dyn_smem_bytes;
     }
   }
 
@@ -224,7 +247,7 @@ class TLCUDAModuleObj : public ffi::ModuleObj {
   ffi::Map<ffi::String, ffi::String> source_;
   std::unordered_map<std::string, KernelMetaEntry> kernels_;
   std::array<CUmodule, kMaxNumGPUs> modules_;
-  std::array<std::unordered_map<std::string, uint32_t>, kMaxNumGPUs> max_smem_configured_;
+  std::array<std::unordered_map<std::string, SmemState>, kMaxNumGPUs> smem_state_;
   std::mutex mutex_;
 };
 

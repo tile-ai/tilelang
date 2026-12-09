@@ -8,13 +8,14 @@ are independent of the machine and of the production pipeline.
 """
 
 import pytest
+import tvm_ffi
 
 import tilelang
 import tilelang.testing
 from tilelang import language as T
 from tilelang import tvm
 from tilelang.testing.ir import assert_call_count, collect_calls, collect_nodes
-from tvm import tirx
+from tvm_tirx import ir, sym, tirx
 
 _TARGET = tvm.target.Target({"kind": "cuda", "arch": "sm_100a"})
 
@@ -34,17 +35,25 @@ def _materialize(func):
 def _assert_no_ws_annotations(func):
     markers = {"tl.ws_schedule", "tl.ws_op_id"}
     assert markers.isdisjoint(func.attrs.keys() if func.attrs else ())
-    for node in collect_nodes(func, tvm.runtime.Object):
-        assert markers.isdisjoint(getattr(node, "annotations", {}))
-        if isinstance(node, tirx.AttrStmt):
-            assert node.attr_key not in markers
+    for node in collect_nodes(func, tvm_ffi.Object):
+        ann = getattr(node, "annotations", None)
+        if ann is not None:
+            assert markers.isdisjoint(ann.keys())
+        attrs = getattr(node, "attrs", None)
+        if attrs is not None:
+            assert markers.isdisjoint(attrs.keys())
 
 
 def _buffer(root, name):
-    buffers = [buf for block in collect_nodes(root, tirx.SBlock) for buf in block.alloc_buffers]
-    buffers.extend(node.buffer for node in collect_nodes(root, tirx.AllocBuffer))
-    if isinstance(root, tirx.PrimFunc):
-        buffers.extend(root.buffer_map.values())
+    buffers = [
+        bind.var
+        for bind in collect_nodes(root, ir.Bind)
+        if isinstance(bind.value, ir.Call)
+        and bind.value.op.same_as(ir.Op.get("tirx.alloc_tensor"))
+        and tirx.is_tensor_var(bind.var)
+    ]
+    if isinstance(root, tirx.Function):
+        buffers.extend(p for p in root.params if tirx.is_tensor_var(p))
     matches = [buf for buf in buffers if buf.name == name]
     assert len(matches) == 1, f"Expected one buffer {name}, got {len(matches)}"
     return matches[0]
@@ -52,16 +61,19 @@ def _buffer(root, name):
 
 def _barrier(func, name, counts=None):
     buffer = _buffer(func, name)
-    assert buffer.scope() == "shared.barrier"
+    assert str(buffer.scope()) == "shared.barrier"
     initializers = [
-        block.annotations["barrier_init"][buffer.data]
-        for block in collect_nodes(func, tirx.SBlock)
-        if "barrier_init" in block.annotations and buffer.data in block.annotations["barrier_init"]
+        reg.attrs["barrier_init"][buffer]
+        for reg in collect_nodes(func, ir.RegionStmt)
+        if reg.op.name == "tl.kernel_root"
+        and reg.attrs is not None
+        and "barrier_init" in reg.attrs
+        and buffer in reg.attrs["barrier_init"]
     ]
     assert len(initializers) == 1, f"Missing or duplicated barrier initialization for {name}"
     values = initializers[0]
     assert len(buffer.shape) == 1 and int(buffer.shape[0]) == len(values)
-    assert all(isinstance(value, tirx.IntImm) and value.dtype == "int32" for value in values)
+    assert all(isinstance(value, ir.IntImm) and str(value.ty) == "int32" for value in values)
     if counts is not None:
         assert [int(value) for value in values] == counts
     return buffer
@@ -71,37 +83,51 @@ def _barrier_calls(root, op, buffer):
     return [
         call
         for call in collect_calls(root, op=op)
-        if call.args and isinstance(call.args[0], tirx.BufferLoad) and call.args[0].buffer.data.same_as(buffer.data)
+        if call.args and isinstance(call.args[0], ir.TensorLoad) and call.args[0].source.same_as(buffer)
     ]
 
 
 def _nreg_args(root):
     calls = collect_calls(root, op="tl.set_max_nreg")
-    assert all(len(call.args) == 2 and all(isinstance(arg, tirx.IntImm) for arg in call.args) for call in calls)
+    assert all(len(call.args) == 2 and all(isinstance(arg, ir.IntImm) for arg in call.args) for call in calls)
     return [tuple(int(arg) for arg in call.args) for call in calls]
+
+
+def _unwrap_single_seq(stmt):
+    while isinstance(stmt, ir.SeqStmt) and len(stmt.seq) == 1:
+        stmt = stmt.seq[0]
+    return stmt
 
 
 def _role_branches(func):
     (launch,) = [
-        attr
-        for attr in collect_nodes(func, tirx.AttrStmt)
-        if attr.attr_key == "thread_extent" and isinstance(attr.node, tirx.IterVar) and attr.node.thread_tag == "threadIdx.x"
+        reg
+        for reg in collect_nodes(func, ir.RegionStmt)
+        if reg.op.name == "tirx.launch_thread" and reg.args and str(reg.args[0].value) == "threadIdx.x"
     ]
-    (custom,) = [attr for attr in collect_nodes(launch.body, tirx.AttrStmt) if attr.attr_key == "kCustomWarpSpecialization"]
-    assert int(custom.value) == 1
+    extent = int(launch.args[1])
+    thread_var = launch.body_params[0]
+    (custom,) = [
+        reg
+        for reg in collect_nodes(launch.body, ir.RegionStmt)
+        if reg.op.name == "tl.warp_specialize"
+        and reg.attrs is not None
+        and "kCustomWarpSpecialization" in reg.attrs
+    ]
+    assert int(custom.attrs["kCustomWarpSpecialization"]) == 1
     branches = []
     lo = 0
-    body = custom.body
-    while isinstance(body, tirx.IfThenElse):
+    body = _unwrap_single_seq(custom.body)
+    while isinstance(body, ir.If):
         condition = body.condition
-        assert isinstance(condition, tirx.LT) and condition.a.same_as(launch.node.var)
-        assert isinstance(condition.b, tirx.IntImm)
+        assert isinstance(condition, tirx.LT) and condition.a.same_as(thread_var)
+        assert isinstance(condition.b, ir.IntImm)
         hi = int(condition.b)
-        assert lo < hi <= int(launch.value)
+        assert lo < hi <= extent
         branches.append((lo, hi, body.then_case))
-        lo, body = hi, body.else_case
+        lo, body = hi, _unwrap_single_seq(body.else_case)
         assert body is not None
-    branches.append((lo, int(launch.value), body))
+    branches.append((lo, extent, body))
     return branches
 
 
@@ -112,7 +138,7 @@ def _role_body(func, first_thread):
 
 def _assert_stmt_order(root, *statements):
     """Require direct siblings in one lexical scope, in execution order."""
-    for seq in collect_nodes(root, tirx.SeqStmt):
+    for seq in collect_nodes(root, ir.SeqStmt):
         positions = [next((i for i, child in enumerate(seq.seq) if child.same_as(stmt)), -1) for stmt in statements]
         if positions and positions[0] >= 0 and all(a < b for a, b in zip(positions, positions[1:])):
             return
@@ -120,15 +146,15 @@ def _assert_stmt_order(root, *statements):
 
 
 def _call_stmt(root, call):
-    (stmt,) = [stmt for stmt in collect_nodes(root, tirx.Evaluate) if stmt.value.same_as(call)]
+    (stmt,) = [stmt for stmt in collect_nodes(root, ir.Evaluate) if stmt.value.same_as(call)]
     return stmt
 
 
 def _assert_versioned_access(root, buffer, version):
-    loads = [load for load in collect_nodes(root, tirx.BufferLoad) if load.buffer.data.same_as(buffer.data)]
+    loads = [load for load in collect_nodes(root, ir.TensorLoad) if load.source.same_as(buffer)]
     assert loads, f"Missing accesses to {buffer.name}"
     for load in loads:
-        assert len(load.indices) == len(load.buffer.shape)
+        assert len(load.indices) == len(load.source.shape)
         tvm.ir.assert_structural_equal(load.indices[0], version)
     return loads
 
@@ -137,23 +163,23 @@ def _copy_region_loads(call):
     assert len(call.args) == 2
     loads = []
     for region in call.args:
-        assert isinstance(region, tirx.Call) and region.op.same_as(tvm.ir.Op.get("tl.region"))
-        assert isinstance(region.args[0], tirx.BufferLoad)
+        assert isinstance(region, ir.Call) and region.op.same_as(ir.Op.get("tl.region"))
+        assert isinstance(region.args[0], ir.TensorLoad)
         loads.append(region.args[0])
     return loads
 
 
 def _assert_counter_updates(root, buffer, updates):
-    assert isinstance(root, tirx.SeqStmt)
-    stores = [store for store in collect_nodes(root, tirx.BufferStore) if store.buffer.data.same_as(buffer.data)]
-    initializers = [store for store in stores if isinstance(store.value, tirx.IntImm) and int(store.value) == 0]
+    assert isinstance(root, ir.SeqStmt)
+    stores = [store for store in collect_nodes(root, ir.TensorStore) if store.dest.same_as(buffer)]
+    initializers = [store for store in stores if isinstance(store.value, ir.IntImm) and int(store.value) == 0]
     assert len(initializers) == 1 and len(stores) == updates + 1
     initializer = initializers[0]
-    assert initializer.value.dtype == buffer.dtype
+    assert str(initializer.value.ty) == buffer.dtype
     (position,) = [i for i, stmt in enumerate(root.seq) if stmt.same_as(initializer)]
     for stmt in root.seq[:position]:
-        assert not any(load.buffer.data.same_as(buffer.data) for load in collect_nodes(stmt, tirx.BufferLoad))
-    expected = tirx.BufferLoad(buffer, [0]) + 1
+        assert not any(load.source.same_as(buffer) for load in collect_nodes(stmt, ir.TensorLoad))
+    expected = ir.TensorLoad(buffer, [0]) + 1
     for store in stores:
         assert len(store.indices) == 1 and int(store.indices[0]) == 0
         if not store.same_as(initializer):
@@ -163,17 +189,17 @@ def _assert_counter_updates(root, buffer, updates):
 
 def _assert_phase_counter(func, role, *, pipeline="buf", updates=1):
     counter = _buffer(role, pipeline + "_phase")
-    assert counter.scope() == "local" and counter.dtype == "int32" and [int(dim) for dim in counter.shape] == [1]
+    assert str(counter.scope()) == "local" and counter.dtype == "int32" and [int(dim) for dim in counter.shape] == [1]
     _assert_counter_updates(role, counter, updates)
     barriers = [_barrier(func, pipeline + suffix) for suffix in ("_full", "_empty")]
     waits = [call for barrier in barriers for call in _barrier_calls(role, "tl.mbarrier_wait_parity", barrier)]
     assert waits
     for call in waits:
-        tvm.ir.assert_structural_equal(call.args[0].indices[0], tirx.BufferLoad(counter, [0]) % int(call.args[0].buffer.shape[0]))
+        tvm.ir.assert_structural_equal(call.args[0].indices[0], ir.TensorLoad(counter, [0]) % int(call.args[0].source.shape[0]))
 
 
 def _assert_no_undefined_vars(func):
-    bound = [*func.params, *(buf.data for buf in func.buffer_map.values())]
+    bound = list(func.params)
     assert not tirx.analysis.undefined_vars(func.body, bound)
 
 
@@ -312,8 +338,8 @@ def test_buffer_multi_versioning():
     shared = _buffer(func, "A_shared")
     assert [int(dim) for dim in shared.shape] == [3, 64, 64]
     for first_thread in (0, 128):
-        (loop,) = collect_nodes(_role_body(func, first_thread), tirx.For)
-        loads = _assert_versioned_access(loop.body, shared, loop.loop_var % 3)
+        (loop,) = collect_nodes(_role_body(func, first_thread), ir.For)
+        loads = _assert_versioned_access(loop.body, shared, loop.var % 3)
         for load in loads:
             assert [int(index) for index in load.indices[1:]] == [0, 0]
 
@@ -330,12 +356,12 @@ def test_barrier_counts_tma_and_threads():
 def test_tma_copy_conversion_carries_barrier():
     func = _materialize(_smem_pipeline_kernel())
     producer = _role_body(func, 0)
-    (loop,) = collect_nodes(producer, tirx.For)
+    (loop,) = collect_nodes(producer, ir.For)
     (copy,) = collect_calls(producer, op="tl.tileop.tma_copy")
     full = _barrier(func, "buf_full")
-    tvm.ir.assert_structural_equal(copy.annotations["barrier"], tirx.BufferLoad(full, [loop.loop_var % 2]))
-    assert isinstance(copy.annotations["emit_arrive"], tirx.IntImm) and int(copy.annotations["emit_arrive"]) == 1
-    assert not _barrier_calls(func, "tirx.ptx_arrive_barrier", full)
+    tvm.ir.assert_structural_equal(copy.attrs["barrier"], ir.TensorLoad(full, [loop.var % 2]))
+    assert isinstance(copy.attrs["emit_arrive"], ir.IntImm) and int(copy.attrs["emit_arrive"]) == 1
+    assert not _barrier_calls(func, "tl.ptx_arrive_barrier", full)
 
 
 @tilelang.testing.requires_cuda
@@ -388,14 +414,14 @@ def test_guarded_tma_copy_keeps_unconditional_syncs():
     func = _materialize(kernel)
     full = _barrier(func, "buf_full", [32, 32])
     producer = _role_body(func, 0)
-    (loop,) = collect_nodes(producer, tirx.For)
+    (loop,) = collect_nodes(producer, ir.For)
     (copy,) = collect_calls(loop.body, op="tl.tileop.tma_copy")
-    assert "emit_arrive" not in copy.annotations
-    (guard,) = collect_nodes(loop.body, tirx.IfThenElse)
-    tvm.ir.assert_structural_equal(guard.condition, loop.loop_var < 3)
+    assert copy.attrs is None or "emit_arrive" not in copy.attrs
+    (guard,) = collect_nodes(loop.body, ir.If)
+    tvm.ir.assert_structural_equal(guard.condition, loop.var < 3)
     assert_call_count(guard.then_case, op="tl.tileop.tma_copy", count=1)
     (wait,) = collect_calls(loop.body, op="tl.mbarrier_wait_parity")
-    (arrive,) = _barrier_calls(loop.body, "tirx.ptx_arrive_barrier", full)
+    (arrive,) = _barrier_calls(loop.body, "tl.ptx_arrive_barrier", full)
     _assert_stmt_order(loop.body, _call_stmt(loop.body, wait), guard, _call_stmt(loop.body, arrive))
 
 
@@ -451,7 +477,7 @@ def test_cp_async_with_sync_work_keeps_both_arrives():
     full = _barrier(func, "buf_full", [64, 64])
     producer = _role_body(func, 0)
     assert len(_barrier_calls(producer, "tl.ptx_cp_async_barrier_noinc", full)) == 1
-    assert len(_barrier_calls(producer, "tirx.ptx_arrive_barrier", full)) == 1
+    assert len(_barrier_calls(producer, "tl.ptx_arrive_barrier", full)) == 1
 
 
 @tilelang.testing.requires_cuda
@@ -507,10 +533,10 @@ def test_prefer_instruction_cp_async_selects_cp_async_atom():
     func = _materialize(kernel)
     producer = _role_body(func, 0)
     (copy,) = collect_calls(producer, op="tl.tileop.copy")
-    assert int(copy.annotations["no_implicit_async_commit_wait"]) == 1
+    assert int(copy.attrs["no_implicit_async_commit_wait"]) == 1
     full = _barrier(func, "buf_full", [32, 32])
     assert len(_barrier_calls(producer, "tl.ptx_cp_async_barrier_noinc", full)) == 1
-    assert not _barrier_calls(func, "tirx.ptx_arrive_barrier", full)
+    assert not _barrier_calls(func, "tl.ptx_arrive_barrier", full)
 
 
 @tilelang.testing.requires_cuda
@@ -524,13 +550,13 @@ def test_consumer_wait_parity():
     func = _materialize(_smem_pipeline_kernel(depth=2))
     for first_thread, name in ((0, "buf_empty"), (128, "buf_full")):
         role = _role_body(func, first_thread)
-        (loop,) = collect_nodes(role, tirx.For)
+        (loop,) = collect_nodes(role, ir.For)
         barrier = _barrier(func, name)
         (wait,) = _barrier_calls(loop.body, "tl.mbarrier_wait_parity", barrier)
-        parity = tirx.bitwise_and(loop.loop_var // 2, 1)
+        parity = tirx.bitwise_and(loop.var // 2, 1)
         if first_thread == 0:
             parity = tirx.bitwise_xor(parity, 1)
-        tvm.ir.assert_structural_equal(wait.args, tvm.runtime.convert([tirx.BufferLoad(barrier, [loop.loop_var % 2]), parity]))
+        tvm.ir.assert_structural_equal(wait.args, tvm_ffi.convert([ir.TensorLoad(barrier, [loop.var % 2]), parity]))
 
 
 @tilelang.testing.requires_cuda
@@ -539,9 +565,9 @@ def test_uniform_stages_cancel():
     # loop is emitted unshifted (the documented loop-equivalence).
     func = _materialize(_smem_pipeline_kernel(consumer_wait_stage=1, consumer_release_stage=1))
     for first_thread in (0, 128):
-        (loop,) = collect_nodes(_role_body(func, first_thread), tirx.For)
-        assert loop.kind == tirx.ForKind.SERIAL and int(loop.min) == 0 and int(loop.extent) == 4
-        assert not collect_nodes(loop.body, tirx.IfThenElse)
+        (loop,) = collect_nodes(_role_body(func, first_thread), ir.For)
+        assert loop.kind == ir.ForKind.DEFAULT and int(loop.begin) == 0 and int(loop.end) == 4
+        assert not collect_nodes(loop.body, ir.If)
 
 
 def _stage_offset_kernel(extent):
@@ -611,17 +637,17 @@ def test_stage_offset_unrolls_prologue_epilogue():
     explicit epilogue step."""
     func = _materialize(_stage_offset_kernel(4))
     producer = _role_body(func, 0)
-    (loop,) = collect_nodes(producer, tirx.For)
-    assert loop.kind == tirx.ForKind.SERIAL and int(loop.min) == 1 and int(loop.extent) == 3
-    assert not collect_nodes(loop.body, tirx.IfThenElse)
-    _assert_versioned_access(loop.body, _buffer(func, "C_shared"), (loop.loop_var - 1) % 2)
-    prologue, epilogue = [stmt for stmt in producer.seq if isinstance(stmt, tirx.IfThenElse)]
+    (loop,) = collect_nodes(producer, ir.For)
+    assert loop.kind == ir.ForKind.DEFAULT and int(loop.begin) == 1 and int(loop.end) - int(loop.begin) == 3
+    assert not collect_nodes(loop.body, ir.If)
+    _assert_versioned_access(loop.body, _buffer(func, "C_shared"), (loop.var - 1) % 2)
+    prologue, epilogue = [stmt for stmt in producer.seq if isinstance(stmt, ir.If)]
     _assert_stmt_order(producer, prologue, loop, epilogue)
     for step, name, index, parity in ((prologue, "a_empty", 0, 1), (epilogue, "c_empty", 1, 0)):
-        assert isinstance(step.condition, tirx.IntImm) and int(step.condition) == 1
+        assert isinstance(step.condition, ir.IntImm) and int(step.condition) == 1
         barrier = _barrier(func, name)
         (wait,) = _barrier_calls(step.then_case, "tl.mbarrier_wait_parity", barrier)
-        tvm.ir.assert_structural_equal(wait.args, tvm.runtime.convert([tirx.BufferLoad(barrier, [index]), tirx.IntImm("int32", parity)]))
+        tvm.ir.assert_structural_equal(wait.args, tvm_ffi.convert([ir.TensorLoad(barrier, [index]), ir.IntImm("int32", parity)]))
 
 
 @tilelang.testing.requires_cuda
@@ -635,8 +661,8 @@ def test_short_static_loop_folds_to_prologue_epilogue():
     producer = _role_body(mod["main"], 0)
     for name in ("a_empty", "c_empty"):
         assert len(_barrier_calls(producer, "tl.mbarrier_wait_parity", _barrier(mod["main"], name))) == 1
-    assert not collect_nodes(producer, tirx.For)
-    assert not collect_nodes(producer, tirx.IfThenElse)
+    assert not collect_nodes(producer, ir.For)
+    assert not collect_nodes(producer, ir.If)
 
 
 @tilelang.testing.requires_cuda
@@ -797,11 +823,11 @@ def test_empty_defs_op_duplicated_across_roles():
     for first_thread in (0, 128):
         role = _role_body(func, first_thread)
         assert_call_count(role, op="tl.tileop.fill", count=1)
-        (store,) = [store for store in collect_nodes(role, tirx.BufferStore) if store.buffer.data.same_as(probe.data)]
-        (loop,) = [loop for loop in collect_nodes(role, tirx.For) if loop.kind == tirx.ForKind.PARALLEL]
-        assert int(loop.extent) == 64
-        tvm.ir.assert_structural_equal(store.indices, tvm.runtime.convert([loop.loop_var]))
-        tvm.ir.assert_structural_equal(store.value, tirx.BufferLoad(probe, store.indices) + tirx.FloatImm("float16", 1.0))
+        (store,) = [store for store in collect_nodes(role, ir.TensorStore) if store.dest.same_as(probe)]
+        (loop,) = [loop for loop in collect_nodes(role, ir.For) if loop.kind == ir.ForKind.PARALLEL]
+        assert int(loop.end) - int(loop.begin) == 64
+        tvm.ir.assert_structural_equal(store.indices, tvm_ffi.convert([loop.var]))
+        tvm.ir.assert_structural_equal(store.value, ir.TensorLoad(probe, store.indices) + ir.FloatImm("float16", 1.0))
 
 
 @tilelang.testing.requires_cuda
@@ -863,17 +889,17 @@ def test_raw_ptx_cp_async_is_opaque():
     func = _materialize(kernel)
     producer = _role_body(func, 0)
     assert_call_count(func, op="tl.ptx_cp_async_barrier_noinc", count=0)
-    assert_call_count(producer, op="tirx.ptx_commit_group", count=1)
-    (wait,) = collect_calls(producer, op="tirx.ptx_wait_group")
+    assert_call_count(producer, op="tl.ptx_commit_group", count=1)
+    (wait,) = collect_calls(producer, op="tl.ptx_wait_group")
     assert len(wait.args) == 1 and int(wait.args[0]) == 0
     full = _barrier(func, "buf_full", [32, 32])
     _barrier(func, "buf_empty", [128, 128])
-    assert len(_barrier_calls(producer, "tirx.ptx_arrive_barrier", full)) == 1
+    assert len(_barrier_calls(producer, "tl.ptx_arrive_barrier", full)) == 1
     shared = _buffer(func, "B_shared")
     for first_thread in (0, 128):
-        (loop,) = collect_nodes(_role_body(func, first_thread), tirx.For)
-        for load in _assert_versioned_access(loop.body, shared, loop.loop_var % 2):
-            tvm.ir.assert_structural_equal(load.indices, tvm.runtime.convert([loop.loop_var % 2, tirx.IntImm("int32", 0)]))
+        (loop,) = collect_nodes(_role_body(func, first_thread), ir.For)
+        for load in _assert_versioned_access(loop.body, shared, loop.var % 2):
+            tvm.ir.assert_structural_equal(load.indices, tvm_ffi.convert([loop.var % 2, ir.IntImm("int32", 0)]))
 
 
 def _guarded_scope_kernel(guard_on_pipeline_buffer=False):
@@ -942,9 +968,9 @@ def test_guarded_scope_loop():
     flag = _buffer(func, "flag")
     for first_thread in (0, 128):
         role = _role_body(func, first_thread)
-        (guard,) = collect_nodes(role, tirx.IfThenElse)
-        tvm.ir.assert_structural_equal(guard.condition, tirx.BufferLoad(flag, [0]) > 0)
-        assert len(collect_nodes(guard.then_case, tirx.For)) == 1
+        (guard,) = collect_nodes(role, ir.If)
+        tvm.ir.assert_structural_equal(guard.condition, ir.TensorLoad(flag, [0]) > 0)
+        assert len(collect_nodes(guard.then_case, ir.For)) == 1
 
 
 @tilelang.testing.requires_cuda
@@ -1051,8 +1077,8 @@ def test_while_scope_counter_phases():
     current = _buffer(func, "sched_current_iter")
     for first_thread in (0, 128):
         role = _role_body(func, first_thread)
-        (loop,) = collect_nodes(role, tirx.While)
-        tvm.ir.assert_structural_equal(loop.condition, tirx.BufferLoad(linear, [0]) < 4)
+        (loop,) = collect_nodes(role, ir.While)
+        tvm.ir.assert_structural_equal(loop.condition, ir.TensorLoad(linear, [0]) < 4)
         _assert_counter_updates(role, current, 1)
         _assert_phase_counter(func, role)
 
@@ -1065,16 +1091,16 @@ def test_while_scope_stage_offset_prologue_epilogue():
     trip count) instead of per-iteration boundary guards."""
     func = _materialize(_while_scope_kernel(shifted=True))
     consumer = _role_body(func, 128)
-    (loop,) = collect_nodes(consumer, tirx.While)
-    prologue, drain = [stmt for stmt in consumer.seq if isinstance(stmt, tirx.IfThenElse)]
+    (loop,) = collect_nodes(consumer, ir.While)
+    prologue, drain = [stmt for stmt in consumer.seq if isinstance(stmt, ir.If)]
     _assert_stmt_order(consumer, prologue, loop, drain)
     tvm.ir.assert_structural_equal(prologue.condition, loop.condition)
     trips = _buffer(consumer, "loop_wave_trips")
     initializer = _assert_counter_updates(consumer, trips, 2)
     _assert_stmt_order(consumer, initializer, prologue, loop, drain)
-    tvm.ir.assert_structural_equal(drain.condition, tirx.LE(tirx.IntImm("int32", 1), tirx.BufferLoad(trips, [0])))
+    tvm.ir.assert_structural_equal(drain.condition, tirx.LE(ir.IntImm("int32", 1), ir.TensorLoad(trips, [0])))
     for part in (prologue.then_case, loop.body):
-        assert len([store for store in collect_nodes(part, tirx.BufferStore) if store.buffer.data.same_as(trips.data)]) == 1
+        assert len([store for store in collect_nodes(part, ir.TensorStore) if store.dest.same_as(trips)]) == 1
 
 
 @tilelang.testing.requires_cuda
@@ -1182,11 +1208,11 @@ def test_distinct_guards_stay_distinct():
 
     func = _materialize(kernel)
     consumer = _role_body(func, 128)
-    (loop,) = collect_nodes(consumer, tirx.For)
-    guards = collect_nodes(loop.body, tirx.IfThenElse)
+    (loop,) = collect_nodes(consumer, ir.For)
+    guards = collect_nodes(loop.body, ir.If)
     assert len(guards) == 2
     for guard, bound in zip(guards, (1, 2)):
-        tvm.ir.assert_structural_equal(guard.condition, loop.loop_var < bound)
+        tvm.ir.assert_structural_equal(guard.condition, loop.var < bound)
         assert_call_count(guard.then_case, op="tl.tileop.copy", count=1)
     _assert_stmt_order(loop.body, *guards)
 
@@ -1238,14 +1264,14 @@ def test_ws_op_wrapper_groups_statements():
 
     func = _materialize(kernel)
     consumer = _role_body(func, 128)
-    (loop,) = collect_nodes(consumer, tirx.For)
+    (loop,) = collect_nodes(consumer, ir.For)
     read, write = collect_calls(loop.body, op="tl.tileop.copy")
     read_src, read_dst = _copy_region_loads(read)
     write_src, write_dst = _copy_region_loads(write)
     shared, frag, output = (_buffer(func, name) for name in ("A_shared", "A_frag", "B"))
-    assert read_src.buffer.data.same_as(shared.data) and read_dst.buffer.data.same_as(frag.data)
-    assert write_src.buffer.data.same_as(frag.data) and write_dst.buffer.data.same_as(output.data)
-    tvm.ir.assert_structural_equal(read_src.indices[0], loop.loop_var % 2)
+    assert read_src.source.same_as(shared) and read_dst.source.same_as(frag)
+    assert write_src.source.same_as(frag) and write_dst.source.same_as(output)
+    tvm.ir.assert_structural_equal(read_src.indices[0], loop.var % 2)
     _assert_stmt_order(loop.body, _call_stmt(loop.body, read), _call_stmt(loop.body, write))
 
 
@@ -1322,11 +1348,11 @@ def test_var_use_requires_defining_op_in_role():
     _assert_no_undefined_vars(func)
     for first_thread in (0, 128):
         role = _role_body(func, first_thread)
-        (loop,) = collect_nodes(role, tirx.For)
-        (bind,) = collect_nodes(loop.body, tirx.Bind)
-        assert isinstance(bind.value, tirx.BufferLoad) and bind.value.buffer.data.same_as(_buffer(func, "A").data)
+        (loop,) = collect_nodes(role, ir.For)
+        (bind,) = collect_nodes(loop.body, ir.Bind)
+        assert isinstance(bind.value, ir.TensorLoad) and bind.value.source.same_as(_buffer(func, "A"))
         if first_thread == 128:
-            (guard,) = collect_nodes(loop.body, tirx.IfThenElse)
+            (guard,) = collect_nodes(loop.body, ir.If)
             assert isinstance(guard.condition, tirx.GT) and guard.condition.a.same_as(bind.var)
             _assert_stmt_order(loop.body, bind, guard)
 
@@ -1392,29 +1418,29 @@ def test_bind_under_stage_shift_freshens_per_slice():
                 T.copy(C_shared, C_frag, annotations={T.WSID: "read_c"})
 
     func = _materialize(kernel)
-    assert tirx.analysis.verify_ssa(func)
+    assert tirx.analysis.check_well_formed(func, assert_mode=False)
     _assert_no_undefined_vars(func)
     producer = _role_body(func, 0)
-    binds = collect_nodes(producer, tirx.Bind)
+    binds = collect_nodes(producer, ir.Bind)
     assert len(binds) == 2 and not binds[0].var.same_as(binds[1].var)
     for bind in binds:
-        assert isinstance(bind.value, tirx.BufferLoad) and bind.value.buffer.data.same_as(_buffer(func, "A").data)
-    guards = [guard for guard in collect_nodes(producer, tirx.IfThenElse) if isinstance(guard.condition, tirx.GT)]
+        assert isinstance(bind.value, ir.TensorLoad) and bind.value.source.same_as(_buffer(func, "A"))
+    guards = [guard for guard in collect_nodes(producer, ir.If) if isinstance(guard.condition, tirx.GT)]
     assert len(guards) == 2
     for bind, guard in zip(binds, guards):
         assert guard.condition.a.same_as(bind.var)
-    # The prologue Bind is emitted under a constant-true step guard. Its
-    # enclosing step executes before the source guard using that Bind.
+    # The prologue Bind and its consumer source guard are emitted inside the
+    # constant-true prologue step so the Bind remains in lexical scope.
     (prologue,) = [
         stmt
         for stmt in producer.seq
-        if isinstance(stmt, tirx.IfThenElse)
-        and isinstance(stmt.condition, tirx.IntImm)
+        if isinstance(stmt, ir.If)
+        and isinstance(stmt.condition, ir.IntImm)
         and int(stmt.condition) == 1
-        and any(bind.same_as(binds[0]) for bind in collect_nodes(stmt.then_case, tirx.Bind))
+        and any(bind.same_as(binds[0]) for bind in collect_nodes(stmt.then_case, ir.Bind))
     ]
-    _assert_stmt_order(producer, prologue, guards[0])
-    (loop,) = collect_nodes(producer, tirx.For)
+    _assert_stmt_order(prologue.then_case, binds[0], guards[0])
+    (loop,) = collect_nodes(producer, ir.For)
     _assert_stmt_order(loop.body, binds[1], guards[1])
 
 
@@ -1537,9 +1563,21 @@ def test_versions_reshape_and_view_aliases_by_storage():
         _barrier(func, "shared_pipe_full")
         shared = _buffer(func, "shared")
         assert [int(dim) for dim in shared.shape] == [2, 64]
-        for first_thread in (0, 128):
-            (loop,) = collect_nodes(_role_body(func, first_thread), tirx.For)
-            _assert_versioned_access(loop.body, shared, loop.loop_var % 2)
+        (alias,) = [
+            bind.var
+            for bind in collect_nodes(func, ir.Bind)
+            if isinstance(bind.value, ir.Call)
+            and bind.value.op.same_as(ir.Op.get("tirx.decl_tensor"))
+            and bind.value.args
+            and isinstance(bind.value.args[0], ir.Call)
+            and bind.value.args[0].op.same_as(ir.Op.get("tirx.tensor_data_ptr"))
+            and bind.value.args[0].args
+            and bind.value.args[0].args[0].same_as(shared)
+        ]
+        assert [int(dim) for dim in alias.shape] == [2, 8, 8]
+        for first_thread, buf in ((0, alias), (128, shared)):
+            (loop,) = collect_nodes(_role_body(func, first_thread), ir.For)
+            _assert_versioned_access(loop.body, buf, loop.var % 2)
 
 
 @tilelang.testing.requires_cuda
@@ -1651,11 +1689,22 @@ def test_kernel_metadata_attrs_preserved():
     T.annotate_min_blocks_per_sm) wrap the statements that follow them:
     the pass schedules through them and re-wraps the rebuilt body."""
     func = _materialize(_smem_pipeline_kernel(kernel_edit="metadata_attrs"))
-    (swizzle,) = [attr for attr in collect_nodes(func, tirx.AttrStmt) if attr.attr_key == "threadblock_swizzle_pattern"]
-    (min_blocks,) = [attr for attr in collect_nodes(func, tirx.AttrStmt) if attr.attr_key == "tl.min_blocks_per_sm"]
-    (custom,) = [attr for attr in collect_nodes(func, tirx.AttrStmt) if attr.attr_key == "kCustomWarpSpecialization"]
-    assert swizzle.body.same_as(min_blocks) and min_blocks.body.same_as(custom)
-    assert int(min_blocks.value) == 2
+    (root,) = [
+        reg
+        for reg in collect_nodes(func, ir.RegionStmt)
+        if reg.op.name == "tl.kernel_root"
+    ]
+    assert root.attrs is not None
+    assert "threadblock_swizzle_pattern" in root.attrs
+    assert int(root.attrs["tl.min_blocks_per_sm"]) == 2
+    (custom,) = [
+        reg
+        for reg in collect_nodes(root.body, ir.RegionStmt)
+        if reg.op.name == "tl.warp_specialize"
+        and reg.attrs is not None
+        and "kCustomWarpSpecialization" in reg.attrs
+    ]
+    assert int(custom.attrs["kCustomWarpSpecialization"]) == 1
     assert_call_count(func, op="tl.tileop.tma_copy", count=1)
 
 
@@ -1711,9 +1760,9 @@ def test_nonzero_loop_base_phase():
     func = _materialize(kernel)
     shared = _buffer(func, "A_shared")
     for first_thread in (0, 128):
-        (loop,) = collect_nodes(_role_body(func, first_thread), tirx.For)
-        assert int(loop.min) == 3 and int(loop.extent) == 4
-        version = (loop.loop_var - 3) % 2
+        (loop,) = collect_nodes(_role_body(func, first_thread), ir.For)
+        assert int(loop.begin) == 3 and int(loop.end) - int(loop.begin) == 4
+        version = (loop.var - 3) % 2
         _assert_versioned_access(loop.body, shared, version)
         for wait in collect_calls(loop.body, op="tl.mbarrier_wait_parity"):
             tvm.ir.assert_structural_equal(wait.args[0].indices[0], version)
@@ -1996,13 +2045,13 @@ def test_sequential_scope_loop_kinds():
     loop whose num_stages this pass consumes; a T.unroll scope keeps its
     unroll kind); T.Parallel loops cannot."""
     # A plain T.serial scope materializes like a T.Pipelined one.
-    for ctor, kind in ((T.serial, tirx.ForKind.SERIAL), (T.unroll, tirx.ForKind.UNROLLED)):
+    for ctor, kind in ((T.serial, ir.ForKind.DEFAULT), (T.unroll, ir.ForKind.UNROLLED)):
         func = _materialize(_scope_kind_kernel(ctor))
         for first_thread in (0, 128):
             role = _role_body(func, first_thread)
-            (loop,) = collect_nodes(role, tirx.For)
-            assert loop.kind == kind and int(loop.extent) == 4
-            assert "num_stages" not in loop.annotations
+            (loop,) = collect_nodes(role, ir.For)
+            assert loop.kind == kind and int(loop.end) - int(loop.begin) == 4
+            assert loop.annotations is None or "num_stages" not in loop.annotations
             assert_call_count(loop.body, op="tl.mbarrier_wait_parity", count=1)
     with pytest.raises(Exception, match="must be a sequential loop"):
         _materialize(_scope_kind_kernel(T.Parallel))
@@ -2058,13 +2107,13 @@ def test_op_node_loop():
 
     func = _materialize(kernel)
     consumer = _role_body(func, 128)
-    (outer,) = [loop for loop in collect_nodes(consumer, tirx.For) if loop.kind == tirx.ForKind.SERIAL]
-    (inner,) = [loop for loop in collect_nodes(outer.body, tirx.For) if loop.kind == tirx.ForKind.UNROLLED]
-    assert int(inner.extent) == 2
+    (outer,) = [loop for loop in collect_nodes(consumer, ir.For) if loop.kind == ir.ForKind.DEFAULT]
+    (inner,) = [loop for loop in collect_nodes(outer.body, ir.For) if loop.kind == ir.ForKind.UNROLLED]
+    assert int(inner.end) - int(inner.begin) == 2
     shared = _buffer(func, "A_shared")
-    for load in _assert_versioned_access(inner.body, shared, outer.loop_var % 2):
+    for load in _assert_versioned_access(inner.body, shared, outer.var % 2):
         tvm.ir.assert_structural_equal(
-            load.indices, tvm.runtime.convert([outer.loop_var % 2, tirx.IntImm("int32", 0), inner.loop_var * 32])
+            load.indices, tvm_ffi.convert([outer.var % 2, ir.IntImm("int32", 0), inner.var * 32])
         )
 
 
@@ -2094,7 +2143,7 @@ def test_unscheduled_kernel_untouched():
     mod = tvm.tirx.transform.BindTarget(_TARGET)(mod)
     mod = tilelang.transform.MaterializeKernelLaunch()(mod)
     out = tilelang.cuda.transform.MaterializeWSSchedule()(mod)["main"]
-    assert tvm.ir.structural_equal(out, mod["main"])
+    assert tvm_ffi.structural_equal(out, mod["main"])
 
 
 @tilelang.testing.requires_cuda
@@ -2205,18 +2254,17 @@ def test_tcgen05_async_arrive_count(blockscaled):
     # Scheduling converts each GEMM to its explicit asynchronous CUDA op.
     explicit_op = "tcgen05_gemm_blockscaled" if blockscaled else "tcgen05_gemm"
     assert call.op.name == "tl.tileop." + explicit_op
-    gemm = call.op.get_attr("TLOpBuilder")(call.args, call.annotations)
+    gemm = call.op.get_attr("TLOpBuilder")(call.args, call.attrs.dict if call.attrs is not None else {})
     assert gemm.isTcgen05
     assert gemm.mbar is None
     if blockscaled:
-        assert gemm.sfaRegion.buffer.name == "SFA"
-        assert gemm.sfbRegion.buffer.name == "SFB"
+        assert gemm.sfaRegion.source.name == "SFA"
+        assert gemm.sfbRegion.source.name == "SFB"
 
     # The scheduled op must lower without a per-op barrier or an implicit
     # wait/arrival: the schedule's synchronization points publish completion.
-    with _TARGET:
-        layouts = gemm.infer_layout(_TARGET, 32)
-        lowered = gemm.lower(layouts, _TARGET, tvm.ir.Range(32, 64), tvm.tirx.Var("tx", "int32"), tvm.tirx.const(0, "int32"))
+    layouts = gemm.infer_layout(_TARGET, 32)
+    lowered = gemm.lower(layouts, _TARGET, ir.Range(32, 64), tirx.Var("tx", "int32"), tirx.const(0, "int32"))
     assert_call_count(lowered, op="tl.mbarrier_wait_parity", count=0)
     assert_call_count(lowered, op="tl.tcgen05_mma_arrive", count=0)
     mma_op = "ptx_tcgen05_mma_blockscaled_ss" if blockscaled else "ptx_tcgen05_mma_ss"
@@ -2234,15 +2282,15 @@ def test_tcgen05_async_arrive_count(blockscaled):
             call.args[0]
             for call in arrives
             if len(call.args) == 1
-            and isinstance(call.args[0], tirx.Call)
-            and call.args[0].op.same_as(tvm.ir.Op.get("tirx.tvm_access_ptr"))
+            and isinstance(call.args[0], ir.Call)
+            and call.args[0].op.same_as(ir.Op.get("tl.tvm_access_ptr"))
             and len(call.args[0].args) == 5
-            and call.args[0].args[1].same_as(barrier.data)
+            and tvm_ffi.structural_equal(call.args[0].args[1], barrier.data)
         ]
         assert len(pointers) == 1
         pointer = pointers[0]
         assert int(pointer.args[4]) == 3
-        analyzer = tvm.arith.Analyzer()
+        analyzer = sym.Analyzer()
         assert analyzer.can_prove(pointer.args[2] >= 0)
         assert analyzer.can_prove(pointer.args[2] < barrier.shape[0])
         assert analyzer.can_prove(pointer.args[3] >= 1)
@@ -2765,21 +2813,21 @@ def test_scope_loop_nonunit_step_rejected():
     directly to pin the IR-level rejection."""
     func = _smem_pipeline_kernel()
 
-    def add_step(stmt):
-        if isinstance(stmt, tvm.tirx.For) and T.WSID in stmt.annotations:
-            return tvm.tirx.For(
-                stmt.loop_var,
-                stmt.min,
-                stmt.extent,
+    def add_step(stmt, mutator):
+        if T.WSID in (stmt.annotations or {}):
+            return ir.For(
+                stmt.var,
+                stmt.begin,
+                stmt.end,
+                ir.IntImm("int32", 2),
                 stmt.kind,
                 stmt.body,
-                stmt.thread_binding,
                 stmt.annotations,
-                step=tvm.tirx.IntImm("int32", 2),
+                stmt.loc,
             )
-        return None
+        return mutator.default_mutate(stmt)
 
-    stepped = func.with_body(tvm.tirx.stmt_functor.ir_transform(func.body, None, add_step, ["tirx.For"]))
+    stepped = func.with_body(tvm_ffi.structural_mutate(func.body, (ir.For, add_step)))
     with pytest.raises(Exception, match="non-unit loop step"):
         _materialize(stepped)
 
@@ -2951,13 +2999,13 @@ def test_source_guard_follows_shifted_iteration():
 
     func = _materialize(kernel)
     producer = _role_body(func, 0)
-    (loop,) = collect_nodes(producer, tirx.For)
-    assert int(loop.min) == 1 and int(loop.extent) == 3
-    (guard,) = collect_nodes(loop.body, tirx.IfThenElse)
-    tvm.ir.assert_structural_equal(guard.condition, loop.loop_var - 1 < 3)
+    (loop,) = collect_nodes(producer, ir.For)
+    assert int(loop.begin) == 1 and int(loop.end) - int(loop.begin) == 3
+    (guard,) = collect_nodes(loop.body, ir.If)
+    tvm.ir.assert_structural_equal(guard.condition, loop.var - 1 < 3)
     (copy,) = collect_calls(guard.then_case, op="tl.tileop.tma_copy")
     _, dest = _copy_region_loads(copy)
-    assert dest.buffer.data.same_as(_buffer(func, "C_shared").data)
+    assert dest.source.same_as(_buffer(func, "C_shared"))
 
 
 @tilelang.testing.requires_cuda
@@ -3067,11 +3115,11 @@ def test_two_scheduled_kernels_in_one_function():
 
     func = _materialize(kernel)
     launches = [
-        attr
-        for attr in collect_nodes(func, tirx.AttrStmt)
-        if attr.attr_key == "thread_extent" and isinstance(attr.node, tirx.IterVar) and attr.node.thread_tag == "threadIdx.x"
+        reg
+        for reg in collect_nodes(func, ir.RegionStmt)
+        if reg.op.name == "tirx.launch_thread" and reg.args and str(reg.args[0].value) == "threadIdx.x"
     ]
-    assert sorted(int(launch.value) for launch in launches) == [128, 256]
+    assert sorted(int(launch.args[1]) for launch in launches) == [128, 256]
     for launch in launches:
         assert _nreg_args(launch.body).count((224, 1)) == 1
 

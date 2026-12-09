@@ -6,23 +6,32 @@
 #ifndef TVM_TL_BACKEND_COMMON_OP_ATOMIC_REDUCE_H_
 #define TVM_TL_BACKEND_COMMON_OP_ATOMIC_REDUCE_H_
 
-#include "backend/common/op/atomic_simt.h"
-#include "op/atomic_reduce.h"
-#include "support/check.h"
-#include <tvm/ffi/extra/structural_equal.h>
-#include <tvm/ir/cast.h>
-
-#include "layout/layout.h"
-#include "op/builtin.h"
-#include "op/utils.h"
-#include "transform/common/loop_fusion_utils.h"
-#include "transform/loop_partition.h"
-
 #include <optional>
 #include <vector>
 
+#include <tvm/ffi/extra/structural_equal.h>
+#include <tvm/ir/prim/op.h>
+
+#include "backend/common/op/atomic_simt.h"
+#include "layout/layout.h"
+#include "op/atomic_reduce.h"
+#include "op/builtin.h"
+#include "op/parallel.h"
+#include "op/utils.h"
+#include "support/check.h"
+
 namespace tvm {
 namespace tl {
+
+// Forward declaration for transform/ helper (declared without default
+// arguments to remain compatible with src/transform/loop_partition.h).
+Stmt LowerParallelLoop(For loop, const Fragment &loop_layout,
+                       PrimExpr thread_index, const AnalyzerContext *analyzer,
+                       const LayoutMap &layout_map,
+                       ffi::Optional<PrimExpr> predicate, bool parallel_loop,
+                       bool require_padding_guard,
+                       ffi::Optional<Target> target);
+
 namespace backend {
 
 using namespace tirx;
@@ -30,47 +39,47 @@ using namespace ffi;
 
 namespace atomic_reduce {
 
-inline For MakeSIMTLoop(const AtomicOpBaseNode &op, arith::Analyzer *analyzer) {
-  Optional<BufferRegion> src_region;
-  if (!op.src_value.defined()) {
-    src_region = BufferRegion(op.src, op.src_range);
+inline For MakeSIMTLoop(const AtomicOpBaseNode &op, AnalyzerContext *analyzer) {
+  Optional<TensorRegion> src_region;
+  if (!op.src_value.has_value()) {
+    ICHECK(op.src.has_value());
+    src_region =
+        TensorRegion(op.src.value(), op.src_range, TensorRegionType());
   }
   backend::AtomicSIMTIndexMap index_map = backend::MakeAtomicSIMTIndexMap(
-      op.GetElemOp(), BufferRegion(op.dst, op.dst_range), src_region, analyzer);
-  const Array<IterVar> &loop_vars = index_map.loop_vars;
-  for (const auto &iv : loop_vars) {
-    analyzer->Bind(iv->var, iv->dom);
+      op.GetElemOp(), TensorRegion(op.dst, op.dst_range, TensorRegionType()),
+      src_region, analyzer);
+  const LoopVarRanges &loop_vars = index_map.loop_vars;
+  for (const auto &[var, dom] : loop_vars) {
+    analyzer->Bind(var, dom);
   }
 
   const Array<PrimExpr> &dst_indices = index_map.dst_indices;
-  Array<PrimExpr> new_args;
-  PrimExpr src_value_arg = op.src_value;
-  if (!op.src_value.defined()) {
-    src_value_arg = BufferLoad(op.src, index_map.src_indices);
+  PrimExpr src_value_arg =
+      op.src_value.has_value()
+          ? op.src_value.value()
+          : PrimExpr(TensorLoad(op.src.value(), index_map.src_indices));
+
+  if (src_value_arg.ty() != op.dst.dtype()) {
+    src_value_arg = prim::cast(src_value_arg, op.dst.dtype());
   }
 
-  if (src_value_arg->dtype != op.dst->dtype) {
-    src_value_arg = Cast(op.dst->dtype, src_value_arg);
-  }
+  PrimType idx_dtype =
+      dst_indices.empty() ? PrimType::Int(32) : dst_indices[0].ty();
+  Expr dst_ptr = Call(op.dst.ty()->DataPtrType(), tl::access_ptr(),
+                      {TensorLoad(op.dst, dst_indices), MakeConst(idx_dtype, 1),
+                       IntImm::Int32(3)});
 
-  DataType idx_dtype =
-      dst_indices.empty() ? DataType::Int(32) : dst_indices[0].dtype();
-  PrimExpr dst_ptr =
-      Call(DataType::Handle(), tl::access_ptr(),
-           {BufferLoad(op.dst, dst_indices), make_const(idx_dtype, 1),
-            make_const(DataType::Int(32), 3)});
+  Array<Expr> new_args = {dst_ptr, src_value_arg,
+                          IntImm::Int32(op.GetMemoryOrder())};
 
-  new_args.push_back(dst_ptr);
-  new_args.push_back(src_value_arg);
-  new_args.push_back(op.GetMemoryOrder());
+  Call atomic_call = MakePrimCall(op.dst.dtype(), op.GetElemOp(), new_args,
+                                  op.annotations);
 
-  Call atomic_call =
-      tvm::tirx::Call(op.dst->dtype, op.GetElemOp(), new_args, op.annotations);
+  Stmt body = Evaluate(atomic_call);
 
-  Stmt body = tvm::tirx::Evaluate(atomic_call);
-
-  for (int i = loop_vars.size() - 1; i >= 0; i--) {
-    Map<String, ObjectRef> loop_annotations;
+  for (int i = static_cast<int>(loop_vars.size()) - 1; i >= 0; i--) {
+    Map<String, Any> loop_annotations;
     if (i == 0) {
       if (op.annotations.count(attr::kCoalescedWidth)) {
         loop_annotations.Set(attr::kCoalescedWidth,
@@ -78,25 +87,29 @@ inline For MakeSIMTLoop(const AtomicOpBaseNode &op, arith::Analyzer *analyzer) {
       }
     }
 
-    body = For(loop_vars[i]->var, 0, loop_vars[i]->dom->extent,
-               ForKind::kParallel, body, std::nullopt, loop_annotations);
+    const PrimVar &var = loop_vars[i].first;
+    const Range &dom = loop_vars[i].second;
+    body = For(var, MakeZero(var.ty()), dom->extent, MakeOne(var.ty()),
+               ForKind::kParallel, SeqStmt({body}), loop_annotations);
   }
-  return Downcast<For>(body);
+  return body.as_or_throw<For>();
 }
 
 inline LayoutMap InferSIMTLayout(const AtomicOpBaseNode &op,
                                  const LayoutInferArgs &layout_args,
                                  InferLevel) {
-  if (IsFragmentBuffer(op.src) && IsFragmentBuffer(op.dst)) {
-    if (layout_args.layout_map.count(op.src) &&
+  if (op.src.has_value() && IsFragmentBuffer(op.src.value()) &&
+      IsFragmentBuffer(op.dst)) {
+    const tirx::TensorVar &src_buf = op.src.value();
+    if (layout_args.layout_map.count(src_buf) &&
         layout_args.layout_map.count(op.dst)) {
-      Layout src_layout = layout_args.layout_map.at(op.src);
+      Layout src_layout = layout_args.layout_map.at(src_buf);
       Layout dst_layout = layout_args.layout_map.at(op.dst);
       ICHECK(StructuralEqual()(src_layout, dst_layout))
           << "Atomic reduce requires src and dst to have the same layout, but "
              "got "
           << "src layout: " << src_layout << ", dst layout: " << dst_layout
-          << " for src buffer: " << op.src->name
+          << " for src buffer: " << src_buf->name
           << ", dst buffer: " << op.dst->name;
     }
   }
@@ -113,9 +126,9 @@ struct AtomicReduce {
   }
 
   static Stmt Lower(const AtomicOpBaseNode &op, const LowerArgs &lower_args,
-                    arith::Analyzer *analyzer) {
-    auto simt_loop = atomic_reduce::MakeSIMTLoop(op, analyzer);
-    auto fused_loop = Downcast<For>(ParallelLoopFuser::Fuse(simt_loop));
+                    AnalyzerContext *analyzer) {
+    For simt_loop = atomic_reduce::MakeSIMTLoop(op, analyzer);
+    For fused_loop = FuseParallelLoops(simt_loop).as_or_throw<For>();
     auto par_op = ParallelOp(fused_loop);
     std::vector<InferLevel> levels = {InferLevel::kCommon, InferLevel::kStrict,
                                       InferLevel::kFree};
@@ -132,7 +145,8 @@ struct AtomicReduce {
     return LowerParallelLoop(
         fused_loop, loop_layout, lower_args.thread_index, analyzer,
         lower_args.layout_map, par_op->GetPredicate(lower_args.thread_index),
-        /*parallel_loop=*/true, par_op->LoopLayoutRequiresPaddingGuard());
+        /*parallel_loop=*/true, par_op->LoopLayoutRequiresPaddingGuard(),
+        lower_args.target);
   }
 };
 

@@ -47,7 +47,7 @@ def _make_vectorized_program(dtype=T.float32):
 
 def _lower_cuda_source(program, arch: str) -> str:
     target = {"kind": "cuda", "arch": arch}
-    with tvm.transform.PassContext(), tvm.target.Target(target):
+    with tvm.transform.PassContext():
         artifact = tilelang.lower(program, target=target)
     assert artifact.kernel_source is not None
     return artifact.kernel_source
@@ -56,8 +56,7 @@ def _lower_cuda_source(program, arch: str) -> str:
 def _lower_cutedsl_source(program) -> str:
     target = normalize_cutedsl_target({"kind": "cutedsl", "arch": "sm_90"})
     assert target is not None
-    with target:
-        artifact = lower(program.with_attr("global_symbol", "main"), target=target)
+    artifact = lower(program.with_attr("global_symbol", "main"), target=target)
     assert artifact.kernel_source is not None
     return artifact.kernel_source
 

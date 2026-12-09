@@ -4,20 +4,19 @@
  */
 
 #include "gemm.h"
-#include "support/check.h"
-#include <tvm/ir/cast.h>
+
+#include <vector>
+
+#include <tvm/ffi/reflection/registry.h>
+#include <tvm/ir/prim/op.h>
 #include <tvm/runtime/logging.h>
+#include <tvm/tirx/function.h>
 #include <tvm/tirx/stmt.h>
 
 #include "builtin.h"
-#include <tvm/tirx/builtin.h>
-#include <tvm/tirx/function.h>
-#include <tvm/tirx/op.h>
-#include <tvm/tirx/op_attr_types.h>
-
+#include "support/check.h"
+#include "support/tirx_compat.h"
 #include "utils.h"
-
-#include <vector>
 
 namespace tvm {
 namespace tl {
@@ -30,6 +29,23 @@ namespace {
 std::vector<GemmImpl> &GemmImplRegistry() {
   static std::vector<GemmImpl> registry;
   return registry;
+}
+
+TileOperator ApplyGemmBlockAnnotations(TileOperator op,
+                                       BlockAnnotations block_annotations) {
+  auto tags_opt = block_annotations.Get(kDtypeTagsAttr);
+  if (!tags_opt.has_value()) {
+    return op;
+  }
+  auto tags_map = tags_opt.value().try_cast<Map<Var, String>>();
+  if (!tags_map.has_value() || tags_map.value().empty()) {
+    return op;
+  }
+  TileOperator cloned = op->Clone();
+  auto *node = const_cast<GemmNode *>(cloned.as<GemmNode>());
+  ICHECK(node != nullptr);
+  node->dtype_tags_ = tags_map.value();
+  return cloned;
 }
 
 } // namespace
@@ -62,26 +78,8 @@ void RegisterGemmImpl(GemmImpl impl) {
   GemmImplRegistry().push_back(impl);
 }
 
-/**
- * @brief Construct a Gemm operator from serialized TL arguments.
- *
- * Deserializes operator parameters from `args` and resolves buffer references,
- * populating an internal GemmNode with buffers, transpose flags, M/N/K,
- * warp policy, clear_accum, an optional mbarrier operand and the C tile
- * coordinates.
- *
- * @param args Positional serialized arguments produced by the TL frontend:
- *   expected layout is:
- *     [Aptr, Bptr, Cptr, trans_A (Bool), trans_B (Bool),
- *      M (Int), N (Int), K (Int), policy (Int), clear_accum (Bool),
- *      (optional) mbar (BufferLoad or const-0 placeholder),
- *      cCoord_y (PrimExpr), cCoord_x (PrimExpr)]
- *   Block-scaled GEMM appends [SFA, SFB regions, k_start (PrimExpr)] and is
- *   built through tl.tileop.gemm_blockscaled (GemmBlockScaled) instead.
- *   Backend lowering knobs (k_pack, wg_wait) ride in the annotations map.
- */
-void GemmNode::InitFromDenseArgs(GemmNode *node, const Array<PrimExpr> &args,
-                                 const Map<String, ObjectRef> &annotations) {
+void GemmNode::InitFromDenseArgs(GemmNode *node, const Array<Expr> &args,
+                                 const OpAnnotations &annotations) {
   auto a_access = NormalizeToAccessRegion(args[0], kAccessRead);
   auto b_access = NormalizeToAccessRegion(args[1], kAccessRead);
   auto c_access = NormalizeToAccessRegion(args[2], kAccessReadWrite);
@@ -91,50 +89,73 @@ void GemmNode::InitFromDenseArgs(GemmNode *node, const Array<PrimExpr> &args,
   node->cRegion_ = c_access.region;
   node->SetAccessRegions({a_access, b_access, c_access});
 
-  node->a_ = node->aRegion_->buffer;
-  node->b_ = node->bRegion_->buffer;
-  node->c_ = node->cRegion_->buffer;
-  node->transA_ = args[3].as<Bool>().value();
-  node->transB_ = args[4].as<Bool>().value();
-  node->m_ = args[5].as<IntImm>().value()->value;
-  node->n_ = args[6].as<IntImm>().value()->value;
-  node->k_ = args[7].as<IntImm>().value()->value;
-  node->policy_ = GemmWarpPolicy(args[8].as<IntImm>().value()->value);
-  node->clearAccum_ = args[9].as<PrimExpr>().value();
+  node->a_ = node->aRegion_->source.as_or_throw<tirx::TensorVar>();
+  node->b_ = node->bRegion_->source.as_or_throw<tirx::TensorVar>();
+  node->c_ = node->cRegion_->source.as_or_throw<tirx::TensorVar>();
+  node->transA_ = IntImmVal(args[3].as_or_throw<IntImm>()) != 0;
+  node->transB_ = IntImmVal(args[4].as_or_throw<IntImm>()) != 0;
+  node->m_ = static_cast<int>(IntImmVal(args[5].as_or_throw<IntImm>()));
+  node->n_ = static_cast<int>(IntImmVal(args[6].as_or_throw<IntImm>()));
+  node->k_ = static_cast<int>(IntImmVal(args[7].as_or_throw<IntImm>()));
+  node->policy_ =
+      GemmWarpPolicy(static_cast<int>(IntImmVal(args[8].as_or_throw<IntImm>())));
+  node->clearAccum_ = args[9].as_or_throw<PrimExpr>();
   // k_pack rides in the annotations (a ROCm MFMA/WMMA lowering knob set by
   // the ROCm dialect), not in the positional call protocol.
-  if (auto val = annotations.Get("k_pack")) {
-    const auto *int_val = val->as<IntImmNode>();
-    ICHECK(int_val) << "k_pack annotation must be IntImmNode";
-    node->kPack_ = int_val->value;
+  if (auto val = TryGetIntAnnotation(annotations, "k_pack")) {
+    node->kPack_ = static_cast<int>(*val);
     ICHECK(node->kPack_ == 1 || node->kPack_ == 2) << "kPack must be 1 or 2";
+  } else {
+    ICHECK(!annotations.count("k_pack"))
+        << "k_pack annotation must be an integer";
   }
   // wg_wait is a Hopper warpgroup knob set by the CUDA dialect; like k_pack
   // it rides in the annotations rather than the positional call protocol.
-  if (auto val = annotations.Get("wg_wait")) {
-    const auto *int_val = val->as<IntImmNode>();
-    ICHECK(int_val) << "wg_wait annotation must be IntImmNode";
-    node->wgWait_ = int_val->value;
+  if (auto val = TryGetIntAnnotation(annotations, "wg_wait")) {
+    node->wgWait_ = static_cast<int>(*val);
+  } else {
+    ICHECK(!annotations.count("wg_wait"))
+        << "wg_wait annotation must be an integer";
   }
-  if (auto val = annotations.Get("is_wgmma")) {
-    const auto *int_val = val->as<IntImmNode>();
-    ICHECK(int_val) << "is_wgmma annotation must be IntImmNode";
-    node->isWgmma_ = int_val->value != 0;
+  if (auto val = TryGetIntAnnotation(annotations, "is_wgmma")) {
+    node->isWgmma_ = (*val != 0);
+  } else {
+    ICHECK(!annotations.count("is_wgmma"))
+        << "is_wgmma annotation must be an integer";
   }
-  if (auto val = annotations.Get("is_tcgen05")) {
-    const auto *int_val = val->as<IntImmNode>();
-    ICHECK(int_val) << "is_tcgen05 annotation must be IntImmNode";
-    node->isTcgen05_ = int_val->value != 0;
+  if (auto val = TryGetIntAnnotation(annotations, "is_tcgen05")) {
+    node->isTcgen05_ = (*val != 0);
+  } else {
+    ICHECK(!annotations.count("is_tcgen05"))
+        << "is_tcgen05 annotation must be an integer";
   }
-  if (args.size() > 10 && args[10]->IsInstance<BufferLoadNode>()) {
-    node->mbar_ = Downcast<BufferLoad>(args[10]);
+  if (args.size() > 10) {
+    if (args[10]->IsInstance<TensorLoadObj>()) {
+      node->mbar_ = args[10].as_or_throw<TensorLoad>();
+    } else if (const auto *region = args[10].as<TensorRegionObj>()) {
+      ICHECK(region->source.as<tirx::TensorVar>().has_value())
+          << "Gemm mbar TensorRegion must have a TensorVar source, but got "
+          << region->source;
+      Array<PrimExpr> mins;
+      mins.reserve(region->region.size());
+      for (const Range &r : region->region) {
+        mins.push_back(r->begin);
+      }
+      node->mbar_ = TensorLoad(region->source, std::move(mins));
+    } else {
+      ICHECK(args[10]->IsInstance<IntImmObj>() &&
+             IntImmVal(args[10].as_or_throw<IntImm>()) == 0)
+          << "Gemm mbar slot (args[10]) must be TensorLoad, TensorRegion, or "
+             "IntImm(0), but got "
+          << args[10];
+    }
   }
   node->cCoords_ = Array<PrimExpr>(
-      {args[11].as<PrimExpr>().value(), args[12].as<PrimExpr>().value()});
+      {args[11].as_or_throw<PrimExpr>(), args[12].as_or_throw<PrimExpr>()});
   node->annotations_ = annotations;
 }
 
-Gemm::Gemm(Array<PrimExpr> args, Map<String, ObjectRef> annotations) {
+Gemm::Gemm(Array<Expr> args, OpAnnotations annotations) {
   ICHECK_EQ(args.size(), 13)
       << "tl.tileop.gemm expects exactly 13 positional slots, but got "
       << args.size()
@@ -150,23 +171,23 @@ AccessRegions GemmNode::GetAccessRegions() const {
   AccessRegions result;
   result.reads.push_back(aRegion_);
   result.reads.push_back(bRegion_);
-  if (!is_one(clearAccum_)) {
+  if (!prim::IsOne(clearAccum_)) {
     result.reads.push_back(cRegion_);
   }
   result.writes.push_back(cRegion_);
   return result;
 }
 
-ffi::Array<BufferRegion> GemmNode::GetReadBeforeWriteRegions() const {
-  ffi::Array<BufferRegion> result;
+ffi::Array<TensorRegion> GemmNode::GetReadBeforeWriteRegions() const {
+  ffi::Array<TensorRegion> result;
   result.push_back(aRegion_);
   result.push_back(bRegion_);
   // The accumulator's old contents are consumed only when the clear is
-  // provably absent. GetAccessRegions() uses !is_one() because a clear that
+  // provably absent. GetAccessRegions() uses !IsOne() because a clear that
   // cannot be proven still creates a read dependency for pipelining; here the
   // question is whether the op definitely reads, so the pipelined idiom
   // `clear_accum=(k == 0)` must not count.
-  if (is_zero(clearAccum_)) {
+  if (prim::IsZero(clearAccum_)) {
     result.push_back(cRegion_);
   }
   return result;
@@ -188,47 +209,51 @@ std::pair<int, int> GemmWarpPolicyNode::ComputeWarpPartition(
 }
 
 Stmt GemmNode::Lower(const LowerArgs &lower_args,
-                     arith::Analyzer *analyzer) const {
-  if (const auto f = Function::GetGlobal("tl.gemm.lower")) {
+                     AnalyzerContext *analyzer) const {
+  if (const auto f = ffi::Function::GetGlobal("tl.gemm.lower")) {
     PrimExpr mbar_phase = lower_args.mbar_phase_expr;
     if (auto explicit_phase = GetAnnotatedMbarPhaseExpr(annotations_)) {
       mbar_phase = explicit_phase.value();
     }
+    Gemm op = GetRef<Gemm>(this);
+    if (!lower_args.dtype_tags.empty() && dtype_tags_.empty()) {
+      TileOperator cloned = Clone();
+      const_cast<GemmNode *>(cloned.as<GemmNode>())->dtype_tags_ =
+          lower_args.dtype_tags;
+      op = cloned.as_or_throw<Gemm>();
+    }
     // NOTE(wt): Decide the instruction key and compute warp partition on Python
     // side.
-    auto prim_func = Downcast<PrimFunc>(
-        (*f)(GetRef<Gemm>(this), lower_args.layout_map, lower_args.target,
-             lower_args.thread_bounds, lower_args.thread_index, mbar_phase));
-    ICHECK(prim_func->attrs.defined());
-    auto global_symbol = prim_func->attrs.GetAttr<String>("global_symbol");
+    auto prim_func =
+        (*f)(op, lower_args.layout_map, lower_args.target,
+             lower_args.thread_bounds, lower_args.thread_index, mbar_phase)
+            .cast<tirx::Function>();
+    auto global_symbol = prim_func->GetAttr<String>("global_symbol");
     ICHECK(global_symbol.has_value());
-    if (prim_func->body.as<SBlockRealizeNode>()) {
-      SBlockRealize block_realize = Downcast<SBlockRealize>(prim_func->body);
-      auto block = block_realize->block;
-      {
-        SBlockNode *n = block.CopyOnWrite();
-        n->name_hint = global_symbol.value();
-        n->annotations.Set(tl::attr::kLexicalAllocScope,
-                           IntImm(DataType::Int(32), 1));
+    if (prim_func->body->size() == 1) {
+      if (auto region_stmt = prim_func->body[0].as<RegionStmt>()) {
+        if (region_stmt.value()->op.same_as(region_op::lexical_alloc_scope()) ||
+            region_stmt.value()->op.same_as(region_op::code_block())) {
+          Map<String, Any> merged = region_stmt.value()->attrs->dict;
+          merged.Set("name_hint", global_symbol.value());
+          merged.Set(tl::attr::kLexicalAllocScope, IntImm::Int32(1));
+          return RegionStmt(region_op::lexical_alloc_scope(),
+                            region_stmt.value()->args,
+                            region_stmt.value()->body_params, DictAttrs(merged),
+                            region_stmt.value()->body,
+                            region_stmt.value()->result_vars,
+                            region_stmt.value()->loc);
+        }
       }
-      return SBlockRealize(block_realize->iter_values, block_realize->predicate,
-                           block);
     }
-    // wrap with block realize node
-    Map<String, ObjectRef> block_annotations;
-    block_annotations.Set(tl::attr::kLexicalAllocScope,
-                          IntImm(DataType::Int(32), 1));
-    return SBlockRealize(
-        /*iter_values=*/Array<PrimExpr>(),
-        /*predicate=*/const_true(),
-        /*block=*/
-        SBlock(/*iter_vars=*/{}, /*reads=*/{}, /*writes=*/{},
-               /*name_hint=*/global_symbol.value(), prim_func->body,
-               /*init=*/Optional<Stmt>(), /*alloc_buffers=*/{},
-               /*match_buffers=*/{}, /*annotations=*/block_annotations));
+    Map<String, Any> scope_attrs;
+    scope_attrs.Set("name_hint", global_symbol.value());
+    scope_attrs.Set(tl::attr::kLexicalAllocScope, IntImm::Int32(1));
+    return RegionStmt(region_op::lexical_alloc_scope(), {}, {},
+                      DictAttrs(scope_attrs), prim_func->body);
   } else {
     LOG(FATAL) << "No lower function found for gemm";
-    return Stmt();
+    return SeqStmt({});
   }
 }
 
@@ -237,18 +262,26 @@ LayoutMap GemmNode::InferLayout(const LayoutInferArgs &layout_args,
   if (completed_)
     return {};
   LayoutMap results;
-  if (const auto f = Function::GetGlobal("tl.gemm.infer_layout")) {
+  if (const auto f = ffi::Function::GetGlobal("tl.gemm.infer_layout")) {
     Gemm op = GetRef<Gemm>(this);
-    auto inferred_layouts = Downcast<LayoutMap>(
-        (*f)(op, layout_args.target, layout_args.thread_bounds));
+    if (!layout_args.dtype_tags.empty() && dtype_tags_.empty()) {
+      TileOperator cloned = Clone();
+      const_cast<GemmNode *>(cloned.as<GemmNode>())->dtype_tags_ =
+          layout_args.dtype_tags;
+      op = cloned.as_or_throw<Gemm>();
+    }
+    auto inferred_layouts =
+        (*f)(op, layout_args.target, layout_args.thread_bounds)
+            .cast<LayoutMap>();
     // The backend decides whether its operand loads can honor an existing
     // shared layout. Some instructions require a fixed layout; others can
     // reuse compatible annotations or layouts inferred by prior operators.
-    auto block_size = *as_const_int(layout_args.thread_bounds->extent);
-    String gemm_inst = GetGemmInstructionKey(block_size, layout_args.target);
+    auto block_size =
+        static_cast<int>(*AsConstInt(layout_args.thread_bounds->extent));
+    String gemm_inst = op->GetGemmInstructionKey(block_size, layout_args.target);
     const GemmImpl &impl = ResolveGemmImpl(layout_args.target);
     for (auto kv : inferred_layouts) {
-      const Buffer &buf = kv.first;
+      const tirx::TensorVar &buf = kv.first;
       const Layout &layout = kv.second;
       if (IsSharedBuffer(buf) && layout_args.layout_map.count(buf) &&
           impl.reuse_existing_shared_layout(gemm_inst, op, buf,
@@ -272,44 +305,52 @@ LayoutMap GemmNode::InferLayout(const LayoutInferArgs &layout_args,
 }
 
 TIR_REGISTER_TL_TILE_OP(Gemm, gemm)
-    .set_num_inputs(-1)
-    .set_attr<TCallEffectKind>("TCallEffectKind",
-                               Integer(CallEffectKind::kOpaque));
-
-TVM_REGISTER_OP("tl.tileop.wgmma_gemm")
-    .set_attr<TScriptPrinterName>("TScriptPrinterName", "wgmma_gemm")
-    .set_attr<OpBuilderFunc>("TLOpBuilder",
-                             [](Array<PrimExpr> args,
-                                Map<String, ObjectRef> annotations) {
-                               Map<String, ObjectRef> ann = annotations;
-                               ann.Set("is_wgmma",
-                                       IntImm(DataType::Int(32), 1));
-                               return Gemm(args, ann);
-                             })
-    .set_num_inputs(-1)
-    .set_attr<TCallEffectKind>("TCallEffectKind",
-                               Integer(CallEffectKind::kOpaque));
-
-TVM_REGISTER_OP("tl.tileop.tcgen05_gemm")
-    .set_attr<TScriptPrinterName>("TScriptPrinterName", "tcgen05_gemm")
-    .set_attr<OpBuilderFunc>("TLOpBuilder",
-                             [](Array<PrimExpr> args,
-                                Map<String, ObjectRef> annotations) {
-                               Map<String, ObjectRef> ann = annotations;
-                               ann.Set("is_tcgen05",
-                                       IntImm(DataType::Int(32), 1));
-                               return Gemm(args, ann);
-                             })
-    .set_num_inputs(-1)
-    .set_attr<TCallEffectKind>("TCallEffectKind",
-                               Integer(CallEffectKind::kOpaque));
-
-TVM_REGISTER_OP("tl.GemmWarpPolicy")
-    .set_attr<TScriptPrinterName>("TScriptPrinterName", "GemmWarpPolicy");
 
 TVM_FFI_STATIC_INIT_BLOCK() {
+  OpDef("tl.tileop.gemm")
+      .set_attr<OpBlockAnnotationHandlerFunc>(kTLOpBlockAnnotationHandler,
+                                              ApplyGemmBlockAnnotations,
+                                              /*override=*/true);
+
+  OpDef("tl.tileop.wgmma_gemm")
+      .set_attr<OpBuilderFunc>(
+          "TLOpBuilder",
+          [](Array<Expr> args, OpAnnotations annotations) -> TileOperator {
+            OpAnnotations ann = annotations;
+            ann.Set("is_wgmma", IntImm::Int32(1));
+            return Gemm(std::move(args), std::move(ann));
+          },
+          /*override=*/true)
+      .set_attr<OpBlockAnnotationHandlerFunc>(kTLOpBlockAnnotationHandler,
+                                              ApplyGemmBlockAnnotations,
+                                              /*override=*/true)
+      .set_attr(tvm::op_attr::kCallEffectKind, CallEffectKind::kOpaque,
+                /*override=*/true)
+      .expose();
+
+  OpDef("tl.tileop.tcgen05_gemm")
+      .set_attr<OpBuilderFunc>(
+          "TLOpBuilder",
+          [](Array<Expr> args, OpAnnotations annotations) -> TileOperator {
+            OpAnnotations ann = annotations;
+            ann.Set("is_tcgen05", IntImm::Int32(1));
+            return Gemm(std::move(args), std::move(ann));
+          },
+          /*override=*/true)
+      .set_attr<OpBlockAnnotationHandlerFunc>(kTLOpBlockAnnotationHandler,
+                                              ApplyGemmBlockAnnotations,
+                                              /*override=*/true)
+      .set_attr(tvm::op_attr::kCallEffectKind, CallEffectKind::kOpaque,
+                /*override=*/true)
+      .expose();
+
+  OpDef("tl.GemmWarpPolicy").expose();
+
   GemmNode::RegisterReflection();
   GemmWarpPolicyNode::RegisterReflection();
+  RegisterMetadataDocTranslate<GemmNode>();
+  RegisterMetadataDocTranslate<GemmWarpPolicyNode>();
+
   namespace refl = reflection;
   refl::GlobalDef().def("tl.GemmWarpPolicyComputeWarpPartition",
                         [](GemmWarpPolicy policy, int M, int N, int block_size,

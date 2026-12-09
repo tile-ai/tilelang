@@ -1,17 +1,31 @@
 """Loop related language interfaces in TileLang."""
 
 from __future__ import annotations
+
 from typing import Any
-from tvm import tirx
-from tvm.tirx import IntImm
-import tvm.tirx.script.builder as tb_tir
-from .eager.builder import SerialForWithStep, UnrollForWithStep
+
+from tvm_tirx import ir
+from tvm_tirx.ir import Expr, IntImm
+from tvm_tirx.script.ir_builder import frame
+import tvm_tirx.script.ir_builder.tirx as tb_tir
+
 from tilelang import _ffi_api
-from tvm.tirx.script.builder import frame
+from .dtypes import expr_dtype
+from .eager.builder import SerialForWithStep, UnrollForWithStep
+
+
+def _zero_like(value: Any) -> Any:
+    if isinstance(value, Expr):
+        return IntImm(expr_dtype(value), 0)
+    return 0
+
+
+def _is_step_one(step: Any) -> bool:
+    return (isinstance(step, int) and step == 1) or (isinstance(step, IntImm) and int(step.value) == 1)
 
 
 def Parallel(
-    *extents: int | tirx.PrimExpr,
+    *extents: int | Expr,
     coalesced_width: int | None = None,
     loop_layout: Any | None = None,
     annotations: dict[str, Any] | None = None,
@@ -21,7 +35,7 @@ def Parallel(
 
     Parameters
     ----------
-    extents : PrimExpr
+    extents : Expr
         The extents of the iteration.
 
     coalesced_width : Optional[int]
@@ -40,30 +54,6 @@ def Parallel(
         CUDA dialect (``tilelang.cuda.language.Parallel``) exposes
         ``prefer_async`` (PTX cp.async rewrite) as a typed keyword instead.
 
-    Notes on layout constraints
-    ---------------------------
-    TileLang validates parallel loop layout annotations during
-    ``tl.transform.LayoutInference`` with ``ParallelLoopLayoutValidator``.
-    The key constraints are:
-
-    - Every parallel loop must be covered by a layout annotation after
-      layout inference. For a nested parallel nest, this annotation must live
-      on the outermost loop; inner parallel loops must not carry the layout
-      annotation themselves.
-    - For a nest depth of ``k``, the layout must satisfy
-      ``InputDim == k``.
-    - Violations (missing annotation on the outermost loop, annotations on
-      inner loops, or mismatched ``InputDim``) cause a compilation error.
-
-    Rationale: inner loops cannot control/annotate their outer loops, while the
-    outermost loop can manage its inner nest. Therefore the layout is placed on
-    the outermost loop so lowering passes can rewrite the entire region.
-
-    To make this easy, ``T.Parallel`` attaches any provided ``loop_layout``
-    to the outermost generated loop only. If you omit ``loop_layout``, the
-    compiler will try to infer a valid layout and attach it during the
-    LayoutInference pass.
-
     Returns
     -------
     res : frame.ForFrame
@@ -72,7 +62,7 @@ def Parallel(
     merged_annotations: dict[str, Any] = dict(annotations) if annotations is not None else {}
     coalesced_width = coalesced_width if coalesced_width is not None else merged_annotations.get("coalesced_width")
     if coalesced_width is not None:
-        merged_annotations["coalesced_width"] = tirx.convert(coalesced_width)
+        merged_annotations["coalesced_width"] = ir.const(coalesced_width) if isinstance(coalesced_width, int) else coalesced_width
     if loop_layout is not None:
         # Pass through to C++ as the standard parallel loop layout key.
         # The builder will attach it only on the outermost parallel loop.
@@ -81,10 +71,10 @@ def Parallel(
 
 
 def Persistent(
-    domain: list[tirx.PrimExpr],
-    wave_size: tirx.PrimExpr,
-    index: tirx.PrimExpr,
-    group_size: tirx.PrimExpr | int | None = 8,
+    domain: list[Expr],
+    wave_size: Expr,
+    index: Expr,
+    group_size: Expr | int | None = 8,
     num_stages: int = 0,
     *,
     annotations: dict[str, Any] | None = None,
@@ -93,26 +83,26 @@ def Persistent(
 
     Parameters
     ----------
-    domain : List[tirx.PrimExpr]
+    domain : List[Expr]
         The list of dominators.
     wave_size : int
         The wave size.
     index : int
         The tile index in one wave.
-    group_size : tirx.PrimExpr
+    group_size : Expr
         The group size.
     num_stages : int
         The number of pipeline stages for double buffering.
         If 0, pipeline is disabled.
     """
     if annotations is None:
-        annotations: dict[str, Any] = {}
+        annotations = {}
     return _ffi_api.Persistent(domain, wave_size, index, group_size, num_stages, annotations)
 
 
 def Pipelined(
-    start: tirx.PrimExpr,
-    stop: tirx.PrimExpr | None = None,
+    start: Expr,
+    stop: Expr | None = None,
     num_stages: int = 0,
     order: list[int] | None = None,
     stage: list[int] | None = None,
@@ -122,9 +112,9 @@ def Pipelined(
 
     Parameters
     ----------
-    start : PrimExpr
+    start : Expr
         The minimum value of iteration.
-    stop : PrimExpr
+    stop : Expr
         The maximum value of iteration.
     num_stages : int
         The max number of buffer used between pipeline producers and consumers.
@@ -143,32 +133,6 @@ def Pipelined(
     annotations : Optional[Dict[str, Any]]
         Additional loop annotations.
 
-    Notes
-    -----
-    Replayable scalar ``Bind`` statements created by local aliases are not
-    scheduled pipeline operations and should not consume entries in ``order``
-    or ``stage``. For example, in the body below only the copy and store need
-    annotation entries; ``base`` is replayed automatically at each use:
-
-    .. code-block:: python
-
-        for i in T.Pipelined(n, order=[1, 0], stage=[0, 1]):
-            base: T.int32 = i * block
-            T.copy(A[base], shared)
-            T.copy(shared, B[base])
-
-    A replayable ``Bind`` may also read a buffer that is not written by the
-    pipeline body, such as ``idx = Ids[i]``. If a ``Bind`` reads a buffer that
-    is written inside the same pipeline body, it is kept as a scheduled
-    statement because the load has a pipeline dependency and cannot be freely
-    replayed.
-
-    Older code that included replayable scalar ``Bind`` entries in
-    ``order``/``stage`` is accepted for compatibility, but those entries are
-    ignored by the pipeline passes. New code should annotate only the scheduled
-    statements. Avoid setting ``num_stages`` together with manual
-    ``order``/``stage`` unless you intentionally need an explicit depth
-    override.
     Returns
     -------
     res : frame.ForFrame
@@ -176,21 +140,20 @@ def Pipelined(
     """
     if stop is None:
         stop = start
-        start = IntImm(start.dtype, 0) if hasattr(start, "dtype") else 0
+        start = _zero_like(start)
     if order is None:
         order = []
     if stage is None:
         stage = []
     if annotations is None:
-        annotations: dict[str, Any] = {}
-    # type: ignore[attr-defined] # pylint: disable=no-member
-    return _ffi_api.Pipelined(start, stop, num_stages, order, stage, annotations)
+        annotations = {}
+    return _ffi_api.Pipelined(start, stop, num_stages, order, stage, annotations)  # type: ignore[attr-defined] # pylint: disable=no-member
 
 
 def serial(
-    start: tirx.PrimExpr,
-    stop: tirx.PrimExpr | None = None,
-    step: tirx.PrimExpr | None = None,
+    start: Expr,
+    stop: Expr | None = None,
+    step: Expr | None = None,
     *,
     annotations: dict[str, Any] | None = None,
 ) -> frame.ForFrame:
@@ -198,13 +161,13 @@ def serial(
 
     Parameters
     ----------
-    start : PrimExpr
+    start : Expr
         The minimum value of iteration.
 
-    stop : PrimExpr
+    stop : Expr
         The maximum value of iteration.
 
-    step : PrimExpr
+    step : Expr
         The step size of the iteration.
 
     annotations : Dict[str, Any]
@@ -215,23 +178,19 @@ def serial(
     res : frame.ForFrame
         The ForFrame.
     """
-
-    step_is_one = False
-    step_is_one |= isinstance(step, int) and step == 1
-    step_is_one |= isinstance(step, IntImm) and step.value == 1
-    if step is None or step_is_one:
+    if step is None or _is_step_one(step):
         return tb_tir.serial(start, stop, annotations=annotations)
     else:
         if stop is None:
             stop = start
-            start = IntImm(start.dtype, 0) if hasattr(start, "dtype") else 0
+            start = _zero_like(start)
         return SerialForWithStep(start, stop, step, annotations=annotations)
 
 
 def unroll(
-    start: tirx.PrimExpr,
-    stop: tirx.PrimExpr | None = None,
-    step: tirx.PrimExpr | None = None,
+    start: Expr,
+    stop: Expr | None = None,
+    step: Expr | None = None,
     *,
     explicit: bool = False,
     annotations: dict[str, Any] | None = None,
@@ -240,13 +199,13 @@ def unroll(
 
     Parameters
     ----------
-    start : PrimExpr
+    start : Expr
         The minimum value of iteration.
 
-    stop : PrimExpr
+    stop : Expr
         The maximum value of iteration.
 
-    step : PrimExpr
+    step : Expr
         The step size of the iteration.
 
     explicit : bool
@@ -262,17 +221,12 @@ def unroll(
     res : frame.ForFrame
         The ForFrame.
     """
-
-    step_is_one = False
     if stop is None:
         stop = start
-        if hasattr(start, "dtype"):
-            start = IntImm(start.dtype, 0)
-        else:
-            start = 0
+        start = _zero_like(start)
 
     if annotations is None:
-        annotations = dict()
+        annotations = {}
     else:
         annotations = dict(annotations)
 
@@ -286,7 +240,7 @@ def unroll(
     if explicit and unroll_factor is not None:
         raise ValueError("T.unroll's explicit and unroll_factor params are mutually exclusive.")
 
-    if step is None or step_is_one:
+    if step is None or _is_step_one(step):
         return tb_tir.unroll(start, stop, annotations=annotations)
     else:
         return UnrollForWithStep(start, stop, step, annotations=annotations)
@@ -296,33 +250,31 @@ def unroll(
 
 
 def Serial(
-    start: tirx.PrimExpr,
-    stop: tirx.PrimExpr | None = None,
-    step: tirx.PrimExpr | None = None,
+    start: Expr,
+    stop: Expr | None = None,
+    step: Expr | None = None,
     *,
     annotations: dict[str, Any] | None = None,
 ) -> frame.ForFrame:
     """Alias of T.serial."""
-
     return serial(start, stop, step, annotations=annotations)
 
 
 def Unroll(
-    start: tirx.PrimExpr,
-    stop: tirx.PrimExpr | None = None,
-    step: tirx.PrimExpr | None = None,
+    start: Expr,
+    stop: Expr | None = None,
+    step: Expr | None = None,
     *,
     explicit: bool = False,
     annotations: dict[str, Any] | None = None,
 ) -> frame.ForFrame:
     """Alias of T.unroll."""
-
     return unroll(start, stop, step, explicit=explicit, annotations=annotations)
 
 
 def vectorized(
-    start: tirx.PrimExpr,
-    stop: tirx.PrimExpr | None = None,
+    start: Expr,
+    stop: Expr | None = None,
     *,
     annotations: dict[str, Any] | None = None,
 ) -> frame.ForFrame:
@@ -330,10 +282,10 @@ def vectorized(
 
     Parameters
     ----------
-    start : PrimExpr
+    start : Expr
         The minimum value of iteration.
 
-    stop : PrimExpr
+    stop : Expr
         The maximum value of iteration.
 
     annotations : Dict[str, Any]
@@ -348,11 +300,10 @@ def vectorized(
 
 
 def Vectorized(
-    start: tirx.PrimExpr,
-    stop: tirx.PrimExpr | None = None,
+    start: Expr,
+    stop: Expr | None = None,
     *,
     annotations: dict[str, Any] | None = None,
 ) -> frame.ForFrame:
     """Alias of T.vectorized."""
-
     return vectorized(start, stop, annotations=annotations)

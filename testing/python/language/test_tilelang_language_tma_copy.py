@@ -306,23 +306,47 @@ def _assert_two_box_tma_loop(source, instruction):
     )
 
 
-def _tma_descriptor_init_block(host_source, desc_name):
-    marker = f"[0].v_ptr) = {desc_name};"
-    start = host_source.find(marker)
-    assert start >= 0, f"Missing {desc_name} TensorMap initialization"
-    end = host_source.find("TVMFFIFunctionCall(__tvm_tensormap_create_tiled_packed", start)
-    assert end >= 0, f"Missing {desc_name} TensorMap creation call"
-    return host_source[start:end]
+def _lower_host_ir(program, pass_configs=None):
+    if pass_configs:
+        cfg = {k.value if hasattr(k, "value") else k: v for k, v in pass_configs.items()}
+        with tvm.transform.PassContext(config=cfg):
+            artifact = tilelang.lower(program, target="cuda", enable_device_compile=False)
+    else:
+        artifact = tilelang.lower(program, target="cuda", enable_device_compile=False)
+    return str(artifact.host_mod)
+
+
+def _tma_descriptor_init_block(host_ir, desc_name):
+    match = re.search(
+        rf'T\.call_packed\("__tvm_tensormap_create_tiled",\s*{re.escape(desc_name)}\b[^\n\)]*\)',
+        host_ir,
+    )
+    assert match, f"Missing {desc_name} TensorMap initialization"
+    return match.group(0)
 
 
 def _tma_stack_int(block, index):
-    match = re.search(rf"\[{index}\]\.v_int64\)\s*=\s*\(\(int64_t\)(-?\d+)\);", block)
-    assert match, f"Missing stack[{index}] integer assignment in:\n{block}"
+    inner = block[block.find("(") + 1 : block.rfind(")")]
+    args = []
+    depth = 0
+    start = 0
+    for i, ch in enumerate(inner):
+        if ch in "([":
+            depth += 1
+        elif ch in ")]":
+            depth -= 1
+        elif ch == "," and depth == 0:
+            args.append(inner[start:i].strip())
+            start = i + 1
+    args.append(inner[start:].strip())
+    token = args[index + 1]
+    match = re.fullmatch(r"(?:T\.int(?:32|64)\()?(-?\d+)\)?", token)
+    assert match, f"Missing stack[{index}] integer argument (got {token!r}) in:\n{block}"
     return int(match.group(1))
 
 
-def _assert_2d_f32_tma_descriptor(kernel, desc_name, rows, global_width):
-    block = _tma_descriptor_init_block(kernel.get_host_source(), desc_name)
+def _assert_2d_f32_tma_descriptor(host_ir, desc_name, rows, global_width):
+    block = _tma_descriptor_init_block(host_ir, desc_name)
     assert _tma_stack_int(block, 2) == 2
     assert _tma_stack_int(block, 4) == global_width
     assert _tma_stack_int(block, 5) == rows
@@ -355,15 +379,16 @@ def test_tma_load_wide_linear_fixed_slice_with_unaligned_global_shape():
             T.barrier_wait(mbar, 0)
             T.copy(A_shared[1, :, :], B, prefer_instruction="sync")
 
+    pass_configs = {tilelang.PassConfigKey.TL_DISABLE_WARP_SPECIALIZED: True}
     kernel = tilelang.compile(
         main,
         out_idx=[1],
-        pass_configs={tilelang.PassConfigKey.TL_DISABLE_WARP_SPECIALIZED: True},
+        pass_configs=pass_configs,
     )
     source = kernel.get_kernel_source()
     assert "CUtensorMap" in source
     _assert_two_box_tma_loop(source, "tma_load")
-    _assert_2d_f32_tma_descriptor(kernel, "A_desc", rows, global_width)
+    _assert_2d_f32_tma_descriptor(_lower_host_ir(main, pass_configs), "A_desc", rows, global_width)
 
     import torch
 
@@ -392,14 +417,15 @@ def test_tma_store_wide_linear_fixed_slice_with_unaligned_global_shape():
             )
             T.tma_store_wait(read=False)
 
+    pass_configs = {tilelang.PassConfigKey.TL_DISABLE_WARP_SPECIALIZED: True}
     kernel = tilelang.compile(
         main,
-        pass_configs={tilelang.PassConfigKey.TL_DISABLE_WARP_SPECIALIZED: True},
+        pass_configs=pass_configs,
     )
     source = kernel.get_kernel_source()
     assert "CUtensorMap" in source
     _assert_two_box_tma_loop(source, "tma_store")
-    _assert_2d_f32_tma_descriptor(kernel, "B_desc", rows, global_width)
+    _assert_2d_f32_tma_descriptor(_lower_host_ir(main, pass_configs), "B_desc", rows, global_width)
 
     import torch
 
@@ -428,13 +454,14 @@ def test_tma_load_oob_fill_with_non_aligned_global_extent():
             T.barrier_wait(mbar, 0)
             T.copy(A_shared, B, prefer_instruction="sync")
 
+    pass_configs = {tilelang.PassConfigKey.TL_DISABLE_WARP_SPECIALIZED: True}
     kernel = tilelang.compile(
         main,
         out_idx=[1],
-        pass_configs={tilelang.PassConfigKey.TL_DISABLE_WARP_SPECIALIZED: True},
+        pass_configs=pass_configs,
     )
     assert "tl::tma_load" in kernel.get_kernel_source()
-    block = _tma_descriptor_init_block(kernel.get_host_source(), "A_desc")
+    block = _tma_descriptor_init_block(_lower_host_ir(main, pass_configs), "A_desc")
     assert _tma_stack_int(block, 4) == global_width
     assert _tma_stack_int(block, 7) == row_stride * 4
 
@@ -631,19 +658,20 @@ def run_fp4_tma_copy_roundtrip():
 
     M, N = 128, 256
     program = fp4_tma_copy_roundtrip(M=M, N=N)
+    pass_configs = {tilelang.PassConfigKey.TL_DISABLE_WARP_SPECIALIZED: True}
     kernel = tilelang.compile(
         program,
         out_idx=[1],
-        pass_configs={tilelang.PassConfigKey.TL_DISABLE_WARP_SPECIALIZED: True},
+        pass_configs=pass_configs,
     )
     device_source = kernel.get_kernel_source()
-    host_source = kernel.get_host_source()
+    host_ir = _lower_host_ir(program, pass_configs)
     assert "CUtensorMap" in device_source
     assert "tl::tma_load" in device_source
     assert "tl::tma_store" in device_source
-    assert host_source.count("__tvm_tensormap_create_tiled") >= 2
+    assert host_ir.count('T.call_packed("__tvm_tensormap_create_tiled"') >= 2
     for desc_name in ("A_desc", "B_desc"):
-        _assert_fp4_packed_tma_descriptor(host_source, desc_name)
+        _assert_fp4_packed_tma_descriptor(host_ir, desc_name)
 
     a = torch.randint(-128, 128, (M, N // 2), device="cuda", dtype=torch.int8)
     b = kernel(a)
@@ -660,16 +688,19 @@ def test_fp4_unpacksmem_tma_descriptor_uses_align16b():
     )
     host_ir = str(artifact.host_mod)
     device_ir = str(artifact.device_mod)
-    assert 'T.handle("float4_e2m1fn", "global")' in host_ir
-    assert 'A_shared = T.alloc_buffer((8192,), "custom[float4_e2m1_unpacked]"' in device_ir
-    assert '["__tvm_tensormap_create_tiled", A_desc, 14,' in host_ir
+    assert 'T.Tensor((128, 256), T.float4_e2m1fn' in host_ir
+    assert 'T.Ptr(T.float4_e2m1fn)' in host_ir
+    assert 'A_shared = T.Var("A_shared", T.Tensor((64, 128), T.uint8, scope="shared.dyn"))' in device_ir
+    assert '"tl.dtype_tags": {A_shared: "float4_e2m1_unpacked"}' in device_ir
+    assert 'A_shared = T.alloc_tensor(ty_args=[T.Tensor((8192,), T.uint8, scope="shared.dyn")])' in device_ir
+    assert '[T.StringImm("__tvm_tensormap_create_tiled"), A_desc, T.int32(14),' in host_ir
     assert 'T.call_packed("__tvm_tensormap_create_tiled", A_desc, 14,' in host_ir
 
 
 @tilelang.testing.requires_cuda
 def test_fp4_unpacksmem_tma_store_is_rejected():
     program = fp4_tma_copy_unpacked_smem_store()
-    with pytest.raises(tvm.TVMError, match="only supports float4_e2m1_unpacked as an FP4 unpack load"):
+    with pytest.raises(RuntimeError, match="only supports float4_e2m1_unpacked as an FP4 unpack load"):
         tilelang.lower(
             program,
             target={"kind": "cuda", "arch": "sm_100"},
@@ -714,12 +745,11 @@ def test_device_bound_pointer_keeps_descriptorless_bulk1d():
             T.copy(src_shared, out, prefer_instruction="sync")
 
     target = tvm.target.Target({"kind": "cuda", "arch": "sm_90"})
-    with target:
-        artifact = tilelang.lower(
-            main,
-            target=target,
-            enable_device_compile=False,
-        )
+    artifact = tilelang.lower(
+        main,
+        target=target,
+        enable_device_compile=False,
+    )
 
     device_source = str(artifact.kernel_source)
     assert "tl::tma_load" in device_source
@@ -745,10 +775,9 @@ def test_device_bound_descriptor_tma_is_rejected_when_ws_disabled():
         tilelang.PassConfigKey.TL_DISABLE_WARP_SPECIALIZED.value: True,
     }
     with (
-        target,
         tvm.transform.PassContext(config=pass_configs),
         pytest.raises(
-            tvm.TVMError,
+            RuntimeError,
             match="bound inside the device function body",
         ),
     ):
@@ -761,15 +790,16 @@ def test_device_bound_descriptor_tma_is_rejected_when_ws_disabled():
 
 def run_fp4_tma_copy_unpacked_smem_load():
     program = fp4_tma_copy_unpacked_smem_load()
+    pass_configs = {tilelang.PassConfigKey.TL_DISABLE_WARP_SPECIALIZED: True}
     kernel = tilelang.compile(
         program,
         target="cuda",
-        pass_configs={tilelang.PassConfigKey.TL_DISABLE_WARP_SPECIALIZED: True},
+        pass_configs=pass_configs,
     )
     device_source = kernel.get_kernel_source()
-    host_source = kernel.get_host_source()
+    host_ir = _lower_host_ir(program, pass_configs)
     assert "CUtensorMap" in device_source
-    _assert_fp4_unpacked_tma_descriptor(host_source, "A_desc")
+    _assert_fp4_unpacked_tma_descriptor(host_ir, "A_desc")
     # 64 x 128 logical FP4 elems -> 4096 transaction bytes (4b/elem), not 8192.
     assert "expect_transaction(4096)" in device_source
 

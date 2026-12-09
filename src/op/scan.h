@@ -17,10 +17,11 @@ using namespace ffi;
 /// Node class for cumulative sum operations
 class CumSumOpNode : public TileOperatorNode {
 public:
-  tirx::Buffer src, dst; ///< Source and destination buffers
-  BufferRegion srcRegion_, dstRegion_;
-  int dim;      ///< Dimension along which to compute cumulative sum
-  bool reverse; ///< Whether to compute in reverse order
+  tirx::TensorVar src{ffi::UnsafeInit{}},
+      dst{ffi::UnsafeInit{}}; ///< Source and destination tensors
+  TensorRegion srcRegion_{ffi::UnsafeInit{}}, dstRegion_{ffi::UnsafeInit{}};
+  int dim{0};          ///< Dimension along which to compute cumulative sum
+  bool reverse{false}; ///< Whether to compute in reverse order
   TVM_FFI_DECLARE_OBJECT_INFO_FINAL("tl.CumSumOp", CumSumOpNode,
                                     TileOperatorNode);
 
@@ -36,11 +37,11 @@ public:
   }
 
   Stmt Lower(const LowerArgs &lower_args,
-             arith::Analyzer *analyzer) const override;
+             AnalyzerContext *analyzer) const override;
   LayoutMap InferLayout(const LayoutInferArgs &layout_args,
                         InferLevel level) const override;
   static const Op &Get();
-  TileOperator Clone() const;
+  TileOperator Clone() const override;
 };
 
 using CumSumTargetPredicate = bool (*)(Target target);
@@ -50,29 +51,29 @@ struct CumSumImpl {
   CumSumTargetPredicate match_target;
 
   Stmt (*lower)(const CumSumOpNode &op, const LowerArgs &lower_args,
-                arith::Analyzer *analyzer);
+                AnalyzerContext *analyzer);
 };
 
-void RegisterCumSumImpl(CumSumImpl impl);
+TL_DLL void RegisterCumSumImpl(CumSumImpl impl);
 
 /// Wrapper class for cumulative sum operations
 class CumSumOp : public TileOperator {
 public:
   TVM_FFI_DEFINE_OBJECT_REF_METHODS_NULLABLE(CumSumOp, TileOperator,
                                              CumSumOpNode);
-  TVM_DLL
-  CumSumOp(Array<PrimExpr> args,
-           Map<String, ObjectRef> annotations = Map<String, ObjectRef>());
+  TL_DLL
+  CumSumOp(Array<Expr> args, OpAnnotations annotations = OpAnnotations());
   static const Op &Get();
 };
 
 /// Node class for cumulative maximum operations
 class CumMaxOpNode : public TileOperatorNode {
 public:
-  tirx::Buffer src, dst; ///< Source and destination buffers
-  BufferRegion srcRegion_, dstRegion_;
-  int dim;      ///< Dimension along which to compute cumulative maximum
-  bool reverse; ///< Whether to compute in reverse order
+  tirx::TensorVar src{ffi::UnsafeInit{}},
+      dst{ffi::UnsafeInit{}}; ///< Source and destination tensors
+  TensorRegion srcRegion_{ffi::UnsafeInit{}}, dstRegion_{ffi::UnsafeInit{}};
+  int dim{0};          ///< Dimension along which to compute cumulative maximum
+  bool reverse{false}; ///< Whether to compute in reverse order
   TVM_FFI_DECLARE_OBJECT_INFO_FINAL("tl.CumMaxOp", CumMaxOpNode,
                                     TileOperatorNode);
 
@@ -88,11 +89,11 @@ public:
   }
 
   Stmt Lower(const LowerArgs &lower_args,
-             arith::Analyzer *analyzer) const override;
+             AnalyzerContext *analyzer) const override;
   LayoutMap InferLayout(const LayoutInferArgs &layout_args,
                         InferLevel level) const override;
   static const Op &Get();
-  TileOperator Clone() const;
+  TileOperator Clone() const override;
 };
 
 using CumMaxTargetPredicate = bool (*)(Target target);
@@ -102,19 +103,18 @@ struct CumMaxImpl {
   CumMaxTargetPredicate match_target;
 
   Stmt (*lower)(const CumMaxOpNode &op, const LowerArgs &lower_args,
-                arith::Analyzer *analyzer);
+                AnalyzerContext *analyzer);
 };
 
-void RegisterCumMaxImpl(CumMaxImpl impl);
+TL_DLL void RegisterCumMaxImpl(CumMaxImpl impl);
 
 /// Wrapper class for cumulative maximum operations
 class CumMaxOp : public TileOperator {
 public:
   TVM_FFI_DEFINE_OBJECT_REF_METHODS_NULLABLE(CumMaxOp, TileOperator,
                                              CumMaxOpNode);
-  TVM_DLL
-  CumMaxOp(Array<PrimExpr> args,
-           Map<String, ObjectRef> annotations = Map<String, ObjectRef>());
+  TL_DLL
+  CumMaxOp(Array<Expr> args, OpAnnotations annotations = OpAnnotations());
   static const Op &Get();
 };
 

@@ -25,9 +25,12 @@ import platform
 # pylint: disable=invalid-name
 import sys
 
-from tvm.base import py_str
-from tvm.contrib import tar as _tar
-from tvm.contrib import utils as _utils
+from tvm_tirx.support import tar as _tar
+from tvm_tirx.support import utils as _utils
+
+
+def _py_str(x):
+    return x.decode("utf-8", errors="replace") if isinstance(x, (bytes, bytearray)) else str(x)
 
 
 def _is_linux_like():
@@ -153,7 +156,7 @@ def _linux_ar(output, inputs, ar):
     (out, _) = proc.communicate()
     if proc.returncode != 0:
         msg = "AR error:\n"
-        msg += py_str(out)
+        msg += _py_str(out)
         msg += "\nCommand line: " + " ".join(cmd)
         raise RuntimeError(msg)
 
@@ -247,10 +250,10 @@ def get_global_symbol_section_map(path, *, nm=None) -> dict[str, str]:
 
     if proc.returncode != 0:
         msg = "Runtime error:\n"
-        msg += py_str(out)
+        msg += _py_str(out)
         raise RuntimeError(msg)
 
-    for line in py_str(out).split("\n"):
+    for line in _py_str(out).split("\n"):
         data = line.strip().split()
         if len(data) != 3:
             continue
@@ -282,9 +285,9 @@ def get_target_by_dump_machine(compiler):
             (out, _) = proc.communicate()
             if proc.returncode != 0:
                 msg = "dumpmachine error:\n"
-                msg += py_str(out)
+                msg += _py_str(out)
                 return None
-            return py_str(out)
+            return _py_str(out)
         return None
 
     return get_target_triple
@@ -329,16 +332,11 @@ def cross_compiler(compile_func, options=None, output_format=None, get_target_tr
     --------
     .. code-block:: python
 
-       from tvm.contrib import cc, ndk
+       from tvm_tirx.support import cc
        # export using arm gcc
        mod = build_runtime_module()
        mod.export_library(path_dso,
                           fcompile=cc.cross_compiler("arm-linux-gnueabihf-gcc"))
-       # specialize ndk compilation options.
-       specialized_ndk = cc.cross_compiler(
-           ndk.create_shared,
-           ["--sysroot=/path/to/sysroot", "-shared", "-fPIC", "-lm"])
-       mod.export_library(path_dso, fcompile=specialized_ndk)
     """
     base_options = [] if options is None else options
     kwargs = {}
@@ -399,7 +397,7 @@ def _linux_compile(output, objects, options, compile_cmd, cwd=None, ccache_env=N
     (out, _) = proc.communicate()
     if proc.returncode != 0:
         msg = "Compilation error:\n"
-        msg += py_str(out)
+        msg += _py_str(out)
         msg += "\nCommand line: " + " ".join(cmd)
         raise RuntimeError(msg)
 
@@ -441,6 +439,6 @@ def _windows_compile(output, objects, options, cwd=None, ccache_env=None):
     if proc.returncode != 0:
         msg = "Compilation error:\n"
         msg += " ".join(cmd) + "\n"
-        msg += py_str(out)
+        msg += _py_str(out)
 
         raise RuntimeError(msg)

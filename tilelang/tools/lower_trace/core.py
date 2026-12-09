@@ -185,7 +185,7 @@ def _inspect_module_source(mod) -> str:
 
 def _make_patched_source_module(original_module, patched_source: str):
     """Build a real TVM ``CSourceModule`` carrying user-edited source."""
-    import tvm.runtime._ffi_api as _ffi_api
+    import tvm_tirx.runtime._ffi_api as _ffi_api
 
     try:
         module_format = original_module.format

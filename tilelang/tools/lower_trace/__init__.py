@@ -58,7 +58,7 @@ def lower_trace(
 
     Parameters
     ----------
-    func_or_mod : PrimFunc or IRModule
+    func_or_mod : tirx.Function or IRModule
         The starting IR.
     passes : Pass or list[Pass] or list[tuple[str, Pass]]
         A single pass, a list of passes, or a list of (name, pass) pairs.
@@ -76,7 +76,7 @@ def lower_trace(
         ``name``, ``before_script``, ``after_script``, ``diff_lines``,
         ``insertions``, ``deletions``, ``changed``.
     """
-    from tilelang import tvm
+    import tvm_tirx as tvm
     from .diff import unified_diff
 
     mode = str(mode).strip().lower()

@@ -25,13 +25,14 @@ import os
 from os.path import join, exists
 
 import tvm_ffi
-from tvm.base import py_str
-import tvm.runtime
-import tvm.target
-
-from tvm.contrib import utils
+import tvm_tirx as tvm
+from tvm_tirx.support import utils
 
 logger = logging.getLogger(__name__)
+
+
+def _py_str(x):
+    return x.decode("utf-8", errors="replace") if isinstance(x, (bytes, bytearray)) else str(x)
 
 
 def find_lld(required=True):
@@ -54,7 +55,7 @@ def find_lld(required=True):
     matches the major llvm version that built with tvm
     """
     lld_list = []
-    major = tvm.target.codegen.llvm_version_major(allow_none=True)
+    major = tvm.codegen.llvm.version_major(allow_none=True)
     if major is not None:
         lld_list += [f"ld.lld-{major}.0"]
         lld_list += [f"ld.lld-{major}"]
@@ -101,7 +102,7 @@ def rocm_link(in_file, out_file, lld=None):
 
     if proc.returncode != 0:
         msg = "Linking error using ld.lld:\n"
-        msg += py_str(out)
+        msg += _py_str(out)
         raise RuntimeError(msg)
 
 
@@ -177,7 +178,7 @@ def callback_rocm_bitcode_path(rocdl_dir=None):
         elif "isa_version" not in n and n not in {"irif"}:
             raise RuntimeError("could not find bitcode " + n)
 
-    return tvm.runtime.convert(bitcode_files)
+    return tvm_ffi.convert(bitcode_files)
 
 
 def parse_compute_version(compute_version):

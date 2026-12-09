@@ -15,7 +15,7 @@ import time
 from collections.abc import Mapping
 from dataclasses import dataclass
 
-from tvm.ir import _ffi_instrument_api
+from tvm_tirx.ir.transform import _ffi_transform_api as _ffi_instrument_api
 
 from tilelang.instrumentation import (
     PassInstrumentationTool,

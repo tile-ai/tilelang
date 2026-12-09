@@ -3,9 +3,8 @@ from functools import wraps
 from collections.abc import Callable
 
 import torch
-from tvm import tirx
-
-from tilelang import tvm as tvm
+import tvm_tirx as tvm
+from tvm_tirx import tirx
 
 from ..base import BaseKernelAdapter
 from tilelang.engine.param import KernelParam
@@ -17,7 +16,7 @@ class MetalKernelAdapter(BaseKernelAdapter):
         params: list[KernelParam],
         result_idx: list[int],
         #  target: Union[str, Target],
-        func_or_mod: tirx.PrimFunc | tvm.IRModule,
+        func_or_mod: tirx.Function | tvm.IRModule,
         #  host_mod: Optional[tvm.IRModule] = None,
         device_mod: tvm.IRModule | None = None,
         kernel_global_source: str | None = None,
@@ -26,7 +25,7 @@ class MetalKernelAdapter(BaseKernelAdapter):
         #  compile_flags: Optional[List[str]] = None
     ):
         self.kernel_global_source = kernel_global_source
-        if isinstance(func_or_mod, tirx.PrimFunc):
+        if isinstance(func_or_mod, tirx.Function):
             func_name = func_or_mod.attrs["global_symbol"]
         else:
             func_name = func_or_mod.__name__

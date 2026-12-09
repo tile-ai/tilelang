@@ -1,6 +1,6 @@
 /*!
  * \file mark_cpu_atomics.cc
- * \brief Mark PrimFuncs that call atomic ops, for the CPU parallel-grid pass.
+ * \brief Mark Functions that call atomic ops, for the CPU parallel-grid pass.
  *
  * Both atomic forms are lowered to plain read-modify-write long before the
  * tail of the CPU pipeline (region forms `tl.tileop.atomic*` inside
@@ -14,10 +14,16 @@
 
 #include "cpu/op/builtin.h"
 #include "support/check.h"
-#include <tvm/tirx/analysis.h>
-#include <tvm/tirx/op.h>
+
+#include <tvm/ffi/reflection/registry.h>
+#include <tvm/ir/expr.h>
+#include <tvm/ir/op.h>
+#include <tvm/tirx/function.h>
 #include <tvm/tirx/stmt_functor.h>
 #include <tvm/tirx/transform.h>
+
+#include <string_view>
+#include <utility>
 
 namespace tvm {
 namespace tl {
@@ -31,31 +37,45 @@ using namespace tirx::transform;
 
 namespace {
 
-bool HasAtomicCall(const Stmt &body) {
-  bool found = false;
-  PostOrderVisit(body, [&](const ObjectRef &node) {
-    if (const auto *call = node.as<CallNode>()) {
-      if (const auto *op = call->op.as<OpNode>();
-          op && (op->name.find("tl.atomic") == 0 ||
-                 op->name.find("tl.tileop.atomic") == 0)) {
+class AtomicCallFinder : public StmtExprVisitor {
+ public:
+  using StmtExprVisitor::Visit;
+  using StmtExprVisitor::Visit_;
+
+  ffi::Optional<ffi::VisitInterrupt> Visit_(const CallObj *call) final {
+    if (const auto *op = call->op.as<OpObj>()) {
+      std::string_view name(op->name.data(), op->name.size());
+      if (name.starts_with("tl.atomic") ||
+          name.starts_with("tl.tileop.atomic")) {
         found = true;
+        return ffi::VisitInterrupt{};
       }
     }
-  });
-  return found;
+    return StmtExprVisitor::Visit_(call);
+  }
+
+  bool found{false};
+};
+
+bool HasAtomicCall(const Stmt &body) {
+  auto finder = ffi::make_object<AtomicCallFinder>();
+  finder->Visit(body);
+  return finder->found;
 }
 
 } // namespace
 
 tvm::transform::Pass MarkCPUAtomics() {
-  auto pass_func = [](PrimFunc func, const IRModule &mod,
-                      const tvm::transform::PassContext &ctx) -> PrimFunc {
+  auto pass_func = [](tirx::Function func, IRModule mod,
+                      tvm::transform::PassContext ctx) -> tirx::Function {
+    (void)mod;
+    (void)ctx;
     if (HasAtomicCall(func->body)) {
-      return WithAttr(std::move(func), attr::kCPUHadAtomics, Bool(true));
+      return WithAttr(std::move(func), attr::kCPUHadAtomics, true);
     }
     return func;
   };
-  return CreatePrimFuncPass(pass_func, 0, "tl.MarkCPUAtomics", {});
+  return CreateFunctionPass(pass_func, 0, "tl.MarkCPUAtomics");
 }
 
 TVM_FFI_STATIC_INIT_BLOCK() {

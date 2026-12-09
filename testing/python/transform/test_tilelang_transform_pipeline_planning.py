@@ -1,11 +1,11 @@
 from tilelang import tvm as tvm
 import tilelang as tl
 import pytest
+import tvm_ffi
 import tilelang.testing
 from tilelang.testing.ir import collect_nodes
 from tilelang.backend.target import determine_target
 import tilelang.language as T
-from tvm.tirx.stmt_functor import post_order_visit
 
 auto_target = tvm.target.Target(determine_target("auto"))
 sm80_target = tvm.target.Target({"kind": "cuda", "arch": "sm_80"})
@@ -40,10 +40,10 @@ def _collect_pipeline_loop_annotations(func):
     annos = []
 
     def _visit(node):
-        if isinstance(node, tvm.tirx.For) and "software_pipeline_stage" in node.annotations:
+        if isinstance(node, tvm.ir.For) and "software_pipeline_stage" in node.annotations:
             annos.append(node.annotations)
 
-    post_order_visit(func.body, _visit)
+    tvm_ffi.structural_walk(func.body, _visit, order="post")
     return annos
 
 
@@ -128,14 +128,14 @@ def test_pipeline_planning_before_after_copy_gemm_num_stages_plan():
 def test_pipeline_planning_before_after_copy_consumer_num_stages_plan():
     @T.prim_func
     def before(A: T.Tensor((64,), T.float16), C: T.Tensor((64,), T.float16)):
-        S = T.alloc_buffer((16,), dtype=T.float16, scope="shared")
+        S = T.alloc_shared((16,), T.float16)
         for i in T.Pipelined(4, num_stages=2):
             T.copy(A[i * 16], S)
             T.copy(S, C[i * 16])
 
     @T.prim_func
     def after(A: T.Tensor((64,), T.float16), C: T.Tensor((64,), T.float16)):
-        S = T.alloc_buffer((16,), dtype=T.float16, scope="shared")
+        S = T.alloc_shared((16,), T.float16)
         for i in T.serial(
             4,
             annotations={
@@ -160,7 +160,7 @@ def test_pipeline_planning_before_after_loop_local_alloc_plan():
     @T.prim_func
     def before(A: T.Tensor((64,), T.float16), C: T.Tensor((64,), T.float16)):
         for i in T.Pipelined(4, num_stages=2):
-            S = T.alloc_buffer((16,), dtype=T.float16, scope="shared")
+            S = T.alloc_shared((16,), T.float16)
             T.copy(A[i * 16], S)
             T.copy(S, C[i * 16])
 
@@ -180,7 +180,7 @@ def test_pipeline_planning_before_after_loop_local_alloc_plan():
                 "tl_pipelined_num_stages": T.int32(2),
             },
         ):
-            S = T.alloc_buffer((16,), dtype=T.float16, scope="shared")
+            S = T.alloc_shared((16,), T.float16)
             T.copy(A[i * 16], S)
             T.copy(S, C[i * 16])
 
@@ -501,7 +501,7 @@ def test_pipeline_planning_before_after_tcgen05_gemm_plan():
 def test_pipeline_planning_before_after_explicit_plan_drops_replayable_bind_slot():
     @T.prim_func
     def before(A: T.Tensor((64,), T.float16), C: T.Tensor((64,), T.float16)):
-        S = T.alloc_buffer((16,), dtype=T.float16, scope="shared")
+        S = T.alloc_shared((16,), T.float16)
         for i in T.Pipelined(4, order=[1, 0], stage=[0, 1]):
             base: T.int32 = i * 16
             T.copy(A[base], S)
@@ -509,7 +509,7 @@ def test_pipeline_planning_before_after_explicit_plan_drops_replayable_bind_slot
 
     @T.prim_func
     def after(A: T.Tensor((64,), T.float16), C: T.Tensor((64,), T.float16)):
-        S = T.alloc_buffer((16,), dtype=T.float16, scope="shared")
+        S = T.alloc_shared((16,), T.float16)
         for i in T.serial(
             4,
             annotations={
@@ -537,7 +537,7 @@ def test_pipeline_planning_before_after_explicit_plan_drops_replayable_bind_slot
 def test_pipeline_planning_before_after_explicit_plan_keeps_pipeline_buffer_bind_slot():
     @T.prim_func
     def before(A: T.Tensor((64,), T.float16), C: T.Tensor((64,), T.float16)):
-        S = T.alloc_buffer((16,), dtype=T.float16, scope="shared")
+        S = T.alloc_shared((16,), T.float16)
         for i in T.Pipelined(4, order=[0, 1, 2], stage=[0, 1, 1]):
             base: T.int32 = i * 16
             T.copy(A[base], S)
@@ -546,7 +546,7 @@ def test_pipeline_planning_before_after_explicit_plan_keeps_pipeline_buffer_bind
 
     @T.prim_func
     def after(A: T.Tensor((64,), T.float16), C: T.Tensor((64,), T.float16)):
-        S = T.alloc_buffer((16,), dtype=T.float16, scope="shared")
+        S = T.alloc_shared((16,), T.float16)
         for i in T.serial(
             4,
             annotations={
@@ -894,8 +894,7 @@ def test_pipeline_planning_keeps_disjoint_thread_copy_regions(threads_x, threads
     assert stages[:2] == [0, 0]
     assert all(stage > 0 for stage in stages[2:])
     tl.transform.InjectSoftwarePipeline()(mod)
-    with sm80_target:
-        tl.lower(before, target=sm80_target)
+    tl.lower(before, target=sm80_target)
 
 
 @tilelang.testing.requires_cuda
@@ -1058,7 +1057,7 @@ def test_pipeline_planning_skips_transitive_tma_pipeline():
 
     mod = _run_pipeline_planning(before, sm90_target)
     assert not _collect_pipeline_loop_annotations(mod["main"])
-    loops = collect_nodes(mod["main"], tvm.tirx.For)
+    loops = collect_nodes(mod["main"], tvm.ir.For)
     assert all("num_stages" not in loop.annotations for loop in loops)
     tl.transform.InjectSoftwarePipeline()(mod)
 

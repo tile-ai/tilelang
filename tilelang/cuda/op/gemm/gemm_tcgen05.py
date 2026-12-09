@@ -14,10 +14,9 @@ from tilelang.cuda.intrinsics.macro.tcgen05_macro_generator import (
 from tilelang import language as T
 from tilelang.utils.language import retrieve_ptr
 from tilelang.transform.simplify import _Simplify
-from tvm import tirx
-from tvm.target import Target
-from tvm.ir import Range
-from tvm.arith import Analyzer
+from tvm_tirx.target import Target
+from tvm_tirx.ir import Expr, Range, Var
+from tvm_tirx.sym import Analyzer
 from collections.abc import Callable
 
 
@@ -74,7 +73,7 @@ class GemmTCGEN5(GemmBase):
 
     def _assign_layouts(self, mma_emitter: TensorCoreIntrinEmitter, layout_map: dict) -> None:
         if self.A in layout_map:
-            if self.A.scope() == "shared.tmem":
+            if str(self.A.scope()) == "shared.tmem":
                 mma_emitter._assign_a_tmem_layout(layout_map[self.A])
             else:
                 mma_emitter._assign_a_shared_layout(layout_map[self.A])
@@ -87,11 +86,11 @@ class GemmTCGEN5(GemmBase):
         # Since TCGEN5MMA atoms provided by CUTLASS always have an internal
         # `elect_one_sync()`, we check if we are calling it using full warps
         warp_size = 32
-        assert analyzer.can_prove(thread_bounds.min % warp_size == 0 and thread_bounds.extent % warp_size == 0), (
+        assert analyzer.can_prove(thread_bounds.begin % warp_size == 0) and analyzer.can_prove(thread_bounds.extent % warp_size == 0), (
             "TCGEN5MMA requires thread bounds to be multiples of warp size (32) and aligned to warps."
         )
 
-    def infer_shared_layout(self, buffer: tirx.Buffer, continuity: int) -> Callable[[tirx.Buffer], Layout]:
+    def infer_shared_layout(self, buffer: Var, continuity: int) -> Callable[[Var], Layout]:
         """Infer a standard shared-memory swizzle layout for TCGEN05 operands."""
         elem_bits = buffer.dtype.bits
         vectorized_size = 128 // elem_bits
@@ -141,8 +140,8 @@ class GemmTCGEN5(GemmBase):
         layout_map: dict,
         target: Target,
         thread_bounds: Range,
-        thread_index: tirx.PrimExpr,
-        mbar_phase_expr: tirx.PrimExpr | None = None,
+        thread_index: Expr,
+        mbar_phase_expr: Expr | None = None,
     ):
         """Lower the GEMM tile-op into a TIR prim_func containing TCGEN5MMA calls."""
         thread_nums = thread_bounds.extent
@@ -159,11 +158,11 @@ class GemmTCGEN5(GemmBase):
         mma_emitter.get_tcgen5_mma_meta(int(self.M), int(self.N), k, disable_2cta=not use_2cta)
         enable_2cta = mma_emitter.tcgen05_meta.enable_2cta
 
-        if self.A.scope() not in {"shared", "shared.dyn", "shared.tmem"}:
+        if str(self.A.scope()) not in {"shared", "shared.dyn", "shared.tmem"}:
             raise ValueError(f"Unsupported A scope for TCGEN5MMA: {self.A.scope()}")
-        if self.B.scope() not in {"shared", "shared.dyn"}:
+        if str(self.B.scope()) not in {"shared", "shared.dyn"}:
             raise ValueError(f"Unsupported B scope for TCGEN5MMA: {self.B.scope()}")
-        if self.C.scope() != "shared.tmem":
+        if str(self.C.scope()) != "shared.tmem":
             raise ValueError(f"TCGEN5MMA expects C in shared.tmem, got {self.C.scope()}")
         if self.wg_wait not in (0, -1):
             raise ValueError("TCGEN5MMA only accepts wg_wait in {0, -1}")
@@ -198,7 +197,7 @@ class GemmTCGEN5(GemmBase):
 
         @T.prim_func
         def _gemm_ss_cond() -> None:
-            if cluster_cond and thread_index // 32 == thread_bounds.min // warp_size:
+            if cluster_cond and thread_index // 32 == thread_bounds.begin // warp_size:
                 mma_emitter.tcgen05mma(A_shared, B_shared, C_local, mbarptr, clear_accum)
             if not self.is_tcgen05:
                 T.mbarrier_wait_parity(mbar, mbar_phase)

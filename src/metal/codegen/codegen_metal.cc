@@ -4,41 +4,74 @@
 #include "codegen_metal.h"
 #include "config.h"
 
-#include <tvm/arith/analyzer.h>
 #include <tvm/ffi/reflection/registry.h>
+#include <tvm/ir/expr.h>
+#include <tvm/ir/function.h>
+#include <tvm/ir/module.h>
+#include <tvm/ir/prim/op.h>
 #include <tvm/runtime/logging.h>
+#include <tvm/runtime/memory_scope.h>
+#include <tvm/sym/analyzer.h>
+#include <tvm/tirx/expr.h>
+#include <tvm/tirx/function.h>
+#include <tvm/tirx/op/memory.h>
 #include <tvm/tirx/stmt_functor.h>
 #include <tvm/tirx/transform.h>
+#include <tvm/tirx/type.h>
 
 #include <algorithm>
 #include <cmath>
+#include <cstdint>
 #include <functional>
 #include <sstream>
 #include <string>
 #include <unordered_map>
+#include <unordered_set>
 #include <utility>
 #include <vector>
 
 #include "metal/op/builtin.h"
-#include "runtime/thread_storage_scope.h"
-#include "target/build_common.h"
-#include "target/metal/metal_fallback_module.h"
+#include "op/builtin.h"
+#include "op/utils.h"
+#include "support/check.h"
+#include "support/tirx_compat.h"
 
 namespace tvm {
 namespace codegen {
 
 namespace {
 
-class CooperativeTensorUseCollector : public StmtExprVisitor {
-public:
-  void VisitStmt_(const AllocBufferNode *op) final {
-    if (op->buffer.scope() == "metal.cooperative_tensor") {
-      uses_cooperative_tensor = true;
+const VarObj *UnwrapBufferVar(const Expr &expr) {
+  if (const auto *var = expr.as<VarObj>()) {
+    return var;
+  }
+  if (const auto *call = expr.as<CallObj>();
+      call != nullptr && call->op.same_as(tirx::tensor_data_ptr_op()) &&
+      !call->args.empty()) {
+    return call->args[0].as<VarObj>();
+  }
+  return nullptr;
+}
+
+class CooperativeTensorUseCollector : public tirx::StmtExprVisitor {
+ public:
+  using StmtExprVisitor::Visit;
+  using StmtExprVisitor::Visit_;
+
+  ffi::Optional<ffi::VisitInterrupt> Visit_(const BindObj *op) final {
+    if (const auto *call = op->value.as<CallObj>();
+        call != nullptr && call->op.same_as(tirx::alloc_tensor_op()) &&
+        !call->ty_args.empty()) {
+      if (const auto *tensor_ty = call->ty_args[0].as<tirx::TensorTypeObj>()) {
+        if (tensor_ty->scope.name() == "metal.cooperative_tensor") {
+          uses_cooperative_tensor = true;
+        }
+      }
     }
-    StmtExprVisitor::VisitStmt_(op);
+    return StmtExprVisitor::Visit_(op);
   }
 
-  void VisitExpr_(const CallNode *op) final {
+  ffi::Optional<ffi::VisitInterrupt> Visit_(const CallObj *op) final {
     if (op->op.same_as(tl::cooperative_tensor_load()) ||
         op->op.same_as(tl::cooperative_tensor_store())) {
       uses_cooperative_tensor = true;
@@ -47,11 +80,107 @@ public:
                op->op.same_as(tl::cooperative_tensor_multiply_accumulate())) {
       uses_cooperative_tensor = true;
     }
-    StmtExprVisitor::VisitExpr_(op);
+    return StmtExprVisitor::Visit_(op);
   }
 
   bool uses_cooperative_tensor{false};
   bool needs_fragment_lane_vars{false};
+};
+
+class ConstFolder : public tirx::StmtExprMutator {
+ public:
+  using StmtExprMutator::Mutate;
+  using StmtExprMutator::Mutate_;
+
+  explicit ConstFolder(sym::Analyzer *analyzer) : analyzer_(analyzer) {}
+
+  ffi::UnchangedOr<ffi::Any> Mutate(ffi::AnyView input,
+                                    ffi::InplaceMode inplace_mode) final {
+    auto res = StmtExprMutator::Mutate(input, inplace_mode);
+    if (input.as<ExprObj>() != nullptr) {
+      Expr orig = input.cast<Expr>();
+      Expr cur = res.IsUnchanged() ? orig : std::move(res).ValueUnchecked().cast<Expr>();
+      if (auto pe = cur.as<PrimExpr>()) {
+        if (!pe.value().as<IntImmObj>() && !pe.value().as<VarObj>()) {
+          PrimExpr simplified = (*analyzer_)->Simplify(pe.value());
+          if (!simplified.same_as(orig)) {
+            return ffi::Any(Expr(std::move(simplified)));
+          }
+          return ffi::Unchanged();
+        }
+      }
+      if (!cur.same_as(orig)) {
+        return ffi::Any(std::move(cur));
+      }
+      return ffi::Unchanged();
+    }
+    return res;
+  }
+
+ private:
+  sym::Analyzer *analyzer_;
+};
+
+class LocalVarCollector : public tirx::StmtExprVisitor {
+ public:
+  using StmtExprVisitor::Visit;
+  using StmtExprVisitor::Visit_;
+
+  ffi::Optional<ffi::VisitInterrupt> Visit_(const BindObj *op) final {
+    local_vars.push_back(op->var.get());
+    return StmtExprVisitor::Visit_(op);
+  }
+
+  ffi::Optional<ffi::VisitInterrupt> Visit_(const ForObj *op) final {
+    local_vars.push_back(op->var.get());
+    return StmtExprVisitor::Visit_(op);
+  }
+
+  std::vector<const VarObj *> local_vars;
+};
+
+class ForBodyCTScanner : public tirx::StmtExprVisitor {
+ public:
+  using StmtExprVisitor::Visit;
+  using StmtExprVisitor::Visit_;
+
+  ForBodyCTScanner(
+      const std::unordered_set<Var, ffi::ObjectPtrHash, ffi::ObjectPtrEqual> &ct_c_inlined,
+      const std::unordered_map<Var, std::string, ffi::ObjectPtrHash, ffi::ObjectPtrEqual>
+          &ct_dtype)
+      : ct_c_inlined_(ct_c_inlined), ct_dtype_(ct_dtype) {}
+
+  ffi::Optional<ffi::VisitInterrupt> Visit_(const BindObj *op) final {
+    if (const auto *call = op->value.as<CallObj>();
+        call != nullptr && call->op.same_as(tirx::alloc_tensor_op())) {
+      body_has_alloc = true;
+    }
+    return StmtExprVisitor::Visit_(op);
+  }
+
+  ffi::Optional<ffi::VisitInterrupt> Visit_(const CallObj *op) final {
+    if (op->op.same_as(tl::cooperative_tensor_fill()) ||
+        op->op.same_as(tl::cooperative_tensor_load()) ||
+        op->op.same_as(tl::cooperative_tensor_store()) ||
+        op->op.same_as(tl::cooperative_tensor_multiply_accumulate())) {
+      if (op->args.size() >= 2 && !op->args[1].as<IntImmObj>()) {
+        if (const VarObj *var = UnwrapBufferVar(op->args[0])) {
+          Var var_ref = ffi::GetRef<Var>(var);
+          needs_ct_index_const =
+              needs_ct_index_const || ct_c_inlined_.count(var_ref) != 0 ||
+              ct_dtype_.count(var_ref) != 0;
+        }
+      }
+    }
+    return StmtExprVisitor::Visit_(op);
+  }
+
+  bool body_has_alloc{false};
+  bool needs_ct_index_const{false};
+
+ private:
+  const std::unordered_set<Var, ffi::ObjectPtrHash, ffi::ObjectPtrEqual> &ct_c_inlined_;
+  const std::unordered_map<Var, std::string, ffi::ObjectPtrHash, ffi::ObjectPtrEqual> &ct_dtype_;
 };
 
 std::string MetalAddressSpaceForStorageScope(const std::string &scope) {
@@ -69,34 +198,59 @@ std::string MetalAddressSpaceForStorageScope(const std::string &scope) {
   return "";
 }
 
-} // namespace
+int LaunchTagWorkDim(const ffi::String &tag) {
+  if (tag == "tirx.use_dyn_shared_memory") {
+    return 0;
+  }
+  std::string_view sv(tag.data(), tag.size());
+  if (sv.ends_with(".z")) {
+    return 3;
+  }
+  if (sv.ends_with(".y")) {
+    return 2;
+  }
+  if (sv.ends_with(".x")) {
+    return 1;
+  }
+  if (sv == "threadIdx" || sv == "blockIdx") {
+    return 1;
+  }
+  return 0;
+}
 
-void CodeGenTileLangMetal::InitFuncState(const PrimFunc &f) {
+}  // namespace
+
+void CodeGenTileLangMetal::InitFuncState(const tirx::Function &f) {
   CodeGenTileLangCBase::InitFuncState(f);
   emitted_frag_lane_vars_ = false;
   emitted_metal_simdgroup_id_ = false;
-  thread_idx_x_var_ = Var();
-  block_idx_x_var_ = Var();
-  block_idx_y_var_ = Var();
+  thread_idx_x_var_ = std::nullopt;
+  block_idx_x_var_ = std::nullopt;
+  block_idx_y_var_ = std::nullopt;
   active_mlx_swizzle_panel_ = 0;
   active_mlx_swizzle_log_ = 0;
   ct_c_inlined_.clear();
   ct_c_storage_elided_.clear();
   cooperative_tensor_dtype_.clear();
   simdgroup_dtype_.clear();
-  CooperativeTensorUseCollector ct_collector;
-  ct_collector(f->body);
-  uses_cooperative_tensor_ = ct_collector.uses_cooperative_tensor;
-  needs_fragment_lane_vars_ = ct_collector.needs_fragment_lane_vars;
+  auto ct_collector = ffi::make_object<CooperativeTensorUseCollector>();
+  ct_collector->Visit(f->body);
+  uses_cooperative_tensor_ = ct_collector->uses_cooperative_tensor;
+  needs_fragment_lane_vars_ = ct_collector->needs_fragment_lane_vars;
   // analyze the data;
-  for (Var arg : f->params) {
-    if (arg.dtype().is_handle()) {
-      alloc_storage_scope_[arg.get()] = "global";
+  for (const Var &arg : f->params) {
+    if (arg->ty.as<tirx::TensorTypeObj>() != nullptr ||
+        arg->ty.as<PtrTypeObj>() != nullptr ||
+        (arg->ty.as<PrimTypeObj>() != nullptr &&
+         arg->ty.as_or_throw<PrimType>().MatchesCode(
+             DLDataTypeCode::kDLOpaqueHandle))) {
+      alloc_storage_scope_[arg.get()] = runtime::MemoryScope::Global();
     }
   }
 }
 
-CodeGenTileLangMetal::CodeGenTileLangMetal(Target target) : target_(target) {
+CodeGenTileLangMetal::CodeGenTileLangMetal(Target target)
+    : target_(std::move(target)) {
   restrict_keyword_ = "__restrict";
   decl_stream << "union __TVMArgUnion {\n"
               << " int v_int[2];\n"
@@ -116,30 +270,17 @@ void CodeGenTileLangMetal::EmitPreamble_(std::ostream &os) const {
 }
 
 void CodeGenTileLangMetal::AddFunction(const GlobalVar &gvar,
-                                       const PrimFunc &func) {
-  // NOTE: There is no inter-function calls among Metal kernels.
-  // For now we keep the metal codegen without inter-function call
-  // process.
-  // We can switch to follow the flow with inter-function call process
-  // after the Metal function declaration is properly printed.
-  // In Metal, for PrimFuncs with signature
-  //    def func(A: Buffer, B: Buffer, x: int, y: float) -> None
-  // where there are trailing pod parameters, the codegen emits a struct
-  //    struct func_params{ x: int; y: float; }
-  // for the function. In the flow of inter-function call process,
-  // the struct will be emitted for every time a function is declared.
-  // So consequently there are duplicate appearances of a same struct,
-  // which makes the Metal compiler unable to recognize.
-
+                                       const tirx::Function &func) {
+  (void)gvar;
   // clear previous generated state.
   this->InitFuncState(func);
   // skip the first underscore, so SSA variable starts from _1
   name_supply_->FreshName("v_");
 
   // add to alloc buffer type.
-  auto global_symbol = func->GetAttr<ffi::String>(tvm::attr::kGlobalSymbol);
+  auto global_symbol = func->GetAttr(tvm::attr::kGlobalSymbol);
   TVM_FFI_ICHECK(global_symbol.has_value())
-      << "CodeGenC: Expect PrimFunc to have the global_symbol attribute";
+      << "CodeGenC: Expect tirx::Function to have the global_symbol attribute";
 
   // Function header.
   int64_t max_total_threads_per_threadgroup = 0;
@@ -155,12 +296,12 @@ void CodeGenTileLangMetal::AddFunction(const GlobalVar &gvar,
       if (!extent.has_value()) {
         continue;
       }
-      auto *extent_imm = extent.value().as<IntImmNode>();
-      if (!extent_imm) {
+      auto extent_val = tl::AsConstInt(extent.value());
+      if (!extent_val.has_value()) {
         is_static_thread_extent = false;
         break;
       }
-      total_threads *= extent_imm->value;
+      total_threads *= *extent_val;
       has_thread_extent = true;
     }
     if (has_thread_extent && is_static_thread_extent && total_threads > 0) {
@@ -177,32 +318,40 @@ void CodeGenTileLangMetal::AddFunction(const GlobalVar &gvar,
 
   // Buffer arguments
   size_t num_buffer = 0;
-  size_t limit =
-      target_->GetAttr<Integer>("max_function_args").value().IntValue();
+  size_t limit = static_cast<size_t>(
+      target_->GetAttr<int64_t>("max_function_args").value_or(31));
   if (func->params.size() > limit) {
     LOG(WARNING) << "Probably you won't be able to execute your kernel due to "
                     "high number of "
                     "buffers in the kernel";
   }
-  bool no_alias = func->HasNonzeroAttr(tirx::attr::kNoAlias);
-  std::unordered_set<const VarNode *> non_restrict;
-  if (auto opt =
-          func->GetAttr<ffi::Array<tirx::Var>>(tl::attr::kNonRestrictParams)) {
-    for (const tirx::Var &v : opt.value()) {
+  bool no_alias = func->HasNonzeroAttr(tirx::attr::kNoAlias.name);
+  std::unordered_set<const VarObj *> non_restrict;
+  if (auto opt = func->GetAttr<ffi::Array<Var>>(tl::attr::kNonRestrictParams)) {
+    for (const Var &v : opt.value()) {
       non_restrict.insert(v.get());
     }
   }
   std::unordered_set<int> readonly_param_indices;
   if (auto opt =
-          func->GetAttr<ffi::Array<Integer>>("tl.readonly_param_indices")) {
-    for (const auto &idx : opt.value()) {
-      readonly_param_indices.insert(static_cast<int>(idx->value));
+          func->GetAttr<ffi::Array<IntImm>>("tl.readonly_param_indices")) {
+    for (const IntImm &idx : opt.value()) {
+      readonly_param_indices.insert(static_cast<int>(tl::IntImmVal(idx)));
     }
   }
   for (size_t i = 0; i < func->params.size(); ++i, ++num_buffer) {
     Var v = func->params[i];
-    if (!v.dtype().is_handle())
+    Type vty = v->ty;
+    if (const auto *tensor_ty = vty.as<tirx::TensorTypeObj>()) {
+      vty = tensor_ty->DataPtrType();
+    }
+    const auto *ptr = vty.as<PtrTypeObj>();
+    bool is_opaque_handle =
+        vty.as<PrimTypeObj>() != nullptr &&
+        vty.as_or_throw<PrimType>().MatchesCode(DLDataTypeCode::kDLOpaqueHandle);
+    if (ptr == nullptr && !is_opaque_handle) {
       break;
+    }
     this->stream << "  ";
     std::string vid = AllocVarID(v.get());
     if (readonly_param_indices.count(static_cast<int>(i))) {
@@ -212,13 +361,10 @@ void CodeGenTileLangMetal::AddFunction(const GlobalVar &gvar,
     if (it != alloc_storage_scope_.end()) {
       PrintStorageScope(it->second, this->stream);
     }
-    PrintType(GetType(v), this->stream);
-    // Register handle data type
-    // TODO(tvm-team): consider simply keep type info in the
-    // type annotation(via a normalizing rewriting).
-    if (auto *ptr = v->type_annotation.as<PointerTypeNode>()) {
-      if (auto *prim = ptr->element_type.as<PrimTypeNode>()) {
-        RegisterHandleType(v.get(), prim->dtype);
+    PrintType(vty, this->stream);
+    if (ptr != nullptr) {
+      if (const auto *prim = ptr->element_type.as<PrimTypeObj>()) {
+        RegisterHandleType(v.get(), ffi::GetRef<PrimType>(prim));
       }
     }
     if (no_alias && !non_restrict.count(v.get())) {
@@ -238,24 +384,25 @@ void CodeGenTileLangMetal::AddFunction(const GlobalVar &gvar,
     decl_stream << "struct " << arg_buf_type << " {\n";
     for (size_t i = num_buffer; i < func->params.size(); ++i) {
       Var v = func->params[i];
-      TVM_FFI_ICHECK(!v.dtype().is_handle());
+      PrimType vty = v->ty.as_or_throw<PrimType>();
+      TVM_FFI_ICHECK(!vty.MatchesCode(DLDataTypeCode::kDLOpaqueHandle));
       std::string vid = AllocVarID(v.get());
       std::ostringstream vref;
-      if (v.dtype().bits() == 32) {
+      if (vty.bits() == 32) {
         decl_stream << "  ";
-        PrintType(v.dtype(), decl_stream);
+        PrintType(vty, decl_stream);
         decl_stream << " " << vid << "[2];\n";
         vref << varg << "." << vid << "[0]";
-      } else if (v.dtype().bits() == 64) {
+      } else if (vty.bits() == 64) {
         decl_stream << "  ";
-        PrintType(v.dtype(), decl_stream);
+        PrintType(vty, decl_stream);
         decl_stream << " " << vid << ";\n";
         vref << varg << "." << vid;
       } else {
         // For non 32bit type, ref through arg union.
         decl_stream << "  __TVMArgUnion " << vid << ";\n";
         vref << varg << "." << vid << ".v_";
-        PrintType(v.dtype(), vref);
+        PrintType(vty, vref);
       }
       var_idmap_[v.get()] = vref.str();
     }
@@ -265,26 +412,23 @@ void CodeGenTileLangMetal::AddFunction(const GlobalVar &gvar,
   TVM_FFI_ICHECK_EQ(name_supply_->FreshName("threadIdx"), "threadIdx");
   TVM_FFI_ICHECK_EQ(name_supply_->FreshName("blockIdx"), "blockIdx");
   int work_dim = 0;
-  auto launch_params =
-      func->GetAttr<ffi::Array<ffi::String>>(tirx::attr::kKernelLaunchParams)
-          .value();
-  for (const auto &tag : launch_params) {
-    if (tag != runtime::launch_param::kUseDynamicSharedMemoryTag) {
-      runtime::ThreadScope scope = runtime::ThreadScope::Create(tag);
-      work_dim = std::max(work_dim, scope.dim_index + 1);
+  if (auto opt_launch = func->GetAttr(tirx::attr::kKernelLaunchParams)) {
+    for (const auto &tag : opt_launch.value()) {
+      work_dim = std::max(work_dim, LaunchTagWorkDim(tag));
     }
   }
 
   if (work_dim != 0) {
     // use ushort by default for now
+    PrimType vec_uint = PrimType::UInt(thread_index_bits_, work_dim);
     stream << "  ";
-    PrintType(DataType::UInt(thread_index_bits_, work_dim), stream);
+    PrintType(vec_uint, stream);
     stream << " blockIdx [[threadgroup_position_in_grid]],\n";
     stream << "  ";
-    PrintType(DataType::UInt(thread_index_bits_, work_dim), stream);
+    PrintType(vec_uint, stream);
     stream << " __gridDim [[threadgroups_per_grid]],\n";
     stream << "  ";
-    PrintType(DataType::UInt(thread_index_bits_, work_dim), stream);
+    PrintType(vec_uint, stream);
     stream << " threadIdx [[thread_position_in_threadgroup]],\n";
     stream << "  uint __simd_group_id [[simdgroup_index_in_threadgroup]]\n";
     emitted_metal_simdgroup_id_ = true;
@@ -304,108 +448,117 @@ void CodeGenTileLangMetal::AddFunction(const GlobalVar &gvar,
   this->stream << "}\n\n";
 }
 
-void CodeGenTileLangMetal::BindThreadIndex(const IterVar &iv) {
-  TVM_FFI_ICHECK(!var_idmap_.count(iv->var.get()));
+void CodeGenTileLangMetal::BindThreadIndex(const PrimVar &var,
+                                           const ffi::String &thread_tag) {
+  TVM_FFI_ICHECK(!var_idmap_.count(var.get()));
   // if we only have threadIdx.x
   // metal will directly print as threadIdx
-  std::string vname = iv->thread_tag;
-  if (thread_work_dim_ <= 1) {
-    vname = vname.substr(0, iv->thread_tag.length() - 2);
+  std::string vname(thread_tag);
+  if (thread_work_dim_ <= 1 && vname.size() >= 2) {
+    vname = vname.substr(0, vname.size() - 2);
   }
-  var_idmap_[iv->var.get()] =
-      CastFromTo(vname, DataType::UInt(thread_index_bits_), iv->var.dtype());
-  if (iv->thread_tag == "threadIdx.x") {
-    thread_idx_x_var_ = iv->var;
-  } else if (iv->thread_tag == "blockIdx.x") {
-    block_idx_x_var_ = iv->var;
-  } else if (iv->thread_tag == "blockIdx.y") {
-    block_idx_y_var_ = iv->var;
+  var_idmap_[var.get()] =
+      CastFromTo(vname, PrimType::UInt(thread_index_bits_), var.ty());
+  if (thread_tag == "threadIdx.x") {
+    thread_idx_x_var_ = var;
+  } else if (thread_tag == "blockIdx.x") {
+    block_idx_x_var_ = var;
+  } else if (thread_tag == "blockIdx.y") {
+    block_idx_y_var_ = var;
   }
 }
 
-void CodeGenTileLangMetal::PrintType(DataType t,
-                                     std::ostream &os) { // NOLINT(*)
+void CodeGenTileLangMetal::PrintType(const PrimType &t,
+                                     std::ostream &os) {  // NOLINT(*)
   int lanes = t.lanes();
-  if (t.is_handle()) {
+  if (t.MatchesCode(DLDataTypeCode::kDLOpaqueHandle)) {
     TVM_FFI_ICHECK_EQ(lanes, 1) << "do not yet support vector types";
     os << "void*";
     return;
   }
 
-  if (t.is_void()) {
+  if (t.IsVoid()) {
     os << "void";
     return;
   }
-  if (t == DataType::Bool()) {
+  if (t == PrimType::Bool()) {
     os << "bool";
     return;
   }
-  if ((t.is_float16() || t.is_bfloat16()) && lanes > 4 && lanes <= 8 &&
-      lanes % 2 == 0) {
+  bool is_fp16 = t.MatchesElementType(DLDataTypeCode::kDLFloat, 16);
+  bool is_bf16 = t.MatchesElementType(DLDataTypeCode::kDLBfloat, 16);
+  if ((is_fp16 || is_bf16) && lanes > 4 && lanes <= 8 && lanes % 2 == 0) {
     os << "uint" << lanes / 2;
     return;
   }
   bool fail = false;
-  if (t.is_float()) {
+  if (t.MatchesCode(DLDataTypeCode::kDLFloat)) {
     if (lanes == 3) {
       os << "packed_";
     }
     switch (t.bits()) {
-    case 16:
-      os << "half";
-      break;
-    case 32:
-      os << "float";
-      break;
-    default:
-      fail = true;
-      break;
+      case 16:
+        os << "half";
+        break;
+      case 32:
+        os << "float";
+        break;
+      default:
+        fail = true;
+        break;
     }
-    if (!fail && lanes == 1)
-      return;
+    if (!fail && lanes == 1) return;
     if (!fail && (lanes >= 2 && lanes <= 4)) {
       os << lanes;
       return;
     }
-  } else if (t.is_uint() || t.is_int()) {
-    if (t.is_uint()) {
+  } else if (t.MatchesCode(DLDataTypeCode::kDLUInt) ||
+             t.MatchesCode(DLDataTypeCode::kDLInt) ||
+             t.MatchesCode(DLDataTypeCode::kDLBool)) {
+    if (t.MatchesCode(DLDataTypeCode::kDLUInt)) {
       os << 'u';
     }
     switch (t.bits()) {
-    case 8:
-      os << "char";
-      break;
-    case 16:
-      os << "short";
-      break;
-    case 32:
-      os << "int";
-      break;
-    case 64:
-      os << "long";
-      break;
-    case 1:
-      os << "bool";
-      break;
-    default:
-      fail = true;
-      break;
+      case 8:
+        os << "char";
+        break;
+      case 16:
+        os << "short";
+        break;
+      case 32:
+        os << "int";
+        break;
+      case 64:
+        os << "long";
+        break;
+      case 1:
+        os << "bool";
+        break;
+      default:
+        fail = true;
+        break;
     }
-    if (!fail && lanes == 1)
-      return;
+    if (!fail && lanes == 1) return;
     if (!fail && (lanes >= 2 && lanes <= 4)) {
       os << lanes;
       return;
     }
-  } else if (t.is_bfloat16()) {
-    os << "bfloat";
-    return;
+  } else if (is_bf16) {
+    if (lanes == 1) {
+      os << "bfloat";
+      return;
+    }
+    if (lanes >= 2 && lanes <= 4) {
+      if (lanes == 3) os << "packed_";
+      os << "bfloat" << lanes;
+      return;
+    }
   }
   LOG(FATAL) << "Cannot convert type " << t << " to Metal type";
 }
 
-void CodeGenTileLangMetal::PrintStorageSync(const CallNode *op) {
-  const std::string &sync = op->args[0].as<StringImmNode>()->value;
+void CodeGenTileLangMetal::PrintStorageSync(const CallObj *op) {
+  const std::string sync = op->args[0].as_or_throw<StringImm>()->value;
   if (sync == "warp") {
     // Metal has no per-simdgroup barrier; simdgroup_barrier synchronizes
     // the entire threadgroup (same as threadgroup_barrier).  We emit the
@@ -421,25 +574,28 @@ void CodeGenTileLangMetal::PrintStorageSync(const CallNode *op) {
   }
 }
 
-void CodeGenTileLangMetal::PrintVecElemLoad(const std::string &vec, DataType t,
-                                            int i,
-                                            std::ostream &os) { // NOLINT(*)
-  if (t.is_float16() && t.lanes() > 4) {
+void CodeGenTileLangMetal::PrintVecElemLoad(const std::string &vec,
+                                            const PrimType &t, int i,
+                                            std::ostream &os) {  // NOLINT(*)
+  if (t.MatchesElementType(DLDataTypeCode::kDLFloat, 16) && t.lanes() > 4) {
     os << "((thread half*)(&" << vec << "))[" << i << "]";
-  } else if (t.is_bfloat16() && t.lanes() > 4) {
+  } else if (t.MatchesElementType(DLDataTypeCode::kDLBfloat, 16) &&
+             t.lanes() > 4) {
     os << "((thread bfloat*)(&" << vec << "))[" << i << "]";
   } else {
     os << vec << "[" << i << "]";
   }
 }
 
-void CodeGenTileLangMetal::PrintVecElemStore(const std::string &vec, DataType t,
-                                             int i, const std::string &value) {
+void CodeGenTileLangMetal::PrintVecElemStore(const std::string &vec,
+                                             const PrimType &t, int i,
+                                             const std::string &value) {
   this->PrintIndent();
-  if (t.is_float16() && t.lanes() > 4) {
+  if (t.MatchesElementType(DLDataTypeCode::kDLFloat, 16) && t.lanes() > 4) {
     stream << "((thread half*)(&" << vec << "))[" << i << "] = " << value
            << ";\n";
-  } else if (t.is_bfloat16() && t.lanes() > 4) {
+  } else if (t.MatchesElementType(DLDataTypeCode::kDLBfloat, 16) &&
+             t.lanes() > 4) {
     stream << "((thread bfloat*)(&" << vec << "))[" << i << "] = " << value
            << ";\n";
   } else {
@@ -448,33 +604,42 @@ void CodeGenTileLangMetal::PrintVecElemStore(const std::string &vec, DataType t,
   }
 }
 
-void CodeGenTileLangMetal::PrintStorageScope(const std::string &scope,
-                                             std::ostream &os) { // NOLINT(*)
-  os << MetalAddressSpaceForStorageScope(scope) << " ";
+void CodeGenTileLangMetal::PrintStorageScope(const runtime::MemoryScope &scope,
+                                             std::ostream &os) {  // NOLINT(*)
+  os << MetalAddressSpaceForStorageScope(std::string(scope.name())) << " ";
 }
 
-void CodeGenTileLangMetal::VisitStmt_(const BindNode *op) {
-  if (!op->var.dtype().is_handle()) {
-    CodeGenC::VisitStmt_(op);
+void CodeGenTileLangMetal::Dispatch_(const BindObj *op) {
+  if (const auto *call = op->value.as<CallObj>()) {
+    if (call->op.same_as(tirx::alloc_tensor_op())) {
+      DispatchMetalAllocTensor(op, call);
+      return;
+    }
+    if (call->op.same_as(tirx::decl_tensor_op())) {
+      CodeGenC::Dispatch_(op);
+      return;
+    }
+  }
+
+  const auto *pointer_type = op->var->ty.as<PtrTypeObj>();
+  if (pointer_type == nullptr) {
+    CodeGenC::Dispatch_(op);
     return;
   }
 
-  const auto *pointer_type = op->var->type_annotation.as<PointerTypeNode>();
-  TVM_FFI_ICHECK(pointer_type)
-      << "Metal handle binding requires a typed pointer: " << op->var << " = "
-      << op->value;
-  const auto *element_type = pointer_type->element_type.as<PrimTypeNode>();
+  const auto *element_type = pointer_type->element_type.as<PrimTypeObj>();
   TVM_FFI_ICHECK(element_type)
       << "Metal handle binding requires a primitive pointee type: " << op->var
       << " = " << op->value;
 
-  const std::string &storage_scope = pointer_type->storage_scope;
-  TVM_FFI_ICHECK(!storage_scope.empty())
+  const runtime::MemoryScope &storage_scope = pointer_type->scope;
+  TVM_FFI_ICHECK(!storage_scope.name().empty())
       << "Metal handle binding requires an explicit storage scope: " << op->var
       << " = " << op->value;
 
   alloc_storage_scope_[op->var.get()] = storage_scope;
-  RegisterHandleType(op->var.get(), element_type->dtype);
+  PrimType elem_prim = ffi::GetRef<PrimType>(element_type);
+  RegisterHandleType(op->var.get(), elem_prim);
   std::string value = PrintExpr(op->value);
 
   if (print_ssa_form_) {
@@ -485,214 +650,189 @@ void CodeGenTileLangMetal::VisitStmt_(const BindNode *op) {
 
   PrintIndent();
   PrintStorageScope(storage_scope, stream);
-  PrintType(element_type->dtype, stream);
+  PrintType(elem_prim, stream);
   stream << "* " << AllocVarID(op->var.get()) << " = (";
   PrintStorageScope(storage_scope, stream);
-  PrintType(element_type->dtype, stream);
+  PrintType(elem_prim, stream);
   stream << "*)" << value << ";\n";
 }
 
-void CodeGenTileLangMetal::VisitStmt_(const AttrStmtNode *op) {
-  if (op->attr_key == "threadblock_swizzle_pattern") {
-    std::string func_name;
-    int panel_size = 0;
-    if (const auto *call = op->value.as<CallNode>()) {
-      if (call->op.same_as(builtin::tvm_tuple()) && call->args.size() >= 2) {
-        const auto *name_node = call->args[0].as<StringImmNode>();
-        const auto *size_node = call->args[1].as<IntImmNode>();
+void CodeGenTileLangMetal::Dispatch_(const RegionStmtObj *op) {
+  if (op->attrs.defined()) {
+    if (auto swizzle_opt = op->attrs->dict.Get("threadblock_swizzle_pattern")) {
+      std::string func_name;
+      int panel_size = 0;
+      const ffi::Any &val = swizzle_opt.value();
+      if (const auto *tup = val.as<TupleObj>(); tup && tup->fields.size() >= 2) {
+        const auto *name_node = tup->fields[0].as<StringImmObj>();
+        const auto *size_node = tup->fields[1].as<IntImmObj>();
         TVM_FFI_ICHECK(name_node && size_node);
-        func_name = name_node->value;
-        panel_size = static_cast<int>(size_node->value);
+        func_name = std::string(name_node->value);
+        panel_size = static_cast<int>(tl::IntImmVal(size_node));
+      } else if (auto arr = val.try_cast<ffi::Array<ffi::Any>>();
+                 arr.has_value() && arr.value().size() >= 2) {
+        if (auto s = arr.value()[0].try_cast<ffi::String>()) {
+          func_name = std::string(s.value());
+        } else if (const auto *name_node = arr.value()[0].as<StringImmObj>()) {
+          func_name = std::string(name_node->value);
+        }
+        if (const auto *size_node = arr.value()[1].as<IntImmObj>()) {
+          panel_size = static_cast<int>(tl::IntImmVal(size_node));
+        } else if (auto iv = arr.value()[1].try_cast<int64_t>()) {
+          panel_size = static_cast<int>(iv.value());
+        }
       }
-    }
-    TVM_FFI_ICHECK(!func_name.empty() && panel_size > 0);
+      TVM_FFI_ICHECK(!func_name.empty() && panel_size > 0);
 
-    this->PrintIndent();
-    stream << "{ ";
-    if (func_name == "rasterization2DRow") {
-      stream << "const uint __bi = blockIdx.x + blockIdx.y * __gridDim.x; "
-                "const uint __gs = __gridDim.x * __gridDim.y; "
-                "const uint __ps = "
-             << panel_size
-             << "u * __gridDim.x; "
-                "const uint __po = __bi % __ps; "
-                "const uint __pi = __bi / __ps; "
-                "const uint __tp = (__gs + __ps - 1u) / __ps; "
-                "const uint __st = __pi + 1u < __tp ? "
-             << panel_size
-             << "u : (__gs - __pi * __ps) / __gridDim.x; "
-                "const uint3 blockIdx = uint3("
-                "(__pi & 1u) ? __gridDim.x - 1u - __po / __st : __po / __st, "
-                "__po % __st + __pi * "
-             << panel_size
-             << "u, "
-                "blockIdx.z);\n";
-    } else if (func_name == "rasterization2DColumn") {
-      stream << "const uint __bi = blockIdx.x + blockIdx.y * __gridDim.x; "
-                "const uint __gs = __gridDim.x * __gridDim.y; "
-                "const uint __ps = "
-             << panel_size
-             << "u * __gridDim.y; "
-                "const uint __po = __bi % __ps; "
-                "const uint __pi = __bi / __ps; "
-                "const uint __tp = (__gs + __ps - 1u) / __ps; "
-                "const uint __st = __pi + 1u < __tp ? "
-             << panel_size
-             << "u : (__gs - __pi * __ps) / __gridDim.y; "
-                "const uint3 blockIdx = uint3("
-                "__po % __st + __pi * "
-             << panel_size
-             << "u, "
-                "(__pi & 1u) ? __gridDim.y - 1u - __po / __st : __po / __st, "
-                "blockIdx.z);\n";
-    } else if (func_name == "rasterization2DMLX") {
-      TVM_FFI_ICHECK_EQ(panel_size & (panel_size - 1), 0)
-          << "Metal MLX swizzle panel size must be a power of two, got "
-          << panel_size;
-      int swizzle_log = 0;
-      while ((1 << swizzle_log) < panel_size) {
-        swizzle_log++;
-      }
-      if (thread_work_dim_ <= 1) {
-        stream << "const uint3 __physical_blockIdx = "
-                  "uint3(blockIdx, 0u, 0u); ";
-      } else if (thread_work_dim_ == 2) {
-        stream << "const uint3 __physical_blockIdx = "
-                  "uint3(blockIdx.x, blockIdx.y, 0u); ";
+      this->PrintIndent();
+      stream << "{ ";
+      if (func_name == "rasterization2DRow") {
+        stream << "const uint __bi = blockIdx.x + blockIdx.y * __gridDim.x; "
+                  "const uint __gs = __gridDim.x * __gridDim.y; "
+                  "const uint __ps = "
+               << panel_size
+               << "u * __gridDim.x; "
+                  "const uint __po = __bi % __ps; "
+                  "const uint __pi = __bi / __ps; "
+                  "const uint __tp = (__gs + __ps - 1u) / __ps; "
+                  "const uint __st = __pi + 1u < __tp ? "
+               << panel_size
+               << "u : (__gs - __pi * __ps) / __gridDim.x; "
+                  "const uint3 blockIdx = uint3("
+                  "(__pi & 1u) ? __gridDim.x - 1u - __po / __st : __po / __st, "
+                  "__po % __st + __pi * "
+               << panel_size
+               << "u, "
+                  "blockIdx.z);\n";
+      } else if (func_name == "rasterization2DColumn") {
+        stream << "const uint __bi = blockIdx.x + blockIdx.y * __gridDim.x; "
+                  "const uint __gs = __gridDim.x * __gridDim.y; "
+                  "const uint __ps = "
+               << panel_size
+               << "u * __gridDim.y; "
+                  "const uint __po = __bi % __ps; "
+                  "const uint __pi = __bi / __ps; "
+                  "const uint __tp = (__gs + __ps - 1u) / __ps; "
+                  "const uint __st = __pi + 1u < __tp ? "
+               << panel_size
+               << "u : (__gs - __pi * __ps) / __gridDim.y; "
+                  "const uint3 blockIdx = uint3("
+                  "__po % __st + __pi * "
+               << panel_size
+               << "u, "
+                  "(__pi & 1u) ? __gridDim.y - 1u - __po / __st : __po / __st, "
+                  "blockIdx.z);\n";
+      } else if (func_name == "rasterization2DMLX") {
+        TVM_FFI_ICHECK_EQ(panel_size & (panel_size - 1), 0)
+            << "Metal MLX swizzle panel size must be a power of two, got "
+            << panel_size;
+        int swizzle_log = 0;
+        while ((1 << swizzle_log) < panel_size) {
+          swizzle_log++;
+        }
+        if (thread_work_dim_ <= 1) {
+          stream << "const uint3 __physical_blockIdx = "
+                    "uint3(blockIdx, 0u, 0u); ";
+        } else if (thread_work_dim_ == 2) {
+          stream << "const uint3 __physical_blockIdx = "
+                    "uint3(blockIdx.x, blockIdx.y, 0u); ";
+        } else {
+          stream << "const uint3 __physical_blockIdx = "
+                    "uint3(blockIdx.x, blockIdx.y, blockIdx.z); ";
+        }
+        stream << "const uint3 blockIdx = uint3("
+               << "(__physical_blockIdx.x >> " << swizzle_log << "), "
+               << "((__physical_blockIdx.y << " << swizzle_log
+               << ") + (__physical_blockIdx.x & " << (panel_size - 1) << "u)), "
+               << "__physical_blockIdx.z);\n";
+        int old_panel = active_mlx_swizzle_panel_;
+        int old_log = active_mlx_swizzle_log_;
+        active_mlx_swizzle_panel_ = panel_size;
+        active_mlx_swizzle_log_ = swizzle_log;
+        this->PrintStmt(op->body);
+        active_mlx_swizzle_panel_ = old_panel;
+        active_mlx_swizzle_log_ = old_log;
+        this->PrintIndent();
+        stream << "}\n";
+        return;
       } else {
-        stream << "const uint3 __physical_blockIdx = "
-                  "uint3(blockIdx.x, blockIdx.y, blockIdx.z); ";
+        LOG(FATAL) << "Unknown Metal threadblock swizzle pattern `" << func_name
+                   << "`";
       }
-      stream << "const uint3 blockIdx = uint3("
-             << "(__physical_blockIdx.x >> " << swizzle_log << "), "
-             << "((__physical_blockIdx.y << " << swizzle_log
-             << ") + (__physical_blockIdx.x & " << (panel_size - 1) << "u)), "
-             << "__physical_blockIdx.z);\n";
-      int old_panel = active_mlx_swizzle_panel_;
-      int old_log = active_mlx_swizzle_log_;
-      active_mlx_swizzle_panel_ = panel_size;
-      active_mlx_swizzle_log_ = swizzle_log;
-      this->VisitStmt(op->body);
-      active_mlx_swizzle_panel_ = old_panel;
-      active_mlx_swizzle_log_ = old_log;
+      this->PrintStmt(op->body);
       this->PrintIndent();
       stream << "}\n";
       return;
-    } else {
-      LOG(FATAL) << "Unknown Metal threadblock swizzle pattern `" << func_name
-                 << "`";
     }
-    this->VisitStmt(op->body);
-    this->PrintIndent();
-    stream << "}\n";
-    return;
   }
-  CodeGenC::VisitStmt_(op);
+  CodeGenC::Dispatch_(op);
 }
 
-void CodeGenTileLangMetal::VisitStmt_(const ForNode *op) {
-  auto *min_imm = op->min.as<IntImmNode>();
-  auto *ext_imm = op->extent.as<IntImmNode>();
+void CodeGenTileLangMetal::Dispatch_(const ForObj *op) {
+  auto min_val = tl::AsConstInt(op->begin);
+  PrimExpr extent_expr = Range::GetExtentFromBeginEnd(op->begin, op->end);
+  auto ext_val = tl::AsConstInt(extent_expr);
   // Unroll small constant-bound loops at codegen time so loop variables become
   // IntImm constants. Persistent cooperative_tensor C uses named Metal CT
   // objects (__pct_c0, __pct_c1, ...), so its tile index must be constant.
-  bool body_has_alloc = false;
-  bool needs_ct_index_const = false;
-  auto check_ct_index = [&](const PrimExpr &buffer, const PrimExpr &idx) {
-    if (idx.as<IntImmNode>()) {
-      return;
-    }
-    if (auto *var = buffer.as<tirx::VarNode>()) {
-      Var var_ref = ffi::GetRef<Var>(var);
-      needs_ct_index_const = ct_c_inlined_.count(var_ref) != 0 ||
-                             cooperative_tensor_dtype_.count(var_ref) != 0;
-    }
-  };
-  tirx::PostOrderVisit(op->body, [&](const ffi::ObjectRef &node) {
-    if (node->IsInstance<tirx::AllocBufferNode>()) {
-      body_has_alloc = true;
-    }
-    if (auto *call = node.as<tirx::CallNode>()) {
-      if (call->op.same_as(tl::cooperative_tensor_fill()) ||
-          call->op.same_as(tl::cooperative_tensor_load()) ||
-          call->op.same_as(tl::cooperative_tensor_store()) ||
-          call->op.same_as(tl::cooperative_tensor_multiply_accumulate())) {
-        check_ct_index(call->args[0], call->args[1]);
-      }
-    }
-  });
-  if (ext_imm && min_imm && ext_imm->value >= 2 && ext_imm->value <= 4 &&
-      !body_has_alloc && needs_ct_index_const) {
-    int64_t start = min_imm->value;
-    int64_t extent = ext_imm->value;
+  auto scanner =
+      ffi::make_object<ForBodyCTScanner>(ct_c_inlined_, cooperative_tensor_dtype_);
+  scanner->Visit(op->body);
+  if (ext_val.has_value() && min_val.has_value() && *ext_val >= 2 &&
+      *ext_val <= 4 && !scanner->body_has_alloc &&
+      scanner->needs_ct_index_const && tl::IsConstInt(op->step, 1)) {
+    int64_t start = *min_val;
+    int64_t extent = *ext_val;
     for (int64_t i = 0; i < extent; i++) {
-      ffi::Map<tirx::Var, PrimExpr> vmap;
-      vmap.Set(op->loop_var, IntImm(op->loop_var->dtype, start + i));
-      tirx::Stmt body = tirx::Substitute(op->body, vmap);
+      ffi::Map<Var, PrimExpr> vmap;
+      vmap.Set(op->var, IntImm(op->var.ty(), start + i));
+      Stmt body = tl::SubstituteMap(op->body, vmap);
       // Substitute leaves expressions such as (0 * 2 + 1); fold them so
       // cooperative_tensor indices can become IntImm.
-      arith::Analyzer analyzer;
-      class ConstFolder : public tirx::StmtExprMutator {
-      public:
-        explicit ConstFolder(arith::Analyzer *analyzer) : analyzer_(analyzer) {}
-
-        PrimExpr VisitExpr(const PrimExpr &expr) final {
-          PrimExpr visited = tirx::StmtExprMutator::VisitExpr(expr);
-          if (!visited.as<IntImmNode>() && !visited.as<tirx::VarNode>()) {
-            return analyzer_->Simplify(visited);
-          }
-          return visited;
-        }
-
-      private:
-        arith::Analyzer *analyzer_;
-      };
-      body = ConstFolder(&analyzer)(std::move(body));
-      std::vector<const tirx::VarNode *> local_vars;
-      tirx::PostOrderVisit(body, [&](const ffi::ObjectRef &node) {
-        if (auto *bind = node.as<tirx::BindNode>()) {
-          local_vars.push_back(bind->var.get());
-        } else if (auto *inner_for = node.as<tirx::ForNode>()) {
-          local_vars.push_back(inner_for->loop_var.get());
-        }
-      });
-      this->VisitStmt(body);
-      for (auto *var : local_vars) {
+      sym::Analyzer analyzer;
+      auto folder = ffi::make_object<ConstFolder>(&analyzer);
+      body = folder->Mutate(body).ValueOrUnchanged(body);
+      auto collector = ffi::make_object<LocalVarCollector>();
+      collector->Visit(body);
+      this->PrintStmt(body);
+      for (const VarObj *var : collector->local_vars) {
         var_idmap_.erase(var);
       }
     }
     return;
   }
-  if (ext_imm && ext_imm->value > 4) {
+  if (ext_val.has_value() && *ext_val > 4) {
     PrintIndent();
     stream << "#pragma clang loop unroll(disable)\n";
   }
-  CodeGenC::VisitStmt_(op);
+  CodeGenC::Dispatch_(op);
 }
 
-void CodeGenTileLangMetal::VisitStmt_(const AllocBufferNode *op) {
-  TVM_FFI_ICHECK(op->buffer.defined());
-  std::string vid = AllocVarID(op->buffer->data.get());
+void CodeGenTileLangMetal::DispatchMetalAllocTensor(const BindObj *op,
+                                                    const CallObj *alloc_call) {
+  auto tensor_ty = alloc_call->ty_args[0].as_or_throw<tirx::TensorType>();
+  std::string vid = AllocVarID(op->var.get());
 
   this->PrintIndent();
   size_t constant_size = 1;
-  for (const auto &dim : op->buffer->shape) {
-    const IntImmNode *dim_imm = dim.as<IntImmNode>();
-    TVM_FFI_ICHECK(dim_imm)
+  for (const PrimExpr &dim : tensor_ty->shape) {
+    auto dim_val = tl::AsConstInt(dim);
+    TVM_FFI_ICHECK(dim_val.has_value())
         << "Can only handle constant size stack allocation for now";
-    constant_size *= dim_imm->value;
+    constant_size *= static_cast<size_t>(*dim_val);
   }
   TVM_FFI_ICHECK_GT(constant_size, 0)
       << "Can only handle constant size stack allocation for now";
 
-  DataType dtype = op->buffer->dtype;
-  auto scope = GetPtrStorageScope(op->buffer->data);
-  alloc_storage_scope_[op->buffer->data.get()] = scope;
-  if (scope == "metal.cooperative_tensor") {
+  PrimType dtype = tensor_ty->dtype;
+  runtime::MemoryScope scope = tensor_ty->scope;
+  ffi::String scope_name = scope.name();
+  alloc_storage_scope_[op->var.get()] = scope;
+  if (scope_name == "metal.cooperative_tensor") {
     uses_cooperative_tensor_ = true;
-    TVM_FFI_ICHECK(dtype == DataType::Float(16) ||
-                   dtype == DataType::Float(32) ||
-                   dtype == DataType::BFloat(16))
+    TVM_FFI_ICHECK(dtype == PrimType::Float(16) ||
+                   dtype == PrimType::Float(32) ||
+                   dtype == PrimType::BFloat(16))
         << "Only float16, float32, and bfloat16 are supported for "
            "cooperative_tensor, but got "
         << dtype;
@@ -703,8 +843,8 @@ void CodeGenTileLangMetal::VisitStmt_(const AllocBufferNode *op) {
     std::ostringstream dtype_os;
     PrintType(dtype, dtype_os);
     std::string dtype_str = dtype_os.str();
-    cooperative_tensor_dtype_[op->buffer->data] = dtype_str;
-    int elems_per_thread = constant_size / 32;
+    cooperative_tensor_dtype_[op->var] = dtype_str;
+    int elems_per_thread = static_cast<int>(constant_size / 32);
     bool can_inline_c = dtype_str == "float" && elems_per_thread >= 16 &&
                         elems_per_thread % 16 == 0;
     int num_c_tiles = can_inline_c ? elems_per_thread / 16 : 0;
@@ -714,9 +854,9 @@ void CodeGenTileLangMetal::VisitStmt_(const AllocBufferNode *op) {
              << "];\n";
     }
     if (can_inline_c) {
-      ct_c_inlined_.insert(op->buffer->data);
+      ct_c_inlined_.insert(op->var);
       if (elide_c_storage) {
-        ct_c_storage_elided_.insert(op->buffer->data);
+        ct_c_storage_elided_.insert(op->var);
       }
       this->PrintIndent();
       stream
@@ -737,10 +877,10 @@ void CodeGenTileLangMetal::VisitStmt_(const AllocBufferNode *op) {
                   "half, float>()), float>();\n";
       }
     }
-  } else if (scope == "metal.simdgroup") {
-    TVM_FFI_ICHECK(dtype == DataType::Float(16) ||
-                   dtype == DataType::Float(32) ||
-                   dtype == DataType::BFloat(16))
+  } else if (scope_name == "metal.simdgroup") {
+    TVM_FFI_ICHECK(dtype == PrimType::Float(16) ||
+                   dtype == PrimType::Float(32) ||
+                   dtype == PrimType::BFloat(16))
         << "Only float16, float32, and bfloat16 are supported, but got "
         << dtype;
     TVM_FFI_ICHECK(constant_size % 64 == 0)
@@ -750,7 +890,7 @@ void CodeGenTileLangMetal::VisitStmt_(const AllocBufferNode *op) {
     std::ostringstream dtype_os;
     PrintType(dtype, dtype_os);
     std::string dtype_str = dtype_os.str();
-    simdgroup_dtype_[op->buffer->data] = dtype_str;
+    simdgroup_dtype_[op->var] = dtype_str;
     stream << "simdgroup_" << dtype_str << "8x8 " << vid << '['
            << constant_size / 64 << "];\n";
   } else {
@@ -758,23 +898,25 @@ void CodeGenTileLangMetal::VisitStmt_(const AllocBufferNode *op) {
     // to avoid bank conflicts on Apple GPUs (following MLX practice).
     // Apple GPU shared memory has banks of 16 bytes; padding prevents
     // the same bank being accessed by multiple threads simultaneously.
-    if (scope == "shared" || scope == "threadgroup") {
-      int dtype_bytes = dtype.bytes();
+    if (scope_name == "shared" || scope_name == "threadgroup") {
+      int dtype_bytes = (dtype.bits() + 7) / 8;
       int padding_elems = (dtype_bytes > 0) ? (16 / dtype_bytes) : 0;
-      constant_size += padding_elems;
+      constant_size += static_cast<size_t>(padding_elems);
     }
     PrintStorageScope(scope, stream);
     PrintType(dtype, stream);
-    if (scope == "local.var") {
-      PrimExpr init = tirx::make_const(op->buffer->dtype, 0);
-      auto init_it = op->annotations.find(tl::attr::kLocalVarInit);
-      if (init_it != op->annotations.end()) {
-        PrimExpr user_init = Downcast<PrimExpr>((*init_it).second);
-        if (!user_init.dtype().is_void() &&
-            user_init.dtype() != op->buffer->dtype) {
-          user_init = tirx::Cast(op->buffer->dtype, user_init);
+    if (scope_name == "local.var") {
+      PrimExpr init = tl::MakeZero(dtype);
+      if (alloc_call->attrs.has_value()) {
+        if (const auto *dict = alloc_call->attrs.value().as<DictAttrsObj>()) {
+          if (auto init_opt = dict->dict.Get(tl::attr::kLocalVarInit)) {
+            PrimExpr user_init = init_opt.value().cast<PrimExpr>();
+            if (!user_init.ty().IsVoid() && user_init.ty() != dtype) {
+              user_init = prim::cast(user_init, dtype);
+            }
+            init = user_init;
+          }
         }
-        init = user_init;
       }
       stream << ' ' << vid << " = " << PrintExpr(init) << ";\n";
     } else {
@@ -782,32 +924,39 @@ void CodeGenTileLangMetal::VisitStmt_(const AllocBufferNode *op) {
     }
   }
 
-  RegisterHandleType(op->buffer->data.get(), dtype);
+  RegisterHandleType(op->var.get(), dtype);
+  if (alloc_call->attrs.has_value()) {
+    if (const auto *dict = alloc_call->attrs.value().as<DictAttrsObj>()) {
+      if (dict->dict.count(tvm::tirx::attr::kVolatile.name)) {
+        MarkVolatile(op->var.get());
+      }
+    }
+  }
 }
 
-void CodeGenTileLangMetal::VisitExpr_(const BufferLoadNode *op,
-                                      std::ostream &os) {
-  if (GetPtrStorageScope(op->buffer->data) == "local.var") {
+void CodeGenTileLangMetal::Dispatch_(const TensorLoadObj *op,
+                                     std::ostream &os) {
+  if (auto tv = op->source.as<tirx::TensorVar>();
+      tv.has_value() && tv.value().scope().name() == "local.var") {
     TVM_FFI_ICHECK_EQ(op->indices.size(), 1)
         << "Load from non-flat local.var not supported.";
-    os << GetVarID(op->buffer->data.get());
+    os << GetVarID(tv.value().get());
     return;
   }
-  CodeGenC::VisitExpr_(op, os);
+  CodeGenC::Dispatch_(op, os);
 }
 
-void CodeGenTileLangMetal::VisitStmt_(const BufferStoreNode *op) {
-  if (GetPtrStorageScope(op->buffer->data) == "local.var") {
+void CodeGenTileLangMetal::Dispatch_(const TensorStoreObj *op) {
+  if (auto tv = op->dest.as<tirx::TensorVar>();
+      tv.has_value() && tv.value().scope().name() == "local.var") {
     TVM_FFI_ICHECK_EQ(op->indices.size(), 1)
         << "Store to non-flat local.var not supported.";
-    TVM_FFI_ICHECK(!op->predicate.defined())
-        << "Predicated local.var store is not supported.";
     PrintIndent();
-    stream << GetVarID(op->buffer->data.get()) << " = " << PrintExpr(op->value)
+    stream << GetVarID(tv.value().get()) << " = " << PrintExpr(op->value)
            << ";\n";
     return;
   }
-  CodeGenC::VisitStmt_(op);
+  CodeGenC::Dispatch_(op);
 }
 
 void CodeGenTileLangMetal::EnsureCooperativeTensorBuffer(const Var &var) {
@@ -838,97 +987,140 @@ void CodeGenTileLangMetal::EnsureFragmentLaneVars() {
   emitted_frag_lane_vars_ = true;
 }
 
-void CodeGenTileLangMetal::VisitExpr_(const SelectNode *op,
-                                      std::ostream &os) { // NOLINT(*)
+void CodeGenTileLangMetal::Dispatch_(const prim::SelectObj *op,
+                                     std::ostream &os) {  // NOLINT(*)
   os << "select(" << PrintExpr(op->false_value) << ", "
      << PrintExpr(op->true_value) << ", " << PrintExpr(op->condition) << ")";
 }
 
-void CodeGenTileLangMetal::VisitExpr_(const BroadcastNode *op,
-                                      std::ostream &os) { // NOLINT(*)
+void CodeGenTileLangMetal::Dispatch_(const prim::BroadcastObj *op,
+                                     std::ostream &os) {  // NOLINT(*)
   std::string v = PrintExpr(op->value);
-  int lanes = op->dtype.lanes();
-  if ((op->dtype.is_float16() || op->dtype.is_bfloat16()) && lanes > 4 &&
-      lanes % 2 == 0) {
+  PrimType op_ty = op->ty.as_or_throw<PrimType>();
+  int lanes = op_ty.lanes();
+  bool is_fp16 = op_ty.MatchesElementType(DLDataTypeCode::kDLFloat, 16);
+  bool is_bf16 = op_ty.MatchesElementType(DLDataTypeCode::kDLBfloat, 16);
+  if ((is_fp16 || is_bf16) && lanes > 4 && lanes % 2 == 0) {
     os << "uint" << lanes / 2 << "(";
     for (int i = 0; i < lanes / 2; ++i) {
-      if (i != 0)
-        os << ", ";
-      if (op->dtype.is_float16()) {
+      if (i != 0) os << ", ";
+      if (is_fp16) {
         os << "as_type<uint>(half2(" << v << ", " << v << "))";
-      } else if (op->dtype.is_bfloat16()) {
+      } else {
         os << "as_type<uint>(bfloat2(" << v << ", " << v << "))";
       }
     }
     os << ')';
   } else {
-    PrintType(op->dtype, os);
+    PrintType(op_ty, os);
     os << "(";
     for (int i = 0; i < lanes; ++i) {
-      if (i != 0)
-        os << ", ";
+      if (i != 0) os << ", ";
       os << v;
     }
     os << ')';
   }
 }
 
-void CodeGenTileLangMetal::VisitExpr_(const AddNode *op,
-                                      std::ostream &os) { // NOLINT(*)
+void CodeGenTileLangMetal::Dispatch_(const prim::AddObj *op,
+                                     std::ostream &os) {  // NOLINT(*)
   if (TryPrintMlxSwizzleExpr(ffi::GetRef<PrimExpr>(op), os)) {
     return;
   }
-  CodeGenC::VisitExpr_(op, os);
+  CodeGenC::Dispatch_(op, os);
 }
 
-void CodeGenTileLangMetal::VisitExpr_(const CastNode *op,
-                                      std::ostream &os) { // NOLINT(*)
+void CodeGenTileLangMetal::Dispatch_(const prim::CastObj *op,
+                                     std::ostream &os) {  // NOLINT(*)
   std::ostringstream value;
   if (TryPrintMlxSwizzleExpr(op->value, value)) {
-    os << CastFromTo(value.str(), op->value.dtype(), op->dtype);
+    os << CastFromTo(value.str(), op->value.ty(), op->ty.as_or_throw<PrimType>());
     return;
   }
-  CodeGenC::VisitExpr_(op, os);
+  CodeGenC::Dispatch_(op, os);
 }
 
-std::string
-CodeGenTileLangMetal::GetStorageScopeOf(const PrimExpr &ptr_expr) const {
-  if (const auto *cast = ptr_expr.as<CastNode>()) {
+void CodeGenTileLangMetal::Dispatch_(const prim::LShiftObj *op,
+                                     std::ostream &os) {  // NOLINT(*)
+  if (TryPrintMlxSwizzleExpr(ffi::GetRef<PrimExpr>(op), os)) {
+    return;
+  }
+  CodeGenC::Dispatch_(op, os);
+}
+
+void CodeGenTileLangMetal::Dispatch_(const prim::RShiftObj *op,
+                                     std::ostream &os) {  // NOLINT(*)
+  if (TryPrintSimdgroupIndexExpr(op, os)) {
+    return;
+  }
+  if (TryPrintMlxSwizzleExpr(ffi::GetRef<PrimExpr>(op), os)) {
+    return;
+  }
+  CodeGenC::Dispatch_(op, os);
+}
+
+void CodeGenTileLangMetal::Dispatch_(const prim::BitwiseAndObj *op,
+                                     std::ostream &os) {  // NOLINT(*)
+  if (TryPrintMlxSwizzleExpr(ffi::GetRef<PrimExpr>(op), os)) {
+    return;
+  }
+  CodeGenC::Dispatch_(op, os);
+}
+
+std::string CodeGenTileLangMetal::GetStorageScopeOf(const Expr &ptr_expr) const {
+  if (const auto *cast = ptr_expr.as<prim::CastObj>()) {
     return GetStorageScopeOf(cast->value);
   }
-  if (auto *var = ptr_expr.as<VarNode>()) {
+  if (const auto *var = ptr_expr.as<VarObj>()) {
     auto it = alloc_storage_scope_.find(var);
     if (it != alloc_storage_scope_.end()) {
-      return it->second;
+      return std::string(it->second.name());
     }
-    if (const auto *pointer_type = var->type_annotation.as<PointerTypeNode>()) {
-      if (!pointer_type->storage_scope.empty()) {
-        return pointer_type->storage_scope;
+    if (const auto *tensor_ty = var->ty.as<tirx::TensorTypeObj>()) {
+      if (!tensor_ty->scope.name().empty()) {
+        return std::string(tensor_ty->scope.name());
+      }
+    }
+    if (const auto *pointer_type = var->ty.as<PtrTypeObj>()) {
+      if (!pointer_type->scope.name().empty()) {
+        return std::string(pointer_type->scope.name());
       }
     }
   }
-  if (auto *call = ptr_expr.as<CallNode>()) {
-    if (call->op.same_as(builtin::address_of())) {
+  if (const auto *call = ptr_expr.as<CallObj>()) {
+    if (call->op.same_as(tirx::tensor_data_ptr_op())) {
       TVM_FFI_ICHECK_EQ(call->args.size(), 1U);
-      if (auto *load = call->args[0].as<BufferLoadNode>()) {
-        return GetStorageScopeOf(load->buffer->data);
+      return GetStorageScopeOf(call->args[0]);
+    } else if (call->op.same_as(tirx::address_of_op())) {
+      TVM_FFI_ICHECK_EQ(call->args.size(), 1U);
+      if (const auto *load = call->args[0].as<TensorLoadObj>()) {
+        return GetStorageScopeOf(load->source);
       }
-    } else if (call->op.same_as(builtin::handle_add_byte_offset())) {
+      return GetStorageScopeOf(call->args[0]);
+    } else if (call->op.same_as(tirx::handle_add_byte_offset_op()) ||
+               call->op.same_as(tirx::ptr_byte_offset_op())) {
       TVM_FFI_ICHECK_EQ(call->args.size(), 2U);
       return GetStorageScopeOf(call->args[0]);
-    } else if (call->op.same_as(builtin::tvm_access_ptr())) {
+    } else if (call->op.same_as(tl::tvm_access_ptr())) {
       TVM_FFI_ICHECK_GE(call->args.size(), 2U);
       return GetStorageScopeOf(call->args[1]);
-    } else if (call->op.same_as(builtin::reinterpret())) {
+    } else if (call->op.same_as(tirx::reinterpret_op())) {
       TVM_FFI_ICHECK_EQ(call->args.size(), 1U);
+      if (const auto *ptr_ty = call->ty.as<PtrTypeObj>();
+          ptr_ty != nullptr && !ptr_ty->scope.name().empty()) {
+        return std::string(ptr_ty->scope.name());
+      }
       return GetStorageScopeOf(call->args[0]);
     }
+  }
+  if (const auto *ptr_ty = ptr_expr->ty.as<PtrTypeObj>();
+      ptr_ty != nullptr && !ptr_ty->scope.name().empty()) {
+    return std::string(ptr_ty->scope.name());
   }
   return "";
 }
 
-std::string
-CodeGenTileLangMetal::GetAddrSpaceOf(const PrimExpr &ptr_expr) const {
+std::string CodeGenTileLangMetal::GetAddrSpaceOf(const Expr &ptr_expr) const {
   std::string storage_scope = GetStorageScopeOf(ptr_expr);
   TVM_FFI_ICHECK(!storage_scope.empty())
       << "Cannot determine Metal storage scope for pointer expression "
@@ -936,41 +1128,57 @@ CodeGenTileLangMetal::GetAddrSpaceOf(const PrimExpr &ptr_expr) const {
   return MetalAddressSpaceForStorageScope(storage_scope);
 }
 
-std::string
-CodeGenTileLangMetal::GetPointeeTypeOf(const PrimExpr &ptr_expr,
-                                       const std::string &fallback) {
-  if (auto *var = ptr_expr.as<VarNode>()) {
+std::string CodeGenTileLangMetal::GetPointeeTypeOf(
+    const Expr &ptr_expr, const std::string &fallback) {
+  if (const auto *var = ptr_expr.as<VarObj>()) {
     auto it = handle_data_type_.find(var);
     if (it != handle_data_type_.end()) {
       std::ostringstream os;
       PrintType(it->second, os);
       return os.str();
     }
-    if (const auto *pointer_type = var->type_annotation.as<PointerTypeNode>()) {
+    if (const auto *tensor_ty = var->ty.as<tirx::TensorTypeObj>()) {
+      std::ostringstream os;
+      PrintType(tensor_ty->dtype, os);
+      return os.str();
+    }
+    if (const auto *pointer_type = var->ty.as<PtrTypeObj>()) {
       if (const auto *element_type =
-              pointer_type->element_type.as<PrimTypeNode>()) {
+              pointer_type->element_type.as<PrimTypeObj>()) {
         std::ostringstream os;
-        PrintType(element_type->dtype, os);
+        PrintType(ffi::GetRef<PrimType>(element_type), os);
         return os.str();
       }
     }
   }
-  if (auto *call = ptr_expr.as<CallNode>()) {
-    if (call->op.same_as(builtin::address_of())) {
+  if (const auto *call = ptr_expr.as<CallObj>()) {
+    if (call->op.same_as(tirx::tensor_data_ptr_op())) {
       TVM_FFI_ICHECK_EQ(call->args.size(), 1U);
-      if (auto *load = call->args[0].as<BufferLoadNode>()) {
+      return GetPointeeTypeOf(call->args[0], fallback);
+    } else if (call->op.same_as(tirx::address_of_op())) {
+      TVM_FFI_ICHECK_EQ(call->args.size(), 1U);
+      if (const auto *load = call->args[0].as<TensorLoadObj>()) {
         std::ostringstream os;
-        PrintType(load->buffer->dtype, os);
+        PrintType(load->source.as_or_throw<tirx::TensorVar>().dtype(), os);
         return os.str();
       }
-    } else if (call->op.same_as(builtin::handle_add_byte_offset())) {
+      return GetPointeeTypeOf(call->args[0], fallback);
+    } else if (call->op.same_as(tirx::handle_add_byte_offset_op()) ||
+               call->op.same_as(tirx::ptr_byte_offset_op())) {
       TVM_FFI_ICHECK_EQ(call->args.size(), 2U);
       return GetPointeeTypeOf(call->args[0], fallback);
-    } else if (call->op.same_as(builtin::tvm_access_ptr())) {
+    } else if (call->op.same_as(tl::tvm_access_ptr())) {
       TVM_FFI_ICHECK_GE(call->args.size(), 2U);
       return GetPointeeTypeOf(call->args[1], fallback);
-    } else if (call->op.same_as(builtin::reinterpret())) {
+    } else if (call->op.same_as(tirx::reinterpret_op())) {
       TVM_FFI_ICHECK_EQ(call->args.size(), 1U);
+      if (const auto *ptr_ty = call->ty.as<PtrTypeObj>()) {
+        if (const auto *elem = ptr_ty->element_type.as<PrimTypeObj>()) {
+          std::ostringstream os;
+          PrintType(ffi::GetRef<PrimType>(elem), os);
+          return os.str();
+        }
+      }
       return fallback;
     }
   }
@@ -978,41 +1186,39 @@ CodeGenTileLangMetal::GetPointeeTypeOf(const PrimExpr &ptr_expr,
 }
 
 bool CodeGenTileLangMetal::IsThreadIdxXExpr(const PrimExpr &expr) const {
-  if (!thread_idx_x_var_.defined()) {
+  if (!thread_idx_x_var_.has_value()) {
     return false;
   }
-  if (const auto *cast = expr.as<CastNode>()) {
+  if (const auto *cast = expr.as<prim::CastObj>()) {
     return IsThreadIdxXExpr(cast->value);
   }
-  if (const auto *var = expr.as<VarNode>()) {
-    return ffi::GetRef<Var>(var).same_as(thread_idx_x_var_);
+  if (const auto *var = expr.as<VarObj>()) {
+    return var == thread_idx_x_var_.value().get();
   }
   return false;
 }
 
 bool CodeGenTileLangMetal::IsBlockIdxExpr(const PrimExpr &expr, int dim) const {
   const PrimExpr *current = &expr;
-  while (const auto *cast = current->as<CastNode>()) {
+  while (const auto *cast = current->as<prim::CastObj>()) {
     current = &cast->value;
   }
-  const auto *var = current->as<VarNode>();
+  const auto *var = current->as<VarObj>();
   if (!var) {
     return false;
   }
-  Var var_ref = ffi::GetRef<Var>(var);
   if (dim == 0) {
-    return block_idx_x_var_.defined() && var_ref.same_as(block_idx_x_var_);
+    return block_idx_x_var_.has_value() && var == block_idx_x_var_.value().get();
   }
   if (dim == 1) {
-    return block_idx_y_var_.defined() && var_ref.same_as(block_idx_y_var_);
+    return block_idx_y_var_.has_value() && var == block_idx_y_var_.value().get();
   }
   return false;
 }
 
 bool CodeGenTileLangMetal::IsConstIntExpr(const PrimExpr &expr,
                                           int64_t value) const {
-  const auto *imm = expr.as<IntImmNode>();
-  return imm && imm->value == value;
+  return tl::IsConstInt(expr, value);
 }
 
 bool CodeGenTileLangMetal::IsMlxPanelRemainderExpr(const PrimExpr &expr) const {
@@ -1020,19 +1226,15 @@ bool CodeGenTileLangMetal::IsMlxPanelRemainderExpr(const PrimExpr &expr) const {
     return false;
   }
   int64_t mask = active_mlx_swizzle_panel_ - 1;
-  if (const auto *call = expr.as<CallNode>()) {
-    if (call->op.same_as(builtin::bitwise_and()) && call->args.size() == 2) {
-      return (IsBlockIdxExpr(call->args[0], 0) &&
-              IsConstIntExpr(call->args[1], mask)) ||
-             (IsBlockIdxExpr(call->args[1], 0) &&
-              IsConstIntExpr(call->args[0], mask));
-    }
+  if (const auto *bit_and = expr.as<prim::BitwiseAndObj>()) {
+    return (IsBlockIdxExpr(bit_and->a, 0) && IsConstIntExpr(bit_and->b, mask)) ||
+           (IsBlockIdxExpr(bit_and->b, 0) && IsConstIntExpr(bit_and->a, mask));
   }
-  if (const auto *mod = expr.as<ModNode>()) {
+  if (const auto *mod = expr.as<prim::ModObj>()) {
     return IsBlockIdxExpr(mod->a, 0) &&
            IsConstIntExpr(mod->b, active_mlx_swizzle_panel_);
   }
-  if (const auto *mod = expr.as<FloorModNode>()) {
+  if (const auto *mod = expr.as<prim::FloorModObj>()) {
     return IsBlockIdxExpr(mod->a, 0) &&
            IsConstIntExpr(mod->b, active_mlx_swizzle_panel_);
   }
@@ -1044,14 +1246,12 @@ bool CodeGenTileLangMetal::IsMlxPanelRowExpr(const PrimExpr &expr) const {
     return false;
   }
   if (active_mlx_swizzle_log_ > 0) {
-    if (const auto *call = expr.as<CallNode>()) {
-      if (call->op.same_as(builtin::shift_left()) && call->args.size() == 2) {
-        return IsBlockIdxExpr(call->args[0], 1) &&
-               IsConstIntExpr(call->args[1], active_mlx_swizzle_log_);
-      }
+    if (const auto *lshift = expr.as<prim::LShiftObj>()) {
+      return IsBlockIdxExpr(lshift->a, 1) &&
+             IsConstIntExpr(lshift->b, active_mlx_swizzle_log_);
     }
   }
-  if (const auto *mul = expr.as<MulNode>()) {
+  if (const auto *mul = expr.as<prim::MulObj>()) {
     return (IsBlockIdxExpr(mul->a, 1) &&
             IsConstIntExpr(mul->b, active_mlx_swizzle_panel_)) ||
            (IsBlockIdxExpr(mul->b, 1) &&
@@ -1064,17 +1264,15 @@ bool CodeGenTileLangMetal::IsMlxLogicalBlockXExpr(const PrimExpr &expr) const {
   if (active_mlx_swizzle_panel_ <= 0) {
     return false;
   }
-  if (const auto *call = expr.as<CallNode>()) {
-    if (call->op.same_as(builtin::shift_right()) && call->args.size() == 2) {
-      return IsBlockIdxExpr(call->args[0], 0) &&
-             IsConstIntExpr(call->args[1], active_mlx_swizzle_log_);
-    }
+  if (const auto *rshift = expr.as<prim::RShiftObj>()) {
+    return IsBlockIdxExpr(rshift->a, 0) &&
+           IsConstIntExpr(rshift->b, active_mlx_swizzle_log_);
   }
-  if (const auto *div = expr.as<DivNode>()) {
+  if (const auto *div = expr.as<prim::DivObj>()) {
     return IsBlockIdxExpr(div->a, 0) &&
            IsConstIntExpr(div->b, active_mlx_swizzle_panel_);
   }
-  if (const auto *div = expr.as<FloorDivNode>()) {
+  if (const auto *div = expr.as<prim::FloorDivObj>()) {
     return IsBlockIdxExpr(div->a, 0) &&
            IsConstIntExpr(div->b, active_mlx_swizzle_panel_);
   }
@@ -1088,7 +1286,7 @@ bool CodeGenTileLangMetal::IsMlxLogicalBlockYExpr(const PrimExpr &expr) const {
   if (IsMlxPanelRemainderExpr(expr)) {
     return true;
   }
-  if (const auto *add = expr.as<AddNode>()) {
+  if (const auto *add = expr.as<prim::AddObj>()) {
     return (IsMlxPanelRowExpr(add->a) && IsMlxPanelRemainderExpr(add->b)) ||
            (IsMlxPanelRowExpr(add->b) && IsMlxPanelRemainderExpr(add->a));
   }
@@ -1104,7 +1302,7 @@ bool CodeGenTileLangMetal::TryPrintMlxLogicalYAffineExpr(const PrimExpr &expr,
   std::vector<PrimExpr> terms;
   std::function<void(const PrimExpr &)> flatten_add =
       [&](const PrimExpr &current) {
-        if (const auto *add = current.as<AddNode>()) {
+        if (const auto *add = current.as<prim::AddObj>()) {
           flatten_add(add->a);
           flatten_add(add->b);
         } else {
@@ -1120,20 +1318,20 @@ bool CodeGenTileLangMetal::TryPrintMlxLogicalYAffineExpr(const PrimExpr &expr,
   struct Term {
     TermKind kind{TermKind::kOther};
     int64_t coeff{1};
-    PrimExpr expr;
+    PrimExpr expr{ffi::UnsafeInit{}};
     bool used{false};
   };
 
   auto strip_cast = [](PrimExpr current) {
-    while (const auto *cast = current.as<CastNode>()) {
+    while (const auto *cast = current.as<prim::CastObj>()) {
       current = cast->value;
     }
     return current;
   };
 
   auto parse_const = [](const PrimExpr &current, int64_t *value) {
-    if (const auto *imm = current.as<IntImmNode>()) {
-      *value = imm->value;
+    if (auto v = tl::AsConstInt(current)) {
+      *value = *v;
       return true;
     }
     return false;
@@ -1147,7 +1345,7 @@ bool CodeGenTileLangMetal::TryPrintMlxLogicalYAffineExpr(const PrimExpr &expr,
     term.expr = term_expr;
     PrimExpr base = strip_cast(term_expr);
     int64_t coeff = 1;
-    if (const auto *mul = base.as<MulNode>()) {
+    if (const auto *mul = base.as<prim::MulObj>()) {
       int64_t lhs_const = 0;
       int64_t rhs_const = 0;
       if (parse_const(mul->a, &lhs_const)) {
@@ -1267,39 +1465,37 @@ void CodeGenTileLangMetal::PrintSimdgroupIndexExpr(int64_t group_mask,
   }
 }
 
-bool CodeGenTileLangMetal::TryPrintSimdgroupIndexExpr(const CallNode *op,
-                                                      std::ostream &os) {
-  if (!emitted_metal_simdgroup_id_ || !op->op.same_as(builtin::shift_right()) ||
-      op->args.size() != 2) {
+bool CodeGenTileLangMetal::TryPrintSimdgroupIndexExpr(
+    const prim::RShiftObj *op, std::ostream &os) {
+  if (!emitted_metal_simdgroup_id_) {
     return false;
   }
-  const auto *shift = op->args[1].as<IntImmNode>();
-  if (!shift || shift->value < 5) {
+  auto shift = tl::AsConstInt(op->b);
+  if (!shift.has_value() || *shift < 5) {
     return false;
   }
-  int64_t group_shift = shift->value - 5;
-  if (IsThreadIdxXExpr(op->args[0])) {
+  int64_t group_shift = *shift - 5;
+  if (IsThreadIdxXExpr(op->a)) {
     PrintSimdgroupIndexExpr(-1, group_shift, os);
     return true;
   }
-  const auto *and_call = op->args[0].as<CallNode>();
-  if (!and_call || !and_call->op.same_as(builtin::bitwise_and()) ||
-      and_call->args.size() != 2) {
+  const auto *bit_and = op->a.as<prim::BitwiseAndObj>();
+  if (!bit_and) {
     return false;
   }
   int64_t mask = -1;
-  if (IsThreadIdxXExpr(and_call->args[0])) {
-    const auto *mask_imm = and_call->args[1].as<IntImmNode>();
-    if (!mask_imm) {
+  if (IsThreadIdxXExpr(bit_and->a)) {
+    auto mask_val = tl::AsConstInt(bit_and->b);
+    if (!mask_val.has_value()) {
       return false;
     }
-    mask = mask_imm->value;
-  } else if (IsThreadIdxXExpr(and_call->args[1])) {
-    const auto *mask_imm = and_call->args[0].as<IntImmNode>();
-    if (!mask_imm) {
+    mask = *mask_val;
+  } else if (IsThreadIdxXExpr(bit_and->b)) {
+    auto mask_val = tl::AsConstInt(bit_and->a);
+    if (!mask_val.has_value()) {
       return false;
     }
-    mask = mask_imm->value;
+    mask = *mask_val;
   } else {
     return false;
   }
@@ -1310,78 +1506,79 @@ bool CodeGenTileLangMetal::TryPrintSimdgroupIndexExpr(const CallNode *op,
   return true;
 }
 
-void CodeGenTileLangMetal::VisitExpr_(const CallNode *op,
-                                      std::ostream &os) { // NOLINT(*)
-  TVM_FFI_ICHECK(!op->op.as<GlobalVarNode>())
+void CodeGenTileLangMetal::Dispatch_(const CallObj *op,
+                                     std::ostream &os) {  // NOLINT(*)
+  TVM_FFI_ICHECK(!op->op.as<GlobalVarObj>())
       << "CodegenMetal does not support inter-function calls, "
-      << "but expression " << ffi::GetRef<Call>(op) << " calls PrimFunc "
+      << "but expression " << ffi::GetRef<Call>(op) << " calls Function "
       << op->op;
-  if (TryPrintSimdgroupIndexExpr(op, os)) {
-    return;
-  }
-  if (TryPrintMlxSwizzleExpr(ffi::GetRef<PrimExpr>(op), os)) {
-    return;
-  }
-  auto f_check_simdgroup_shape = [](PrimExpr col, PrimExpr row) {
-    TVM_FFI_ICHECK(col->IsInstance<IntImmNode>() &&
-                   row->IsInstance<IntImmNode>())
+  auto f_check_simdgroup_shape = [](const Expr &col, const Expr &row) {
+    const auto *col_imm = col.as<IntImmObj>();
+    const auto *row_imm = row.as<IntImmObj>();
+    TVM_FFI_ICHECK(col_imm && row_imm)
         << "Only constant shape is supported for simdgroup matrix, but got "
         << col << "x" << row;
-    int col_val = col.as<IntImmNode>()->value;
-    int row_val = row.as<IntImmNode>()->value;
+    int col_val = static_cast<int>(tl::IntImmVal(col_imm));
+    int row_val = static_cast<int>(tl::IntImmVal(row_imm));
     TVM_FFI_ICHECK(col_val == 8 && row_val == 8)
         << "Only 8x8 matrix is supported, but got " << col_val << "x"
         << row_val;
   };
-  if (op->op.same_as(builtin::make_filled_simdgroup_matrix())) {
-    TVM_FFI_ICHECK_EQ(op->args.size(), 5);
-    Var var = Downcast<Var>(op->args[0]);
+  if (op->op.same_as(tl::make_filled_simdgroup_matrix())) {
+    TVM_FFI_ICHECK_EQ(op->args.size(), 5U);
+    const VarObj *var_ptr = UnwrapBufferVar(op->args[0]);
+    TVM_FFI_ICHECK(var_ptr != nullptr)
+        << "make_filled_simdgroup_matrix expects a buffer variable, got "
+        << op->args[0];
+    Var var = ffi::GetRef<Var>(var_ptr);
     // Get the data type of the simdgroup matrix
     auto it = simdgroup_dtype_.find(var);
     TVM_FFI_ICHECK(it != simdgroup_dtype_.end())
         << "Cannot find variable allocation for simdgroup: " << var;
     const std::string &dtype_str = it->second;
     f_check_simdgroup_shape(op->args[3], op->args[4]);
-    os << PrintExpr(var) << "[" << PrintExpr(op->args[1])
+    os << PrintExpr(op->args[0]) << "[" << PrintExpr(op->args[1])
        << "] = make_filled_simdgroup_matrix<" << dtype_str << ", "
        << PrintExpr(op->args[3]) << ", " << PrintExpr(op->args[4]) << ">("
        << PrintExpr(op->args[2]) << ")";
-  } else if (op->op.same_as(builtin::simdgroup_load())) {
-    TVM_FFI_ICHECK_EQ(op->args.size(), 7);
+  } else if (op->op.same_as(tl::simdgroup_load())) {
+    TVM_FFI_ICHECK_EQ(op->args.size(), 7U);
     f_check_simdgroup_shape(op->args[4], op->args[5]);
     os << "simdgroup_load(" << PrintExpr(op->args[0]) << "["
        << PrintExpr(op->args[1]) << "], " << PrintExpr(op->args[2]) << ", "
        << PrintExpr(op->args[3]) << ", 0, " << PrintExpr(op->args[6]) << ")";
-  } else if (op->op.same_as(builtin::simdgroup_store())) {
-    TVM_FFI_ICHECK_EQ(op->args.size(), 7);
+  } else if (op->op.same_as(tl::simdgroup_store())) {
+    TVM_FFI_ICHECK_EQ(op->args.size(), 7U);
     f_check_simdgroup_shape(op->args[4], op->args[5]);
     os << "simdgroup_store(" << PrintExpr(op->args[0]) << "["
        << PrintExpr(op->args[1]) << "], " << PrintExpr(op->args[2]) << ", "
        << PrintExpr(op->args[3]) << ", 0, " << PrintExpr(op->args[6]) << ")";
-  } else if (op->op.same_as(builtin::simdgroup_multiply_accumulate())) {
-    TVM_FFI_ICHECK_EQ(op->args.size(), 8);
+  } else if (op->op.same_as(tl::simdgroup_multiply_accumulate())) {
+    TVM_FFI_ICHECK_EQ(op->args.size(), 8U);
     os << "simdgroup_multiply_accumulate("                                 //
        << PrintExpr(op->args[0]) << "[" << PrintExpr(op->args[1]) << "], " //
        << PrintExpr(op->args[2]) << "[" << PrintExpr(op->args[3]) << "], " //
        << PrintExpr(op->args[4]) << "[" << PrintExpr(op->args[5]) << "], " //
        << PrintExpr(op->args[6]) << "[" << PrintExpr(op->args[7]) << "])";
   } else if (op->op.same_as(tl::cooperative_tensor_fill())) {
-    TVM_FFI_ICHECK_EQ(op->args.size(), 5);
+    TVM_FFI_ICHECK_EQ(op->args.size(), 5U);
     std::string var = PrintExpr(op->args[0]);
     std::string idx = PrintExpr(op->args[1]);
     std::string val = PrintExpr(op->args[2]);
-    int rows = op->args[3].as<IntImmNode>()->value;
-    int cols = op->args[4].as<IntImmNode>()->value;
+    int rows = static_cast<int>(tl::IntImmVal(op->args[3].as_or_throw<IntImm>()));
+    int cols = static_cast<int>(tl::IntImmVal(op->args[4].as_or_throw<IntImm>()));
     int elems_per_tile = rows * cols / 32;
-    Var fill_v = Downcast<Var>(op->args[0]);
+    const VarObj *fill_v_ptr = UnwrapBufferVar(op->args[0]);
+    TVM_FFI_ICHECK(fill_v_ptr != nullptr);
+    Var fill_v = ffi::GetRef<Var>(fill_v_ptr);
     EnsureCooperativeTensorBuffer(fill_v);
     bool is_inlined = ct_c_inlined_.count(fill_v) > 0;
     bool storage_elided = ct_c_storage_elided_.count(fill_v) > 0;
-    auto *fill_idx_imm = op->args[1].as<IntImmNode>();
+    const auto *fill_idx_imm = op->args[1].as<IntImmObj>();
     if (is_inlined && fill_idx_imm) {
       os << "TILELANG_PRAGMA_UNROLL for (ushort __i = 0; __i < "
          << elems_per_tile << "; __i++) "
-         << "__pct_c" << fill_idx_imm->value << "[__i] = " << val;
+         << "__pct_c" << tl::IntImmVal(fill_idx_imm) << "[__i] = " << val;
     } else {
       TVM_FFI_ICHECK(!storage_elided)
           << "Elided cooperative tensor C storage requires constant fill index";
@@ -1391,14 +1588,16 @@ void CodeGenTileLangMetal::VisitExpr_(const CallNode *op,
     }
   } else if (op->op.same_as(tl::cooperative_tensor_load())) {
     uses_cooperative_tensor_ = true;
-    TVM_FFI_ICHECK_GE(op->args.size(), 11);
+    TVM_FFI_ICHECK_GE(op->args.size(), 11U);
     std::string var = PrintExpr(op->args[0]);
     std::string idx = PrintExpr(op->args[1]);
     std::string src_ptr = PrintExpr(op->args[2]);
     std::string stride = PrintExpr(op->args[3]);
-    int rows = op->args[4].as<IntImmNode>()->value;
-    int cols = op->args[5].as<IntImmNode>()->value;
-    Var v = Downcast<Var>(op->args[0]);
+    int rows = static_cast<int>(tl::IntImmVal(op->args[4].as_or_throw<IntImm>()));
+    int cols = static_cast<int>(tl::IntImmVal(op->args[5].as_or_throw<IntImm>()));
+    const VarObj *v_ptr = UnwrapBufferVar(op->args[0]);
+    TVM_FFI_ICHECK(v_ptr != nullptr);
+    Var v = ffi::GetRef<Var>(v_ptr);
     EnsureCooperativeTensorBuffer(v);
     auto it = cooperative_tensor_dtype_.find(v);
     TVM_FFI_ICHECK(it != cooperative_tensor_dtype_.end());
@@ -1411,13 +1610,13 @@ void CodeGenTileLangMetal::VisitExpr_(const CallNode *op,
     int total_elems = nfrag_r * nfrag_c * 8;
     bool is_inlined = ct_c_inlined_.count(v) > 0;
     bool storage_elided = ct_c_storage_elided_.count(v) > 0;
-    auto *load_idx_imm = op->args[1].as<IntImmNode>();
+    const auto *load_idx_imm = op->args[1].as<IntImmObj>();
     std::string direct_c_load_name;
     if (storage_elided) {
       TVM_FFI_ICHECK(is_inlined && load_idx_imm)
           << "Elided cooperative tensor C storage requires constant load index";
       direct_c_load_name =
-          std::string("__pct_c") + std::to_string(load_idx_imm->value);
+          std::string("__pct_c") + std::to_string(tl::IntImmVal(load_idx_imm));
     }
     std::string src_addr_space = "const " + addr_space;
     os << "{ " << src_addr_space << " " << src_dtype << "* __src = ("
@@ -1471,7 +1670,7 @@ void CodeGenTileLangMetal::VisitExpr_(const CallNode *op,
     os << "}";
     if (is_inlined && load_idx_imm && direct_c_load_name.empty()) {
       int mma_tiles_per_load = total_elems / 16;
-      int base_pct = load_idx_imm->value * mma_tiles_per_load;
+      int64_t base_pct = tl::IntImmVal(load_idx_imm) * mma_tiles_per_load;
       for (int t = 0; t < mma_tiles_per_load; t++) {
         os << "; TILELANG_PRAGMA_UNROLL for (ushort __i = 0; __i < 16; __i++) "
               "__pct_c"
@@ -1481,14 +1680,16 @@ void CodeGenTileLangMetal::VisitExpr_(const CallNode *op,
     }
   } else if (op->op.same_as(tl::cooperative_tensor_store())) {
     uses_cooperative_tensor_ = true;
-    TVM_FFI_ICHECK_GE(op->args.size(), 11);
+    TVM_FFI_ICHECK_GE(op->args.size(), 11U);
     std::string var = PrintExpr(op->args[0]);
     std::string idx = PrintExpr(op->args[1]);
     std::string dst_ptr = PrintExpr(op->args[2]);
     std::string stride = PrintExpr(op->args[3]);
-    int rows = op->args[4].as<IntImmNode>()->value;
-    int cols = op->args[5].as<IntImmNode>()->value;
-    Var v = Downcast<Var>(op->args[0]);
+    int rows = static_cast<int>(tl::IntImmVal(op->args[4].as_or_throw<IntImm>()));
+    int cols = static_cast<int>(tl::IntImmVal(op->args[5].as_or_throw<IntImm>()));
+    const VarObj *v_ptr = UnwrapBufferVar(op->args[0]);
+    TVM_FFI_ICHECK(v_ptr != nullptr);
+    Var v = ffi::GetRef<Var>(v_ptr);
     EnsureCooperativeTensorBuffer(v);
     auto it = cooperative_tensor_dtype_.find(v);
     TVM_FFI_ICHECK(it != cooperative_tensor_dtype_.end());
@@ -1501,7 +1702,7 @@ void CodeGenTileLangMetal::VisitExpr_(const CallNode *op,
     int total_elems = nfrag_r * nfrag_c * 8;
     bool is_inlined = ct_c_inlined_.count(v) > 0;
     bool storage_elided = ct_c_storage_elided_.count(v) > 0;
-    auto *store_idx_imm = op->args[1].as<IntImmNode>();
+    const auto *store_idx_imm = op->args[1].as<IntImmObj>();
     TVM_FFI_ICHECK(!(storage_elided && !(is_inlined && store_idx_imm)))
         << "Elided cooperative tensor C storage requires constant store index";
     os << "{ " << addr_space << " " << dst_dtype << "* __dst = (" << addr_space
@@ -1525,8 +1726,8 @@ void CodeGenTileLangMetal::VisitExpr_(const CallNode *op,
            << "*(" << addr_space << " " << dst_dtype << "4*)(&__dst[__r0 * "
            << stride << " + __c0]) = ";
         if (is_inlined && store_idx_imm) {
-          int pct_idx =
-              store_idx_imm->value * (total_elems / 16) + elem_offset / 16;
+          int64_t pct_idx =
+              tl::IntImmVal(store_idx_imm) * (total_elems / 16) + elem_offset / 16;
           int pct_elem = elem_offset % 16;
           std::string value0 = std::string("*(thread ") + dtype +
                                "4*)(&__pct_c" + std::to_string(pct_idx) + "[" +
@@ -1562,12 +1763,12 @@ void CodeGenTileLangMetal::VisitExpr_(const CallNode *op,
     os << "}";
   } else if (op->op.same_as(tl::cooperative_tensor_multiply_accumulate())) {
     uses_cooperative_tensor_ = true;
-    TVM_FFI_ICHECK_GE(op->args.size(), 13);
-    int M = op->args[8].as<IntImmNode>()->value;
-    int N = op->args[9].as<IntImmNode>()->value;
-    int K = op->args[10].as<IntImmNode>()->value;
-    bool trans_a = op->args[11].as<IntImmNode>()->value != 0;
-    bool trans_b = op->args[12].as<IntImmNode>()->value != 0;
+    TVM_FFI_ICHECK_GE(op->args.size(), 13U);
+    int M = static_cast<int>(tl::IntImmVal(op->args[8].as_or_throw<IntImm>()));
+    int N = static_cast<int>(tl::IntImmVal(op->args[9].as_or_throw<IntImm>()));
+    int K = static_cast<int>(tl::IntImmVal(op->args[10].as_or_throw<IntImm>()));
+    bool trans_a = tl::IntImmVal(op->args[11].as_or_throw<IntImm>()) != 0;
+    bool trans_b = tl::IntImmVal(op->args[12].as_or_throw<IntImm>()) != 0;
 
     std::string a_var = PrintExpr(op->args[2]);
     std::string a_idx = PrintExpr(op->args[3]);
@@ -1576,9 +1777,13 @@ void CodeGenTileLangMetal::VisitExpr_(const CallNode *op,
     std::string c_var = PrintExpr(op->args[0]);
     std::string c_idx = PrintExpr(op->args[1]);
 
-    Var a_v = Downcast<Var>(op->args[2]);
-    Var b_v = Downcast<Var>(op->args[4]);
-    Var c_v = Downcast<Var>(op->args[0]);
+    const VarObj *a_v_ptr = UnwrapBufferVar(op->args[2]);
+    const VarObj *b_v_ptr = UnwrapBufferVar(op->args[4]);
+    const VarObj *c_v_ptr = UnwrapBufferVar(op->args[0]);
+    TVM_FFI_ICHECK(a_v_ptr && b_v_ptr && c_v_ptr);
+    Var a_v = ffi::GetRef<Var>(a_v_ptr);
+    Var b_v = ffi::GetRef<Var>(b_v_ptr);
+    Var c_v = ffi::GetRef<Var>(c_v_ptr);
     EnsureCooperativeTensorBuffer(a_v);
     EnsureCooperativeTensorBuffer(b_v);
     EnsureCooperativeTensorBuffer(c_v);
@@ -1602,7 +1807,7 @@ void CodeGenTileLangMetal::VisitExpr_(const CallNode *op,
 
     bool c_inlined = ct_c_inlined_.count(c_v) > 0;
     bool c_storage_elided = ct_c_storage_elided_.count(c_v) > 0;
-    auto *c_idx_imm = op->args[1].as<IntImmNode>();
+    const auto *c_idx_imm = op->args[1].as<IntImmObj>();
     bool c_idx_const = c_inlined && c_idx_imm != nullptr;
     TVM_FFI_ICHECK(!(c_storage_elided && !c_idx_const))
         << "Elided cooperative tensor C storage requires constant MMA index";
@@ -1637,7 +1842,7 @@ void CodeGenTileLangMetal::VisitExpr_(const CallNode *op,
          << "; __i++) "
          << "__ct_b[__i] = " << b_var << "[" << b_idx << " * " << b_elems
          << " + __i]; " << (can_reuse_pct_op ? "__pct_op" : "__op")
-         << ".run(__ct_a, __ct_b, __pct_c" << c_idx_imm->value << "); }";
+         << ".run(__ct_a, __ct_b, __pct_c" << tl::IntImmVal(c_idx_imm) << "); }";
     } else {
       os << "{ "
          << "constexpr auto __desc = mpp::tensor_ops::matmul2d_descriptor(" << M
@@ -1673,13 +1878,13 @@ void CodeGenTileLangMetal::VisitExpr_(const CallNode *op,
   } else if (op->op.same_as(tl::atomic_add_elem_op()) ||
              op->op.same_as(tl::atomic_add_ret_elem_op())) {
     TVM_FFI_ICHECK_GE(op->args.size(), 2U);
-    DataType value_dtype = op->args[1].dtype();
-    TVM_FFI_ICHECK(value_dtype.is_scalar() && value_dtype.bits() == 32 &&
-                   (value_dtype.is_int() || value_dtype.is_uint()))
+    PrimType value_dtype = op->args[1].as_or_throw<PrimExpr>().ty();
+    TVM_FFI_ICHECK(value_dtype.IsScalar() && value_dtype.bits() == 32 &&
+                   (tl::IsIntType(value_dtype) || tl::IsUIntType(value_dtype)))
         << "Metal scalar atomic add supports int32 and uint32, got "
         << value_dtype;
     const char *atomic_type =
-        value_dtype.is_int() ? "atomic_int" : "atomic_uint";
+        tl::IsIntType(value_dtype) ? "atomic_int" : "atomic_uint";
     const std::string address_space = GetAddrSpaceOf(op->args[0]);
     TVM_FFI_ICHECK(address_space == "device" || address_space == "threadgroup")
         << "Metal scalar atomic add requires device or threadgroup storage, "
@@ -1691,14 +1896,18 @@ void CodeGenTileLangMetal::VisitExpr_(const CallNode *op,
     os << "), ";
     this->PrintExpr(op->args[1], os);
     os << ", memory_order_relaxed)";
-  } else if (op->op.same_as(builtin::reinterpret())) {
+  } else if (op->op.same_as(tirx::reinterpret_op())) {
+    if (op->ty.as<PtrTypeObj>() != nullptr) {
+      CodeGenC::Dispatch_(op, os);
+      return;
+    }
     // generate as_type<TYPE>(ARG)
     os << "(as_type<";
-    this->PrintType(op->dtype, os);
+    this->PrintType(op->ty.as_or_throw<PrimType>(), os);
     os << ">(";
     this->PrintExpr(op->args[0], os);
     os << "))";
-  } else if (op->op.same_as(builtin::handle_add_byte_offset())) {
+  } else if (op->op.same_as(tirx::handle_add_byte_offset_op())) {
     TVM_FFI_ICHECK_EQ(op->args.size(), 2U);
     std::string addr_space = GetAddrSpaceOf(op->args[0]);
     os << "((" << addr_space << " void*)((" << addr_space << " char*)";
@@ -1707,13 +1916,14 @@ void CodeGenTileLangMetal::VisitExpr_(const CallNode *op,
     this->PrintExpr(op->args[1], os);
     os << "))";
   } else {
-    CodeGenC::VisitExpr_(op, os);
+    CodeGenC::Dispatch_(op, os);
   }
 }
 
-void CodeGenTileLangMetal::VisitExpr_(const FloatImmNode *op,
-                                      std::ostream &os) { // NOLINT(*)
+void CodeGenTileLangMetal::Dispatch_(const FloatImmObj *op,
+                                     std::ostream &os) {  // NOLINT(*)
   std::ostringstream temp;
+  PrimType dtype = op->ty.as_or_throw<PrimType>();
   if (std::isinf(op->value)) {
     if (op->value < 0) {
       temp << "-";
@@ -1723,97 +1933,70 @@ void CodeGenTileLangMetal::VisitExpr_(const FloatImmNode *op,
     temp << "NAN";
   } else {
     temp << std::scientific << op->value;
-    if (op->dtype.bits() == 32)
+    if (dtype.bits() == 32)
       temp << 'f';
-    else if (op->dtype.bits() == 16)
+    else if (dtype.bits() == 16)
       temp << 'h';
   }
   MarkConst(temp.str());
   os << temp.str();
 }
 
-ffi::Module BuildTileLangMetal(IRModule mod, Target target) {
+namespace {
+
+std::string GenerateMetalSource(IRModule mod, const Target &target,
+                                bool run_postproc) {
   bool output_ssa = false;
   mod = tirx::transform::PointerValueTypeRewrite()(std::move(mod));
 
   std::ostringstream source_maker;
-  ffi::Map<ffi::String, ffi::Bytes> smap;
   const auto fmetal_postproc =
-      tvm::ffi::Function::GetGlobal("tilelang_callback_metal_postproc");
-  std::string fmt = "metal";
+      run_postproc
+          ? tvm::ffi::Function::GetGlobal("tilelang_callback_metal_postproc")
+          : std::nullopt;
 
-  for (auto kv : mod->functions) {
-    TVM_FFI_ICHECK(kv.second->IsInstance<tirx::PrimFuncNode>())
-        << "CodeGenTileLangMetal: Can only take PrimFunc";
-    auto global_symbol =
-        kv.second->GetAttr<ffi::String>(tvm::attr::kGlobalSymbol);
+  for (auto [gvar, base_func] : mod->functions) {
+    TVM_FFI_ICHECK(base_func->IsInstance<tirx::FunctionObj>())
+        << "CodeGenTileLangMetal: Can only take tirx::Function";
+    auto f = base_func.as_or_throw<tirx::Function>();
+    auto global_symbol = f->GetAttr(tvm::attr::kGlobalSymbol);
     TVM_FFI_ICHECK(global_symbol.has_value());
-    std::string func_name = global_symbol.value();
+    std::string func_name = static_cast<std::string>(global_symbol.value());
 
     source_maker << "// Function: " << func_name << "\n";
     CodeGenTileLangMetal cg(target);
     cg.Init(output_ssa);
     cg.SetEmitLineDirectives(tl::tl_config::EmitLineDirectivesEnabled());
-    auto f = Downcast<tirx::PrimFunc>(kv.second);
-    auto calling_conv = f->GetAttr<Integer>(tvm::attr::kCallingConv);
-    TVM_FFI_ICHECK(calling_conv == CallingConv::kDeviceKernelLaunch)
+    auto calling_conv = f->GetAttr(tvm::attr::kCallingConv);
+    TVM_FFI_ICHECK(calling_conv.has_value() &&
+                   calling_conv.value() == CallingConv::kDeviceKernelLaunch)
         << "CodeGenTileLangMetal: expect calling_conv equals "
            "CallingConv::kDeviceKernelLaunch";
 
-    cg.AddFunction(kv.first, f);
+    cg.AddFunction(gvar, f);
 
     std::string fsource = cg.Finish();
-    source_maker << fsource << "\n";
-    if (fmetal_postproc) {
+    if (fmetal_postproc.has_value()) {
       fsource = (*fmetal_postproc)(fsource, target).cast<std::string>();
     }
-    smap.Set(func_name, ffi::Bytes(std::move(fsource)));
+    source_maker << fsource << "\n";
   }
 
-  ffi::Map<ffi::String, ffi::String> source;
-  source.Set("metal", source_maker.str());
-  return tvm::target::MetalModuleCreateWithFallback(
-      std::move(smap), ffi::String(fmt), ExtractFuncInfo(mod),
-      std::move(source));
+  return source_maker.str();
+}
+
+}  // namespace
+
+ffi::Module BuildTileLangMetal(IRModule mod, Target target) {
+  std::string source = GenerateMetalSource(std::move(mod), target,
+                                           /*run_postproc=*/true);
+  return SourceModuleCreate(std::move(source), "metal");
 }
 
 ffi::Module BuildTileLangMetalWithoutCompile(IRModule mod, Target target) {
-  bool output_ssa = false;
-  mod = tirx::transform::PointerValueTypeRewrite()(std::move(mod));
-
-  std::ostringstream source_maker;
-  ffi::Map<ffi::String, ffi::Bytes> smap;
-
-  for (auto kv : mod->functions) {
-    TVM_FFI_ICHECK(kv.second->IsInstance<tirx::PrimFuncNode>())
-        << "CodeGenTileLangMetal: Can only take PrimFunc";
-    auto global_symbol =
-        kv.second->GetAttr<ffi::String>(tvm::attr::kGlobalSymbol);
-    TVM_FFI_ICHECK(global_symbol.has_value());
-    std::string func_name = global_symbol.value();
-
-    source_maker << "// Function: " << func_name << "\n";
-    CodeGenTileLangMetal cg(target);
-    cg.Init(output_ssa);
-    cg.SetEmitLineDirectives(tl::tl_config::EmitLineDirectivesEnabled());
-    auto f = Downcast<tirx::PrimFunc>(kv.second);
-    auto calling_conv = f->GetAttr<Integer>(tvm::attr::kCallingConv);
-    TVM_FFI_ICHECK(calling_conv == CallingConv::kDeviceKernelLaunch)
-        << "CodeGenTileLangMetal: expect calling_conv equals "
-           "CallingConv::kDeviceKernelLaunch";
-
-    cg.AddFunction(kv.first, f);
-
-    std::string fsource = cg.Finish();
-    source_maker << fsource << "\n";
-    smap.Set(func_name, ffi::Bytes(std::move(fsource)));
-  }
-
-  ffi::Map<ffi::String, ffi::String> source;
-  source.Set("metal", source_maker.str());
-  return tvm::target::MetalModuleCreateWithFallback(
-      std::move(smap), ffi::String("metal"), ExtractFuncInfo(mod),
-      std::move(source));
+  std::string source = GenerateMetalSource(std::move(mod), target,
+                                           /*run_postproc=*/false);
+  return SourceModuleCreate(std::move(source), "metal");
 }
 
 TVM_FFI_STATIC_INIT_BLOCK() {
@@ -1823,5 +2006,6 @@ TVM_FFI_STATIC_INIT_BLOCK() {
       .def("target.build.tilelang_metal_without_compile",
            BuildTileLangMetalWithoutCompile);
 }
-} // namespace codegen
-} // namespace tvm
+
+}  // namespace codegen
+}  // namespace tvm

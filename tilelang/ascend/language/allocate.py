@@ -2,18 +2,16 @@
 
 from __future__ import annotations
 
-from tvm import arith
+from tvm_tirx import sym
+from tvm_tirx.ir import IntImm, Var
 
 from tilelang._typing import DType, ShapeType
-from tilelang.language.allocate import _with_span
-from tvm import DataType
-from tvm.script import tirx as T
-from tvm.tirx import IntImm
-from tvm.tirx.buffer import Buffer
-from tvm.tirx.script.builder.ir import sblock_attr
+from tilelang.language.allocate import _alloc_tensor_var
+from tilelang.language.annotations import annotate_region
+from tilelang.language.dtypes import get_tvm_dtype
 
 
-def alloc_shared(shape: ShapeType, dtype: DType, scope="shared.dyn") -> Buffer:
+def alloc_shared(shape: ShapeType, dtype: DType, scope="shared.dyn") -> Var:
     """Allocate a UB buffer.
 
     Same surface as the common ``T.alloc_shared`` minus its CUDA-only bool
@@ -21,10 +19,10 @@ def alloc_shared(shape: ShapeType, dtype: DType, scope="shared.dyn") -> Buffer:
     because the smem-merge pass cannot handle bool): Ascend UB handles bool
     buffers in the requested scope directly.
     """
-    return _with_span(T.sblock_alloc_buffer(shape, dtype, scope=scope))
+    return _alloc_tensor_var(shape, dtype, scope=scope)
 
 
-def alloc_l1(shape: ShapeType, dtype: DType, scope="shared.l1") -> Buffer:
+def alloc_l1(shape: ShapeType, dtype: DType, scope="shared.l1") -> Var:
     """Allocate an L1 buffer (__cbuf__) on Ascend NPU.
 
     Args:
@@ -32,10 +30,10 @@ def alloc_l1(shape: ShapeType, dtype: DType, scope="shared.l1") -> Buffer:
         dtype: Data type
         scope: Memory scope. Defaults to "shared.l1"
     """
-    return _with_span(T.sblock_alloc_buffer(shape, dtype, scope=scope))
+    return _alloc_tensor_var(shape, dtype, scope=scope)
 
 
-def alloc_ss(shape: ShapeType, dtype: DType = "uint32") -> Buffer:
+def alloc_ss(shape: ShapeType, dtype: DType = "uint32") -> Var:
     """Allocate scalar storage shared by one AIC and its two AIVs.
 
     SS buffers have static shapes, uint32/uint64 elements, and 32-byte aligned
@@ -53,12 +51,12 @@ def alloc_ss(shape: ShapeType, dtype: DType = "uint32") -> Buffer:
     group's 3072-byte capacity. SS is scalar-only: VF access, DMA and atomics
     are not supported.
     """
-    dtype = DataType(dtype)
+    dtype = get_tvm_dtype(dtype)
     if str(dtype) not in ("uint32", "uint64"):
         raise ValueError(f"alloc_ss requires uint32 or uint64, got {dtype}")
     if isinstance(shape, int):
         shape = (shape,)
-    analyzer = arith.Analyzer()
+    analyzer = sym.Analyzer()
     extents = [analyzer.simplify(extent) for extent in shape]
     if not extents or any(not isinstance(extent, IntImm) or int(extent) <= 0 for extent in extents):
         raise ValueError("alloc_ss requires a nonempty static shape with positive extents")
@@ -67,28 +65,28 @@ def alloc_ss(shape: ShapeType, dtype: DType = "uint32") -> Buffer:
         elements *= int(extent)
     if elements * dtype.bits // 8 > 3072:
         raise ValueError("alloc_ss exceeds the MIX 1:2 SS capacity of 3072 bytes")
-    return _with_span(T.sblock_alloc_buffer(extents, str(dtype), scope="shared.ss"))
+    return _alloc_tensor_var(extents, str(dtype), scope="shared.ss")
 
 
-def alloc_l0a(shape: ShapeType, dtype: DType, scope="shared.l0a") -> Buffer:
+def alloc_l0a(shape: ShapeType, dtype: DType, scope="shared.l0a") -> Var:
     """Allocate an L0A buffer (__ca__) on Ascend NPU.
 
     Layout is deferred to the consuming gemm operation, which infers K-major
     or MN-major from its transpose flags.
     """
-    return _with_span(T.sblock_alloc_buffer(shape, dtype, scope=scope))
+    return _alloc_tensor_var(shape, dtype, scope=scope)
 
 
-def alloc_l0b(shape: ShapeType, dtype: DType, scope="shared.l0b") -> Buffer:
+def alloc_l0b(shape: ShapeType, dtype: DType, scope="shared.l0b") -> Var:
     """Allocate an L0B buffer (__cb__) on Ascend NPU.
 
     Layout is deferred to the consuming gemm operation, which infers K-major
     or MN-major from its transpose flags.
     """
-    return _with_span(T.sblock_alloc_buffer(shape, dtype, scope=scope))
+    return _alloc_tensor_var(shape, dtype, scope=scope)
 
 
-def alloc_l0c(shape: ShapeType, dtype: DType, scope="shared.l0c", layout: bool = True) -> Buffer:
+def alloc_l0c(shape: ShapeType, dtype: DType, scope="shared.l0c", layout: bool = True) -> Var:
     """Allocate an L0C buffer (__cc__) on Ascend NPU.
 
     Args:
@@ -97,12 +95,12 @@ def alloc_l0c(shape: ShapeType, dtype: DType, scope="shared.l0c", layout: bool =
         scope: Memory scope. Defaults to "shared.l0c"
         layout: Whether to annotate the fixed Ascend L0C accumulator layout.
     """
-    buf = _with_span(T.sblock_alloc_buffer(shape, dtype, scope=scope))
+    buf = _alloc_tensor_var(shape, dtype, scope=scope)
     if layout:
         from tilelang.layout import make_ascend_l0c_layout
 
         if len(buf.shape) >= 2:
-            sblock_attr({"layout_map": {buf: make_ascend_l0c_layout(buf)}})
+            annotate_region({"layout_map": {buf: make_ascend_l0c_layout(buf)}})
     return buf
 
 
@@ -111,12 +109,12 @@ def alloc_l0c(shape: ShapeType, dtype: DType, scope="shared.l0c", layout: bool =
 _MX_SF_K_PER_SCALE_BYTE = 32
 
 
-def _alloc_l0_sf(buf: Buffer, expected_scope: str, sf_dtype: DType, sf_shape: ShapeType | None) -> Buffer:
-    if buf.scope() != expected_scope:
+def _alloc_l0_sf(buf: Var, expected_scope: str, sf_dtype: DType, sf_shape: ShapeType | None) -> Var:
+    if str(buf.scope()) != expected_scope:
         raise ValueError(f"expected a {expected_scope} data tile, got scope {buf.scope()} for {buf.name}")
     if len(buf.shape) < 2:
         raise ValueError(f"L0 SF requires trailing matrix dimensions, got {buf.shape}")
-    dtype = DataType(sf_dtype)
+    dtype = get_tvm_dtype(sf_dtype)
     if dtype.bits not in (8, 16) or dtype.lanes != 1:
         raise ValueError(f"L0 SF storage must contain 8-bit scales or 16-bit scale pairs, got {sf_dtype}")
     if sf_shape is None:
@@ -128,15 +126,15 @@ def _alloc_l0_sf(buf: Buffer, expected_scope: str, sf_dtype: DType, sf_shape: Sh
                 f"(K elements per {sf_dtype} scale element); pass sf_shape explicitly for a transposed tile"
             )
         sf_shape = (*buf.shape[:-2], rows, k // k_per_sf)
-    analyzer = arith.Analyzer()
+    analyzer = sym.Analyzer()
     if len(sf_shape) != len(buf.shape) or any(not analyzer.can_prove_equal(a, b) for a, b in zip(sf_shape[:-2], buf.shape[:-2])):
         raise ValueError(f"L0 SF shape {sf_shape} must preserve the data buffer's leading dimensions {buf.shape[:-2]}")
-    sf = _with_span(T.sblock_alloc_buffer(sf_shape, sf_dtype, scope=expected_scope + ".sf"))
-    sblock_attr({"tl.l0_sf_bindings": {sf.data: buf.data}})
+    sf = _alloc_tensor_var(sf_shape, sf_dtype, scope=expected_scope + ".sf")
+    annotate_region({"tl.l0_sf_bindings": {sf: buf}})
     return sf
 
 
-def alloc_l0a_sf(buf: Buffer, sf_dtype: DType = "uint16", sf_shape: ShapeType | None = None) -> Buffer:
+def alloc_l0a_sf(buf: Var, sf_dtype: DType = "uint16", sf_shape: ShapeType | None = None) -> Var:
     """Return the MX scale-factor handle of an L0A data tile.
 
     The handle (scope ``shared.l0a.sf``) materializes no storage: the
@@ -156,7 +154,7 @@ def alloc_l0a_sf(buf: Buffer, sf_dtype: DType = "uint16", sf_shape: ShapeType | 
     return _alloc_l0_sf(buf, "shared.l0a", sf_dtype, sf_shape)
 
 
-def alloc_l0b_sf(buf: Buffer, sf_dtype: DType = "uint16", sf_shape: ShapeType | None = None) -> Buffer:
+def alloc_l0b_sf(buf: Var, sf_dtype: DType = "uint16", sf_shape: ShapeType | None = None) -> Var:
     """Return the MX scale-factor handle of an L0B data tile.
 
     See :func:`alloc_l0a_sf`; identical semantics for the L0B slot shadow.

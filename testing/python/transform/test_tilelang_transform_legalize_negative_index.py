@@ -1,4 +1,5 @@
 from tilelang import tvm as tvm
+from tvm_tirx import ir, tirx
 import pytest
 import tilelang as tl
 import tilelang.language as T
@@ -22,13 +23,13 @@ def test_buffer_load_negative_index_legalized():
     @T.prim_func
     def before(A: T.Tensor((1024,), T.float32)):
         value = A[-1]
-        B = T.alloc_buffer((1,), T.float32)
+        B = T.alloc_local((1,), T.float32)
         B[0] = value
 
     @T.prim_func
     def after(A: T.Tensor((1024,), T.float32)):
         value = A[1023]  # A[-1] becomes A[1023]
-        B = T.alloc_buffer((1,), T.float32)
+        B = T.alloc_local((1,), T.float32)
         B[0] = value
 
     _check(before, after)
@@ -42,13 +43,13 @@ def test_buffer_load_mixed_negative_positive_indices():
     @T.prim_func
     def before(A: T.Tensor((1024, 512), T.float32)):
         value = A[-1, 10]
-        B = T.alloc_buffer((1,), T.float32)
+        B = T.alloc_local((1,), T.float32)
         B[0] = value
 
     @T.prim_func
     def after(A: T.Tensor((1024, 512), T.float32)):
         value = A[1023, 10]  # A[-1, 10] becomes A[1023, 10]
-        B = T.alloc_buffer((1,), T.float32)
+        B = T.alloc_local((1,), T.float32)
         B[0] = value
 
     _check(before, after)
@@ -62,13 +63,13 @@ def test_buffer_load_multiple_negative_indices():
     @T.prim_func
     def before(A: T.Tensor((1024, 512, 256), T.float32)):
         value = A[-1, -2, -3]
-        B = T.alloc_buffer((1,), T.float32)
+        B = T.alloc_local((1,), T.float32)
         B[0] = value
 
     @T.prim_func
     def after(A: T.Tensor((1024, 512, 256), T.float32)):
         value = A[1023, 510, 253]  # -1+1024=1023, -2+512=510, -3+256=253
-        B = T.alloc_buffer((1,), T.float32)
+        B = T.alloc_local((1,), T.float32)
         B[0] = value
 
     _check(before, after)
@@ -81,14 +82,14 @@ def test_buffer_load_negative_index_in_expression():
 
     @T.prim_func
     def before(A: T.Tensor((1024,), T.float32)):
-        B = T.alloc_buffer((1024,), T.float32)
+        B = T.alloc_local((1024,), T.float32)
         for i in T.serial(1, 1024):
             value = A[-i]
             B[-i] = value
 
     @T.prim_func
     def after(A: T.Tensor((1024,), T.float32)):
-        B = T.alloc_buffer((1024,), T.float32)
+        B = T.alloc_local((1024,), T.float32)
         for i in T.serial(1, 1024):
             value = A[1024 - i]
             B[1024 - i] = value
@@ -104,14 +105,14 @@ def test_buffer_load_non_negative_index_unchanged():
     @T.prim_func
     def before(A: T.Tensor((1024,), T.float32)):
         value = A[0]
-        B = T.alloc_buffer((1,), T.float32)
+        B = T.alloc_local((1,), T.float32)
         B[0] = value
 
     @T.prim_func
     def after(A: T.Tensor((1024,), T.float32)):
         # No changes expected for non-negative indices
         value = A[0]
-        B = T.alloc_buffer((1,), T.float32)
+        B = T.alloc_local((1,), T.float32)
         B[0] = value
 
     _check(before, after)
@@ -127,7 +128,7 @@ def test_buffer_load_unknown_sign_index_warning():
     def before(A: T.Tensor((1024,), T.float32)):
         i = T.Var("i", T.int32)
         value = A[i]
-        B = T.alloc_buffer((1,), T.float32)
+        B = T.alloc_local((1,), T.float32)
         B[0] = value
 
     @T.prim_func
@@ -135,7 +136,7 @@ def test_buffer_load_unknown_sign_index_warning():
         i = T.Var("i", T.int32)
         # Unknown sign indices should remain unchanged
         value = A[i]
-        B = T.alloc_buffer((1,), T.float32)
+        B = T.alloc_local((1,), T.float32)
         B[0] = value
 
     _check(before, after)
@@ -150,7 +151,7 @@ def test_buffer_load_vector_index_negative_broadcast():
     def before(A: T.Tensor((1024,), T.float32)):
         vec = T.Broadcast(-1, 4)
         value = A[vec]
-        B = T.alloc_buffer((4,), T.float32)
+        B = T.alloc_local((4,), T.float32)
         B[T.Ramp(0, 1, 4)] = value
 
     @T.prim_func
@@ -158,7 +159,7 @@ def test_buffer_load_vector_index_negative_broadcast():
         # vec is unused and can be delimed by Simplify.
         vec = T.Broadcast(-1, 4)  # noqa: F841
         value = A[T.Broadcast(1023, 4)]
-        B = T.alloc_buffer((4,), T.float32)
+        B = T.alloc_local((4,), T.float32)
         B[T.Ramp(0, 1, 4)] = value
 
     _check(before, after)
@@ -173,7 +174,7 @@ def test_buffer_load_vector_index_negative_ramp():
     def before(A: T.Tensor((1024,), T.float32)):
         vec = T.Ramp(-4, 1, 4)  # indices: [-4, -3, -2, -1]
         value = A[vec]
-        B = T.alloc_buffer((4,), T.float32)
+        B = T.alloc_local((4,), T.float32)
         B[T.Ramp(0, 1, 4)] = value
 
     @T.prim_func
@@ -181,7 +182,7 @@ def test_buffer_load_vector_index_negative_ramp():
         # vec is unused and can be delimed by Simplify.
         vec = T.Ramp(-4, 1, 4)  # noqa: F841
         value = A[T.Ramp(1020, 1, 4)]
-        B = T.alloc_buffer((4,), T.float32)
+        B = T.alloc_local((4,), T.float32)
         B[T.Ramp(0, 1, 4)] = value
 
     _check(before, after)
@@ -197,14 +198,14 @@ def test_buffer_load_vector_index_mixed_sign_ramp():
     def before(A: T.Tensor((1024,), T.float32)):
         vec = T.Ramp(-2, 1, 4)  # indices: [-2, -1, 0, 1]
         value = A[vec]
-        B = T.alloc_buffer((4,), T.float32)
+        B = T.alloc_local((4,), T.float32)
         B[T.Ramp(0, 1, 4)] = value
 
     @T.prim_func
     def after(A: T.Tensor((1024,), T.float32)):
         vec = T.Ramp(-2, 1, 4)  # noqa: F841
         value = A[T.Shuffle([1022, 1023, 0, 1], [0, 1, 2, 3])]
-        B = T.alloc_buffer((4,), T.float32)
+        B = T.alloc_local((4,), T.float32)
         B[T.Ramp(0, 1, 4)] = value
 
     _check(before, after)
@@ -219,7 +220,7 @@ def test_buffer_load_vector_index_mixed_sign_ramp_preserves_int64_extent():
     def before(A: T.Tensor((T.int64(3000000000),), T.float32)):
         vec = T.Ramp(T.int32(-2), T.int32(1), 4)
         value = A[vec]
-        B = T.alloc_buffer((4,), T.float32)
+        B = T.alloc_local((4,), T.float32)
         B[T.Ramp(0, 1, 4)] = value
 
     @T.prim_func
@@ -236,7 +237,7 @@ def test_buffer_load_vector_index_mixed_sign_ramp_preserves_int64_extent():
                 [0, 1, 2, 3],
             )
         ]
-        B = T.alloc_buffer((4,), T.float32)
+        B = T.alloc_local((4,), T.float32)
         B[T.Ramp(0, 1, 4)] = value
 
     _check(before, after)
@@ -302,14 +303,14 @@ def test_buffer_load_nested_buffer_loads():
     def before(A: T.Tensor((1024, 512), T.float32)):
         inner_val = A[-1, 10]
         outer_val = A[inner_val.astype(T.int32), -2]
-        B = T.alloc_buffer((1,), T.float32)
+        B = T.alloc_local((1,), T.float32)
         B[0] = outer_val
 
     @T.prim_func
     def after(A: T.Tensor((1024, 512), T.float32)):
         inner_val = A[1023, 10]
         outer_val = A[inner_val.astype(T.int32), 510]
-        B = T.alloc_buffer((1,), T.float32)
+        B = T.alloc_local((1,), T.float32)
         B[0] = outer_val
 
     _check(before, after)
@@ -410,14 +411,14 @@ def test_buffer_store_vector_index_negative_ramp():
     @T.prim_func
     def before(A: T.Tensor((1024,), T.float32)):
         vec = T.Ramp(-4, 1, 4)  # indices: [-4, -3, -2, -1]
-        values = T.Ramp(0.0, 1.0, 4)  # values: [0.0, 1.0, 2.0, 3.0]
+        values = T.Cast("float32x4", T.Ramp(0, 1, 4))  # values: [0.0, 1.0, 2.0, 3.0]
         A[vec] = values
 
     @T.prim_func
     def after(A: T.Tensor((1024,), T.float32)):
         # vec is unused and can be delimed by Simplify.
         vec = T.Ramp(-4, 1, 4)  # noqa: F841
-        values = T.Ramp(0.0, 1.0, 4)
+        values = T.Cast("float32x4", T.Ramp(0, 1, 4))
         A[T.Ramp(1020, 1, 4)] = values
 
     _check(before, after)
@@ -432,13 +433,13 @@ def test_buffer_store_vector_index_mixed_sign_ramp():
     @T.prim_func
     def before(A: T.Tensor((1024,), T.float32)):
         vec = T.Ramp(-2, 1, 4)  # indices: [-2, -1, 0, 1]
-        values = T.Ramp(0.0, 1.0, 4)
+        values = T.Cast("float32x4", T.Ramp(0, 1, 4))
         A[vec] = values
 
     @T.prim_func
     def after(A: T.Tensor((1024,), T.float32)):
         vec = T.Ramp(-2, 1, 4)  # noqa: F841
-        values = T.Ramp(0.0, 1.0, 4)
+        values = T.Cast("float32x4", T.Ramp(0, 1, 4))
         A[T.Shuffle([1022, 1023, 0, 1], [0, 1, 2, 3])] = values
 
     _check(before, after)
@@ -503,27 +504,24 @@ def test_buffer_store_nested_in_condition():
 @pytest.mark.parametrize("access", ["load", "store"])
 def test_out_of_range_negative_index_in_unreachable_branch(dead_branch, access):
     """A zero-width buffer may appear in a branch excluded by the loop bounds."""
-    tir = tvm.tirx
-    empty = tir.decl_buffer((0,), "int32", name="empty")
-    values = tir.decl_buffer((8,), "int32", name="values")
-    out = tir.decl_buffer((1,), "int32", name="out")
-    j = tir.Var("j", "int32")
-    live = tir.BufferStore(out, values[-1], [0])
+    empty = ir.Var("empty", tirx.TensorType((0,), "int32"))
+    values = ir.Var("values", tirx.TensorType((8,), "int32"))
+    out = ir.Var("out", tirx.TensorType((1,), "int32"))
+    j = tirx.Var("j", "int32")
+    live = ir.TensorStore(out, [0], ir.TensorLoad(values, [-1]))
     if access == "load":
-        dead = tir.BufferStore(out, empty[j - 1], [0])
+        dead = ir.TensorStore(out, [0], ir.TensorLoad(empty, [j - 1]))
     else:
-        dead = tir.BufferStore(empty, 42, [j - 1])
+        dead = ir.TensorStore(empty, [j - 1], ir.IntImm("int32", 42))
 
     if dead_branch == "else":
-        body = tir.IfThenElse(j == 0, live, dead)
+        body = ir.If(j == 0, live, dead)
     else:
-        body = tir.IfThenElse(j != 0, dead, live if dead_branch == "then" else None)
-    expected = tir.Evaluate(0) if dead_branch == "then_without_else" else tir.BufferStore(out, values[7], [0])
-    buffers = [empty, values, out]
-    params = [buffer.data for buffer in buffers]
-    buffer_map = {buffer.data: buffer for buffer in buffers}
-    before = tir.PrimFunc(params, tir.For(j, 0, 1, tir.ForKind.PARALLEL, body), buffer_map=buffer_map)
-    after = tir.PrimFunc(params, tir.For(j, 0, 1, tir.ForKind.PARALLEL, expected), buffer_map=buffer_map)
+        body = ir.If(j != 0, dead, live if dead_branch == "then" else None)
+    expected = ir.Evaluate(0) if dead_branch == "then_without_else" else ir.TensorStore(out, [0], ir.TensorLoad(values, [7]))
+    params = [empty, values, out]
+    before = tirx.Function(params, ir.For(j, 0, 1, 1, ir.ForKind.PARALLEL, body), ir.PrimType("void"))
+    after = tirx.Function(params, ir.For(j, 0, 1, 1, ir.ForKind.PARALLEL, expected), ir.PrimType("void"))
     _check(before, after)
 
 
@@ -598,7 +596,7 @@ def test_out_of_range_constant_negative_index_is_rejected():
     @T.prim_func
     def before(A: T.Tensor((8,), T.float32)):
         value = A[-10]
-        B = T.alloc_buffer((1,), T.float32)
+        B = T.alloc_local((1,), T.float32)
         B[0] = value
 
     # The index comes from the program under compilation, so the failure is reported
@@ -614,13 +612,13 @@ def test_largest_in_range_constant_negative_index_is_still_legalized():
     @T.prim_func
     def before(A: T.Tensor((8,), T.float32)):
         value = A[-8]
-        B = T.alloc_buffer((1,), T.float32)
+        B = T.alloc_local((1,), T.float32)
         B[0] = value
 
     @T.prim_func
     def after(A: T.Tensor((8,), T.float32)):
         value = A[0]  # A[-8] becomes A[0]
-        B = T.alloc_buffer((1,), T.float32)
+        B = T.alloc_local((1,), T.float32)
         B[0] = value
 
     _check(before, after)

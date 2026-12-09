@@ -18,14 +18,14 @@ def test_annotation_is_function_metadata_and_round_trips():
                 dst[i] = src[i]
 
     assert get_host_mapped_params(kernel) == (0, 1)
-    assert all(buf.scope() == "global" for buf in kernel.buffer_map.values())
+    assert all(tvm.tirx.is_tensor_var(p) and str(p.scope()) == "global" for p in kernel.params)
     restored = tvm.ir.load_json(tvm.ir.save_json(kernel))
     assert get_host_mapped_params(restored) == (0, 1)
     tvm.ir.assert_structural_equal(kernel, restored)
 
 
 def test_annotation_requires_buffer():
-    with pytest.raises(TypeError, match="expects Buffer"):
+    with pytest.raises(TypeError, match="expects tensor arguments"):
 
         @T.prim_func
         def kernel(dst: T.Tensor((16,), T.float32)):

@@ -10,7 +10,9 @@ import tilelang
 import tilelang.language as T
 import tilelang.testing
 from tilelang import tvm
-from tvm import tirx
+import tvm_ffi
+
+tirx = tvm.tirx
 
 
 OPS = {"eq": operator.eq, "ne": operator.ne, "lt": operator.lt, "le": operator.le, "gt": operator.gt, "ge": operator.ge}
@@ -19,13 +21,13 @@ OPS = {"eq": operator.eq, "ne": operator.ne, "lt": operator.lt, "le": operator.l
 def _source(dtype, lanes, op, broadcast=False):
     lhs = tirx.Var("a", f"{dtype}x{lanes}")
     rhs = tirx.Var("b", dtype if broadcast else f"{dtype}x{lanes}")
-    value = tirx.Broadcast(rhs, lanes) if broadcast else rhs
+    value = tvm.prim.Broadcast(rhs, lanes) if broadcast else rhs
     # Var == Var is an identity operation in Python; use explicit TIR constructors.
     comparison = getattr(tirx, op.upper())(lhs, value)
-    func = tirx.PrimFunc([lhs, rhs], tirx.Evaluate(comparison))
+    func = tirx.Function([lhs, rhs], tvm.ir.Evaluate(comparison))
     func = func.with_attr("global_symbol", "compare")
     func = func.with_attr("calling_conv", tvm.ir.CallingConv.DEVICE_KERNEL_LAUNCH)
-    build = tvm.get_global_func("target.build.tilelang_cuda_without_compile", allow_missing=True)
+    build = tvm_ffi.get_global_func("target.build.tilelang_cuda_without_compile", allow_missing=True)
     if build is None:
         pytest.skip("CUDA codegen is not enabled")
     return build(tvm.IRModule({"compare": func}), tvm.target.Target({"kind": "cuda", "arch": "sm_90"})).inspect_source()
@@ -105,8 +107,7 @@ def test_packed_comparison_ptx_and_older_arch_fallback(dtype):
     if not re.search(r"release (?:1[2-9]|[2-9]\d)\.", version):
         pytest.skip("Mask intrinsics require CUDA 12+")
     target = tvm.target.Target({"kind": "cuda", "arch": "sm_90"})
-    with target:
-        source = tilelang.lower(_kernel(dtype, 2, "ne", False), target=target).kernel_source
+    source = tilelang.lower(_kernel(dtype, 2, "ne", False), target=target).kernel_source
     ptx = bytes(compile_cuda(source, "ptx", arch="sm_90", options=default_compile_options())).decode()
     suffix = "bf16x2" if dtype == "bfloat16" else "f16x2"
     assert re.search(rf"set\.neu\.(?:u32|s32)\.{suffix}\b", ptx)

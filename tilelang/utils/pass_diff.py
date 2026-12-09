@@ -31,7 +31,7 @@ import os
 from typing import TYPE_CHECKING
 
 if TYPE_CHECKING:
-    from tilelang.tvm import IRModule
+    from tvm_tirx import IRModule
 
 # ANSI color codes
 _RED = "\033[91m"
@@ -48,8 +48,8 @@ _RESET = "\033[0m"
 
 
 def _to_mod(func_or_mod) -> IRModule:
-    """Convert a PrimFunc or IRModule to IRModule."""
-    from tilelang import tvm
+    """Convert a tirx.Function or IRModule to IRModule."""
+    import tvm_tirx as tvm
 
     if isinstance(func_or_mod, tvm.IRModule):
         return func_or_mod
@@ -1039,7 +1039,7 @@ def pass_diff(
 
     Parameters
     ----------
-    func_or_mod : PrimFunc or IRModule
+    func_or_mod : tirx.Function or IRModule
         The starting IR.
     passes : Pass or list[Pass] or list[tuple[str, Pass]]
         A single pass, a list of passes, or a list of (name, pass) pairs.

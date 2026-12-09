@@ -1,159 +1,270 @@
-#include "../../3rdparty/tvm/src/tirx/ir/data_type_rewriter.h"
+/*!
+ * \file config_index_bitwidth.cc
+ * \brief Configure index bitwidth and legalize overflowing integer indices to int64.
+ */
+
+#include <tvm/ffi/container/array.h>
+#include <tvm/ffi/optional.h>
+#include <tvm/ffi/reflection/registry.h>
+#include <tvm/ir/expr.h>
+#include <tvm/ir/prim/expr.h>
+#include <tvm/ir/prim/op.h>
+#include <tvm/ir/stmt.h>
+#include <tvm/ir/transform.h>
+#include <tvm/sym/analyzer.h>
+#include <tvm/tirx/expr.h>
+#include <tvm/tirx/function.h>
+#include <tvm/tirx/stmt.h>
+#include <tvm/tirx/stmt_functor_with_constraint_context.h>
+#include <tvm/tirx/transform.h>
+
+#include <algorithm>
+#include <cstdint>
+#include <utility>
+
 #include "../op/builtin.h"
-#include "arith/ir_mutator_with_analyzer.h"
 #include "common/int64_promoter.h"
 #include "support/check.h"
-#include "tir/transforms/ir_utils.h"
-#include <tvm/ir/cast.h>
-#include <tvm/tirx/builtin.h>
-#include <tvm/tirx/op.h>
-#include <tvm/tirx/transform.h>
+#include "support/tirx_compat.h"
 
 namespace tvm {
 namespace tl {
 
 using namespace tirx;
 using namespace ffi;
-using namespace arith;
+
+namespace {
+
 class ConfigIndexBitwidthRewriter : public IndexDataTypeRewriter {
-public:
+ public:
   using Parent = IndexDataTypeRewriter;
-  ConfigIndexBitwidthRewriter(int index_bitwidth)
-      : _index_bitwidth_(index_bitwidth) {}
+  using Parent::Mutate;
+  using Parent::Mutate_;
 
-  Stmt operator()(const Stmt &s) { return VisitStmt(s); }
+  explicit ConfigIndexBitwidthRewriter(int index_bitwidth)
+      : Parent(PrimType::Int(index_bitwidth)), index_bitwidth_(index_bitwidth) {}
 
-protected:
-  using Parent::VisitExpr_;
-  using Parent::VisitStmt_;
-
-  PrimExpr VisitExpr_(const VarNode *op) final {
-    if (op->dtype.is_int() && op->dtype.bits() < 64) {
-      DataType new_dtype = DataType::Int(64);
-      if (!var_remap_.count(op)) {
-        var_remap_[op] = Var(op->name_hint, new_dtype);
-      }
-    }
-    return Parent::VisitExpr_(op);
+  static SeqStmt Rewrite(const tirx::Function& func, int index_bitwidth) {
+    auto rewriter = ffi::make_object<ConfigIndexBitwidthRewriter>(index_bitwidth);
+    rewriter->AddParamConstraints(func);
+    return rewriter->Mutate(func->body, ffi::InplaceMode::kDisallow).ValueOrUnchanged(func->body);
   }
 
-  PrimExpr VisitExpr_(const IntImmNode *op) final {
-    if (is_enabled_ && op->dtype.is_int() && op->dtype.bits() < 64) {
-      return IntImm(DataType::Int(_index_bitwidth_), op->value);
-    }
-    return GetRef<PrimExpr>(op);
-  }
-
-  PrimExpr VisitExpr_(const CastNode *op) final {
-    if (is_enabled_ && op->dtype.is_int() && op->dtype.bits() < 64) {
-      PrimExpr value = VisitExpr(op->value);
-      return Cast(DataType::Int(_index_bitwidth_), value);
-    }
-    return Parent::VisitExpr_(op);
-  }
-
-  Stmt VisitStmt_(const BufferStoreNode *op) final {
-    // Force indices to be int64
-    bool is_enabled = is_enabled_;
-    is_enabled_ = true;
-    auto node = Downcast<BufferStore>(Parent::VisitStmt_(op));
-    is_enabled_ = is_enabled;
-    return std::move(node);
-  }
-
-  PrimExpr VisitExpr_(const BufferLoadNode *op) final {
-    // Force indices to be int64
-    bool is_enabled = is_enabled_;
-    is_enabled_ = true;
-    auto node = Downcast<BufferLoad>(Parent::VisitExpr_(op));
-    is_enabled_ = is_enabled;
-    return std::move(node);
-  }
-
-  int _index_bitwidth_;
-};
-
-class IndexLegalizer : public IRMutatorWithAnalyzer {
-
-public:
-  static Stmt Rewrite(const Stmt &stmt) {
-    Analyzer ana;
-    auto pass = IndexLegalizer(&ana);
-    return pass.VisitStmt(stmt);
-  }
-
-private:
-  explicit IndexLegalizer(arith::Analyzer *ana) : IRMutatorWithAnalyzer(ana) {}
-
-  Stmt VisitStmt_(const BufferStoreNode *op) final {
-    auto buffer_store =
-        Downcast<BufferStore>(IRMutatorWithAnalyzer::VisitStmt_(op));
-    auto indices = buffer_store->indices;
-    Array<PrimExpr> new_indices;
-    for (auto index : indices) {
-      if (index->dtype.is_int() && index->dtype.bits() < 64) {
-        auto int_bound = analyzer_->const_int_bound(index);
-        if (int_bound->max_value >= (1LL << (index->dtype.bits() - 1)) - 1 ||
-            int_bound->min_value < -(1LL << (index->dtype.bits() - 1))) {
-          Int64Promoter promoter;
-          index = promoter(index);
-          new_indices.push_back(index);
-          continue;
+ protected:
+  ffi::UnchangedOr<Expr> Mutate_(const VarObj* op, ffi::InplaceMode mode) final {
+    if (is_enabled_ && def_region_kind() == kTVMFFIDefRegionKindNone) {
+      if (auto ty = op->ty.as<PrimType>()) {
+        if (IsIntType(ty.value()) && ty.value().IsScalar() && ty.value().bits() < 64 &&
+            ty.value().bits() != index_bitwidth_) {
+          return prim::cast(ffi::GetRef<Var>(op).as_or_throw<PrimExpr>(), target_dtype_, op->loc);
         }
       }
-      new_indices.push_back(index);
     }
-    buffer_store.CopyOnWrite()->indices = new_indices;
-    return std::move(buffer_store);
+    return Parent::Mutate_(op, mode);
   }
 
-  PrimExpr VisitExpr_(const BufferLoadNode *op) final {
-    auto buffer_load =
-        Downcast<BufferLoad>(IRMutatorWithAnalyzer::VisitExpr_(op));
-    auto indices = buffer_load->indices;
-    Array<PrimExpr> new_indices;
-    for (auto index : indices) {
-      if (index->dtype.is_int() && index->dtype.bits() < 64) {
-        auto int_bound = analyzer_->const_int_bound(index);
-        if (int_bound->max_value >= (1LL << (index->dtype.bits() - 1)) - 1 ||
-            int_bound->min_value < -(1LL << (index->dtype.bits() - 1))) {
-          Int64Promoter promoter;
-          index = promoter(index);
-          new_indices.push_back(index);
-          continue;
-        }
-      }
-      new_indices.push_back(index);
+  ffi::UnchangedOr<PrimExpr> Mutate_(const IntImmObj* op, ffi::InplaceMode mode) final {
+    PrimType ty = op->ty.as_or_throw<PrimType>();
+    if (is_enabled_ && IsIntType(ty) && ty.bits() < 64 && ty.bits() != index_bitwidth_) {
+      return IntImm(target_dtype_, op->value, op->loc);
     }
-    buffer_load.CopyOnWrite()->indices = new_indices;
-    return std::move(buffer_load);
+    return Parent::Mutate_(op, mode);
+  }
+
+  ffi::UnchangedOr<PrimExpr> Mutate_(const prim::CastObj* op, ffi::InplaceMode mode) final {
+    PrimType ty = op->ty.as_or_throw<PrimType>();
+    if (is_enabled_ && IsIntType(ty) && ty.bits() < 64) {
+      PrimExpr value = Mutate(op->value, mode).ValueOrUnchanged(op->value);
+      return prim::cast(std::move(value), target_dtype_, op->loc);
+    }
+    return Parent::Mutate_(op, mode);
+  }
+
+  ffi::UnchangedOr<PrimExpr> Mutate_(const prim::RampObj* op, ffi::InplaceMode mode) final {
+    auto base_res = Mutate(op->base, mode);
+    bool base_unchanged = base_res.UnchangedOrSameAs(op->base);
+    PrimExpr base = std::move(base_res).ValueOrUnchanged(op->base);
+
+    auto stride_res = Mutate(op->stride, mode);
+    bool stride_unchanged = stride_res.UnchangedOrSameAs(op->stride);
+    PrimExpr stride = std::move(stride_res).ValueOrUnchanged(op->stride);
+
+    if (base_unchanged && stride_unchanged && base.ty() == stride.ty()) {
+      return ffi::Unchanged();
+    }
+    int bits = std::max(32, std::max(base.ty().bits(), stride.ty().bits()));
+    PrimType unified = base.ty().WithBits(bits);
+    if (base.ty() != unified) {
+      base = prim::cast(base, unified, op->loc);
+    }
+    if (stride.ty() != unified) {
+      stride = prim::cast(stride, unified, op->loc);
+    }
+    return prim::Ramp(std::move(base), std::move(stride), op->lanes, op->loc);
+  }
+
+  ffi::UnchangedOr<PrimExpr> Mutate_(const prim::SelectObj* op, ffi::InplaceMode mode) final {
+    auto cond_res = Mutate(op->condition, mode);
+    bool cond_unchanged = cond_res.UnchangedOrSameAs(op->condition);
+    PrimExpr cond = std::move(cond_res).ValueOrUnchanged(op->condition);
+
+    auto t_res = Mutate(op->true_value, mode);
+    bool t_unchanged = t_res.UnchangedOrSameAs(op->true_value);
+    PrimExpr t = std::move(t_res).ValueOrUnchanged(op->true_value);
+
+    auto f_res = Mutate(op->false_value, mode);
+    bool f_unchanged = f_res.UnchangedOrSameAs(op->false_value);
+    PrimExpr f = std::move(f_res).ValueOrUnchanged(op->false_value);
+
+    if (cond_unchanged && t_unchanged && f_unchanged && t.ty() == f.ty()) {
+      return ffi::Unchanged();
+    }
+    if (t.ty() != f.ty()) {
+      int bits = std::max(t.ty().bits(), f.ty().bits());
+      PrimType unified = t.ty().WithBits(bits);
+      if (t.ty() != unified) t = prim::cast(t, unified, op->loc);
+      if (f.ty() != unified) f = prim::cast(f, unified, op->loc);
+    }
+    return prim::Select(std::move(cond), std::move(t), std::move(f), op->loc);
+  }
+
+#define TL_INDEX_BITWIDTH_BINARY(NodeObj, RebuildFn)                                  \
+  ffi::UnchangedOr<PrimExpr> Mutate_(const NodeObj* op, ffi::InplaceMode mode) final { \
+    auto a_res = Mutate(op->a, mode);                                                 \
+    bool a_unchanged = a_res.UnchangedOrSameAs(op->a);                                \
+    PrimExpr a = std::move(a_res).ValueOrUnchanged(op->a);                            \
+    auto b_res = Mutate(op->b, mode);                                                 \
+    bool b_unchanged = b_res.UnchangedOrSameAs(op->b);                                \
+    PrimExpr b = std::move(b_res).ValueOrUnchanged(op->b);                            \
+    if (a_unchanged && b_unchanged && a.ty() == b.ty()) {                             \
+      return ffi::Unchanged();                                                        \
+    }                                                                                 \
+    return RebuildFn(std::move(a), std::move(b));                                     \
+  }
+
+  TL_INDEX_BITWIDTH_BINARY(prim::AddObj, tvm::operator+)
+  TL_INDEX_BITWIDTH_BINARY(prim::SubObj, tvm::operator-)
+  TL_INDEX_BITWIDTH_BINARY(prim::MulObj, tvm::operator*)
+  TL_INDEX_BITWIDTH_BINARY(prim::DivObj, tvm::div)
+  TL_INDEX_BITWIDTH_BINARY(prim::ModObj, tvm::truncmod)
+  TL_INDEX_BITWIDTH_BINARY(prim::FloorDivObj, tvm::floordiv)
+  TL_INDEX_BITWIDTH_BINARY(prim::FloorModObj, tvm::floormod)
+  TL_INDEX_BITWIDTH_BINARY(prim::MinObj, tvm::min)
+  TL_INDEX_BITWIDTH_BINARY(prim::MaxObj, tvm::max)
+  TL_INDEX_BITWIDTH_BINARY(prim::EQObj, tvm::operator==)
+  TL_INDEX_BITWIDTH_BINARY(prim::NEObj, tvm::operator!=)
+  TL_INDEX_BITWIDTH_BINARY(prim::LTObj, tvm::operator<)
+  TL_INDEX_BITWIDTH_BINARY(prim::LEObj, tvm::operator<=)
+  TL_INDEX_BITWIDTH_BINARY(prim::GTObj, tvm::operator>)
+  TL_INDEX_BITWIDTH_BINARY(prim::GEObj, tvm::operator>=)
+  TL_INDEX_BITWIDTH_BINARY(prim::BitwiseAndObj, tvm::bitwise_and)
+  TL_INDEX_BITWIDTH_BINARY(prim::BitwiseOrObj, tvm::bitwise_or)
+  TL_INDEX_BITWIDTH_BINARY(prim::BitwiseXorObj, tvm::bitwise_xor)
+  TL_INDEX_BITWIDTH_BINARY(prim::LShiftObj, tvm::left_shift)
+  TL_INDEX_BITWIDTH_BINARY(prim::RShiftObj, tvm::right_shift)
+
+#undef TL_INDEX_BITWIDTH_BINARY
+
+  int index_bitwidth_;
+};
+
+class IndexLegalizer : public StmtExprMutatorWithConstraintContext {
+ public:
+  using Parent = StmtExprMutatorWithConstraintContext;
+  using Parent::Mutate;
+  using Parent::Mutate_;
+
+  static SeqStmt Rewrite(const tirx::Function& func) {
+    auto pass = ffi::make_object<IndexLegalizer>();
+    pass->AddParamConstraints(func);
+    return pass->Mutate(func->body, ffi::InplaceMode::kDisallow).ValueOrUnchanged(func->body);
+  }
+
+ private:
+  bool NeedsInt64Promotion(const PrimExpr& index) {
+    PrimType ty = index.ty();
+    if (!IsIntType(ty) || ty.bits() >= 64) {
+      return false;
+    }
+    sym::ConstIntBound int_bound = GetSyncedAnalyzer()->const_int_bound(index);
+    const int64_t half_range = int64_t{1} << (ty.bits() - 1);
+    return int_bound->max_value >= half_range - 1 || int_bound->min_value < -half_range;
+  }
+
+  Array<PrimExpr> PromoteIndices(const Array<PrimExpr>& indices, bool* changed) {
+    Array<PrimExpr> new_indices;
+    new_indices.reserve(indices.size());
+    for (const PrimExpr& index : indices) {
+      if (NeedsInt64Promotion(index)) {
+        Int64Promoter promoter;
+        new_indices.push_back(promoter(index));
+        *changed = true;
+      } else {
+        new_indices.push_back(index);
+      }
+    }
+    return new_indices;
+  }
+
+  ffi::UnchangedOr<Stmt> Mutate_(const TensorStoreObj* op, ffi::InplaceMode mode) final {
+    auto res = Parent::Mutate_(op, mode);
+    TensorStore store = std::move(res).ValueOrUnchanged(ffi::GetRef<Stmt>(op)).as_or_throw<TensorStore>();
+    bool changed = false;
+    Array<PrimExpr> new_indices = PromoteIndices(store->indices, &changed);
+    if (!changed) {
+      if (store.get() == op) return ffi::Unchanged();
+      return store;
+    }
+    store.CopyOnWrite()->indices = std::move(new_indices);
+    return store;
+  }
+
+  ffi::UnchangedOr<PrimExpr> Mutate_(const TensorLoadObj* op, ffi::InplaceMode mode) final {
+    auto res = Parent::Mutate_(op, mode);
+    TensorLoad load =
+        std::move(res).ValueOrUnchanged(ffi::GetRef<PrimExpr>(op)).as_or_throw<TensorLoad>();
+    bool changed = false;
+    Array<PrimExpr> new_indices = PromoteIndices(load->indices, &changed);
+    if (!changed) {
+      if (load.get() == op) return ffi::Unchanged();
+      return load;
+    }
+    return TensorLoad(load->source, std::move(new_indices), load->loc);
   }
 };
+
+}  // namespace
 
 tvm::transform::Pass ConfigIndexBitwidth() {
   using namespace tirx::transform;
-  auto pass_func = [](PrimFunc f, const IRModule &m, const PassContext &ctx) {
-    auto *n = f.CopyOnWrite();
-    // Get pass config `tl.config_index_bitwidth`
-    tvm::transform::PassContext ctxt = tvm::transform::PassContext::Current();
-    Optional<Integer> opt_config_index_bitwidth =
-        ctxt->GetConfig(kConfigIndexBitwidth, Optional<Integer>());
-    if (opt_config_index_bitwidth.defined()) {
-      int config_index_bitwidth = opt_config_index_bitwidth.value()->value;
-      n->body = ConfigIndexBitwidthRewriter(config_index_bitwidth)(n->body);
+  auto pass_func = [](tirx::Function f, IRModule m, tvm::transform::PassContext ctx) {
+    (void)m;
+    ffi::Optional<int64_t> opt_config_index_bitwidth =
+        ctx->GetConfig<int64_t>(kConfigIndexBitwidth);
+    if (!opt_config_index_bitwidth.has_value()) {
+      opt_config_index_bitwidth =
+          tvm::transform::PassContext::Current()->GetConfig<int64_t>(kConfigIndexBitwidth);
     }
-    // Legalize out-of-bound indices to be int64
-    n->body = IndexLegalizer::Rewrite(n->body);
+    if (opt_config_index_bitwidth.has_value()) {
+      int config_index_bitwidth = static_cast<int>(opt_config_index_bitwidth.value());
+      SeqStmt rewritten = ConfigIndexBitwidthRewriter::Rewrite(f, config_index_bitwidth);
+      if (!rewritten.same_as(f->body)) {
+        f.CopyOnWrite()->body = std::move(rewritten);
+      }
+    }
+    SeqStmt legalized = IndexLegalizer::Rewrite(f);
+    if (!legalized.same_as(f->body)) {
+      f.CopyOnWrite()->body = std::move(legalized);
+    }
     return f;
   };
-  return CreatePrimFuncPass(pass_func, 0, "tl.ConfigIndexBitwidth", {});
+  return CreateFunctionPass(pass_func, 0, "tl.ConfigIndexBitwidth");
 }
 
 TVM_FFI_STATIC_INIT_BLOCK() {
   namespace refl = reflection;
-  refl::GlobalDef().def("tl.transform.ConfigIndexBitwidth",
-                        ConfigIndexBitwidth);
+  refl::GlobalDef().def("tl.transform.ConfigIndexBitwidth", ConfigIndexBitwidth);
 }
 
-} // namespace tl
-} // namespace tvm
+}  // namespace tl
+}  // namespace tvm

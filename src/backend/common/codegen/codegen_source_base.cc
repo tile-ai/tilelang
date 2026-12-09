@@ -86,12 +86,12 @@ void CodeGenSourceBase::EndScope(int scope_id) {
 }
 
 void CodeGenSourceBase::PrintType(const PrimType& type, std::ostream& os) {
-  int lanes = type.lanes();
-  ICHECK_EQ(lanes, 1) << "do not yet support vector types";
   if (type.IsVoid()) {
     os << "void";
     return;
   }
+  int lanes = type.lanes();
+  ICHECK_EQ(lanes, 1) << "do not yet support vector types";
   if (type.MatchesCode(kDLBool)) {
     os << "int";
     return;

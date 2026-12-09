@@ -5,7 +5,7 @@ cimport cython
 import ctypes
 from libc.stdint cimport int64_t, uintptr_t
 from libc.stdlib cimport malloc, free
-from tvm import tirx
+from tvm_tirx import ir, tirx
 from tilelang.jit.adapter.base import output_allocation_stream
 
 
@@ -40,10 +40,10 @@ cdef class CythonKernelWrapper:
         self.host_mapped_indices = frozenset(host_mapped_indices)
         self.get_host_mapped_pointer = get_host_mapped_pointer
         if self.host_mapped_indices and get_host_mapped_pointer is None:
-            from tvm import get_global_func
+            from tvm_ffi import get_global_func
             self.get_host_mapped_pointer = get_global_func("tl.cuda.get_host_mapped_pointer")
         # Convert TVM types to native Python types during initialization
-        # Convert tvm.DataType to torch.dtype for tensor creation
+        # Convert tvm_ffi.dtype to torch.dtype for tensor creation
         self.param_dtypes = [param.torch_dtype() for param in params]
         # Convert TVM shape arrays to native Python lists
         self.param_shapes = []
@@ -53,10 +53,10 @@ cdef class CythonKernelWrapper:
         for param in params:
             native_shape = []
             for dim in param.shape:
-                if isinstance(dim, tirx.IntImm):
+                if isinstance(dim, ir.IntImm):
                     native_shape.append(int(dim))
-                elif isinstance(dim, tirx.Var):
-                    native_shape.append(dim)  # Keep tirx.Var for dynamic dimensions
+                elif isinstance(dim, ir.Var):
+                    native_shape.append(dim)  # Keep ir.Var for dynamic dimensions
                 else:
                     native_shape.append(dim)
             self.param_shapes.append(native_shape)

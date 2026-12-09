@@ -184,8 +184,9 @@ class AnalyzerContext {
 
   sym::ModularSet ModularSet(const PrimExpr& expr) { return Sync()->modular_set(expr); }
 
-  sym::IntSet IntSet(const PrimExpr& expr,
-                     const ffi::Map<Var, sym::IntSet>& dom_map = {}) {
+  sym::IntSet IntSet(const PrimExpr& expr) { return Sync()->int_set(expr); }
+
+  sym::IntSet IntSet(const PrimExpr& expr, const ffi::Map<Var, sym::IntSet>& dom_map) {
     return Sync()->int_set(expr, dom_map);
   }
 

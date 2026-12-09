@@ -9,48 +9,54 @@ Verifies that:
 5. CUDA codegen emits { ... } for the scoped block.
 """
 
+import tvm_ffi
 import tilelang as tl
 import tilelang.language as T
 from tilelang import tvm
 from tilelang.cuda.pipeline import CUDAPassPipelineBodyPrologue
-from tvm.tirx.stmt_functor import post_order_visit
+from tvm_tirx import ir
+from tvm_tirx.script.ir_builder import tirx as T_ib
 import tilelang.testing
 
 
 def _count_attrs(func, attr_key):
-    """Count occurrences of a specific AttrStmt key in the function body."""
+    """Count occurrences of a specific lexical_alloc_scope RegionStmt in the function body."""
     count = [0]
 
     def _visit(node):
-        if isinstance(node, tvm.tirx.AttrStmt) and str(node.attr_key) == attr_key:
+        if isinstance(node, ir.RegionStmt) and (
+            node.op.name == f"tl.{attr_key}" or (node.attrs is not None and attr_key in node.attrs)
+        ):
             count[0] += 1
 
-    post_order_visit(func.body, _visit)
+    tvm_ffi.structural_walk(func.body, _visit)
     return count[0]
 
 
 def _count_allocate_inside_attr(func, attr_key):
-    """Count flat AllocBuffer nodes nested inside the given AttrStmt."""
+    """Count alloc_tensor Bind nodes nested inside the given RegionStmt."""
     count = [0]
-    inside = [False]
 
-    def _visit(node):
-        if isinstance(node, tvm.tirx.AttrStmt) and str(node.attr_key) == attr_key:
-            old = inside[0]
-            inside[0] = True
-            post_order_visit(node.body, _visit)
-            inside[0] = old
-        elif isinstance(node, tvm.tirx.AllocBuffer) and inside[0]:
+    def _visit_inner(inner):
+        if isinstance(inner, ir.Bind) and isinstance(inner.value, ir.Call) and inner.value.op.name == "tirx.alloc_tensor":
             count[0] += 1
 
-    post_order_visit(func.body, _visit)
+    def _visit(node):
+        if isinstance(node, ir.RegionStmt) and (
+            node.op.name == f"tl.{attr_key}" or (node.attrs is not None and attr_key in node.attrs)
+        ):
+            tvm_ffi.structural_walk(node.body, _visit_inner)
+
+    tvm_ffi.structural_walk(func.body, _visit)
     return count[0]
 
 
 def _apply_lower_opaque_pipeline(func, target, pass_configs=None):
     mod = tvm.IRModule.from_expr(func.with_attr("global_symbol", "main"))
+    mod = tvm.tirx.transform.BindTarget(target)(mod)
+    mod = tl.transform.MaterializeKernelLaunch()(mod)
     pass_configs = pass_configs or {}
-    with target, tvm.transform.PassContext(config=pass_configs):
+    with tvm.transform.PassContext(config=pass_configs):
         mod = CUDAPassPipelineBodyPrologue(mod, target)
         mod = tl.cuda.transform.LowerSharedTmem()(mod)
         mod = tl.transform.IfStmtBinding()(mod)
@@ -75,14 +81,12 @@ def test_lower_opaque_block_inserts_lexical_alloc_scope_for_explicit_block():
         B: T.Tensor((128,), T.float32),
     ):
         T.func_attr({"global_symbol": "main", "target": target})
-        T.launch_thread("blockIdx.x", 1)
-        tx = T.launch_thread("threadIdx.x", 128)
-        for _ in T.serial(4):
-            with T.sblock():
-                T.sblock_attr({"lexical_alloc_scope": 1})
-                S = T.alloc_buffer((128,), dtype=T.float32, scope="local")
-                S[tx] = A[tx]
-                B[tx] = S[tx]
+        with T.thread_binding(1, "blockIdx.x"), T.thread_binding(128, "threadIdx.x") as tx:
+            for _ in T.serial(4):
+                with T_ib.region("tl.code_block", [], attrs={"lexical_alloc_scope": 1}):
+                    S = T.alloc_local((128,), dtype=T.float32)
+                    S[tx] = A[tx]
+                    B[tx] = S[tx]
 
     mod = tvm.IRModule.from_expr(func)
     mod = tl.transform.LowerOpaqueBlock()(mod)
@@ -109,13 +113,12 @@ def test_lower_opaque_block_skips_unmarked_local_alloc():
         B: T.Tensor((128,), T.float32),
     ):
         T.func_attr({"global_symbol": "main", "target": target})
-        T.launch_thread("blockIdx.x", 1)
-        tx = T.launch_thread("threadIdx.x", 128)
-        for _ in T.serial(4):
-            with T.sblock():
-                S = T.alloc_buffer((128,), dtype=T.float32, scope="local")
-                S[tx] = A[tx]
-                B[tx] = S[tx]
+        with T.thread_binding(1, "blockIdx.x"), T.thread_binding(128, "threadIdx.x") as tx:
+            for _ in T.serial(4):
+                with T_ib.region("tl.code_block", []):
+                    S = T.alloc_local((128,), dtype=T.float32)
+                    S[tx] = A[tx]
+                    B[tx] = S[tx]
 
     mod = tvm.IRModule.from_expr(func)
     mod = tl.transform.LowerOpaqueBlock()(mod)
@@ -138,11 +141,10 @@ def test_lower_opaque_block_skips_empty_alloc():
         B: T.Tensor((128,), T.float32),
     ):
         T.func_attr({"global_symbol": "main", "target": target})
-        T.launch_thread("blockIdx.x", 1)
-        tx = T.launch_thread("threadIdx.x", 128)
-        for _ in T.serial(4):
-            with T.sblock():
-                B[tx] = A[tx]
+        with T.thread_binding(1, "blockIdx.x"), T.thread_binding(128, "threadIdx.x") as tx:
+            for _ in T.serial(4):
+                with T_ib.region("tl.code_block", []):
+                    B[tx] = A[tx]
 
     mod = tvm.IRModule.from_expr(func)
     mod = tl.transform.LowerOpaqueBlock()(mod)
@@ -197,13 +199,12 @@ def test_lower_opaque_block_skips_local_var_only_alloc():
         B: T.Tensor((128,), T.float32),
     ):
         T.func_attr({"global_symbol": "main", "target": target})
-        T.launch_thread("blockIdx.x", 1)
-        tx = T.launch_thread("threadIdx.x", 128)
-        for _ in T.serial(4):
-            with T.sblock():
-                idx = T.alloc_var(T.int32)
-                idx = tx
-                B[tx] = A[idx]
+        with T.thread_binding(1, "blockIdx.x"), T.thread_binding(128, "threadIdx.x") as tx:
+            for _ in T.serial(4):
+                with T_ib.region("tl.code_block", []):
+                    idx = T.alloc_var(T.int32)
+                    idx = tx
+                    B[tx] = A[idx]
 
     mod = tvm.IRModule.from_expr(func)
     mod = tl.transform.LowerOpaqueBlock()(mod)
@@ -226,11 +227,12 @@ def test_lower_opaque_block_marks_explicit_top_level_local_alloc():
         B: T.Tensor((128,), T.float32),
     ):
         T.func_attr({"global_symbol": "main", "target": target})
-        T.launch_thread("blockIdx.x", 1)
-        tx = T.launch_thread("threadIdx.x", 128)
-        with T.sblock():
-            T.sblock_attr({"lexical_alloc_scope": 1})
-            S = T.alloc_buffer((128,), dtype=T.float32, scope="local")
+        with (
+            T.thread_binding(1, "blockIdx.x"),
+            T.thread_binding(128, "threadIdx.x") as tx,
+            T_ib.region("tl.code_block", [], attrs={"lexical_alloc_scope": 1}),
+        ):
+            S = T.alloc_local((128,), dtype=T.float32)
             S[tx] = A[tx]
             B[tx] = S[tx]
 
@@ -255,10 +257,12 @@ def test_lower_opaque_block_skips_fragment_alloc():
         B: T.Tensor((128,), T.float32),
     ):
         T.func_attr({"global_symbol": "main", "target": target})
-        T.launch_thread("blockIdx.x", 1)
-        tx = T.launch_thread("threadIdx.x", 128)
-        with T.sblock():
-            S = T.alloc_buffer((128,), dtype=T.float32, scope="local.fragment")
+        with (
+            T.thread_binding(1, "blockIdx.x"),
+            T.thread_binding(128, "threadIdx.x") as tx,
+            T_ib.region("tl.code_block", []),
+        ):
+            S = T.alloc_fragment((128,), dtype=T.float32)
             S[tx] = A[tx]
             B[tx] = S[tx]
 
@@ -300,12 +304,28 @@ def test_lower_opaque_block_skips_fragment_root_in_disable_ws_pipeline():
 
     mod = _apply_lower_opaque_pipeline(func, target, pass_configs=pass_configs)
     lowered = mod["main"]
-    lowered_script = lowered.script(show_meta=False)
 
-    assert 'T.attr(0, "lexical_alloc_scope", 1)\n    C_local = T.decl_buffer' not in lowered_script, (
-        "Unexpected top-level lexical_alloc_scope around fragment-backed C_local"
+    def _has_direct_alloc(stmt, buf_name):
+        stmts = stmt.seq if isinstance(stmt, ir.SeqStmt) else [stmt]
+        return any(
+            isinstance(s, ir.Bind)
+            and s.var.name == buf_name
+            and isinstance(s.value, ir.Call)
+            and s.value.op.name == "tirx.alloc_tensor"
+            for s in stmts
+        )
+
+    bad_scopes = []
+
+    def _check_scope(node):
+        if isinstance(node, ir.RegionStmt) and node.op.name == "tl.lexical_alloc_scope" and _has_direct_alloc(node.body, "C_local"):
+            bad_scopes.append(node)
+
+    tvm_ffi.structural_walk(lowered.body, _check_scope)
+    assert not bad_scopes, "Unexpected top-level lexical_alloc_scope around fragment-backed C_local"
+    assert _count_attrs(lowered, "lexical_alloc_scope") >= 2, (
+        "Expected inner GEMM lexical scopes to remain in the disable-ws pipeline"
     )
-    assert lowered_script.count("lexical_alloc_scope") >= 2, "Expected inner GEMM lexical scopes to remain in the disable-ws pipeline"
 
 
 # ---------------------------------------------------------------------------
@@ -321,14 +341,12 @@ def test_storage_rewrite_preserves_scope():
         B: T.Tensor((128,), T.float32),
     ):
         T.func_attr({"global_symbol": "main", "target": target})
-        T.launch_thread("blockIdx.x", 1)
-        tx = T.launch_thread("threadIdx.x", 128)
-        for _ in T.serial(4):
-            with T.sblock():
-                T.sblock_attr({"lexical_alloc_scope": 1})
-                S = T.alloc_buffer((128,), dtype=T.float32, scope="local")
-                S[tx] = A[tx]
-                B[tx] = S[tx]
+        with T.thread_binding(1, "blockIdx.x"), T.thread_binding(128, "threadIdx.x") as tx:
+            for _ in T.serial(4):
+                with T_ib.region("tl.code_block", [], attrs={"lexical_alloc_scope": 1}):
+                    S = T.alloc_local((128,), dtype=T.float32)
+                    S[tx] = A[tx]
+                    B[tx] = S[tx]
 
     mod = tvm.IRModule.from_expr(func)
     mod = tl.transform.LowerOpaqueBlock()(mod)
@@ -357,9 +375,8 @@ def test_codegen_emits_braces():
     ):
         with T.Kernel(1, threads=128):
             for k in T.serial(4):
-                with T.sblock():
-                    T.sblock_attr({"lexical_alloc_scope": 1})
-                    S = T.alloc_buffer((128,), dtype=T.float32, scope="local")
+                with T_ib.region("tl.code_block", [], attrs={"lexical_alloc_scope": 1}):
+                    S = T.alloc_local((128,), dtype=T.float32)
                     S[T.get_thread_binding()] = A[T.get_thread_binding(), k]
                     B[T.get_thread_binding(), k] = S[T.get_thread_binding()]
                 # Sibling statement keeps the scope from being the sole loop
@@ -388,9 +405,8 @@ def test_codegen_unwraps_scope_spanning_entire_loop_body():
     ):
         with T.Kernel(1, threads=128):
             for k in T.serial(4):
-                with T.sblock():
-                    T.sblock_attr({"lexical_alloc_scope": 1})
-                    S = T.alloc_buffer((128,), dtype=T.float32, scope="local")
+                with T_ib.region("tl.code_block", [], attrs={"lexical_alloc_scope": 1}):
+                    S = T.alloc_local((128,), dtype=T.float32)
                     S[T.get_thread_binding()] = A[T.get_thread_binding(), k]
                     B[T.get_thread_binding(), k] = S[T.get_thread_binding()]
 
@@ -419,9 +435,8 @@ def test_codegen_skips_redundant_top_level_braces():
             C = T.alloc_fragment((128,), T.float32)
             T.clear(C)
             for k in T.serial(4):
-                with T.sblock():
-                    T.sblock_attr({"lexical_alloc_scope": 1})
-                    S = T.alloc_buffer((128,), dtype=T.float32, scope="local")
+                with T_ib.region("tl.code_block", [], attrs={"lexical_alloc_scope": 1}):
+                    S = T.alloc_local((128,), dtype=T.float32)
                     S[T.get_thread_binding()] = A[T.get_thread_binding(), k]
                     C[T.get_thread_binding()] = S[T.get_thread_binding()]
                 # Sibling statement keeps the inner scope's braces from being

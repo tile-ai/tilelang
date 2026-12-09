@@ -44,6 +44,8 @@
 #include <limits>
 #include <utility>
 
+#include "op/builtin.h"
+
 
 namespace tvm {
 namespace codegen {
@@ -771,6 +773,43 @@ void CodeGenC::Dispatch_(const CallObj* op, std::ostream& os) {  // NOLINT(*)
       TVM_FFI_ICHECK(buffer && buffer->ty.as<TensorTypeObj>())
           << "tensor_data_ptr expects a Var with TensorType";
       os << GetVarID(buffer);
+    } else if (op->op.same_as(tl::tvm_access_ptr())) {
+      TVM_FFI_ICHECK_EQ(op->args.size(), 5U);
+      PrimType dtype = op->args[0].as_or_throw<PrimExpr>().ty();
+      const VarObj* buffer_var = op->args[1].as<VarObj>();
+      if (const auto* dcall = op->args[1].as<CallObj>();
+          dcall && dcall->op.same_as(tirx::tensor_data_ptr_op()) && dcall->args.size() == 1U) {
+        buffer_var = dcall->args[0].as<VarObj>();
+      }
+      PrimExpr offset = op->args[2].as_or_throw<PrimExpr>();
+      std::string vid = buffer_var != nullptr ? GetVarID(buffer_var) : PrintExpr(op->args[1]);
+      ffi::Optional<runtime::MemoryScope> scope;
+      if (buffer_var != nullptr && alloc_storage_scope_.count(buffer_var)) {
+        scope = alloc_storage_scope_.at(buffer_var);
+      }
+      bool is_vol = buffer_var != nullptr && IsVolatile(buffer_var);
+      bool type_matches = buffer_var != nullptr && HandleTypeMatch(buffer_var, dtype);
+      std::string base_ptr;
+      if (type_matches && !is_vol) {
+        base_ptr = vid;
+      } else {
+        std::ostringstream ptr_os;
+        ptr_os << "((";
+        if (is_vol) {
+          ptr_os << "volatile ";
+        }
+        if (scope.has_value() && IsScopePartOfType()) {
+          PrintStorageScope(*scope, ptr_os);
+        }
+        PrintType(dtype, ptr_os);
+        ptr_os << "*)" << vid << ")";
+        base_ptr = ptr_os.str();
+      }
+      if (tl::IsConstInt(offset, 0)) {
+        os << base_ptr;
+      } else {
+        os << "(" << base_ptr << " + " << PrintExpr(offset) << ")";
+      }
     } else if (op->op.same_as(builtin_call_extern_) || op->op.same_as(builtin_call_pure_extern_)) {
       TVM_FFI_ICHECK_GE(op->args.size(), 1U);
       auto func = op->args[0].as_or_throw<StringImm>();

@@ -1,6 +1,7 @@
 import sys
 import inspect
 import contextlib
+import importlib.util
 import pytest
 import random
 import torch
@@ -10,10 +11,136 @@ from tilelang.backend.target import determine_target
 from tilelang.cuda.target import target_is_cuda
 from tilelang.env import CacheState
 from tilelang.rocm.target import target_is_cdna, target_is_gfx950
-from tvm.testing.utils import Feature, requires_cuda, requires_package, requires_llvm, requires_metal, requires_rocm, _compose
+from tvm_tirx.testing import env as _tvm_testing_env
 
 from tilelang.utils.tensor import torch_assert_close as torch_assert_close
 from .perf_regression import process_func, regression
+
+
+def _compose(args, decs):
+    """Apply a list of pytest decorators/marks to a function or return a composite decorator."""
+
+    def _apply(func):
+        for dec in reversed(decs):
+            func = dec(func)
+        return func
+
+    if args:
+        return _apply(args[0])
+    return _apply
+
+
+class Feature:
+    """Pytest marker and availability check helper backed by ``tvm_tirx.testing.env``."""
+
+    _all_features: dict[str, "Feature"] = {}
+
+    def __init__(
+        self,
+        name: str,
+        long_name: str,
+        cmake_flag: str | None = None,
+        target_kind_enabled: str | None = None,
+        compile_time_check=None,
+        target_kind_hardware: str | None = None,
+        run_time_check=None,
+        parent_features=None,
+    ):
+        self.name = name
+        self.long_name = long_name
+        self.cmake_flag = cmake_flag
+        self.target_kind_enabled = target_kind_enabled
+        self.compile_time_check = compile_time_check
+        self.target_kind_hardware = target_kind_hardware
+        self.run_time_check = run_time_check
+        if parent_features is None:
+            self.parent_features: list[str] = []
+        elif isinstance(parent_features, str):
+            self.parent_features = [parent_features]
+        else:
+            self.parent_features = list(parent_features)
+        self._all_features[self.name] = self
+
+    def _check_compile_time(self) -> tuple[bool, str | None]:
+        if self.target_kind_enabled is not None and not _tvm_testing_env._runtime_enabled(self.target_kind_enabled):
+            return False, f"{self.long_name} support is not enabled in this build"
+        if self.compile_time_check is not None:
+            res = self.compile_time_check()
+            if isinstance(res, str):
+                return False, res
+            if not res:
+                return False, f"{self.long_name} compile-time support is not available"
+        return True, None
+
+    def _check_run_time(self) -> tuple[bool, str | None]:
+        if self.target_kind_hardware is not None and not _tvm_testing_env._device_exists(self.target_kind_hardware):
+            return False, f"{self.long_name} hardware is not available"
+        if self.run_time_check is not None:
+            res = self.run_time_check()
+            if isinstance(res, str):
+                return False, res
+            if not res:
+                return False, f"{self.long_name} runtime support is not available"
+        return True, None
+
+    def marks(self, support_required: str = "compile-and-run") -> list:
+        marks = []
+        for parent_name in self.parent_features:
+            parent = self._all_features.get(parent_name)
+            if parent is not None:
+                marks.extend(parent.marks(support_required=support_required))
+        marks.append(getattr(pytest.mark, self.name))
+        ok, reason = self._check_compile_time()
+        if not ok:
+            marks.append(pytest.mark.skipif(True, reason=reason or f"Requires {self.long_name}"))
+        elif support_required == "compile-and-run":
+            ok_rt, reason_rt = self._check_run_time()
+            if not ok_rt:
+                marks.append(pytest.mark.skipif(True, reason=reason_rt or f"Requires {self.long_name}"))
+        return marks
+
+    def __call__(self, *args, support_required: str = "compile-and-run"):
+        return _compose(args, self.marks(support_required=support_required))
+
+    def enabled(self) -> bool:
+        for parent_name in self.parent_features:
+            parent = self._all_features.get(parent_name)
+            if parent is not None and not parent.enabled():
+                return False
+        ok_ct, _ = self._check_compile_time()
+        ok_rt, _ = self._check_run_time()
+        return ok_ct and ok_rt
+
+
+def requires_package(*packages: str):
+    """Skip test if any required Python package is unavailable."""
+    missing = [pkg for pkg in packages if importlib.util.find_spec(pkg) is None]
+    return pytest.mark.skipif(bool(missing), reason=f"Requires package(s): {', '.join(missing)}")
+
+
+requires_cuda = Feature(
+    "cuda",
+    "CUDA",
+    compile_time_check=lambda: _tvm_testing_env._runtime_enabled("cuda"),
+    run_time_check=_tvm_testing_env.has_cuda,
+)
+requires_rocm = Feature(
+    "rocm",
+    "ROCm",
+    compile_time_check=lambda: _tvm_testing_env._runtime_enabled("rocm"),
+    run_time_check=_tvm_testing_env.has_rocm,
+)
+requires_metal = Feature(
+    "metal",
+    "Metal",
+    compile_time_check=lambda: _tvm_testing_env._runtime_enabled("metal"),
+    run_time_check=_tvm_testing_env.has_metal,
+)
+requires_llvm = Feature(
+    "llvm",
+    "LLVM",
+    compile_time_check=_tvm_testing_env.has_llvm,
+)
 
 __all__ = [
     "requires_package",
@@ -102,7 +229,7 @@ def ascend_backend_compiled() -> bool:
     cheapest reliable probe: it is registered from src/ascend.
     """
     try:
-        import tvm
+        import tvm_tirx as tvm
 
         from tilelang.transform import PassConfigKey
 
@@ -143,9 +270,9 @@ requires_ascend = Feature(
 
 def _cutedsl_compile_available() -> bool | str:
     """Whether this build and Python environment can lower/compile CuTeDSL targets."""
-    import tvm
+    import tvm_ffi
 
-    if tvm.ffi.get_global_func("target.build.tilelang_cutedsl_without_compile", allow_missing=True) is None:
+    if tvm_ffi.get_global_func("target.build.tilelang_cutedsl_without_compile", allow_missing=True) is None:
         return "TileLang CuTeDSL backend is not enabled in this build"
     try:
         from tilelang.jit.adapter.cutedsl.checks import check_cutedsl_available

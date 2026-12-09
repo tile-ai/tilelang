@@ -10,7 +10,8 @@ from typing import Any
 class PassConfigKey(str, Enum):
     """Pass configuration keys for TileLang compiler."""
 
-    ARITH_Z3_RLIMIT = "arith.z3_rlimit"
+    SYM_Z3_RLIMIT = "sym.z3_rlimit"
+    ARITH_Z3_RLIMIT = "sym.z3_rlimit"
     """Z3 resource budget for each solver check. Default: 100,000.
 
     Accepts integers from 0 to 2**32 - 1; 0 means unlimited. This is a
@@ -365,7 +366,7 @@ class PassConfigKey(str, Enum):
     TIR_DISABLE_CSE = "tirx.disable_cse_tir"
     """Disable TIR Common Subexpression Elimination. Default: False"""
 
-    TIR_SIMPLIFY = "tirx.Simplify"
+    TIR_SIMPLIFY = "tirx.StmtSimplify"
     """Enable/disable TIR simplification passes. Default: True"""
 
     TIR_DISABLE_STORAGE_REWRITE = "tirx.disable_storage_rewrite"
@@ -427,6 +428,8 @@ def normalize_pass_configs(pass_configs: dict[str | PassConfigKey, Any] | None) 
 
     for key, value in (pass_configs or {}).items():
         normalized_key = key.value if isinstance(key, PassConfigKey) else key
+        if normalized_key == "arith.z3_rlimit":
+            normalized_key = PassConfigKey.SYM_Z3_RLIMIT.value
 
         normalized[normalized_key] = value
 

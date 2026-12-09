@@ -1,6 +1,6 @@
 from __future__ import annotations
 
-from tvm import DataType
+from tilelang.language.dtypes import get_tvm_dtype
 
 from .mma_macro_generator import TensorCoreIntrinEmitter
 
@@ -9,8 +9,7 @@ class TensorCoreIntrinEmitterSM75(TensorCoreIntrinEmitter):
     """SM75/Turing-specific MMA shape policy."""
 
     def _initialize_k_dim(self, a_dtype="float16"):
-        if isinstance(a_dtype, str):
-            a_dtype = DataType(a_dtype)
+        a_dtype = get_tvm_dtype(a_dtype)
         if a_dtype.bits in (4, 8, 16):
             self.k_dim = 128 // a_dtype.bits
         else:
@@ -18,8 +17,7 @@ class TensorCoreIntrinEmitterSM75(TensorCoreIntrinEmitter):
 
     def _initialize_m_dim(self, a_dtype="float16"):
         super()._initialize_m_dim(a_dtype)
-        if isinstance(a_dtype, str):
-            a_dtype = DataType(a_dtype)
+        a_dtype = get_tvm_dtype(a_dtype)
         if a_dtype.bits in (4, 8):
             self.M_DIM = 8
 

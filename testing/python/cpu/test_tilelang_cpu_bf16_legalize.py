@@ -10,12 +10,13 @@ need an LLVM-enabled build.
 
 import pytest
 import torch
+import tvm_ffi
 
 import tilelang
 import tilelang.cpu.language as T
 import tilelang.testing
 from tilelang import tvm
-from tvm import tirx
+from tvm_tirx import ir, tirx
 
 
 def _widen(size):
@@ -48,16 +49,14 @@ def _unlegalized(mod) -> list[str]:
     found = []
 
     def visit(node):
-        if not isinstance(node, tirx.Cast):
-            return
-        source, target = str(node.value.dtype), str(node.dtype)
+        source, target = str(node.value.ty.dtype), str(node.ty.dtype)
         bf16 = source.startswith("bfloat16") or target.startswith("bfloat16")
         bits = {source.split("x")[0], target.split("x")[0]} == {"uint16", "float32"}
         if bf16 or bits:
             found.append(f"{source} -> {target}")
 
     for _, func in mod.functions.items():
-        tirx.stmt_functor.post_order_visit(func.body, visit)
+        tvm_ffi.structural_walk(func.body, (ir.prim.Cast, visit), order="post")
     return found
 
 
@@ -68,7 +67,7 @@ def test_cpu_lowering_survives_storage_legalization(kind, factory):
     from tilelang.engine.lower import lower_to_host_device_ir
 
     context = create_backend_context(kind, None, "auto")
-    with tvm.transform.PassContext(), context.target:
+    with tvm.transform.PassContext():
         host_mod, _, _, _, target_host = lower_to_host_device_ir(factory(8), context)
         # What host codegen does next: without compute legalization this failed
         # with "Cannot find var remap" or a uint16 store mismatch.

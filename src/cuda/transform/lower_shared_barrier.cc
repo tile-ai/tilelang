@@ -1,26 +1,33 @@
 /*!
- *  \file lower_shared_barrier.cc
- *  \brief Convert shared.barrier buffers to plain shared + ptx init.
+ * \file lower_shared_barrier.cc
+ * \brief Convert shared.barrier tensors to plain shared + ptx init.
  */
-#include "cuda/op/builtin.h"
-#include "support/check.h"
-#include "tvm/ir/type.h"
-#include <tvm/arith/analyzer.h>
-#include <tvm/ir/cast.h>
-#include <tvm/tirx/analysis.h>
+#include <tvm/ffi/reflection/registry.h>
+#include <tvm/ir/attrs.h>
+#include <tvm/ir/expr.h>
+#include <tvm/ir/prim/op.h>
+#include <tvm/ir/stmt.h>
+#include <tvm/ir/transform.h>
 #include <tvm/tirx/expr.h>
-#include <tvm/tirx/op.h>
-#include <tvm/tirx/stmt.h>
+#include <tvm/tirx/function.h>
+#include <tvm/tirx/op/gpu.h>
+#include <tvm/tirx/op/memory.h>
+#include <tvm/tirx/op/region.h>
 #include <tvm/tirx/stmt_functor.h>
 #include <tvm/tirx/transform.h>
 
 #include <utility>
+#include <vector>
+
+#include "cuda/op/builtin.h"
+#include "support/check.h"
+#include "support/tirx_compat.h"
 
 namespace tvm {
 namespace tl {
 
 namespace attr {
-// BlockAttr, Recording the arrive counts for each barrier allocation
+// Region attr recording the arrive counts for each barrier allocation.
 constexpr const char *kBarrierInit = "barrier_init";
 } // namespace attr
 
@@ -29,179 +36,162 @@ using namespace ffi;
 
 class SharedBarrierRewriter : public StmtExprMutator {
 public:
-  static Stmt Rewrite(Stmt body, bool disable_shuffle_elect = false) {
-    SharedBarrierRewriter rewriter(disable_shuffle_elect);
-    return rewriter(std::move(body));
+  using StmtExprMutator::Mutate;
+  using StmtExprMutator::Mutate_;
+
+  explicit SharedBarrierRewriter(bool disable_shuffle_elect)
+      : disable_shuffle_elect_(disable_shuffle_elect) {}
+
+  static SeqStmt Rewrite(const SeqStmt &body,
+                         bool disable_shuffle_elect = false) {
+    auto rewriter = ffi::make_object<SharedBarrierRewriter>(disable_shuffle_elect);
+    return rewriter->Mutate(body, InplaceMode::kDisallow).ValueOrUnchanged(body);
   }
 
 private:
-  SharedBarrierRewriter(bool disable_shuffle_elect)
-      : disable_shuffle_elect_(disable_shuffle_elect) {}
-
-  Stmt VisitStmt_(const SBlockNode *op) final {
-    SBlock block = GetRef<SBlock>(op);
-    Array<Buffer> alloc_buffers = op->alloc_buffers;
-
-    // Record the mapping from buffer data var to buffer for later lookup
-    for (auto buffer : alloc_buffers) {
-      buffer_map_.insert({buffer->data, buffer});
+  static Optional<TensorVar> MatchBarrierAllocBind(const Stmt &stmt,
+                                                   bool *is_cluster) {
+    const auto *bind = stmt.as<BindObj>();
+    if (bind == nullptr) {
+      return std::nullopt;
     }
-    for (auto match_buffer : op->match_buffers) {
-      buffer_map_.insert({match_buffer->buffer->data, match_buffer->buffer});
+    const auto *call = bind->value.as<CallObj>();
+    if (call == nullptr || !call->op.same_as(tirx::alloc_tensor_op())) {
+      return std::nullopt;
     }
+    auto tv = bind->var.as<TensorVar>();
+    if (!tv.has_value()) {
+      return std::nullopt;
+    }
+    const String &scope = tv.value().scope().name();
+    if (scope == "shared.barrier") {
+      *is_cluster = false;
+      return tv.value();
+    }
+    if (scope == "shared.cluster_barrier") {
+      *is_cluster = true;
+      return tv.value();
+    }
+    return std::nullopt;
+  }
 
-    // Only check buffers allocated in THIS block, not accumulated from parent
-    // blocks
-    Array<Buffer> barrier_buffers;
-    for (auto buffer : alloc_buffers) {
-      const auto *ptr_type =
-          buffer->data->type_annotation.as<PointerTypeNode>();
-      if (!ptr_type)
-        continue;
-      auto storage_scope = ptr_type->storage_scope;
-      if (storage_scope == "shared.barrier" ||
-          storage_scope == "shared.cluster_barrier") {
-        barrier_buffers.push_back(buffer);
-        if (storage_scope == "shared.cluster_barrier") {
-          has_cluster_barrier_ = true;
+  UnchangedOr<Stmt> Mutate_(const RegionStmtObj *op,
+                            InplaceMode inplace_mode) final {
+    if (op->op.same_as(tirx::launch_thread_op()) && op->args.size() >= 2U &&
+        !op->body_params.empty()) {
+      if (const auto *tag_imm = op->args[0].as<StringImmObj>()) {
+        if (tag_imm->value == "threadIdx.x") {
+          ICHECK(AsConstInt(op->args[1].as_or_throw<PrimExpr>()).has_value());
+          Optional<PrimVar> prev_thread_var = thread_var_;
+          thread_var_ = op->body_params[0].as<PrimVar>();
+          auto res = StmtExprMutator::Mutate_(op, inplace_mode);
+          thread_var_ = std::move(prev_thread_var);
+          return res;
         }
       }
     }
 
+    // Collect barrier allocations directly inside this region's sequence.
+    Array<TensorVar> barrier_buffers;
+    bool has_cluster_barrier = false;
+    int last_barrier_bind_idx = -1;
+    const Array<Stmt> &seq = op->body->seq;
+    for (int i = 0; i < static_cast<int>(seq.size()); ++i) {
+      bool is_cluster = false;
+      if (auto tv = MatchBarrierAllocBind(seq[i], &is_cluster)) {
+        barrier_buffers.push_back(tv.value());
+        if (is_cluster) {
+          has_cluster_barrier = true;
+        }
+        last_barrier_bind_idx = i;
+      }
+    }
+
     if (barrier_buffers.empty()) {
-      return StmtExprMutator::VisitStmt_(op);
+      return StmtExprMutator::Mutate_(op, inplace_mode);
     }
 
-    ICHECK(thread_var_.defined()) << "thread_var_ is not defined";
+    ICHECK(thread_var_.has_value()) << "thread_var_ is not defined";
 
-    for (auto buffer : barrier_buffers) {
-      buffer_data_to_buffer_.Set(buffer->data, buffer);
-    }
-
-    /*
-    Transform:
-        mbarrier_list = T.alloc_barrier(arrive_counts: list[int], "handle",
-    scope="shared.barrier")
-
-    into:
-        # This is emitted by the definition of T.alloc_barrier
-        mbarrier_list = T.alloc_buffer(len(arrive_counts), "handle",
-    scope="shared.barrier")
-
-        # This is emitted by this pass
-        if tx == 0:
-          for i in range(len(arrive_counts)):
-            T.ptx_init_barrier_thread_count(mbarrier_list[i], arrive_counts[i])
-    */
-
-    // Extract the arrive counts from the block attr "barrier_init"
-    // The attr is a Map<Var, Array<PrimExpr>> where key is buffer.data and
-    // value is arrive counts
-    ICHECK(op->annotations.count(attr::kBarrierInit))
+    // Extract the arrive counts from the region attr "barrier_init".
+    // The attr is a Map<Var, Array<PrimExpr>> where key is the barrier
+    // TensorVar and value is its arrive counts.
+    ICHECK(op->attrs.defined() && op->attrs->dict.count(attr::kBarrierInit))
         << "barrier_init is not defined";
-    auto barrier_init_map = op->annotations.Get(attr::kBarrierInit)
-                                ->as<Map<Var, Array<PrimExpr>>>()
-                                .value();
+    auto barrier_init_map = op->attrs->dict.at(attr::kBarrierInit)
+                                .as_or_throw<Map<Var, Array<PrimExpr>>>();
 
-    // Create init calls for each barrier buffer
-    // Initialize each barrier element with its respective arrive count
-    Array<Stmt> init_mbarrier_calls_;
-    for (auto buffer : barrier_buffers) {
-      auto data = buffer->data;
-      ICHECK(barrier_init_map.count(data))
+    Array<Stmt> init_mbarrier_calls;
+    for (const TensorVar &buffer : barrier_buffers) {
+      ICHECK(barrier_init_map.count(buffer))
           << "Barrier buffer " << buffer->name
           << " not found in barrier_init annotation";
-      auto arrive_counts = barrier_init_map.at(data);
-      ICHECK(arrive_counts.size() ==
-             static_cast<size_t>(buffer->shape[0].as<IntImmNode>()->value))
+      Array<PrimExpr> arrive_counts = barrier_init_map.at(buffer);
+      ICHECK(!buffer.shape().empty());
+      auto dim0 = AsConstInt(buffer.shape()[0]);
+      ICHECK(dim0.has_value() &&
+             arrive_counts.size() == static_cast<size_t>(*dim0))
           << "The number of arrive counts (" << arrive_counts.size()
-          << ") must match the barrier buffer size (" << buffer->shape[0]
+          << ") must match the barrier buffer size (" << buffer.shape()[0]
           << ") for buffer " << buffer->name;
 
-      for (size_t i = 0; i < arrive_counts.size(); i++) {
-        auto call =
-            Call(DataType::Handle(), builtin::ptx_init_barrier_thread_count(),
-                 {BufferLoad(buffer,
-                             {IntImm(DataType::Int(32), static_cast<int>(i))}),
-                  arrive_counts[i]});
-        init_mbarrier_calls_.push_back(Evaluate(call));
+      for (size_t i = 0; i < arrive_counts.size(); ++i) {
+        auto call = Call(
+            PrimType::Void(), tl::ptx_init_barrier_thread_count(),
+            {TensorLoad(buffer, {IntImm::Int32(static_cast<int>(i))}),
+             arrive_counts[i]});
+        init_mbarrier_calls.push_back(Evaluate(std::move(call)));
       }
     }
-    if (init_mbarrier_calls_.empty())
-      return block;
 
-    Array<Stmt> new_body;
-    PrimExpr condition;
-    if (!disable_shuffle_elect_) {
-      condition = Call(DataType::Bool(), tl_shuffle_elect(), {0});
-    } else {
-      condition = EQ(thread_var_->var, 0);
+    if (init_mbarrier_calls.empty()) {
+      return StmtExprMutator::Mutate_(op, inplace_mode);
     }
-    new_body.push_back(IfThenElse(condition,
-                                  init_mbarrier_calls_.size() == 1
-                                      ? init_mbarrier_calls_.back()
-                                      : SeqStmt(init_mbarrier_calls_),
-                                  Stmt()));
 
-    new_body.push_back(
-        Evaluate(Call(DataType::Handle(), ptx_fence_barrier_init(), {})));
-    new_body.push_back(Evaluate(
-        Call(DataType::Handle(), builtin::tvm_storage_sync(),
-             {StringImm(has_cluster_barrier_ ? "cluster" : "shared")})));
-    new_body.push_back(block->body);
+    PrimExpr condition =
+        !disable_shuffle_elect_
+            ? Call(PrimType::Bool(), tl_shuffle_elect(), {IntImm::Int32(0)})
+                  .as_or_throw<PrimExpr>()
+            : (thread_var_.value() == MakeZero(thread_var_.value().ty()));
 
-    block.CopyOnWrite()->body = SeqStmt(new_body);
+    Array<Stmt> new_seq;
+    new_seq.reserve(seq.size() + 3);
+    for (int i = 0; i <= last_barrier_bind_idx; ++i) {
+      Stmt visited =
+          this->Mutate(seq[i], inplace_mode).ValueOrUnchanged(seq[i]);
+      new_seq.push_back(std::move(visited));
+    }
 
-    return StmtExprMutator::VisitStmt_(block.get());
+    new_seq.push_back(If(condition, SeqStmt(std::move(init_mbarrier_calls))));
+    new_seq.push_back(
+        Evaluate(Call(PrimType::Void(), ptx_fence_barrier_init(), {})));
+    new_seq.push_back(Evaluate(
+        Call(PrimType::Int(32), tirx::gpu_storage_sync_op(),
+             {StringImm(has_cluster_barrier ? "cluster" : "shared")})));
+
+    for (int i = last_barrier_bind_idx + 1; i < static_cast<int>(seq.size());
+         ++i) {
+      Stmt visited =
+          this->Mutate(seq[i], inplace_mode).ValueOrUnchanged(seq[i]);
+      new_seq.push_back(std::move(visited));
+    }
+
+    return RegionStmt(op->op, op->args, op->body_params, op->attrs,
+                      SeqStmt(std::move(new_seq), op->body->loc),
+                      op->result_vars, op->loc);
   }
 
-  PrimExpr VisitExpr_(const BufferLoadNode *op) final {
-    auto load = Downcast<BufferLoad>(StmtExprMutator::VisitExpr_(op));
-    auto buffer = load->buffer;
-    if (buffer_remap_.count(buffer)) {
-      auto new_buffer = buffer_remap_[load->buffer];
-      return BufferLoad(new_buffer, load->indices);
-    }
-    return load;
-  }
-
-  Stmt VisitStmt_(const BufferStoreNode *op) final {
-    auto store = Downcast<BufferStore>(StmtExprMutator::VisitStmt_(op));
-    auto buffer = store->buffer;
-    if (buffer_remap_.count(buffer)) {
-      auto new_buffer = buffer_remap_[store->buffer];
-      return BufferStore(new_buffer, store->value, store->indices);
-    }
-    return store;
-  }
-
-  Stmt VisitStmt_(const AttrStmtNode *op) final {
-    if (op->attr_key == tirx::attr::thread_extent) {
-      IterVar iv = Downcast<IterVar>(op->node);
-      if (iv->thread_tag == "threadIdx.x") {
-        ICHECK(iv->dom->extent.as<IntImmNode>());
-        thread_var_ = iv;
-      }
-    }
-    return StmtExprMutator::VisitStmt_(op);
-  }
-
-  // This is a workaround for cpu backend,
-  // we need to define a thread_var for the serial loop.
-  IterVar thread_var_;
-  Map<Var, Buffer> buffer_data_to_buffer_;
-  Map<Buffer, Buffer> buffer_remap_;
-  // Mapping from data Var of a Buffer to Buffer, for lookup
-  std::unordered_map<Var, Buffer, ObjectPtrHash, ObjectPtrEqual> buffer_map_;
-  // Disable shuffle elect for the warp specialized kernel
-  bool disable_shuffle_elect_;
-  // Whether the block has a cluster barrier
-  bool has_cluster_barrier_ = false;
+  Optional<PrimVar> thread_var_;
+  bool disable_shuffle_elect_{false};
 };
 
-PrimFunc LowerSharedBarrier(PrimFunc f, bool disable_shuffle_elect) {
-  f.CopyOnWrite()->body =
+tirx::Function LowerSharedBarrier(tirx::Function f,
+                                  bool disable_shuffle_elect) {
+  SeqStmt new_body =
       SharedBarrierRewriter::Rewrite(f->body, disable_shuffle_elect);
+  if (!new_body.same_as(f->body)) {
+    f.CopyOnWrite()->body = std::move(new_body);
+  }
   return f;
 }
 
@@ -209,12 +199,13 @@ namespace transform {
 using namespace tirx::transform;
 
 tvm::transform::Pass LowerSharedBarrier() {
-  auto pass_func = [=](PrimFunc f, const IRModule &m, PassContext ctx) {
+  auto pass_func = [](tirx::Function f, IRModule m, PassContext ctx) {
+    (void)m;
     bool disable_shuffle_elect =
-        ctx->GetConfig<Bool>(kDisableShuffleElect, Bool(false)).value();
+        ctx->GetConfig<bool>(kDisableShuffleElect).value_or(false);
     return tl::LowerSharedBarrier(std::move(f), disable_shuffle_elect);
   };
-  return CreatePrimFuncPass(pass_func, 0, "tl.LowerSharedBarrier", {});
+  return CreateFunctionPass(pass_func, 0, "tl.LowerSharedBarrier");
 }
 
 TVM_FFI_STATIC_INIT_BLOCK() {

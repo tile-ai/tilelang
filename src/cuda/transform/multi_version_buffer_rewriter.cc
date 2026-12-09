@@ -1,29 +1,33 @@
 /*!
- * \file warp_specialized_pipeline.cc
- * \brief Warp specialized Pipeline for cuda GPU (sm90+)
+ * \file multi_version_buffer_rewriter.cc
+ * \brief Multi-version buffer expansion for CUDA warp-specialized pipelines.
  */
 
-#include "support/check.h"
-#include <tvm/arith/analyzer.h>
-#include <tvm/ir/cast.h>
-#include <tvm/s_tir/analysis.h>
-#include <tvm/tirx/analysis.h>
-#include <tvm/tirx/builtin.h>
-#include <tvm/tirx/op.h>
-#include <tvm/tirx/stmt.h>
+#include "multi_version_buffer_rewriter.h"
+
+#include <tvm/ir/attrs.h>
+#include <tvm/ir/expr.h>
+#include <tvm/ir/prim/op.h>
+#include <tvm/ir/stmt.h>
+#include <tvm/tirx/expr.h>
+#include <tvm/tirx/op/memory.h>
 #include <tvm/tirx/stmt_functor.h>
+#include <tvm/tirx/type.h>
 
 #include <functional>
+#include <unordered_map>
 #include <unordered_set>
 #include <utility>
 #include <vector>
 
 #include "cuda/op/builtin.h"
 #include "layout/layout.h"
-#include "multi_version_buffer_rewriter.h"
 #include "op/builtin.h"
 #include "op/operator.h"
 #include "op/utils.h"
+#include "support/analyzer_context.h"
+#include "support/check.h"
+#include "support/tirx_compat.h"
 #include "transform/common/pipeline_utils.h"
 
 namespace tvm {
@@ -31,12 +35,11 @@ namespace tl {
 
 using namespace tirx;
 using namespace ffi;
-using tirx::GetSBlockReadWriteRegion;
 
 namespace {
 
 bool ShapesEqual(const Array<PrimExpr> &lhs, const Array<PrimExpr> &rhs,
-                 arith::Analyzer *analyzer) {
+                 AnalyzerContext *analyzer) {
   if (lhs.size() != rhs.size()) {
     return false;
   }
@@ -48,29 +51,29 @@ bool ShapesEqual(const Array<PrimExpr> &lhs, const Array<PrimExpr> &rhs,
   return true;
 }
 
-Layout ExpandAnnotatedLayoutForMultiVersionedBuffer(const Layout &layout,
-                                                    const Buffer &old_buffer,
-                                                    const Buffer &new_buffer) {
+Layout ExpandAnnotatedLayoutForMultiVersionedBuffer(
+    const Layout &layout, const TensorVar &old_buffer,
+    const TensorVar &new_buffer) {
   if (!layout.defined() ||
-      new_buffer->shape.size() <= old_buffer->shape.size()) {
+      new_buffer.shape().size() <= old_buffer.shape().size()) {
     return Layout();
   }
 
-  arith::Analyzer analyzer;
-  if (!ShapesEqual(layout->InputShape(), old_buffer->shape, &analyzer)) {
+  AnalyzerContext analyzer;
+  if (!ShapesEqual(layout->InputShape(), old_buffer.shape(), &analyzer)) {
     return Layout();
   }
 
-  size_t leading_ndim = new_buffer->shape.size() - old_buffer->shape.size();
+  size_t leading_ndim = new_buffer.shape().size() - old_buffer.shape().size();
   Array<PrimExpr> trailing_shape;
   Array<PrimExpr> leading_shape;
   for (size_t i = 0; i < leading_ndim; ++i) {
-    leading_shape.push_back(new_buffer->shape[i]);
+    leading_shape.push_back(new_buffer.shape()[i]);
   }
-  for (size_t i = 0; i < old_buffer->shape.size(); ++i) {
-    trailing_shape.push_back(new_buffer->shape[leading_ndim + i]);
+  for (size_t i = 0; i < old_buffer.shape().size(); ++i) {
+    trailing_shape.push_back(new_buffer.shape()[leading_ndim + i]);
   }
-  if (!ShapesEqual(trailing_shape, old_buffer->shape, &analyzer)) {
+  if (!ShapesEqual(trailing_shape, old_buffer.shape(), &analyzer)) {
     return Layout();
   }
 
@@ -78,7 +81,7 @@ Layout ExpandAnnotatedLayoutForMultiVersionedBuffer(const Layout &layout,
 }
 
 bool UpdateExpandedLayoutMapForRemappedAllocs(
-    const std::vector<std::pair<Buffer, Buffer>> &remapped_allocs,
+    const std::vector<std::pair<TensorVar, TensorVar>> &remapped_allocs,
     Map<String, Any> *annotations) {
   if (remapped_allocs.empty() || !annotations->count(attr::kLayoutMap)) {
     return false;
@@ -88,36 +91,81 @@ bool UpdateExpandedLayoutMapForRemappedAllocs(
   if (!layout_map_ref.has_value()) {
     return false;
   }
-  auto layout_map = layout_map_ref.value().as<Map<Var, Layout>>();
-  if (!layout_map.has_value()) {
+
+  // Handle Map<TensorVar, Layout> and Map<Var, Layout> uniformly.
+  if (auto lm_tv = layout_map_ref.value().try_cast<Map<TensorVar, Layout>>()) {
+    Map<TensorVar, Layout> updated = lm_tv.value();
+    std::unordered_set<const VarObj *> visited;
+    bool changed = false;
+    for (const auto &[old_buffer, new_buffer] : remapped_allocs) {
+      if (!visited.insert(old_buffer.get()).second ||
+          !updated.count(old_buffer)) {
+        continue;
+      }
+      Layout layout = updated[old_buffer];
+      Layout expanded = ExpandAnnotatedLayoutForMultiVersionedBuffer(
+          layout, old_buffer, new_buffer);
+      updated.erase(old_buffer);
+      updated.Set(new_buffer, expanded.defined() ? expanded : layout);
+      changed = true;
+    }
+    if (changed) {
+      annotations->Set(attr::kLayoutMap, updated);
+    }
+    return changed;
+  }
+
+  if (auto lm_var = layout_map_ref.value().try_cast<Map<Var, Layout>>()) {
+    Map<Var, Layout> updated = lm_var.value();
+    std::unordered_set<const VarObj *> visited;
+    bool changed = false;
+    for (const auto &[old_buffer, new_buffer] : remapped_allocs) {
+      if (!visited.insert(old_buffer.get()).second ||
+          !updated.count(old_buffer)) {
+        continue;
+      }
+      Layout layout = updated[old_buffer];
+      Layout expanded = ExpandAnnotatedLayoutForMultiVersionedBuffer(
+          layout, old_buffer, new_buffer);
+      updated.erase(old_buffer);
+      updated.Set(new_buffer, expanded.defined() ? expanded : layout);
+      changed = true;
+    }
+    if (changed) {
+      annotations->Set(attr::kLayoutMap, updated);
+    }
+    return changed;
+  }
+
+  return false;
+}
+
+bool UpdateDtypeTagsForRemappedAllocs(
+    const std::vector<std::pair<TensorVar, TensorVar>> &remapped_allocs,
+    Map<String, Any> *annotations) {
+  if (remapped_allocs.empty() || !annotations->count(kDtypeTagsAttr)) {
     return false;
   }
-
-  Map<Var, Layout> updated_layout_map = layout_map.value();
-  std::unordered_set<const VarNode *> visited;
+  auto tags_opt =
+      annotations->at(kDtypeTagsAttr).try_cast<Map<Var, String>>();
+  if (!tags_opt.has_value()) {
+    return false;
+  }
+  Map<Var, String> updated = tags_opt.value();
   bool changed = false;
   for (const auto &[old_buffer, new_buffer] : remapped_allocs) {
-    if (!visited.insert(old_buffer->data.get()).second ||
-        !updated_layout_map.count(old_buffer->data)) {
-      continue;
+    if (auto it = updated.find(old_buffer); it != updated.end()) {
+      String tag = (*it).second;
+      updated.erase(old_buffer);
+      updated.Set(new_buffer, tag);
+      changed = true;
     }
-    Layout layout = updated_layout_map[old_buffer->data];
-    Layout expanded = ExpandAnnotatedLayoutForMultiVersionedBuffer(
-        layout, old_buffer, new_buffer);
-    if (!expanded.defined()) {
-      continue;
-    }
-    updated_layout_map.Set(old_buffer->data, expanded);
-    changed = true;
   }
-
   if (changed) {
-    annotations->Set(attr::kLayoutMap, updated_layout_map);
+    annotations->Set(kDtypeTagsAttr, updated);
   }
   return changed;
 }
-
-} // namespace
 
 enum class Role : uint8_t { kNeutral, kConsumer, kProducer, kBoth };
 
@@ -141,20 +189,27 @@ struct ScalarAccess {
 
 class ScalarAccessCollector : public StmtExprVisitor {
 public:
+  using StmtExprVisitor::Visit;
+  using StmtExprVisitor::Visit_;
+
   static ScalarAccess Collect(const Stmt &stmt) {
-    ScalarAccessCollector collector;
-    collector(stmt);
-    return std::move(collector.access_);
+    auto collector = ffi::make_object<ScalarAccessCollector>();
+    collector->Visit(stmt);
+    return std::move(collector->access_);
   }
 
 private:
-  void VisitStmt_(const BindNode *op) final {
-    VisitExpr(op->value);
+  ffi::Optional<ffi::VisitInterrupt> Visit_(const BindObj *op) final {
+    if (auto intr = this->Visit(op->value)) {
+      return intr;
+    }
     access_.defs.insert(op->var);
+    return std::nullopt;
   }
 
-  void VisitExpr_(const VarNode *op) final {
+  ffi::Optional<ffi::VisitInterrupt> Visit_(const VarObj *op) final {
     access_.uses.insert(GetRef<Var>(op));
+    return std::nullopt;
   }
 
   ScalarAccess access_;
@@ -197,12 +252,142 @@ void PropagateScalarDependencyRoles(const Array<Stmt> &stmts,
   }
 }
 
-class WarpSpecializedRoleMarker_ : public StmtVisitor {
+class StmtAccessRegionCollector : public StmtExprVisitor {
 public:
-  WarpSpecializedRoleMarker_(Map<Var, Buffer> buffer_data_to_buffer)
-      : buffer_data_to_buffer_(std::move(buffer_data_to_buffer)) {}
+  using StmtExprVisitor::Visit;
+  using StmtExprVisitor::Visit_;
 
-  Role GetRole(const StmtNode *stmt) const {
+  static AccessRegions Collect(const Stmt &stmt) {
+    auto collector = ffi::make_object<StmtAccessRegionCollector>();
+    collector->Visit(stmt);
+    return std::move(collector->result_);
+  }
+
+private:
+  ffi::Optional<ffi::VisitInterrupt> Visit_(const TensorLoadObj *op) final {
+    if (op->source.as<TensorVar>().has_value()) {
+      result_.reads.push_back(NormalizeToBufferRegion(GetRef<Expr>(op)));
+    }
+    return StmtExprVisitor::Visit_(op);
+  }
+
+  ffi::Optional<ffi::VisitInterrupt> Visit_(const TensorStoreObj *op) final {
+    if (auto tv = op->dest.as<TensorVar>()) {
+      result_.writes.push_back(
+          NormalizeToBufferRegion(TensorLoad(tv.value(), op->indices)));
+    }
+    return StmtExprVisitor::Visit_(op);
+  }
+
+  ffi::Optional<ffi::VisitInterrupt> Visit_(const CallObj *op) final {
+    Call call = GetRef<Call>(op);
+    TileOperator tile_op = ParseOperator(call);
+    if (tile_op.defined()) {
+      AccessRegions access = tile_op->GetAccessRegions();
+      if (!access.reads.empty() || !access.writes.empty()) {
+        for (const TensorRegion &r : access.reads) {
+          result_.reads.push_back(r);
+        }
+        for (const TensorRegion &w : access.writes) {
+          result_.writes.push_back(w);
+        }
+      } else {
+        for (const Expr &arg : op->args) {
+          if (const auto *region_call = arg.as<CallObj>()) {
+            if (region_call->op.same_as(region())) {
+              AppendAccessRegionByMask(
+                  NormalizeToAccessRegion(arg, kAccessReadWrite),
+                  &result_.reads, &result_.writes);
+            }
+          }
+        }
+      }
+      return std::nullopt;
+    }
+
+    if (op->op.same_as(region())) {
+      AppendAccessRegionByMask(NormalizeToAccessRegion(call, kAccessReadWrite),
+                               &result_.reads, &result_.writes);
+      return std::nullopt;
+    }
+
+    if (op->op.same_as(tl::access_ptr()) && op->args.size() >= 3U) {
+      if (const auto *load = op->args[0].as<TensorLoadObj>()) {
+        if (load->source.as<TensorVar>().has_value()) {
+          int mask = GetConservativeAccessMask(
+              op->args[2].as_or_throw<PrimExpr>());
+          AppendAccessRegionByMask(
+              AccessRegion(NormalizeToBufferRegion(op->args[0]), mask),
+              &result_.reads, &result_.writes);
+        }
+      }
+      return std::nullopt;
+    }
+
+    if (op->op.same_as(tl::tvm_access_ptr()) && op->args.size() == 5U) {
+      Optional<TensorVar> tv = ExtractTensorVarFromData(op->args[1]);
+      if (tv.has_value()) {
+        int mask = GetConservativeAccessMask(
+            op->args[4].as_or_throw<PrimExpr>());
+        AppendAccessRegionByMask(
+            AccessRegion(FullTensorRegion(tv.value()), mask), &result_.reads,
+            &result_.writes);
+      }
+      return std::nullopt;
+    }
+
+    return StmtExprVisitor::Visit_(op);
+  }
+
+  static Optional<TensorVar> ExtractTensorVarFromData(const Expr &expr) {
+    if (auto tv = expr.as<TensorVar>()) {
+      return tv.value();
+    }
+    if (const auto *call = expr.as<CallObj>()) {
+      if (call->op.same_as(tirx::tensor_data_ptr_op()) && !call->args.empty()) {
+        return call->args[0].as<TensorVar>();
+      }
+    }
+    return std::nullopt;
+  }
+
+  AccessRegions result_;
+};
+
+class TensorVarCollector : public StmtExprVisitor {
+public:
+  using StmtExprVisitor::Visit;
+  using StmtExprVisitor::Visit_;
+
+  static std::unordered_map<const VarObj *, TensorVar>
+  Collect(const tirx::Function &f) {
+    auto collector = ffi::make_object<TensorVarCollector>();
+    for (const Var &param : f->params) {
+      if (auto tv = param.as<TensorVar>()) {
+        collector->vars_.emplace(param.get(), tv.value());
+      }
+    }
+    collector->Visit(f->body);
+    return std::move(collector->vars_);
+  }
+
+private:
+  ffi::Optional<ffi::VisitInterrupt> Visit_(const BindObj *op) final {
+    if (auto tv = op->var.as<TensorVar>()) {
+      vars_.emplace(op->var.get(), tv.value());
+    }
+    return StmtExprVisitor::Visit_(op);
+  }
+
+  std::unordered_map<const VarObj *, TensorVar> vars_;
+};
+
+class WarpSpecializedRoleMarker_ : public StmtExprVisitor {
+public:
+  using StmtExprVisitor::Visit;
+  using StmtExprVisitor::Visit_;
+
+  Role GetRole(const StmtObj *stmt) const {
     auto it = map_.find(stmt);
     ICHECK(it != map_.end())
         << " Cannot find role for stmt: " << stmt->GetTypeKey();
@@ -211,9 +396,9 @@ public:
 
   Role GetRole(const Stmt &stmt) const { return GetRole(stmt.get()); }
 
-  void VisitStmt_(const EvaluateNode *op) final {
+  ffi::Optional<ffi::VisitInterrupt> Visit_(const EvaluateObj *op) final {
     Role role = Role::kConsumer;
-    if (auto call = op->value.as<CallNode>()) {
+    if (const auto *call = op->value.as<CallObj>()) {
       if (call->op.same_as(tma_load()) || call->op.same_as(tma_load_im2col()) ||
           call->op.same_as(tma_load_multicast())) {
         role = Role::kProducer;
@@ -221,34 +406,36 @@ public:
       }
     }
     SetRole(op, role);
+    return std::nullopt;
   }
 
-  void VisitStmt_(const BufferStoreNode *op) final {
-    if (!IsSharedBuffer(op->buffer)) {
+  ffi::Optional<ffi::VisitInterrupt> Visit_(const TensorStoreObj *op) final {
+    auto tv = op->dest.as<TensorVar>();
+    if (!tv.has_value() || !IsSharedBuffer(tv.value())) {
       SetRole(op, Role::kConsumer);
-      return;
+      return std::nullopt;
     }
 
-    // Check reads from global
-    SBlock block(/*iter_vars=*/{}, /*reads=*/{}, /*writes=*/{},
-                 /*name_hint=*/"",
-                 /*body*/ GetRef<Stmt>(op));
-    auto access = GetSBlockReadWriteRegion(block, buffer_data_to_buffer_);
-    auto reads = access[0];
+    AccessRegions access = StmtAccessRegionCollector::Collect(GetRef<Stmt>(op));
     Role role = Role::kProducer;
-    for (auto read : reads) {
-      if (!IsGlobalBuffer(read->buffer)) {
+    for (const TensorRegion &read : access.reads) {
+      auto read_tv = read->source.as<TensorVar>();
+      if (!read_tv.has_value() || !IsGlobalBuffer(read_tv.value())) {
         role = Role::kConsumer;
         break;
       }
     }
-    if (role == Role::kProducer)
+    if (role == Role::kProducer) {
       has_simt_copy_ = true;
+    }
     SetRole(op, role);
+    return std::nullopt;
   }
 
-  void VisitStmt_(const SeqStmtNode *op) final {
-    StmtVisitor::VisitStmt_(op);
+  ffi::Optional<ffi::VisitInterrupt> Visit_(const SeqStmtObj *op) final {
+    if (auto intr = StmtExprVisitor::Visit_(op)) {
+      return intr;
+    }
     std::vector<Role> roles;
     roles.reserve(op->seq.size());
     for (const Stmt &stmt : op->seq) {
@@ -261,104 +448,148 @@ public:
       SetRole(op->seq[i].get(), roles[i]);
       role = CombineRoles(role, roles[i]);
     }
-
     SetRole(op, role);
+    return std::nullopt;
   }
 
-  void VisitStmt_(const IfThenElseNode *op) final {
-    StmtVisitor::VisitStmt_(op);
+  ffi::Optional<ffi::VisitInterrupt> Visit_(const IfObj *op) final {
+    if (auto intr = StmtExprVisitor::Visit_(op)) {
+      return intr;
+    }
     Role role = GetRole(op->then_case);
-    if (op->else_case.defined()) {
+    if (op->else_case.has_value()) {
       role = CombineRoles(role, GetRole(op->else_case.value()));
     }
     SetRole(op, role);
+    return std::nullopt;
   }
 
-  void VisitStmt_(const SBlockRealizeNode *op) final {
-    StmtVisitor::VisitStmt_(op);
-    SetRole(op, GetRole(op->block));
-  }
-
-  template <class NodeType> void HandleBodyStmt(const NodeType *op) {
-    StmtVisitor::VisitStmt_(op);
+  template <class NodeType>
+  ffi::Optional<ffi::VisitInterrupt> HandleBodyStmt(const NodeType *op) {
+    if (auto intr = StmtExprVisitor::Visit_(op)) {
+      return intr;
+    }
     SetRole(op, GetRole(op->body));
+    return std::nullopt;
   }
 
-  void VisitStmt_(const ForNode *op) final { HandleBodyStmt(op); }
-  void VisitStmt_(const BindNode *op) final {
-    StmtVisitor::VisitStmt_(op);
-    SetRole(op, Role::kNeutral);
+  ffi::Optional<ffi::VisitInterrupt> Visit_(const ForObj *op) final {
+    return HandleBodyStmt(op);
   }
-  void VisitStmt_(const AttrStmtNode *op) final { HandleBodyStmt(op); }
-  void VisitStmt_(const AssertStmtNode *op) final {
-    StmtVisitor::VisitStmt_(op);
+  ffi::Optional<ffi::VisitInterrupt> Visit_(const WhileObj *op) final {
+    return HandleBodyStmt(op);
+  }
+  ffi::Optional<ffi::VisitInterrupt> Visit_(const RegionStmtObj *op) final {
+    return HandleBodyStmt(op);
+  }
+  ffi::Optional<ffi::VisitInterrupt> Visit_(const BindObj *op) final {
+    SetRole(op, Role::kNeutral);
+    return std::nullopt;
+  }
+  ffi::Optional<ffi::VisitInterrupt> Visit_(const AssertStmtObj *op) final {
     SetRole(op, Role::kConsumer);
+    return std::nullopt;
   }
-  void VisitStmt_(const SBlockNode *op) final { HandleBodyStmt(op); }
-  void VisitStmt_(const AllocBufferNode *op) final {
-    StmtVisitor::VisitStmt_(op);
-    SetRole(op, Role::kNeutral);
+  ffi::Optional<ffi::VisitInterrupt> Visit_(const ReturnObj *op) final {
+    SetRole(op, Role::kConsumer);
+    return std::nullopt;
   }
-  void VisitStmt_(const DeclBufferNode *op) final {
-    StmtVisitor::VisitStmt_(op);
-    SetRole(op, Role::kNeutral);
+  ffi::Optional<ffi::VisitInterrupt> Visit_(const BreakObj *op) final {
+    SetRole(op, Role::kConsumer);
+    return std::nullopt;
+  }
+  ffi::Optional<ffi::VisitInterrupt> Visit_(const ContinueObj *op) final {
+    SetRole(op, Role::kConsumer);
+    return std::nullopt;
   }
 
-  bool HasProducer() { return has_simt_copy_ || has_bulk_copy_; }
-
-  bool HasSimtCopy() { return has_simt_copy_; }
+  bool HasProducer() const { return has_simt_copy_ || has_bulk_copy_; }
+  bool HasSimtCopy() const { return has_simt_copy_; }
 
 private:
-  void SetRole(const StmtNode *stmt, Role role) { map_[stmt] = role; }
-  Map<Var, Buffer> buffer_data_to_buffer_;
-  std::unordered_map<const StmtNode *, Role> map_;
+  void SetRole(const StmtObj *stmt, Role role) { map_[stmt] = role; }
+  std::unordered_map<const StmtObj *, Role> map_;
   bool has_simt_copy_ = false;
   bool has_bulk_copy_ = false;
 };
 
+Optional<TensorVar> MatchAllocTensorBind(const Stmt &stmt) {
+  const auto *bind = stmt.as<BindObj>();
+  if (bind == nullptr) {
+    return std::nullopt;
+  }
+  const auto *call = bind->value.as<CallObj>();
+  if (call == nullptr || !call->op.same_as(tirx::alloc_tensor_op())) {
+    return std::nullopt;
+  }
+  return bind->var.as<TensorVar>();
+}
+
+Optional<TensorVar> ExtractTensorVarFromExpr(const Expr &expr) {
+  if (auto tv = expr.as<TensorVar>()) {
+    return tv.value();
+  }
+  if (const auto *call = expr.as<CallObj>()) {
+    if (call->op.same_as(tirx::tensor_data_ptr_op()) && !call->args.empty()) {
+      return call->args[0].as<TensorVar>();
+    }
+  }
+  return std::nullopt;
+}
+
 class MultiVersionBufferRewriter : public StmtExprMutator {
 public:
-  static PrimFunc Substitute(PrimFunc f) {
-    auto rewriter = MultiVersionBufferRewriter();
-    rewriter.buffer_lca_ = DetectBufferAccessLCA(f);
-    for (auto [buffer, _] : rewriter.buffer_lca_) {
-      Var buffer_var = buffer->data;
-      rewriter.buffer_data_to_buffer_.Set(buffer_var, buffer);
+  using StmtExprMutator::Mutate;
+  using StmtExprMutator::Mutate_;
+
+  static tirx::Function Substitute(tirx::Function f) {
+    auto rewriter = ffi::make_object<MultiVersionBufferRewriter>();
+    rewriter->var_to_tensor_ = TensorVarCollector::Collect(f);
+    rewriter->tensor_lca_ = DetectTensorVarAccessLCA(f);
+
+    auto new_body = rewriter->Mutate(
+        f->body, f.unique() ? InplaceMode::kAllow : InplaceMode::kDisallow);
+    if (!new_body.UnchangedOrSameAs(f->body)) {
+      f.CopyOnWrite()->body = std::move(new_body).ValueUnchecked();
     }
-    f.CopyOnWrite()->body = rewriter(f->body);
+
+    // Update function-level tl.dtype_tags if any allocated tensors were
+    // remapped.
+    if (!rewriter->buffer_remap_.empty() && f->attrs.defined() &&
+        f->attrs->dict.count(kDtypeTagsAttr)) {
+      std::vector<std::pair<TensorVar, TensorVar>> all_remapped;
+      for (const auto &[old_tv, new_tv] : rewriter->buffer_remap_) {
+        all_remapped.emplace_back(old_tv, new_tv);
+      }
+      Map<String, Any> new_attrs = f->attrs->dict;
+      if (UpdateDtypeTagsForRemappedAllocs(all_remapped, &new_attrs)) {
+        f.CopyOnWrite()->attrs = DictAttrs(std::move(new_attrs));
+      }
+    }
     return f;
   }
 
 private:
-  explicit MultiVersionBufferRewriter() = default;
-
-  Array<Buffer> GetVersionedBuffers(const Array<Stmt> &seq_stmt,
-                                    const Array<Buffer> &scoped_buffers) {
+  Array<TensorVar>
+  GetVersionedBuffers(const Array<Stmt> &seq_stmt,
+                      const Array<TensorVar> &scoped_buffers) {
     Array<Stmt> pipeline_stmts;
     std::function<void(const Stmt &)> collect_stmts = [&](const Stmt &stmt) {
-      if (const auto *seq = stmt.as<SeqStmtNode>()) {
+      if (const auto *seq = stmt.as<SeqStmtObj>()) {
         for (const Stmt &s : seq->seq) {
           collect_stmts(s);
         }
         return;
       }
-      if (const auto *attr = stmt.as<AttrStmtNode>()) {
-        collect_stmts(attr->body);
+      if (const auto *region = stmt.as<RegionStmtObj>()) {
+        collect_stmts(region->body);
         return;
       }
-      if (const auto *if_then_else = stmt.as<IfThenElseNode>()) {
+      if (const auto *if_then_else = stmt.as<IfObj>()) {
         collect_stmts(if_then_else->then_case);
-        if (if_then_else->else_case.defined()) {
+        if (if_then_else->else_case.has_value()) {
           collect_stmts(if_then_else->else_case.value());
         }
-        return;
-      }
-      if (const auto *block_realize = stmt.as<SBlockRealizeNode>()) {
-        collect_stmts(block_realize->block->body);
-        return;
-      }
-      if (const auto *block = stmt.as<SBlockNode>()) {
-        collect_stmts(block->body);
         return;
       }
       pipeline_stmts.push_back(stmt);
@@ -368,173 +599,152 @@ private:
     }
 
     std::vector<Role> roles;
-    Array<Array<BufferRegion>> reads, writes;
-    auto marker = WarpSpecializedRoleMarker_(buffer_data_to_buffer_);
+    Array<Array<TensorRegion>> reads, writes;
+    auto marker = ffi::make_object<WarpSpecializedRoleMarker_>();
     for (const Stmt &stmt : pipeline_stmts) {
-      marker(stmt);
-      SBlock block(/*iter_vars=*/{}, /*reads=*/{}, /*writes=*/{},
-                   /*name_hint=*/"", /*body*/ stmt);
-      auto access = GetSBlockAccessRegion(block, buffer_data_to_buffer_);
-      Array<BufferRegion> stmt_reads = access[0];
-      Array<BufferRegion> stmt_writes = access[1];
-
-      // Supplement with tile-op analysis.
-      // GetSBlockAccessRegion misses buffer references that are encoded as
-      // tl.region Call args or as plain BufferLoad args whose
-      // semantic role (read vs write) is only known to the tile-op.
-      // Let the tile-op report its own access regions, and fall back to
-      // decoding tl.region args for any ops that still do not expose them.
-      if (auto *eval = stmt.as<EvaluateNode>()) {
-        if (auto *call = eval->value.as<CallNode>()) {
-          auto tile_op = ParseOperator(GetRef<Call>(call));
-          if (tile_op.defined()) {
-            AccessRegions access = tile_op->GetAccessRegions();
-            if (!access.reads.empty() || !access.writes.empty()) {
-              stmt_reads.insert(stmt_reads.end(), access.reads.begin(),
-                                access.reads.end());
-              stmt_writes.insert(stmt_writes.end(), access.writes.begin(),
-                                 access.writes.end());
-            } else {
-              // Fallback: decode tl.region-encoded args.
-              for (const auto &arg : call->args) {
-                if (auto *region_call = arg.as<CallNode>()) {
-                  if (region_call->op.same_as(region())) {
-                    AppendAccessRegionByMask(
-                        NormalizeToAccessRegion(arg, kAccessReadWrite),
-                        &stmt_reads, &stmt_writes);
-                  }
-                }
-              }
-            }
-          }
-        }
-      }
-
-      reads.push_back(stmt_reads);
-      writes.push_back(stmt_writes);
-      roles.push_back(marker.GetRole(stmt));
+      marker->Visit(stmt);
+      AccessRegions access = StmtAccessRegionCollector::Collect(stmt);
+      reads.push_back(std::move(access.reads));
+      writes.push_back(std::move(access.writes));
+      roles.push_back(marker->GetRole(stmt));
     }
     PropagateScalarDependencyRoles(pipeline_stmts, &roles);
 
-    std::unordered_set<const BufferNode *> consumer_used, producer_used;
-    std::unordered_map<const BufferNode *, size_t> first_write_index;
-    std::unordered_map<const BufferNode *, size_t> last_read_index;
+    std::unordered_set<const VarObj *> consumer_used, producer_used;
+    std::unordered_map<const VarObj *, size_t> first_write_index;
+    std::unordered_map<const VarObj *, size_t> last_read_index;
     auto is_copy_stage = [&](size_t idx) {
       bool has_shared_write = false;
-      for (const BufferRegion &wr : writes[idx]) {
-        if (IsSharedBuffer(wr->buffer)) {
-          has_shared_write = true;
-          break;
+      for (const TensorRegion &wr : writes[idx]) {
+        if (auto tv = wr->source.as<TensorVar>()) {
+          if (IsSharedBuffer(tv.value())) {
+            has_shared_write = true;
+            break;
+          }
         }
       }
-      if (!has_shared_write)
+      if (!has_shared_write) {
         return false;
-      for (const BufferRegion &rd : reads[idx]) {
-        if (IsGlobalBuffer(rd->buffer)) {
-          return true;
+      }
+      for (const TensorRegion &rd : reads[idx]) {
+        if (auto tv = rd->source.as<TensorVar>()) {
+          if (IsGlobalBuffer(tv.value())) {
+            return true;
+          }
         }
       }
       return false;
     };
-    for (size_t i = 0; i < pipeline_stmts.size(); i++) {
+
+    for (size_t i = 0; i < pipeline_stmts.size(); ++i) {
       bool copy_stage = is_copy_stage(i);
       bool is_producer = roles[i] == Role::kProducer ||
                          (roles[i] == Role::kBoth && copy_stage);
       bool is_consumer = roles[i] == Role::kConsumer ||
                          (roles[i] == Role::kBoth && !copy_stage);
       if (is_producer) {
-        for (BufferRegion br : writes[i]) {
-          producer_used.insert(br->buffer.get());
+        for (const TensorRegion &br : writes[i]) {
+          if (const auto *v = br->source.as<VarObj>()) {
+            producer_used.insert(v);
+          }
         }
       }
       if (is_consumer) {
-        for (BufferRegion br : reads[i]) {
-          consumer_used.insert(br->buffer.get());
+        for (const TensorRegion &br : reads[i]) {
+          if (const auto *v = br->source.as<VarObj>()) {
+            consumer_used.insert(v);
+          }
         }
       }
-      for (BufferRegion br : writes[i]) {
-        const BufferNode *buf = br->buffer.get();
-        if (!first_write_index.count(buf)) {
-          first_write_index[buf] = i;
+      for (const TensorRegion &br : writes[i]) {
+        if (const auto *v = br->source.as<VarObj>()) {
+          if (!first_write_index.count(v)) {
+            first_write_index[v] = i;
+          }
         }
       }
-      for (BufferRegion br : reads[i]) {
-        last_read_index[br->buffer.get()] = i;
+      for (const TensorRegion &br : reads[i]) {
+        if (const auto *v = br->source.as<VarObj>()) {
+          last_read_index[v] = i;
+        }
       }
     }
-    Array<Buffer> versioned_buffers;
-    for (Buffer buffer : scoped_buffers) {
+
+    Array<TensorVar> versioned_buffers;
+    for (const TensorVar &buffer : scoped_buffers) {
       if (consumer_used.count(buffer.get()) &&
           producer_used.count(buffer.get())) {
         versioned_buffers.push_back(buffer);
         continue;
       }
-      // Fallback: if we saw a write before a later read, the buffer spans
-      // multiple stages even if role classification missed one side.
       auto it_w = first_write_index.find(buffer.get());
       auto it_r = last_read_index.find(buffer.get());
       if (it_w != first_write_index.end() && it_r != last_read_index.end() &&
           it_w->second < it_r->second) {
-        if (!is_copy_stage(it_w->second))
+        if (!is_copy_stage(it_w->second)) {
           continue;
+        }
         versioned_buffers.push_back(buffer);
       }
     }
     return versioned_buffers;
   }
 
-  static Buffer RewriteAllocBuffer(const Buffer &buffer, int num_versions) {
-    ObjectPtr<BufferNode> new_buffer = make_object<BufferNode>(*(buffer.get()));
-    if (buffer.scope() == "shared.barrier") {
-      // Barrier buffers: expand first dimension to keep 1D shape.
-      // (1,) -> (num_versions,) so lower_shared_barrier.cc still works.
-      DataType shape_dtype = new_buffer->shape[0].dtype();
-      new_buffer->shape.Set(0, make_const(shape_dtype, num_versions) *
-                                   new_buffer->shape[0]);
+  static TensorVar RewriteAllocTensor(const TensorVar &buffer,
+                                      int num_versions) {
+    TensorType old_ty = buffer.ty();
+    Array<PrimExpr> new_shape;
+    if (buffer.scope().name() == "shared.barrier") {
+      // Expand first dimension to keep 1D shape so lower_shared_barrier works.
+      ICHECK(!old_ty->shape.empty());
+      PrimType shape_dtype = old_ty->shape[0].ty();
+      new_shape = old_ty->shape;
+      new_shape.Set(0, MakeConst(shape_dtype, num_versions) * old_ty->shape[0]);
     } else {
-      new_buffer->shape.insert(new_buffer->shape.begin(),
-                               PrimExpr(num_versions));
-      if (!new_buffer->strides.empty()) {
-        ICHECK(new_buffer->strides.size() + 1 == new_buffer->shape.size());
-        DataType stride_dtype = new_buffer->shape[1].dtype();
-        PrimExpr stride_0 = tvm::cast(stride_dtype, new_buffer->strides[0]) *
-                            new_buffer->shape[1];
-        new_buffer->strides.insert(new_buffer->strides.begin(), stride_0);
+      PrimType lead_dtype = old_ty->shape.empty() ? PrimType::Int(32)
+                                                  : old_ty->shape[0].ty();
+      new_shape.reserve(old_ty->shape.size() + 1);
+      new_shape.push_back(MakeConst(lead_dtype, num_versions));
+      for (const PrimExpr &dim : old_ty->shape) {
+        new_shape.push_back(dim);
       }
     }
-    return Buffer(new_buffer);
+    TensorType new_ty(std::move(new_shape), old_ty->dtype, old_ty->scope,
+                      old_ty->data_alignment, std::nullopt, old_ty->loc);
+    return TensorVar(buffer->name, std::move(new_ty), buffer->loc);
   }
 
   Array<Stmt> GetPipelineTopLevelStmts(const Stmt &pipeline_body) const {
     Stmt current = pipeline_body;
     while (true) {
-      if (const auto *realize = current.as<SBlockRealizeNode>()) {
-        current = realize->block->body;
+      if (const auto *region = current.as<RegionStmtObj>()) {
+        current = region->body;
         continue;
       }
-      if (const auto *block = current.as<SBlockNode>()) {
-        current = block->body;
-        continue;
+      if (const auto *seq = current.as<SeqStmtObj>()) {
+        if (seq->size() == 1U && seq->seq[0].as<RegionStmtObj>() != nullptr) {
+          current = seq->seq[0];
+          continue;
+        }
       }
       break;
     }
-    if (const auto *seq = current.as<SeqStmtNode>()) {
+    if (const auto *seq = current.as<SeqStmtObj>()) {
       return seq->seq;
     }
     return {current};
   }
 
-  Array<Buffer> CollectScopedBuffers() const {
-    Array<Buffer> scoped_buffers;
-    std::unordered_set<const BufferNode *> seen;
-    for (auto [buffer, stmt] : buffer_lca_) {
-      if (!stmt.defined()) {
+  Array<TensorVar> CollectScopedBuffers() const {
+    Array<TensorVar> scoped_buffers;
+    std::unordered_set<const VarObj *> seen;
+    for (const auto &[var_ptr, lca_ptr] : tensor_lca_) {
+      if (lca_ptr == nullptr) {
         continue;
       }
-      const StmtNode *lca = stmt.value().get();
       bool in_scope = false;
-      for (const StmtNode *ancestor : stmt_stack_) {
-        if (ancestor == lca) {
+      for (const StmtObj *ancestor : stmt_stack_) {
+        if (ancestor == lca_ptr) {
           in_scope = true;
           break;
         }
@@ -542,7 +752,13 @@ private:
       if (!in_scope) {
         continue;
       }
-      if (!IsSharedBuffer(buffer) && buffer.scope() != "shared.barrier") {
+      auto tv_it = var_to_tensor_.find(var_ptr);
+      if (tv_it == var_to_tensor_.end()) {
+        continue;
+      }
+      const TensorVar &buffer = tv_it->second;
+      if (!IsSharedBuffer(buffer) &&
+          buffer.scope().name() != "shared.barrier") {
         continue;
       }
       if (seen.insert(buffer.get()).second) {
@@ -550,16 +766,13 @@ private:
       }
     }
     for (auto it = stmt_stack_.rbegin(); it != stmt_stack_.rend(); ++it) {
-      if (!(*it)->IsInstance<SBlockNode>()) {
+      auto map_it = region_alloc_tensors_.find(*it);
+      if (map_it == region_alloc_tensors_.end()) {
         continue;
       }
-      const auto *block = static_cast<const SBlockNode *>(*it);
-      auto map_it = block_alloc_buffers_.find(block);
-      const Array<Buffer> &buffers = map_it != block_alloc_buffers_.end()
-                                         ? map_it->second
-                                         : block->alloc_buffers;
-      for (const Buffer &buffer : buffers) {
-        if (!IsSharedBuffer(buffer) && buffer.scope() != "shared.barrier") {
+      for (const TensorVar &buffer : map_it->second) {
+        if (!IsSharedBuffer(buffer) &&
+            buffer.scope().name() != "shared.barrier") {
           continue;
         }
         if (seen.insert(buffer.get()).second) {
@@ -570,366 +783,501 @@ private:
     return scoped_buffers;
   }
 
-  Array<Buffer> SelectVersionedBuffers(const Stmt &pipeline_body,
-                                       int num_stages) {
-    Array<Buffer> scoped_buffers = CollectScopedBuffers();
-    Array<Buffer> versioned_buffers = GetVersionedBuffers(
+  Array<TensorVar> SelectVersionedBuffers(const Stmt &pipeline_body,
+                                          int num_stages) {
+    Array<TensorVar> scoped_buffers = CollectScopedBuffers();
+    Array<TensorVar> versioned_buffers = GetVersionedBuffers(
         GetPipelineTopLevelStmts(pipeline_body), scoped_buffers);
 
-    std::unordered_set<const BufferNode *> already;
-    for (const Buffer &buffer : versioned_buffers) {
+    std::unordered_set<const VarObj *> already;
+    for (const TensorVar &buffer : versioned_buffers) {
       already.insert(buffer.get());
     }
-    for (const Buffer &buffer : scoped_buffers) {
-      if (buffer.scope() == "shared.barrier" && !already.count(buffer.get())) {
+    for (const TensorVar &buffer : scoped_buffers) {
+      if (buffer.scope().name() == "shared.barrier" &&
+          !already.count(buffer.get())) {
         versioned_buffers.push_back(buffer);
       }
     }
 
     if (num_stages <= 1) {
-      Array<Buffer> filtered;
-      for (const Buffer &buffer : versioned_buffers) {
-        if (buffer.scope() == "shared.barrier") {
+      Array<TensorVar> filtered;
+      for (const TensorVar &buffer : versioned_buffers) {
+        if (buffer.scope().name() == "shared.barrier") {
           filtered.push_back(buffer);
         }
       }
-      versioned_buffers = filtered;
+      versioned_buffers = std::move(filtered);
     }
     return versioned_buffers;
   }
 
-  void EnsureVersionedBuffers(const Array<Buffer> &versioned_buffers,
+  void EnsureVersionedBuffers(const Array<TensorVar> &versioned_buffers,
                               int num_stages) {
-    for (const Buffer &buffer : versioned_buffers) {
+    for (const TensorVar &buffer : versioned_buffers) {
       if (buffer_remap_.count(buffer)) {
         continue;
       }
-      Var buffer_var = buffer->data;
-      Buffer new_buffer = RewriteAllocBuffer(buffer, num_stages);
+      TensorVar new_buffer = RewriteAllocTensor(buffer, num_stages);
       buffer_remap_.Set(buffer, new_buffer);
-      if (!buffer_data_to_buffer_.count(buffer_var)) {
-        buffer_data_to_buffer_.Set(buffer_var, buffer);
-      }
     }
   }
 
-  PrimExpr CurrentVersionIndex() const { return version_index_; }
+  Optional<PrimExpr> CurrentVersionIndex() const { return version_index_; }
+  Optional<PrimExpr> CurrentParityCycle() const { return parity_cycle_; }
 
-  PrimExpr CurrentParityCycle() const { return parity_cycle_; }
-
-  Stmt VisitStmt_(const SBlockRealizeNode *op) final {
-    SBlockRealize block_realize =
-        Downcast<SBlockRealize>(StmtExprMutator::VisitStmt_(op));
-    SBlock block = block_realize->block;
-    Array<Buffer> alloc_buffers;
-    std::vector<std::pair<Buffer, Buffer>> remapped_allocs;
-    for (auto buffer : block->alloc_buffers) {
-      if (buffer_remap_.count(buffer)) {
-        Buffer new_buffer = buffer_remap_[buffer];
-        alloc_buffers.push_back(new_buffer);
-        remapped_allocs.emplace_back(buffer, new_buffer);
-      } else {
-        alloc_buffers.push_back(buffer);
+  UnchangedOr<Stmt> Mutate_(const RegionStmtObj *op,
+                            InplaceMode inplace_mode) final {
+    // Record alloc_tensor definitions in this region before descending so
+    // nested pipelined loops can discover them via CollectScopedBuffers().
+    Array<TensorVar> local_allocs;
+    for (const Stmt &s : op->body->seq) {
+      if (auto tv = MatchAllocTensorBind(s)) {
+        local_allocs.push_back(tv.value());
       }
     }
-    block.CopyOnWrite()->alloc_buffers = std::move(alloc_buffers);
+    region_alloc_tensors_[op] = local_allocs;
+
+    stmt_stack_.push_back(op);
+    SeqStmt mutated_body =
+        this->Mutate(op->body, inplace_mode).ValueOrUnchanged(op->body);
+    stmt_stack_.pop_back();
+
+    // Rewrite Bind(old_tv, alloc_tensor(old_ty)) -> Bind(new_tv,
+    // alloc_tensor(new_ty)) for any tensor versioned by nested pipelined loops.
+    Array<Stmt> final_seq;
+    final_seq.reserve(mutated_body->seq.size());
+    std::vector<std::pair<TensorVar, TensorVar>> remapped_allocs;
+    Array<TensorVar> updated_local_allocs;
+    bool seq_changed = false;
+
+    for (const Stmt &s : mutated_body->seq) {
+      if (auto tv_opt = MatchAllocTensorBind(s)) {
+        TensorVar old_tv = tv_opt.value();
+        auto remap_it = buffer_remap_.find(old_tv);
+        if (remap_it != buffer_remap_.end()) {
+          TensorVar new_tv = (*remap_it).second;
+          const auto *bind = s.as<BindObj>();
+          const auto *alloc_call = bind->value.as<CallObj>();
+          Call new_alloc(new_tv.ty(), tirx::alloc_tensor_op(), alloc_call->args,
+                         alloc_call->attrs, {new_tv.ty()}, alloc_call->loc);
+          final_seq.push_back(Bind(new_tv, std::move(new_alloc), bind->loc));
+          remapped_allocs.emplace_back(old_tv, new_tv);
+          updated_local_allocs.push_back(new_tv);
+          seq_changed = true;
+          continue;
+        }
+        updated_local_allocs.push_back(old_tv);
+      }
+      final_seq.push_back(s);
+    }
+
+    region_alloc_tensors_[op] = std::move(updated_local_allocs);
+
+    Map<String, Any> new_attrs =
+        op->attrs.defined() ? op->attrs->dict : Map<String, Any>();
+    bool attrs_changed = false;
 
     if (!remapped_allocs.empty()) {
-      auto ann = block->annotations;
-      if (UpdateExpandedLayoutMapForRemappedAllocs(remapped_allocs, &ann)) {
-        block.CopyOnWrite()->annotations = std::move(ann);
+      if (UpdateExpandedLayoutMapForRemappedAllocs(remapped_allocs,
+                                                   &new_attrs)) {
+        attrs_changed = true;
+      }
+      if (UpdateDtypeTagsForRemappedAllocs(remapped_allocs, &new_attrs)) {
+        attrs_changed = true;
       }
     }
 
-    // Update barrier_init annotation: replicate arrive counts for versioned
-    // barrier buffers so lower_shared_barrier sees the correct count.
-    if (block->annotations.count("barrier_init")) {
-      auto barrier_init_map = Downcast<Map<Var, Array<PrimExpr>>>(
-          block->annotations.Get("barrier_init").value());
-      Map<Var, Array<PrimExpr>> new_init;
-      bool changed = false;
-      for (auto [data_var, counts] : barrier_init_map) {
-        auto buf_it = buffer_data_to_buffer_.find(data_var);
-        if (buf_it != buffer_data_to_buffer_.end()) {
-          Buffer old_buf = (*buf_it).second;
-          auto remap_it = buffer_remap_.find(old_buf);
-          if (remap_it != buffer_remap_.end()) {
-            Buffer new_buf = (*remap_it).second;
-            int new_size =
-                static_cast<int>(Downcast<IntImm>(new_buf->shape[0])->value);
-            Array<PrimExpr> new_counts;
-            new_counts.reserve(new_size);
-            for (int v = 0; v < new_size;
-                 v += static_cast<int>(counts.size())) {
-              for (auto c : counts)
-                new_counts.push_back(c);
+    // Update barrier_init annotation: rekey old_tv -> new_tv and replicate
+    // arrive counts for versioned barrier tensors.
+    if (new_attrs.count("barrier_init")) {
+      if (auto barrier_init_opt =
+              new_attrs.at("barrier_init")
+                  .try_cast<Map<Var, Array<PrimExpr>>>()) {
+        Map<Var, Array<PrimExpr>> new_init;
+        bool binit_changed = false;
+        for (const auto &[data_var, counts] : barrier_init_opt.value()) {
+          if (auto old_tv = data_var.as<TensorVar>()) {
+            auto remap_it = buffer_remap_.find(old_tv.value());
+            if (remap_it != buffer_remap_.end()) {
+              TensorVar new_tv = (*remap_it).second;
+              auto new_size_opt = AsConstInt(new_tv.shape()[0]);
+              ICHECK(new_size_opt.has_value());
+              int new_size = static_cast<int>(*new_size_opt);
+              Array<PrimExpr> new_counts;
+              new_counts.reserve(new_size);
+              for (int v = 0; v < new_size;
+                   v += static_cast<int>(counts.size())) {
+                for (const PrimExpr &c : counts) {
+                  new_counts.push_back(c);
+                }
+              }
+              new_init.Set(new_tv, std::move(new_counts));
+              binit_changed = true;
+              continue;
             }
-            new_init.Set(data_var, new_counts);
-            changed = true;
-            continue;
           }
+          new_init.Set(data_var, counts);
         }
-        new_init.Set(data_var, counts);
-      }
-      if (changed) {
-        auto ann = block->annotations;
-        ann.Set("barrier_init", new_init);
-        block.CopyOnWrite()->annotations = std::move(ann);
+        if (binit_changed) {
+          new_attrs.Set("barrier_init", std::move(new_init));
+          attrs_changed = true;
+        }
       }
     }
 
-    // Record the updated alloc list to recover buffers whose LCA is the block.
-    block_alloc_buffers_[op->block.get()] = block->alloc_buffers;
-    block_realize.CopyOnWrite()->block = block;
-    return block_realize;
+    if (!seq_changed && !attrs_changed && mutated_body.same_as(op->body)) {
+      return ffi::Unchanged();
+    }
+
+    SeqStmt out_body =
+        seq_changed ? SeqStmt(std::move(final_seq), mutated_body->loc)
+                    : mutated_body;
+    DictAttrs out_attrs =
+        attrs_changed ? DictAttrs(std::move(new_attrs)) : op->attrs;
+    return RegionStmt(op->op, op->args, op->body_params, std::move(out_attrs),
+                      std::move(out_body), op->result_vars, op->loc);
   }
 
-  Stmt VisitStmt_(const SBlockNode *op) final {
+  UnchangedOr<Stmt> Mutate_(const ForObj *op, InplaceMode inplace_mode) final {
     stmt_stack_.push_back(op);
-    Stmt stmt = StmtExprMutator::VisitStmt_(op);
-    stmt_stack_.pop_back();
-    return stmt;
-  }
+    PrimExpr extent = Range::GetExtentFromBeginEnd(op->begin, op->end);
+    loop_stack_.emplace_back(op->var, extent);
 
-  Stmt VisitStmt_(const AttrStmtNode *op) final {
-    stmt_stack_.push_back(op);
-    Stmt body = this->VisitStmt(op->body);
-    stmt_stack_.pop_back();
-
-    return AttrStmt(op->node, op->attr_key, op->value, body, op->span);
-  }
-
-  Stmt VisitStmt_(const ForNode *op) final {
-    stmt_stack_.push_back(op);
-    loop_stack_.emplace_back(op->loop_var, op->extent);
-    Optional<Integer> num_stages_anno = GetPipelineNumStages(op);
-    if (!num_stages_anno) {
-      auto for_node = StmtExprMutator::VisitStmt_(op);
+    std::optional<int64_t> num_stages_anno = GetPipelineNumStages(op);
+    if (!num_stages_anno.has_value()) {
+      auto for_node = StmtExprMutator::Mutate_(op, inplace_mode);
       loop_stack_.pop_back();
       stmt_stack_.pop_back();
       return for_node;
     }
 
-    int num_stages = num_stages_anno.value()->value;
+    int num_stages = static_cast<int>(*num_stages_anno);
     EnsureVersionedBuffers(SelectVersionedBuffers(op->body, num_stages),
                            num_stages);
 
-    DataType pipeline_iter_dtype = op->loop_var.dtype();
+    PrimType pipeline_iter_dtype = op->var.ty();
     PrimExpr linear_index =
-        tvm::cast(pipeline_iter_dtype, loop_stack_[0].first);
+        loop_stack_[0].first.ty() == pipeline_iter_dtype
+            ? PrimExpr(loop_stack_[0].first)
+            : prim::cast(loop_stack_[0].first, pipeline_iter_dtype);
     for (size_t i = 1; i < loop_stack_.size(); ++i) {
-      PrimExpr extent = tvm::cast(pipeline_iter_dtype, loop_stack_[i].second);
-      PrimExpr loop_var = tvm::cast(pipeline_iter_dtype, loop_stack_[i].first);
-      linear_index = linear_index * extent + loop_var;
+      PrimExpr ext = loop_stack_[i].second.ty() == pipeline_iter_dtype
+                         ? loop_stack_[i].second
+                         : prim::cast(loop_stack_[i].second,
+                                      pipeline_iter_dtype);
+      PrimExpr lvar =
+          loop_stack_[i].first.ty() == pipeline_iter_dtype
+              ? PrimExpr(loop_stack_[i].first)
+              : prim::cast(loop_stack_[i].first, pipeline_iter_dtype);
+      linear_index = linear_index * ext + lvar;
     }
-    PrimExpr old_version_index = version_index_;
-    PrimExpr old_parity_cycle = parity_cycle_;
-    Var old_pipeline_loop_var = pipeline_loop_var_;
-    PrimExpr old_pipeline_loop_min = pipeline_loop_min_;
-    PrimExpr stages = make_const(linear_index.dtype(), num_stages);
-    PrimExpr stage_index =
-        tvm::cast(DataType::Int(32), FloorMod(linear_index, stages));
-    version_index_ = Call(DataType::Int(32), mvb_stage_index(), {stage_index});
-    // Parity cycles every num_stages iterations for mbarrier phase tracking.
-    PrimExpr two = make_const(linear_index.dtype(), 2);
-    parity_cycle_ = tvm::cast(DataType::Int(32),
-                              FloorMod(FloorDiv(linear_index, stages), two));
-    // Store the pipelined loop variable and its min value so we can compute
-    // the initial-phase offset of each mbarrier_wait_parity expression.
-    pipeline_loop_var_ = op->loop_var;
-    pipeline_loop_min_ = op->min;
-    auto for_node = StmtExprMutator::VisitStmt_(op);
-    version_index_ = old_version_index;
-    parity_cycle_ = old_parity_cycle;
-    pipeline_loop_var_ = old_pipeline_loop_var;
-    pipeline_loop_min_ = old_pipeline_loop_min;
+
+    Optional<PrimExpr> old_version_index = version_index_;
+    Optional<PrimExpr> old_parity_cycle = parity_cycle_;
+    Optional<PrimVar> old_pipeline_loop_var = pipeline_loop_var_;
+    Optional<PrimExpr> old_pipeline_loop_min = pipeline_loop_min_;
+
+    PrimExpr stages = MakeConst(linear_index.ty(), num_stages);
+    PrimExpr mod_stage = prim::FloorMod(linear_index, stages);
+    PrimExpr stage_index = mod_stage.ty() == PrimType::Int(32)
+                               ? mod_stage
+                               : prim::cast(mod_stage, PrimType::Int(32));
+    version_index_ = Call(PrimType::Int(32), mvb_stage_index(), {stage_index})
+                         .as_or_throw<PrimExpr>();
+
+    PrimExpr two = MakeConst(linear_index.ty(), 2);
+    PrimExpr cycle =
+        prim::FloorMod(prim::FloorDiv(linear_index, stages), two);
+    parity_cycle_ = cycle.ty() == PrimType::Int(32)
+                        ? cycle
+                        : prim::cast(cycle, PrimType::Int(32));
+
+    pipeline_loop_var_ = op->var;
+    pipeline_loop_min_ = op->begin;
+
+    auto for_node = StmtExprMutator::Mutate_(op, inplace_mode);
+
+    version_index_ = std::move(old_version_index);
+    parity_cycle_ = std::move(old_parity_cycle);
+    pipeline_loop_var_ = std::move(old_pipeline_loop_var);
+    pipeline_loop_min_ = std::move(old_pipeline_loop_min);
     loop_stack_.pop_back();
     stmt_stack_.pop_back();
-
     return for_node;
   }
 
-  PrimExpr VisitExpr_(const BufferLoadNode *op) final {
-    BufferLoad load = Downcast<BufferLoad>(StmtExprMutator::VisitExpr_(op));
-    auto it = buffer_remap_.find(load->buffer);
+  UnchangedOr<PrimExpr> Mutate_(const TensorLoadObj *op,
+                                InplaceMode inplace_mode) final {
+    auto mutated = StmtExprMutator::Mutate_(op, inplace_mode);
+    const bool is_unchanged = mutated.IsUnchanged();
+    PrimExpr pe = std::move(mutated).ValueOrUnchanged(GetRef<PrimExpr>(op));
+    TensorLoad load = pe.as_or_throw<TensorLoad>();
+
+    auto old_tv_opt = load->source.as<TensorVar>();
+    if (!old_tv_opt.has_value()) {
+      return is_unchanged ? UnchangedOr<PrimExpr>(ffi::Unchanged())
+                          : UnchangedOr<PrimExpr>(std::move(load));
+    }
+    TensorVar old_tv = old_tv_opt.value();
+    auto it = buffer_remap_.find(old_tv);
     if (it == buffer_remap_.end()) {
-      return std::move(load);
+      return is_unchanged ? UnchangedOr<PrimExpr>(ffi::Unchanged())
+                          : UnchangedOr<PrimExpr>(std::move(load));
     }
-    Buffer old_buffer = load->buffer;
-    const Buffer &new_buffer = (*it).second;
-    PrimExpr version_index = CurrentVersionIndex();
-    ICHECK(version_index.defined())
-        << "Versioned buffer load escaped pipeline stage context";
-    auto *n = load.CopyOnWrite();
-    n->buffer = new_buffer;
-    if (old_buffer.scope() == "shared.barrier") {
-      // Barrier: offset into expanded 1D array
-      DataType index_dtype = n->indices[0].dtype();
-      PrimExpr version = tvm::cast(index_dtype, version_index);
-      PrimExpr shape = tvm::cast(index_dtype, old_buffer->shape[0]);
-      n->indices.Set(0, version * shape + n->indices[0]);
+    const TensorVar &new_tv = (*it).second;
+    Optional<PrimExpr> version_index = CurrentVersionIndex();
+    ICHECK(version_index.has_value())
+        << "Versioned tensor load escaped pipeline stage context";
+
+    Array<PrimExpr> new_indices = load->indices;
+    if (old_tv.scope().name() == "shared.barrier") {
+      PrimType index_dtype = new_indices[0].ty();
+      PrimExpr version = version_index.value().ty() == index_dtype
+                             ? version_index.value()
+                             : prim::cast(version_index.value(), index_dtype);
+      PrimExpr shape = old_tv.shape()[0].ty() == index_dtype
+                           ? old_tv.shape()[0]
+                           : prim::cast(old_tv.shape()[0], index_dtype);
+      new_indices.Set(0, version * shape + new_indices[0]);
     } else {
-      n->indices.insert(n->indices.begin(), version_index);
+      PrimType lead_ty = new_tv.shape()[0].ty();
+      PrimExpr version = version_index.value().ty() == lead_ty
+                             ? version_index.value()
+                             : prim::cast(version_index.value(), lead_ty);
+      new_indices.insert(new_indices.begin(), std::move(version));
     }
-    return std::move(load);
+    return TensorLoad(new_tv, std::move(new_indices), load->loc);
   }
 
-  Stmt VisitStmt_(const BufferStoreNode *op) final {
-    BufferStore store = Downcast<BufferStore>(StmtExprMutator::VisitStmt_(op));
-    auto it = buffer_remap_.find(store->buffer);
+  UnchangedOr<Stmt> Mutate_(const TensorStoreObj *op,
+                            InplaceMode inplace_mode) final {
+    auto mutated = StmtExprMutator::Mutate_(op, inplace_mode);
+    const bool is_unchanged = mutated.IsUnchanged();
+    Stmt s = std::move(mutated).ValueOrUnchanged(GetRef<Stmt>(op));
+    TensorStore store = s.as_or_throw<TensorStore>();
+
+    auto old_tv_opt = store->dest.as<TensorVar>();
+    if (!old_tv_opt.has_value()) {
+      return is_unchanged ? UnchangedOr<Stmt>(ffi::Unchanged())
+                          : UnchangedOr<Stmt>(std::move(store));
+    }
+    TensorVar old_tv = old_tv_opt.value();
+    auto it = buffer_remap_.find(old_tv);
     if (it == buffer_remap_.end()) {
-      return std::move(store);
+      return is_unchanged ? UnchangedOr<Stmt>(ffi::Unchanged())
+                          : UnchangedOr<Stmt>(std::move(store));
     }
-    Buffer old_buffer = store->buffer;
-    const Buffer &new_buffer = (*it).second;
-    PrimExpr version_index = CurrentVersionIndex();
-    ICHECK(version_index.defined())
-        << "Versioned buffer store escaped pipeline stage context";
-    auto *n = store.CopyOnWrite();
-    n->buffer = new_buffer;
-    if (old_buffer.scope() == "shared.barrier") {
-      DataType index_dtype = n->indices[0].dtype();
-      PrimExpr version = tvm::cast(index_dtype, version_index);
-      PrimExpr shape = tvm::cast(index_dtype, old_buffer->shape[0]);
-      n->indices.Set(0, version * shape + n->indices[0]);
+    const TensorVar &new_tv = (*it).second;
+    Optional<PrimExpr> version_index = CurrentVersionIndex();
+    ICHECK(version_index.has_value())
+        << "Versioned tensor store escaped pipeline stage context";
+
+    Array<PrimExpr> new_indices = store->indices;
+    if (old_tv.scope().name() == "shared.barrier") {
+      PrimType index_dtype = new_indices[0].ty();
+      PrimExpr version = version_index.value().ty() == index_dtype
+                             ? version_index.value()
+                             : prim::cast(version_index.value(), index_dtype);
+      PrimExpr shape = old_tv.shape()[0].ty() == index_dtype
+                           ? old_tv.shape()[0]
+                           : prim::cast(old_tv.shape()[0], index_dtype);
+      new_indices.Set(0, version * shape + new_indices[0]);
     } else {
-      n->indices.insert(n->indices.begin(), version_index);
+      PrimType lead_ty = new_tv.shape()[0].ty();
+      PrimExpr version = version_index.value().ty() == lead_ty
+                             ? version_index.value()
+                             : prim::cast(version_index.value(), lead_ty);
+      new_indices.insert(new_indices.begin(), std::move(version));
     }
-    return std::move(store);
+    return TensorStore(new_tv, std::move(new_indices), store->value,
+                       store->loc);
   }
 
-  PrimExpr VisitExpr_(const CallNode *op) final {
-    Call call = Downcast<Call>(StmtExprMutator::VisitExpr_(op));
-    if (call->op.same_as(builtin::tvm_access_ptr())) {
+  UnchangedOr<Expr> Mutate_(const TensorRegionObj *op,
+                            InplaceMode inplace_mode) final {
+    auto mutated = StmtExprMutator::Mutate_(op, inplace_mode);
+    const bool is_unchanged = mutated.IsUnchanged();
+    Expr e = std::move(mutated).ValueOrUnchanged(GetRef<Expr>(op));
+    TensorRegion reg = e.as_or_throw<TensorRegion>();
+
+    auto old_tv_opt = reg->source.as<TensorVar>();
+    if (!old_tv_opt.has_value()) {
+      return is_unchanged ? UnchangedOr<Expr>(ffi::Unchanged())
+                          : UnchangedOr<Expr>(std::move(reg));
+    }
+    TensorVar old_tv = old_tv_opt.value();
+    auto it = buffer_remap_.find(old_tv);
+    if (it == buffer_remap_.end()) {
+      return is_unchanged ? UnchangedOr<Expr>(ffi::Unchanged())
+                          : UnchangedOr<Expr>(std::move(reg));
+    }
+    const TensorVar &new_tv = (*it).second;
+    Optional<PrimExpr> version_index = CurrentVersionIndex();
+    ICHECK(version_index.has_value())
+        << "Versioned tensor region escaped pipeline stage context";
+
+    Array<Range> new_ranges = reg->region;
+    if (old_tv.scope().name() == "shared.barrier") {
+      Range r0 = new_ranges[0];
+      PrimType index_dtype = r0->begin.ty();
+      PrimExpr version = version_index.value().ty() == index_dtype
+                             ? version_index.value()
+                             : prim::cast(version_index.value(), index_dtype);
+      PrimExpr shape = old_tv.shape()[0].ty() == index_dtype
+                           ? old_tv.shape()[0]
+                           : prim::cast(old_tv.shape()[0], index_dtype);
+      new_ranges.Set(
+          0, Range::FromMinExtent(version * shape + r0->begin, r0->extent));
+    } else {
+      PrimType lead_ty = new_tv.shape()[0].ty();
+      PrimExpr version = version_index.value().ty() == lead_ty
+                             ? version_index.value()
+                             : prim::cast(version_index.value(), lead_ty);
+      new_ranges.insert(new_ranges.begin(),
+                        Range::FromMinExtent(version, MakeOne(lead_ty)));
+    }
+    return TensorRegion(new_tv, std::move(new_ranges), reg->ty, reg->loc);
+  }
+
+  UnchangedOr<Expr> Mutate_(const CallObj *op, InplaceMode inplace_mode) final {
+    auto mutated = StmtExprMutator::Mutate_(op, inplace_mode);
+    const bool is_unchanged = mutated.IsUnchanged();
+    Expr e = std::move(mutated).ValueOrUnchanged(GetRef<Expr>(op));
+    Call call = e.as_or_throw<Call>();
+
+    if (call->op.same_as(tl::tvm_access_ptr())) {
       return RewriteBufferAccess(call, {1});
     }
-    // Rewrite tl.region Calls for versioned buffers.
-    // The region encoding is:
-    //   region(BufferLoad(buf, [min_0, ..., min_N]), access_mask, ext_0, ...,
-    //   ext_N)
-    // After the recursive visit, VisitExpr_(BufferLoadNode*) prepends a
-    // version_index to the BufferLoad indices, yielding [version_index,
-    // min_0, ..., min_N].  We must also insert a matching extent (1) for the
-    // new leading dimension so that the region's ndim == indices.size()
-    // invariant is preserved.
-    //
-    // Detection: if the BufferLoad has more indices than the number of extent
-    // args (args.size() - 2), a version index was prepended.
-    if (call->op.same_as(region()) && call->args.size() >= 2) {
-      if (auto load = call->args[0].as<BufferLoadNode>()) {
-        size_t num_extents =
-            call->args.size() - 2; // args = [load, mask, ext...]
-        if (load->indices.size() == num_extents + 1) {
-          // Version index was prepended.  Insert a unit extent to match.
-          Array<PrimExpr> new_args;
-          new_args.push_back(call->args[0]); // rewritten BufferLoad
-          new_args.push_back(call->args[1]); // access_mask
-          new_args.push_back(IntImm(DataType::Int(32), 1)); // stage extent
+
+    // Rewrite tl.region Calls for versioned tensors.
+    if (call->op.same_as(region()) && call->args.size() >= 2U) {
+      if (const auto *load = call->args[0].as<TensorLoadObj>()) {
+        size_t num_extents = call->args.size() - 2U;
+        if (load->indices.size() == num_extents + 1U) {
+          Array<Expr> new_args;
+          new_args.reserve(call->args.size() + 1);
+          new_args.push_back(call->args[0]);
+          new_args.push_back(call->args[1]);
+          new_args.push_back(IntImm::Int32(1));
           for (size_t i = 2; i < call->args.size(); ++i) {
             new_args.push_back(call->args[i]);
           }
-          return Call(call->dtype, call->op, new_args, call->annotations);
+          return Call(call->ty, call->op, std::move(new_args), call->attrs,
+                      call->ty_args, call->loc);
         }
       }
     }
-    // Rewrite parity for mbarrier_wait_parity on versioned barrier buffers.
-    // The user writes single-barrier parity (e.g. k % 2 or (k+1) % 2).
-    // After multi-versioning, each barrier is reused every num_stages
-    // iterations, so the base parity becomes (k // num_stages) % 2.
-    // However, different barriers may have different initial-phase offsets
-    // (e.g. back-pressure barriers use (k+1)%2 so the first iteration
-    // passes immediately). We detect this offset by evaluating the original
-    // parity at the loop's initial value and preserving it.
-    PrimExpr parity_cycle = CurrentParityCycle();
-    if (call->op.same_as(mbarrier_wait_parity()) && parity_cycle.defined()) {
-      if (auto load = call->args[0].as<BufferLoadNode>()) {
-        if (load->buffer.scope() == "shared.barrier") {
-          PrimExpr new_parity = parity_cycle;
-          arith::Analyzer analyzer;
-          PrimExpr init_orig = call->args[1];
-          PrimExpr init_cycle = parity_cycle;
-          if (pipeline_loop_var_.defined()) {
-            auto subst = [&](const Var &v) -> Optional<PrimExpr> {
-              if (v.same_as(pipeline_loop_var_))
-                return pipeline_loop_min_;
-              return Optional<PrimExpr>();
-            };
-            init_orig = analyzer.Simplify(tirx::Substitute(init_orig, subst));
-            init_cycle = analyzer.Simplify(tirx::Substitute(init_cycle, subst));
-          }
-          DataType offset_dtype = init_orig.dtype();
-          PrimExpr init_delta = init_orig - tvm::cast(offset_dtype, init_cycle);
-          PrimExpr offset = analyzer.Simplify(
-              FloorMod(init_delta, make_const(init_delta.dtype(), 2)));
-          if (const int64_t *imm = as_const_int(offset)) {
-            if (*imm % 2 != 0) {
-              PrimExpr one = make_const(parity_cycle.dtype(), 1);
-              PrimExpr two = make_const(parity_cycle.dtype(), 2);
-              new_parity = FloorMod(parity_cycle + one, two);
+
+    // Rewrite parity for mbarrier_wait_parity on versioned barrier tensors.
+    Optional<PrimExpr> parity_cycle_opt = CurrentParityCycle();
+    if (call->op.same_as(mbarrier_wait_parity()) &&
+        parity_cycle_opt.has_value()) {
+      if (const auto *load = call->args[0].as<TensorLoadObj>()) {
+        if (auto tv = load->source.as<TensorVar>()) {
+          if (tv.value().scope().name() == "shared.barrier") {
+            PrimExpr parity_cycle = parity_cycle_opt.value();
+            PrimExpr new_parity = parity_cycle;
+            AnalyzerContext analyzer;
+            PrimExpr init_orig = call->args[1].as_or_throw<PrimExpr>();
+            PrimExpr init_cycle = parity_cycle;
+            if (pipeline_loop_var_.has_value() &&
+                pipeline_loop_min_.has_value()) {
+              Map<Var, PrimExpr> sub{
+                  {pipeline_loop_var_.value(), pipeline_loop_min_.value()}};
+              init_orig = analyzer.Simplify(SubstituteMap(init_orig, sub));
+              init_cycle = analyzer.Simplify(SubstituteMap(init_cycle, sub));
             }
+            PrimType offset_dtype = init_orig.ty();
+            PrimExpr typed_cycle =
+                init_cycle.ty() == offset_dtype
+                    ? init_cycle
+                    : prim::cast(init_cycle, offset_dtype);
+            PrimExpr init_delta = init_orig - typed_cycle;
+            PrimExpr offset = analyzer.Simplify(
+                prim::FloorMod(init_delta, MakeConst(init_delta.ty(), 2)));
+            if (auto imm = AsConstInt(offset)) {
+              if (*imm % 2 != 0) {
+                PrimExpr one = MakeConst(parity_cycle.ty(), 1);
+                PrimExpr two = MakeConst(parity_cycle.ty(), 2);
+                new_parity = prim::FloorMod(parity_cycle + one, two);
+              }
+            }
+            Array<Expr> new_args = call->args;
+            new_args.Set(1, new_parity);
+            return Call(call->ty, call->op, std::move(new_args), call->attrs,
+                        call->ty_args, call->loc);
           }
-          Array<PrimExpr> new_args = call->args;
-          new_args.Set(1, new_parity);
-          return Call(call->dtype, call->op, new_args, call->annotations);
         }
       }
     }
-    return call;
+
+    return is_unchanged ? UnchangedOr<Expr>(ffi::Unchanged())
+                        : UnchangedOr<Expr>(std::move(call));
   }
 
-  PrimExpr RewriteBufferAccess(const Call &call,
-                               const std::vector<int> &arg_indices) {
-    auto product = [](const Array<PrimExpr> &input, DataType dtype) {
-      PrimExpr result = make_const(dtype, 1);
+  Expr RewriteBufferAccess(const Call &call,
+                           const std::vector<int> &arg_indices) {
+    auto product = [](const Array<PrimExpr> &input, PrimType dtype) {
+      PrimExpr result = MakeConst(dtype, 1);
       for (const PrimExpr &expr : input) {
-        result = result * tvm::cast(dtype, expr);
+        PrimExpr typed =
+            expr.ty() == dtype ? expr : prim::cast(expr, dtype);
+        result = result * typed;
       }
       return result;
     };
-    Array<PrimExpr> new_args = call->args;
+    Array<Expr> new_args = call->args;
+    bool changed = false;
     for (int i : arg_indices) {
-      auto buffer_var = Downcast<Var>(call->args[i]);
-      if (!buffer_data_to_buffer_.count(buffer_var))
+      Optional<TensorVar> old_tv_opt = ExtractTensorVarFromExpr(call->args[i]);
+      if (!old_tv_opt.has_value()) {
         continue;
-      const Buffer &buffer = buffer_data_to_buffer_[buffer_var];
-      auto it = buffer_remap_.find(buffer);
-      if (it != buffer_remap_.end()) {
-        PrimExpr version_index = CurrentVersionIndex();
-        ICHECK(version_index.defined())
-            << "Versioned access_ptr escaped pipeline stage context";
-        const Buffer &new_buffer = (*it).second;
-        const PrimExpr &old_index = call->args[i + 1];
-        PrimExpr offset;
-        if (new_buffer->strides.empty()) {
-          offset = product(buffer->shape, old_index.dtype());
-        } else {
-          offset = tvm::cast(old_index.dtype(), new_buffer->strides[0]);
-        }
-        PrimExpr typed_version = tvm::cast(old_index.dtype(), version_index);
-        PrimExpr new_index = old_index + typed_version * offset;
-        new_args.Set(i + 1, new_index);
       }
+      const TensorVar &old_tv = old_tv_opt.value();
+      auto it = buffer_remap_.find(old_tv);
+      if (it == buffer_remap_.end()) {
+        continue;
+      }
+      Optional<PrimExpr> version_index = CurrentVersionIndex();
+      ICHECK(version_index.has_value())
+          << "Versioned access_ptr escaped pipeline stage context";
+      const TensorVar &new_tv = (*it).second;
+      PrimExpr old_index = call->args[i + 1].as_or_throw<PrimExpr>();
+      PrimExpr offset = product(old_tv.shape(), old_index.ty());
+      PrimExpr typed_version =
+          version_index.value().ty() == old_index.ty()
+              ? version_index.value()
+              : prim::cast(version_index.value(), old_index.ty());
+      PrimExpr new_index = old_index + typed_version * offset;
+      Expr new_data = call->args[i].as<VarObj>() != nullptr ? Expr(new_tv)
+                                                            : new_tv.data();
+      new_args.Set(i, std::move(new_data));
+      new_args.Set(i + 1, std::move(new_index));
+      changed = true;
     }
-    return Call(call->dtype, call->op, new_args, call->annotations, call->span);
+    if (!changed) {
+      return call;
+    }
+    return Call(call->ty, call->op, std::move(new_args), call->attrs,
+                call->ty_args, call->loc);
   }
 
-  PrimExpr version_index_;
-  PrimExpr parity_cycle_; // (k / num_stages) % 2 for mbarrier parity rewriting
-  Var pipeline_loop_var_; // loop variable of the pipelined loop
-  PrimExpr pipeline_loop_min_; // min value of the pipelined loop
-  std::vector<std::pair<Var, PrimExpr>> loop_stack_;
-  // Track ancestor statements to query whether an LCA is inside the current
-  // loop.
-  std::vector<const StmtNode *> stmt_stack_;
-  Map<Var, Buffer> buffer_data_to_buffer_;
-  Map<Buffer, Optional<Stmt>> buffer_lca_;
-  Map<Buffer, Buffer> buffer_remap_;
-  // Remember each block's alloc list so the loop can see buffers defined in
-  // parents.
-  std::unordered_map<const SBlockNode *, Array<Buffer>> block_alloc_buffers_;
+  Optional<PrimExpr> version_index_;
+  Optional<PrimExpr> parity_cycle_;
+  Optional<PrimVar> pipeline_loop_var_;
+  Optional<PrimExpr> pipeline_loop_min_;
+  std::vector<std::pair<PrimVar, PrimExpr>> loop_stack_;
+  std::vector<const StmtObj *> stmt_stack_;
+  std::unordered_map<const VarObj *, TensorVar> var_to_tensor_;
+  std::unordered_map<const VarObj *, const StmtObj *> tensor_lca_;
+  Map<TensorVar, TensorVar> buffer_remap_;
+  std::unordered_map<const StmtObj *, Array<TensorVar>> region_alloc_tensors_;
 };
 
-PrimFunc ApplyMultiVersionBufferRewriter(PrimFunc f) {
+} // namespace
+
+tirx::Function ApplyMultiVersionBufferRewriter(tirx::Function f) {
   return MultiVersionBufferRewriter::Substitute(std::move(f));
 }
 

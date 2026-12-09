@@ -1084,7 +1084,8 @@ Stmt LowerAscendNormalCopy(const CopyNode &op, const LowerArgs &T,
   return LowerParallelLoop(
       par_op->GetRoot(), loop_layout, T.thread_index, analyzer, T.layout_map,
       par_op->GetPredicate(T.thread_index),
-      /*parallel_loop=*/true, par_op->LoopLayoutRequiresPaddingGuard());
+      /*parallel_loop=*/true, par_op->LoopLayoutRequiresPaddingGuard(),
+      T.target);
 }
 
 } // namespace

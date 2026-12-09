@@ -18,7 +18,6 @@ import torch
 
 import tilelang
 import tilelang.cpu.language as T
-from tilelang import tvm
 
 N = 256
 
@@ -43,8 +42,7 @@ def vec_arith(
 
 
 def _lowered_source() -> str:
-    with tvm.target.Target("c"):
-        artifact = tilelang.lower(vec_arith)
+    artifact = tilelang.lower(vec_arith, target="c")
     source = artifact.kernel_source
     assert source is not None, "CPU C codegen produced no kernel source"
     return source

@@ -3,757 +3,1126 @@
  * \brief Memory access pattern analysis and optimization.
  *  Re-write data access to enable memory sharing when possible.
  */
-#include "common/attr.h"
-#include "metal/op/utils.h"
-#include "support/check.h"
-#include <tvm/arith/analyzer.h>
+#include <tvm/ffi/cast.h>
+#include <tvm/ffi/container/array.h>
+#include <tvm/ffi/container/map.h>
+#include <tvm/ffi/extra/structural_equal.h>
+#include <tvm/ffi/optional.h>
+#include <tvm/ffi/reflection/registry.h>
+#include <tvm/ffi/string.h>
 #include <tvm/ir/attrs.h>
-#include <tvm/ir/cast.h>
+#include <tvm/ir/expr.h>
+#include <tvm/ir/function.h>
+#include <tvm/ir/prim/expr.h>
+#include <tvm/ir/prim/op.h>
+#include <tvm/ir/stmt.h>
 #include <tvm/ir/type.h>
 #include <tvm/runtime/logging.h>
-#include <tvm/s_tir/stmt.h>
+#include <tvm/runtime/memory_scope.h>
+#include <tvm/sym/analyzer.h>
 #include <tvm/tirx/analysis.h>
-#include <tvm/tirx/builtin.h>
 #include <tvm/tirx/expr.h>
+#include <tvm/tirx/function.h>
+#include <tvm/tirx/op/memory.h>
+#include <tvm/tirx/op/region.h>
+#include <tvm/tirx/stmt.h>
 #include <tvm/tirx/stmt_functor.h>
 #include <tvm/tirx/transform.h>
+#include <tvm/tirx/type.h>
 
+#include <algorithm>
+#include <cstdint>
+#include <limits>
 #include <list>
 #include <map>
+#include <memory>
+#include <numeric>
+#include <string>
+#include <string_view>
 #include <unordered_map>
 #include <unordered_set>
 #include <utility>
+#include <vector>
 
-#include "../op/builtin.h"
-#include "arith/int_operator.h"
-#include "runtime/thread_storage_scope.h"
-#include "tir/ir/buffer_common.h"
-#include "tir/transforms/ir_utils.h"
+#include "common/attr.h"
+#include "metal/op/utils.h"
+#include "op/builtin.h"
+#include "support/check.h"
+#include "support/tirx_compat.h"
 
 namespace tvm {
 namespace tl {
 
-using runtime::StorageRank;
-using runtime::StorageScope;
 using namespace tirx;
 using namespace ffi;
+using runtime::MemoryAllocProperty;
+using runtime::MemoryScope;
 
 namespace {
 
-// Backend-managed allocation scopes whose AllocBuffer nodes must remain in
-// place. StorageRewrite should still visit their bodies, but must not plan,
-// hoist, merge, or remap the allocation itself.
-bool IsStorageRewriteOpaqueAllocBuffer(const Buffer &buffer) {
+// Backend-managed allocation scopes whose alloc_tensor nodes must remain in
+// place. StorageRewrite should still visit their subexpressions, but must not
+// plan, hoist, merge, or remap the allocation itself.
+bool IsStorageRewriteOpaqueAllocBuffer(const TensorVar &buffer) {
   return metal::IsCooperativeTensorBuffer(buffer);
 }
 
-} // namespace
-
-/*!
- * \brief Perform data type legalization on the given BufferLoadNode pointer.
- * Equal to BufferLoadNode::LegalizeDType, but operates on a pointer.
- * \param n A pointer to a writable BufferLoadNode.
- */
-static void LegalizeBufferLoadDType(BufferLoadNode *n) {
-  // If there are no indices, set the dtype to the buffer's dtype
-  if (n->indices.empty()) {
-    n->dtype = n->buffer->dtype;
-  } else {
-    auto index_dtype = n->indices.back().dtype();
-    bool is_buffer_dtype_scalable = n->buffer->dtype.is_scalable_vector();
-    bool is_index_scalable = index_dtype.is_scalable_vector();
-
-    // Do not allow both index dtype and buffer dtype to be scalable vectors
-    ICHECK(!(is_index_scalable && is_buffer_dtype_scalable))
-        << "Index dtype and buffer dtype cannot both be scalable.";
-
-    if (is_index_scalable) {
-      // Index is a scalable vector, while the buffer is not
-      n->dtype = n->buffer->dtype.with_scalable_vscale_factor(
-          index_dtype.vscale_factor() * n->buffer->dtype.lanes());
-    } else if (is_buffer_dtype_scalable) {
-      // The buffer is a scalable vector, while the index is not
-      n->dtype = n->buffer->dtype.with_scalable_vscale_factor(
-          n->buffer->dtype.vscale_factor() * index_dtype.lanes());
-    } else {
-      // Neither side is a scalable vector, multiply lanes
-      n->dtype = n->buffer->dtype.with_lanes(index_dtype.lanes() *
-                                             n->buffer->dtype.lanes());
+MemoryAllocProperty GetMemoryAllocProperty(const MemoryScope &scope) {
+  // Dynamic shared memory ("shared.dyn") is merged later by
+  // MergeSharedMemoryAllocations (after SplitHostDevice, with
+  // tl.smem_alignment_map and liveness-based reuse). Keep StorageRewrite from
+  // merging it prematurely.
+  if (scope.name() == "shared.dyn") {
+    return MemoryAllocProperty::kNormal;
+  }
+  static ffi::reflection::TypeAttrColumn state_column(
+      ffi::type_attr::kEnumState);
+  auto state = state_column[runtime::MemoryScopeObj::RuntimeTypeIndex()]
+                   .cast<ffi::EnumState>();
+  if (auto column =
+          state->attrs.Get(runtime::attr::kMemoryAllocProperty.name)) {
+    if (auto value = column->Get(scope)) {
+      int property = value->cast<int>();
+      TVM_FFI_CHECK(
+          property >= static_cast<int>(MemoryAllocProperty::kNormal) &&
+              property <=
+                  static_cast<int>(MemoryAllocProperty::kSeparateAllocations),
+          ValueError)
+          << "Invalid memory allocation property for " << scope.name();
+      return static_cast<MemoryAllocProperty>(property);
     }
   }
+  return MemoryAllocProperty::kNormal;
 }
 
-// Find a linear pattern of storage access
-// Used for liveness analysis.
-// Composite scopes(loop/thread_launch/IfThen) is represented by two points:
-// before_scope -> scope_body -> after_scope
-//
-// The linear_seq_ stores before_scope and after_scope.
-// The access to the arrays are stored at the after_scope point.
-//
-// Define "scope" as the body of For/thread_launch/IfThenElse
-// This pass tries to detect last point that we need to keep memory
-// alive under the same scope as allocate.
-// The storage need to be kept alive between allocate and last access.
-// The free point is only inserted at the same scope of allocate.
-//
+bool IsGlobalOrSharedScope(const MemoryScope &scope) {
+  std::string_view name(scope.name().data(), scope.name().size());
+  return name == "global" || name.rfind("global.", 0) == 0 ||
+         name == "shared" || name.rfind("shared.", 0) == 0 ||
+         name == "grid_constant";
+}
+
+bool IsWarpOrLocalScope(const MemoryScope &scope) {
+  std::string_view name(scope.name().data(), scope.name().size());
+  return name == "warp" || name == "local" || name.rfind("local.", 0) == 0 ||
+         name.rfind("wmma.", 0) == 0 || name.rfind("metal.", 0) == 0;
+}
+
+bool IsVirtualThreadLaunch(const RegionStmtObj *op) {
+  if (!op->op.same_as(tirx::launch_thread_op()) || op->args.empty()) {
+    return false;
+  }
+  if (const auto *tag = op->args[0].as<StringImmObj>()) {
+    std::string_view sv(tag->value.data(), tag->value.size());
+    return sv.rfind("vthread", 0) == 0;
+  }
+  return false;
+}
+
+ffi::Optional<Var> GetBufferDataVar(const ffi::Any &data) {
+  if (auto var = data.as<Var>()) {
+    return var;
+  }
+  if (const auto *call = data.as<CallObj>();
+      call && call->op.same_as(tirx::tensor_data_ptr_op()) &&
+      call->args.size() == 1U) {
+    return call->args[0].as<Var>();
+  }
+  return std::nullopt;
+}
+
+struct PrimTypeHash {
+  size_t operator()(const PrimType &ty) const {
+    DLDataType dtype = ty->dtype;
+    return (static_cast<size_t>(dtype.code) << 24) ^
+           (static_cast<size_t>(dtype.bits) << 16) ^
+           static_cast<size_t>(dtype.lanes);
+  }
+};
+
+struct PrimTypeEqual {
+  bool operator()(const PrimType &lhs, const PrimType &rhs) const {
+    return lhs == rhs;
+  }
+};
+
+// Find a linear pattern of storage access used for liveness analysis.
+// Composite scopes (For/launch_thread/If/lexical_alloc_scope) are represented
+// by two points: before_scope -> scope_body -> after_scope.
 class LinearAccessPatternFinder final : public StmtExprVisitor {
-public:
-  /*! \brief record the touch hist of statement. */
+ public:
+  using StmtExprVisitor::Visit_;
+
+  explicit LinearAccessPatternFinder(const ffi::Array<Var> &params) {
+    for (const Var &param : params) {
+      if (auto tensor = param.as<TensorVar>()) {
+        tensor_aliases_.Set(tensor.value(), tensor.value());
+      }
+    }
+  }
+
   struct StmtEntry {
-    // The statement
-    const Object *stmt{};
-    // The index in the linear_seq_ to point to end of the nested scope.
-    // This is only set to non-zero if stmt is a nested scope.
-    // if offset > 0, means this is the begin, the end entry is current_index +
-    // offset if offset < 0, means this is the end, the begin entry is
-    // current_index + offset
+    const ffi::Object *stmt{nullptr};
     int64_t scope_pair_offset{0};
-    // The buffer variables this statement touched.
-    std::vector<const VarNode *> touched;
-  };
-  // The scope of each allocation
-  struct AllocEntry {
-    // The physical dimension of the allocation.
-    size_t num_physical_dimensions{0};
-    // scope level
-    size_t level{0};
-    // allocation stmt
-    const AllocBufferNode *alloc{nullptr};
+    std::vector<const VarObj *> touched;
   };
 
-  void VisitStmt_(const AllocBufferNode *op) final {
-    if (IsStorageRewriteOpaqueAllocBuffer(op->buffer)) {
-      StmtExprVisitor::VisitStmt_(op);
-      return;
+  struct AllocEntry {
+    size_t num_physical_dimensions{0};
+    size_t level{0};
+    const BindObj *alloc{nullptr};
+  };
+
+  ffi::Optional<VisitInterrupt> DispatchAllocTensor(const BindObj *op,
+                                                    const CallObj *call) {
+    TensorVar tv = op->var.as_or_throw<TensorVar>();
+    if (IsStorageRewriteOpaqueAllocBuffer(tv)) {
+      return VisitBindingValue(op);
     }
+    TensorType tensor_ty = call->ty_args[0].as_or_throw<TensorType>();
     size_t level = scope_.size();
-    const VarNode *buf = op->buffer->data.get();
+    const VarObj *buf = op->var.get();
+    tensor_aliases_.Set(op->var, op->var);
 
     AllocEntry entry;
     entry.alloc = op;
     entry.level = level;
-    // Since StorageRewrite occurs after StorageFlatten/FlattenBuffer,
-    // all allocations specify the extent of physical dimensions, and
-    // is 1 for flat memory spaces.
-    entry.num_physical_dimensions = op->buffer->shape.size();
+    entry.num_physical_dimensions = tensor_ty->shape.size();
     alloc_info_[buf] = entry;
 
-    StmtExprVisitor::VisitStmt_(op);
+    return VisitBindingValue(op);
   }
 
-  void VisitStmt_(const BufferStoreNode *op) final {
-    scope_.push_back(StmtEntry());
-    // visit subexpr
-    StmtExprVisitor::VisitStmt_(op);
-    all_buffers_accessed_.insert(op->buffer.get());
-
-    // Add write access.
-    const VarNode *buffer_var = op->buffer->data.get();
-    auto it = alloc_info_.find(buffer_var);
-    if (it != alloc_info_.end() && it->second.alloc) {
-      ICHECK_LT(it->second.level, scope_.size());
-      scope_[it->second.level].touched.push_back(buffer_var);
-
-      ICHECK_EQ(op->buffer->axis_separators.size() + 1,
-                it->second.num_physical_dimensions)
-          << "Buffer " << op->buffer->name << " is allocated with "
-          << it->second.num_physical_dimensions
-          << " physical dimensions, but is accessed as having "
-          << op->buffer->axis_separators.size() + 1 << " physical dimensions"
-          << '\n';
+  ffi::Optional<VisitInterrupt> DispatchDeclTensor(const BindObj *op,
+                                                   const CallObj *tensor_call) {
+    if (auto tv = op->var.as<TensorVar>();
+        tv.has_value() && !tensor_call->args.empty()) {
+      RegisterTensorAlias(tv.value(), tensor_call->args[0]);
     }
-    StmtEntry e = scope_.back();
+    return VisitBindingValue(op);
+  }
+
+  ffi::Optional<VisitInterrupt> Visit_(const TensorStoreObj *op) final {
+    scope_.push_back(StmtEntry());
+    TVM_FFI_S_VISIT_MAYBE_EARLY_RETURN(Visit(op->value));
+    for (const PrimExpr &index : op->indices) {
+      TVM_FFI_S_VISIT_MAYBE_EARLY_RETURN(Visit(index));
+    }
+    RecordAccess(op->dest.as_or_throw<TensorVar>());
+    StmtEntry e = std::move(scope_.back());
     scope_.pop_back();
     if (!e.touched.empty()) {
       e.stmt = op;
-      linear_seq_.push_back(e);
+      linear_seq_.push_back(std::move(e));
     }
+    return std::nullopt;
   }
 
-  void VisitExpr_(const BufferLoadNode *op) final {
-    // Add write access.
-    StmtExprVisitor::VisitExpr_(op);
-
-    all_buffers_accessed_.insert(op->buffer.get());
-
-    const VarNode *buffer_var = op->buffer->data.get();
-    auto it = alloc_info_.find(buffer_var);
-    if (it != alloc_info_.end() && it->second.alloc) {
-      ICHECK_LT(it->second.level, scope_.size())
-          << "Load memory in places other than store.";
-      scope_[it->second.level].touched.push_back(buffer_var);
-
-      ICHECK_EQ(op->buffer->axis_separators.size() + 1,
-                it->second.num_physical_dimensions)
-          << "Buffer " << op->buffer->name << " is allocated with "
-          << it->second.num_physical_dimensions
-          << " physical dimensions, but is accessed as having "
-          << op->buffer->axis_separators.size() + 1 << " physical dimensions"
-          << '\n';
+  ffi::Optional<VisitInterrupt> Visit_(const TensorLoadObj *op) final {
+    for (const PrimExpr &index : op->indices) {
+      TVM_FFI_S_VISIT_MAYBE_EARLY_RETURN(Visit(index));
     }
+    RecordAccess(op->source.as_or_throw<TensorVar>());
+    return std::nullopt;
   }
 
-  void VisitStmt_(const EvaluateNode *op) final { VisitLeafStmt(op); }
+  ffi::Optional<VisitInterrupt> Visit_(const EvaluateObj *op) final {
+    return VisitLeafStmt(op);
+  }
 
-  void VisitStmt_(const BindNode *op) final { VisitLeafStmt(op); }
+  ffi::Optional<VisitInterrupt> Visit_(const ReturnObj *op) final {
+    return VisitLeafStmt(op);
+  }
 
-  template <typename T> void VisitLeafStmt(const T *op) {
+  template <typename T>
+  ffi::Optional<VisitInterrupt> VisitLeafStmt(const T *op) {
     scope_.push_back(StmtEntry());
-    // visit subexpr
-    StmtExprVisitor::VisitStmt_(op);
-    StmtEntry e = scope_.back();
+    TVM_FFI_S_VISIT_MAYBE_EARLY_RETURN(StmtExprVisitor::Visit_(op));
+    StmtEntry e = std::move(scope_.back());
     scope_.pop_back();
     if (!e.touched.empty()) {
       e.stmt = op;
-      linear_seq_.push_back(e);
+      linear_seq_.push_back(std::move(e));
     }
+    return std::nullopt;
   }
 
-  void VisitExpr_(const VarNode *buf) final {
-    // Directly reference to the variable count as a read.
+  ffi::Optional<VisitInterrupt> Visit_(const VarObj *buf) final {
+    if (def_region_kind() != kTVMFFIDefRegionKindNone) {
+      return StmtExprVisitor::Visit_(buf);
+    }
+    if (buf->ty.as<TensorTypeObj>()) {
+      Var var = ffi::GetRef<Var>(buf);
+      buf = tensor_aliases_.Get(var).value_or(var).get();
+    }
     auto it = alloc_info_.find(buf);
-    if (it != alloc_info_.end() && it->second.alloc) {
-      ICHECK_LT(it->second.level, scope_.size()) << " buf=" << buf->name_hint;
+    if (it != alloc_info_.end() && it->second.alloc && !scope_.empty()) {
+      ICHECK_LT(it->second.level, scope_.size()) << " buf=" << buf->name;
       scope_[it->second.level].touched.push_back(buf);
     }
+    return std::nullopt;
   }
 
-  template <typename T> void VisitNewScope(const T *op) {
+  template <typename T>
+  ffi::Optional<VisitInterrupt> VisitNewScope(const T *op) {
     scope_.push_back(StmtEntry());
     StmtEntry e;
     e.stmt = op;
     int64_t begin_index = static_cast<int64_t>(linear_seq_.size());
-    // before scope.
     linear_seq_.push_back(e);
-    StmtExprVisitor::VisitStmt_(op);
-    // after scope.
+    TVM_FFI_S_VISIT_MAYBE_EARLY_RETURN(StmtExprVisitor::Visit_(op));
     e.touched = std::move(scope_.back().touched);
     scope_.pop_back();
     int64_t end_index = static_cast<int64_t>(linear_seq_.size());
     ICHECK_GT(end_index, begin_index);
     e.scope_pair_offset = begin_index - end_index;
-    linear_seq_.push_back(e);
-    // record the pointer to end index.
-    ICHECK_NE(end_index, 0U);
+    linear_seq_.push_back(std::move(e));
+    ICHECK_NE(end_index, 0);
     linear_seq_[begin_index].scope_pair_offset = end_index - begin_index;
+    return std::nullopt;
   }
 
-  void VisitStmt_(const AttrStmtNode *op) final {
-    // Only record the outer most thread extent.
-    if (op->attr_key == tirx::attr::thread_extent && !in_thread_env_) {
+  ffi::Optional<VisitInterrupt> Visit_(const RegionStmtObj *op) final {
+    if (op->op.same_as(tirx::launch_thread_op())) {
+      if (IsVirtualThreadLaunch(op)) {
+        return VisitNewScope(op);
+      }
+      if (in_thread_env_) {
+        return StmtExprVisitor::Visit_(op);
+      }
       in_thread_env_ = true;
-      VisitNewScope(op);
+      auto result = VisitNewScope(op);
       in_thread_env_ = false;
-    } else if (op->attr_key == tirx::attr::extern_scope) {
-      VisitNewScope(op);
-    } else if (op->attr_key == s_tir::attr::virtual_thread) {
-      VisitNewScope(op);
-    } else if (op->attr_key == tl::attr::kLexicalAllocScope) {
-      VisitNewScope(op);
-    } else {
-      StmtExprVisitor::VisitStmt_(op);
+      return result;
     }
+    if (op->op.same_as(tl::region_op::lexical_alloc_scope()) ||
+        op->op.same_as(tl::region_op::code_block()) ||
+        op->op.same_as(tl::region_op::coproc_scope())) {
+      return VisitNewScope(op);
+    }
+    return StmtExprVisitor::Visit_(op);
   }
 
-  void VisitStmt_(const IfThenElseNode *op) final { VisitNewScope(op); }
+  ffi::Optional<VisitInterrupt> Visit_(const IfObj *op) final {
+    return VisitNewScope(op);
+  }
 
-  void VisitStmt_(const ForNode *op) final { VisitNewScope(op); }
+  ffi::Optional<VisitInterrupt> Visit_(const ForObj *op) final {
+    return VisitNewScope(op);
+  }
 
-  void VisitStmt_(const WhileNode *op) final { VisitNewScope(op); }
+  ffi::Optional<VisitInterrupt> Visit_(const WhileObj *op) final {
+    return VisitNewScope(op);
+  }
 
-  void VisitStmt_(const AssertStmtNode *op) final { VisitNewScope(op); }
+  ffi::Optional<VisitInterrupt> Visit_(const AssertStmtObj *op) final {
+    return VisitNewScope(op);
+  }
 
-  // linearized access sequence.
+  ffi::Optional<VisitInterrupt> Visit_(const BindObj *op) final {
+    if (const auto *call = op->value.as<CallObj>()) {
+      if (call->op.same_as(tirx::alloc_tensor_op())) {
+        return DispatchAllocTensor(op, call);
+      }
+      if (call->op.same_as(tirx::decl_tensor_op())) {
+        return DispatchDeclTensor(op, call);
+      }
+    }
+    return VisitBindingValue(op);
+  }
+
+  ffi::Optional<VisitInterrupt> VisitBindingValue(const BindObj *op) {
+    scope_.push_back(StmtEntry());
+    if (const auto *call = op->value.as<CallObj>();
+        call && (call->op.same_as(tirx::alloc_tensor_op()) ||
+                 call->op.same_as(tirx::decl_tensor_op()))) {
+      TVM_FFI_S_VISIT_MAYBE_EARLY_RETURN(Visit(call->attrs));
+    }
+    TVM_FFI_S_VISIT_MAYBE_EARLY_RETURN(StmtExprVisitor::Visit_(op));
+    StmtEntry e = std::move(scope_.back());
+    scope_.pop_back();
+    if (!e.touched.empty()) {
+      e.stmt = op;
+      linear_seq_.push_back(std::move(e));
+    }
+    return std::nullopt;
+  }
+
+  void RecordAccess(const TensorVar &tensor) {
+    const VarObj *tensor_var = tensor_aliases_.Get(tensor).value_or(tensor).get();
+    auto it = alloc_info_.find(tensor_var);
+    if (it == alloc_info_.end() || !it->second.alloc || scope_.empty()) {
+      return;
+    }
+    ICHECK_LT(it->second.level, scope_.size())
+        << "Tensor access occurs outside a statement scope.";
+    scope_[it->second.level].touched.push_back(tensor_var);
+  }
+
   std::vector<StmtEntry> linear_seq_;
-  // The storage scope of each buffer
-  std::unordered_map<const VarNode *, AllocEntry> alloc_info_;
-  // A record of which Buffer objects have been accessed, to prune
-  // unused DeclBuffer instances.
-  std::unordered_set<const BufferNode *> all_buffers_accessed_;
+  std::unordered_map<const VarObj *, AllocEntry> alloc_info_;
+  ffi::Map<Var, Var> tensor_aliases_;
 
-private:
-  // Whether already in thread env.
+ private:
+  void RegisterTensorAlias(const TensorVar &tensor, const Expr &data) {
+    Var root = tensor;
+    if (auto source = GetBufferDataVar(data);
+        source.has_value() && source.value()->ty.as<TensorTypeObj>()) {
+      if (auto source_root = tensor_aliases_.Get(source.value())) {
+        root = source_root.value();
+      } else {
+        root = source.value();
+      }
+    }
+    tensor_aliases_.Set(tensor, root);
+  }
+
   bool in_thread_env_{false};
-  // The scope stack.
   std::vector<StmtEntry> scope_;
 };
 
-// Verify if the statement can be run safely via inplace fashion
-//
+// Verify if the statement can be run safely via inplace fashion:
 // Detect pattern: dst[index] = f(src[index])
-//
-// WARNING: the current detection algorithm cannot handle the case
-// when a location in an array is written multiple times
-//
-// For example, the following program will pass the check,
-// but we cannot make A and B to be the same array.
-//
-//  A[0] = B[0] + 1
-//  A[0] = B[0] + 1
-//
-// The high level code generator needs to ensure that the generated
-// code only write each location of the target array once.
-//
-// This is the case with IR generated by the current compute schedule.
-// We explicitly return false if we find there is an extern block
-// which can be arbitrary IR.
-//
-// Neve-the-less, inplace detector should be used with care in mind.
-// We may also consider introduce a condition checker that checks
-// if every index only visited once for an absolute sufficient condition.
-//
-// The code after inplace transformation is no longer idempotent.
-//
 class InplaceOpVerifier : public StmtExprVisitor {
-public:
-  bool Check(const Object *stmt, const VarNode *dst, const VarNode *src) {
+ public:
+  using StmtExprVisitor::Visit_;
+
+  bool Check(const ffi::Object *stmt, const VarObj *dst, const VarObj *src) {
     dst_ = dst;
     src_ = src;
     result_ = true;
-    if (stmt->IsInstance<AttrStmtNode>()) {
-      VisitStmt_(reinterpret_cast<const AttrStmtNode *>(stmt));
-    } else if (stmt->IsInstance<ForNode>()) {
-      VisitStmt_(reinterpret_cast<const ForNode *>(stmt));
-    } else if (stmt->IsInstance<IfThenElseNode>()) {
-      VisitStmt_(reinterpret_cast<const IfThenElseNode *>(stmt));
-    } else if (stmt->IsInstance<WhileNode>()) {
-      VisitStmt_(reinterpret_cast<const WhileNode *>(stmt));
-    } else if (stmt->IsInstance<BufferStoreNode>()) {
-      VisitStmt_(reinterpret_cast<const BufferStoreNode *>(stmt));
+    if (stmt->IsInstance<RegionStmtObj>()) {
+      Visit_(static_cast<const RegionStmtObj *>(stmt));
+    } else if (stmt->IsInstance<ForObj>()) {
+      Visit_(static_cast<const ForObj *>(stmt));
+    } else if (stmt->IsInstance<IfObj>()) {
+      Visit_(static_cast<const IfObj *>(stmt));
+    } else if (stmt->IsInstance<WhileObj>()) {
+      Visit_(static_cast<const WhileObj *>(stmt));
+    } else if (stmt->IsInstance<TensorStoreObj>()) {
+      Visit_(static_cast<const TensorStoreObj *>(stmt));
     } else {
       return false;
     }
     return result_;
   }
 
-  using StmtExprVisitor::VisitStmt_;
-
-  void VisitStmt(const Stmt &n) final {
-    if (!result_)
-      return;
-    StmtExprVisitor::VisitStmt(n);
-  }
-  void VisitExpr(const PrimExpr &n) final {
-    if (!result_)
-      return;
-    StmtExprVisitor::VisitExpr(n);
+  ffi::Optional<VisitInterrupt> Visit(ffi::AnyView n) final {
+    if (!result_) {
+      return std::nullopt;
+    }
+    return StmtExprVisitor::Visit(n);
   }
 
-  void VisitExpr_(const VarNode *op) final {
-    // assume all opaque access is unsafe
+  ffi::Optional<VisitInterrupt> Visit_(const VarObj *op) final {
+    if (def_region_kind() != kTVMFFIDefRegionKindNone) {
+      return StmtExprVisitor::Visit_(op);
+    }
     if (op == dst_ || op == src_) {
       result_ = false;
-      return;
+      return std::nullopt;
     }
+    return std::nullopt;
   }
 
-  void VisitStmt_(const BufferStoreNode *op) final {
+  ffi::Optional<VisitInterrupt> Visit_(const TensorStoreObj *op) final {
     ++mem_nest_;
-    for (const auto &index : op->indices) {
-      this->VisitExpr(index);
+    for (const PrimExpr &index : op->indices) {
+      TVM_FFI_S_VISIT_MAYBE_EARLY_RETURN(this->Visit(index));
     }
     --mem_nest_;
-    if (op->buffer->data.get() == dst_) {
+    if (op->dest.as_or_throw<TensorVar>().get() == dst_) {
       store_ = op;
-      this->VisitExpr(op->value);
+      TVM_FFI_S_VISIT_MAYBE_EARLY_RETURN(this->Visit(op->value));
       store_ = nullptr;
     } else {
-      this->VisitExpr(op->value);
+      TVM_FFI_S_VISIT_MAYBE_EARLY_RETURN(this->Visit(op->value));
     }
+    return std::nullopt;
   }
 
-  void VisitStmt_(const AttrStmtNode *op) final {
-    // always reject extern code
-    if (op->attr_key == tirx::attr::extern_scope ||
-        op->attr_key == tl::attr::volatile_scope) {
+  ffi::Optional<VisitInterrupt> Visit_(const RegionStmtObj *op) final {
+    if (op->op.same_as(tl::region_op::code_block()) ||
+        op->op.same_as(tl::region_op::volatile_scope())) {
       result_ = false;
-      return;
+      return std::nullopt;
     }
-    StmtExprVisitor::VisitStmt_(op);
+    return StmtExprVisitor::Visit_(op);
   }
 
-  void VisitExpr_(const BufferLoadNode *op) final {
-    const VarNode *buf = op->buffer->data.get();
-    // cannot read from dst_ (no reduction)
+  ffi::Optional<VisitInterrupt> Visit_(const BindObj *op) final {
+    if (const auto *call = op->value.as<CallObj>();
+        call && call->op.same_as(tirx::alloc_tensor_op())) {
+      if (call->attrs.has_value()) {
+        if (const auto *dict = call->attrs.value().as<DictAttrsObj>();
+            dict && dict->dict.count(tvm::tirx::attr::kVolatile.name)) {
+          result_ = false;
+          return std::nullopt;
+        }
+      }
+    }
+    return StmtExprVisitor::Visit_(op);
+  }
+
+  ffi::Optional<VisitInterrupt> Visit_(const TensorLoadObj *op) final {
+    const VarObj *buf = op->source.as_or_throw<TensorVar>().get();
     if (buf == dst_) {
       result_ = false;
-      return;
+      return std::nullopt;
     }
-    // do not allow indirect memory load
     if (mem_nest_ != 0) {
       result_ = false;
-      return;
+      return std::nullopt;
     }
     if (src_ == buf) {
-      if (store_ == nullptr || store_->value.dtype() != op->dtype) {
+      if (store_ == nullptr ||
+          store_->value.ty() != op->ty.as_or_throw<PrimType>()) {
         result_ = false;
-        return;
+        return std::nullopt;
       }
       ICHECK_EQ(store_->indices.size(), op->indices.size())
-          << "Store/Load occur to the same buffer " << buf->name_hint
+          << "Store/Load occur to the same buffer " << buf->name
           << " with differing number of indices";
       for (size_t i = 0; i < store_->indices.size(); i++) {
-        if (!tirx::ExprDeepEqual()(store_->indices[i], op->indices[i])) {
+        if (!prim::ExprDeepEqual()(store_->indices[i], op->indices[i])) {
           result_ = false;
-          return;
+          return std::nullopt;
         }
       }
     }
     ++mem_nest_;
-    StmtExprVisitor::VisitExpr_(op);
+    for (const PrimExpr &index : op->indices) {
+      TVM_FFI_S_VISIT_MAYBE_EARLY_RETURN(Visit(index));
+    }
     --mem_nest_;
+    return std::nullopt;
   }
 
-private:
-  // result of the check
+ private:
   bool result_{true};
-  // destination memory
-  const VarNode *dst_{};
-  // source variable
-  const VarNode *src_{};
-  // counter of load,
-  // it is not safe to inplace when there is nested load like A[B[i]]
+  const VarObj *dst_{nullptr};
+  const VarObj *src_{nullptr};
   int mem_nest_{0};
-  // The current store to be inspected
-  const BufferStoreNode *store_{nullptr};
+  const TensorStoreObj *store_{nullptr};
 };
 
-/* \brief Rewrite and merge memory allocation.
- *
- * Using LinearAccessPatternFinder, determines which buffers could share an
- * allocation.  This includes both sequential usage of the same buffer and
- * merging small allocations at the same scope into a single larger allocation.
- * The merging of small allocations requires the codegen to cast the resulting
- * value from the storage type to the output type after access.
- */
 class StoragePlanRewriter : public StmtExprMutator {
-public:
+ public:
+  using StmtExprMutator::Mutate;
+  using StmtExprMutator::Mutate_;
   using StmtEntry = LinearAccessPatternFinder::StmtEntry;
   using AllocEntry = LinearAccessPatternFinder::AllocEntry;
 
-  Stmt Rewrite(Stmt stmt, bool detect_inplace, bool enable_reuse,
-               bool reuse_require_exact_matched_dtype,
-               Map<Var, PrimExpr> local_var_init_map = {}) {
+  Stmt Rewrite(Stmt stmt, const ffi::Array<Var> &params, bool detect_inplace,
+               bool enable_reuse, bool reuse_require_exact_matched_dtype,
+               ffi::Map<Var, PrimExpr> local_var_init_map = {}) {
     detect_inplace_ = detect_inplace;
     local_var_init_map_ = std::move(local_var_init_map);
-    // plan the rewrite
-    LinearAccessPatternFinder finder;
-    finder(stmt);
-    this->LivenessAnalysis(finder.linear_seq_);
-    this->PlanMemory(finder.linear_seq_, finder.alloc_info_, enable_reuse,
+
+    auto finder = ffi::make_object<LinearAccessPatternFinder>(params);
+    finder->Visit(stmt);
+    this->LivenessAnalysis(finder->linear_seq_);
+    this->PlanMemory(finder->linear_seq_, finder->alloc_info_, enable_reuse,
                      reuse_require_exact_matched_dtype);
-    all_buffers_accessed_ = finder.all_buffers_accessed_;
+    tensor_aliases_ = std::move(finder->tensor_aliases_);
     this->PrepareNewAlloc();
-    // start rewrite
-    stmt = operator()(std::move(stmt));
+    for (const auto &[var, entry] : alloc_map_) {
+      RemapTensor(ffi::GetRef<Var>(var).as_or_throw<TensorVar>(),
+                  entry->alloc_var);
+    }
+    for (const auto &[var, root] : tensor_aliases_) {
+      if (auto it = alloc_map_.find(root.get()); it != alloc_map_.end()) {
+        RemapTensor(var.as_or_throw<TensorVar>(), it->second->alloc_var);
+      }
+    }
+
+    stmt = Mutate(stmt, InplaceMode::kDisallow).ValueOrUnchanged(stmt);
     if (attach_map_.count(nullptr)) {
-      return MakeAttach(attach_map_.at(nullptr), stmt);
+      return MakeAttach(attach_map_.at(nullptr), std::move(stmt));
     }
     return stmt;
   }
 
-  template <typename Node> Node VisitBufferAccess(Node node) {
-    auto it = alloc_map_.find(node->buffer->data.get());
+  TensorStore VisitTensorAccess(TensorStore node) {
+    TensorVar tensor = node->dest.as_or_throw<TensorVar>();
+    const VarObj *root = tensor_aliases_.Get(tensor).value_or(tensor).get();
+    auto it = alloc_map_.find(root);
     if (it != alloc_map_.end()) {
-      Buffer buf = RemapBuffer(node->buffer, it->second->alloc_var);
-
-      Array<PrimExpr> indices = node->indices;
-      indices.Set(indices.size() - 1,
-                  RemapIndex(node->buffer->dtype, indices[indices.size() - 1],
-                             it->second));
-
+      TensorVar buf = RemapTensor(tensor, it->second->alloc_var);
+      ffi::Array<PrimExpr> indices = node->indices;
+      if (!indices.empty()) {
+        indices.Set(indices.size() - 1,
+                    RemapIndex(tensor.dtype(), indices.back(), it->second));
+      }
       auto writer = node.CopyOnWrite();
-      writer->buffer = buf;
+      writer->dest = buf;
       writer->indices = indices;
     }
     return node;
   }
 
-  Buffer RemapBuffer(const Buffer &buf, const Var &new_backing_array) {
-    auto key = buf.get();
-    auto it = buffer_remap_.find(key);
-    if (it != buffer_remap_.end()) {
-      ICHECK_EQ(it->second->data.get(), new_backing_array.get())
-          << "Cannot remap buffer " << buf->name << " to use backing array "
-          << new_backing_array->name_hint << ", previously used backing array "
-          << it->second->data->name_hint;
-      return it->second;
+  TensorLoad VisitTensorAccess(TensorLoad node) {
+    TensorVar tensor = node->source.as_or_throw<TensorVar>();
+    const VarObj *root = tensor_aliases_.Get(tensor).value_or(tensor).get();
+    auto it = alloc_map_.find(root);
+    if (it == alloc_map_.end()) {
+      return node;
+    }
+    TensorVar remapped = RemapTensor(tensor, it->second->alloc_var);
+    ffi::Array<PrimExpr> indices = node->indices;
+    if (!indices.empty()) {
+      indices.Set(indices.size() - 1,
+                  RemapIndex(tensor.dtype(), indices.back(), it->second));
+    }
+    return TensorLoad(remapped, indices, node->loc);
+  }
+
+  TensorVar RemapTensor(TensorVar buf, const Var &new_backing_array) {
+    auto mapped = VarRemapGet(buf);
+    if (mapped != nullptr) {
+      TensorVar remapped = mapped.as_or_throw<TensorVar>();
+      ICHECK_EQ(remapped_backing_.at(remapped.get()).get(),
+                new_backing_array.get())
+          << "Cannot remap tensor " << buf->name << " to use backing array "
+          << new_backing_array->name << ", previously used backing array "
+          << remapped_backing_.at(remapped.get())->name;
+      return remapped;
     }
 
-    Buffer remapped = Buffer(
-        new_backing_array, buf->dtype, buf->shape, buf->strides,
-        buf->elem_offset, new_backing_array->name_hint, buf->data_alignment,
-        buf->offset_factor, buf->buffer_type, buf->axis_separators, buf->span);
-    buffer_remap_[key] = remapped;
+    TensorVar backing = new_backing_array.as_or_throw<TensorVar>();
+    TensorVar remapped =
+        buf.same_as(backing)
+            ? buf
+            : TensorVar(
+                  new_backing_array->name,
+                  TensorType(ffi::make_object<TensorTypeObj>(*buf.ty().get())),
+                  buf->loc);
+    VarRemapSet(buf, remapped);
+    remapped_backing_.insert_or_assign(remapped.get(), backing);
     return remapped;
   }
 
-  Stmt VisitStmt_(const BufferStoreNode *op) final {
-    auto node = Downcast<BufferStore>(StmtExprMutator::VisitStmt_(op));
-    return VisitBufferAccess(std::move(node));
+  ffi::UnchangedOr<Stmt> Mutate_(const TensorStoreObj *op,
+                                 InplaceMode inplace_mode) final {
+    auto value = Mutate(op->value, inplace_mode);
+    auto indices =
+        Mutate(op->indices, inplace_mode)
+            .as_or_throw<ffi::UnchangedOr<ffi::Array<PrimExpr>>>();
+    TensorStore node =
+        value.UnchangedOrSameAs(op->value) &&
+                indices.UnchangedOrSameAs(op->indices)
+            ? ffi::GetRef<TensorStore>(op)
+            : TensorStore(op->dest.as_or_throw<TensorVar>(),
+                          std::move(indices).ValueOrUnchanged(op->indices),
+                          std::move(value).ValueOrUnchanged(op->value),
+                          op->loc);
+    return VisitTensorAccess(std::move(node));
   }
 
-  PrimExpr VisitExpr_(const BufferLoadNode *op) final {
-    auto node = Downcast<BufferLoad>(StmtExprMutator::VisitExpr_(op));
-    return VisitBufferAccess(std::move(node));
+  ffi::UnchangedOr<PrimExpr> Mutate_(const TensorLoadObj *op,
+                                     InplaceMode inplace_mode) final {
+    auto indices =
+        Mutate(op->indices, inplace_mode)
+            .as_or_throw<ffi::UnchangedOr<ffi::Array<PrimExpr>>>();
+    TensorLoad node =
+        indices.UnchangedOrSameAs(op->indices)
+            ? ffi::GetRef<TensorLoad>(op)
+            : TensorLoad(op->source.as_or_throw<TensorVar>(),
+                         std::move(indices).ValueUnchecked(), op->loc);
+    return VisitTensorAccess(std::move(node));
   }
 
-  PrimExpr VisitExpr_(const VarNode *op) final {
-    auto it = alloc_map_.find(op);
-    if (it != alloc_map_.end()) {
-      if (it->second->bits_offset != 0) {
+  ffi::UnchangedOr<Expr> Mutate_(const VarObj *op,
+                                 InplaceMode inplace_mode) final {
+    if (def_region_kind() == kTVMFFIDefRegionKindNone) {
+      const VarObj *root = op;
+      if (op->ty.as<TensorTypeObj>()) {
+        Var var = ffi::GetRef<Var>(op);
+        root = tensor_aliases_.Get(var).value_or(var).get();
+      }
+      auto it = alloc_map_.find(root);
+      if (it != alloc_map_.end() && it->second->bits_offset != 0) {
         LOG(WARNING)
             << "Use a merged buffer variable address, could cause error";
       }
-      return it->second->alloc_var;
-    } else {
-      return GetRef<PrimExpr>(op);
     }
+    return StmtExprMutator::Mutate_(op, inplace_mode);
   }
-  PrimExpr VisitExpr_(const CallNode *op) final {
-    if (op->op.same_as(builtin::tvm_access_ptr())) {
+
+  ffi::UnchangedOr<Expr> Mutate_(const CallObj *op,
+                                 InplaceMode inplace_mode) final {
+    if (op->op.same_as(tirx::alloc_tensor_op()) ||
+        op->op.same_as(tirx::decl_tensor_op())) {
+      auto attrs = Mutate(op->attrs, InplaceMode::kDisallow)
+                       .as_or_throw<ffi::UnchangedOr<ffi::Optional<Attrs>>>();
+      auto call = StmtExprMutator::Mutate_(op, inplace_mode)
+                      .ValueOrUnchanged(ffi::GetRef<Expr>(op))
+                      .as_or_throw<Call>();
+      if (!attrs.UnchangedOrSameAs(op->attrs)) {
+        call.CopyOnWrite()->attrs = std::move(attrs).ValueUnchecked();
+      }
+      return call;
+    }
+
+    if (op->op.same_as(tirx::tensor_data_ptr_op()) && op->args.size() == 1U) {
+      if (auto var = op->args[0].as<Var>()) {
+        Var root = tensor_aliases_.Get(var.value()).value_or(var.value());
+        if (auto it = alloc_map_.find(root.get()); it != alloc_map_.end()) {
+          const StorageEntry *entry = it->second;
+          ICHECK_EQ(entry->bits_offset % 8, 0U);
+          Expr data = entry->alloc_var.as_or_throw<TensorVar>().data();
+          if (entry->bits_offset != 0 ||
+              !ffi::StructuralEqual()(data->ty, op->ty)) {
+            return Call(
+                op->ty, tirx::ptr_byte_offset_op(),
+                {data, IntImm(PrimType::Int(64),
+                              static_cast<int64_t>(entry->bits_offset / 8))},
+                std::nullopt, {}, op->loc);
+          }
+          return data;
+        }
+      }
+    }
+
+    if (op->op.same_as(tl::tvm_access_ptr())) {
       ICHECK_EQ(op->args.size(), 5U);
-      DataType dtype = op->args[0].dtype();
-      const VarNode *buffer = op->args[1].as<VarNode>();
-      auto it = alloc_map_.find(buffer);
+      PrimType dtype = op->args[0].as_or_throw<PrimExpr>().ty();
+      auto data_var = GetBufferDataVar(op->args[1]);
+      if (!data_var.has_value()) {
+        return StmtExprMutator::Mutate_(op, inplace_mode);
+      }
+      Var root = tensor_aliases_.Get(data_var.value()).value_or(data_var.value());
+      auto it = alloc_map_.find(root.get());
       if (it == alloc_map_.end()) {
-        return StmtExprMutator::VisitExpr_(op);
+        return StmtExprMutator::Mutate_(op, inplace_mode);
       }
       const StorageEntry *se = it->second;
-      PrimExpr offset = this->VisitExpr(op->args[2]);
-      PrimExpr extent = this->VisitExpr(op->args[3]);
-      uint64_t elem_bits = dtype.bits() * dtype.lanes();
+      PrimExpr offset = Mutate(op->args[2], inplace_mode)
+                            .ValueOrUnchanged(op->args[2])
+                            .as_or_throw<PrimExpr>();
+      PrimExpr extent = Mutate(op->args[3], inplace_mode)
+                            .ValueOrUnchanged(op->args[3])
+                            .as_or_throw<PrimExpr>();
+      Expr rw_mask =
+          Mutate(op->args[4], inplace_mode).ValueOrUnchanged(op->args[4]);
+      uint64_t elem_bits =
+          static_cast<uint64_t>(dtype.bits()) * dtype.lanes();
       ICHECK_EQ(se->bits_offset % elem_bits, 0U);
       if (se->bits_offset != 0) {
-        offset =
-            make_const(offset.dtype(), se->bits_offset / elem_bits) + offset;
+        offset = MakeConst(offset.ty(),
+                           static_cast<int64_t>(se->bits_offset / elem_bits)) +
+                 offset;
       }
-      return Call(op->dtype, op->op,
-                  {op->args[0], se->alloc_var, offset, extent, op->args[4]});
-    } else {
-      return StmtExprMutator::VisitExpr_(op);
+      Expr new_data = se->alloc_var.as_or_throw<TensorVar>().data();
+      return Call(op->ty, op->op,
+                  {op->args[0], std::move(new_data), std::move(offset),
+                   std::move(extent), std::move(rw_mask)},
+                  op->attrs, op->ty_args, op->loc);
     }
-  }
 
-  Stmt VisitStmt_(const AttrStmtNode *op) final {
-    if (op->attr_key == tirx::attr::thread_extent ||
-        op->attr_key == s_tir::attr::virtual_thread ||
-        op->attr_key == tl::attr::kLexicalAllocScope ||
-        tirx::attr::IsPragmaKey(op->attr_key)) {
-      // remake all the allocation at the attach scope.
-      if (attach_map_.count(op)) {
-        auto &svec = attach_map_[op];
-        Stmt stmt = StmtExprMutator::VisitStmt_(op);
-        op = stmt.as<AttrStmtNode>();
-        return AttrStmt(op->node, op->attr_key, op->value,
-                        MakeAttach(svec, op->body));
+    if (op->op.same_as(tirx::masked_load_op()) ||
+        op->op.same_as(tirx::masked_store_op())) {
+      bool is_load = op->op.same_as(tirx::masked_load_op());
+      TensorVar tensor = op->args[0].as_or_throw<TensorVar>();
+      ffi::Optional<PrimExpr> value;
+      if (!is_load) {
+        value = this->Mutate(op->args[1], inplace_mode)
+                    .ValueOrUnchanged(op->args[1])
+                    .as_or_throw<PrimExpr>();
+      }
+      ffi::Array<PrimExpr> indices;
+      for (size_t i = is_load ? 1 : 2; i + 1 < op->args.size(); ++i) {
+        indices.push_back(this->Mutate(op->args[i], inplace_mode)
+                              .ValueOrUnchanged(op->args[i])
+                              .as_or_throw<PrimExpr>());
+      }
+      Expr mask = this->Mutate(op->args.back(), inplace_mode)
+                      .ValueOrUnchanged(op->args.back());
+      if (is_load) {
+        TensorLoad access =
+            VisitTensorAccess(TensorLoad(tensor, indices, op->loc));
+        ffi::Array<Expr> args{access->source.as_or_throw<TensorVar>()};
+        for (const PrimExpr &index : access->indices) {
+          args.push_back(index);
+        }
+        args.push_back(std::move(mask));
+        return Call(access->ty, op->op, std::move(args), op->attrs,
+                    op->ty_args, op->loc);
       } else {
-        return StmtExprMutator::VisitStmt_(op);
+        TensorStore access = VisitTensorAccess(
+            TensorStore(tensor, indices, value.value(), op->loc));
+        ffi::Array<Expr> args{access->dest.as_or_throw<TensorVar>(),
+                              access->value};
+        for (const PrimExpr &index : access->indices) {
+          args.push_back(index);
+        }
+        args.push_back(std::move(mask));
+        return Call(PrimType::Void(), op->op, std::move(args), op->attrs,
+                    op->ty_args, op->loc);
       }
-    } else if (op->attr_key == tl::attr::volatile_scope) {
-      Stmt stmt = StmtExprMutator::VisitStmt_(op);
-      op = stmt.as<AttrStmtNode>();
-      auto it = alloc_map_.find(op->node.as<VarNode>());
-      if (it == alloc_map_.end())
-        return stmt;
-      return AttrStmt(it->second->alloc_var, op->attr_key, op->value, op->body);
-    } else {
-      return StmtExprMutator::VisitStmt_(op);
     }
+
+    return StmtExprMutator::Mutate_(op, inplace_mode);
   }
 
-  Stmt VisitStmt_(const ForNode *op) final {
+  ffi::UnchangedOr<Stmt> Mutate_(const RegionStmtObj *op,
+                                 InplaceMode inplace_mode) final {
+    auto it = attach_map_.find(op);
+    RegionStmt region = StmtExprMutator::Mutate_(op, inplace_mode)
+                            .ValueOrUnchanged(ffi::GetRef<Stmt>(op))
+                            .as_or_throw<RegionStmt>();
+    if (op->op.same_as(tl::region_op::volatile_scope()) &&
+        !region->args.empty()) {
+      ffi::Array<Expr> new_args;
+      bool changed = false;
+      for (const Expr &arg : region->args) {
+        if (auto var = arg.as<Var>()) {
+          Var root = tensor_aliases_.Get(var.value()).value_or(var.value());
+          if (auto ait = alloc_map_.find(root.get());
+              ait != alloc_map_.end() &&
+              !ait->second->alloc_var.same_as(var.value())) {
+            new_args.push_back(ait->second->alloc_var);
+            changed = true;
+            continue;
+          }
+        }
+        new_args.push_back(arg);
+      }
+      if (changed) {
+        region.CopyOnWrite()->args = std::move(new_args);
+      }
+    }
+    if (it != attach_map_.end()) {
+      region.CopyOnWrite()->body = MakeAttach(it->second, region->body);
+    }
+    return region;
+  }
+
+  ffi::UnchangedOr<Stmt> Mutate_(const ForObj *op,
+                                 InplaceMode inplace_mode) final {
     ICHECK(op->kind != ForKind::kVectorized)
         << "VectorizeLoop before LiftStorageAlloc";
-    // remake all the allocation at the attach scope.
-    if (attach_map_.count(op)) {
-      auto &svec = attach_map_[op];
-      Stmt stmt = StmtExprMutator::VisitStmt_(op);
-      op = stmt.as<ForNode>();
-      return For(op->loop_var, op->min, op->extent, op->kind,
-                 MakeAttach(svec, op->body), op->thread_binding,
-                 op->annotations, op->step, op->span);
-    } else {
-      return StmtExprMutator::VisitStmt_(op);
+    auto it = attach_map_.find(op);
+    if (it != attach_map_.end()) {
+      For loop = StmtExprMutator::Mutate_(op, inplace_mode)
+                     .ValueOrUnchanged(ffi::GetRef<Stmt>(op))
+                     .as_or_throw<For>();
+      loop.CopyOnWrite()->body = MakeAttach(it->second, loop->body);
+      return loop;
     }
+    return StmtExprMutator::Mutate_(op, inplace_mode);
   }
 
-  Stmt VisitStmt_(const AllocBufferNode *op) final {
-    if (IsStorageRewriteOpaqueAllocBuffer(op->buffer)) {
-      return StmtExprMutator::VisitStmt_(op);
-    }
-    // AllocBuffer combines allocation and buffer declaration.
-    // Storage rewrite may merge this allocation with others.
-    if (auto it = alloc_map_.find(op->buffer->data.get());
-        it != alloc_map_.end()) {
-      if (it->second->alloc_var.get() == op->buffer->data.get()) {
-        // This is the "winner" allocation -- its AllocBuffer was already
-        // hoisted by PrepareNewAlloc.  Strip this one.
-        return Evaluate(0);
+  ffi::UnchangedOr<Stmt> Mutate_(const BindObj *op,
+                                 InplaceMode inplace_mode) final {
+    if (const auto *call = op->value.as<CallObj>()) {
+      if (call->op.same_as(tirx::alloc_tensor_op())) {
+        return MutateAllocTensor(op, call, inplace_mode);
       }
-      // This allocation was merged into another.  Emit a DeclBuffer
-      // aliasing the winner's data variable.
-      Buffer buf = RemapBuffer(op->buffer, it->second->alloc_var);
-      return DeclBuffer(buf);
+      if (call->op.same_as(tirx::decl_tensor_op())) {
+        return MutateDeclTensor(op, call, inplace_mode);
+      }
     }
-    // If not in alloc_map (e.g. unused), strip entirely.
-    return Evaluate(0);
+    return StmtExprMutator::Mutate_(op, inplace_mode);
   }
 
-  Stmt VisitStmt_(const DeclBufferNode *op) final {
-    if (!all_buffers_accessed_.count(op->buffer.get())) {
-      return Evaluate(0);
+  ffi::UnchangedOr<Stmt> MutateAllocTensor(const BindObj *op,
+                                           const CallObj *tensor_call,
+                                           InplaceMode inplace_mode) {
+    TensorVar tv = op->var.as_or_throw<TensorVar>();
+    if (IsStorageRewriteOpaqueAllocBuffer(tv) ||
+        RequiresExactAllocation(tensor_call)) {
+      return StmtExprMutator::Mutate_(op, inplace_mode);
     }
-    auto node = Downcast<DeclBuffer>(StmtExprMutator::VisitStmt_(op));
-
-    if (auto it = alloc_map_.find(op->buffer->data.get());
-        it != alloc_map_.end()) {
-      Buffer buf = RemapBuffer(op->buffer, it->second->alloc_var);
-      node.CopyOnWrite()->buffer = buf;
+    if (auto it = alloc_map_.find(op->var.get()); it != alloc_map_.end()) {
+      if (it->second->alloc_var.get() == op->var.get()) {
+        return Evaluate(MakeConst(PrimType::Int(32), 0), op->loc);
+      }
+      TensorVar buf = RemapTensor(tv, it->second->alloc_var);
+      return Bind(buf,
+                  Call(buf.ty(), tirx::decl_tensor_op(),
+                       {it->second->alloc_var.as_or_throw<TensorVar>().data()},
+                       std::nullopt, {buf.ty()}, tensor_call->loc),
+                  op->loc);
     }
-    return std::move(node);
+    return Evaluate(MakeConst(PrimType::Int(32), 0), op->loc);
   }
 
-private:
+  ffi::UnchangedOr<Stmt> MutateDeclTensor(const BindObj *op,
+                                          const CallObj *tensor_call,
+                                          InplaceMode inplace_mode) {
+    const VarObj *root = tensor_aliases_.Get(op->var).value_or(op->var).get();
+    auto it = alloc_map_.find(root);
+    if (it != alloc_map_.end()) {
+      TensorVar tensor =
+          RemapTensor(op->var.as_or_throw<TensorVar>(), it->second->alloc_var);
+      return Bind(tensor,
+                  Call(tensor.ty(), tirx::decl_tensor_op(),
+                       {it->second->alloc_var.as_or_throw<TensorVar>().data()},
+                       std::nullopt, {tensor.ty()}, tensor_call->loc),
+                  op->loc);
+    }
+    return StmtExprMutator::Mutate_(op, inplace_mode);
+  }
+
+ private:
   struct StorageEntry {
-    // The scope that this alloc attaches after
-    // For shared/local memory it is beginning of the thread extent.
-    // for global memory it is nullptr, means beginning of everything.
-    const Object *attach_scope_{nullptr};
-    // The constant size of the buffer in bits, only used if it is constant
+    const ffi::Object *attach_scope_{nullptr};
     uint64_t const_nbits{0};
-    // The storage scope.
-    StorageScope scope;
-    // The physical dimensionality of the allocations.  Since
-    // StorageRewrite is applied after StorageFlatten/FlattenBuffer,
-    // this is the size of `AllocBufferNode::buffer.shape`.
-    size_t ndim{};
-    // Allocs that shares this entry.
-    std::vector<const AllocBufferNode *> allocs;
-    // The children of this entry, not including itself.
+    MemoryScope scope;
+    size_t ndim{0};
+    std::vector<const BindObj *> allocs;
     std::vector<StorageEntry *> merged_children;
-    // Replacement allocation/declaration statements, if any.
     std::vector<Stmt> alloc_nest;
-    // The var expr of new allocation.
-    Var alloc_var;
-    // The allocation element type.
-    DataType elem_type;
-    // This is non-zero if this allocate is folded into another one
-    // the address(in bits) becomes alloc_var + bits_offset;
-    // can be effectively converted to the element type.
-    // We need to convert bit_offset to offset of specific element type later.
-    //
-    // We use bits(instead of bytes) to support non-conventional indexing in
-    // hardware. When we are merging buffer together, the bits_offset are set to
-    // be aligned to certain value given by the max_simd_bits property of the
-    // special memory.
-    //
-    // This allows effective sharing among different types as long as their
-    // alignment requirement fits into the max_simd_bits.
+    Var alloc_var{ffi::UnsafeInit{}};
+    PrimType elem_type{PrimType::Void()};
+    bool is_volatile{false};
+    bool requires_exact_allocation{false};
     uint64_t bits_offset{0};
+    uint64_t packing_alignment_bits{32};
   };
 
-  // Checks whether the storage_scope is especially tagged for a specific
-  // memory. Special memory is all combined into a single allocation.
-  bool IsSpecialTaggedMemory(const StorageScope &scope) {
-    return !scope.tag.empty() && scope.tag != ".dyn" &&
-           scope.tag != ".barrier" && scope.tag != ".cluster_barrier" &&
-           scope.tag != ".workspace" && scope.tag != ".vtcm" &&
-           scope.tag != ".var" && scope.tag.find(".descriptor") != 0;
+  static bool RequiresExactAllocation(const CallObj *call) {
+    TensorType type = call->ty_args[0].as_or_throw<TensorType>();
+    if (type->shape.size() != 1U || type->layout.has_value()) {
+      return true;
+    }
+    if (!call->args.empty()) {
+      return true;
+    }
+    if (call->attrs.has_value()) {
+      if (const auto *dict = call->attrs.value().as<DictAttrsObj>()) {
+        for (const auto &[key, value] : dict->dict) {
+          (void)value;
+          if (key != tvm::tirx::attr::kVolatile.name &&
+              key != tl::attr::kLocalVarInit) {
+            return true;
+          }
+        }
+      }
+    }
+    return false;
   }
 
-  // Allocate entry of node.
-  // Event entry in liveness analysis
+  static bool HasCompatibleAlignment(const StorageEntry *entry,
+                                     const CallObj *call) {
+    TensorType first =
+        entry->allocs[0]->value.as<CallObj>()->ty_args[0].as_or_throw<TensorType>();
+    TensorType type = call->ty_args[0].as_or_throw<TensorType>();
+    return first->data_alignment == type->data_alignment;
+  }
+
+  static bool CanPackAllocation(const StorageEntry *entry) {
+    if (entry->requires_exact_allocation || entry->const_nbits == 0 ||
+        entry->const_nbits >
+            static_cast<uint64_t>(std::numeric_limits<int64_t>::max())) {
+      return false;
+    }
+    for (const BindObj *allocation : entry->allocs) {
+      const auto *call = allocation->value.as<CallObj>();
+      TensorType type = call->ty_args[0].as_or_throw<TensorType>();
+      if (type->shape.size() != 1U || type->dtype.IsScalableVector() ||
+          type->layout.has_value()) {
+        return false;
+      }
+    }
+    return true;
+  }
+
+  static ffi::Optional<uint64_t> PackingAlignment(
+      const std::vector<StorageEntry *> &entries, const MemoryScope &scope) {
+    uint64_t alignment = 32;
+    auto include_alignment = [&](uint64_t value) {
+      uint64_t factor = value / std::gcd(alignment, value);
+      constexpr uint64_t limit =
+          static_cast<uint64_t>(std::numeric_limits<int>::max()) * 8;
+      if (factor > limit / alignment) {
+        return false;
+      }
+      alignment *= factor;
+      return true;
+    };
+    for (const StorageEntry *entry : entries) {
+      if (entry->scope != scope) {
+        continue;
+      }
+      if (!CanPackAllocation(entry)) {
+        return std::nullopt;
+      }
+      for (const BindObj *allocation : entry->allocs) {
+        TensorType type = allocation->value.as<CallObj>()
+                              ->ty_args[0]
+                              .as_or_throw<TensorType>();
+        uint64_t element_bits =
+            static_cast<uint64_t>(type->dtype.bits()) * type->dtype.lanes();
+        if (!include_alignment(element_bits) ||
+            !include_alignment(
+                static_cast<uint64_t>(std::max(type->data_alignment, 1)) * 8)) {
+          return std::nullopt;
+        }
+      }
+    }
+    uint64_t total_bits = 0;
+    constexpr uint64_t limit = std::numeric_limits<int64_t>::max();
+    for (const StorageEntry *entry : entries) {
+      if (entry->scope != scope) {
+        continue;
+      }
+      uint64_t padding =
+          (alignment - entry->const_nbits % alignment) % alignment;
+      if (entry->const_nbits > limit - padding ||
+          total_bits > limit - entry->const_nbits - padding) {
+        return std::nullopt;
+      }
+      total_bits += entry->const_nbits + padding;
+    }
+    return alignment;
+  }
+
   struct EventEntry {
-    // variables we generate
-    std::vector<const VarNode *> gen;
-    // variables we kill
-    std::vector<const VarNode *> kill;
+    std::vector<const VarObj *> gen;
+    std::vector<const VarObj *> kill;
   };
 
   Stmt MakeAttach(const std::vector<StorageEntry *> &svec, Stmt body) {
-    for (auto it = svec.rbegin(); it != svec.rend(); it++) {
-      body = MergeNest((*it)->alloc_nest, body);
-    }
-    return body;
-  }
-  Map<String, Any> MakeAllocateAnnotations(const Var &buffer_var) const {
-    Map<String, Any> annotations;
-    if (local_var_init_map_.defined()) {
-      auto it = local_var_init_map_.find(buffer_var);
-      if (it != local_var_init_map_.end()) {
-        const PrimExpr &init = (*it).second;
-        annotations.Set(tl::attr::kLocalVarInit, init);
+    ffi::Array<Stmt> prefix;
+    for (const StorageEntry *e : svec) {
+      for (const Stmt &s : e->alloc_nest) {
+        prefix.push_back(s);
       }
+    }
+    if (prefix.empty()) {
+      return body;
+    }
+    if (const auto *body_seq = body.as<SeqStmtObj>()) {
+      for (const Stmt &s : body_seq->seq) {
+        prefix.push_back(s);
+      }
+    } else {
+      prefix.push_back(body);
+    }
+    return SeqStmt(prefix, body->loc);
+  }
+
+  ffi::Map<ffi::String, ffi::Any> MakeAllocateAnnotations(
+      const StorageEntry *entry, const Var &buffer_var) const {
+    ffi::Map<ffi::String, ffi::Any> annotations;
+    // Preserve kLocalVarInit / kVolatile from constituent allocs.
+    for (const BindObj *alloc : entry->allocs) {
+      if (const auto *call = alloc->value.as<CallObj>();
+          call && call->attrs.has_value()) {
+        if (const auto *dict = call->attrs.value().as<DictAttrsObj>()) {
+          if (auto init_val = dict->dict.Get(tl::attr::kLocalVarInit)) {
+            annotations.Set(tl::attr::kLocalVarInit, *init_val);
+          }
+          if (dict->dict.count(tvm::tirx::attr::kVolatile.name)) {
+            annotations.Set(tvm::tirx::attr::kVolatile.name, true);
+          }
+        }
+      }
+    }
+    if (entry->is_volatile) {
+      annotations.Set(tvm::tirx::attr::kVolatile.name, true);
+    }
+    if (auto it = local_var_init_map_.find(buffer_var);
+        it != local_var_init_map_.end()) {
+      annotations.Set(tl::attr::kLocalVarInit, (*it).second);
     }
     return annotations;
   }
-  // Remap the index
-  PrimExpr RemapIndex(DataType dtype, PrimExpr index, StorageEntry *e) {
-    if (e->bits_offset == 0)
+
+  PrimExpr RemapIndex(const PrimType &dtype, PrimExpr index, StorageEntry *e) {
+    if (e->bits_offset == 0) {
       return index;
-    uint64_t elem_bits = dtype.bits();
+    }
+    uint64_t elem_bits = static_cast<uint64_t>(dtype.bits());
     ICHECK_EQ(e->bits_offset % elem_bits, 0U);
-    return make_const(index.dtype(), e->bits_offset / elem_bits) + index;
+    return MakeConst(index.ty(),
+                     static_cast<int64_t>(e->bits_offset / elem_bits)) +
+           index;
   }
-  // Prepare the new allocations
+
   void PrepareNewAlloc() {
     for (size_t i = 0; i < alloc_vec_.size(); ++i) {
       StorageEntry *e = alloc_vec_[i].get();
       attach_map_[e->attach_scope_].push_back(e);
     }
-    // find allocation via attach map.
     for (auto &kv : attach_map_) {
-      // find the element with the most amount of bytes.
       std::vector<StorageEntry *> &vec = kv.second;
-      // try to find merge, for tagged memory
       for (size_t i = 0; i < vec.size(); ++i) {
         StorageEntry *e = vec[i];
-        if (IsSpecialTaggedMemory(e->scope)) {
-          ICHECK_NE(e->const_nbits, 0U)
-              << "Special tagged memory must be const size";
-          for (size_t j = 0; j < i; ++j) {
-            if (e->scope == vec[j]->scope) {
-              vec[j]->merged_children.push_back(e);
-              break;
-            }
+        if (GetMemoryAllocProperty(e->scope) !=
+            MemoryAllocProperty::kSingleAllocation) {
+          continue;
+        }
+        auto alignment = PackingAlignment(vec, e->scope);
+        if (!alignment) {
+          continue;
+        }
+        e->packing_alignment_bits = *alignment;
+        for (size_t j = 0; j < i; ++j) {
+          if (e->scope == vec[j]->scope) {
+            vec[j]->merged_children.push_back(e);
+            break;
           }
         }
       }
-      // Start allocation
       for (size_t i = 0; i < vec.size(); ++i) {
         StorageEntry *e = vec[i];
-        // already merged
-        if (e->bits_offset != 0)
-          continue;
-        if (!e->merged_children.empty()) {
-          NewAllocTagMerged(e);
+        if (e->requires_exact_allocation) {
+          ICHECK_EQ(e->allocs.size(), 1U);
+          ICHECK(e->merged_children.empty());
+          e->alloc_var = e->allocs[0]->var;
           continue;
         }
-        // Get the allocation size;
-        e->alloc_var = e->allocs[0]->buffer->data;
-        DataType alloc_type = e->allocs[0]->buffer->dtype;
-        for (const AllocBufferNode *op : e->allocs) {
-          if (op->buffer->dtype.lanes() > alloc_type.lanes()) {
-            alloc_type = op->buffer->dtype;
+        if (e->bits_offset != 0) {
+          continue;
+        }
+        if (!e->merged_children.empty()) {
+          NewAllocMerged(e);
+          continue;
+        }
+
+        const auto *first_call = e->allocs[0]->value.as<CallObj>();
+        TensorType first_tensor_ty =
+            first_call->ty_args[0].as_or_throw<TensorType>();
+        PrimType first_type = first_tensor_ty->dtype;
+        if (e->allocs.size() == 1U && first_type.IsScalableVector()) {
+          e->alloc_var = e->allocs[0]->var;
+          TensorVar buf = RemapTensor(
+              e->allocs[0]->var.as_or_throw<TensorVar>(), e->alloc_var);
+          auto annotations = MakeAllocateAnnotations(e, e->alloc_var);
+          e->alloc_nest.push_back(
+              Bind(buf, Call(buf.ty(), tirx::alloc_tensor_op(), {},
+                             DictAttrs(annotations), {buf.ty()})));
+          continue;
+        }
+
+        e->alloc_var = e->allocs[0]->var;
+        PrimType alloc_type = first_type;
+        for (const BindObj *op : e->allocs) {
+          const auto *call = op->value.as<CallObj>();
+          PrimType element_type =
+              call->ty_args[0].as_or_throw<TensorType>()->dtype;
+          if (element_type.lanes() > alloc_type.lanes()) {
+            alloc_type = element_type;
           }
         }
 
         bool all_allocs_identical = std::all_of(
             e->allocs.begin() + 1, e->allocs.end(),
-            [&](const AllocBufferNode *op) -> bool {
-              const AllocBufferNode *first = *e->allocs.begin();
-              if (op->buffer->dtype != first->buffer->dtype) {
+            [&](const BindObj *op) -> bool {
+              const auto *call = op->value.as<CallObj>();
+              TensorType tt = call->ty_args[0].as_or_throw<TensorType>();
+              if (tt->dtype != first_type) {
                 return false;
               }
-              if (op->buffer->shape.size() != first->buffer->shape.size()) {
+              if (tt->shape.size() != first_tensor_ty->shape.size()) {
                 return false;
               }
-              ExprDeepEqual expr_equal;
-              for (size_t i = 0; i < op->buffer->shape.size(); i++) {
-                if (!expr_equal(op->buffer->shape[i],
-                                first->buffer->shape[i])) {
+              prim::ExprDeepEqual expr_equal;
+              for (size_t idx = 0; idx < tt->shape.size(); ++idx) {
+                if (!expr_equal(tt->shape[idx], first_tensor_ty->shape[idx])) {
                   return false;
                 }
               }
@@ -761,73 +1130,73 @@ private:
             });
 
         if (all_allocs_identical) {
-          // Emit AllocBuffer for the hoisted allocation.
-          Buffer buf = RemapBuffer(e->allocs[0]->buffer, e->alloc_var);
-          Map<String, Any> annotations = MakeAllocateAnnotations(e->alloc_var);
-          e->alloc_nest.push_back(AllocBuffer(buf, annotations));
+          TensorVar buf = RemapTensor(
+              e->allocs[0]->var.as_or_throw<TensorVar>(), e->alloc_var);
+          auto annotations = MakeAllocateAnnotations(e, e->alloc_var);
+          e->alloc_nest.push_back(
+              Bind(buf, Call(buf.ty(), tirx::alloc_tensor_op(), {},
+                             DictAttrs(annotations), {buf.ty()})));
         } else {
-          // Build a merged allocation
-          PrimExpr combo_size;
-          for (const AllocBufferNode *op : e->allocs) {
-            ICHECK_EQ(op->buffer->shape.size(), 1)
-                << "Buffer var " << op->buffer->data->name_hint
+          ffi::Optional<PrimExpr> max_size;
+          for (const BindObj *op : e->allocs) {
+            const auto *call = op->value.as<CallObj>();
+            TensorType tt = call->ty_args[0].as_or_throw<TensorType>();
+            ICHECK_EQ(tt->shape.size(), 1U)
+                << "TensorVar " << op->var->name
                 << " was identified as a reusable allocation, but has "
-                << op->buffer->shape.size() << " physical dimensions.  "
-                << "Currently, only flat 1-d memory spaces should be "
-                   "identified as reusable "
-                   "allocations.";
-            PrimExpr sz = op->buffer->shape[0];
-            auto nbits = op->buffer->dtype.bits() * op->buffer->dtype.lanes();
-            if (const auto *imm = sz.as<IntImmNode>()) {
-              if (imm->value > std::numeric_limits<int>::max() / nbits) {
-                LOG(WARNING) << "The allocation requires : " << imm->value
-                             << " * " << nbits
-                             << " bits, which is greater than the maximum of"
-                                " int32. The size is cast to int64."
-                             << "\n";
-                sz = make_const(DataType::Int(64), imm->value);
+                << tt->shape.size() << " physical dimensions.";
+            PrimExpr sz = tt->shape[0];
+            int64_t nbits =
+                static_cast<int64_t>(tt->dtype.bits()) * tt->dtype.lanes();
+            if (auto imm = AsConstInt(sz); imm.has_value()) {
+              if (*imm > std::numeric_limits<int>::max() / nbits) {
+                LOG(WARNING) << "The allocation requires: " << *imm << " * "
+                             << nbits << " bits, casting size to int64.";
+                sz = IntImm::Int64(*imm);
               }
             }
-            // transform to bits
-            auto sz_nbits = sz * nbits;
-            if (combo_size.defined()) {
-              combo_size = max(combo_size, sz_nbits);
+            PrimExpr sz_nbits = sz * MakeConst(sz.ty(), nbits);
+            if (max_size.has_value()) {
+              max_size = tvm::max(max_size.value(), sz_nbits);
             } else {
-              combo_size = sz_nbits;
+              max_size = sz_nbits;
             }
           }
-          // transform to alloc bytes
-          auto type_bits = alloc_type.bits() * alloc_type.lanes();
-          bool divided =
-              analyzer_.CanProve(indexmod(combo_size, type_bits) == 0);
-          combo_size = indexdiv(combo_size, type_bits);
-          // round up for can not divided
+          PrimExpr combo_size = max_size.value();
+          int64_t type_bits =
+              static_cast<int64_t>(alloc_type.bits()) * alloc_type.lanes();
+          bool divided = analyzer_->CanProve(
+              tvm::indexmod(combo_size, MakeConst(combo_size.ty(), type_bits)) ==
+              MakeConst(combo_size.ty(), 0));
+          combo_size =
+              tvm::indexdiv(combo_size, MakeConst(combo_size.ty(), type_bits));
           if (!divided) {
-            combo_size = combo_size + make_const(DataType::Int(32), 1);
+            combo_size = combo_size + MakeConst(combo_size.ty(), 1);
           }
-          combo_size = analyzer_.Simplify(combo_size);
-          Map<String, Any> annotations = MakeAllocateAnnotations(e->alloc_var);
-          Buffer buf(e->alloc_var, alloc_type, {combo_size}, {}, PrimExpr(),
-                     e->alloc_var->name_hint, 0, 0, kDefault);
-          e->alloc_nest.push_back(AllocBuffer(buf, std::move(annotations)));
+          combo_size = analyzer_->Simplify(combo_size);
+          TensorVar buf(e->alloc_var->name,
+                        TensorType({combo_size}, alloc_type, e->scope,
+                                   first_tensor_ty->data_alignment));
+          e->alloc_var = buf;
+          auto annotations = MakeAllocateAnnotations(e, e->allocs[0]->var);
+          e->alloc_nest.push_back(
+              Bind(buf, Call(buf.ty(), tirx::alloc_tensor_op(), {},
+                             DictAttrs(annotations), {buf.ty()})));
         }
       }
     }
   }
-  // New allocation for merged data
-  void NewAllocTagMerged(StorageEntry *e) {
-    ICHECK_NE(e->scope.tag.length(), 0U);
-    // allocate with element type.
+
+  void NewAllocMerged(StorageEntry *e) {
+    ICHECK(GetMemoryAllocProperty(e->scope) ==
+           MemoryAllocProperty::kSingleAllocation);
     ICHECK_NE(e->const_nbits, 0U);
     uint64_t total_bits = e->const_nbits;
-    // By default, align to 32 bits.
-    size_t align = 32;
-    // Always align to max_simd_bits
-    // so we can remap types by keeping this property
+    uint64_t align = e->packing_alignment_bits;
     if (total_bits % align != 0) {
       total_bits += align - (total_bits % align);
     }
-    e->alloc_var = e->allocs[0]->buffer->data;
+    e->alloc_var = e->allocs[0]->var;
     for (StorageEntry *child : e->merged_children) {
       ICHECK_NE(child->const_nbits, 0U);
       ICHECK_NE(total_bits, 0U);
@@ -838,35 +1207,60 @@ private:
         total_bits += align - (total_bits % align);
       }
     }
-    uint64_t type_bits = e->elem_type.bits() * e->elem_type.lanes();
-    PrimExpr alloc_size = make_const(e->allocs[0]->buffer->shape[0].dtype(),
-                                     (total_bits + type_bits - 1) / type_bits);
-    Map<String, Any> annotations = MakeAllocateAnnotations(e->alloc_var);
-    Buffer buf(e->alloc_var, e->elem_type, {alloc_size}, {}, PrimExpr(),
-               e->alloc_var->name_hint, 0, 0, kDefault);
-    e->alloc_nest.push_back(AllocBuffer(buf, std::move(annotations)));
+    uint64_t type_bits =
+        static_cast<uint64_t>(e->elem_type.bits()) * e->elem_type.lanes();
+    const auto *call = e->allocs[0]->value.as<CallObj>();
+    TensorType tt = call->ty_args[0].as_or_throw<TensorType>();
+    uint64_t alloc_elements = total_bits / type_bits;
+    PrimType shape_type = tt->shape[0].ty();
+    if (shape_type.bits() < 64 &&
+        alloc_elements >
+            static_cast<uint64_t>(std::numeric_limits<int32_t>::max())) {
+      shape_type = PrimType::Int(64);
+    }
+    PrimExpr alloc_size =
+        MakeConst(shape_type, static_cast<int64_t>(alloc_elements));
+    TensorVar buf(e->alloc_var->name,
+                  TensorType({alloc_size}, e->elem_type, e->scope,
+                             static_cast<int>(align / 8)));
+    e->alloc_var = buf;
+    for (StorageEntry *child : e->merged_children) {
+      child->alloc_var = e->alloc_var;
+    }
+    bool any_volatile = e->is_volatile;
+    for (StorageEntry *child : e->merged_children) {
+      if (child->is_volatile) {
+        any_volatile = true;
+      }
+    }
+    auto annotations = MakeAllocateAnnotations(e, e->allocs[0]->var);
+    if (any_volatile) {
+      annotations.Set(tvm::tirx::attr::kVolatile.name, true);
+    }
+    e->alloc_nest.push_back(Bind(buf, Call(buf.ty(), tirx::alloc_tensor_op(),
+                                           {}, DictAttrs(annotations),
+                                           {buf.ty()})));
   }
-  // Liveness analysis to find gen and kill point of each variable.
+
   void LivenessAnalysis(const std::vector<StmtEntry> &seq) {
-    // find kill point, do a reverse linear scan.
-    std::unordered_set<const VarNode *> touched;
+    std::unordered_set<const VarObj *> touched;
     for (size_t i = seq.size(); i != 0; --i) {
       const StmtEntry &s = seq[i - 1];
-      for (const VarNode *buffer : s.touched) {
+      for (const VarObj *buffer : s.touched) {
         if (!touched.count(buffer)) {
           touched.insert(buffer);
           event_map_[s.stmt].kill.push_back(buffer);
         }
       }
     }
-    // find gen point, do forward scan
     touched.clear();
     for (size_t i = 0; i < seq.size(); ++i) {
       int64_t offset = seq[i].scope_pair_offset;
-      if (offset < 0)
+      if (offset < 0) {
         continue;
+      }
       const StmtEntry &s = seq[i + offset];
-      for (const VarNode *buffer : s.touched) {
+      for (const VarObj *buffer : s.touched) {
         if (!touched.count(buffer)) {
           touched.insert(buffer);
           event_map_[s.stmt].gen.push_back(buffer);
@@ -874,93 +1268,93 @@ private:
       }
     }
   }
-  void PlanNewScope(const Object *op) {
-    if (thread_scope_ != nullptr) {
-      ICHECK(thread_scope_ == op);
-      // erase all memory attached to this scope.
-      for (auto it = const_free_map_.begin(); it != const_free_map_.end();) {
-        if (it->second->attach_scope_ == op) {
-          it = const_free_map_.erase(it);
-        } else {
-          ++it;
-        }
+
+  void ClearFreeListsForScope(const ffi::Object *op) {
+    for (auto it = const_free_map_.begin(); it != const_free_map_.end();) {
+      if (it->second->attach_scope_ == op) {
+        it = const_free_map_.erase(it);
+      } else {
+        ++it;
       }
-      for (auto it = sym_free_list_.begin(); it != sym_free_list_.end();) {
-        if ((*it)->attach_scope_ == op) {
-          it = sym_free_list_.erase(it);
-        } else {
-          ++it;
-        }
+    }
+    for (auto it = sym_free_list_.begin(); it != sym_free_list_.end();) {
+      if ((*it)->attach_scope_ == op) {
+        it = sym_free_list_.erase(it);
+      } else {
+        ++it;
       }
-      thread_scope_ = nullptr;
+    }
+  }
+
+  void PlanNewScope(const ffi::Object *op) {
+    if (thread_scope_ == op) {
+      ClearFreeListsForScope(op);
+      ICHECK(!thread_scope_stack_.empty());
+      thread_scope_ = thread_scope_stack_.back();
+      thread_scope_stack_.pop_back();
     } else {
+      thread_scope_stack_.push_back(thread_scope_);
       thread_scope_ = op;
     }
   }
 
-  /*! \brief Return the effective attach scope for the given storage scope.
-   *
-   * lexical_alloc_scope is intended to bound register/local-like allocations.
-   * Shared/global allocations should continue to follow thread_scope_ so we do
-   * not accidentally re-scope shared buffers nested inside a lexical block.
-   */
-  const Object *effective_scope(const StorageScope &storage_scope) const {
-    if (lexical_scope_ != nullptr &&
-        storage_scope.rank != StorageRank::kGlobal &&
-        storage_scope.rank != StorageRank::kShared) {
+  // lexical_alloc_scope bounds register/local-like allocations.
+  // Shared/global allocations continue to follow thread_scope_.
+  const ffi::Object *effective_scope(const MemoryScope &storage_scope) const {
+    if (lexical_scope_ != nullptr && !IsGlobalOrSharedScope(storage_scope)) {
       return lexical_scope_;
     }
     return thread_scope_;
   }
 
-  // Memory plan algorithm
-  void
-  PlanMemory(const std::vector<StmtEntry> &seq,
-             const std::unordered_map<const VarNode *, AllocEntry> &alloc_info,
-             bool enable_reuse, bool reuse_require_exact_matched_dtype) {
-    std::unordered_set<const VarNode *> inplace_flag;
+  void PlanMemory(
+      const std::vector<StmtEntry> &seq,
+      const std::unordered_map<const VarObj *, AllocEntry> &alloc_info,
+      bool enable_reuse, bool reuse_require_exact_matched_dtype) {
+    std::unordered_set<const VarObj *> inplace_flag;
 
     for (size_t i = 0; i < seq.size(); ++i) {
       const StmtEntry &s = seq[i];
       auto it = event_map_.find(seq[i].stmt);
 
-      // scope_pair_offset >= 0 means it is either
-      // - leaf stmt(offset = 0)
-      // - beginning of scope(offset < 0)
-      // In both cases, we need to handle the gen event correctly
       if (it != event_map_.end() && seq[i].scope_pair_offset >= 0) {
-        // Inplace operation detection
-        // specially handle this
-        bool detect_inplace = detect_inplace_ && (it->second.gen.size() <= 2);
+        bool detect_inplace = detect_inplace_ && (it->second.gen.size() <= 2U);
 
-        for (const VarNode *var : it->second.gen) {
+        for (const VarObj *var : it->second.gen) {
           ICHECK(alloc_info.count(var));
           const AllocEntry &entry = alloc_info.at(var);
-          const AllocBufferNode *alloc = entry.alloc;
-          auto storage_scope =
-              StorageScope::Create(GetPtrStorageScope(GetRef<Var>(var)));
+          const BindObj *alloc = entry.alloc;
+          const auto *call = alloc->value.as<CallObj>();
+          TensorType tensor_ty = call->ty_args[0].as_or_throw<TensorType>();
+          MemoryScope storage_scope = tensor_ty->scope;
           StorageEntry *dst_entry = nullptr;
-          // inplace detection
-          if (detect_inplace) {
-            // only one inplace var for s.stmt
+
+          if (detect_inplace && !RequiresExactAllocation(call) &&
+              GetMemoryAllocProperty(storage_scope) !=
+                  MemoryAllocProperty::kSeparateAllocations &&
+              (GetMemoryAllocProperty(storage_scope) !=
+                   MemoryAllocProperty::kSingleAllocation ||
+               tensor_ty->ConstantAllocationSize().value_or(0) > 0)) {
+            PrimType element_type = tensor_ty->dtype;
             bool inplace_found = false;
-            for (const VarNode *src : it->second.kill) {
+            for (const VarObj *src : it->second.kill) {
               if (!inplace_flag.count(src) && alloc_map_.count(src)) {
-                InplaceOpVerifier visitor;
+                auto visitor = ffi::make_object<InplaceOpVerifier>();
                 StorageEntry *src_entry = alloc_map_.at(src);
-                if (src_entry->scope == storage_scope &&
+                if (!src_entry->requires_exact_allocation &&
+                    HasCompatibleAlignment(src_entry, call) &&
+                    src_entry->scope == storage_scope &&
                     src_entry->attach_scope_ ==
                         effective_scope(storage_scope) &&
-                    src_entry->elem_type == alloc->buffer->dtype.element_of() &&
-                    visitor.Check(s.stmt, var, src)) {
-                  int64_t const_size = GetRef<AllocBuffer>(alloc)
-                                           .ConstantAllocationSize()
-                                           .value_or(0);
-                  uint64_t const_nbits = static_cast<uint64_t>(const_size) *
-                                         alloc->buffer->dtype.bits() *
-                                         alloc->buffer->dtype.lanes();
+                    !element_type.IsScalableVector() &&
+                    src_entry->elem_type == element_type.WithLanes(1) &&
+                    visitor->Check(s.stmt, var, src)) {
+                  int64_t const_size =
+                      tensor_ty->ConstantAllocationSize().value_or(0);
+                  uint64_t const_nbits =
+                      static_cast<uint64_t>(const_size) * element_type.bits() *
+                      element_type.lanes();
                   if (src_entry->const_nbits == const_nbits && !inplace_found) {
-                    // successfully inplace
                     dst_entry = src_entry;
                     inplace_flag.insert(src);
                     inplace_found = true;
@@ -969,68 +1363,51 @@ private:
               }
             }
           }
+
           if (dst_entry == nullptr) {
-            dst_entry =
-                FindAlloc(alloc, effective_scope(storage_scope), storage_scope,
-                          entry.num_physical_dimensions, enable_reuse,
-                          reuse_require_exact_matched_dtype);
+            dst_entry = FindAlloc(alloc, effective_scope(storage_scope),
+                                  storage_scope, entry.num_physical_dimensions,
+                                  enable_reuse,
+                                  reuse_require_exact_matched_dtype);
           }
           dst_entry->allocs.emplace_back(alloc);
+          if (call->attrs.has_value()) {
+            if (const auto *dict = call->attrs.value().as<DictAttrsObj>();
+                dict && dict->dict.count(tvm::tirx::attr::kVolatile.name)) {
+              dst_entry->is_volatile = true;
+            }
+          }
           alloc_map_[var] = dst_entry;
         }
       }
-      // enter/exit new scope
-      if (s.stmt->IsInstance<AttrStmtNode>()) {
-        const auto *op = reinterpret_cast<const AttrStmtNode *>(s.stmt);
-        if (op->attr_key == tirx::attr::thread_extent ||
-            op->attr_key == s_tir::attr::virtual_thread ||
-            tirx::attr::IsPragmaKey(op->attr_key)) {
-          PlanNewScope(op);
-        } else if (op->attr_key == tl::attr::kLexicalAllocScope) {
+
+      // Enter/exit scopes.
+      if (s.stmt->IsInstance<RegionStmtObj>()) {
+        const auto *region = static_cast<const RegionStmtObj *>(s.stmt);
+        if (region->op.same_as(tirx::launch_thread_op())) {
+          PlanNewScope(region);
+        } else if (region->op.same_as(tl::region_op::lexical_alloc_scope())) {
           if (s.scope_pair_offset > 0) {
-            // Entering: redirect allocation attachment to this scope.
-            // thread_scope_ is NOT touched so PlanNewScope keeps working.
             lexical_scope_stack_.push_back(lexical_scope_);
-            lexical_scope_ = op;
+            lexical_scope_ = region;
           } else {
-            // Exiting: clear free lists for this scope and restore.
-            for (auto it = const_free_map_.begin();
-                 it != const_free_map_.end();) {
-              if (it->second->attach_scope_ == op) {
-                it = const_free_map_.erase(it);
-              } else {
-                ++it;
-              }
-            }
-            for (auto it = sym_free_list_.begin();
-                 it != sym_free_list_.end();) {
-              if ((*it)->attach_scope_ == op) {
-                it = sym_free_list_.erase(it);
-              } else {
-                ++it;
-              }
-            }
+            ClearFreeListsForScope(region);
+            ICHECK(!lexical_scope_stack_.empty());
             lexical_scope_ = lexical_scope_stack_.back();
             lexical_scope_stack_.pop_back();
           }
-        } else {
-          ICHECK(op->attr_key == tirx::attr::extern_scope);
         }
-      } else if (s.stmt->IsInstance<ForNode>()) {
-        const auto *op = reinterpret_cast<const ForNode *>(s.stmt);
-        if (op->kind == ForKind::kParallel) {
-          if (thread_scope_ == nullptr || thread_scope_ == op) {
-            PlanNewScope(op);
+      } else if (s.stmt->IsInstance<ForObj>()) {
+        const auto *loop = static_cast<const ForObj *>(s.stmt);
+        if (loop->kind == ForKind::kParallel) {
+          if (thread_scope_ == nullptr || thread_scope_ == loop) {
+            PlanNewScope(loop);
           }
         }
       }
-      // scope_pair_offset <= 0 means it is either
-      // - leaf stmt(offset = 0)
-      // - end of scope(offset < 0)
-      // In both cases, we need to handle the kill event correctly
+
       if (it != event_map_.end() && seq[i].scope_pair_offset <= 0) {
-        for (const VarNode *var : it->second.kill) {
-          // skip space which are already replaced by inplace
+        for (const VarObj *var : it->second.kill) {
           if (!inplace_flag.count(var)) {
             this->Free(var);
           }
@@ -1038,93 +1415,83 @@ private:
       }
     }
   }
-  // Allocate new storage entry.
-  StorageEntry *NewAlloc(const AllocBufferNode *op, const Object *attach_scope,
-                         const StorageScope &scope, size_t const_nbits) {
+
+  StorageEntry *NewAlloc(const BindObj *op, const ffi::Object *attach_scope,
+                         const MemoryScope &scope, uint64_t const_nbits) {
     ICHECK(op != nullptr);
-    // Reuse not successful, allocate a new buffer.
+    const auto *call = op->value.as<CallObj>();
+    TensorType tensor_ty = call->ty_args[0].as_or_throw<TensorType>();
+    PrimType element_type = tensor_ty->dtype;
     auto entry = std::make_unique<StorageEntry>();
     entry->attach_scope_ = attach_scope;
     entry->scope = scope;
-    entry->elem_type = op->buffer->dtype.element_of();
+    entry->ndim = tensor_ty->shape.size();
+    entry->elem_type = element_type.WithLanes(1);
     entry->const_nbits = const_nbits;
+    entry->requires_exact_allocation = RequiresExactAllocation(call);
     StorageEntry *e = entry.get();
     alloc_vec_.emplace_back(std::move(entry));
     return e;
   }
 
-  StorageEntry *FindAlloc(const AllocBufferNode *op, const Object *attach_scope,
-                          const StorageScope &scope,
+  StorageEntry *FindAlloc(const BindObj *op, const ffi::Object *attach_scope,
+                          const MemoryScope &scope,
                           size_t num_physical_dimensions, bool enable_reuse,
                           bool reuse_require_exact_matched_dtype) {
     ICHECK(op != nullptr);
-    // skip plan for local variable,
-    // compiler can do a better job with register allocation.
+    const auto *call = op->value.as<CallObj>();
+    TensorType tensor_ty = call->ty_args[0].as_or_throw<TensorType>();
+    PrimType element_type = tensor_ty->dtype;
     const uint64_t match_range = 16;
+    bool is_scalable_vector = element_type.IsScalableVector();
     uint64_t op_elem_bits =
-        op->buffer->dtype.bits() * op->buffer->dtype.lanes();
-    int64_t const_size =
-        GetRef<AllocBuffer>(op).ConstantAllocationSize().value_or(0);
-    uint64_t const_nbits = static_cast<uint64_t>(const_size * op_elem_bits);
+        is_scalable_vector
+            ? 0
+            : static_cast<uint64_t>(element_type.bits()) * element_type.lanes();
+    int64_t const_size = tensor_ty->ConstantAllocationSize().value_or(0);
+    uint64_t const_nbits =
+        is_scalable_vector ? 0 : static_cast<uint64_t>(const_size) * op_elem_bits;
 
-    // If the size of the array isn't known at compile-time, it must
-    // have its own allocation with size determined at runtime.
     bool is_known_size = (const_nbits != 0);
+    bool is_flat_memory_space = (num_physical_dimensions == 1U);
 
-    // Currently, only flat memory spaces can be reused.  Packing
-    // into N-d space (e.g. 2-d texture memory on GPUs) will require
-    // more in-depth algorithms.
-    bool is_flat_memory_space = (num_physical_dimensions == 1);
-
-    // disable reuse of small arrays, they will be lowered to registers in LLVM
-    // This rules only apply if we are using non special memory
+    MemoryAllocProperty prop = GetMemoryAllocProperty(scope);
     bool is_small_array =
-        (scope.tag.empty()) &&
-        (scope.rank >= StorageRank::kWarp || op->buffer->dtype.is_handle() ||
-         (is_known_size && const_nbits <= 32));
+        prop == MemoryAllocProperty::kNormal &&
+        (IsWarpOrLocalScope(scope) || (is_known_size && const_nbits <= 32));
 
-    if (!enable_reuse || is_small_array || !is_flat_memory_space) {
+    if (RequiresExactAllocation(call) ||
+        prop == MemoryAllocProperty::kSeparateAllocations ||
+        is_scalable_vector || !enable_reuse || is_small_array ||
+        !is_flat_memory_space ||
+        (prop == MemoryAllocProperty::kSingleAllocation && !is_known_size)) {
       return NewAlloc(op, attach_scope, scope, const_nbits);
     }
 
     if (is_known_size) {
-      // constant allocation.
       auto begin = const_free_map_.lower_bound(const_nbits / match_range);
       auto mid = const_free_map_.lower_bound(const_nbits);
       auto end = const_free_map_.upper_bound(const_nbits * match_range);
-      // start looking at the buffer that is bigger than the required size first
       for (auto it = mid; it != end; ++it) {
         StorageEntry *e = it->second;
-        if (e->attach_scope_ != attach_scope)
-          continue;
-        if (e->scope != scope)
-          continue;
-        // when not divided, no reuse, eg, float4 vs float3
-        if (e->bits_offset % op_elem_bits != 0)
-          continue;
-        // must check element type to avoid type mismatch in codegen
-        if (e->elem_type != op->buffer->dtype.element_of())
-          continue;
-        if (reuse_require_exact_matched_dtype &&
-            e->elem_type != op->buffer->dtype) {
+        if (e->attach_scope_ != attach_scope) continue;
+        if (e->scope != scope || !HasCompatibleAlignment(e, call)) continue;
+        if (e->bits_offset % op_elem_bits != 0) continue;
+        if (e->elem_type != element_type.WithLanes(1)) continue;
+        if (reuse_require_exact_matched_dtype && e->elem_type != element_type) {
           continue;
         }
         e->const_nbits = std::max(const_nbits, e->const_nbits);
         const_free_map_.erase(it);
         return e;
       }
-      // then start looking at smaller buffers.
       for (auto it = mid; it != begin;) {
         --it;
         StorageEntry *e = it->second;
-        if (e->attach_scope_ != attach_scope)
-          continue;
-        if (e->scope != scope)
-          continue;
-        if (e->elem_type != op->buffer->dtype.element_of())
-          continue;
-        if (reuse_require_exact_matched_dtype &&
-            e->elem_type != op->buffer->dtype) {
+        if (e->attach_scope_ != attach_scope) continue;
+        if (e->scope != scope || !HasCompatibleAlignment(e, call)) continue;
+        if (e->elem_type != element_type.WithLanes(1)) continue;
+        if (reuse_require_exact_matched_dtype && e->elem_type != element_type) {
           continue;
         }
         e->const_nbits = std::max(const_nbits, e->const_nbits);
@@ -1132,393 +1499,328 @@ private:
         return e;
       }
     } else {
-      // Simple strategy: round roubin.
       for (auto it = sym_free_list_.begin(); it != sym_free_list_.end(); ++it) {
         StorageEntry *e = *it;
-        if (e->attach_scope_ != attach_scope)
-          continue;
-        if (e->scope != scope)
-          continue;
-        if (e->elem_type != op->buffer->dtype.element_of())
-          continue;
+        if (e->attach_scope_ != attach_scope) continue;
+        if (e->scope != scope || !HasCompatibleAlignment(e, call)) continue;
+        if (e->elem_type != element_type.WithLanes(1)) continue;
         sym_free_list_.erase(it);
         return e;
       }
     }
     return NewAlloc(op, attach_scope, scope, const_nbits);
   }
-  // simulated free.
-  void Free(const VarNode *var) {
+
+  void Free(const VarObj *var) {
     auto it = alloc_map_.find(var);
     ICHECK(it != alloc_map_.end());
     StorageEntry *e = it->second;
     ICHECK_NE(e->allocs.size(), 0U);
-
-    // disable reuse of small arrays, they will be lowered to registers in LLVM
-    // This rules only apply if we are using non special memory
-    if (e->scope.tag.empty()) {
-      // Disable sharing of local memory.
-      if (e->scope.rank >= StorageRank::kWarp ||
-          e->allocs[0]->buffer->dtype.is_handle())
-        return;
-      // disable reuse of small arrays
-      if (e->const_nbits > 0 && e->const_nbits <= 32)
-        return;
+    if (e->requires_exact_allocation) {
+      return;
     }
-    // normal free.
+    MemoryAllocProperty prop = GetMemoryAllocProperty(e->scope);
+    if (prop == MemoryAllocProperty::kSeparateAllocations) {
+      return;
+    }
+    const auto *call = e->allocs[0]->value.as<CallObj>();
+    PrimType element_type =
+        call->ty_args[0].as_or_throw<TensorType>()->dtype;
+    if (element_type.IsScalableVector()) {
+      return;
+    }
+    if (prop == MemoryAllocProperty::kNormal &&
+        (IsWarpOrLocalScope(e->scope) ||
+         (e->const_nbits > 0 && e->const_nbits <= 32))) {
+      return;
+    }
+    if (prop == MemoryAllocProperty::kSingleAllocation && e->const_nbits == 0) {
+      return;
+    }
     if (e->const_nbits != 0) {
       const_free_map_.insert({e->const_nbits, e});
     } else {
       sym_free_list_.push_back(e);
     }
   }
-  // thread scope.
-  const Object *thread_scope_{nullptr};
-  // Current lexical scope (set by lexical_alloc_scope, independent of
-  // thread_scope_ so that PlanNewScope's toggle protocol is preserved).
-  const Object *lexical_scope_{nullptr};
-  // Stack for nested lexical scopes.
-  std::vector<const Object *> lexical_scope_stack_;
-  // whether enable inplace detection.
+
+  const ffi::Object *thread_scope_{nullptr};
+  std::vector<const ffi::Object *> thread_scope_stack_;
+  const ffi::Object *lexical_scope_{nullptr};
+  std::vector<const ffi::Object *> lexical_scope_stack_;
   bool detect_inplace_{false};
-  // Locations of free ops.
-  std::unordered_map<const Object *, EventEntry> event_map_;
-  // constant size free map.
+  std::unordered_map<const ffi::Object *, EventEntry> event_map_;
   std::multimap<uint64_t, StorageEntry *> const_free_map_;
-  // symbolic free list, for non constant items.
   std::list<StorageEntry *> sym_free_list_;
-  // The allocation attach map
-  std::unordered_map<const Object *, std::vector<StorageEntry *>> attach_map_;
-  // The allocation assign map
-  std::unordered_map<const VarNode *, StorageEntry *> alloc_map_;
-  // The allocations
+  std::unordered_map<const ffi::Object *, std::vector<StorageEntry *>>
+      attach_map_;
+  std::unordered_map<const VarObj *, StorageEntry *> alloc_map_;
   std::vector<std::unique_ptr<StorageEntry>> alloc_vec_;
-  // The buffer objects being remapped
-  std::unordered_map<const BufferNode *, Buffer> buffer_remap_;
-  // Any buffers that is accessed at some point.  DeclBuffer instances
-  // that do not appear in this list may be removed.
-  std::unordered_set<const BufferNode *> all_buffers_accessed_;
-  // Initial values for local variable buffers.
-  Map<Var, PrimExpr> local_var_init_map_;
-  // analyzer
-  arith::Analyzer analyzer_;
+  std::unordered_map<const VarObj *, TensorVar> remapped_backing_;
+  ffi::Map<Var, Var> tensor_aliases_;
+  ffi::Map<Var, PrimExpr> local_var_init_map_;
+  sym::Analyzer analyzer_;
 };
 
-/* Helper struct containing information on how a buffer is declared and used
- *
- */
 struct BufferVarInfo {
   enum DeclarationLocation : uint8_t {
-    kPrimFuncParam = (1 << 0),
-    kPrimFuncBufferMap = (1 << 1),
-    kAllocateNode = (1 << 2),
-    kPointerBinding = (1 << 3),
+    kFunctionTensorParam = (1 << 0),
+    kFunctionPointerParam = (1 << 1),
+    kAllocTensorCall = (1 << 2),
+    kLetNode = (1 << 3),
+    kDeclTensorCall = (1 << 4),
   };
 
-  // The tirx::Var that represents this buffer.
   Var var;
-
-  // The data type of an element of the buffer.
-  DataType element_dtype;
-
-  /* The extent of the buffer.
-   *
-   * If multidimensional, the extent of the last dimension of the buffer.  If
-   * the size is unknown (e.g. pointer arguments to PrimFunc with no
-   * corresponding entry in buffer_map), then extent is zero.
-   */
+  PrimType element_dtype;
   PrimExpr extent;
-
-  // Where the buffer was declared
   DeclarationLocation declaration_location;
-
-  // When accessed, which element type is it accessed as.  This may
-  // differ both in base type (e.g. int32* cast to float32* after
-  // packing in StorageRewrite) or in number of lanes (e.g. float16*
-  // cast to float16x4*).
-  std::unordered_set<DataType> access_dtype;
-  // Data types used for scalar reads when
-  // rewrite_scalar_read_to_vector_shuffle is enabled.
-  std::unordered_set<DataType> scalar_read_dtype;
-  // The modular coefficient of each scalar read's index. DataType keeps lanes
-  // in 16 bits, so a coefficient past 32767 would read as a scalable vector.
+  std::unordered_set<PrimType, PrimTypeHash, PrimTypeEqual> access_dtype;
+  std::unordered_set<PrimType, PrimTypeHash, PrimTypeEqual> scalar_read_dtype;
   std::unordered_set<int64_t> scalar_read_coeff;
 
-  DataType get_preferred_dtype() const {
-    std::unordered_set<DataType> base_access_dtype;
-    for (auto dtype : access_dtype) {
-      base_access_dtype.insert(dtype.element_of());
+  PrimType get_preferred_dtype() const {
+    std::unordered_set<PrimType, PrimTypeHash, PrimTypeEqual> base_access_dtype;
+    for (const PrimType &dtype : access_dtype) {
+      base_access_dtype.insert(dtype.WithLanes(1));
     }
-    for (auto dtype : scalar_read_dtype) {
-      base_access_dtype.insert(dtype.element_of());
+    for (const PrimType &dtype : scalar_read_dtype) {
+      base_access_dtype.insert(dtype.WithLanes(1));
     }
-    // If the array is accessed as multiple base types within a
-    // function, no point in changing the declared type.  CodeGenC can
-    // handle this with a type-cast prior to indexing.  Vulkan will
-    // raise an error at code-gen time, if a later pass doesn't split
-    // it out.
-    if (base_access_dtype.size() != 1) {
+    if (base_access_dtype.size() != 1U) {
       return element_dtype;
     }
 
-    DataType preferred_base_type = *base_access_dtype.begin();
-
-    // If there is only one vectorizable size used to access the
-    // buffer, and if that access size is compatible with the array
-    // size, then the buffer is vectorizable.  In the future, this
-    // could be improved to allow vectorized buffer access of size
-    // GCD(*lanes_used), if necessary.
-    // When there are scalar reads and no writes, access_dtype can be empty and
-    // we should avoid rewriting.
+    PrimType preferred_base_type = *base_access_dtype.begin();
     int preferred_lanes = element_dtype.lanes();
-    if (element_dtype.lanes() == 1 && (access_dtype.size() == 1)) {
+    if (element_dtype.lanes() == 1 && access_dtype.size() == 1U) {
       int lanes = access_dtype.begin()->lanes();
-      // Check the scalar read dtypes are compatible with the vectorized access
-      // dtype.
       for (int64_t coeff : scalar_read_coeff) {
         if (coeff % lanes != 0) {
           return element_dtype;
         }
       }
-      arith::Analyzer analyzer_;
-      arith::ModularSet me = analyzer_.modular_set(extent);
+      sym::Analyzer analyzer;
+      sym::ModularSet me = analyzer->modular_set(extent);
       if ((me->coeff % lanes == 0) && (me->base % lanes == 0)) {
         preferred_lanes = lanes;
       }
     }
-
-    return preferred_base_type.with_lanes(preferred_lanes);
+    return preferred_base_type.WithLanes(preferred_lanes);
   }
 };
 
-/* Checks whether buffers are accessed as scalar or vector parameters in a
- * function.
- *
- */
 class VectorTypeAccessChecker : public StmtExprVisitor {
-public:
-  /* Constructor
-   *
-   * @param params The parameters passed to a PrimFunc
-   *
-   * @param buffer_map The buffer_map associated with a PrimFunc
-   *
-   * @param allow_untyped_handles If a buffer or pointer variable is
-   * missing a type annotation, assume that it has the same underlying
-   * type as it is later accessed, with scalar element types.
-   */
-  VectorTypeAccessChecker(const Array<tirx::Var> &params,
-                          const Map<Var, Buffer> &buffer_map,
+ public:
+  using StmtExprVisitor::Visit_;
+
+  VectorTypeAccessChecker(const ffi::Array<Var> &params,
                           bool allow_untyped_pointers = false,
                           bool detect_scalar_read_patterns = true)
       : allow_untyped_pointers_(allow_untyped_pointers),
         detect_scalar_read_patterns_(detect_scalar_read_patterns) {
-    // If a parameter is in the buffer map, we want to track the
-    // version in the map.
-    for (auto it : buffer_map) {
-      Buffer &buffer = it.second;
-      Var buffer_var = buffer->data;
-      DataType dtype = buffer->dtype;
-      PrimExpr extent =
-          !buffer->shape.empty() ? buffer->shape[buffer->shape.size() - 1] : 0;
-      OnArrayDeclaration(buffer_var, dtype, extent,
-                         BufferVarInfo::kPrimFuncParam);
-    }
-
-    // If a pointer parameter isn't in the buffer map, then we want to
-    // track the parameter itself.
-    for (Var buffer_var : params) {
-      auto pointer_type = GetPointerType(buffer_var->type_annotation);
-      if (pointer_type.has_value() && (buffer_map.count(buffer_var) == 0)) {
-        DataType dtype = pointer_type.value();
-        PrimExpr extent = 0;
-        OnArrayDeclaration(buffer_var, dtype, extent,
-                           BufferVarInfo::kPrimFuncBufferMap);
+    for (const Var &buffer_var : params) {
+      if (auto tensor = buffer_var.as<TensorVar>()) {
+        tensor_aliases_.Set(buffer_var, buffer_var);
+        PrimExpr extent = !tensor.value().shape().empty()
+                              ? tensor.value().shape().back()
+                              : MakeConst(PrimType::Int(32), 0);
+        OnArrayDeclaration(buffer_var, tensor.value().dtype(), extent,
+                           BufferVarInfo::kFunctionTensorParam);
+        continue;
+      }
+      const auto *pointer_type = buffer_var->ty.as<PtrTypeObj>();
+      if (!pointer_type) {
+        continue;
+      }
+      const auto *element_type = pointer_type->element_type.as<PrimTypeObj>();
+      if (!element_type) {
+        continue;
+      }
+      PrimType dtype = ffi::GetRef<PrimType>(element_type);
+      if (!dtype.IsVoid()) {
+        OnArrayDeclaration(buffer_var, dtype, MakeConst(PrimType::Int(32), 0),
+                           BufferVarInfo::kFunctionPointerParam);
+      } else if (allow_untyped_pointers_) {
+        OnArrayDeclaration(buffer_var, PrimType::Void(),
+                           MakeConst(PrimType::Int(32), 0),
+                           BufferVarInfo::kFunctionPointerParam);
       }
     }
   }
 
-  void VisitExpr_(const BufferLoadNode *op) final {
-    OnArrayAccess(op->dtype, op->buffer->data.get(), op->indices,
-                  /*is_buffer_load=*/true);
-    StmtExprVisitor::VisitExpr_(op);
+  ffi::Optional<VisitInterrupt> Visit_(const TensorLoadObj *op) final {
+    OnArrayAccess(op->ty.as_or_throw<PrimType>(),
+                  op->source.as_or_throw<TensorVar>().get(), op->indices,
+                  /*is_tensor_load=*/true);
+    return StmtExprVisitor::Visit_(op);
   }
 
-  void VisitStmt_(const BufferStoreNode *op) final {
-    OnArrayAccess(op->value.dtype(), op->buffer->data.get(), op->indices,
-                  /*is_buffer_load=*/false);
-    StmtExprVisitor::VisitStmt_(op);
+  ffi::Optional<VisitInterrupt> Visit_(const TensorStoreObj *op) final {
+    OnArrayAccess(op->value.ty(), op->dest.as_or_throw<TensorVar>().get(),
+                  op->indices, /*is_tensor_load=*/false);
+    return StmtExprVisitor::Visit_(op);
   }
 
-  void VisitExpr_(const CallNode *op) final {
-    if (op->op.same_as(builtin::tvm_access_ptr())) {
-      DataType dtype = op->args[0].dtype();
-      const VarNode *buffer = op->args[1].as<VarNode>();
-      PrimExpr index = op->args[2];
-      OnArrayAccess(dtype, buffer, {index}, false);
-    } else if (op->op.same_as(builtin::address_of())) {
-      if (auto load = op->args[0].as<BufferLoadNode>()) {
-        OnArrayAccess(load->dtype, load->buffer->data.get(), load->indices,
-                      /*is_buffer_load=*/false);
+  ffi::Optional<VisitInterrupt> Visit_(const CallObj *op) final {
+    if (op->op.same_as(tirx::masked_load_op()) ||
+        op->op.same_as(tirx::masked_store_op())) {
+      bool is_load = op->op.same_as(tirx::masked_load_op());
+      TensorVar tensor = op->args[0].as_or_throw<TensorVar>();
+      PrimType dtype = is_load ? op->ty.as_or_throw<PrimType>()
+                               : op->args[1].as_or_throw<PrimExpr>().ty();
+      ffi::Array<PrimExpr> indices;
+      for (size_t i = is_load ? 1 : 2; i + 1 < op->args.size(); ++i) {
+        indices.push_back(op->args[i].as_or_throw<PrimExpr>());
+      }
+      OnArrayAccess(dtype, tensor.get(), indices, is_load);
+    } else if (op->op.same_as(tl::tvm_access_ptr())) {
+      ICHECK_GE(op->args.size(), 3U);
+      PrimType dtype = op->args[0].as_or_throw<PrimExpr>().ty();
+      if (auto data_var = GetBufferDataVar(op->args[1])) {
+        PrimExpr index = op->args[2].as_or_throw<PrimExpr>();
+        OnArrayAccess(dtype, data_var.value().get(), {index},
+                      /*is_tensor_load=*/false);
+      }
+    } else if (op->op.same_as(tirx::address_of_op())) {
+      if (const auto *load = op->args[0].as<TensorLoadObj>()) {
+        OnArrayAccess(load->ty.as_or_throw<PrimType>(),
+                      load->source.as_or_throw<TensorVar>().get(),
+                      load->indices, /*is_tensor_load=*/false);
+        return StmtExprVisitor::Visit_(load);
       }
     }
-    StmtExprVisitor::VisitExpr_(op);
+    return StmtExprVisitor::Visit_(op);
   }
 
-  void VisitStmt_(const AllocBufferNode *op) final {
-    if (IsStorageRewriteOpaqueAllocBuffer(op->buffer)) {
-      StmtExprVisitor::VisitStmt_(op);
+  ffi::Optional<VisitInterrupt> DispatchAllocTensor(const BindObj *op,
+                                                    const CallObj *call) {
+    TensorVar tv = op->var.as_or_throw<TensorVar>();
+    if (IsStorageRewriteOpaqueAllocBuffer(tv)) {
+      return StmtExprVisitor::Visit_(op);
+    }
+    TensorType tt = call->ty_args[0].as_or_throw<TensorType>();
+    tensor_aliases_.Set(op->var, op->var);
+    PrimExpr extent = !tt->shape.empty() ? tt->shape.back()
+                                         : MakeConst(PrimType::Int(32), 0);
+    OnArrayDeclaration(op->var, tt->dtype, extent,
+                       BufferVarInfo::kAllocTensorCall);
+    return StmtExprVisitor::Visit_(op);
+  }
+
+  ffi::Optional<VisitInterrupt> DispatchDeclTensor(const BindObj *op,
+                                                   const CallObj *tensor_call) {
+    TensorVar tv = op->var.as_or_throw<TensorVar>();
+    if (!tensor_call->args.empty()) {
+      RegisterTensorAlias(tv, tensor_call->args[0]);
+    }
+    TensorType tt = tensor_call->ty_args[0].as_or_throw<TensorType>();
+    PrimExpr extent = !tt->shape.empty() ? tt->shape.back()
+                                         : MakeConst(PrimType::Int(32), 0);
+    OnArrayDeclaration(op->var, tt->dtype, extent,
+                       BufferVarInfo::kDeclTensorCall);
+    return StmtExprVisitor::Visit_(op);
+  }
+
+  ffi::Optional<VisitInterrupt> Visit_(const prim::LetObj *op) final {
+    HandleLetNode(op->var);
+    return StmtExprVisitor::Visit_(op);
+  }
+
+  ffi::Optional<VisitInterrupt> Visit_(const BindObj *op) final {
+    if (const auto *call = op->value.as<CallObj>()) {
+      if (call->op.same_as(tirx::alloc_tensor_op())) {
+        return DispatchAllocTensor(op, call);
+      }
+      if (call->op.same_as(tirx::decl_tensor_op())) {
+        return DispatchDeclTensor(op, call);
+      }
+    }
+    HandleLetNode(op->var);
+    return StmtExprVisitor::Visit_(op);
+  }
+
+  void HandleLetNode(const Var &let_var) {
+    const auto *pointer_type = let_var->ty.as<PtrTypeObj>();
+    if (!pointer_type) {
       return;
     }
-    const Array<PrimExpr> &shape = op->buffer->shape;
-    PrimExpr extent = !shape.empty() ? shape[shape.size() - 1] : PrimExpr(0);
-    OnArrayDeclaration(op->buffer->data, op->buffer->dtype, extent,
-                       BufferVarInfo::kAllocateNode);
-
-    StmtExprVisitor::VisitStmt_(op);
-  }
-
-  void VisitStmt_(const DeclBufferNode *op) final {
-    if (info_map_.find(op->buffer->data.get()) == info_map_.end()) {
-      const Array<PrimExpr> &shape = op->buffer->shape;
-      PrimExpr extent = !shape.empty() ? shape[shape.size() - 1] : PrimExpr(0);
-      OnArrayDeclaration(op->buffer->data, op->buffer->dtype, extent,
-                         BufferVarInfo::kAllocateNode);
+    const auto *element_type = pointer_type->element_type.as<PrimTypeObj>();
+    if (!element_type) {
+      return;
     }
-    StmtExprVisitor::VisitStmt_(op);
-  }
-
-  void VisitExpr_(const LetNode *op) final {
-    HandlePointerBinding(op->var);
-    StmtExprVisitor::VisitExpr_(op);
-  }
-
-  void VisitStmt_(const BindNode *op) final {
-    HandlePointerBinding(op->var);
-    StmtExprVisitor::VisitStmt_(op);
-  }
-
-  void HandlePointerBinding(const Var &binding_var) {
-    if (binding_var->dtype.is_handle()) {
-      auto pointer_type = GetPointerType(binding_var->type_annotation);
-      if (pointer_type.has_value()) {
-        OnArrayDeclaration(binding_var, pointer_type.value(), 0,
-                           BufferVarInfo::kPointerBinding);
-      } else if (allow_untyped_pointers_) {
-        OnArrayDeclaration(binding_var, binding_var->dtype, 0,
-                           BufferVarInfo::kPointerBinding);
-      } else {
-        LOG(FATAL) << "Pointer binding variable " << binding_var->name_hint
-                   << " is missing a type annotation, "
-                   << "or type annotation is not a pointer to primitive";
-      }
+    PrimType dtype = ffi::GetRef<PrimType>(element_type);
+    if (!dtype.IsVoid()) {
+      OnArrayDeclaration(let_var, dtype, MakeConst(PrimType::Int(32), 0),
+                         BufferVarInfo::kLetNode);
+    } else if (allow_untyped_pointers_) {
+      OnArrayDeclaration(let_var, PrimType::Void(),
+                         MakeConst(PrimType::Int(32), 0),
+                         BufferVarInfo::kLetNode);
     }
   }
 
-  /* Update the type map for a buffer based on its declaration
-   *
-   * @param buffer The VarNode representing the buffer.
-   *
-   * @param element_dtype The dtype of a single element of the buffer.
-   * If unknown, when used with the allow_untyped_handles option,
-   * should be a handle dtype.
-   *
-   * @param extent The extent of the buffer.  Zero if size is unknown.
-   *
-   * @param declaration_location How the buffer was allocated, so that
-   * some locations can be rewritten without others.
-   */
-  void
-  OnArrayDeclaration(const Var &buffer, DataType element_dtype, PrimExpr extent,
-                     BufferVarInfo::DeclarationLocation declaration_location) {
+  void OnArrayDeclaration(
+      const Var &buffer, PrimType element_dtype, PrimExpr extent,
+      BufferVarInfo::DeclarationLocation declaration_location) {
+    if (element_dtype.MatchesCode(DLDataTypeCode::kDLBool)) {
+      element_dtype = PrimType::Int(8, element_dtype.lanes());
+    }
     auto it = info_map_.find(buffer.get());
     if (it != info_map_.end()) {
-      // The same buffer var may appear in more than one Allocate due to
-      // upstream transforms (e.g., storage planning/merging). Treat repeated
-      // declarations as benign and merge metadata instead of erroring.
       BufferVarInfo &existing = it->second;
-      // Prefer a concrete element dtype if the previous one was a handle.
-      if (existing.element_dtype.is_handle() && !element_dtype.is_handle()) {
-        existing.element_dtype =
-            element_dtype == DataType::Bool()
-                ? DataType::Int(8).with_lanes(element_dtype.lanes())
-                : element_dtype;
+      if (existing.element_dtype.IsVoid() && !element_dtype.IsVoid()) {
+        existing.element_dtype = element_dtype;
       }
-      // If extent was previously unknown (0) and a concrete extent is
-      // provided now, record it.
-      if (!existing.extent.defined() || is_zero(existing.extent)) {
-        existing.extent = extent;
+      if (IsConstInt(existing.extent, 0) && !IsConstInt(extent, 0)) {
+        existing.extent = std::move(extent);
       }
-      // Merge declaration locations (bitwise OR of flags).
       existing.declaration_location =
           static_cast<BufferVarInfo::DeclarationLocation>(
               existing.declaration_location | declaration_location);
       return;
     }
-
-    if (element_dtype == DataType::Bool()) {
-      element_dtype = DataType::Int(8).with_lanes(element_dtype.lanes());
-    }
-    info_map_[buffer.get()] = BufferVarInfo{
-        buffer, element_dtype, std::move(extent), declaration_location};
+    info_map_.insert_or_assign(
+        buffer.get(), BufferVarInfo{buffer, element_dtype, std::move(extent),
+                                    declaration_location, {}, {}, {}});
   }
 
-  /* Update the type map for a buffer based on its usage
-   *
-   * @param value_dtype The dtype of the value being stored to or
-   * loaded from the buffer.
-   *
-   * @param buffer The VarNode representing the buffer.
-   *
-   * @param indices The index at which the value is being stored/loaded.
-   *
-   * @param is_buffer_load Whether the access is BufferLoad
-   */
-  void OnArrayAccess(DataType value_dtype, const VarNode *buffer,
-                     const Array<PrimExpr> &indices, bool is_buffer_load) {
+  void OnArrayAccess(PrimType value_dtype, const VarObj *buffer,
+                     const ffi::Array<PrimExpr> &indices, bool is_tensor_load) {
+    if (buffer == nullptr) {
+      return;
+    }
+    Var buffer_var = ffi::GetRef<Var>(buffer);
+    const VarObj *root = tensor_aliases_.Get(buffer_var).value_or(buffer_var).get();
+    if (info_map_.count(root)) {
+      buffer = root;
+    }
     auto it = info_map_.find(buffer);
     if (it == info_map_.end()) {
       return;
     }
-
-    if (value_dtype.is_scalable_vector()) {
-      // Scalable types are not currently supported in storage_rewrite. Scalable
-      // buffer accesses are not currently checked and therefore are not
-      // rewritten.
+    if (value_dtype.IsScalableVector()) {
       return;
     }
 
     BufferVarInfo &var_info = it->second;
-
-    if (value_dtype.element_of() == DataType::Bool()) {
-      value_dtype = DataType::Int(8).with_lanes(value_dtype.lanes());
+    if (value_dtype.WithLanes(1).MatchesCode(DLDataTypeCode::kDLBool)) {
+      value_dtype = PrimType::Int(8, value_dtype.lanes());
     }
-
-    if (var_info.element_dtype.is_handle()) {
+    if (var_info.element_dtype.IsVoid()) {
       ICHECK(allow_untyped_pointers_)
-          << "Variable " << buffer->name_hint
+          << "Variable " << buffer->name
           << " was missing a type annotation in its declaration";
-      var_info.element_dtype = value_dtype.element_of();
+      var_info.element_dtype = value_dtype.WithLanes(1);
     }
 
-    int index_lanes = !indices.empty() ? indices.back().dtype().lanes() : 1;
-
-    DataType access_dtype = value_dtype;
-
+    int index_lanes = !indices.empty() ? indices.back().ty().lanes() : 1;
+    PrimType access_dtype = value_dtype;
     int lanes_used = var_info.element_dtype.lanes();
 
-    // This can happen due to a previous pass that had rewrite_store_load =
-    // false.  This occurs from the StorageRewrite in tvm::lower, followed by
-    // the PointerValueTypeRewrite in BuildSPIRV.  The rewrite_store_load =
-    // false is necessary because the C-based codegens do not yet support
-    // vectorized pointer types (e.g. float16x4*).  Once they do, this if
-    // statement should instead be replaced by the below ICHECK_EQ.
     if (index_lanes * var_info.element_dtype.lanes() != value_dtype.lanes()) {
-      // If the total element sizes differ (e.g. a bfloat16 view of a
-      // bfloat16x2 buffer where each bfloat16x2 = 4 bytes but bfloat16 = 2
-      // bytes), this is a reinterpret-cast view access with a finer-grained
-      // element type.  The buffer's declared element dtype must not be
-      // downgraded in this case; just skip lane tracking for this access.
+      // Reinterpret-cast view with finer-grained element type: preserve the
+      // declared element dtype without downgrading.
       int declared_bytes =
           var_info.element_dtype.bits() * var_info.element_dtype.lanes() / 8;
       int access_bytes = value_dtype.bits() * value_dtype.lanes() / 8;
@@ -1527,34 +1829,15 @@ public:
       }
       ICHECK_EQ(index_lanes, value_dtype.lanes());
       lanes_used = 1;
-      var_info.element_dtype = var_info.element_dtype.with_lanes(1);
+      var_info.element_dtype = var_info.element_dtype.WithLanes(1);
     }
 
-    // TODO(Lunderberg): Uncomment this check once it can be applied.
-    // See https://discuss.tvm.apache.org/t/pre-rfc-vectorized-tir-buffers/10615
-    // for discussion.
-
-    // ICHECK_EQ(index_lanes * var_info.element_dtype.lanes(),
-    // value_dtype.lanes())
-    //     << "Attempting to retrieve " << value_dtype.lanes() << " lanes of
-    //     data with "
-    //     << index_lanes << " indices into an array whose elements have "
-    //     << var_info.element_dtype.lanes() << " lanes.  "
-    //     << "Expected output with " << index_lanes *
-    //     var_info.element_dtype.lanes()
-    //     << " lanes.";
-
-    // If the index is a RampNode with stride of 1 and offset
-    // divisible by the number of number of lanes, and the predicate
-    // does not apply any masking, then this array access could be
-    // vectorized.
     if (!indices.empty()) {
-      const RampNode *ramp_index = indices[indices.size() - 1].as<RampNode>();
-      if (ramp_index && is_one(ramp_index->stride)) {
-        if (ramp_index->lanes->IsInstance<IntImmNode>()) {
-          int lanes =
-              static_cast<int>(Downcast<IntImm>(ramp_index->lanes)->value);
-          arith::ModularSet me = analyzer_.modular_set(ramp_index->base);
+      const prim::RampObj *ramp_index = indices.back().as<prim::RampObj>();
+      if (ramp_index && IsConstInt(ramp_index->stride, 1)) {
+        if (auto lanes_opt = AsConstInt(ramp_index->lanes)) {
+          int lanes = static_cast<int>(*lanes_opt);
+          sym::ModularSet me = analyzer_->modular_set(ramp_index->base);
           if ((me->coeff % lanes == 0) && (me->base % lanes == 0)) {
             lanes_used = lanes;
           }
@@ -1562,332 +1845,456 @@ public:
       }
     }
 
-    if (detect_scalar_read_patterns_ && is_buffer_load && !indices.empty()) {
-      const PrimExpr last_dim_index = indices[indices.size() - 1];
-      if (last_dim_index.dtype().lanes() == 1) {
-        arith::ModularSet me = analyzer_.modular_set(last_dim_index);
+    if (detect_scalar_read_patterns_ && is_tensor_load && !indices.empty()) {
+      const PrimExpr &last_dim_index = indices.back();
+      if (last_dim_index.ty().lanes() == 1) {
+        sym::ModularSet me = analyzer_->modular_set(last_dim_index);
         var_info.scalar_read_dtype.emplace(access_dtype);
         var_info.scalar_read_coeff.insert(me->coeff);
         return;
       }
     }
-    var_info.access_dtype.insert(access_dtype.with_lanes(lanes_used));
+    var_info.access_dtype.insert(access_dtype.WithLanes(lanes_used));
   }
 
-  // Map of buffer variable information determined
-  std::unordered_map<const VarNode *, BufferVarInfo> info_map_;
-
-  //
+  std::unordered_map<const VarObj *, BufferVarInfo> info_map_;
+  ffi::Map<Var, Var> tensor_aliases_;
   bool allow_untyped_pointers_{false};
-  // Whether to detect scalar read patterns for rewriting to vector shuffle
   bool detect_scalar_read_patterns_{true};
+  sym::Analyzer analyzer_;
 
-  // internal analyzer
-  arith::Analyzer analyzer_;
+ private:
+  void RegisterTensorAlias(const TensorVar &tensor, const Expr &data) {
+    Var root = tensor;
+    if (auto source = GetBufferDataVar(data);
+        source.has_value() && source.value()->ty.as<TensorTypeObj>()) {
+      if (auto source_root = tensor_aliases_.Get(source.value())) {
+        root = source_root.value();
+      } else {
+        root = source.value();
+      }
+    }
+    tensor_aliases_.Set(tensor, root);
+  }
 };
 
-/* \brief Rewrites buffer/pointer variables from scalar types to vectorized
- * types.
- *
- * Some runtimes do not allow casting between composite types and the underlying
- * base type (e.g. Vulkan, casting from 1-lane float16* to 4-lane float16x4*).
- * In these cases, in order to have vectorized load/store on an array, the
- * element type of that array must be vectorized.  This is in contrast to
- * C-style runtimes, in which `float16x4* vec = *(float16x4*)(float_arr +
- * offset)` is valid.
- *
- * By default, VectorTypeRewriter will attempt to rewrite all buffer variables
- * to vectorized access, if the load/store occurring in the PrimFunc are all
- * vectorized.  This includes adjusting the indices being used to access the
- * array.  (e.g. If `float16* scalar_arr` is being converted to `float16x4*
- * vec_arr`, then `scalar_arr[Ramp(offset, 1, 4)]` will be converted to
- * `vec_arr[offset/4]`.)
- *
- * Currently, several of the C-style runtimes do not support buffers whose
- * elements are vectorized types, or rely on the presence of the Ramp nodes to
- * identify vectorized loads.  The boolean parameters in the constructor are to
- * mimic the previous behavior of VectorTypeRewriter, to avoid breaking these
- * runtimes.  Once all runtimes support vectorized buffer elements, these
- * parameters can be removed.
- */
 class VectorTypeRewriter : public StmtExprMutator {
-public:
-  /* Constructor
-   *
-   * @param checker The VectorTypeAccessChecker that has previously read out
-   * information from the PrimFunc
-   *
-   * @param rewrite_params Whether pointer-type parameters passed into the
-   * function should be rewritten from scalar types to vectorized types.
-   *
-   * @param rewrite_buffer_map Whether buffers present in the buffer_map should
-   * have their data variable be rewritten from scalar types to vectorized
-   * types.
-   *
-   * @param rewrite_allocate_node Whether the buffer variable associated with
-   * AllocateNodes should be rewritten from scalar types to vectorized types.
-   *
-   * @param rewrite_indices Whether the indices to the Load and Store nodes
-   * should be rewritten to correspond to the new buffer_var type.
-   *
-   * @param rewrite_pointer_binding Whether pointer declarations in Let/Bind
-   * should be re-written.
-   */
-  VectorTypeRewriter(
-      const std::unordered_map<const VarNode *, BufferVarInfo> &info_map,
-      bool rewrite_params = true, bool rewrite_buffer_map = true,
-      bool rewrite_allocate_node = true, bool rewrite_indices = true,
-      bool rewrite_pointer_binding = true,
-      bool rewrite_scalar_read_to_vector_shuffle = true)
-      : rewrite_indices_(rewrite_indices) {
-    int rewrite_mask = 0;
-    if (rewrite_params) {
-      rewrite_mask |= BufferVarInfo::kPrimFuncParam;
-    }
-    if (rewrite_buffer_map) {
-      rewrite_mask |= BufferVarInfo::kPrimFuncBufferMap;
-    }
-    if (rewrite_allocate_node) {
-      rewrite_mask |= BufferVarInfo::kAllocateNode;
-    }
-    if (rewrite_pointer_binding) {
-      rewrite_mask |= BufferVarInfo::kPointerBinding;
-    }
+ public:
+  using StmtExprMutator::Mutate;
+  using StmtExprMutator::Mutate_;
 
-    // Rewrite any buffer variables whose preferred type isn't their current
-    // type.
+  VectorTypeRewriter(
+      const std::unordered_map<const VarObj *, BufferVarInfo> &info_map,
+      const ffi::Map<Var, Var> &tensor_aliases,
+      bool rewrite_tensor_params = true, bool rewrite_pointer_params = true,
+      bool rewrite_alloc_tensor_node = true, bool rewrite_indices = true,
+      bool rewrite_let_node = true,
+      bool rewrite_scalar_read_to_vector_shuffle = true)
+      : rewrite_indices_(rewrite_indices), tensor_aliases_(tensor_aliases) {
+    (void)rewrite_scalar_read_to_vector_shuffle;
+    int rewrite_mask = 0;
+    if (rewrite_tensor_params) {
+      rewrite_mask |= BufferVarInfo::kFunctionTensorParam;
+    }
+    if (rewrite_pointer_params) {
+      rewrite_mask |= BufferVarInfo::kFunctionPointerParam;
+    }
+    if (rewrite_alloc_tensor_node) {
+      rewrite_mask |= BufferVarInfo::kAllocTensorCall;
+    }
+    if (rewrite_let_node) {
+      rewrite_mask |= BufferVarInfo::kLetNode;
+    }
     for (const auto &pair : info_map) {
-      const auto &var_info = pair.second;
-      DataType preferred = var_info.get_preferred_dtype();
+      const BufferVarInfo &var_info = pair.second;
+      PrimType preferred = var_info.get_preferred_dtype();
       if (preferred != var_info.element_dtype &&
           (rewrite_mask & var_info.declaration_location)) {
-        Var old_buffer_var = var_info.var;
-        Var new_buffer_var(old_buffer_var->name_hint,
-                           PointerType(PrimType(preferred),
-                                       GetPtrStorageScope(old_buffer_var)),
-                           old_buffer_var->span);
-
-        rewrite_map_[var_info.var.get()] = {var_info.var, new_buffer_var,
-                                            var_info.element_dtype, preferred};
+        Var old_tensor_var = var_info.var;
+        Var new_tensor_var = [&]() -> Var {
+          if (old_tensor_var->ty.as<TensorTypeObj>()) {
+            TensorVar old_tensor = old_tensor_var.as_or_throw<TensorVar>();
+            auto type = ffi::make_object<TensorTypeObj>(*old_tensor.ty().get());
+            type->dtype = preferred;
+            if (!type->shape.empty()) {
+              PrimExpr last_dim = type->shape.back();
+              int factor = preferred.lanes() / var_info.element_dtype.lanes();
+              type->shape.Set(
+                  type->shape.size() - 1,
+                  tvm::floordiv(last_dim, MakeConst(last_dim.ty(), factor)));
+            }
+            type->layout = std::nullopt;
+            return TensorVar(old_tensor->name, TensorType(std::move(type)),
+                             old_tensor->loc);
+          }
+          return Var(old_tensor_var->name,
+                     PtrType(preferred,
+                             old_tensor_var->ty.as_or_throw<PtrType>()->scope),
+                     old_tensor_var->loc);
+        }();
+        rewrite_map_.insert_or_assign(
+            var_info.var.get(),
+            RewriteInfo{var_info.var, new_tensor_var, var_info.element_dtype,
+                        preferred});
       }
     }
   }
 
-  /*!
-   * \brief Mutator for BufferLoad or BufferStore.
-   * \return The rewritten node and the shuffle index. (Only for BufferLoad)
-   * When the shuffle index is non-negative, the caller should generate Shuffle
-   * to extract the element from the vector.
-   */
-  template <typename Node> std::pair<Node, int> VisitBufferAccess(Node node) {
+  std::pair<TensorStore, int> VisitTensorAccess(TensorStore node) {
     int shuffle_index = -1;
-    if (!rewrite_indices_) {
+    if (!rewrite_indices_ || node->indices.empty()) {
       return {node, shuffle_index};
     }
-
-    auto it = rewrite_map_.find(node->buffer->data.get());
+    TensorVar tensor = node->dest.as_or_throw<TensorVar>();
+    Var root = tensor_aliases_.Get(tensor).value_or(tensor);
+    auto it = rewrite_map_.find(root.get());
     if (it == rewrite_map_.end()) {
       return {node, shuffle_index};
     }
-    const auto &info = it->second;
-
-    Array<PrimExpr> indices = node->indices;
-    const PrimExpr &last_dim_index = indices[indices.size() - 1];
-    const RampNode *ramp_index = indices[indices.size() - 1].as<RampNode>();
-
-    if (node->buffer->dtype.is_scalable_vector() ||
-        last_dim_index.dtype().is_scalable_vector()) {
-      // Scalable types are not currently supported in storage_rewrite. Scalable
-      // buffer accesses are not currently checked and therefore are not
-      // rewritten.
+    const RewriteInfo &info = it->second;
+    ffi::Array<PrimExpr> indices = node->indices;
+    const PrimExpr &last_dim_index = indices.back();
+    if (tensor.dtype().IsScalableVector() ||
+        last_dim_index.ty().IsScalableVector()) {
       return {node, shuffle_index};
     }
-
-    if (ramp_index && is_one(ramp_index->stride) &&
-        ramp_index->lanes->IsInstance<IntImmNode>()) {
-      int lanes = static_cast<int>(Downcast<IntImm>(ramp_index->lanes)->value);
-      PrimExpr new_index =
-          ramp_index->base / make_const(ramp_index->base.dtype(), lanes);
-      if (lanes != info.factor()) {
-        ICHECK(info.factor() && lanes % info.factor() == 0);
-        int new_lanes = lanes / info.factor();
-        new_index = Ramp(new_index * new_lanes, ramp_index->stride, new_lanes,
-                         ramp_index->span);
-      }
-      indices.Set(indices.size() - 1, new_index);
-    } else if (last_dim_index.dtype().lanes() == 1 && info.factor() > 1) {
-      arith::ModularSet me = analyzer_.modular_set(last_dim_index);
-      ICHECK(me->coeff == 0 || info.factor() % me->coeff == 0);
-      PrimExpr new_index =
-          last_dim_index / make_const(last_dim_index.dtype(), info.factor());
-      shuffle_index = me->base % info.factor();
-      ;
-      indices.Set(indices.size() - 1, new_index);
-    }
-
+    RewriteLastIndex(&indices, info, &shuffle_index);
     auto writer = node.CopyOnWrite();
-    writer->buffer = RemapBuffer(node->buffer);
+    writer->dest = RemapTensor(tensor);
     writer->indices = indices;
     return {node, shuffle_index};
   }
 
-  PrimExpr VisitExpr_(const BufferLoadNode *op) final {
-    auto node = Downcast<BufferLoad>(StmtExprMutator::VisitExpr_(op));
-    auto [modified, shuffle_index] = VisitBufferAccess(node);
+  std::pair<TensorLoad, int> VisitTensorAccess(TensorLoad node) {
+    int shuffle_index = -1;
+    if (!rewrite_indices_ || node->indices.empty()) {
+      return {node, shuffle_index};
+    }
+    TensorVar tensor = node->source.as_or_throw<TensorVar>();
+    Var root = tensor_aliases_.Get(tensor).value_or(tensor);
+    auto it = rewrite_map_.find(root.get());
+    if (it == rewrite_map_.end()) {
+      return {node, shuffle_index};
+    }
+    const RewriteInfo &info = it->second;
+    ffi::Array<PrimExpr> indices = node->indices;
+    const PrimExpr &last_dim_index = indices.back();
+    if (tensor.dtype().IsScalableVector() ||
+        last_dim_index.ty().IsScalableVector()) {
+      return {node, shuffle_index};
+    }
+    RewriteLastIndex(&indices, info, &shuffle_index);
+    return {TensorLoad(RemapTensor(tensor), indices, node->loc), shuffle_index};
+  }
 
-    // Not needed for BufferStoreNode, so we can't just call
-    // LegalizeDtype() in VisitBufferAccess.
+  ffi::UnchangedOr<PrimExpr> Mutate_(const TensorLoadObj *op,
+                                     InplaceMode inplace_mode) final {
+    auto indices =
+        Mutate(op->indices, inplace_mode)
+            .as_or_throw<ffi::UnchangedOr<ffi::Array<PrimExpr>>>();
+    TensorLoad node =
+        indices.UnchangedOrSameAs(op->indices)
+            ? ffi::GetRef<TensorLoad>(op)
+            : TensorLoad(op->source.as_or_throw<TensorVar>(),
+                         std::move(indices).ValueUnchecked(), op->loc);
+    auto [modified, shuffle_index] = VisitTensorAccess(node);
     if (node.same_as(modified)) {
-      return std::move(node);
-    } else {
-      auto writer = modified.CopyOnWrite();
-      // writer->LegalizeDType();
-      LegalizeBufferLoadDType(writer);
-      if (shuffle_index >= 0) {
-        return Shuffle::ExtractElement(std::move(modified), shuffle_index);
-      }
-      return std::move(modified);
+      return node;
     }
+    if (shuffle_index >= 0) {
+      return prim::Shuffle::ExtractElement(std::move(modified), shuffle_index);
+    }
+    return modified;
   }
 
-  Stmt VisitStmt_(const BufferStoreNode *op) final {
-    auto node = Downcast<BufferStore>(StmtExprMutator::VisitStmt_(op));
-    auto [modified, shuffle_index] = VisitBufferAccess(std::move(node));
+  ffi::UnchangedOr<Stmt> Mutate_(const TensorStoreObj *op,
+                                 InplaceMode inplace_mode) final {
+    auto value = Mutate(op->value, inplace_mode);
+    auto indices =
+        Mutate(op->indices, inplace_mode)
+            .as_or_throw<ffi::UnchangedOr<ffi::Array<PrimExpr>>>();
+    TensorStore node =
+        value.UnchangedOrSameAs(op->value) &&
+                indices.UnchangedOrSameAs(op->indices)
+            ? ffi::GetRef<TensorStore>(op)
+            : TensorStore(op->dest.as_or_throw<TensorVar>(),
+                          std::move(indices).ValueOrUnchanged(op->indices),
+                          std::move(value).ValueOrUnchanged(op->value),
+                          op->loc);
+    auto [modified, shuffle_index] = VisitTensorAccess(std::move(node));
     ICHECK(shuffle_index < 0);
-    return std::move(modified);
+    return modified;
   }
 
-  Stmt VisitStmt_(const BindNode *op) final {
+  ffi::Optional<Expr> RewriteMaskedCall(const CallObj *op,
+                                        InplaceMode inplace_mode) {
+    if (op->op.same_as(tirx::masked_load_op())) {
+      TensorVar tensor = op->args[0].as_or_throw<TensorVar>();
+      ffi::Array<PrimExpr> indices;
+      for (size_t i = 1; i + 1 < op->args.size(); ++i) {
+        indices.push_back(this->Mutate(op->args[i], inplace_mode)
+                              .ValueOrUnchanged(op->args[i])
+                              .as_or_throw<PrimExpr>());
+      }
+      auto [modified, shuffle_index] =
+          VisitTensorAccess(TensorLoad(tensor, indices, op->loc));
+      ICHECK_LT(shuffle_index, 0)
+          << "A masked vector load cannot be rewritten into a scalar shuffle.";
+      ffi::Array<Expr> args{modified->source.as_or_throw<TensorVar>()};
+      for (const PrimExpr &index : modified->indices) {
+        args.push_back(index);
+      }
+      args.push_back(this->Mutate(op->args.back(), inplace_mode)
+                         .ValueOrUnchanged(op->args.back()));
+      return Call(modified->ty, op->op, std::move(args), op->attrs,
+                  op->ty_args, op->loc);
+    }
+    if (op->op.same_as(tirx::masked_store_op())) {
+      TensorVar tensor = op->args[0].as_or_throw<TensorVar>();
+      PrimExpr value = this->Mutate(op->args[1], inplace_mode)
+                           .ValueOrUnchanged(op->args[1])
+                           .as_or_throw<PrimExpr>();
+      ffi::Array<PrimExpr> indices;
+      for (size_t i = 2; i + 1 < op->args.size(); ++i) {
+        indices.push_back(this->Mutate(op->args[i], inplace_mode)
+                              .ValueOrUnchanged(op->args[i])
+                              .as_or_throw<PrimExpr>());
+      }
+      auto [modified, shuffle_index] =
+          VisitTensorAccess(TensorStore(tensor, indices, value, op->loc));
+      ICHECK_LT(shuffle_index, 0)
+          << "A masked vector store cannot be rewritten into a scalar shuffle.";
+      ffi::Array<Expr> args{modified->dest.as_or_throw<TensorVar>(),
+                            modified->value};
+      for (const PrimExpr &index : modified->indices) {
+        args.push_back(index);
+      }
+      args.push_back(this->Mutate(op->args.back(), inplace_mode)
+                         .ValueOrUnchanged(op->args.back()));
+      return Call(PrimType::Void(), op->op, std::move(args), op->attrs,
+                  op->ty_args, op->loc);
+    }
+    return std::nullopt;
+  }
+
+  ffi::UnchangedOr<Stmt> Mutate_(const BindObj *op,
+                                 InplaceMode inplace_mode) final {
+    if (const auto *call = op->value.as<CallObj>()) {
+      if (call->op.same_as(tirx::alloc_tensor_op())) {
+        return MutateAllocTensor(op, call, inplace_mode);
+      }
+      if (call->op.same_as(tirx::decl_tensor_op())) {
+        return MutateDeclTensor(op, call, inplace_mode);
+      }
+    }
     auto it = rewrite_map_.find(op->var.get());
-    PrimExpr value = this->VisitExpr(op->value);
-    Var var = (it == rewrite_map_.end()) ? op->var : it->second.new_buffer_var;
-    if (var.same_as(op->var) && value.same_as(op->value)) {
-      return GetRef<Stmt>(op);
+    auto value_result = this->Mutate(op->value, inplace_mode);
+    bool value_unchanged = value_result.UnchangedOrSameAs(op->value);
+    Expr value = std::move(value_result).ValueOrUnchanged(op->value);
+    Var var = (it == rewrite_map_.end()) ? op->var : it->second.new_tensor_var;
+    if (!ffi::StructuralEqual()(value->ty, var->ty)) {
+      if (auto call = value.as<Call>()) {
+        value = Call(var->ty, call.value()->op, call.value()->args,
+                     call.value()->attrs, call.value()->ty_args,
+                     call.value()->loc);
+        value_unchanged = false;
+      }
     }
-    return Bind(var, value);
+    if (var.same_as(op->var) && value_unchanged) {
+      return ffi::Unchanged();
+    }
+    return Bind(var, value, op->loc);
   }
 
-  Buffer RemapBuffer(Buffer buf) {
-    auto cache_key = buf.get();
-
-    auto cache_it = buffer_map_.find(cache_key);
-    if (cache_it != buffer_map_.end()) {
-      return cache_it->second;
+  ffi::UnchangedOr<Stmt> MutateAllocTensor(const BindObj *op,
+                                           const CallObj *tensor_call,
+                                           InplaceMode inplace_mode) {
+    TensorVar tv = op->var.as_or_throw<TensorVar>();
+    if (IsStorageRewriteOpaqueAllocBuffer(tv)) {
+      return StmtExprMutator::Mutate_(op, inplace_mode);
     }
+    TensorVar new_buf = RemapTensor(tv);
+    ffi::Array<Expr> args = tensor_call->args;
+    if (!args.empty()) {
+      args.Set(0, Mutate(args[0], inplace_mode).ValueOrUnchanged(args[0]));
+    }
+    auto attrs = Mutate(tensor_call->attrs, InplaceMode::kDisallow)
+                     .as_or_throw<ffi::UnchangedOr<ffi::Optional<Attrs>>>()
+                     .ValueOrUnchanged(tensor_call->attrs);
+    if (new_buf.same_as(tv) && args.same_as(tensor_call->args) &&
+        attrs.same_as(tensor_call->attrs)) {
+      return ffi::Unchanged();
+    }
+    return Bind(new_buf,
+                Call(new_buf.ty(), tirx::alloc_tensor_op(), args, attrs,
+                     {new_buf.ty()}, tensor_call->loc),
+                op->loc);
+  }
 
-    auto info_it = rewrite_map_.find(buf->data.get());
+  ffi::UnchangedOr<Stmt> MutateDeclTensor(const BindObj *op,
+                                          const CallObj *tensor_call,
+                                          InplaceMode inplace_mode) {
+    Expr data = Mutate(tensor_call->args[0], inplace_mode)
+                    .ValueOrUnchanged(tensor_call->args[0]);
+    TensorVar tensor = RemapTensor(op->var.as_or_throw<TensorVar>());
+    if (tensor.same_as(op->var.as_or_throw<TensorVar>()) &&
+        data.same_as(tensor_call->args[0])) {
+      return ffi::Unchanged();
+    }
+    return Bind(tensor,
+                Call(tensor.ty(), tirx::decl_tensor_op(), {data}, std::nullopt,
+                     {tensor.ty()}, tensor_call->loc),
+                op->loc);
+  }
+
+  TensorVar RemapTensor(TensorVar buf) {
+    TensorVar original = buf;
+    auto mapped = VarRemapGet(buf);
+    if (mapped != nullptr) {
+      return mapped.as_or_throw<TensorVar>();
+    }
+    Var root = tensor_aliases_.Get(buf).value_or(buf);
+    auto info_it = rewrite_map_.find(root.get());
     if (info_it != rewrite_map_.end()) {
-      auto &info = info_it->second;
-
-      Array<PrimExpr> shape = buf->shape;
-      PrimExpr last_dim = shape[shape.size() - 1];
-      shape.Set(shape.size() - 1,
-                last_dim / make_const(last_dim.dtype(), info.factor()));
-
-      auto writer = buf.CopyOnWrite();
-      writer->data = info.new_buffer_var;
-      writer->dtype = info.new_element_dtype;
-      writer->shape = shape;
+      const RewriteInfo &info = info_it->second;
+      if (root.same_as(buf)) {
+        buf = info.new_tensor_var.as_or_throw<TensorVar>();
+      } else {
+        auto type = ffi::make_object<TensorTypeObj>(*buf.ty().get());
+        type->dtype = info.new_element_dtype;
+        if (!type->shape.empty()) {
+          PrimExpr last_dim = type->shape.back();
+          type->shape.Set(
+              type->shape.size() - 1,
+              tvm::floordiv(last_dim, MakeConst(last_dim.ty(), info.factor())));
+        }
+        type->layout = std::nullopt;
+        buf = TensorVar(buf->name, TensorType(std::move(type)), buf->loc);
+      }
     }
-
-    buffer_map_[cache_key] = buf;
+    VarRemapSet(original, buf);
     return buf;
   }
 
-  PrimExpr VisitExpr_(const CallNode *op) final {
-    if (op->op.same_as(builtin::tvm_access_ptr())) {
-      PrimExpr expr = StmtExprMutator::VisitExpr_(op);
-      op = expr.as<CallNode>();
-
-      if (!rewrite_indices_) {
-        return expr;
+  ffi::UnchangedOr<Expr> Mutate_(const CallObj *op,
+                                 InplaceMode inplace_mode) final {
+    if (auto rewritten = RewriteMaskedCall(op, inplace_mode)) {
+      return rewritten.value();
+    }
+    if (op->op.same_as(tl::tvm_access_ptr())) {
+      Call mutated = StmtExprMutator::Mutate_(op, inplace_mode)
+                         .ValueOrUnchanged(ffi::GetRef<Expr>(op))
+                         .as_or_throw<Call>();
+      if (!rewrite_indices_ || mutated->args.size() < 5U) {
+        return mutated;
       }
-
-      const VarNode *buffer_var = op->args[1].as<VarNode>();
-      auto it = rewrite_map_.find(buffer_var);
+      auto data_var = GetBufferDataVar(mutated->args[1]);
+      if (!data_var.has_value()) {
+        return mutated;
+      }
+      Var root = tensor_aliases_.Get(data_var.value()).value_or(data_var.value());
+      auto it = rewrite_map_.find(root.get());
       if (it == rewrite_map_.end()) {
-        return expr;
+        return mutated;
       }
-      const auto &info = it->second;
+      const RewriteInfo &info = it->second;
+      PrimExpr index = mutated->args[2].as_or_throw<PrimExpr>();
+      PrimExpr extent = mutated->args[3].as_or_throw<PrimExpr>();
+      Expr flag = mutated->args[4];
 
-      PrimExpr index = op->args[2];
-      PrimExpr extent = op->args[3];
-      PrimExpr flag = op->args[4];
-
-      PrimExpr e_dtype = tirx::TypeAnnotation(info.new_element_dtype);
+      PrimExpr e_dtype = tl::TypeAnnotation(info.new_element_dtype, op->loc);
       int factor = info.factor();
-      extent = extent / make_const(extent.dtype(), factor);
-      index = index / make_const(index.dtype(), factor);
-      Array<PrimExpr> acc_args{e_dtype, info.new_buffer_var, index, extent,
-                               flag};
-      return Call(info.new_element_dtype, builtin::tvm_access_ptr(), acc_args);
-
-    } else {
-      return StmtExprMutator::VisitExpr_(op);
+      extent = tvm::floordiv(extent, MakeConst(extent.ty(), factor));
+      index = tvm::floordiv(index, MakeConst(index.ty(), factor));
+      Expr new_data =
+          info.new_tensor_var->ty.as<TensorTypeObj>()
+              ? Expr(info.new_tensor_var.as_or_throw<TensorVar>().data())
+              : Expr(info.new_tensor_var);
+      Type new_ret_ty =
+          info.new_tensor_var->ty.as<TensorTypeObj>()
+              ? Type(info.new_tensor_var.as_or_throw<TensorVar>()
+                         .ty()
+                         ->DataPtrType())
+              : mutated->ty;
+      return Call(new_ret_ty, op->op,
+                  {e_dtype, new_data, index, extent, flag}, mutated->attrs,
+                  mutated->ty_args, mutated->loc);
     }
+    if (op->op.same_as(tirx::tensor_data_ptr_op()) && op->args.size() == 1U) {
+      if (auto var = op->args[0].as<Var>();
+          var.has_value() && var.value()->ty.as<TensorTypeObj>()) {
+        return RemapTensor(var.value().as_or_throw<TensorVar>()).data();
+      }
+    }
+    return StmtExprMutator::Mutate_(op, inplace_mode);
   }
 
-  Stmt VisitStmt_(const AllocBufferNode *op) final {
-    Buffer new_buf = RemapBuffer(op->buffer);
-    if (new_buf.same_as(op->buffer)) {
-      return GetRef<Stmt>(op);
-    }
-    auto node = Downcast<AllocBuffer>(StmtExprMutator::VisitStmt_(op));
-    node.CopyOnWrite()->buffer = std::move(new_buf);
-    return std::move(node);
-  }
-
-  /* Update the parameters and all remaining variable references
-   *
-   * Should be called after calling operator() on the body of the
-   * function.
-   *
-   * @param func A pointer to the PrimFunc being modified.
-   */
-  void Finalize(PrimFunc *func_ptr) {
+  void Finalize(tirx::Function *func_ptr) {
     ICHECK(func_ptr) << "Finalize expects a non-null pointer";
-    auto &func = *func_ptr;
+    if (rewrite_map_.empty()) {
+      return;
+    }
+    tirx::Function &func = *func_ptr;
     auto *n = func.CopyOnWrite();
 
-    // Remap any remaining references to the old buffer variables
-    Map<Var, Var> var_remap;
-    for (const auto &pair : rewrite_map_) {
-      const auto &info = pair.second;
-      var_remap.Set(info.old_buffer_var, info.new_buffer_var);
-    }
-    n->body = Substitute(n->body, var_remap);
+    class PointerVarSubstituter : public StmtExprMutator {
+     public:
+      using StmtExprMutator::Mutate;
+      using StmtExprMutator::Mutate_;
 
-    // Remap the argument list to use the new buffer variables.
-    Array<Var> new_params;
-    for (const auto &old_param : n->params) {
+      ffi::UnchangedOr<Expr> Mutate_(const CallObj *op,
+                                     InplaceMode inplace_mode) final {
+        auto result = StmtExprMutator::Mutate_(op, inplace_mode);
+        if (!result.IsUnchanged()) {
+          op = ffi::AnyView(result).as<CallObj>();
+          if (!op->unique()) {
+            inplace_mode = InplaceMode::kDisallow;
+          }
+        }
+        if (!op->op.same_as(tirx::tensor_data_ptr_op()) ||
+            op->args.size() != 1U) {
+          return result;
+        }
+        PtrType type = op->args[0].as_or_throw<TensorVar>().ty()->DataPtrType();
+        if (ffi::StructuralEqual()(op->ty, type)) {
+          return result;
+        }
+        if (inplace_mode == InplaceMode::kAllow) {
+          const_cast<CallObj *>(op)->ty = std::move(type);
+          return result;
+        }
+        auto copy = ffi::make_object<CallObj>(*op);
+        copy->ty = std::move(type);
+        return Expr(std::move(copy));
+      }
+    };
+
+    auto substituter = ffi::make_object<PointerVarSubstituter>();
+    for (const auto &[_, info] : rewrite_map_) {
+      substituter->VarRemapSet(info.old_tensor_var, info.new_tensor_var);
+    }
+    n->body = substituter->Mutate(n->body, InplaceMode::kDisallow)
+                  .ValueOrUnchanged(n->body);
+
+    ffi::Array<Var> new_params;
+    new_params.reserve(n->params.size());
+    for (const Var &old_param : n->params) {
       auto it = rewrite_map_.find(old_param.get());
       if (it == rewrite_map_.end()) {
         new_params.push_back(old_param);
       } else {
-        const auto &info = it->second;
-        new_params.push_back(info.new_buffer_var);
+        new_params.push_back(it->second.new_tensor_var);
       }
     }
-    n->params = new_params;
-
-    // Remap the Buffer objects in PrimFunc::buffer_map so that the
-    // buffers use the new buffer variables
-    Map<Var, Buffer> new_buffer_map;
-    for (const auto &pair : n->buffer_map) {
-      Var key = pair.first;
-      Buffer old_buffer = pair.second;
-      Buffer new_buffer = RemapBuffer(old_buffer);
-      new_buffer_map.Set(key, new_buffer);
-    }
-    n->buffer_map = new_buffer_map;
+    n->params = std::move(new_params);
   }
 
-private:
+ private:
   struct RewriteInfo {
-    Var old_buffer_var;
-    Var new_buffer_var;
-    DataType old_element_dtype;
-    DataType new_element_dtype;
+    Var old_tensor_var;
+    Var new_tensor_var;
+    PrimType old_element_dtype;
+    PrimType new_element_dtype;
 
     int factor() const {
       int old_lanes = old_element_dtype.lanes();
@@ -1897,61 +2304,103 @@ private:
     }
   };
 
+  void RewriteLastIndex(ffi::Array<PrimExpr> *indices, const RewriteInfo &info,
+                        int *shuffle_index) {
+    const PrimExpr &last_dim_index = indices->back();
+    const prim::RampObj *ramp_index = last_dim_index.as<prim::RampObj>();
+    if (ramp_index && IsConstInt(ramp_index->stride, 1)) {
+      if (auto lanes_opt = AsConstInt(ramp_index->lanes)) {
+        int lanes = static_cast<int>(*lanes_opt);
+        PrimExpr new_index = tvm::floordiv(
+            ramp_index->base, MakeConst(ramp_index->base.ty(), lanes));
+        if (lanes != info.factor()) {
+          ICHECK(info.factor() && lanes % info.factor() == 0);
+          int new_lanes = lanes / info.factor();
+          new_index = prim::Ramp(
+              new_index * MakeConst(new_index.ty(), new_lanes),
+              ramp_index->stride, MakeConst(PrimType::Int(32), new_lanes),
+              ramp_index->loc);
+        }
+        indices->Set(indices->size() - 1, new_index);
+        return;
+      }
+    }
+    if (last_dim_index.ty().lanes() == 1 && info.factor() > 1) {
+      sym::ModularSet me = analyzer_->modular_set(last_dim_index);
+      ICHECK(me->coeff == 0 || info.factor() % me->coeff == 0);
+      PrimExpr new_index = tvm::floordiv(
+          last_dim_index, MakeConst(last_dim_index.ty(), info.factor()));
+      *shuffle_index = static_cast<int>(me->base % info.factor());
+      indices->Set(indices->size() - 1, new_index);
+    }
+  }
+
   bool rewrite_indices_{true};
-  std::unordered_map<const VarNode *, RewriteInfo> rewrite_map_;
-  std::unordered_map<const BufferNode *, Buffer> buffer_map_;
-  arith::Analyzer analyzer_;
+  std::unordered_map<const VarObj *, RewriteInfo> rewrite_map_;
+  const ffi::Map<Var, Var> &tensor_aliases_;
+  sym::Analyzer analyzer_;
 };
 
-// Rewrite allocates, pointer parameters, and buffer map into vectorized
-// versions if each access into a buffer is the same vector type.
-PrimFunc PointerValueTypeRewrite(
-    PrimFunc f, bool allow_untyped_pointers = false, bool rewrite_params = true,
-    bool rewrite_buffer_map = true, bool rewrite_allocate_node = true,
-    bool rewrite_indices = true, bool rewrite_pointer_binding = true,
-    bool rewrite_scalar_read_to_vector_shuffle = true) {
-  VectorTypeAccessChecker checker(f->params, f->buffer_map,
-                                  allow_untyped_pointers,
-                                  rewrite_scalar_read_to_vector_shuffle);
-  checker(f->body);
+}  // namespace
 
-  VectorTypeRewriter rewriter(checker.info_map_, rewrite_params,
-                              rewrite_buffer_map, rewrite_allocate_node,
-                              rewrite_indices, rewrite_pointer_binding,
-                              rewrite_scalar_read_to_vector_shuffle);
-  PrimFuncNode *n = f.CopyOnWrite();
-  n->body = rewriter(std::move(n->body));
-  rewriter.Finalize(&f);
+tirx::Function PointerValueTypeRewrite(
+    tirx::Function f, bool allow_untyped_pointers = false,
+    bool rewrite_tensor_params = true, bool rewrite_pointer_params = true,
+    bool rewrite_alloc_tensor_node = true, bool rewrite_indices = true,
+    bool rewrite_let_node = true,
+    bool rewrite_scalar_read_to_vector_shuffle = true) {
+  auto checker = ffi::make_object<VectorTypeAccessChecker>(
+      f->params, allow_untyped_pointers, rewrite_scalar_read_to_vector_shuffle);
+  checker->Visit(f->body);
+
+  auto rewriter = ffi::make_object<VectorTypeRewriter>(
+      checker->info_map_, checker->tensor_aliases_, rewrite_tensor_params,
+      rewrite_pointer_params, rewrite_alloc_tensor_node, rewrite_indices,
+      rewrite_let_node, rewrite_scalar_read_to_vector_shuffle);
+  auto *n = f.CopyOnWrite();
+  n->body =
+      rewriter->Mutate(n->body, InplaceMode::kDisallow).ValueOrUnchanged(n->body);
+  rewriter->Finalize(&f);
 
   return f;
 }
 
-using namespace tirx::transform;
 namespace transform {
-Pass StorageRewrite() {
-  auto pass_func = [](PrimFunc f, const IRModule &m, PassContext ctx) {
+
+tvm::transform::Pass StorageRewrite() {
+  auto pass_func = [](tirx::Function f, IRModule m,
+                      tvm::transform::PassContext ctx) {
+    (void)m;
+    if (f->GetAttr(tvm::attr::kDeclaration).value_or(false)) {
+      return f;
+    }
     bool detect_inplace =
-        ctx->GetConfig<Bool>(kStorageRewriteDetectInplace, Bool(false)).value();
+        ctx->GetConfig<bool>(kStorageRewriteDetectInplace).value_or(false);
+    // Always disable reuse currently: shared memory reuse is handled by
+    // MergeSharedMemoryAllocations, and register reuse by the backend compiler.
     bool enable_reuse = false;
-    // Always disable reuse currently, for shared memory reuse we depend on
-    // MergeSharedMemoryAllocations pass, for register reuse we depend on nvcc
-    // or other compiler itself.
-    Map<Var, PrimExpr> local_var_init_map;
+
+    ffi::Map<Var, PrimExpr> local_var_init_map;
     if (auto init_map =
-            f->attrs.GetAttr<Map<Var, PrimExpr>>(tl::attr::kLocalVarInit)) {
+            f->GetAttr<ffi::Map<Var, PrimExpr>>(tl::attr::kLocalVarInit)) {
       local_var_init_map = init_map.value();
     }
     auto *n = f.CopyOnWrite();
-    StoragePlanRewriter plan_rewriter;
-    n->body =
-        plan_rewriter.Rewrite(std::move(n->body), detect_inplace, enable_reuse,
-                              /*reuse_require_exact_matched_dtype=*/false,
-                              std::move(local_var_init_map));
-    // Parameters may not be rewritten, but internal allocations may.
-    return PointerValueTypeRewrite(std::move(f), true, false, false, false,
-                                   true, false);
+    auto plan_rewriter = ffi::make_object<StoragePlanRewriter>();
+    n->body = plan_rewriter->Rewrite(std::move(n->body), n->params,
+                                     detect_inplace, enable_reuse,
+                                     /*reuse_require_exact_matched_dtype=*/false,
+                                     std::move(local_var_init_map));
+    // Parameters and internal allocations are kept scalar in TileLang's
+    // StorageRewrite (matching legacy parameters).
+    return tl::PointerValueTypeRewrite(
+        std::move(f), /*allow_untyped_pointers=*/true,
+        /*rewrite_tensor_params=*/false, /*rewrite_pointer_params=*/false,
+        /*rewrite_alloc_tensor_node=*/false, /*rewrite_indices=*/true,
+        /*rewrite_let_node=*/false,
+        /*rewrite_scalar_read_to_vector_shuffle=*/true);
   };
-  return CreatePrimFuncPass(pass_func, 0, "tir.StorageRewrite", {});
+  return tirx::transform::CreateFunctionPass(pass_func, 0, "tl.StorageRewrite");
 }
 
 TVM_FFI_STATIC_INIT_BLOCK() {
@@ -1959,11 +2408,18 @@ TVM_FFI_STATIC_INIT_BLOCK() {
   refl::GlobalDef().def("tl.transform.StorageRewrite", StorageRewrite);
 }
 
-Pass PointerValueTypeRewrite() {
-  auto pass_func = [](PrimFunc f, const IRModule &m, const PassContext &ctx) {
+tvm::transform::Pass PointerValueTypeRewrite() {
+  auto pass_func = [](tirx::Function f, IRModule m,
+                      tvm::transform::PassContext ctx) {
+    (void)m;
+    (void)ctx;
+    if (f->GetAttr(tvm::attr::kDeclaration).value_or(false)) {
+      return f;
+    }
     return tl::PointerValueTypeRewrite(std::move(f));
   };
-  return CreatePrimFuncPass(pass_func, 0, "tl.PointerValueTypeRewrite", {});
+  return tirx::transform::CreateFunctionPass(pass_func, 0,
+                                             "tl.PointerValueTypeRewrite");
 }
 
 TVM_FFI_STATIC_INIT_BLOCK() {
@@ -1972,6 +2428,6 @@ TVM_FFI_STATIC_INIT_BLOCK() {
                         PointerValueTypeRewrite);
 }
 
-} // namespace transform
-} // namespace tl
-} // namespace tvm
+}  // namespace transform
+}  // namespace tl
+}  // namespace tvm

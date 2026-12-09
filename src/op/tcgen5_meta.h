@@ -1,27 +1,60 @@
 #ifndef TVM_TL_OP_TCGEN5_META_H_
 #define TVM_TL_OP_TCGEN5_META_H_
 
-#include "support/check.h"
 #include <cstdint>
-#include <tvm/runtime/data_type.h>
-#include <tvm/runtime/logging.h>
-
 #include <utility>
 #include <vector>
 
+#include <tvm/ffi/optional.h>
+#include <tvm/ffi/string.h>
+#include <tvm/ir/type.h>
+#include <tvm/runtime/logging.h>
+
+#include "support/check.h"
+#include "support/tirx_compat.h"
+
 namespace tvm {
 namespace tl {
-
-using runtime::DataType;
 
 struct TCGEN5MMAMeta {
   int atom_m, atom_n, atom_k;
   bool enable_ws, enable_2cta;
 };
 
+namespace detail {
+
+inline bool IsTcgen5Float16(const PrimType &dt) {
+  return dt.MatchesElementType(DLDataTypeCode::kDLFloat, 16);
+}
+
+inline bool IsTcgen5BFloat16(const PrimType &dt) {
+  return dt.MatchesElementType(DLDataTypeCode::kDLBfloat, 16);
+}
+
+inline bool IsTcgen5Float32(const PrimType &dt) {
+  return dt.MatchesElementType(DLDataTypeCode::kDLFloat, 32);
+}
+
+inline bool IsTcgen5Float8(const PrimType &dt) {
+  return dt.MatchesCode(
+      DLDataTypeCode::kDLFloat8_e3m4, DLDataTypeCode::kDLFloat8_e4m3,
+      DLDataTypeCode::kDLFloat8_e4m3b11fnuz, DLDataTypeCode::kDLFloat8_e4m3fn,
+      DLDataTypeCode::kDLFloat8_e4m3fnuz, DLDataTypeCode::kDLFloat8_e5m2,
+      DLDataTypeCode::kDLFloat8_e5m2fnuz, DLDataTypeCode::kDLFloat8_e8m0fnu);
+}
+
+inline bool IsTcgen5Float4(const PrimType &dt,
+                           const ffi::Optional<ffi::String> &tag) {
+  return dt.MatchesCode(DLDataTypeCode::kDLFloat4_e2m1fn) ||
+         IsFloat4E2M1UnpackedTag(tag);
+}
+
+} // namespace detail
+
 inline std::pair<bool, TCGEN5MMAMeta>
-GetTCGEN5MMAMeta(int M, int N, int K, DataType ab_dtype, DataType c_dtype,
-                 bool disable_2cta = false, bool disable_ws = false) {
+GetTCGEN5MMAMeta(int M, int N, int K, PrimType ab_dtype, PrimType c_dtype,
+                 bool disable_2cta = false, bool disable_ws = false,
+                 const ffi::Optional<ffi::String> &ab_tag = std::nullopt) {
 // TODO (lei) Currently not all shapes / dtypes are supported for TCGEN5MMA.
 // TODO (wt): Add more 2cta-preferred shapes
 // NOTE:
@@ -39,8 +72,9 @@ GetTCGEN5MMAMeta(int M, int N, int K, DataType ab_dtype, DataType c_dtype,
     true, TCGEN5MMAMeta { atom_m, atom_n, atom_k, use_ws, use_2cta }           \
   }
   std::vector<int> ws_valid_atom_ns = {256, 128, 64};
-  if ((ab_dtype.is_bfloat16() || ab_dtype.is_float16()) &&
-      (c_dtype.is_float() && c_dtype.bits() == 32)) {
+  if ((detail::IsTcgen5BFloat16(ab_dtype) ||
+       detail::IsTcgen5Float16(ab_dtype)) &&
+      detail::IsTcgen5Float32(c_dtype)) {
     if (K % 16 != 0)
       FAIL;
     if (!disable_2cta) {
@@ -76,10 +110,12 @@ GetTCGEN5MMAMeta(int M, int N, int K, DataType ab_dtype, DataType c_dtype,
     } else {
       FAIL;
     }
-  } else if ((ab_dtype.is_float8() || ab_dtype.is_float6_e2m3fn() ||
-              ab_dtype.is_float6_e3m2fn() || ab_dtype.is_float4()) &&
-             ((c_dtype.is_float() && c_dtype.bits() == 32) ||
-              (c_dtype.is_float16() && c_dtype.bits() == 16))) {
+  } else if ((detail::IsTcgen5Float8(ab_dtype) ||
+              ab_dtype.MatchesCode(DLDataTypeCode::kDLFloat6_e2m3fn) ||
+              ab_dtype.MatchesCode(DLDataTypeCode::kDLFloat6_e3m2fn) ||
+              detail::IsTcgen5Float4(ab_dtype, ab_tag)) &&
+             (detail::IsTcgen5Float32(c_dtype) ||
+              detail::IsTcgen5Float16(c_dtype))) {
     if (K % 32 != 0)
       FAIL;
     if (!disable_2cta) {
@@ -123,8 +159,9 @@ GetTCGEN5MMAMeta(int M, int N, int K, DataType ab_dtype, DataType c_dtype,
     } else {
       FAIL;
     }
-  } else if ((ab_dtype.is_int() || ab_dtype.is_uint()) &&
-             ab_dtype.bits() == 8 && c_dtype.is_int() && c_dtype.bits() == 32) {
+  } else if ((IsIntType(ab_dtype) || IsUIntType(ab_dtype)) &&
+             ab_dtype.bits() == 8 && IsIntType(c_dtype) &&
+             c_dtype.bits() == 32) {
     if (K % 32 != 0)
       FAIL;
     if (!disable_2cta) {
@@ -176,11 +213,11 @@ GetTCGEN5MMAMeta(int M, int N, int K, DataType ab_dtype, DataType c_dtype,
 #undef SUCCESS
 }
 
-inline uint32_t GetTCGEN5InstrDesc(int atom_m, int atom_n, int atom_k,
-                                   DataType a_dtype, DataType b_dtype,
-                                   DataType c_dtype, bool a_is_k_major,
-                                   bool b_is_k_major, int scale_in_a,
-                                   int scale_in_b) {
+inline uint32_t GetTCGEN5InstrDesc(
+    int atom_m, int atom_n, int atom_k, PrimType a_dtype, PrimType b_dtype,
+    PrimType c_dtype, bool a_is_k_major, bool b_is_k_major, int scale_in_a,
+    int scale_in_b, const ffi::Optional<ffi::String> &a_tag = std::nullopt,
+    const ffi::Optional<ffi::String> &b_tag = std::nullopt) {
   ICHECK(atom_m % 16 == 0) << "atom_m must be divisible by 16";
   ICHECK(atom_n % 8 == 0) << "atom_n must be divisible by 8";
   ICHECK(atom_k == 16 || atom_k == 32)
@@ -190,40 +227,43 @@ inline uint32_t GetTCGEN5InstrDesc(int atom_m, int atom_n, int atom_k,
   ICHECK(scale_in_b == 1 || scale_in_b == -1)
       << "scale_in_b must be +/-1 for TCGEN5MMA";
 
-  auto encode_dtype = [&](DataType dtype) -> uint32_t {
-    if (dtype.is_float16()) {
-      return static_cast<uint32_t>(0);
-    } else if (dtype.is_bfloat16()) {
-      return static_cast<uint32_t>(1);
-    } else if (dtype.is_float8_e4m3fn() || dtype.is_float8_e4m3fnuz() ||
-               dtype.is_float8_e4m3()) {
-      return static_cast<uint32_t>(0);
-    } else if (dtype.is_float8_e5m2fnuz() || dtype.is_float8_e5m2()) {
-      return static_cast<uint32_t>(1);
-    } else if (dtype.is_float6_e2m3fn()) {
-      return static_cast<uint32_t>(3);
-    } else if (dtype.is_float6_e3m2fn()) {
-      return static_cast<uint32_t>(4);
-    } else if (dtype.is_float4()) {
+  auto encode_dtype = [&](PrimType dtype,
+                          const ffi::Optional<ffi::String> &tag) -> uint32_t {
+    if (detail::IsTcgen5Float4(dtype, tag)) {
       return static_cast<uint32_t>(5);
-    } else if (dtype.is_int() && dtype.bits() == 8) {
+    } else if (detail::IsTcgen5Float16(dtype)) {
+      return static_cast<uint32_t>(0);
+    } else if (detail::IsTcgen5BFloat16(dtype)) {
       return static_cast<uint32_t>(1);
-    } else if (dtype.is_uint() && dtype.bits() == 8) {
+    } else if (dtype.MatchesCode(DLDataTypeCode::kDLFloat8_e4m3fn,
+                                 DLDataTypeCode::kDLFloat8_e4m3fnuz,
+                                 DLDataTypeCode::kDLFloat8_e4m3)) {
+      return static_cast<uint32_t>(0);
+    } else if (dtype.MatchesCode(DLDataTypeCode::kDLFloat8_e5m2fnuz,
+                                 DLDataTypeCode::kDLFloat8_e5m2)) {
+      return static_cast<uint32_t>(1);
+    } else if (dtype.MatchesCode(DLDataTypeCode::kDLFloat6_e2m3fn)) {
+      return static_cast<uint32_t>(3);
+    } else if (dtype.MatchesCode(DLDataTypeCode::kDLFloat6_e3m2fn)) {
+      return static_cast<uint32_t>(4);
+    } else if (IsIntType(dtype) && dtype.bits() == 8) {
+      return static_cast<uint32_t>(1);
+    } else if (IsUIntType(dtype) && dtype.bits() == 8) {
       return static_cast<uint32_t>(0);
     }
     LOG(FATAL) << "Unsupported dtype for TCGEN5MMA descriptor: " << dtype;
     return 0u;
   };
 
-  uint32_t a_format = encode_dtype(a_dtype);
-  uint32_t b_format = encode_dtype(b_dtype);
+  uint32_t a_format = encode_dtype(a_dtype, a_tag);
+  uint32_t b_format = encode_dtype(b_dtype, b_tag);
 
   uint32_t c_format = 0;
-  if (c_dtype.is_float16()) {
+  if (detail::IsTcgen5Float16(c_dtype)) {
     c_format = 0;
-  } else if (c_dtype.is_float()) {
+  } else if (c_dtype.MatchesCode(DLDataTypeCode::kDLFloat)) {
     c_format = 1;
-  } else if (c_dtype.is_int() && c_dtype.bits() == 32) {
+  } else if (IsIntType(c_dtype) && c_dtype.bits() == 32) {
     c_format = 2;
   } else {
     LOG(FATAL) << "Unsupported accumulator dtype for TCGEN5MMA descriptor: "
@@ -270,29 +310,33 @@ inline uint32_t GetTCGEN5InstrDesc(int atom_m, int atom_n, int atom_k,
 // Build block-scaled instruction descriptor for mxf8f6f4.block_scale
 // Bit layout: InstrDescriptorBlockScaled (see CUTLASS mma_sm100_desc.hpp)
 // TODO: Support nv-style block-scaled descriptor.
-inline uint32_t
-GetTCGEN5BlockScaledInstrDesc(int atom_m, int atom_n, DataType a_dtype,
-                              DataType b_dtype, bool a_is_k_major,
-                              bool b_is_k_major, int scale_in_a, int scale_in_b,
-                              int a_sf_id, int b_sf_id) {
+inline uint32_t GetTCGEN5BlockScaledInstrDesc(
+    int atom_m, int atom_n, PrimType a_dtype, PrimType b_dtype,
+    bool a_is_k_major, bool b_is_k_major, int scale_in_a, int scale_in_b,
+    int a_sf_id, int b_sf_id,
+    const ffi::Optional<ffi::String> &a_tag = std::nullopt,
+    const ffi::Optional<ffi::String> &b_tag = std::nullopt) {
   ICHECK(atom_m % 16 == 0) << "atom_m must be divisible by 16";
   ICHECK(atom_n % 8 == 0) << "atom_n must be divisible by 8";
   ICHECK(scale_in_a == 1 || scale_in_a == -1);
   ICHECK(scale_in_b == 1 || scale_in_b == -1);
 
   // a_format / b_format for MXF8F6F4: E4M3=0, E5M2=1
-  auto encode_mxfp_dtype = [&](DataType dtype) -> uint32_t {
-    if (dtype.is_float8_e4m3fn() || dtype.is_float8_e4m3fnuz() ||
-        dtype.is_float8_e4m3()) {
-      return 0u; // E4M3
-    } else if (dtype.is_float8_e5m2fnuz() || dtype.is_float8_e5m2()) {
-      return 1u; // E5M2
-    } else if (dtype.is_float6_e2m3fn()) {
-      return 3u; // E2M3
-    } else if (dtype.is_float6_e3m2fn()) {
-      return 4u; // E3M2
-    } else if (dtype.is_float4()) {
+  auto encode_mxfp_dtype = [&](PrimType dtype,
+                               const ffi::Optional<ffi::String> &tag) -> uint32_t {
+    if (detail::IsTcgen5Float4(dtype, tag)) {
       return 5u; // E2M1 (packed or f8f6f4/mxf8f6f4 unpacked storage)
+    } else if (dtype.MatchesCode(DLDataTypeCode::kDLFloat8_e4m3fn,
+                                 DLDataTypeCode::kDLFloat8_e4m3fnuz,
+                                 DLDataTypeCode::kDLFloat8_e4m3)) {
+      return 0u; // E4M3
+    } else if (dtype.MatchesCode(DLDataTypeCode::kDLFloat8_e5m2fnuz,
+                                 DLDataTypeCode::kDLFloat8_e5m2)) {
+      return 1u; // E5M2
+    } else if (dtype.MatchesCode(DLDataTypeCode::kDLFloat6_e2m3fn)) {
+      return 3u; // E2M3
+    } else if (dtype.MatchesCode(DLDataTypeCode::kDLFloat6_e3m2fn)) {
+      return 4u; // E3M2
     }
     LOG(FATAL) << "Unsupported dtype for block-scaled mxf8f6f4 descriptor: "
                << dtype;
@@ -304,8 +348,8 @@ GetTCGEN5BlockScaledInstrDesc(int atom_m, int atom_n, DataType a_dtype,
     return (value & mask) << start;
   };
 
-  uint32_t a_format = encode_mxfp_dtype(a_dtype);
-  uint32_t b_format = encode_mxfp_dtype(b_dtype);
+  uint32_t a_format = encode_mxfp_dtype(a_dtype, a_tag);
+  uint32_t b_format = encode_mxfp_dtype(b_dtype, b_tag);
   uint32_t a_neg = (scale_in_a == -1) ? 1u : 0u;
   uint32_t b_neg = (scale_in_b == -1) ? 1u : 0u;
   uint32_t a_major = a_is_k_major ? 0u : 1u;

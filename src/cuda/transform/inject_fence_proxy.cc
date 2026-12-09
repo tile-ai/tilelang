@@ -3,47 +3,38 @@
  * \brief Inject proxy fences between generic and async proxies (sm90+)
  */
 
-#include "support/check.h"
-#include <tvm/ir/cast.h>
+#include <tvm/ffi/extra/structural_visit.h>
+#include <tvm/ffi/reflection/registry.h>
+#include <tvm/ir/expr.h>
+#include <tvm/ir/stmt.h>
 #include <tvm/ir/transform.h>
 #include <tvm/runtime/logging.h>
-#include <tvm/tirx/analysis.h>
-#include <tvm/tirx/builtin.h>
-#include <tvm/tirx/op.h>
-#include <tvm/tirx/stmt.h>
+#include <tvm/runtime/memory_scope.h>
+#include <tvm/target/target.h>
+#include <tvm/tirx/expr.h>
+#include <tvm/tirx/function.h>
+#include <tvm/tirx/op/memory.h>
 #include <tvm/tirx/stmt_functor.h>
 #include <tvm/tirx/transform.h>
 
 #include <cstdint>
+#include <string>
 #include <utility>
 
-#include "runtime/thread_storage_scope.h"
-#include "tir/transforms/ir_utils.h"
-
-#include "backend/common/target_utils.h"
 #include "cuda/op/builtin.h"
+#include "cuda/target_utils.h"
+#include "support/check.h"
+#include "support/tirx_compat.h"
 
 namespace tvm {
 namespace tl {
 
 using namespace tirx;
 using namespace ffi;
-using runtime::StorageRank;
-using runtime::StorageScope;
 using tvm::transform::PassContext;
 
 namespace {
 
-/*!
- * \brief Proxy state tracking for Hopper's proxy switching rules.
- *
- * We track the *possible* last proxy state at a program point, because control
- * flow (if/loops) can merge different execution paths.
- *
- * - None   : no relevant proxy activity / state reset.
- * - Generic: last relevant op used the generic proxy path.
- * - Async  : last relevant op used the async proxy path.
- */
 class ProxyStateSet {
 public:
   static ProxyStateSet None() { return ProxyStateSet(kNone); }
@@ -85,18 +76,64 @@ enum class ProxyEvent : uint8_t {
   kNeutral, // barrier/reset (e.g., fence.proxy.async)
 };
 
-inline bool IsFenceProxyAsyncCall(const CallNode *call) {
+inline bool IsSharedMemoryScope(const runtime::MemoryScope &scope) {
+  const std::string name(scope.name());
+  return name == "shared" || name.rfind("shared.", 0) == 0;
+}
+
+inline bool IsSharedVar(const VarObj *var) {
+  if (var == nullptr) {
+    return false;
+  }
+  if (const auto *tensor_ty = var->ty.as<TensorTypeObj>()) {
+    return IsSharedMemoryScope(tensor_ty->scope);
+  }
+  if (const auto *ptr_ty = var->ty.as<PtrTypeObj>()) {
+    return IsSharedMemoryScope(ptr_ty->scope);
+  }
+  return false;
+}
+
+inline bool IsSharedExpr(const Expr &expr) {
+  if (const auto *var = expr.as<VarObj>()) {
+    return IsSharedVar(var);
+  }
+  if (const auto *load = expr.as<TensorLoadObj>()) {
+    return IsSharedExpr(load->source);
+  }
+  if (const auto *call = expr.as<CallObj>()) {
+    if (call->op.same_as(tirx::tensor_data_ptr_op()) && !call->args.empty()) {
+      return IsSharedExpr(call->args[0]);
+    }
+  }
+  return false;
+}
+
+inline bool ExprContainsSharedPointerVar(const Expr &expr) {
+  bool has_shared = false;
+  ffi::StructuralWalk<ffi::WalkOrder::kPreOrder>(
+      expr, [&](const VarObj *var) -> ffi::Expected<ffi::WalkResult> {
+        if (has_shared) {
+          return ffi::WalkResult::Interrupt();
+        }
+        if (IsSharedVar(var)) {
+          has_shared = true;
+          return ffi::WalkResult::Interrupt();
+        }
+        return ffi::WalkResult::Advance();
+      });
+  return has_shared;
+}
+
+inline bool IsFenceProxyAsyncCall(const CallObj *call) {
   return call && call->op.same_as(fence_proxy_async());
 }
 
-// Identify async intrinsics emitted by TileLang or TVM that require a fence
-// when they follow generic proxies.
-bool IsAsyncIntrinsic(const CallNode *call) {
+bool IsAsyncIntrinsic(const CallObj *call) {
   if (call == nullptr) {
     return false;
   }
 
-  // TileLang async intrinsics
   if (call->op.same_as(tma_load()) || call->op.same_as(tma_load_im2col()) ||
       call->op.same_as(tma_load_multicast()) || call->op.same_as(tma_store()) ||
       call->op.same_as(tma_load_gather4()) ||
@@ -110,109 +147,73 @@ bool IsAsyncIntrinsic(const CallNode *call) {
     return true;
   }
 
-  // PTX async copy intrinsics on SM90+ (cp.async.bulk family).
-  if (call->op.same_as(builtin::ptx_cp_async_bulk())) {
+  if (call->op.same_as(tl::ptx_cp_async_bulk())) {
     return true;
   }
 
   return false;
 }
 
-inline bool IsSharedPointerVar(const VarNode *var) {
-  if (var == nullptr) {
-    return false;
-  }
-  const auto *ptr_type = var->type_annotation.as<PointerTypeNode>();
-  if (ptr_type == nullptr) {
-    return false;
-  }
-  auto scope = StorageScope::Create(ptr_type->storage_scope);
-  return scope.rank == StorageRank::kShared;
-}
-
-inline bool ExprContainsSharedPointerVar(const PrimExpr &expr) {
-  bool has_shared = false;
-  PostOrderVisit(expr, [&](const ObjectRef &node) {
-    if (has_shared) {
-      return;
-    }
-    if (const auto *var = node.as<VarNode>()) {
-      if (IsSharedPointerVar(var)) {
-        has_shared = true;
-      }
-    }
-  });
-  return has_shared;
-}
-
-// Some "generic proxy" shared-memory stores are expressed as opaque calls
-// (e.g. call_extern) that take pointers into shared memory via tvm_access_ptr
-// or address_of.  Recognize these so we do not accidentally treat them as async
-// and miss a required fence before the next async-proxy op.
-bool CallMayWriteSharedMemory(const CallNode *call) {
+bool CallMayWriteSharedMemory(const CallObj *call) {
   if (call == nullptr) {
     return false;
   }
 
   bool writes_shared = false;
-  PostOrderVisit(GetRef<Call>(call), [&](const ObjectRef &node) {
-    if (writes_shared) {
-      return;
-    }
-    const auto *c = node.as<CallNode>();
-    if (c == nullptr) {
-      return;
-    }
-
-    if (c->op.same_as(builtin::tvm_access_ptr())) {
-      // tvm_access_ptr(dtype, base_ptr, offset, extent, rw_mask)
-      if (c->args.size() != 5) {
-        // Unexpected signature; be conservative if we still see a shared base.
-        if (c->args.size() >= 2 && ExprContainsSharedPointerVar(c->args[1])) {
-          writes_shared = true;
+  ffi::StructuralWalk<ffi::WalkOrder::kPreOrder>(
+      GetRef<Call>(call),
+      [&](const CallObj *c) -> ffi::Expected<ffi::WalkResult> {
+        if (writes_shared) {
+          return ffi::WalkResult::Interrupt();
         }
-        return;
-      }
+        if (c->op.same_as(tl::tvm_access_ptr())) {
+          // tvm_access_ptr(dtype, base_ptr, offset, extent, rw_mask)
+          if (c->args.size() != 5U) {
+            if (c->args.size() >= 2U &&
+                ExprContainsSharedPointerVar(c->args[1])) {
+              writes_shared = true;
+              return ffi::WalkResult::Interrupt();
+            }
+            return ffi::WalkResult::Advance();
+          }
+          if (!ExprContainsSharedPointerVar(c->args[1])) {
+            return ffi::WalkResult::Advance();
+          }
+          auto mask_opt = AsConstInt(c->args[4].as_or_throw<PrimExpr>());
+          if (!mask_opt.has_value() || (*mask_opt & 2)) {
+            writes_shared = true;
+            return ffi::WalkResult::Interrupt();
+          }
+          return ffi::WalkResult::Advance();
+        }
 
-      if (!ExprContainsSharedPointerVar(c->args[1])) {
-        return;
-      }
+        if (c->op.same_as(tl::access_ptr()) && c->args.size() >= 3U) {
+          if (IsSharedExpr(c->args[0])) {
+            auto mask_opt = AsConstInt(c->args[2].as_or_throw<PrimExpr>());
+            if (!mask_opt.has_value() || (*mask_opt & 2)) {
+              writes_shared = true;
+              return ffi::WalkResult::Interrupt();
+            }
+          }
+          return ffi::WalkResult::Advance();
+        }
 
-      // rw_mask: read(1), write(2), read/write(3).
-      const auto *mask_imm = c->args[4].as<IntImmNode>();
-      if (mask_imm == nullptr) {
-        // Unknown mask; could include writes.
-        writes_shared = true;
-        return;
-      }
-      if (mask_imm->value & 2) {
-        writes_shared = true;
-      }
-      return;
-    }
-
-    if (c->op.same_as(builtin::address_of())) {
-      // address_of(BufferLoad(...)) returns a pointer that may be used for a
-      // write in an opaque call.
-      if (c->args.size() != 1) {
-        return;
-      }
-      const auto *load = c->args[0].as<BufferLoadNode>();
-      if (load == nullptr) {
-        return;
-      }
-      auto scope = StorageScope::Create(GetPtrStorageScope(load->buffer->data));
-      if (scope.rank == StorageRank::kShared) {
-        writes_shared = true;
-      }
-      return;
-    }
-  });
+        if (c->op.same_as(tirx::address_of_op()) && c->args.size() == 1U) {
+          if (const auto *load = c->args[0].as<TensorLoadObj>()) {
+            if (IsSharedExpr(load->source)) {
+              writes_shared = true;
+              return ffi::WalkResult::Interrupt();
+            }
+          }
+          return ffi::WalkResult::Advance();
+        }
+        return ffi::WalkResult::Advance();
+      });
 
   return writes_shared;
 }
 
-ProxyEvent ClassifyCallProxyEvent(const CallNode *call) {
+ProxyEvent ClassifyCallProxyEvent(const CallObj *call) {
   if (IsFenceProxyAsyncCall(call)) {
     return ProxyEvent::kNeutral;
   }
@@ -222,9 +223,6 @@ ProxyEvent ClassifyCallProxyEvent(const CallNode *call) {
   if (CallMayWriteSharedMemory(call)) {
     return ProxyEvent::kGeneric;
   }
-
-  // Default: unknown/external ops do not affect proxy state. If you introduce a
-  // new async-proxy intrinsic, add it to IsAsyncIntrinsic.
   return ProxyEvent::kNone;
 }
 
@@ -235,29 +233,30 @@ struct ProxyEventSummary {
 
 ProxyEventSummary SummarizeProxyEvents(const Stmt &stmt) {
   ProxyEventSummary summary;
-  PostOrderVisit(stmt, [&](const ObjectRef &node) {
-    if (summary.has_async && summary.has_generic) {
-      return;
-    }
-    if (const auto *store = node.as<BufferStoreNode>()) {
-      auto scope =
-          StorageScope::Create(GetPtrStorageScope(store->buffer->data));
-      if (scope.rank == StorageRank::kShared) {
-        summary.has_generic = true;
-      }
-      return;
-    }
-    if (const auto *eval = node.as<EvaluateNode>()) {
-      const auto *call = eval->value.as<CallNode>();
-      ProxyEvent event = ClassifyCallProxyEvent(call);
-      if (event == ProxyEvent::kAsync) {
-        summary.has_async = true;
-      } else if (event == ProxyEvent::kGeneric) {
-        summary.has_generic = true;
-      }
-      return;
-    }
-  });
+  ffi::StructuralWalk<ffi::WalkOrder::kPreOrder>(
+      stmt, [&](const StmtObj *node) -> ffi::Expected<ffi::WalkResult> {
+        if (summary.has_async && summary.has_generic) {
+          return ffi::WalkResult::Interrupt();
+        }
+        Stmt s = GetRef<Stmt>(node);
+        if (const auto *store = s.as<TensorStoreObj>()) {
+          if (IsSharedExpr(store->dest)) {
+            summary.has_generic = true;
+          }
+          return ffi::WalkResult::Advance();
+        }
+        if (const auto *eval = s.as<EvaluateObj>()) {
+          const auto *call = eval->value.as<CallObj>();
+          ProxyEvent event = ClassifyCallProxyEvent(call);
+          if (event == ProxyEvent::kAsync) {
+            summary.has_async = true;
+          } else if (event == ProxyEvent::kGeneric) {
+            summary.has_generic = true;
+          }
+          return ffi::WalkResult::Advance();
+        }
+        return ffi::WalkResult::Advance();
+      });
   return summary;
 }
 
@@ -265,7 +264,7 @@ inline void AppendFlattened(Array<Stmt> *out, const Stmt &stmt) {
   if (!stmt.defined()) {
     return;
   }
-  if (const auto *seq = stmt.as<SeqStmtNode>()) {
+  if (const auto *seq = stmt.as<SeqStmtObj>()) {
     for (const Stmt &s : seq->seq) {
       out->push_back(s);
     }
@@ -275,27 +274,20 @@ inline void AppendFlattened(Array<Stmt> *out, const Stmt &stmt) {
 }
 
 inline Stmt MakeFenceProxyAsyncStmt() {
-  return Evaluate(Call(DataType::Handle(), fence_proxy_async(), {}));
+  return Evaluate(Call(PrimType::Void(), fence_proxy_async(), {}));
 }
 
-/*!
- * \brief Stateful rewriter that injects fence.proxy.async.
- *
- * The key property is that we traverse statements in execution order and keep
- * a running (may-)state of the last proxy kind. Whenever we are about to issue
- * an async-proxy instruction with a possible preceding generic-proxy state, we
- * inject a fence.proxy.async right before that async instruction.
- */
 class ProxyFenceRewriter : public StmtExprMutator {
 public:
-  static PrimFunc Apply(PrimFunc f) {
-    if (!f->body.defined()) {
-      return f;
+  using StmtExprMutator::Mutate;
+  using StmtExprMutator::Mutate_;
+
+  static tirx::Function Apply(tirx::Function f) {
+    auto rewriter = ffi::make_object<ProxyFenceRewriter>();
+    auto res = rewriter->RewriteWithState(f->body, ProxyStateSet::None());
+    if (!res.stmt.same_as(f->body)) {
+      f.CopyOnWrite()->body = SeqStmt(std::move(res.stmt));
     }
-    ProxyFenceRewriter rewriter;
-    // Start in the reset/unknown proxy state.
-    auto res = rewriter.RewriteWithState(f->body, ProxyStateSet::None());
-    f.CopyOnWrite()->body = res.stmt;
     return f;
   }
 
@@ -308,15 +300,15 @@ private:
   RewriteResult RewriteWithState(const Stmt &stmt, ProxyStateSet in_state) {
     ProxyStateSet saved = current_state_;
     current_state_ = in_state;
-    Stmt mutated = VisitStmt(stmt);
+    Stmt mutated =
+        this->Mutate(stmt, InplaceMode::kDisallow).ValueOrUnchanged(stmt);
     ProxyStateSet out_state = current_state_;
     current_state_ = saved;
     return {std::move(mutated), out_state};
   }
 
-  RewriteResult RewriteLoopBodyFixpoint(const Stmt &body, ProxyStateSet entry) {
-    // Compute a conservative loop-header state that covers the first and all
-    // subsequent iterations: S = entry ∪ Transfer(body, S).
+  RewriteResult RewriteLoopBodyFixpoint(const SeqStmt &body,
+                                        ProxyStateSet entry) {
     ProxyStateSet header = entry;
     RewriteResult body_res{body, entry};
 
@@ -334,7 +326,6 @@ private:
 
   Stmt InjectFenceIfNeededAndUpdateState(const Stmt &async_stmt) {
     if (current_state_.MayBeGeneric()) {
-      // Transitioning from generic->async: insert a proxy fence.
       Array<Stmt> seq{MakeFenceProxyAsyncStmt(), async_stmt};
       current_state_ = ProxyStateSet::Async();
       return SeqStmt(std::move(seq));
@@ -359,85 +350,49 @@ private:
     return stmt;
   }
 
-  Stmt VisitStmt_(const SeqStmtNode *op) final {
+  UnchangedOr<Stmt> Mutate_(const SeqStmtObj *op,
+                            InplaceMode inplace_mode) final {
     Array<Stmt> seq;
     seq.reserve(op->seq.size());
 
-    for (int i = 0; i < static_cast<int>(op->seq.size()); ++i) {
-      const Stmt &original = op->seq[i];
-      Stmt mutated = VisitStmt(original);
+    for (const Stmt &original : op->seq) {
+      Stmt mutated =
+          this->Mutate(original, inplace_mode).ValueOrUnchanged(original);
       AppendFlattened(&seq, mutated);
     }
-    if (seq.size() == 1) {
-      return seq[0];
-    }
-    return SeqStmt(std::move(seq));
+    return SeqStmt(std::move(seq), op->loc);
   }
 
-  Stmt VisitStmt_(const EvaluateNode *op) final {
-    Stmt stmt = StmtExprMutator::VisitStmt_(op);
-    const auto *eval = stmt.as<EvaluateNode>();
-    const auto *call = eval->value.as<CallNode>();
-
+  UnchangedOr<Stmt> Mutate_(const EvaluateObj *op,
+                            InplaceMode inplace_mode) final {
+    Stmt stmt = StmtExprMutator::Mutate_(op, inplace_mode)
+                    .ValueOrUnchanged(GetRef<Stmt>(op));
+    const auto *eval = stmt.as<EvaluateObj>();
+    const auto *call = eval->value.as<CallObj>();
     ProxyEvent event = ClassifyCallProxyEvent(call);
     return ApplyProxyEvent(stmt, event);
   }
 
-  Stmt VisitStmt_(const BufferStoreNode *op) final {
-    Stmt stmt = StmtExprMutator::VisitStmt_(op);
-    auto scope = StorageScope::Create(GetPtrStorageScope(op->buffer->data));
-    if (scope.rank == StorageRank::kShared) {
+  UnchangedOr<Stmt> Mutate_(const TensorStoreObj *op,
+                            InplaceMode inplace_mode) final {
+    auto mutated = StmtExprMutator::Mutate_(op, inplace_mode);
+    if (IsSharedExpr(op->dest)) {
       current_state_ = ProxyStateSet::Generic();
     }
-    return stmt;
+    return mutated;
   }
 
-  Stmt VisitStmt_(const SBlockNode *op) final {
-    SBlock block = GetRef<SBlock>(op);
-    auto *n = block.CopyOnWrite();
-    // Block executes init (if any) before body.
-    if (op->init.defined()) {
-      n->init = VisitStmt(op->init.value());
-    }
-    n->body = VisitStmt(op->body);
-    return block;
-  }
-
-  Stmt VisitStmt_(const SBlockRealizeNode *op) final {
-    // A block realize is conditional on its predicate.
-    ProxyStateSet entry = current_state_;
-    auto block_res = RewriteWithState(op->block, entry);
-    current_state_ = block_res.out_state;
-
-    // If the predicate can be false, the block may not execute.
-    PrimExpr predicate = VisitExpr(op->predicate);
-    if (!is_one(predicate)) {
-      current_state_ = current_state_.Union(entry);
-    }
-
-    Array<PrimExpr> iter_values;
-    iter_values.reserve(op->iter_values.size());
-    for (const PrimExpr &v : op->iter_values) {
-      iter_values.push_back(VisitExpr(v));
-    }
-    return SBlockRealize(iter_values, predicate,
-                         Downcast<SBlock>(block_res.stmt));
-  }
-
-  Stmt VisitStmt_(const IfThenElseNode *op) final {
-    PrimExpr cond = VisitExpr(op->condition);
+  UnchangedOr<Stmt> Mutate_(const IfObj *op, InplaceMode inplace_mode) final {
+    PrimExpr cond =
+        this->Mutate(op->condition, inplace_mode).ValueOrUnchanged(op->condition);
     ProxyStateSet entry = current_state_;
 
-    if (entry.MayBeGeneric() && op->else_case.defined()) {
+    if (entry.MayBeGeneric() && op->else_case.has_value()) {
       ProxyEventSummary then_summary = SummarizeProxyEvents(op->then_case);
       ProxyEventSummary else_summary =
           SummarizeProxyEvents(op->else_case.value());
       if (then_summary.has_async && !then_summary.has_generic &&
           else_summary.has_async && !else_summary.has_generic) {
-        // Both branches are pure async-proxy regions. If we enter the if in a
-        // possibly-generic state, rewriting each branch would otherwise insert
-        // a fence at the beginning of both branches. Hoist a single fence to
-        // the if preheader instead.
         Stmt pre_fence = MakeFenceProxyAsyncStmt();
         ProxyStateSet if_entry = ProxyStateSet::None();
 
@@ -447,46 +402,46 @@ private:
         current_state_ = then_res.out_state.Union(else_res.out_state);
         return SeqStmt(Array<Stmt>{
             pre_fence,
-            IfThenElse(cond, then_res.stmt, else_res.stmt),
+            If(cond, SeqStmt(std::move(then_res.stmt)),
+               SeqStmt(std::move(else_res.stmt)), op->loc),
         });
       }
     }
 
     auto then_res = RewriteWithState(op->then_case, entry);
 
-    Stmt else_stmt;
+    Optional<SeqStmt> else_stmt;
     ProxyStateSet else_out = entry;
-    if (op->else_case.defined()) {
+    if (op->else_case.has_value()) {
       auto else_res = RewriteWithState(op->else_case.value(), entry);
-      else_stmt = else_res.stmt;
+      else_stmt = SeqStmt(std::move(else_res.stmt));
       else_out = else_res.out_state;
     }
 
     current_state_ = then_res.out_state.Union(else_out);
-    return IfThenElse(cond, then_res.stmt, else_stmt);
+    return If(cond, SeqStmt(std::move(then_res.stmt)), else_stmt, op->loc);
   }
 
-  Stmt VisitStmt_(const ForNode *op) final {
-    PrimExpr min = VisitExpr(op->min);
-    PrimExpr extent = VisitExpr(op->extent);
+  UnchangedOr<Stmt> Mutate_(const ForObj *op, InplaceMode inplace_mode) final {
+    PrimExpr begin =
+        this->Mutate(op->begin, inplace_mode).ValueOrUnchanged(op->begin);
+    PrimExpr end =
+        this->Mutate(op->end, inplace_mode).ValueOrUnchanged(op->end);
+    PrimExpr step =
+        this->Mutate(op->step, inplace_mode).ValueOrUnchanged(op->step);
 
     ProxyStateSet entry = current_state_;
 
-    // Determine whether the loop may execute zero times.
+    PrimExpr extent = Range::GetExtentFromBeginEnd(begin, end);
     bool may_be_zero = true;
-    if (const auto *imm = extent.as<IntImmNode>()) {
-      may_be_zero = imm->value == 0;
+    if (auto imm = AsConstInt(extent)) {
+      may_be_zero = (*imm == 0);
     }
 
     ProxyEventSummary body_summary = SummarizeProxyEvents(op->body);
 
     if (entry.MayBeGeneric() && body_summary.has_async &&
         !body_summary.has_generic) {
-      // The loop body performs async-proxy work but never performs generic
-      // shared-memory writes. If we start the loop in a possibly-generic state,
-      // the fixed-point header analysis would otherwise inject a fence in the
-      // loop body and execute it on every iteration. Hoist a single fence to
-      // the loop preheader instead.
       Stmt pre_fence = MakeFenceProxyAsyncStmt();
       ProxyStateSet loop_entry = ProxyStateSet::None();
       RewriteResult body_res = RewriteLoopBodyFixpoint(op->body, loop_entry);
@@ -494,8 +449,9 @@ private:
       current_state_ = may_be_zero ? loop_entry.Union(body_res.out_state)
                                    : body_res.out_state;
 
-      Stmt loop = For(op->loop_var, min, extent, op->kind, body_res.stmt,
-                      op->thread_binding, op->annotations, op->step, op->span);
+      Stmt loop = For(op->var, begin, end, step, op->kind,
+                      SeqStmt(std::move(body_res.stmt)), op->annotations,
+                      op->loc);
       return SeqStmt(Array<Stmt>{pre_fence, loop});
     }
 
@@ -503,34 +459,33 @@ private:
     current_state_ =
         may_be_zero ? entry.Union(body_res.out_state) : body_res.out_state;
 
-    return For(op->loop_var, min, extent, op->kind, body_res.stmt,
-               op->thread_binding, op->annotations, op->step, op->span);
+    return For(op->var, begin, end, step, op->kind,
+               SeqStmt(std::move(body_res.stmt)), op->annotations, op->loc);
   }
 
-  Stmt VisitStmt_(const WhileNode *op) final {
-    PrimExpr cond = VisitExpr(op->condition);
+  UnchangedOr<Stmt> Mutate_(const WhileObj *op,
+                            InplaceMode inplace_mode) final {
+    PrimExpr cond =
+        this->Mutate(op->condition, inplace_mode).ValueOrUnchanged(op->condition);
     ProxyStateSet entry = current_state_;
 
     ProxyEventSummary body_summary = SummarizeProxyEvents(op->body);
     if (entry.MayBeGeneric() && body_summary.has_async &&
         !body_summary.has_generic) {
-      // Similar to the for-loop case: when the loop body is a pure async-proxy
-      // region, a possibly-generic entry state would otherwise cause a fence to
-      // be inserted inside the loop body and executed on every iteration.
-      //
-      // Hoist a single fence to the loop preheader and start the loop in the
-      // reset state instead.
       Stmt pre_fence = MakeFenceProxyAsyncStmt();
       ProxyStateSet loop_entry = ProxyStateSet::None();
       RewriteResult body_res = RewriteLoopBodyFixpoint(op->body, loop_entry);
 
       current_state_ = loop_entry.Union(body_res.out_state);
-      return SeqStmt(Array<Stmt>{pre_fence, While(cond, body_res.stmt)});
+      return SeqStmt(Array<Stmt>{
+          pre_fence,
+          While(cond, SeqStmt(std::move(body_res.stmt)), op->loc),
+      });
     }
 
     RewriteResult body_res = RewriteLoopBodyFixpoint(op->body, entry);
     current_state_ = entry.Union(body_res.out_state);
-    return While(cond, body_res.stmt);
+    return While(cond, SeqStmt(std::move(body_res.stmt)), op->loc);
   }
 
   ProxyStateSet current_state_{ProxyStateSet::None()};
@@ -539,19 +494,15 @@ private:
 } // namespace
 
 tvm::transform::Pass InjectFenceProxy() {
-  auto pass_func = [](PrimFunc f, const IRModule &, const PassContext &) {
-    // fence.proxy.async is only meaningful on CUDA targets that expose the
-    // TMA / async-proxy programming model (sm_90+). On anything else the
-    // rewriter has no work to do, so skip it to keep the pipeline target-
-    // agnostic at its call sites.
+  auto pass_func = [](tirx::Function f, IRModule, const PassContext &) {
     auto target_opt = f->GetAttr<Target>(tvm::attr::kTarget);
-    if (!target_opt.defined() || !TargetHasBulkCopy(target_opt.value())) {
+    if (!target_opt.has_value() || !TargetHasBulkCopy(target_opt.value())) {
       return f;
     }
-    return ProxyFenceRewriter::Apply(f);
+    return ProxyFenceRewriter::Apply(std::move(f));
   };
-  return tirx::transform::CreatePrimFuncPass(pass_func, 0,
-                                             "tl.InjectFenceProxy", {});
+  return tirx::transform::CreateFunctionPass(pass_func, 0,
+                                             "tl.InjectFenceProxy");
 }
 
 TVM_FFI_STATIC_INIT_BLOCK() {

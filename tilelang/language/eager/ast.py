@@ -652,7 +652,7 @@ class DSLMutator(ast.NodeTransformer):
         # case 1: attribute(T, float32)
         if isinstance(annot, ast.Attribute) and annot.attr in dtypes._all_dtypes:
             eval_res = self._try_eval(annot)
-            if isinstance(eval_res, dtypes.dtype):
+            if isinstance(eval_res, (dtypes.dtype, dtypes.TaggedDType)):
                 self.extra_type_hints[name] = eval_res
                 return
 

@@ -5,56 +5,60 @@
  */
 
 #include "copy.h"
-#include "../transform/common/loop_fusion_utils.h"
-#include "../transform/loop_partition.h"
-#include "../transform/loop_vectorize.h"
-#include "span_utils.h"
-#include "support/check.h"
-#include "utils.h"
-#include <tvm/ir/cast.h>
-#include <tvm/runtime/logging.h>
-
-#include "builtin.h"
-#include <tvm/tirx/analysis.h>
-#include <tvm/tirx/op.h>
-#include <tvm/tirx/op_attr_types.h>
 
 #include <limits>
 #include <sstream>
+#include <string>
 #include <unordered_set>
 #include <vector>
 
+#include <dlpack/dlpack.h>
+#include <tvm/ffi/reflection/registry.h>
+#include <tvm/ir/prim/op.h>
+#include <tvm/runtime/logging.h>
+
+#include "builtin.h"
+#include "span_utils.h"
+#include "support/check.h"
+#include "support/tirx_compat.h"
+#include "utils.h"
+
 namespace tvm {
 namespace tl {
+
+// Forward declarations for transform/ helpers (declared without default
+// arguments to remain compatible with their definitions in
+// src/transform/loop_partition.h and src/transform/loop_vectorize.h).
+For VectorizeLoop(const For &loop, const LayoutMap &layout_map,
+                  int vectorize_hint, ffi::Optional<Target> target);
+Stmt LowerParallelLoop(For loop, const Fragment &loop_layout,
+                       PrimExpr thread_index, const AnalyzerContext *analyzer,
+                       const LayoutMap &layout_map,
+                       ffi::Optional<PrimExpr> predicate, bool parallel_loop,
+                       bool require_padding_guard,
+                       ffi::Optional<Target> target);
 
 using namespace tirx;
 using namespace ffi;
 
 Stmt LowerNormalCopy(const CopyNode &op, const LowerArgs &lower_args,
-                     arith::Analyzer *analyzer) {
+                     AnalyzerContext *analyzer) {
   bool is_cpu_target = lower_args.target->GetTargetDeviceType() == kDLCPU;
-  auto simt_loop = op.MakeSIMTLoop(analyzer);
-  auto fused_loop = Downcast<For>(ParallelLoopFuser::Fuse(simt_loop));
+  For simt_loop = op.MakeSIMTLoop(analyzer, lower_args.dtype_tags);
+  For fused_loop = FuseParallelLoops(simt_loop).as_or_throw<For>();
 
-  For vectorized_thread_loop;
   auto par_op = ParallelOp(fused_loop);
 
   if (is_cpu_target || IsLocalBuffer(op.src) || IsLocalBuffer(op.dst)) {
     if (IsLocalBuffer(op.src) && !IsLocalBuffer(op.dst)) {
-      // A conflict write only occurs when multiple threads write to the same
-      // global address. If any dst_range dimension's min depends on the thread
-      // index, each thread targets a distinct location and there is no
-      // conflict. The thread index is an expression: collect the variables it
-      // uses by identity (the real threadIdx.x Var on GPU; none when it is a
-      // constant, e.g. 0 on CPU).
-      std::unordered_set<const VarNode *> thread_index_vars;
-      tirx::UsesVar(lower_args.thread_index, [&](const VarNode *v) {
+      std::unordered_set<const VarObj *> thread_index_vars;
+      UsesVar(lower_args.thread_index, [&](const VarObj *v) {
         thread_index_vars.insert(v);
         return false;
       });
       bool dst_depends_on_thread = false;
       for (const auto &range : op.dst_range) {
-        if (tirx::UsesVar(range->min, [&](const VarNode *v) {
+        if (UsesVar(range->begin, [&](const VarObj *v) {
               return thread_index_vars.count(v) != 0;
             })) {
           dst_depends_on_thread = true;
@@ -67,8 +71,8 @@ Stmt LowerNormalCopy(const CopyNode &op, const LowerArgs &lower_args,
                       << "` may cause conflicted write.";
       }
     }
-    vectorized_thread_loop = VectorizeLoop(fused_loop, lower_args.layout_map);
-    return vectorized_thread_loop;
+    return VectorizeLoop(fused_loop, lower_args.layout_map,
+                         /*vectorize_hint=*/-1, lower_args.target);
   }
 
   std::vector<InferLevel> levels = {InferLevel::kCommon, InferLevel::kStrict,
@@ -86,31 +90,35 @@ Stmt LowerNormalCopy(const CopyNode &op, const LowerArgs &lower_args,
   return LowerParallelLoop(
       par_op->GetRoot(), loop_layout, lower_args.thread_index, analyzer,
       lower_args.layout_map, par_op->GetPredicate(lower_args.thread_index),
-      /*parallel_loop=*/true, par_op->LoopLayoutRequiresPaddingGuard());
+      /*parallel_loop=*/true, par_op->LoopLayoutRequiresPaddingGuard(),
+      lower_args.target);
 }
 
 namespace {
 
 TileOperator ApplyCopyBlockAnnotations(TileOperator tile_op,
                                        BlockAnnotations block_annotations) {
-  Copy copy = Downcast<Copy>(tile_op);
+  Copy copy = tile_op.as_or_throw<Copy>();
 
   // Safe because this handler is invoked immediately after TLOpBuilder creates
   // a fresh CopyNode, before the node escapes ParseOperator.
   auto *node = const_cast<CopyNode *>(copy.operator->());
   ICHECK(node != nullptr);
 
-  node->src_oob_safe_value = PrimExpr();
-  auto safe_value_map_obj = block_annotations.Get(attr::kSafeValueMap);
-  if (!safe_value_map_obj) {
-    return copy;
+  node->src_oob_safe_value = std::nullopt;
+  if (auto safe_value_map_obj = block_annotations.Get(attr::kSafeValueMap)) {
+    auto safe_value_map = safe_value_map_obj.value().cast<Map<Var, PrimExpr>>();
+    auto it = safe_value_map.find(node->src);
+    if (it != safe_value_map.end()) {
+      node->src_oob_safe_value = (*it).second;
+    }
   }
 
-  auto safe_value_map =
-      Downcast<Map<Var, PrimExpr>>(safe_value_map_obj.value());
-  auto it = safe_value_map.find(node->src->data);
-  if (it != safe_value_map.end()) {
-    node->src_oob_safe_value = (*it).second;
+  if (auto tags_obj = block_annotations.Get(kDtypeTagsAttr)) {
+    if (auto tags_map = tags_obj.value().try_cast<Map<Var, String>>()) {
+      node->src_dtype_tag = GetTensorDtypeTag(tags_map.value(), node->src);
+      node->dst_dtype_tag = GetTensorDtypeTag(tags_map.value(), node->dst);
+    }
   }
   return copy;
 }
@@ -145,7 +153,7 @@ LayoutMap InferCopyLayout(const CopyNode &op,
 }
 
 Stmt LowerCopyForTarget(const CopyNode &op, const LowerArgs &lower_args,
-                        arith::Analyzer *analyzer) {
+                        AnalyzerContext *analyzer) {
   return ResolveCopyImpl(lower_args.target).lower(op, lower_args, analyzer);
 }
 
@@ -172,79 +180,93 @@ const Im2ColImpl &ResolveIm2ColImpl(Target target) {
 }
 
 Stmt LowerIm2ColForTarget(const Im2ColOpNode &op, const LowerArgs &lower_args,
-                          arith::Analyzer *analyzer) {
+                          AnalyzerContext *analyzer) {
   return ResolveIm2ColImpl(lower_args.target).lower(op, lower_args, analyzer);
 }
 
 bool MatchAnyIm2ColTarget(Target /*target*/) { return true; }
 
 Stmt LowerIm2ColSIMT(const Im2ColOpNode &op, const LowerArgs &lower_args,
-                     arith::Analyzer *analyzer) {
-  const Buffer &src = op.src_;
-  const Buffer &dst = op.dst_;
-  const BufferRegion &dst_region = op.dstRegion_;
+                     AnalyzerContext *analyzer) {
+  const tirx::TensorVar &src = op.src_;
+  const tirx::TensorVar &dst = op.dst_;
+  const TensorRegion &dst_region = op.dstRegion_;
 
-  ICHECK(src->shape.size() == 4);
-  ICHECK(src->dtype == dst->dtype);
+  Array<PrimExpr> src_shape = src.shape();
+  ICHECK(src_shape.size() == 4);
+  ICHECK(src.dtype() == dst.dtype());
 
   size_t ndim = dst_region->region.size();
   ICHECK(ndim >= 2) << "im2col dstRegion must have at least 2 dims";
 
   PrimExpr block_m = dst_region->region[ndim - 2]->extent;
   PrimExpr block_k = dst_region->region[ndim - 1]->extent;
-  Var i("i", block_m.dtype());
-  Var j("j", block_k.dtype());
-  analyzer->Bind(i, Range::FromMinExtent(make_zero(i.dtype()), block_m));
-  analyzer->Bind(j, Range::FromMinExtent(make_zero(j.dtype()), block_k));
+  PrimVar i("i", block_m.ty());
+  PrimVar j("j", block_k.ty());
+  analyzer->Bind(i, Range::FromMinExtent(MakeZero(i.ty()), block_m));
+  analyzer->Bind(j, Range::FromMinExtent(MakeZero(j.ty()), block_k));
 
-  PrimExpr h_dim = src->shape[1];
-  PrimExpr w_dim = src->shape[2];
-  PrimExpr c_dim = src->shape[3];
+  PrimExpr h_dim = src_shape[1];
+  PrimExpr w_dim = src_shape[2];
+  PrimExpr c_dim = src_shape[3];
   PrimExpr out_h =
-      FloorDiv(h_dim + 2 * op.padding_ - (op.kernel_ - 1) * op.dilation_ - 1,
-               op.stride_) +
-      1;
+      prim::FloorDiv(h_dim + IntImm::Int32(2 * op.padding_) -
+                         IntImm::Int32((op.kernel_ - 1) * op.dilation_) -
+                         IntImm::Int32(1),
+                     IntImm::Int32(op.stride_)) +
+      IntImm::Int32(1);
   PrimExpr out_w =
-      FloorDiv(w_dim + 2 * op.padding_ - (op.kernel_ - 1) * op.dilation_ - 1,
-               op.stride_) +
-      1;
+      prim::FloorDiv(w_dim + IntImm::Int32(2 * op.padding_) -
+                         IntImm::Int32((op.kernel_ - 1) * op.dilation_) -
+                         IntImm::Int32(1),
+                     IntImm::Int32(op.stride_)) +
+      IntImm::Int32(1);
   PrimExpr out_hw = out_h * out_w;
 
   PrimExpr k = op.c_step_ * block_k + j;
   PrimExpr m = op.nhw_step_ * block_m + i;
-  PrimExpr access_h = FloorDiv(FloorMod(m, out_hw), out_w) * op.stride_ +
-                      FloorDiv(k, op.kernel_ * c_dim) * op.dilation_ -
-                      op.padding_;
-  PrimExpr access_w = FloorMod(m, out_w) * op.stride_ +
-                      FloorMod(FloorDiv(k, c_dim), op.kernel_) * op.dilation_ -
-                      op.padding_;
+  PrimExpr access_h =
+      prim::FloorDiv(prim::FloorMod(m, out_hw), out_w) *
+          IntImm::Int32(op.stride_) +
+      prim::FloorDiv(k, IntImm::Int32(op.kernel_) * c_dim) *
+          IntImm::Int32(op.dilation_) -
+      IntImm::Int32(op.padding_);
+  PrimExpr access_w =
+      prim::FloorMod(m, out_w) * IntImm::Int32(op.stride_) +
+      prim::FloorMod(prim::FloorDiv(k, c_dim), IntImm::Int32(op.kernel_)) *
+          IntImm::Int32(op.dilation_) -
+      IntImm::Int32(op.padding_);
 
-  PrimExpr in_bound = And(And(access_h >= make_zero(access_h.dtype()),
-                              access_w >= make_zero(access_w.dtype())),
-                          And(access_h < h_dim, access_w < w_dim));
+  PrimExpr in_bound =
+      prim::And(prim::And(access_h >= MakeZero(access_h.ty()),
+                          access_w >= MakeZero(access_w.ty())),
+                prim::And(access_h < h_dim, access_w < w_dim));
 
-  PrimExpr value = BufferLoad(
-      src, {FloorDiv(m, out_hw), access_h, access_w, FloorMod(k, c_dim)});
-  value = if_then_else(in_bound, value, make_zero(dst->dtype));
+  PrimExpr value = TensorLoad(
+      src, {prim::FloorDiv(m, out_hw), access_h, access_w,
+            prim::FloorMod(k, c_dim)});
+  value = tvm::if_then_else(in_bound, value, MakeZero(dst.dtype()));
 
   Array<PrimExpr> dst_indices;
   dst_indices.reserve(ndim);
   for (size_t dim = 0; dim < ndim; ++dim) {
     const Range &range = dst_region->region[dim];
     if (dim == ndim - 2) {
-      dst_indices.push_back(range->min + i);
+      dst_indices.push_back(range->begin + i);
     } else if (dim == ndim - 1) {
-      dst_indices.push_back(range->min + j);
+      dst_indices.push_back(range->begin + j);
     } else {
-      dst_indices.push_back(range->min);
+      dst_indices.push_back(range->begin);
     }
   }
 
-  Stmt body = BufferStore(dst, value, dst_indices);
-  body = For(j, make_zero(j.dtype()), block_k, ForKind::kParallel, body);
-  body = For(i, make_zero(i.dtype()), block_m, ForKind::kParallel, body);
+  Stmt body = TensorStore(dst, dst_indices, value);
+  body = For(j, MakeZero(j.ty()), block_k, MakeOne(j.ty()), ForKind::kParallel,
+             SeqStmt({body}));
+  body = For(i, MakeZero(i.ty()), block_m, MakeOne(i.ty()), ForKind::kParallel,
+             SeqStmt({body}));
 
-  auto fused_loop = Downcast<For>(ParallelLoopFuser::Fuse(Downcast<For>(body)));
+  For fused_loop = FuseParallelLoops(body).as_or_throw<For>();
   auto par_op = ParallelOp(fused_loop);
   std::vector<InferLevel> levels = {InferLevel::kCommon, InferLevel::kStrict,
                                     InferLevel::kFree};
@@ -261,7 +283,8 @@ Stmt LowerIm2ColSIMT(const Im2ColOpNode &op, const LowerArgs &lower_args,
   return LowerParallelLoop(
       par_op->GetRoot(), loop_layout, lower_args.thread_index, analyzer,
       lower_args.layout_map, par_op->GetPredicate(lower_args.thread_index),
-      /*parallel_loop=*/true, par_op->LoopLayoutRequiresPaddingGuard());
+      /*parallel_loop=*/true, par_op->LoopLayoutRequiresPaddingGuard(),
+      lower_args.target);
 }
 
 bool RegisterDefaultIm2Col() {
@@ -293,53 +316,41 @@ void RegisterIm2ColImpl(Im2ColImpl impl) {
   Im2ColImplRegistry().push_back(impl);
 }
 
-// Constructs a Copy operator node from call arguments and annotations.
-// args[0]: source region, args[1]: destination region
-// annotations: Map containing common SIMT hints and backend-specific metadata.
-Copy::Copy(Array<PrimExpr> args, Map<String, ObjectRef> annotations) {
+Copy::Copy(Array<Expr> args, OpAnnotations annotations) {
   ObjectPtr<CopyNode> node = make_object<CopyNode>();
   auto src_access = NormalizeToAccessRegion(args[0], kAccessRead);
   auto dst_access = NormalizeToAccessRegion(args[1], kAccessWrite);
-  node->src = src_access.region->buffer;
-  node->dst = dst_access.region->buffer;
+  node->src = src_access.region->source.as_or_throw<tirx::TensorVar>();
+  node->dst = dst_access.region->source.as_or_throw<tirx::TensorVar>();
   node->src_range = src_access.region->region;
   node->dst_range = dst_access.region->region;
   node->SetAccessRegions({src_access, dst_access});
-  // Copy annotations from the Call node
-  node->annotations = annotations;
-  if (auto dst_block = node->annotations.Get("dst_block")) {
-    if (auto int_imm = dst_block->as<IntImmNode>()) {
-      if (int_imm->value != -1) {
-        node->dst_block = Integer(int_imm->value);
-      }
-    } else {
-      node->dst_block = Downcast<PrimExpr>(dst_block.value());
+  node->annotations = std::move(annotations);
+  if (auto dst_block_int = TryGetIntAnnotation(node->annotations, "dst_block")) {
+    if (*dst_block_int != -1) {
+      node->dst_block = IntImm::Int32(*dst_block_int);
     }
+  } else if (auto dst_block = node->annotations.Get("dst_block")) {
+    node->dst_block = dst_block.value().cast<PrimExpr>();
   }
   data_ = std::move(node);
 }
 
-// Creates a shallow clone of this CopyNode.
 TileOperator CopyNode::Clone() const {
   auto op = make_object<CopyNode>(*this);
   if (par_op_.defined()) {
-    op->par_op_ = Downcast<ParallelOp>(par_op_->Clone());
+    op->par_op_ = par_op_->Clone().as_or_throw<ParallelOp>();
   }
   return Copy(op);
 }
 
-// Creates iterator variables for dimensions with extent > 1.
-Array<IterVar> CopyNode::MakeIterVars() const {
-  // Choose the range set from the lowest-level memory scope between src and
-  // dst. Scope levels: global < shared/shared.dyn/shared.tmem < local.fragment
-  // (fragment)
-  auto scope_level = [](const Buffer &b) -> int {
-    String s = b.scope();
+LoopVarRanges CopyNode::MakeIterVars() const {
+  auto scope_level = [](const tirx::TensorVar &b) -> int {
+    const String &s = b.scope().name();
     if (s == "local.fragment" || s == "local")
       return 2;
     if (s == "shared" || s == "shared.dyn" || s == "shared.tmem")
       return 1;
-    // default to global level for unknown scopes
     return 0;
   };
 
@@ -348,93 +359,81 @@ Array<IterVar> CopyNode::MakeIterVars() const {
   bool base_is_src = (src_level >= dst_level);
   const Array<Range> &base_ranges = base_is_src ? src_range : dst_range;
 
-  // Sanity check: when switching away from the original (src_range),
-  // ensure the chosen base ranges are not provably smaller than the original
-  // per dimension. This guards against generating undersized loop domains.
-  // Improved logic: use two pointers to traverse both base_ranges and
-  // src_range, skipping dimensions with extent == 1. The number of non-1
-  // extents must match.
-  arith::Analyzer analyzer;
+  AnalyzerContext analyzer;
 
   size_t base_dim = 0, src_dim = 0;
   while (base_dim < base_ranges.size() && src_dim < src_range.size()) {
-    // Skip base extents that are 1
     while (base_dim < base_ranges.size() &&
-           is_one(base_ranges[base_dim]->extent)) {
+           prim::IsOne(base_ranges[base_dim]->extent)) {
       ++base_dim;
     }
-    // Skip src extents that are 1
-    while (src_dim < src_range.size() && is_one(src_range[src_dim]->extent)) {
+    while (src_dim < src_range.size() &&
+           prim::IsOne(src_range[src_dim]->extent)) {
       ++src_dim;
     }
-    // Both indices now at non-1, or at end
     if (base_dim < base_ranges.size() && src_dim < src_range.size()) {
       PrimExpr base_ext = base_ranges[base_dim]->extent;
       PrimExpr src_ext = src_range[src_dim]->extent;
-      // Only fail if base extent is provably smaller than src extent
       if (analyzer.CanProve(base_ext < src_ext)) {
         std::ostringstream oss;
         oss << "Selected loop range is smaller than original src range at "
                "matched non-1 dimension: "
             << "base(extent=" << base_ext
             << ", scope=" << (base_is_src ? src.scope() : dst.scope())
-            << ", min=" << base_ranges[base_dim]->min
+            << ", min=" << base_ranges[base_dim]->begin
             << ", base_dim=" << base_dim << ") < src(extent=" << src_ext
-            << ", min=" << src_range[src_dim]->min << ", src_dim=" << src_dim
+            << ", min=" << src_range[src_dim]->begin << ", src_dim=" << src_dim
             << ", scope=" << src.scope() << ") for src=" << src->name
             << ", dst=" << dst->name << "\n";
         oss << "src buffer: " << src->name << ", scope=" << src.scope() << "\n";
         oss << "dst buffer: " << dst->name << ", scope=" << dst.scope() << "\n";
         oss << "base_ranges[" << base_dim
-            << "]: min=" << base_ranges[base_dim]->min
+            << "]: min=" << base_ranges[base_dim]->begin
             << ", extent=" << base_ext << "\n";
-        oss << "src_ranges[" << src_dim << "]: min=" << src_range[src_dim]->min
+        oss << "src_ranges[" << src_dim << "]: min=" << src_range[src_dim]->begin
             << ", extent=" << src_ext << "\n";
-        LOG(FATAL) << oss.str() << SpanHintSuffix({dst->span, src->span});
+        LOG(FATAL) << oss.str() << SpanHintSuffix({dst->loc, src->loc});
       }
       ++base_dim;
       ++src_dim;
     }
   }
 
-  // Any remaining unmatched dimensions in either range must all have extent ==
-  // 1
   while (base_dim < base_ranges.size()) {
-    ICHECK(is_one(base_ranges[base_dim]->extent))
+    ICHECK(prim::IsOne(base_ranges[base_dim]->extent))
         << "base_ranges has extra non-1 extent at dim " << base_dim;
     ++base_dim;
   }
   while (src_dim < src_range.size()) {
-    ICHECK(is_one(src_range[src_dim]->extent))
+    ICHECK(prim::IsOne(src_range[src_dim]->extent))
         << "src_range has extra non-1 extent at dim " << src_dim;
     ++src_dim;
   }
 
-  Array<IterVar> loop_vars;
+  LoopVarRanges loop_vars;
   size_t idx = 0;
   for (size_t i = 0; i < base_ranges.size(); i++) {
-    if (is_one(base_ranges[i]->extent))
+    if (prim::IsOne(base_ranges[i]->extent))
       continue;
-    Var var = Var(std::string{char('i' + idx)}, base_ranges[i]->extent->dtype);
+    PrimVar var(std::string{static_cast<char>('i' + idx)},
+                base_ranges[i]->extent.ty());
     idx++;
-    loop_vars.push_back(
-        {Range(0, base_ranges[i]->extent), var, IterVarType::kDataPar});
+    loop_vars.emplace_back(
+        var, Range::FromMinExtent(MakeZero(var.ty()), base_ranges[i]->extent));
   }
   return loop_vars;
 }
 
-// Generates index expressions for accessing src (src_dst=0) or dst (src_dst=1)
-// buffers.
-Array<PrimExpr> CopyNode::MakeIndices(const Array<IterVar> &ivs,
+Array<PrimExpr> CopyNode::MakeIndices(const LoopVarRanges &ivs,
                                       int src_dst) const {
   Array<PrimExpr> indices;
   Array<Range> ranges = src_dst == 0 ? src_range : dst_range;
   size_t idx = 0;
   for (size_t i = 0; i < ranges.size(); i++) {
-    if (is_one(ranges[i]->extent))
-      indices.push_back(ranges[i]->min);
+    if (prim::IsOne(ranges[i]->extent))
+      indices.push_back(ranges[i]->begin);
     else {
-      indices.push_back(ranges[i]->min + ivs[idx]->var);
+      indices.push_back(ranges[i]->begin + ivs[idx].first);
       idx++;
     }
   }
@@ -444,53 +443,54 @@ Array<PrimExpr> CopyNode::MakeIndices(const Array<IterVar> &ivs,
   return indices;
 }
 
-// Builds a boundary predicate for memory accesses.
-// Returns a conjunction of bounds checks, or empty PrimExpr if all checks pass.
-PrimExpr CopyNode::MakePredicate(arith::Analyzer *analyzer,
-                                 const Array<IterVar> &ivs,
-                                 Array<PrimExpr> extents, int src_dst) const {
+Optional<PrimExpr> CopyNode::MakePredicate(AnalyzerContext *analyzer,
+                                           const LoopVarRanges &ivs,
+                                           Array<PrimExpr> extents,
+                                           int src_dst) const {
   Array<Range> ranges = src_dst == 0 ? src_range : dst_range;
 
   Array<PrimExpr> cond_list;
   ICHECK(extents.size() == ranges.size()) << extents << " " << ranges;
   size_t idx = 0;
   for (size_t i = 0; i < ranges.size(); i++) {
-    if (is_one(ranges[i]->extent))
+    if (prim::IsOne(ranges[i]->extent))
       continue;
-    PrimExpr cond = ranges[i]->min + ivs[idx]->var < extents[i];
-    if (!analyzer->CanProve(cond, arith::ProofStrength::kSymbolicBound)) {
+    PrimExpr idx_expr = ranges[i]->begin + ivs[idx].first;
+    PrimExpr cond = idx_expr < extents[i];
+    if (!analyzer->CanProve(cond, sym::ProofStrength::kSymbolicBound)) {
       cond_list.push_back(cond);
     }
-    cond = ranges[i]->min + ivs[idx]->var >= 0;
-    if (!analyzer->CanProve(cond, arith::ProofStrength::kSymbolicBound)) {
+    cond = idx_expr >= MakeZero(idx_expr.ty());
+    if (!analyzer->CanProve(cond, sym::ProofStrength::kSymbolicBound)) {
       cond_list.push_back(cond);
     }
     idx++;
   }
   if (cond_list.empty())
-    return {};
-  else {
-    PrimExpr cond = cond_list[0];
-    for (size_t i = 1; i < cond_list.size(); i++)
-      cond = And(cond, cond_list[i]);
-    return cond;
-  }
+    return std::nullopt;
+  PrimExpr cond = cond_list[0];
+  for (size_t i = 1; i < cond_list.size(); i++)
+    cond = prim::And(cond, cond_list[i]);
+  return cond;
 }
 
-// Constructs a SIMT-style nested loop that implements the copy.
-For CopyNode::MakeSIMTLoop(arith::Analyzer *analyzer) const {
-  if (IsFP4UnpackLoad(src, dst)) {
+For CopyNode::MakeSIMTLoop(AnalyzerContext *analyzer,
+                           const Map<Var, String> &dtype_tags) const {
+  Optional<String> effective_dst_tag =
+      dst_dtype_tag.has_value() ? dst_dtype_tag
+                                : GetTensorDtypeTag(dtype_tags, dst);
+  if (IsFP4UnpackLoad(src, dst, effective_dst_tag)) {
     LOG(FATAL) << "SIMT copy from packed global float4_e2m1fn to unpacked "
                << "shared float4_e2m1_unpacked is not supported; use "
                << "T.tma_copy() for FP4 unpack loads (src=" << src->name
                << ", dst=" << dst->name << ").";
   }
 
-  Array<IterVar> loop_vars = MakeIterVars();
+  LoopVarRanges loop_vars = MakeIterVars();
   bool is_scalar = loop_vars.empty();
 
-  for (const auto &iv : loop_vars)
-    analyzer->Bind(iv->var, iv->dom);
+  for (const auto &[var, dom] : loop_vars)
+    analyzer->Bind(var, dom);
   ICHECK(loop_vars.size() <= src_range.size())
       << "loop_vars.size() = " << loop_vars.size()
       << ", src_range.size() = " << src_range.size() << ", src = " << src->name
@@ -504,31 +504,36 @@ For CopyNode::MakeSIMTLoop(arith::Analyzer *analyzer) const {
   Array<PrimExpr> src_indices = MakeIndices(loop_vars, 0);
   Array<PrimExpr> dst_indices = MakeIndices(loop_vars, 1);
 
-  PrimExpr src_predicate = MakePredicate(analyzer, loop_vars, src->shape, 0);
-  PrimExpr dst_predicate = MakePredicate(analyzer, loop_vars, dst->shape, 1);
+  Optional<PrimExpr> src_predicate =
+      MakePredicate(analyzer, loop_vars, src.shape(), 0);
+  Optional<PrimExpr> dst_predicate =
+      MakePredicate(analyzer, loop_vars, dst.shape(), 1);
 
-  PrimExpr value = BufferLoad(src, src_indices);
-  if (src->dtype != dst->dtype)
-    value = Cast(dst->dtype, value);
-  if (src_predicate.defined()) {
-    PrimExpr safe_value = make_zero(src->dtype);
-    if (src_oob_safe_value.defined()) {
+  PrimExpr value = TensorLoad(src, src_indices);
+  if (src.dtype() != dst.dtype())
+    value = prim::cast(value, dst.dtype());
+  if (src_predicate.has_value()) {
+    PrimExpr safe_value = MakeZero(src.dtype());
+    if (src_oob_safe_value.has_value()) {
       safe_value = src_oob_safe_value.value();
     }
-    if (safe_value.dtype() != dst->dtype)
-      safe_value = Cast(dst->dtype, safe_value);
-    value = if_then_else(src_predicate, value, analyzer->Simplify(safe_value));
+    if (safe_value.ty() != dst.dtype())
+      safe_value = prim::cast(safe_value, dst.dtype());
+    value = tvm::if_then_else(src_predicate.value(), value,
+                              analyzer->Simplify(safe_value));
   }
 
-  Stmt body = BufferStore(dst, value, dst_indices);
-  if (dst_predicate.defined())
-    body = IfThenElse(dst_predicate, body);
+  Stmt body = TensorStore(dst, dst_indices, value);
+  if (dst_predicate.has_value())
+    body = If(dst_predicate.value(), SeqStmt({body}));
   if (is_scalar) {
-    return For(Var("i"), 0, 1, ForKind::kSerial, body);
+    PrimVar i_var("i", PrimType::Int(32));
+    return For(i_var, IntImm::Int32(0), IntImm::Int32(1), IntImm::Int32(1),
+               ForKind::kDefault, SeqStmt({body}));
   }
 
-  for (int i = loop_vars.size() - 1; i >= 0; i--) {
-    Map<String, ObjectRef> loop_annotations;
+  for (int i = static_cast<int>(loop_vars.size()) - 1; i >= 0; i--) {
+    Map<String, Any> loop_annotations;
 
     // Only attach the parallel related annotations on the outermost loop (i ==
     // 0)
@@ -544,10 +549,12 @@ For CopyNode::MakeSIMTLoop(arith::Analyzer *analyzer) const {
       }
     }
 
-    body = For(loop_vars[i]->var, 0, loop_vars[i]->dom->extent,
-               ForKind::kParallel, body, std::nullopt, loop_annotations);
+    const PrimVar &var = loop_vars[i].first;
+    const Range &dom = loop_vars[i].second;
+    body = For(var, MakeZero(var.ty()), dom->extent, MakeOne(var.ty()),
+               ForKind::kParallel, SeqStmt({body}), loop_annotations);
   }
-  return Downcast<For>(body);
+  return body.as_or_throw<For>();
 }
 
 LayoutMap CopyNode::InferLayout(const LayoutInferArgs &layout_args,
@@ -558,134 +565,116 @@ LayoutMap CopyNode::InferLayout(const LayoutInferArgs &layout_args,
 LayoutMap CopyNode::InferSIMTLayout(const LayoutInferArgs &layout_args,
                                     InferLevel level) const {
   if (!par_op_.defined()) {
-    arith::Analyzer analyzer;
-    par_op_ = ParallelOp(MakeSIMTLoop(&analyzer));
+    AnalyzerContext analyzer;
+    par_op_ = ParallelOp(MakeSIMTLoop(&analyzer, layout_args.dtype_tags));
   }
   return par_op_->InferLayout(layout_args, level);
 }
-// Lowers the copy operation by dispatching to the selected target
-// implementation.
+
 Stmt CopyNode::Lower(const LowerArgs &lower_args,
-                     arith::Analyzer *analyzer) const {
+                     AnalyzerContext *analyzer) const {
   return LowerCopyForTarget(*this, lower_args, analyzer);
 }
 
-// Constructs an Im2ColOp node from call arguments.
-// args: src, dst, nhw_step, c_step, kernel, stride, dilation, padding.
-// The CUDA-only eviction_policy hint rides in the annotations map.
-Im2ColOp::Im2ColOp(Array<PrimExpr> args, Map<String, ObjectRef> annotations) {
+Im2ColOp::Im2ColOp(Array<Expr> args, OpAnnotations annotations) {
   ObjectPtr<Im2ColOpNode> node = make_object<Im2ColOpNode>();
   auto src_access = NormalizeToAccessRegion(args[0], kAccessRead);
   auto dst_access = NormalizeToAccessRegion(args[1], kAccessWrite);
   node->srcRegion_ = src_access.region;
   node->dstRegion_ = dst_access.region;
   node->SetAccessRegions({src_access, dst_access});
-  node->src_ = node->srcRegion_->buffer;
-  node->dst_ = node->dstRegion_->buffer;
-  node->nhw_step_ = args[2];
-  node->c_step_ = args[3];
-  node->kernel_ = args[4].as<IntImm>().value()->value;
-  node->stride_ = args[5].as<IntImm>().value()->value;
-  node->dilation_ = args[6].as<IntImm>().value()->value;
-  node->padding_ = args[7].as<IntImm>().value()->value;
-  if (auto val = annotations.Get("eviction_policy")) {
-    const auto *int_val = val->as<IntImmNode>();
-    ICHECK(int_val) << "eviction_policy annotation must be IntImmNode";
-    node->eviction_policy_ = int_val->value;
+  node->src_ = node->srcRegion_->source.as_or_throw<tirx::TensorVar>();
+  node->dst_ = node->dstRegion_->source.as_or_throw<tirx::TensorVar>();
+  node->nhw_step_ = args[2].as_or_throw<PrimExpr>();
+  node->c_step_ = args[3].as_or_throw<PrimExpr>();
+  node->kernel_ = static_cast<int>(IntImmVal(args[4].as_or_throw<IntImm>()));
+  node->stride_ = static_cast<int>(IntImmVal(args[5].as_or_throw<IntImm>()));
+  node->dilation_ = static_cast<int>(IntImmVal(args[6].as_or_throw<IntImm>()));
+  node->padding_ = static_cast<int>(IntImmVal(args[7].as_or_throw<IntImm>()));
+  if (auto val = TryGetIntAnnotation(annotations, "eviction_policy")) {
+    node->eviction_policy_ = static_cast<int>(*val);
+  } else {
+    ICHECK(!annotations.count("eviction_policy"))
+        << "eviction_policy annotation must be an integer";
   }
-  node->annotations_ = annotations;
+  node->annotations_ = std::move(annotations);
   data_ = std::move(node);
 }
 
-// Creates a shallow copy of this Im2ColOpNode.
 TileOperator Im2ColOpNode::Clone() const {
   auto op = make_object<Im2ColOpNode>(*this);
   return Im2ColOp(op);
 }
 
 Stmt Im2ColOpNode::Lower(const LowerArgs &lower_args,
-                         arith::Analyzer *analyzer) const {
+                         AnalyzerContext *analyzer) const {
   return LowerIm2ColForTarget(*this, lower_args, analyzer);
 }
 
-// Register the Copy operation with TVM's TIR system
-// This makes the copy operation available for use in TVM programs
-// - Takes 2 inputs (src_buffer, dst_buffer); options ride in annotations.
-// - Marked as opaque since it has side effects (memory writes)
-TIR_REGISTER_TL_TILE_OP(Copy, copy)
-    .set_attr<OpBlockAnnotationHandlerFunc>(kTLOpBlockAnnotationHandler,
-                                            ApplyCopyBlockAnnotations)
-    .set_num_inputs(2)
-    .set_attr<TCallEffectKind>("TCallEffectKind",
-                               Integer(CallEffectKind::kOpaque));
-
-TVM_REGISTER_OP("tl.tileop.async_copy")
-    .set_attr<TScriptPrinterName>("TScriptPrinterName", "async_copy")
-    .set_attr<OpBuilderFunc>("TLOpBuilder",
-                             [](Array<PrimExpr> args,
-                                Map<String, ObjectRef> annotations) {
-                               Map<String, ObjectRef> ann = annotations;
-                               ann.Set("is_async_copy",
-                                       IntImm(DataType::Int(32), 1));
-                               return Copy(args, ann);
-                             })
-    .set_attr<OpBlockAnnotationHandlerFunc>(kTLOpBlockAnnotationHandler,
-                                            ApplyCopyBlockAnnotations)
-    .set_num_inputs(2)
-    .set_attr<TCallEffectKind>("TCallEffectKind",
-                               Integer(CallEffectKind::kOpaque));
-
-// Register the tma_copy operation — same as copy but forces TMA path
-// and emits only expect_tx + tma_load (no wait).
-TVM_REGISTER_OP("tl.tileop.tma_copy")
-    .set_attr<TScriptPrinterName>("TScriptPrinterName", "tma_copy")
-    .set_attr<OpBuilderFunc>("TLOpBuilder",
-                             [](Array<PrimExpr> args,
-                                Map<String, ObjectRef> annotations) {
-                               Map<String, ObjectRef> ann = annotations;
-                               ann.Set("is_tma_copy",
-                                       IntImm(DataType::Int(32), 1));
-                               return Copy(args, ann);
-                             })
-    .set_attr<OpBlockAnnotationHandlerFunc>(kTLOpBlockAnnotationHandler,
-                                            ApplyCopyBlockAnnotations)
-    .set_num_inputs(2)
-    .set_attr<TCallEffectKind>("TCallEffectKind",
-                               Integer(CallEffectKind::kOpaque));
-
-// Layout inference hook - returns empty map (no layout suggestions).
 LayoutMap Im2ColOpNode::InferLayout(const LayoutInferArgs &layout_args,
                                     InferLevel level) const {
   return {};
 }
 
-// Register the Im2Col operation with TVM's TIR system
-// This operation performs im2col transformation for 2D convolutions using a
-// target-specific lowering.
-// - Takes 8 inputs: src_buffer, dst_buffer, nhw_step, c_step, kernel, stride,
-// dilation, padding; the CUDA eviction_policy hint rides in annotations
-// - Marked as opaque since it has side effects (memory writes)
-TIR_REGISTER_TL_TILE_OP(Im2ColOp, im2col)
-    .set_num_inputs(8)
-    .set_attr<TCallEffectKind>("TCallEffectKind",
-                               Integer(CallEffectKind::kOpaque));
+TIR_REGISTER_TL_TILE_OP(Copy, copy)
 
-// Deprecated compatibility alias. Prefer tl.tileop.im2col; this alias is
-// scheduled for removal in TileLang 0.14.0.
-TVM_REGISTER_OP("tl.tileop.c2d_im2col")
-    .set_attr<TScriptPrinterName>("TScriptPrinterName", "c2d_im2col")
-    .set_attr<OpBuilderFunc>("TLOpBuilder",
-                             [](Array<PrimExpr> args,
-                                Map<String, ObjectRef> annotations) {
-                               return Im2ColOp(args, annotations);
-                             })
-    .set_num_inputs(8)
-    .set_attr<TCallEffectKind>("TCallEffectKind",
-                               Integer(CallEffectKind::kOpaque));
+TIR_REGISTER_TL_TILE_OP(Im2ColOp, im2col)
 
 TVM_FFI_STATIC_INIT_BLOCK() {
+  OpDef("tl.tileop.copy")
+      .set_attr<OpBlockAnnotationHandlerFunc>(kTLOpBlockAnnotationHandler,
+                                              ApplyCopyBlockAnnotations,
+                                              /*override=*/true);
+
+  OpDef("tl.tileop.async_copy")
+      .set_attr<OpBuilderFunc>(
+          "TLOpBuilder",
+          [](Array<Expr> args, OpAnnotations annotations) -> TileOperator {
+            OpAnnotations ann = annotations;
+            ann.Set("is_async_copy", IntImm::Int32(1));
+            return Copy(std::move(args), std::move(ann));
+          },
+          /*override=*/true)
+      .set_attr<OpBlockAnnotationHandlerFunc>(kTLOpBlockAnnotationHandler,
+                                              ApplyCopyBlockAnnotations,
+                                              /*override=*/true)
+      .set_attr(tvm::op_attr::kCallEffectKind, CallEffectKind::kOpaque,
+                /*override=*/true)
+      .expose();
+
+  OpDef("tl.tileop.tma_copy")
+      .set_attr<OpBuilderFunc>(
+          "TLOpBuilder",
+          [](Array<Expr> args, OpAnnotations annotations) -> TileOperator {
+            OpAnnotations ann = annotations;
+            ann.Set("is_tma_copy", IntImm::Int32(1));
+            return Copy(std::move(args), std::move(ann));
+          },
+          /*override=*/true)
+      .set_attr<OpBlockAnnotationHandlerFunc>(kTLOpBlockAnnotationHandler,
+                                              ApplyCopyBlockAnnotations,
+                                              /*override=*/true)
+      .set_attr(tvm::op_attr::kCallEffectKind, CallEffectKind::kOpaque,
+                /*override=*/true)
+      .expose();
+
+  // Deprecated compatibility alias. Prefer tl.tileop.im2col.
+  OpDef("tl.tileop.c2d_im2col")
+      .set_attr<OpBuilderFunc>(
+          "TLOpBuilder",
+          [](Array<Expr> args, OpAnnotations annotations) -> TileOperator {
+            return Im2ColOp(std::move(args), std::move(annotations));
+          },
+          /*override=*/true)
+      .set_attr(tvm::op_attr::kCallEffectKind, CallEffectKind::kOpaque,
+                /*override=*/true)
+      .expose();
+
   CopyNode::RegisterReflection();
   Im2ColOpNode::RegisterReflection();
+  RegisterMetadataDocTranslate<CopyNode>();
+  RegisterMetadataDocTranslate<Im2ColOpNode>();
 }
+
 } // namespace tl
 } // namespace tvm

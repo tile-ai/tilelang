@@ -1,5 +1,6 @@
-from tvm import tirx
+from tvm_tirx import ir
 
+from tilelang.language.tir.op import call_intrin
 
 __all__ = [
     "pdl_trigger",
@@ -7,15 +8,15 @@ __all__ = [
 ]
 
 
-def pdl_trigger() -> tirx.PrimExpr:
-    return tirx.call_intrin(
+def pdl_trigger() -> ir.Expr:
+    return call_intrin(
         "void",
-        tirx.op.Op.get("tl.pdl_trigger"),
+        ir.Op.get("tl.pdl_trigger"),
     )
 
 
-def pdl_sync() -> tirx.PrimExpr:
-    return tirx.call_intrin(
+def pdl_sync() -> ir.Expr:
+    return call_intrin(
         "void",
-        tirx.op.Op.get("tl.pdl_sync"),
+        ir.Op.get("tl.pdl_sync"),
     )

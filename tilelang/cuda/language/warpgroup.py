@@ -1,7 +1,7 @@
 """The language interface for tl programs."""
 
-from tvm.tirx.script.builder.frame import TIRFrame
-from tvm.ffi import register_object
+from tvm_ffi import register_object
+from tvm_tirx.script.ir_builder.frame import StmtFrame
 from tilelang import _ffi_api
 from tilelang.language.kernel import get_thread_bindings, get_thread_extents
 
@@ -9,9 +9,9 @@ __all__ = ["WarpSpecialize", "WarpSpecializeFrame", "ws"]
 
 
 @register_object("tl.WarpSpecializeFrame")
-class WarpSpecializeFrame(TIRFrame):
+class WarpSpecializeFrame(StmtFrame):
     """
-    WarpSpecializeFrame is a custom TIRFrame that manages warp group indices
+    WarpSpecializeFrame is a custom StmtFrame that manages warp group indices
     and handles the entry and exit of the kernel launch scope.
     """
 

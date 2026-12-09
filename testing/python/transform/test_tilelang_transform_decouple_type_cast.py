@@ -4,8 +4,11 @@ import pytest
 import tilelang
 import tilelang.language as T
 import tilelang.testing
+import tvm_ffi
 from tilelang import tvm as tvm
 from tilelang.transform import DecoupleTypeCast
+from tvm_tirx import ir, tirx
+from tvm_tirx.script.ir_builder import tirx as T_ib
 
 
 def _check(original, transformed):
@@ -30,11 +33,8 @@ def test_local_to_memory():
     @T.prim_func
     def after(b: T.Tensor[(16,), T.float4_e2m1fn]):
         b_frag = T.alloc_local((16,), T.float32)
-        with T.sblock("decoupled_cast"):
-            T.sblock_attr({"lexical_alloc_scope": 1})
-            T.reads()
-            T.writes()
-            b_local_cast = T.decl_buffer((16,), T.float4_e2m1fn, scope="local")
+        with T_ib.region("tl.lexical_alloc_scope", []):
+            b_local_cast = T.alloc_local((16,), T.float4_e2m1fn)
             for i in T.vectorized(16):
                 b_local_cast[i] = T.cast(b_frag[i], T.float4_e2m1fn)
             for i_copy in T.vectorized(16):
@@ -55,13 +55,10 @@ def test_memory_to_local():
     @T.prim_func
     def after(b: T.Tensor[(16,), T.float4_e2m1fn]):
         b_frag = T.alloc_local((16,), T.float32)
-        with T.sblock("decoupled_cast"):
-            T.sblock_attr({"lexical_alloc_scope": 1})
-            T.reads()
-            T.writes()
-            b_local_cast = T.decl_buffer((16,), T.float4_e2m1fn, scope="local")
+        with T_ib.region("tl.lexical_alloc_scope", []):
+            b_local_cast = T.alloc_local((16,), T.float4_e2m1fn)
             for i in T.vectorized(16):
-                b_local_cast[i] = b_frag[i]
+                b_local_cast[i] = T.cast(b_frag[i], T.float4_e2m1fn)
             for i_copy in T.vectorized(16):
                 b[i_copy] = b_local_cast[i_copy]
 
@@ -80,11 +77,8 @@ def test_local_to_memory_nonzero_min():
     @T.prim_func
     def after(b: T.Tensor[(8,), T.float16]):
         b_frag = T.alloc_local((8,), T.float32)
-        with T.sblock("decoupled_cast"):
-            T.sblock_attr({"lexical_alloc_scope": 1})
-            T.reads()
-            T.writes()
-            b_local_cast = T.decl_buffer((4,), T.float16, scope="local")
+        with T_ib.region("tl.lexical_alloc_scope", []):
+            b_local_cast = T.alloc_local((4,), T.float16)
             for i in T.vectorized(2, 6):
                 b_local_cast[i - 2] = T.cast(b_frag[i], T.float16)
             for i_copy in T.vectorized(2, 6):
@@ -105,11 +99,8 @@ def test_memory_to_local_nonzero_min():
     @T.prim_func
     def after(b: T.Tensor[(8,), T.float16]):
         b_frag = T.alloc_local((8,), T.float32)
-        with T.sblock("decoupled_cast"):
-            T.sblock_attr({"lexical_alloc_scope": 1})
-            T.reads()
-            T.writes()
-            b_local_cast = T.decl_buffer((4,), T.float16, scope="local")
+        with T_ib.region("tl.lexical_alloc_scope", []):
+            b_local_cast = T.alloc_local((4,), T.float16)
             for i_copy in T.vectorized(2, 6):
                 b_local_cast[i_copy - 2] = b[i_copy]
             for i in T.vectorized(2, 6):
@@ -121,53 +112,54 @@ def test_memory_to_local_nonzero_min():
 @pytest.mark.parametrize("loop_min", [2, "symbolic"])
 def test_decouple_preserves_logical_loop_domain(loop_min):
     """RMW staging uses ordinals while all three loops retain their domain."""
-    tir = tvm.tirx
     extent = 4
     if loop_min == "symbolic":
-        loop_min = tir.Var("start", "int32")
+        loop_min = tirx.Var("start", "int32")
         scalar_params = [loop_min]
     else:
         scalar_params = []
-    a = tir.decl_buffer((16,), "float16", name="a")
-    i = tir.Var("i", "int32")
-    value = tir.Cast("float16", tir.Cast("float32", a[i]) + tir.const(1, "float32"))
-    before = tir.PrimFunc(
-        [a.data, *scalar_params],
-        tir.For(i, loop_min, extent, tir.ForKind.VECTORIZED, tir.BufferStore(a, value, [i])),
-        buffer_map={a.data: a},
+    a = ir.Var("a", tirx.TensorType((16,), "float16"))
+    i = tirx.Var("i", "int32")
+    value = tirx.Cast("float16", tirx.Cast("float32", ir.TensorLoad(a, [i])) + tirx.const(1, "float32"))
+    before = tirx.Function(
+        [a, *scalar_params],
+        ir.For(i, loop_min, loop_min + extent, 1, ir.ForKind.VECTORIZED, ir.TensorStore(a, [i], value)),
+        ir.PrimType("void"),
     ).with_attr("global_symbol", "main")
 
     # Keep logical memory indices and use ordinals only for the scratch buffer.
     # The RMW load and store must share the same four-element staging buffer.
-    cast_buf = tir.decl_buffer((4,), "float16", name="a_local_cast", scope="local")
-    copy_from_var = tir.Var("copy_from", "int32")
-    copy_to_var = tir.Var("copy_to", "int32")
-    copy_from = tir.For(
+    cast_buf = ir.Var("a_local_cast", tirx.TensorType((4,), "float16", "local"))
+    copy_from_var = tirx.Var("copy_from", "int32")
+    copy_to_var = tirx.Var("copy_to", "int32")
+    copy_from = ir.For(
         copy_from_var,
         loop_min,
-        extent,
-        tir.ForKind.VECTORIZED,
-        tir.BufferStore(cast_buf, a[copy_from_var], [copy_from_var - loop_min]),
+        loop_min + extent,
+        1,
+        ir.ForKind.VECTORIZED,
+        ir.TensorStore(cast_buf, [copy_from_var - loop_min], ir.TensorLoad(a, [copy_from_var])),
     )
     ordinal = i - loop_min
-    compute_value = tir.Cast("float16", tir.Cast("float32", cast_buf[ordinal]) + tir.const(1, "float32"))
-    compute = tir.For(i, loop_min, extent, tir.ForKind.VECTORIZED, tir.BufferStore(cast_buf, compute_value, [ordinal]))
-    copy_to = tir.For(
+    compute_value = tirx.Cast("float16", tirx.Cast("float32", ir.TensorLoad(cast_buf, [ordinal])) + tirx.const(1, "float32"))
+    compute = ir.For(i, loop_min, loop_min + extent, 1, ir.ForKind.VECTORIZED, ir.TensorStore(cast_buf, [ordinal], compute_value))
+    copy_to = ir.For(
         copy_to_var,
         loop_min,
-        extent,
-        tir.ForKind.VECTORIZED,
-        tir.BufferStore(a, cast_buf[copy_to_var - loop_min], [copy_to_var]),
+        loop_min + extent,
+        1,
+        ir.ForKind.VECTORIZED,
+        ir.TensorStore(a, [copy_to_var], ir.TensorLoad(cast_buf, [copy_to_var - loop_min])),
     )
-    block = tir.SBlock(
+    alloc_bind = ir.Bind(cast_buf, ir.Call(ir.Op.get("tirx.alloc_tensor"), [], attrs=ir.DictAttrs({}), ty_args=[cast_buf.ty]))
+    scope = ir.RegionStmt(
+        ir.Op.get("tl.lexical_alloc_scope"),
         [],
         [],
-        [],
-        "decoupled_cast",
-        tir.SeqStmt([tir.AllocBuffer(cast_buf), copy_from, compute, copy_to]),
-        annotations={"lexical_alloc_scope": 1},
+        None,
+        ir.SeqStmt([alloc_bind, copy_from, compute, copy_to]),
     )
-    expected = before.with_body(tir.SBlockRealize([], True, block))
+    expected = tirx.Function(before.params, scope, before.ret_type, before.attrs)
 
     actual_mod = DecoupleTypeCast()(tvm.IRModule.from_expr(before))
     tvm.ir.assert_structural_equal(actual_mod["main"], expected, True)
@@ -181,24 +173,31 @@ def test_decouple_preserves_logical_loop_domain(loop_min):
 )
 def test_nonzero_min_loop_execution(decouple, index_dtype, start, extent, values):
     """Legalization preserves the number of iterations and their logical values."""
-    tir = tvm.tirx
-    a = tir.decl_buffer((8,), "float32", name="a")
-    i = tir.Var("i", index_dtype)
+    a = ir.Var("a", tirx.TensorType((8,), "float32"))
+    i = tirx.Var("i", index_dtype)
     index = i - start
-    value = tir.Cast("float32", tir.Cast("float64", a[index]) + tir.Cast("float64", i))
-    loop = tir.For(i, start, extent, tir.ForKind.VECTORIZED, tir.BufferStore(a, value, [index]))
-    func = tir.PrimFunc([a.data], loop, buffer_map={a.data: a}).with_attr("global_symbol", "main")
+    value = tirx.Cast("float32", tirx.Cast("float64", ir.TensorLoad(a, [index])) + tirx.Cast("float64", i))
+    loop = ir.For(
+        i,
+        start,
+        start + extent,
+        ir.IntImm(index_dtype, 1),
+        ir.ForKind.VECTORIZED,
+        ir.TensorStore(a, [index], value),
+    )
+    func = tirx.Function([a], loop, ir.PrimType("void")).with_attr("global_symbol", "main")
     mod = tvm.IRModule.from_expr(func)
-    with tvm.target.Target("c"):
-        if decouple:
-            mod = DecoupleTypeCast()(mod)
-        mod = tilelang.transform.LegalizeVectorizedLoop()(mod)
-        mod = tilelang.transform.LowerOpaqueBlock()(mod)
+    mod = tvm.tirx.transform.BindTarget(tvm.target.Target("c"))(mod)
+    if decouple:
+        mod = DecoupleTypeCast()(mod)
+    mod = tilelang.transform.LegalizeVectorizedLoop()(mod)
+    mod = tilelang.transform.LowerOpaqueBlock()(mod)
+    mod = tilelang.transform.UnwrapLexicalAllocScope()(mod)
     # Execute the legalized domains with scalar C codegen.
     with tvm.transform.PassContext(config={"tirx.disable_vectorize": True}):
-        executable = tvm.compile(mod["main"], target="c").jit(options=["-std=c++17"])
+        executable = tvm.compile(mod["main"], target="c")
     output = tvm.runtime.tensor(np.full(8, -1, dtype="float32"))
-    executable["main"](output)
+    executable(output)
     expected = np.full(8, -1, dtype="float32")
     expected[: len(values)] += values
     np.testing.assert_array_equal(output.numpy(), expected)
@@ -207,20 +206,23 @@ def test_nonzero_min_loop_execution(decouple, index_dtype, start, extent, values
 @pytest.mark.parametrize("step", [2, None], ids=["nonunit", "dynamic"])
 def test_nonunit_step_remains_scalar(step):
     """The unit-step transformations leave other loop steps unchanged."""
-    tir = tvm.tirx
-    a = tir.decl_buffer((8,), "float32", name="a")
-    i = tir.Var("i", "int32")
-    params = [a.data]
+    a = ir.Var("a", tirx.TensorType((8,), "float32"))
+    i = tirx.Var("i", "int32")
+    params = [a]
     if step is None:
-        step = tir.Var("step", "int32")
+        step = tirx.Var("step", "int32")
         params.append(step)
-    value = tir.Cast("float32", tir.Cast("float64", a[i]) + tir.const(1, "float64"))
-    body = tir.BufferStore(a, value, [i])
-    before = tir.PrimFunc(params, tir.For(i, 2, 4, tir.ForKind.VECTORIZED, body, step=step), buffer_map={a.data: a})
-    expected = before.with_body(tir.For(i, 2, 4, tir.ForKind.SERIAL, body, step=step))
-    with tvm.target.Target("c"):
-        mod = DecoupleTypeCast()(tvm.IRModule.from_expr(before))
-        mod = tilelang.transform.LegalizeVectorizedLoop()(mod)
+    value = tirx.Cast("float32", tirx.Cast("float64", ir.TensorLoad(a, [i])) + tirx.const(1, "float64"))
+    body = ir.TensorStore(a, [i], value)
+    before = tirx.Function(params, ir.For(i, 2, 6, step, ir.ForKind.VECTORIZED, body), ir.PrimType("void")).with_attr(
+        "global_symbol", "main"
+    )
+    expected = tirx.Function(params, ir.For(i, 2, 6, step, ir.ForKind.DEFAULT, body), ir.PrimType("void")).with_attr(
+        "global_symbol", "main"
+    )
+    mod = tvm.IRModule.from_expr(before)
+    mod = DecoupleTypeCast()(mod)
+    mod = tilelang.transform.LegalizeVectorizedLoop()(mod)
     tvm.ir.assert_structural_equal(mod["main"], expected, True)
 
 
@@ -336,11 +338,8 @@ def test_local_to_memory_with_let_stmt():
     def after(b: T.Tensor[(16,), T.float8_e4m3fn]):
         a_frag = T.alloc_local((16,), T.float32)
         scale = T.alloc_local((16,), T.float32)
-        with T.sblock("decoupled_cast"):
-            T.sblock_attr({"lexical_alloc_scope": 1})
-            T.reads()
-            T.writes()
-            b_local_cast = T.decl_buffer((16,), T.float8_e4m3fn, scope="local")
+        with T_ib.region("tl.lexical_alloc_scope", []):
+            b_local_cast = T.alloc_local((16,), T.float8_e4m3fn)
             for i in T.vectorized(16):
                 b_local_cast[i] = T.cast(a_frag[i] * scale[i], T.float8_e4m3fn)
             for i_copy in T.vectorized(16):
@@ -365,11 +364,8 @@ def test_local_to_memory_with_bind_chain():
     def after(b: T.Tensor[(16,), T.float8_e4m3fn]):
         a_frag = T.alloc_local((16,), T.float32)
         scale = T.alloc_local((16,), T.float32)
-        with T.sblock("decoupled_cast"):
-            T.sblock_attr({"lexical_alloc_scope": 1})
-            T.reads()
-            T.writes()
-            b_local_cast = T.decl_buffer((16,), T.float8_e4m3fn, scope="local")
+        with T_ib.region("tl.lexical_alloc_scope", []):
+            b_local_cast = T.alloc_local((16,), T.float8_e4m3fn)
             for i in T.vectorized(16):
                 b_local_cast[i] = T.cast(a_frag[i] * (scale[i] + T.float32(1)), T.float8_e4m3fn)
             for i_copy in T.vectorized(16):
@@ -394,11 +390,8 @@ def test_local_to_memory_with_branch_local_bind():
     def after(b: T.Tensor[(16,), T.float8_e4m3fn]):
         a_frag = T.alloc_local((16,), T.float32)
         scale = T.alloc_local((16,), T.float32)
-        with T.sblock("decoupled_cast"):
-            T.sblock_attr({"lexical_alloc_scope": 1})
-            T.reads()
-            T.writes()
-            b_local_cast = T.decl_buffer((16,), T.float8_e4m3fn, scope="local")
+        with T_ib.region("tl.lexical_alloc_scope", []):
+            b_local_cast = T.alloc_local((16,), T.float8_e4m3fn)
             for i in T.vectorized(16):
                 if i < 8:
                     b_local_cast[i] = T.cast(a_frag[i] * scale[i], T.float8_e4m3fn)
@@ -423,11 +416,8 @@ def test_local_to_memory_with_nested_guards():
     @T.prim_func
     def after(b: T.Tensor[(16,), T.float8_e4m3fn]):
         a_frag = T.alloc_local((16,), T.float32)
-        with T.sblock("decoupled_cast"):
-            T.sblock_attr({"lexical_alloc_scope": 1})
-            T.reads()
-            T.writes()
-            b_local_cast = T.decl_buffer((16,), T.float8_e4m3fn, scope="local")
+        with T_ib.region("tl.lexical_alloc_scope", []):
+            b_local_cast = T.alloc_local((16,), T.float8_e4m3fn)
             for i in T.vectorized(16):
                 if i < 12:  # noqa: SIM102
                     if i < 8:
@@ -453,11 +443,8 @@ def test_memory_to_local_with_nested_guards():
     @T.prim_func
     def after(b: T.Tensor[(16,), T.float8_e4m3fn]):
         a_frag = T.alloc_local((16,), T.float32)
-        with T.sblock("decoupled_cast"):
-            T.sblock_attr({"lexical_alloc_scope": 1})
-            T.reads()
-            T.writes()
-            b_local_cast = T.decl_buffer((16,), T.float8_e4m3fn, scope="local")
+        with T_ib.region("tl.lexical_alloc_scope", []):
+            b_local_cast = T.alloc_local((16,), T.float8_e4m3fn)
             for i_copy in T.vectorized(16):
                 if T.if_then_else(i_copy < 12, i_copy < 8, False):
                     b_local_cast[i_copy] = b[i_copy]
@@ -487,7 +474,6 @@ def test_if_else_control_flow_skips_decoupling():
 def test_cast_buffers_wrapped_in_lexical_alloc_scope():
     """The pass must wrap cast buffers in a block annotated with
     lexical_alloc_scope, so StorageRewrite keeps them scoped to the use site."""
-    from tvm.tirx.stmt_functor import post_order_visit
 
     @T.prim_func
     def before(b: T.Tensor[(16,), T.float4_e2m1fn]):
@@ -502,16 +488,16 @@ def test_cast_buffers_wrapped_in_lexical_alloc_scope():
     allocs_inside = [0]
 
     def _visit(node):
-        if isinstance(node, tvm.tirx.SBlock) and "lexical_alloc_scope" in node.annotations:
+        if isinstance(node, ir.RegionStmt) and node.op.name == "tl.lexical_alloc_scope":
             annotated_blocks[0] += 1
 
             def _count(inner):
-                if isinstance(inner, tvm.tirx.AllocBuffer):
+                if isinstance(inner, ir.Bind) and isinstance(inner.value, ir.Call) and inner.value.op.name == "tirx.alloc_tensor":
                     allocs_inside[0] += 1
 
-            post_order_visit(node.body, _count)
+            tvm_ffi.structural_walk(node.body, _count)
 
-    post_order_visit(mod["main"].body, _visit)
+    tvm_ffi.structural_walk(mod["main"].body, _visit)
     assert annotated_blocks[0] == 1, f"Expected 1 lexical_alloc_scope block, got {annotated_blocks[0]}"
     assert allocs_inside[0] == 1, f"Expected the cast buffer alloc inside the scope, got {allocs_inside[0]}"
 
@@ -936,15 +922,17 @@ def test_nested_guard_preserves_conditional_evaluation():
     copy_conditions = []
 
     def collect(node):
-        if isinstance(node, tvm.tirx.IfThenElse) and isinstance(node.then_case, tvm.tirx.BufferStore) and node.then_case.buffer.name == "b":
-            copy_conditions.append(node.condition)
+        if isinstance(node, ir.If):
+            then_stmts = node.then_case.seq if isinstance(node.then_case, ir.SeqStmt) else [node.then_case]
+            if len(then_stmts) == 1 and isinstance(then_stmts[0], ir.TensorStore) and then_stmts[0].dest.name == "b":
+                copy_conditions.append(node.condition)
 
-    tvm.tirx.stmt_functor.post_order_visit(mod["before"].body, collect)
+    tvm_ffi.structural_walk(mod["before"].body, collect)
     assert len(copy_conditions) == 1
     condition = copy_conditions[0]
-    assert isinstance(condition, tvm.tirx.Call)
-    assert condition.op.same_as(tvm.ir.Op.get("tirx.if_then_else"))
-    assert int(condition.args[2]) == 0
+    assert isinstance(condition, ir.Call)
+    assert condition.op.same_as(ir.Op.get("prim.if_then_else"))
+    assert int(condition.args[2].value) == 0
 
 
 if __name__ == "__main__":

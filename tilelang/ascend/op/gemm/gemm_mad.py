@@ -8,35 +8,37 @@ from tilelang.layout import (
     try_extract_fractal_layout,
 )
 from tilelang.transform.simplify import _Simplify
-from tvm import DataType, arith, tirx
-from tvm.ir import Range
-from tvm.target import Target
+from tilelang.language.dtypes import expr_dtype, get_tvm_dtype
+from tilelang.language.tir.op import call_intrin
+from tvm_tirx import ir, prim, sym
+from tvm_tirx.ir import Expr, IntImm, Range, StringImm, TensorLoad
+from tvm_tirx.target import Target
 
 
 GEMM_INST_MAD = "ascend.mad"
 
 
 def _to_int32(value):
-    return tirx.IntImm("int32", value) if isinstance(value, int) else value
+    return IntImm("int32", value) if isinstance(value, int) else value
 
 
 def _compute_extent(region):
-    extent = tirx.const(1, "int32")
+    extent = ir.const(1, "int32")
     for rng in region.region:
         extent = extent * rng.extent
     return extent
 
 
 def _make_access_ptr(buf, region, rw_mask, exclude_last=False):
-    indices = [tirx.Cast("int32", rng.min) for rng in region.region]
+    indices = [prim.Cast("int32", rng.begin) for rng in region.region]
     if exclude_last:
-        indices[-1] = tirx.const(0, "int32")
-    return tirx.call_intrin(
+        indices[-1] = ir.const(0, "int32")
+    return call_intrin(
         "handle",
-        tirx.op.Op.get("tl.access_ptr"),
-        tirx.BufferLoad(buf, indices),
+        ir.Op.get("tl.access_ptr"),
+        TensorLoad(buf, indices),
         _compute_extent(region),
-        tirx.IntImm("int32", rw_mask),
+        IntImm("int32", rw_mask),
     )
 
 
@@ -66,9 +68,9 @@ class GemmMAD(GemmBase):
         return False
 
     @property
-    def unit_flag_ctrl(self) -> tirx.PrimExpr:
+    def unit_flag_ctrl(self) -> Expr:
         ann = getattr(self.gemm_node, "annotations", {})
-        return ann.get("unit_flag_ctrl", tirx.const(0, "int32"))
+        return ann.get("unit_flag_ctrl", ir.const(0, "int32"))
 
     def _check_blockscaled_k_alignment(self):
         if not self.is_blockscaled:
@@ -77,8 +79,8 @@ class GemmMAD(GemmBase):
         if isinstance(remainder, int):
             aligned = remainder == 0
         else:
-            analyzer = arith.Analyzer()
-            aligned = analyzer.can_prove_equal(remainder, tirx.const(0, remainder.dtype))
+            analyzer = sym.Analyzer()
+            aligned = analyzer.can_prove_equal(remainder, ir.const(0, expr_dtype(remainder)))
         assert aligned, (
             f"Ascend blockscaled GEMM requires operation K to be divisible by 64, got K={self.K}. "
             "Pad the participating L1/L0 buffers and invoke GEMM with the padded K extent."
@@ -121,8 +123,8 @@ class GemmMAD(GemmBase):
         layout_map: dict,
         target: Target,
         thread_bounds: Range,
-        thread_index: tirx.PrimExpr,
-        mbar_phase_expr: tirx.PrimExpr | None = None,
+        thread_index: Expr,
+        mbar_phase_expr: Expr | None = None,
     ):
         self._prepare_lower(layout_map)
 
@@ -132,23 +134,23 @@ class GemmMAD(GemmBase):
         return self._lower_l0()
 
     def _is_l1_input(self):
-        return self.A.scope() == "shared.l1" and self.B.scope() == "shared.l1"
+        return str(self.A.scope()) == "shared.l1" and str(self.B.scope()) == "shared.l1"
 
     def _is_l0_input(self):
-        return self.A.scope() == "shared.l0a" and self.B.scope() == "shared.l0b"
+        return str(self.A.scope()) == "shared.l0a" and str(self.B.scope()) == "shared.l0b"
 
     def _l0_operation_extents(self):
         """Return the logical MAD M/N/K carried by the three L0 regions."""
-        analyzer = arith.Analyzer()
+        analyzer = sym.Analyzer()
 
         def prove_equal(lhs, rhs) -> bool:
             return analyzer.can_prove_equal(lhs, rhs)
 
         def require_zero_origin(name, region) -> None:
             for axis, rng in enumerate(region.region[-2:], start=-2):
-                assert prove_equal(rng.min, tirx.const(0, rng.min.dtype)), (
+                assert prove_equal(rng.begin, ir.const(0, expr_dtype(rng.begin))), (
                     f"Ascend compact L0 region {name} requires zero origin on "
-                    f"trailing axis {axis}, got min={rng.min}. Split/non-zero-"
+                    f"trailing axis {axis}, got min={rng.begin}. Split/non-zero-"
                     "origin L0 tiles are not supported."
                 )
 
@@ -173,7 +175,7 @@ class GemmMAD(GemmBase):
 
     def _compute_tile_k_sub(self):
         input_dtype = self._input_dtype()
-        elem_bits = DataType(input_dtype).bits
+        elem_bits = get_tvm_dtype(input_dtype).bits
         assert 256 % elem_bits == 0, f"Unsupported dtype for Ascend GEMM: {input_dtype}"
         c0 = 256 // elem_bits
         l0_capacity = 65536
@@ -191,12 +193,12 @@ class GemmMAD(GemmBase):
 
     def _lower_l0(self):
         m, n, k = self._l0_operation_extents()
-        c_ptr = _make_access_ptr(self.CRegion.buffer, self.CRegion, 2)
-        a_ptr = _make_access_ptr(self.ARegion.buffer, self.ARegion, 1)
-        b_ptr = _make_access_ptr(self.BRegion.buffer, self.BRegion, 1)
-        call = tirx.call_intrin(
+        c_ptr = _make_access_ptr(self.CRegion.source, self.CRegion, 2)
+        a_ptr = _make_access_ptr(self.ARegion.source, self.ARegion, 1)
+        b_ptr = _make_access_ptr(self.BRegion.source, self.BRegion, 1)
+        call = call_intrin(
             "void",
-            tirx.op.Op.get("tl.ascend_mad"),
+            ir.Op.get("tl.ascend_mad"),
             c_ptr,
             a_ptr,
             b_ptr,
@@ -217,18 +219,18 @@ class GemmMAD(GemmBase):
 
     def _lower_l1(self):
         tile_k_sub = self._compute_tile_k_sub()
-        c_ptr = _make_access_ptr(self.CRegion.buffer, self.CRegion, 2)
+        c_ptr = _make_access_ptr(self.CRegion.source, self.CRegion, 2)
 
-        a_ptr = _make_access_ptr(self.ARegion.buffer, self.ARegion, 1, exclude_last=True)
-        b_ptr = _make_access_ptr(self.BRegion.buffer, self.BRegion, 1, exclude_last=True)
+        a_ptr = _make_access_ptr(self.ARegion.source, self.ARegion, 1, exclude_last=True)
+        b_ptr = _make_access_ptr(self.BRegion.source, self.BRegion, 1, exclude_last=True)
 
         input_dtype = self._input_dtype()
         dtype_str = _ASCEND_DTYPE_MAP.get(input_dtype)
         assert dtype_str is not None, f"Unsupported dtype for Ascend GEMM: {input_dtype}"
 
-        call = tirx.call_intrin(
+        call = call_intrin(
             "void",
-            tirx.op.Op.get("tl.ascend_gemm_l1"),
+            ir.Op.get("tl.ascend_gemm_l1"),
             c_ptr,
             a_ptr,
             b_ptr,
@@ -238,7 +240,7 @@ class GemmMAD(GemmBase):
             _to_int32(tile_k_sub),
             _to_int32(1 if self.trans_B else 0),
             self.clear_accum,
-            tirx.StringImm(dtype_str),
+            StringImm(dtype_str),
             _to_int32(0),  # buf_offset
             _to_int32(self.unit_flag_ctrl),
         )

@@ -1,9 +1,11 @@
 """Mark host-side Metal kernel calls for MPS synchronization."""
 
-from tvm import tirx as tir
-from tvm.ir import Op
-from tvm.tirx import AttrStmt, Evaluate, PyStmtExprMutator, functor
-from tvm.tirx.transform import prim_func_pass
+from __future__ import annotations
+
+import tvm_ffi
+from tvm_tirx.ir import Call, DictAttrs, Evaluate, Op, RegionStmt, SeqStmt
+from tvm_tirx.tirx import Function
+from tvm_tirx.tirx.transform import function_pass
 
 
 """
@@ -13,47 +15,54 @@ To execute TVM-generated Metal kernels within a PyTorch environment, the TVM run
 must utilize PyTorch's active Metal command buffer (MPS). This ensures correct
 execution ordering and memory consistency between PyTorch operators and TVM kernels.
 
-This pass identifies calls to `tir.tvm_call_packed_lowered` occurring within a
-`compute_scope` and wraps them with a `metal_context` attribute. This attribute
+This pass identifies calls to `tirx.call_packed_lowered` occurring within a
+`tirx.compute_scope` region and wraps them with a `metal_context` code block. This
 signals the downstream host C codegen to inject specific runtime logic that:
 1. Retrieves the current command buffer from `torch::mps`.
 2. Passes this stream to the TVM runtime before the kernel executes.
 """
 
 
-_tvm_call_packed_lowered = Op.get("tirx.tvm_call_packed_lowered")
-
-
-@functor.mutator
-class _MarkHostMetalContextMutator(PyStmtExprMutator):
-    def __init__(self, *args, **kwargs):
-        super().__init__(*args, **kwargs)
-        self.is_in_compute_scope = False
-
-    def visit_attr_stmt_(self, stmt):
-        switch = stmt.attr_key == "compute_scope"
-        old_value = False
-        if switch:
-            assert not self.is_in_compute_scope
-            old_value, self.is_in_compute_scope = self.is_in_compute_scope, True
-        s = self.visit_stmt(stmt.body)
-        if switch:
-            self.is_in_compute_scope = old_value
-        return s
-
-    def visit_evaluate_(self, op: Evaluate):
-        if self.is_in_compute_scope and isinstance(op.value, tir.Call) and op.value.op.same_as(_tvm_call_packed_lowered):
-            return AttrStmt(0, "metal_context", "", op)
-        return op
-
-
 def MarkHostMetalContext():
-    def pass_fn(func, mod, ctx):
-        mutator = _MarkHostMetalContextMutator()
-        new_body = mutator.visit_stmt(func.body)
-        return func.with_body(new_body, span=func.span)
+    def pass_fn(func: Function, mod, ctx):
+        call_packed_lowered_op = Op.get("tirx.call_packed_lowered")
+        compute_scope_op = Op.get("tirx.compute_scope")
+        code_block_op = Op.get("tl.code_block")
+        is_in_compute_scope = False
 
-    return prim_func_pass(pass_fn, opt_level=0)
+        def on_region(stmt: RegionStmt, mutator):
+            nonlocal is_in_compute_scope
+            if stmt.op.same_as(compute_scope_op):
+                assert not is_in_compute_scope
+                old_value, is_in_compute_scope = is_in_compute_scope, True
+                try:
+                    return mutator.mutate(stmt.body)
+                finally:
+                    is_in_compute_scope = old_value
+            return mutator.default_mutate(stmt)
+
+        def on_evaluate(op: Evaluate, mutator):
+            if is_in_compute_scope and isinstance(op.value, Call) and op.value.op.same_as(call_packed_lowered_op):
+                return RegionStmt(
+                    code_block_op,
+                    [],
+                    [],
+                    DictAttrs({"metal_context": ""}),
+                    SeqStmt([op], loc=op.loc),
+                    loc=op.loc,
+                )
+            return op
+
+        new_body = tvm_ffi.structural_mutate(
+            func.body,
+            [
+                (RegionStmt, on_region),
+                (Evaluate, on_evaluate),
+            ],
+        )
+        return func.with_body(new_body, loc=func.loc)
+
+    return function_pass(pass_fn, opt_level=0, name="tl.MarkHostMetalContext")
 
 
 __all__ = ["MarkHostMetalContext"]

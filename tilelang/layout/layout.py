@@ -2,8 +2,8 @@
 
 # pylint: disable=invalid-name, unsupported-binary-operation
 import tvm_ffi
-from tvm.ir import Node, Range
-from tvm.tirx import IterVar, Var, PrimExpr, IndexMap
+from tvm_tirx.ir import Expr, Node, Range, Var
+from tvm_tirx.tirx import IndexMap
 from tilelang import _ffi_api
 
 
@@ -21,26 +21,20 @@ class Layout(Node):
         forward_fn : function
             A function that maps index variables to their computed forward index.
         """
-        forward_vars = []  # List to store IterVars corresponding to each shape dimension
-
-        # Create an IterVar for each dimension in the shape
-        for idx, size in enumerate(shape):
-            # Define an IterVar over the range [0, size) with an associated variable name
-            iv = IterVar(Range(0, size), Var(f"i{idx}", "int32"), 0)
-            forward_vars.append(iv)
-
-        # Extract the variable references from the IterVars
-        vars = [iv.var for iv in forward_vars]
+        input_size = list(shape)
+        forward_vars = [Var(f"i{idx}", "int32") for idx in range(len(input_size))]
 
         # Compute the forward index using the provided forward function
-        forward_index = forward_fn(*vars)
+        forward_index = forward_fn(*forward_vars)
 
         # Ensure forward_index is a list (to handle cases where a single expression is returned)
-        if isinstance(forward_index, PrimExpr):
+        if isinstance(forward_index, Expr):
             forward_index = [forward_index]
+        elif isinstance(forward_index, tuple):
+            forward_index = list(forward_index)
 
         # Call the FFI constructor to create the Layout object in C++ backend
-        self.__init_handle_by_constructor__(_ffi_api.Layout, forward_vars, forward_index)
+        self.__init_handle_by_constructor__(_ffi_api.Layout, input_size, forward_vars, forward_index)
 
     @property
     def index(self):
@@ -90,11 +84,11 @@ class Layout(Node):
     def get_forward_index(self):
         return self.index
 
-    def get_linearized_forward_index(self) -> PrimExpr:
+    def get_linearized_forward_index(self) -> Expr:
         """Return the row-major linear offset of the physical output index."""
         return _ffi_api.Layout_linearized_index(self)
 
-    def map_linearized_forward_index(self, indices: list[PrimExpr]) -> PrimExpr:
+    def map_linearized_forward_index(self, indices: list[Expr]) -> Expr:
         """Evaluate the row-major linear physical offset at the given input indices."""
         index_map = IndexMap(
             initial_indices=self.get_forward_vars(),
@@ -103,7 +97,7 @@ class Layout(Node):
         )
         return index_map.map_indices(indices)[0]
 
-    def map_forward_index(self, indices: list[PrimExpr]) -> PrimExpr:
+    def map_forward_index(self, indices: list[Expr]) -> Expr:
         """
         Compute the forward index mapping for a given set of input indices.
 
@@ -218,8 +212,8 @@ class Layout(Node):
             if isinstance(extent, int):
                 if extent <= 0:
                     raise ValueError(f"leading_shape[{idx}] must be > 0, got {extent}")
-            elif not isinstance(extent, PrimExpr):
-                raise TypeError(f"leading_shape elements must be int or PrimExpr, got {type(extent)!r} at index {idx}")
+            elif not isinstance(extent, Expr):
+                raise TypeError(f"leading_shape elements must be int or Expr, got {type(extent)!r} at index {idx}")
 
         return _ffi_api.Layout_expand(self, leading_shape)
 
@@ -284,7 +278,7 @@ class Layout(Node):
         """
         return _ffi_api.Layout_map_region_bounds(self, region)
 
-    def __call__(self, *args: list[PrimExpr]) -> PrimExpr:
+    def __call__(self, *args: list[Expr]) -> Expr:
         return self.map_forward_index(args)
 
     def __repr__(self):

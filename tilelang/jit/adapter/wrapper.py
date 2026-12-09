@@ -1,11 +1,14 @@
 from __future__ import annotations
 from abc import ABC, abstractmethod
-from tilelang import tvm as tvm
+import tvm_ffi
+import tvm_tirx as tvm
 from typing import Any
-from tvm import IRModule
-from tvm.target import Target
+from tvm_tirx import IRModule, ir, tirx
+from tvm_tirx.target import Target
 
 from .utils import (
+    get_expr_dtype,
+    get_tensor_strides,
     is_ascend_target,
     is_metal_target,
     is_cutedsl_target,
@@ -21,7 +24,6 @@ from .utils import (
 import re
 import logging
 import textwrap
-from tvm.tirx.stmt_functor import post_order_visit
 
 # The dynamic shared memory limit is a per-device attribute of the kernel, so it
 # is raised on every device the kernel launches on: at init() for the current
@@ -301,7 +303,7 @@ class TLCUDASourceWrapper:
         self.libpath: str | None = None
         self.lib_code: str | None = self.update_lib_code(source)
 
-    def _pythonic_expr(self, expr: tvm.tirx.PrimExpr) -> str:
+    def _pythonic_expr(self, expr: ir.Expr) -> str:
         # This wrapper generates C/CUDA source. C/C++ integer division uses '/',
         # and '//' is not a valid operator in C/C++.
         return pythonic_expr(expr, self._TYPE_MAP, floor_div_op="/")
@@ -313,7 +315,7 @@ class TLCUDASourceWrapper:
         return result
 
     def is_tma_descriptor_arg(self, arg_name: str) -> bool:
-        return arg_name in self.prim_func.buffer_map
+        return any(tirx.is_tensor_var(p) and p.name == arg_name for p in self.prim_func.params)
 
     def create_dispatch_func(self, code, function_informations):
         # Extract the set of dynamic symbolic names used in the primary function
@@ -321,22 +323,19 @@ class TLCUDASourceWrapper:
 
         function_args = []
 
-        # Collect function arguments based on primary function's parameters and buffer mappings
-        # QA(@lei): Why not use device_mod.params?
-        # device func lack buffer map (to convert buffer handle to buffer)
+        # Collect function arguments based on primary function's parameters
         for param in self.prim_func.params:
-            if param in self.prim_func.buffer_map:
-                buffer = self.prim_func.buffer_map[param]
+            if tirx.is_tensor_var(param):
                 function_args.append(
                     {
-                        "name": buffer.data.name,
-                        "type": self._lookup_type(buffer.dtype) + "* __restrict__",
+                        "name": param.name,
+                        "type": self._lookup_type(param.dtype) + "* __restrict__",
                     }
                 )
-            elif isinstance(param, tvm.tirx.Var):
-                function_args.append({"name": param.name, "type": self._lookup_type(param.dtype)})
+            elif isinstance(param, ir.Var):
+                function_args.append({"name": param.name, "type": self._lookup_type(get_expr_dtype(param))})
             else:
-                raise ValueError(f"Parameter {param} is not in the buffer map of the primary function.")
+                raise ValueError(f"Unsupported parameter type in primary function: {param}")
         # Add dynamic symbols as integer arguments
         for dyn_sym, dyn_sym_dtype in dynamic_symbolic_set:
             if dyn_sym not in [arg["name"] for arg in function_args]:
@@ -578,19 +577,17 @@ class TLCUDASourceWrapper:
                 assert dtype == dynamic_symbolic_set[name]
 
         for param in prim_func.params:
-            if param in prim_func.buffer_map:
-                buffer = prim_func.buffer_map[param]
-                for dim in buffer.shape:
-                    if isinstance(dim, tvm.tirx.Var):
-                        unique_push_back(dim.name, str(dim.dtype))
+            if tirx.is_tensor_var(param):
+                for dim in param.shape:
+                    if isinstance(dim, ir.Var):
+                        unique_push_back(dim.name, str(get_expr_dtype(dim)))
 
-        # Note: In buffer definitions, any dynamic symbols appearing in strides are listed after those in the shape.
+        # Note: In tensor definitions, any dynamic symbols appearing in strides are listed after those in the shape.
         for param in prim_func.params:
-            if param in prim_func.buffer_map:
-                buffer = prim_func.buffer_map[param]
-                for stride in buffer.strides:
-                    if isinstance(stride, tvm.tirx.Var):
-                        unique_push_back(stride.name, str(stride.dtype))
+            if tirx.is_tensor_var(param):
+                for stride in get_tensor_strides(param):
+                    if isinstance(stride, ir.Var):
+                        unique_push_back(stride.name, str(get_expr_dtype(stride)))
 
         return list(dynamic_symbolic_set.items())
 
@@ -634,19 +631,21 @@ class TLCUDASourceWrapper:
             kernel_params_cnt = len(device_func.params)
             function_params: list[str] = None
 
-            def visitor(node, fn=function_name, param_cnt=kernel_params_cnt):
+            call_packed_op = ir.Op.get("tirx.call_packed")
+
+            def visitor(node, fn=function_name, param_cnt=kernel_params_cnt, op=call_packed_op):
                 nonlocal function_params
-                if isinstance(node, tvm.tirx.Call):
-                    if not (hasattr(node, "op") and node.op == tvm.ir.Op.get("tirx.tvm_call_packed")):
+                if isinstance(node, ir.Call):
+                    if node.op != op:
                         return
                     args = node.args
                     if not args or args[0] != fn:
                         return
                     if len(args) < 1 + param_cnt:
-                        raise AssertionError("tvm_call_packed should have at least 1 argument and match device function parameters")
+                        raise AssertionError("tirx.call_packed should have at least 1 argument and match device function parameters")
                     function_params = args[1 : 1 + param_cnt]
 
-            post_order_visit(self.host_func.body, visitor)
+            tvm_ffi.structural_walk(self.host_func.body, visitor)
             assert function_params is not None, "function_params should not be None"
 
             function_informations[function_name] = {
@@ -676,7 +675,7 @@ class TLCUDASourceWrapper:
         else:
             for _, function in self.mod.functions_items():
                 attr = function.attrs
-                if "tir.is_global_func" in attr and attr["tir.is_global_func"]:
+                if attr and (attr.get("tirx.is_global_func") or attr.get("tir.is_global_func")):
                     return function
             raise ValueError("Cannot find primary function in the module.")
 
@@ -689,7 +688,7 @@ class TLCUDASourceWrapper:
         else:
             for _, function in self.device_mod.functions.items():
                 attr = function.attrs
-                if "tir.is_global_func" in attr and attr["tir.is_global_func"]:
+                if attr and (attr.get("tirx.is_global_func") or attr.get("tir.is_global_func")):
                     return function
             raise ValueError("Cannot find primary function in the module.")
 
@@ -702,7 +701,7 @@ class TLCUDASourceWrapper:
         else:
             for _, function in self.host_mod.functions.items():
                 attr = function.attrs
-                if "tir.is_global_func" in attr and attr["tir.is_global_func"]:
+                if attr and (attr.get("tirx.is_global_func") or attr.get("tir.is_global_func")):
                     return function
             raise ValueError("Cannot find primary function in the module.")
 
@@ -845,20 +844,19 @@ class TLCPUSourceWrapper:
         dynamic_symbolic_set = self.get_dynamic_symbolic_set(self.prim_func)
 
         function_args = []
-        # Collect function arguments based on primary function's parameters and buffer mappings
+        # Collect function arguments based on primary function's parameters
         for param in self.prim_func.params:
-            if param in self.prim_func.buffer_map:
-                buffer = self.prim_func.buffer_map[param]
+            if tirx.is_tensor_var(param):
                 function_args.append(
                     {
-                        "name": buffer.name,
-                        "type": self._lookup_type(buffer.dtype) + "*",
+                        "name": param.name,
+                        "type": self._lookup_type(param.dtype) + "*",
                     }
                 )
-            elif isinstance(param, tvm.tirx.Var):
-                function_args.append({"name": param.name, "type": self._lookup_type(param.dtype)})
+            elif isinstance(param, ir.Var):
+                function_args.append({"name": param.name, "type": self._lookup_type(get_expr_dtype(param))})
             else:
-                raise ValueError(f"Parameter {param} is not in the buffer map of the primary function.")
+                raise ValueError(f"Unsupported parameter type in primary function: {param}")
         # Add dynamic symbols as integer arguments
         for dyn_sym, dyn_sym_dtype in dynamic_symbolic_set:
             function_args.append({"name": dyn_sym, "type": self._lookup_type(dyn_sym_dtype)})
@@ -927,11 +925,10 @@ class TLCPUSourceWrapper:
         # Determine the set of dynamic symbols used in the function
         dynamic_symbolic_set: dict[str, str] = {}
         for param in prim_func.params:
-            if param in prim_func.buffer_map:
-                buffer = prim_func.buffer_map[param]
-                for dim in buffer.shape:
-                    if isinstance(dim, tvm.tirx.Var) and (dim.name not in dynamic_symbolic_set):
-                        dynamic_symbolic_set[dim.name] = str(dim.dtype)
+            if tirx.is_tensor_var(param):
+                for dim in param.shape:
+                    if isinstance(dim, ir.Var) and (dim.name not in dynamic_symbolic_set):
+                        dynamic_symbolic_set[dim.name] = str(get_expr_dtype(dim))
         return list(dynamic_symbolic_set.items())
 
     def get_cpu_init_func(self):
@@ -972,7 +969,7 @@ class TLCPUSourceWrapper:
         else:
             for _, function in self.mod.functions_items():
                 attr = function.attrs
-                if "tir.is_global_func" in attr and attr["tir.is_global_func"]:
+                if attr and (attr.get("tirx.is_global_func") or attr.get("tir.is_global_func")):
                     return function
             raise ValueError("Cannot find primary function in the module.")
 
@@ -1031,18 +1028,17 @@ class TLAscendSourceWrapper(TLCUDASourceWrapper):
 
         function_args = []
         for param in self.prim_func.params:
-            if param in self.prim_func.buffer_map:
-                buffer = self.prim_func.buffer_map[param]
+            if tirx.is_tensor_var(param):
                 function_args.append(
                     {
-                        "name": buffer.data.name,
-                        "type": self._lookup_type(buffer.dtype) + "* __restrict__",
+                        "name": param.name,
+                        "type": self._lookup_type(param.dtype) + "* __restrict__",
                     }
                 )
-            elif isinstance(param, tvm.tirx.Var):
-                function_args.append({"name": param.name, "type": self._lookup_type(param.dtype)})
+            elif isinstance(param, ir.Var):
+                function_args.append({"name": param.name, "type": self._lookup_type(get_expr_dtype(param))})
             else:
-                raise ValueError(f"Parameter {param} is not in the buffer map of the primary function.")
+                raise ValueError(f"Unsupported parameter type in primary function: {param}")
         for dyn_sym, dyn_sym_dtype in dynamic_symbolic_set:
             if dyn_sym not in [arg["name"] for arg in function_args]:
                 function_args.append({"name": dyn_sym, "type": self._lookup_type(dyn_sym_dtype)})

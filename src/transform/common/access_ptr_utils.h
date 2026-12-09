@@ -5,7 +5,12 @@
 #ifndef TVM_TL_TRANSFORM_COMMON_ACCESS_PTR_UTILS_H_
 #define TVM_TL_TRANSFORM_COMMON_ACCESS_PTR_UTILS_H_
 
+#include <tvm/ir/expr.h>
 #include <tvm/tirx/expr.h>
+
+#include <utility>
+
+#include "support/check.h"
 
 namespace tvm {
 namespace tl {
@@ -13,34 +18,27 @@ namespace tl {
 namespace detail {
 
 template <typename VisitExprFn>
-tirx::BufferLoad VisitAccessPtrBase(const tvm::PrimExpr &expr,
-                                    VisitExprFn &&visit_expr) {
-  const auto *base_load_node = expr.as<tirx::BufferLoadNode>();
-  ICHECK(base_load_node) << "tl.access_ptr base must be BufferLoad, but got "
+tvm::TensorLoad VisitAccessPtrBase(const tvm::Expr &expr,
+                                   VisitExprFn &&visit_expr) {
+  const auto *base_load_node = expr.as<tvm::TensorLoadObj>();
+  ICHECK(base_load_node) << "tl.access_ptr base must be TensorLoad, but got "
                          << expr;
-  tirx::BufferLoad base_load =
-      tvm::ffi::GetRef<tirx::BufferLoad>(base_load_node);
+  tvm::TensorLoad base_load =
+      tvm::ffi::GetRef<tvm::TensorLoad>(base_load_node);
 
   tvm::ffi::Array<tvm::PrimExpr> indices;
+  indices.reserve(base_load->indices.size());
   bool changed = false;
   for (const tvm::PrimExpr &index : base_load->indices) {
     tvm::PrimExpr new_index = visit_expr(index);
     changed = changed || !new_index.same_as(index);
-    indices.push_back(new_index);
-  }
-
-  tvm::ffi::Optional<tvm::PrimExpr> predicate = base_load->predicate;
-  if (predicate.defined()) {
-    tvm::PrimExpr new_predicate = visit_expr(predicate.value());
-    changed = changed || !new_predicate.same_as(predicate.value());
-    predicate = new_predicate;
+    indices.push_back(std::move(new_index));
   }
 
   if (!changed) {
     return base_load;
   }
-  return tirx::BufferLoad(base_load->buffer, indices, predicate,
-                          base_load->span);
+  return tvm::TensorLoad(base_load->source, std::move(indices), base_load->loc);
 }
 
 } // namespace detail

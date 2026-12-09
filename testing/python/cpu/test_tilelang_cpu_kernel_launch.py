@@ -1,16 +1,17 @@
 """CPU launch validation and metadata lowering."""
 
 import pytest
+import tvm_ffi
 
 import tilelang
 import tilelang.cpu.language as T
 from tilelang import tvm
-from tvm import tirx
+from tvm_tirx import ir
 
 
 def _nodes(func, kind):
     nodes = []
-    tirx.stmt_functor.post_order_visit(func.body, lambda node: nodes.append(node) if isinstance(node, kind) else None)
+    tvm_ffi.structural_walk(func.body, (kind, nodes.append), order="post")
     return nodes
 
 
@@ -33,9 +34,11 @@ def test_cpu_launch_thread_count_is_per_kernel(parallel):
         with T.Kernel(2, 2, cpu_num_threads=5) as (bx, by):
             A[4 + bx * 2 + by] = 2
 
-    blocks = [block for block in _nodes(main, tirx.SBlock) if "tl.cpu_num_threads" in block.annotations]
-    assert sorted(int(block.annotations["tl.cpu_num_threads"]) for block in blocks) == [3, 5]
-    assert all("tl.cpu_num_threads" not in loop.annotations for loop in _nodes(main, tirx.For))
+    kernel_root_op = ir.Op.get("tl.kernel_root")
+    grid_launch_op = ir.Op.get("tl.grid_launch")
+    blocks = [block for block in _nodes(main, ir.RegionStmt) if block.op == kernel_root_op and "tl.cpu_num_threads" in block.attrs]
+    assert sorted(int(block.attrs["tl.cpu_num_threads"]) for block in blocks) == [3, 5]
+    assert all("tl.cpu_num_threads" not in loop.annotations for loop in _nodes(main, ir.For))
 
     mod = tvm.IRModule.from_expr(main)
     with tvm.transform.PassContext(config={"tl.cpu_parallel": parallel}):
@@ -43,23 +46,26 @@ def test_cpu_launch_thread_count_is_per_kernel(parallel):
         materialized = tilelang.transform.MaterializeKernelLaunch(lower_thread_binding=False)(prepared)
         lowered = tilelang.transform.LowerOpaqueBlock()(materialized)
     result = prepared["main"]
-    loops = _nodes(result, tirx.For)
-    assert all(loop.kind == tirx.ForKind.THREAD_BINDING for loop in loops)
-    outer = [loop for loop in loops if str(loop.thread_binding.thread_tag) == "blockIdx.x"]
-    inner = [loop for loop in loops if str(loop.thread_binding.thread_tag) == "blockIdx.y"]
-    assert sorted(int(loop.annotations["tl.cpu_num_threads"]) for loop in outer) == [3, 5]
-    assert all("tl.cpu_num_threads" not in loop.annotations for loop in inner)
-    assert all("tl.cpu_num_threads" not in block.annotations for block in _nodes(result, tirx.SBlock))
+    launches = [r for r in _nodes(result, ir.RegionStmt) if r.op == grid_launch_op]
+    assert len(launches) == 4
+    outer = [r for r in launches if str(r.args[0].value) == "blockIdx.x"]
+    inner = [r for r in launches if str(r.args[0].value) == "blockIdx.y"]
+    assert sorted(int(r.attrs["tl.cpu_num_threads"]) for r in outer) == [3, 5]
+    assert all("tl.cpu_num_threads" not in r.attrs for r in inner)
+    assert all(
+        "tl.cpu_num_threads" not in block.attrs for block in _nodes(result, ir.RegionStmt) if block.op == kernel_root_op
+    )
     if parallel:
-        assert all(int(loop.annotations["tl.cpu_grid_dim"]) == 0 for loop in outer)
-        assert all(int(loop.annotations["tl.cpu_grid_dim"]) == 1 for loop in inner)
+        assert all(int(r.attrs["tl.cpu_grid_dim"]) == 0 for r in outer)
+        assert all(int(r.attrs["tl.cpu_grid_dim"]) == 1 for r in inner)
     else:
-        assert all("tl.cpu_grid_dim" not in loop.annotations for loop in loops)
+        assert all("tl.cpu_grid_dim" not in r.attrs for r in launches)
 
-    for original, serial in zip(loops, _nodes(lowered["main"], tirx.For), strict=True):
-        assert serial.kind == tirx.ForKind.SERIAL
-        assert serial.loop_var.same_as(original.loop_var)
-        tvm.ir.assert_structural_equal(original.annotations, serial.annotations)
+    for original, serial in zip(launches, _nodes(lowered["main"], ir.For), strict=True):
+        assert serial.kind == ir.ForKind.DEFAULT
+        assert serial.var.same_as(original.body_params[0])
+        orig_annos = {k: v for k, v in original.attrs.items() if k != "thread_tag"}
+        tvm.ir.assert_structural_equal(orig_annos, dict(serial.annotations))
 
 
 def test_cpu_launch_marks_only_grid_loops():
@@ -72,11 +78,12 @@ def test_cpu_launch_marks_only_grid_loops():
     with tvm.transform.PassContext(config={"tl.cpu_parallel": True}):
         prepared = tilelang.cpu.transform.LowerCPUKernelLaunch()(tvm.IRModule.from_expr(main))
         materialized = tilelang.transform.MaterializeKernelLaunch(lower_thread_binding=False)(prepared)
-    loops = _nodes(prepared["main"], tirx.For)
-    grid = {str(loop.thread_binding.thread_tag): loop for loop in loops if loop.thread_binding is not None}
-    assert [int(grid[f"blockIdx.{axis}"].annotations["tl.cpu_grid_dim"]) for axis in "xyz"] == [0, 1, 2]
-    assert all("tl.cpu_grid_dim" not in loop.annotations for loop in loops if loop.thread_binding is None)
-    serial = _nodes(materialized["main"], tirx.For)
+    grid_launch_op = ir.Op.get("tl.grid_launch")
+    launches = [r for r in _nodes(prepared["main"], ir.RegionStmt) if r.op == grid_launch_op]
+    grid = {str(r.args[0].value): r for r in launches}
+    assert [int(grid[f"blockIdx.{axis}"].attrs["tl.cpu_grid_dim"]) for axis in "xyz"] == [0, 1, 2]
+    assert all("tl.cpu_grid_dim" not in loop.annotations for loop in _nodes(prepared["main"], ir.For))
+    serial = _nodes(materialized["main"], ir.For)
     assert sorted(int(loop.annotations["tl.cpu_grid_dim"]) for loop in serial if "tl.cpu_grid_dim" in loop.annotations) == [0, 1, 2]
     assert sum("tl.cpu_grid_dim" not in loop.annotations for loop in serial) == 1
 

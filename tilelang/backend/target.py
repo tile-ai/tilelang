@@ -4,7 +4,7 @@ from collections.abc import Callable, Mapping
 from dataclasses import dataclass
 from typing import Literal
 
-from tvm.target import Target
+from tvm_tirx.target import Target
 
 TargetConfig = dict[str, object]
 TargetInput = str | Mapping[str, object] | Target
@@ -159,8 +159,7 @@ def determine_target(target: TargetLike | Literal["auto"] = "auto", return_objec
     Target detection and normalization is provided by registered target modules.
     """
     if target == "auto":
-        current_target = Target.current(allow_none=True)
-        return_var = current_target if current_target is not None else auto_detect_target()
+        return_var = auto_detect_target()
     else:
         return_var = _validate_manual_target(target)
 

@@ -1,11 +1,9 @@
 from dataclasses import dataclass
-from tilelang import tvm as tvm
-from tvm.target import Target
-from tvm import tirx
-from tvm.ir import Range
+import tvm_tirx as tvm
+from tvm_tirx.target import Target
+from tvm_tirx.ir import Expr, Node, Range, Var
 from tilelang.utils.language import is_shared, is_fragment
 from tilelang.ir import GemmSPWarpPolicy
-from tvm.ir.base import Node
 
 
 @dataclass
@@ -15,7 +13,7 @@ class GemmSPBase:
     def infer_layout(self, target: Target, thread_nums: int):
         raise NotImplementedError("infer_layout is not implemented")
 
-    def lower(self, layout_map: dict, target: Target, thread_bounds: Range, thread_index: tirx.PrimExpr):
+    def lower(self, layout_map: dict, target: Target, thread_bounds: Range, thread_index: Expr):
         raise NotImplementedError("lower is not implemented")
 
     def is_gemm_ss(self) -> bool:
@@ -73,35 +71,35 @@ class GemmSPBase:
         return self.C.dtype
 
     @property
-    def A(self) -> tirx.Buffer:
+    def A(self) -> Var:
         return self.gemm_sp_node.A
 
     @property
-    def E(self) -> tirx.Buffer:
+    def E(self) -> Var:
         return self.gemm_sp_node.E
 
     @property
-    def B(self) -> tirx.Buffer:
+    def B(self) -> Var:
         return self.gemm_sp_node.B
 
     @property
-    def C(self) -> tirx.Buffer:
+    def C(self) -> Var:
         return self.gemm_sp_node.C
 
     @property
-    def ARegion(self) -> tirx.PrimExpr:
+    def ARegion(self) -> Expr:
         return self.gemm_sp_node.aRegion
 
     @property
-    def ERegion(self) -> tirx.PrimExpr:
+    def ERegion(self) -> Expr:
         return self.gemm_sp_node.eRegion
 
     @property
-    def BRegion(self) -> tirx.PrimExpr:
+    def BRegion(self) -> Expr:
         return self.gemm_sp_node.bRegion
 
     @property
-    def CRegion(self) -> tirx.PrimExpr:
+    def CRegion(self) -> Expr:
         return self.gemm_sp_node.cRegion
 
     @property

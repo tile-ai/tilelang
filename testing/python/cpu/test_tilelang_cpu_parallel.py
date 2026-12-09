@@ -8,9 +8,9 @@ import tilelang.cpu.language as T
 import tilelang.testing
 from tilelang.transform import PassConfigKey
 
-import tvm
-from tvm import tirx
-from tvm.target import Target
+from tilelang import tvm
+from tvm_tirx import tirx
+from tvm_tirx.target import Target
 
 M = N = 512
 K = 64
@@ -26,9 +26,9 @@ def _make_gemm(rows, cpu_num_threads):
         C: T.Tensor((rows, N), dtype=T.float32),
     ):
         with T.Kernel(T.ceildiv(N, BLOCK_N), T.ceildiv(rows, BLOCK_M), cpu_num_threads=cpu_num_threads) as (bx, by):
-            A_shared = T.alloc_buffer((BLOCK_M, BLOCK_K), dtype=T.float32, scope="shared")
-            B_shared = T.alloc_buffer((BLOCK_K, BLOCK_N), dtype=T.float32, scope="shared")
-            C_local = T.alloc_buffer((BLOCK_M, BLOCK_N), dtype=T.float32, scope="local")
+            A_shared = T.alloc_shared((BLOCK_M, BLOCK_K), dtype=T.float32, scope="shared")
+            B_shared = T.alloc_shared((BLOCK_K, BLOCK_N), dtype=T.float32, scope="shared")
+            C_local = T.alloc_local((BLOCK_M, BLOCK_N), dtype=T.float32)
             T.clear(C_local)
             for ko in T.Pipelined(K // BLOCK_K, num_stages=1):
                 T.copy(A[by * BLOCK_M, ko * BLOCK_K], A_shared)
@@ -87,7 +87,7 @@ def test_cpu_parallel_codegen_nested_parallel_keeps_pragma():
     # A parallel loop inside a conditional needs its own pragma.
     @T.prim_func
     def main():
-        A = T.alloc_buffer((64,), T.float32, scope="local")
+        A = T.alloc_local((64,), T.float32)
         for bx in T.parallel(4):
             if bx == 0:
                 for i in T.parallel(64):
@@ -114,13 +114,13 @@ def test_cpu_parallel_two_sequential_kernels(mode):
         C: T.Tensor((M,), T.float32),
     ):
         with T.Kernel(M // TILE, cpu_num_threads=2) as bx:
-            buf1 = T.alloc_buffer((TILE,), T.float32, scope="local")
+            buf1 = T.alloc_local((TILE,), T.float32)
             for i in T.serial(TILE):
                 buf1[i] = A[bx * TILE + i] + 1.0
             for i in T.serial(TILE):
                 B[bx * TILE + i] = buf1[i]
         with T.Kernel(M // TILE, cpu_num_threads=3) as bx2:
-            buf2 = T.alloc_buffer((TILE,), T.float32, scope="local")
+            buf2 = T.alloc_local((TILE,), T.float32)
             for i in T.serial(TILE):
                 buf2[i] = A[bx2 * TILE + i] * 2.0
             for i in T.serial(TILE):
@@ -179,7 +179,7 @@ def test_cpu_parallel_mutable_state_outside_nest_stays_serial():
         A: T.Tensor((M,), T.float32),
         B: T.Tensor((M,), T.float32),
     ):
-        buf = T.alloc_buffer((TILE,), T.float32, scope="local")
+        buf = T.alloc_local((TILE,), T.float32)
         with T.Kernel(
             M // TILE,
             prelude='extern "C" void my_sink(float* p, int n) { for (int t = 0; t < n; ++t) p[t] = 0.0f; }\n',
@@ -208,7 +208,7 @@ def test_cpu_parallel_outside_first_access_stays_serial():
         A: T.Tensor((M,), T.float32),
         B: T.Tensor((M,), T.float32),
     ):
-        buf = T.alloc_buffer((TILE,), T.float32, scope="local")
+        buf = T.alloc_local((TILE,), T.float32)
         buf[0] = 0.0  # outside access before the kernel nest
         with T.Kernel(M // TILE) as bx:
             for i in T.serial(TILE):
@@ -236,7 +236,7 @@ def test_cpu_parallel_readonly_shared_table_still_parallelizes():
         A: T.Tensor((M,), T.float32),
         B: T.Tensor((M,), T.float32),
     ):
-        tbl = T.alloc_buffer((TILE,), T.float32, scope="local")
+        tbl = T.alloc_local((TILE,), T.float32)
         for i in T.serial(TILE):
             tbl[i] = 2.0
         with T.Kernel(M // TILE) as bx:
@@ -323,7 +323,7 @@ def test_cpu_parallel_partial_init_stays_serial():
     @T.prim_func
     def partial_init(A: T.Tensor((N_PI,), T.float32), B: T.Tensor((N_PI,), T.float32)):
         with T.Kernel(N_PI // BLOCK_PI) as bx:
-            state = T.alloc_buffer((2,), T.float32, scope="local")
+            state = T.alloc_local((2,), T.float32)
             state[0] = 1.0
             if bx == 0:
                 state[1] = 0.0

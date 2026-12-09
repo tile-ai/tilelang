@@ -3,43 +3,106 @@
  * \brief legalize safe memory access
  */
 
-#include "support/check.h"
-#include <tvm/ir/cast.h>
+#include <tvm/ffi/extra/structural_visit.h>
+#include <tvm/ffi/reflection/registry.h>
+#include <tvm/ir/expr.h>
+#include <tvm/ir/expr_functor.h>
+#include <tvm/ir/prim/expr.h>
+#include <tvm/ir/prim/op.h>
+#include <tvm/ir/prim/vector_expr.h>
+#include <tvm/ir/stmt.h>
+#include <tvm/ir/transform.h>
 #include <tvm/runtime/logging.h>
-#include <tvm/s_tir/utils.h>
+#include <tvm/sym/analyzer.h>
 #include <tvm/tirx/analysis.h>
-#include <tvm/tirx/builtin.h>
-#include <tvm/tirx/op.h>
+#include <tvm/tirx/expr.h>
+#include <tvm/tirx/function.h>
+#include <tvm/tirx/op/abi.h>
+#include <tvm/tirx/op/memory.h>
 #include <tvm/tirx/stmt.h>
 #include <tvm/tirx/stmt_functor.h>
+#include <tvm/tirx/stmt_functor_with_constraint_context.h>
 #include <tvm/tirx/transform.h>
 
+#include <algorithm>
+#include <exception>
 #include <optional>
 #include <utility>
 
 #include "../op/builtin.h"
 #include "../op/parallel.h"
 #include "../op/utils.h"
-#include "arith/ir_mutator_with_analyzer.h"
 #include "common/access_ptr_utils.h"
 #include "loop_partition.h"
 #include "loop_vectorize.h"
+#include "support/analyzer_context.h"
+#include "support/check.h"
+#include "support/tirx_compat.h"
 
 namespace tvm {
 namespace tl {
 
 using namespace tirx;
 using namespace ffi;
-using arith::IRMutatorWithAnalyzer;
 
-int GetConstAccessMask(const PrimExpr &expr) {
-  const auto *imm = expr.as<IntImmNode>();
-  ICHECK(imm) << "access_ptr rw_mask must be an integer constant, got " << expr;
-  return static_cast<int>(imm->value);
+namespace {
+
+int GetConstAccessMask(const PrimExpr& expr) {
+  auto val = AsConstInt(expr);
+  ICHECK(val.has_value()) << "access_ptr rw_mask must be an integer constant, got " << expr;
+  return static_cast<int>(*val);
 }
 
-bool AccessMaskMayUse(const PrimExpr &expr, int required_mask) {
+bool AccessMaskMayUse(const PrimExpr& expr, int required_mask) {
   return (GetConstAccessMask(expr) & required_mask) != 0;
+}
+
+const VarObj* ExtractBufferVarFromPtr(const Expr& expr) {
+  if (const auto* v = expr.as<VarObj>()) {
+    return v;
+  }
+  if (const auto* call = expr.as<CallObj>()) {
+    if (call->op.same_as(tirx::tensor_data_ptr_op()) && !call->args.empty()) {
+      return call->args[0].as<VarObj>();
+    }
+  }
+  return nullptr;
+}
+
+PrimExpr ComputeFlatShapeSize(const Array<PrimExpr>& shape) {
+  if (shape.empty()) {
+    return IntImm::Int32(1);
+  }
+  PrimExpr total = shape[0];
+  for (size_t i = 1; i < shape.size(); ++i) {
+    PrimExpr dim = shape[i];
+    if (dim.ty() != total.ty()) {
+      dim = prim::cast(dim, total.ty());
+    }
+    total = total * dim;
+  }
+  return total;
+}
+
+Array<PrimExpr> DelinearizeOffset(PrimExpr offset, const Array<PrimExpr>& shape) {
+  if (shape.size() <= 1U) {
+    return {std::move(offset)};
+  }
+  Array<PrimExpr> indices(shape.size(), MakeZero(offset.ty()));
+  PrimExpr rem = std::move(offset);
+  for (size_t i = shape.size(); i > 0; --i) {
+    PrimExpr dim = shape[i - 1];
+    if (dim.ty() != rem.ty()) {
+      dim = prim::cast(dim, rem.ty());
+    }
+    if (i == 1U) {
+      indices.Set(0, rem);
+    } else {
+      indices.Set(i - 1, prim::FloorMod(rem, dim));
+      rem = prim::FloorDiv(rem, dim);
+    }
+  }
+  return indices;
 }
 
 // Extract a scalar lane from vector expressions used in bounds predicates.
@@ -47,262 +110,392 @@ bool AccessMaskMayUse(const PrimExpr &expr, int required_mask) {
 // using Shuffle::ExtractElement, because the arithmetic prover handles the
 // resulting scalar integer expressions more reliably.
 struct VectorLaneScalarizer : public ExprMutator {
+  using ExprMutator::Mutate;
+  using ExprMutator::Mutate_;
+
   explicit VectorLaneScalarizer(int lane) : lane_(lane) {}
 
-private:
+ private:
   int lane_;
 
-  PrimExpr VisitExpr_(const RampNode *op) final {
-    PrimExpr base = VisitExpr(op->base);
-    PrimExpr stride = VisitExpr(op->stride);
-    return base + stride * IntImm(stride.dtype(), lane_);
+  UnchangedOr<PrimExpr> Mutate_(const prim::RampObj* op, InplaceMode mode) final {
+    PrimExpr base = Mutate(op->base, mode).ValueOrUnchanged(op->base);
+    PrimExpr stride = Mutate(op->stride, mode).ValueOrUnchanged(op->stride);
+    return base + stride * IntImm(stride.ty(), lane_);
   }
 
-  PrimExpr VisitExpr_(const BroadcastNode *op) final {
-    return VisitExpr(op->value);
+  UnchangedOr<PrimExpr> Mutate_(const prim::BroadcastObj* op, InplaceMode mode) final {
+    return Mutate(op->value, mode).ValueOrUnchanged(op->value);
   }
 
-  PrimExpr VisitExpr_(const ShuffleNode *op) final {
-    ICHECK_LT(lane_, op->indices.size());
-    const int64_t *idx = as_const_int(op->indices[lane_]);
-    ICHECK(idx)
+  UnchangedOr<PrimExpr> Mutate_(const prim::ShuffleObj* op, InplaceMode mode) final {
+    ICHECK_LT(static_cast<size_t>(lane_), op->indices.size());
+    auto idx = AsConstInt(op->indices[lane_]);
+    ICHECK(idx.has_value())
         << "Vector condition scalarization requires constant Shuffle indices: "
-        << GetRef<Shuffle>(op);
+        << GetRef<PrimExpr>(op);
     int64_t src_lane = *idx;
-    for (const PrimExpr &vec : op->vectors) {
-      ICHECK(!vec.dtype().is_scalable_vector());
-      int lanes = vec.dtype().lanes();
+    for (const PrimExpr& vec : op->vectors) {
+      ICHECK(!vec.ty().IsScalableVector());
+      int lanes = vec.ty().lanes();
       if (src_lane < lanes) {
-        if (vec.dtype().is_scalar()) {
+        if (vec.ty().IsScalar()) {
           ICHECK_EQ(src_lane, 0);
-          return VisitExpr(vec);
+          return Mutate(vec, mode).ValueOrUnchanged(vec);
         }
-        return VectorLaneScalarizer(static_cast<int>(src_lane))(vec);
+        auto sub = make_object<VectorLaneScalarizer>(static_cast<int>(src_lane));
+        return sub->Mutate(vec, InplaceMode::kDisallow).ValueOrUnchanged(vec);
       }
       src_lane -= lanes;
     }
-    ICHECK(false) << "Shuffle index out of range: " << GetRef<Shuffle>(op);
-    return PrimExpr();
+    ICHECK(false) << "Shuffle index out of range: " << GetRef<PrimExpr>(op);
+    return Unchanged();
   }
 
-  PrimExpr VisitExpr_(const CastNode *op) final {
-    PrimExpr value = VisitExpr(op->value);
-    DataType dtype =
-        op->dtype.is_fixed_length_vector() ? op->dtype.element_of() : op->dtype;
-    if (value.dtype() == dtype) {
+  UnchangedOr<PrimExpr> Mutate_(const prim::CastObj* op, InplaceMode mode) final {
+    PrimExpr value = Mutate(op->value, mode).ValueOrUnchanged(op->value);
+    PrimType op_ty = op->ty.as_or_throw<PrimType>();
+    PrimType dtype = op_ty.IsFixedLengthVector() ? ElementOf(op_ty) : op_ty;
+    if (value.ty() == dtype) {
       return value;
-    } else {
-      return Cast(dtype, value);
     }
+    return prim::Cast(dtype, value, op->loc);
+  }
+
+  template <typename NodeObj, typename Node>
+  UnchangedOr<PrimExpr> MutateBinaryScalarized_(const NodeObj* op, InplaceMode mode) {
+    auto a_u = Mutate(op->a, mode);
+    auto b_u = Mutate(op->b, mode);
+    PrimExpr a = std::move(a_u).ValueOrUnchanged(op->a);
+    PrimExpr b = std::move(b_u).ValueOrUnchanged(op->b);
+    PrimType op_ty = op->ty.template as_or_throw<PrimType>();
+    if (a.same_as(op->a) && b.same_as(op->b) && op_ty.IsScalar()) {
+      return Unchanged();
+    }
+    return Node(std::move(a), std::move(b), op->loc);
+  }
+
+  UnchangedOr<PrimExpr> Mutate_(const prim::AddObj* op, InplaceMode mode) final {
+    return MutateBinaryScalarized_<prim::AddObj, prim::Add>(op, mode);
+  }
+  UnchangedOr<PrimExpr> Mutate_(const prim::SubObj* op, InplaceMode mode) final {
+    return MutateBinaryScalarized_<prim::SubObj, prim::Sub>(op, mode);
+  }
+  UnchangedOr<PrimExpr> Mutate_(const prim::MulObj* op, InplaceMode mode) final {
+    return MutateBinaryScalarized_<prim::MulObj, prim::Mul>(op, mode);
+  }
+  UnchangedOr<PrimExpr> Mutate_(const prim::DivObj* op, InplaceMode mode) final {
+    return MutateBinaryScalarized_<prim::DivObj, prim::Div>(op, mode);
+  }
+  UnchangedOr<PrimExpr> Mutate_(const prim::ModObj* op, InplaceMode mode) final {
+    return MutateBinaryScalarized_<prim::ModObj, prim::Mod>(op, mode);
+  }
+  UnchangedOr<PrimExpr> Mutate_(const prim::FloorDivObj* op, InplaceMode mode) final {
+    return MutateBinaryScalarized_<prim::FloorDivObj, prim::FloorDiv>(op, mode);
+  }
+  UnchangedOr<PrimExpr> Mutate_(const prim::FloorModObj* op, InplaceMode mode) final {
+    return MutateBinaryScalarized_<prim::FloorModObj, prim::FloorMod>(op, mode);
+  }
+  UnchangedOr<PrimExpr> Mutate_(const prim::MinObj* op, InplaceMode mode) final {
+    return MutateBinaryScalarized_<prim::MinObj, prim::Min>(op, mode);
+  }
+  UnchangedOr<PrimExpr> Mutate_(const prim::MaxObj* op, InplaceMode mode) final {
+    return MutateBinaryScalarized_<prim::MaxObj, prim::Max>(op, mode);
+  }
+  UnchangedOr<PrimExpr> Mutate_(const prim::LShiftObj* op, InplaceMode mode) final {
+    return MutateBinaryScalarized_<prim::LShiftObj, prim::LShift>(op, mode);
+  }
+  UnchangedOr<PrimExpr> Mutate_(const prim::RShiftObj* op, InplaceMode mode) final {
+    return MutateBinaryScalarized_<prim::RShiftObj, prim::RShift>(op, mode);
+  }
+  UnchangedOr<PrimExpr> Mutate_(const prim::BitwiseAndObj* op, InplaceMode mode) final {
+    return MutateBinaryScalarized_<prim::BitwiseAndObj, prim::BitwiseAnd>(op, mode);
+  }
+  UnchangedOr<PrimExpr> Mutate_(const prim::BitwiseOrObj* op, InplaceMode mode) final {
+    return MutateBinaryScalarized_<prim::BitwiseOrObj, prim::BitwiseOr>(op, mode);
+  }
+  UnchangedOr<PrimExpr> Mutate_(const prim::BitwiseXorObj* op, InplaceMode mode) final {
+    return MutateBinaryScalarized_<prim::BitwiseXorObj, prim::BitwiseXor>(op, mode);
+  }
+  UnchangedOr<PrimExpr> Mutate_(const prim::EQObj* op, InplaceMode mode) final {
+    return MutateBinaryScalarized_<prim::EQObj, prim::EQ>(op, mode);
+  }
+  UnchangedOr<PrimExpr> Mutate_(const prim::NEObj* op, InplaceMode mode) final {
+    return MutateBinaryScalarized_<prim::NEObj, prim::NE>(op, mode);
+  }
+  UnchangedOr<PrimExpr> Mutate_(const prim::LTObj* op, InplaceMode mode) final {
+    return MutateBinaryScalarized_<prim::LTObj, prim::LT>(op, mode);
+  }
+  UnchangedOr<PrimExpr> Mutate_(const prim::LEObj* op, InplaceMode mode) final {
+    return MutateBinaryScalarized_<prim::LEObj, prim::LE>(op, mode);
+  }
+  UnchangedOr<PrimExpr> Mutate_(const prim::GTObj* op, InplaceMode mode) final {
+    return MutateBinaryScalarized_<prim::GTObj, prim::GT>(op, mode);
+  }
+  UnchangedOr<PrimExpr> Mutate_(const prim::GEObj* op, InplaceMode mode) final {
+    return MutateBinaryScalarized_<prim::GEObj, prim::GE>(op, mode);
+  }
+  UnchangedOr<PrimExpr> Mutate_(const prim::AndObj* op, InplaceMode mode) final {
+    return MutateBinaryScalarized_<prim::AndObj, prim::And>(op, mode);
+  }
+  UnchangedOr<PrimExpr> Mutate_(const prim::OrObj* op, InplaceMode mode) final {
+    return MutateBinaryScalarized_<prim::OrObj, prim::Or>(op, mode);
+  }
+  UnchangedOr<PrimExpr> Mutate_(const prim::NotObj* op, InplaceMode mode) final {
+    PrimExpr a = Mutate(op->a, mode).ValueOrUnchanged(op->a);
+    PrimType op_ty = op->ty.as_or_throw<PrimType>();
+    if (a.same_as(op->a) && op_ty.IsScalar()) {
+      return Unchanged();
+    }
+    return prim::Not(std::move(a), op->loc);
+  }
+  UnchangedOr<PrimExpr> Mutate_(const prim::BitwiseNotObj* op, InplaceMode mode) final {
+    PrimExpr a = Mutate(op->a, mode).ValueOrUnchanged(op->a);
+    PrimType op_ty = op->ty.as_or_throw<PrimType>();
+    if (a.same_as(op->a) && op_ty.IsScalar()) {
+      return Unchanged();
+    }
+    return prim::BitwiseNot(std::move(a), op->loc);
+  }
+  UnchangedOr<PrimExpr> Mutate_(const prim::SelectObj* op, InplaceMode mode) final {
+    PrimExpr cond = Mutate(op->condition, mode).ValueOrUnchanged(op->condition);
+    PrimExpr t = Mutate(op->true_value, mode).ValueOrUnchanged(op->true_value);
+    PrimExpr f = Mutate(op->false_value, mode).ValueOrUnchanged(op->false_value);
+    PrimType op_ty = op->ty.as_or_throw<PrimType>();
+    if (cond.same_as(op->condition) && t.same_as(op->true_value) && f.same_as(op->false_value) &&
+        op_ty.IsScalar()) {
+      return Unchanged();
+    }
+    return prim::Select(std::move(cond), std::move(t), std::move(f), op->loc);
+  }
+  UnchangedOr<Expr> Mutate_(const CallObj* op, InplaceMode mode) final {
+    auto res = ExprMutator::Mutate_(op, mode);
+    Expr mutated = res.IsUnchanged() ? Expr(ffi::GetRef<Expr>(op)) : std::move(res).ValueUnchecked();
+    const CallObj* call = mutated.as<CallObj>();
+    if (call != nullptr) {
+      if (auto op_ty = call->ty.as<PrimType>(); op_ty.has_value() && op_ty->IsFixedLengthVector()) {
+        bool all_scalar = true;
+        for (const Expr& arg : call->args) {
+          if (auto pt = arg->ty.as<PrimType>(); pt.has_value() && !pt->IsScalar()) {
+            all_scalar = false;
+            break;
+          }
+        }
+        if (all_scalar) {
+          auto copy = ffi::make_object<CallObj>(*call);
+          copy->ty = ElementOf(*op_ty);
+          return Expr(std::move(copy));
+        }
+      }
+    }
+    return mutated.same_as(ffi::GetRef<Expr>(op)) ? UnchangedOr<Expr>(Unchanged())
+                                                  : UnchangedOr<Expr>(std::move(mutated));
+  }
+  UnchangedOr<PrimExpr> Mutate_(const TensorLoadObj* op, InplaceMode mode) final {
+    auto res = ExprMutator::Mutate_(op, mode);
+    PrimExpr mutated =
+        res.IsUnchanged() ? ffi::GetRef<PrimExpr>(op) : std::move(res).ValueUnchecked();
+    const TensorLoadObj* load = mutated.as<TensorLoadObj>();
+    if (load != nullptr) {
+      if (auto op_ty = load->ty.as<PrimType>(); op_ty.has_value() && op_ty->IsFixedLengthVector()) {
+        bool all_scalar_idx = std::all_of(load->indices.begin(), load->indices.end(),
+                                          [](const PrimExpr& idx) { return idx.ty().IsScalar(); });
+        if (all_scalar_idx) {
+          auto copy = ffi::make_object<TensorLoadObj>(*load);
+          copy->ty = ElementOf(*op_ty);
+          return PrimExpr(std::move(copy));
+        }
+      }
+    }
+    return mutated.same_as(ffi::GetRef<PrimExpr>(op)) ? UnchangedOr<PrimExpr>(Unchanged())
+                                                      : UnchangedOr<PrimExpr>(std::move(mutated));
   }
 };
 
-// SafeMemChecker for a BufferLoad/BufferStore node:
-// 1. Identify BufferLoad and BufferStore nodes.
-// 2. For each index, compare against the buffer's shape.
+// SafeMemChecker for a TensorLoad/TensorStore node:
+// 1. Identify TensorLoad and TensorStore nodes.
+// 2. For each index, compare against the tensor's shape.
 //    If the index might exceed the shape (upper bound too large),
-//    log a warning (local/shared) or handle accordingly (global).
+//    log a warning (local/shared) or collect runtime guard (global).
 struct SafeMemChecker : public StmtExprVisitor {
+  using StmtExprVisitor::Visit;
+  using StmtExprVisitor::Visit_;
 
-  bool disableOOBWarning = false;
+  bool disable_oob_warning = false;
 
-  SafeMemChecker(arith::Analyzer *analyzer, bool recursively_collect_conds)
-      : analyzer_(analyzer),
-        recursively_collect_conds_(recursively_collect_conds) {
-    disableOOBWarning =
-        tvm::transform::PassContext::Current()
-            ->GetConfig(kDisableOutOfBoundWarning, Optional<Bool>())
-            .value_or(true);
+  SafeMemChecker(sym::AnalyzerObj* analyzer, bool recursively_collect_conds)
+      : analyzer_(analyzer), recursively_collect_conds_(recursively_collect_conds) {
+    disable_oob_warning = tvm::transform::PassContext::Current()
+                              ->GetConfig<bool>(kDisableOutOfBoundWarning)
+                              .value_or(true);
   }
-  void VisitExpr_(const BufferLoadNode *op) final {
-    // If the buffer is in global scope, we will check its indices and add
-    // corresponding bound checks.
-    // If the buffer is in shared/local, although out of bound accesses are
-    // still possible, we assume the developers can handle them. This is because
-    // we are writing TilePrograms. Therefore we only log warnings if there
-    // are possible out-of-bounds.
-    CheckBufferIndices(op->buffer, op->indices, /*is_load=*/true,
-                       !disableOOBWarning && !IsGlobalBuffer(op->buffer));
-    if (recursively_collect_conds_) {
-      StmtExprVisitor::VisitExpr_(op);
+
+  Optional<VisitInterrupt> Visit_(const TensorLoadObj* op) final {
+    if (auto tv = op->source.as<TensorVar>()) {
+      CheckBufferIndices(tv.value(), op->indices, /*is_load=*/true,
+                         !disable_oob_warning && !IsGlobalBuffer(tv.value()));
     }
+    if (recursively_collect_conds_) {
+      return StmtExprVisitor::Visit_(op);
+    }
+    return std::nullopt;
   }
 
-  void VisitExpr_(const CallNode *op) final {
+  Optional<VisitInterrupt> Visit_(const CallObj* op) final {
     if (!op->op.same_as(tl::access_ptr())) {
-      StmtExprVisitor::VisitExpr_(op);
-      return;
+      return StmtExprVisitor::Visit_(op);
     }
 
     ICHECK_EQ(op->args.size(), 3U)
         << "tl.access_ptr expects 3 arguments, but got " << op->args;
-    const auto *base_load = op->args[0].as<BufferLoadNode>();
-    ICHECK(base_load) << "tl.access_ptr base must be BufferLoad, but got "
-                      << op->args[0];
+    const auto* base_load = op->args[0].as<TensorLoadObj>();
+    ICHECK(base_load != nullptr) << "tl.access_ptr base must be TensorLoad, but got "
+                                 << op->args[0];
 
-    int rw_mask = GetConstAccessMask(op->args[2]);
-    CheckBufferIndices(base_load->buffer, base_load->indices,
-                       /*is_load=*/(rw_mask & kAccessRead) != 0,
-                       !disableOOBWarning &&
-                           !IsGlobalBuffer(base_load->buffer));
+    TensorVar tv = base_load->source.as_or_throw<TensorVar>();
+    int rw_mask = GetConstAccessMask(op->args[2].as_or_throw<PrimExpr>());
+    CheckBufferIndices(tv, base_load->indices, /*is_load=*/(rw_mask & kAccessRead) != 0,
+                       !disable_oob_warning && !IsGlobalBuffer(tv));
 
     if (recursively_collect_conds_) {
-      for (const PrimExpr &index : base_load->indices) {
-        VisitExpr(index);
+      for (const PrimExpr& index : base_load->indices) {
+        if (auto intr = Visit(index)) return intr;
       }
-      if (base_load->predicate.defined()) {
-        VisitExpr(base_load->predicate.value());
-      }
-      VisitExpr(op->args[1]);
-      VisitExpr(op->args[2]);
+      if (auto intr = Visit(op->args[1])) return intr;
+      if (auto intr = Visit(op->args[2])) return intr;
     }
+    return std::nullopt;
   }
 
-  void VisitStmt_(const BufferStoreNode *op) final {
-    // Check if the buffer is in global scope
-    CheckBufferIndices(op->buffer, op->indices, /*is_load=*/false,
-                       !disableOOBWarning && !IsGlobalBuffer(op->buffer));
+  Optional<VisitInterrupt> Visit_(const TensorStoreObj* op) final {
+    if (auto tv = op->dest.as<TensorVar>()) {
+      CheckBufferIndices(tv.value(), op->indices, /*is_load=*/false,
+                         !disable_oob_warning && !IsGlobalBuffer(tv.value()));
+    }
     if (recursively_collect_conds_) {
-      StmtExprVisitor::VisitStmt_(op);
+      return StmtExprVisitor::Visit_(op);
     }
-  }
-
-  // Helper function to determine if a buffer is global
-  bool IsGlobalBuffer(const Buffer &buffer) {
-    // The storage scope is often encoded in the buffer->data var name or
-    // associated attributes. In typical TVM IR, global buffers have scope
-    // "global". Here we assume a helper function GetPtrStorageScope is
-    // available. If not, you might need to parse buffer->data->name_hint or
-    // associated attributes.
-    String scope = buffer.scope();
-    return scope == "global";
+    return std::nullopt;
   }
 
   // Helper function to store a bounds predicate as scalar Bool(1) conditions.
-  void PushCondition(const PrimExpr &cond) {
-    if (cond.dtype().is_scalar()) {
-      ICHECK(cond.dtype() == DataType::Bool(1))
-          << "condition is not a boolean: " << cond;
+  void PushCondition(const PrimExpr& cond) {
+    if (cond.ty().IsScalar()) {
+      ICHECK(cond.ty() == PrimType::Bool()) << "condition is not a boolean: " << cond;
       PushScalarCondition(cond);
       return;
     }
     PrimExpr simplified = analyzer_->Simplify(cond);
-    ICHECK(simplified.dtype().is_fixed_length_vector() &&
-           simplified.dtype().is_bool())
+    ICHECK(simplified.ty().IsFixedLengthVector() && IsBoolType(simplified.ty()))
         << "condition is not a fixed-length boolean vector: " << simplified;
-    int lanes = simplified.dtype().lanes();
+    int lanes = simplified.ty().lanes();
     for (int lane = 0; lane < lanes; lane++) {
-      PrimExpr scalar =
-          analyzer_->Simplify(VectorLaneScalarizer(lane)(simplified));
-      ICHECK(scalar.dtype() == DataType::Bool(1))
+      auto scalarizer = make_object<VectorLaneScalarizer>(lane);
+      PrimExpr scalar = analyzer_->Simplify(
+          scalarizer->Mutate(simplified, InplaceMode::kDisallow).ValueOrUnchanged(simplified));
+      ICHECK(scalar.ty() == PrimType::Bool())
           << "scalarized condition is not a boolean: " << scalar;
       PushScalarCondition(scalar);
     }
   }
 
   // Keep only predicates that still need a runtime guard.
-  void PushScalarCondition(const PrimExpr &cond) {
+  void PushScalarCondition(const PrimExpr& cond) {
     try {
-      if (analyzer_->CanProve(cond, arith::ProofStrength::kSymbolicBound)) {
+      if (analyzer_->CanProve(cond, sym::ProofStrength::kSymbolicBound)) {
         return;
       }
-    } catch (const std::exception &) {
+    } catch (const std::exception&) {
       // Keep the runtime guard if proving fails.
     }
-    _conditions.push_back(cond);
+    conditions_.push_back(cond);
   }
 
-  // Check each index against the buffer shape dimensions
-  void CheckBufferIndices(const Buffer &buffer, const Array<PrimExpr> &indices,
-                          bool is_load, bool throw_warning) {
-    // Ensure indices count matches buffer dimension
-    if (indices.size() != buffer->shape.size()) {
-      LOG(WARNING) << "Buffer access dimension mismatch: indices size ("
-                   << indices.size() << ") vs. shape size ("
-                   << buffer->shape.size() << ")";
+  void CheckBufferIndices(const TensorVar& buffer, const Array<PrimExpr>& indices, bool is_load,
+                          bool throw_warning) {
+    CheckTensorIndices(buffer, buffer.shape(), indices, is_load, throw_warning);
+  }
+
+  // Check each index against explicit shape dimensions (allows flat 1D checks
+  // for lowered tvm_access_ptr without fabricating a synthetic TensorVar).
+  void CheckTensorIndices(const TensorVar& buffer, const Array<PrimExpr>& shape,
+                          const Array<PrimExpr>& indices, bool is_load, bool throw_warning) {
+    (void)is_load;
+    if (indices.size() != shape.size()) {
+      LOG(WARNING) << "Buffer access dimension mismatch: indices size (" << indices.size()
+                   << ") vs. shape size (" << shape.size() << ")";
       return;
     }
 
     for (size_t i = 0; i < indices.size(); i++) {
       PrimExpr index = indices[i];
-      PrimExpr shape_dim = buffer->shape[i];
+      PrimExpr shape_dim = shape[i];
 
       bool is_index_constant = true;
-      PostOrderVisit(index, [&](const ObjectRef &obj) {
-        if (const VarNode *v = obj.as<VarNode>()) {
-          is_index_constant = false;
-        }
-        if (const BufferLoadNode *v = obj.as<BufferLoadNode>()) {
-          is_index_constant = false;
-        }
-      });
+      ffi::StructuralWalk<ffi::WalkOrder::kPreOrder>(
+          index,
+          [&](const VarObj*, TVMFFIDefRegionKind kind) -> ffi::Expected<ffi::WalkResult> {
+            if (kind == kTVMFFIDefRegionKindNone) {
+              is_index_constant = false;
+              return ffi::WalkResult::Interrupt();
+            }
+            return ffi::WalkResult::Advance();
+          },
+          [&](const TensorLoadObj*) -> ffi::Expected<ffi::WalkResult> {
+            is_index_constant = false;
+            return ffi::WalkResult::Interrupt();
+          });
       if (is_index_constant) {
-        // If index is a constant, we can skip the check
         continue;
       }
 
       // Shared/local warning checks are best-effort only. Some swizzled
       // indices generated by tile-op lowering contain floor-div/mod and
       // bitwise arithmetic that the interval analyzer cannot robustly handle.
-      // Do not let warning-only analysis turn into a hard compilation error.
       if (throw_warning && HasAnalyzerFragilePattern(index)) {
         continue;
       }
 
-      // We want to check if index < shape_dim can be proven.
-      // If analyzer->CanProve(index < shape_dim) returns false,
-      // it means we cannot prove the access is within bounds.
       PrimExpr upper_bound_cond = index < shape_dim;
       bool can_prove_upper = false;
       try {
-        can_prove_upper = analyzer_->CanProve(
-            upper_bound_cond, arith::ProofStrength::kSymbolicBound);
-      } catch (const std::exception &e) {
-        // Some layout-lowered sparse/global indices contain arithmetic that
-        // defeats interval reasoning.  Safe-memory legalization should remain
-        // conservative in that case and emit an explicit runtime guard instead
-        // of hard-failing compilation.
+        can_prove_upper =
+            analyzer_->CanProve(upper_bound_cond, sym::ProofStrength::kSymbolicBound);
+      } catch (const std::exception&) {
         can_prove_upper = false;
       }
 
       if (!can_prove_upper) {
-        // Fallback: use const_int_bound directly.
-        // CanProve's kSymbolicBound strategy uses int_set, which only tracks
-        // Var-keyed constraints. const_int_bound tracks PrimExpr-keyed
-        // constraints (including BufferLoad), so it can leverage bounds
-        // from an enclosing if-condition like `if bin_id < N`.
-        arith::ConstIntBound index_bound = analyzer_->const_int_bound(index);
-        arith::ConstIntBound shape_bound =
-            analyzer_->const_int_bound(shape_dim);
-        if (index_bound->max_value < shape_bound->min_value) {
+        sym::ConstIntBound index_bound = analyzer_->const_int_bound(index);
+        sym::ConstIntBound shape_bound = analyzer_->const_int_bound(shape_dim);
+        if (index_bound.defined() && shape_bound.defined() &&
+            index_bound->max_value < shape_bound->min_value) {
           can_prove_upper = true;
         }
       }
 
       if (!can_prove_upper) {
         if (throw_warning) {
-          LOG(WARNING) << "Index access may exceed buffer bounds: " << index
-                       << " >= " << shape_dim
+          LOG(WARNING) << "Index access may exceed buffer bounds: " << index << " >= " << shape_dim
                        << "; Buffer name: " << buffer->name;
         }
         if (IsGlobalBuffer(buffer)) {
           PushCondition(upper_bound_cond);
         }
       }
-      // Check if index >= 0 can be proven.
+
       PrimExpr lower_bound_cond = index >= 0;
       bool can_prove_lower = false;
       try {
-        can_prove_lower = analyzer_->CanProve(
-            lower_bound_cond, arith::ProofStrength::kSymbolicBound);
-      } catch (const std::exception &e) {
+        can_prove_lower =
+            analyzer_->CanProve(lower_bound_cond, sym::ProofStrength::kSymbolicBound);
+      } catch (const std::exception&) {
         can_prove_lower = false;
       }
 
       if (!can_prove_lower) {
-        // Same fallback as above for the lower bound.
-        arith::ConstIntBound index_bound = analyzer_->const_int_bound(index);
-        if (index_bound->min_value >= 0) {
+        sym::ConstIntBound index_bound = analyzer_->const_int_bound(index);
+        if (index_bound.defined() && index_bound->min_value >= 0) {
           can_prove_lower = true;
         }
       }
@@ -319,337 +512,429 @@ struct SafeMemChecker : public StmtExprVisitor {
     }
   }
 
-  static bool HasAnalyzerFragilePattern(const PrimExpr &expr) {
+  static bool HasAnalyzerFragilePattern(const PrimExpr& expr) {
     bool fragile = false;
-    PostOrderVisit(expr, [&](const ObjectRef &obj) {
-      if (obj->IsInstance<FloorDivNode>() || obj->IsInstance<FloorModNode>() ||
-          obj->IsInstance<DivNode>() || obj->IsInstance<ModNode>()) {
-        fragile = true;
-        return;
-      }
-      if (const auto *call = obj.as<CallNode>()) {
-        if (const auto *op_node = call->op.as<OpNode>()) {
-          String name = op_node->name;
-          if (name == "tir.bitwise_and" || name == "tir.bitwise_or" ||
-              name == "tir.bitwise_xor" || name == "tir.shift_left" ||
-              name == "tir.shift_right") {
-            fragile = true;
+    ffi::StructuralWalk<ffi::WalkOrder::kPreOrder>(
+        expr,
+        [&](const prim::FloorDivObj*) -> ffi::Expected<ffi::WalkResult> {
+          fragile = true;
+          return ffi::WalkResult::Interrupt();
+        },
+        [&](const prim::FloorModObj*) -> ffi::Expected<ffi::WalkResult> {
+          fragile = true;
+          return ffi::WalkResult::Interrupt();
+        },
+        [&](const prim::DivObj*) -> ffi::Expected<ffi::WalkResult> {
+          fragile = true;
+          return ffi::WalkResult::Interrupt();
+        },
+        [&](const prim::ModObj*) -> ffi::Expected<ffi::WalkResult> {
+          fragile = true;
+          return ffi::WalkResult::Interrupt();
+        },
+        [&](const prim::BitwiseAndObj*) -> ffi::Expected<ffi::WalkResult> {
+          fragile = true;
+          return ffi::WalkResult::Interrupt();
+        },
+        [&](const prim::BitwiseOrObj*) -> ffi::Expected<ffi::WalkResult> {
+          fragile = true;
+          return ffi::WalkResult::Interrupt();
+        },
+        [&](const prim::BitwiseXorObj*) -> ffi::Expected<ffi::WalkResult> {
+          fragile = true;
+          return ffi::WalkResult::Interrupt();
+        },
+        [&](const prim::LShiftObj*) -> ffi::Expected<ffi::WalkResult> {
+          fragile = true;
+          return ffi::WalkResult::Interrupt();
+        },
+        [&](const prim::RShiftObj*) -> ffi::Expected<ffi::WalkResult> {
+          fragile = true;
+          return ffi::WalkResult::Interrupt();
+        },
+        [&](const CallObj* call) -> ffi::Expected<ffi::WalkResult> {
+          if (const auto* op_node = call->op.as<OpObj>()) {
+            String name = op_node->name;
+            if (name == "tir.bitwise_and" || name == "tir.bitwise_or" ||
+                name == "tir.bitwise_xor" || name == "tir.shift_left" ||
+                name == "tir.shift_right") {
+              fragile = true;
+              return ffi::WalkResult::Interrupt();
+            }
           }
-        }
-      }
-    });
+          return ffi::WalkResult::Advance();
+        });
     return fragile;
   }
 
-  Array<PrimExpr> GetConditions() { return _conditions; }
+  Array<PrimExpr> GetConditions() const { return conditions_; }
 
-private:
-  Array<PrimExpr> _conditions;
-  arith::Analyzer *analyzer_;
+ private:
+  Array<PrimExpr> conditions_;
+  sym::AnalyzerObj* analyzer_;
   bool recursively_collect_conds_;
 };
 
-class SafeMemorysRewriter : public IRMutatorWithAnalyzer {
-public:
-  // Static method to substitute and transform the given PrimFunc
-  static PrimFunc Substitute(PrimFunc f) {
-    arith::Analyzer analyzer;
-    // Create an instance of the legalizer with the analyzer
-    SafeMemorysRewriter substituter(&analyzer);
-    // Get a mutable copy of the function node
-    PrimFuncNode *fptr = f.CopyOnWrite();
-    for (const auto &[_, buffer] : f->buffer_map) {
-      substituter.buffer_data_to_buffer_.Set(buffer->data, buffer);
+class SafeMemorysRewriter : public StmtExprMutatorWithConstraintContext {
+ public:
+  using StmtExprMutatorWithConstraintContext::Mutate;
+  using StmtExprMutatorWithConstraintContext::Mutate_;
+
+  static tirx::Function Substitute(tirx::Function f) {
+    auto substituter = make_object<SafeMemorysRewriter>();
+    substituter->AddParamConstraints(f);
+    for (const Var& param : f->params) {
+      if (auto tv = param.as<TensorVar>()) {
+        substituter->var_to_tensor_.Set(param, tv.value());
+      }
     }
-    // Apply the legalizer to the function body
-    fptr->body = substituter.VisitStmt(f->body);
+    if (f->attrs.defined()) {
+      substituter->RegisterSafeValueMap(f->attrs->dict);
+    }
+    auto body_res = substituter->Mutate(
+        f->body, f.unique() ? InplaceMode::kAllow : InplaceMode::kDisallow);
+    if (!body_res.UnchangedOrSameAs(f->body)) {
+      f.CopyOnWrite()->body = std::move(body_res).ValueUnchecked();
+    }
     return f;
   }
 
-private:
+ private:
   struct AccessPtrInfo {
-    BufferLoad base_load;
-    PrimExpr rw_mask;
+    TensorVar buffer{UnsafeInit{}};
+    TensorLoad base_load{UnsafeInit{}};
+    Array<PrimExpr> check_shape;
+    Array<PrimExpr> check_indices;
+    PrimExpr rw_mask{UnsafeInit{}};
   };
 
-  // Constructor initializing the base class with the analyzer
-  SafeMemorysRewriter(arith::Analyzer *analyzer)
-      : arith::IRMutatorWithAnalyzer(analyzer) {}
+  void RegisterSafeValueMap(const Map<String, Any>& attrs) {
+    if (auto raw = attrs.Get(attr::kSafeValueMap)) {
+      auto map = raw.value().as<Map<Var, PrimExpr>>();
+      ICHECK(map.has_value()) << "Expected " << attr::kSafeValueMap
+                              << " to be Map<Var, PrimExpr>, got " << raw.value().GetTypeKey();
+      for (const auto& [var, safe_value] : map.value()) {
+        annotated_safe_value_by_var_.Set(var, safe_value);
+        if (auto tv = var.as<TensorVar>()) {
+          var_to_tensor_.Set(var, tv.value());
+        }
+      }
+    }
+  }
 
-  PrimExpr VisitExpr_(const CallNode *op) final {
+  UnchangedOr<Stmt> Mutate_(const BindObj* op, InplaceMode mode) final {
+    if (auto tv = op->var.as<TensorVar>()) {
+      var_to_tensor_.Set(op->var, tv.value());
+    }
+    return StmtExprMutatorWithConstraintContext::Mutate_(op, mode);
+  }
+
+  UnchangedOr<Stmt> Mutate_(const RegionStmtObj* op, InplaceMode mode) final {
+    if (op->attrs.defined()) {
+      RegisterSafeValueMap(op->attrs->dict);
+    }
+    return StmtExprMutatorWithConstraintContext::Mutate_(op, mode);
+  }
+
+  UnchangedOr<Expr> Mutate_(const CallObj* op, InplaceMode mode) final {
     if (op->op.same_as(tl::access_ptr())) {
       return VisitAccessPtrCall(op);
     }
 
-    PrimExpr expr = IRMutatorWithAnalyzer::VisitExpr_(op);
-    const auto *call_node = expr.as<CallNode>();
-    if (!call_node || !call_node->op.as<OpNode>()) {
-      return expr;
+    Expr orig = GetRef<Expr>(op);
+    Expr expr = StmtExprMutatorWithConstraintContext::Mutate_(op, mode).ValueOrUnchanged(orig);
+    auto unchanged_or_expr = [&]() -> UnchangedOr<Expr> {
+      return expr.same_as(orig) ? UnchangedOr<Expr>(Unchanged())
+                                : UnchangedOr<Expr>(std::move(expr));
+    };
+    const auto* call_node = expr.as<CallObj>();
+    if (call_node == nullptr || !call_node->op.as<OpObj>()) {
+      return unchanged_or_expr();
     }
-    Call call = Downcast<Call>(expr);
-    Op call_op = Downcast<Op>(call->op);
-    if (!IsAtomicOp(call_op) || call.dtype().is_handle()) {
-      return call;
+    Call call = expr.as_or_throw<Call>();
+    Op call_op = call->op.as_or_throw<Op>();
+    auto call_dtype_opt = call->ty.as<PrimType>();
+    if (!IsAtomicOp(call_op) || IsHandleType(call->ty) || !call_dtype_opt.has_value()) {
+      return unchanged_or_expr();
     }
+    PrimType call_dtype = call_dtype_opt.value();
 
     Array<PrimExpr> conditions = CollectCallAccessPtrConditions(call);
     if (conditions.empty()) {
-      return call;
+      return unchanged_or_expr();
     }
 
-    std::optional<AccessPtrInfo> fallback_ptr =
-        TryGetAccessPtrInfo(call->args[0]);
+    std::optional<AccessPtrInfo> fallback_ptr = TryGetAccessPtrInfo(call->args[0]);
     if (!fallback_ptr.has_value()) {
-      return call;
+      return unchanged_or_expr();
     }
 
-    PrimExpr safe_value = GetSafeValue(fallback_ptr->base_load->buffer);
+    PrimExpr safe_value = GetSafeValue(fallback_ptr->buffer);
     // Cast preserves the lane count, so vector-returning atomics need their
     // scalar buffer fallback broadcast before any element-type conversion.
-    if (safe_value.dtype().lanes() != call.dtype().lanes()) {
-      ICHECK(safe_value.dtype().is_scalar() &&
-             call.dtype().is_fixed_length_vector())
-          << "Cannot adapt safe value " << safe_value << " with dtype "
-          << safe_value.dtype() << " to atomic return dtype " << call.dtype();
-      safe_value = Broadcast(safe_value, call.dtype().lanes());
+    if (safe_value.ty().lanes() != call_dtype.lanes()) {
+      ICHECK(safe_value.ty().IsScalar() && call_dtype.IsFixedLengthVector())
+          << "Cannot adapt safe value " << safe_value << " with dtype " << safe_value.ty()
+          << " to atomic return dtype " << call_dtype;
+      safe_value = prim::Broadcast(safe_value, call_dtype.lanes());
     }
-    if (safe_value.dtype() != call.dtype()) {
-      safe_value = Cast(call.dtype(), safe_value);
+    if (safe_value.ty() != call_dtype) {
+      safe_value = prim::Cast(call_dtype, safe_value);
     }
-    safe_value = analyzer_->Simplify(safe_value);
-    return if_then_else(CombineConditions(conditions), call, safe_value);
+    safe_value = GetSyncedAnalyzer()->Simplify(safe_value);
+    return Expr(
+        if_then_else(CombineConditions(conditions), call.as_or_throw<PrimExpr>(), safe_value));
   }
 
-  PrimExpr VisitAccessPtrCall(const CallNode *op) {
+  Expr VisitAccessPtrCall(const CallObj* op) {
     ICHECK_EQ(op->args.size(), 3U)
-        << "tl.access_ptr expects 3 args: (BufferLoad, extent, rw_mask)";
-    auto visit_expr = [this](const PrimExpr &expr) {
-      return this->VisitExpr(expr);
+        << "tl.access_ptr expects 3 args: (TensorLoad, extent, rw_mask)";
+    auto visit_expr = [this](const PrimExpr& expr) -> PrimExpr {
+      return this->Mutate(expr, InplaceMode::kDisallow).ValueOrUnchanged(expr);
     };
-    Array<PrimExpr> args{
+    Array<Expr> args{
         detail::VisitAccessPtrBase(op->args[0], visit_expr),
-        VisitExpr(op->args[1]),
-        VisitExpr(op->args[2]),
+        Mutate(op->args[1], InplaceMode::kDisallow).ValueOrUnchanged(op->args[1]),
+        Mutate(op->args[2], InplaceMode::kDisallow).ValueOrUnchanged(op->args[2]),
     };
-    return Call(op->dtype, op->op, args, op->annotations, op->span);
+    return Call(op->ty, op->op, std::move(args), op->attrs, op->ty_args, op->loc);
   }
 
-  PrimExpr VisitExpr_(const BufferLoadNode *op) final {
-    auto load = Downcast<BufferLoad>(IRMutatorWithAnalyzer::VisitExpr_(op));
+  UnchangedOr<PrimExpr> Mutate_(const TensorLoadObj* op, InplaceMode mode) final {
+    PrimExpr orig = GetRef<PrimExpr>(op);
+    TensorLoad load = StmtExprMutatorWithConstraintContext::Mutate_(op, mode)
+                          .ValueOrUnchanged(orig)
+                          .as_or_throw<TensorLoad>();
 
-    // For Load/Store, we only check the current node, not its children.
-    // Since rewriter will recursively visit children.
-    SafeMemChecker checker(analyzer_, /*recursively_collect_conds=*/false);
-    checker(load);
-    Array<PrimExpr> conditions = checker.GetConditions();
+    // For Load/Store, we only check the current node, not its children,
+    // since the rewriter recursively visits children.
+    auto checker = make_object<SafeMemChecker>(GetSyncedAnalyzer(),
+                                               /*recursively_collect_conds=*/false);
+    checker->Visit(load);
+    Array<PrimExpr> conditions = checker->GetConditions();
 
     if (conditions.empty()) {
-      return load;
+      return load.same_as(orig) ? UnchangedOr<PrimExpr>(Unchanged())
+                                : UnchangedOr<PrimExpr>(std::move(load));
+    }
+
+    TensorVar tv = load->source.as_or_throw<TensorVar>();
+    PrimExpr safe_value = GetSafeValue(tv);
+    PrimType load_ty = load.ty();
+    if (safe_value.ty().lanes() != load_ty.lanes()) {
+      if (safe_value.ty().IsScalar() && load_ty.IsFixedLengthVector()) {
+        safe_value = prim::Broadcast(safe_value, load_ty.lanes());
+      }
+    }
+    if (safe_value.ty() != load_ty) {
+      safe_value = prim::Cast(load_ty, safe_value);
     }
 
     // For loading, we can always use safe value if the access is out of
     // bounds. Flattening reverses the evaluation order of the legacy nested
     // guards, so only do it when every condition is pure and total.
-    PrimExpr safe_value = GetSafeValue(load->buffer);
     if (CanFlattenConditions(conditions)) {
-      return if_then_else(CombineConditions(conditions), load, safe_value);
+      return if_then_else(CombineConditions(conditions), load, safe_value, load->loc);
     }
     PrimExpr guarded = load;
-    for (const PrimExpr &condition : conditions) {
-      guarded = if_then_else(condition, guarded, safe_value);
+    for (const PrimExpr& condition : conditions) {
+      guarded = if_then_else(condition, guarded, safe_value, load->loc);
     }
     return guarded;
   }
 
-  Stmt VisitStmt_(const BufferStoreNode *op) final {
-    // Check if the buffer is in global scope
-    auto store = Downcast<BufferStore>(IRMutatorWithAnalyzer::VisitStmt_(op));
+  UnchangedOr<Stmt> Mutate_(const TensorStoreObj* op, InplaceMode mode) final {
+    Stmt orig = GetRef<Stmt>(op);
+    TensorStore store = StmtExprMutatorWithConstraintContext::Mutate_(op, mode)
+                            .ValueOrUnchanged(orig)
+                            .as_or_throw<TensorStore>();
 
-    SafeMemChecker checker(analyzer_, /*recursively_collect_conds=*/false);
-    checker(store);
-    Array<PrimExpr> conditions = checker.GetConditions();
-
-    // Skip boundary check if the store value is an IfThenElse
-    if (const IfThenElseNode *if_node = store->value.as<IfThenElseNode>()) {
-      if (!conditions.empty()) {
-        LOG(WARNING)
-            << "Skipping boundary check for store with IfThenElse value: "
-            << store->value
-            << "\nAs manual boundary check detected, potential out-of-bounds "
-               "access may occur."
-            << "\nAuto detect boundaries are " << conditions;
-        return store;
-      }
-      return store;
-    }
+    auto checker = make_object<SafeMemChecker>(GetSyncedAnalyzer(),
+                                               /*recursively_collect_conds=*/false);
+    checker->Visit(store);
+    Array<PrimExpr> conditions = checker->GetConditions();
 
     if (conditions.empty()) {
-      return store;
+      return store.same_as(orig) ? UnchangedOr<Stmt>(Unchanged())
+                                 : UnchangedOr<Stmt>(std::move(store));
     }
 
-    // If a store is out of bounds, we skip the corresponding stmt directly.
+    // If a store is out of bounds, skip the corresponding stmt directly.
     if (CanFlattenConditions(conditions)) {
-      return IfThenElse(CombineConditions(conditions), store, Stmt(),
-                        store->span);
+      return If(CombineConditions(conditions), SeqStmt(store), std::nullopt, store->loc);
     }
     Stmt guarded = store;
-    for (const PrimExpr &condition : conditions) {
-      guarded = IfThenElse(condition, guarded, Stmt(), store->span);
+    for (const PrimExpr& condition : conditions) {
+      guarded = If(condition, SeqStmt(std::move(guarded)), std::nullopt, store->loc);
     }
     return guarded;
   }
 
-  // Recursively check Load/Store in the call arguments.
-  // For example
-  // T.call_extern("handle", "atomicAddx2", T.address_of(C),
-  // T.address_of(C_shared))
-
-  // NOTE(chaofan): This is currently not the most rigorous solution.
-  // The check here is primarily intended to handle extern functions like
-  // atomicAdd, which may involve memory access. Due to their special nature,
-  // the BufferLoad in their parameters might be used for boundary checks of the
-  // current statement. The current solution adopts a simplified approach:
-  // directly applying the boundary constraints of all parameters to the
-  // statement. While not entirely precise, it addresses most common scenarios.
-  // Check if the call is an atomic operation
-  bool IsAtomicOp(const Op &op) {
-    return op == atomic_add_elem_op() || op == atomic_add_ret_elem_op() ||
-           op == atomic_addx2_elem_op() || op == atomic_addx2_ret_elem_op() ||
-           op == atomic_addx4_elem_op() || op == atomic_addx4_ret_elem_op() ||
-           op == atomic_load_elem_op() || op == atomic_store_elem_op() ||
-           op == atomic_max_elem_op() || op == atomic_max_ret_elem_op() ||
-           op == atomic_min_elem_op() || op == atomic_min_ret_elem_op();
+  bool IsAtomicOp(const Op& op) const {
+    return op.same_as(atomic_add_elem_op()) || op.same_as(atomic_add_ret_elem_op()) ||
+           op.same_as(atomic_addx2_elem_op()) || op.same_as(atomic_addx2_ret_elem_op()) ||
+           op.same_as(atomic_addx4_elem_op()) || op.same_as(atomic_addx4_ret_elem_op()) ||
+           op.same_as(atomic_load_elem_op()) || op.same_as(atomic_store_elem_op()) ||
+           op.same_as(atomic_max_elem_op()) || op.same_as(atomic_max_ret_elem_op()) ||
+           op.same_as(atomic_min_elem_op()) || op.same_as(atomic_min_ret_elem_op());
   }
 
-  bool IsCPAsyncOp(const Op &op) {
-    return op == builtin::ptx_cp_async() || op == tl::ptx_cp_async();
-  }
+  bool IsCPAsyncOp(const Op& op) const { return op.same_as(tl::ptx_cp_async()); }
 
   static constexpr int kCPAsyncDstPtrArg = 0;
   static constexpr int kCPAsyncSrcPtrArg = 1;
 
-  std::optional<AccessPtrInfo> TryGetAccessPtrInfo(const PrimExpr &expr) {
-    const auto *ptr_call = expr.as<CallNode>();
-    if (!ptr_call) {
+  std::optional<AccessPtrInfo> TryGetAccessPtrInfo(const Expr& expr) {
+    const auto* ptr_call = expr.as<CallObj>();
+    if (ptr_call == nullptr) {
       return std::nullopt;
     }
 
     if (ptr_call->op.same_as(tl::access_ptr())) {
       ICHECK_EQ(ptr_call->args.size(), 3U)
           << "tl.access_ptr expects 3 arguments, but got " << ptr_call->args;
-      const auto *base_load = ptr_call->args[0].as<BufferLoadNode>();
-      ICHECK(base_load) << "tl.access_ptr base must be BufferLoad, but got "
-                        << ptr_call->args[0];
+      const auto* base_load_node = ptr_call->args[0].as<TensorLoadObj>();
+      ICHECK(base_load_node != nullptr)
+          << "tl.access_ptr base must be TensorLoad, but got " << ptr_call->args[0];
+      TensorLoad base_load = GetRef<TensorLoad>(base_load_node);
+      TensorVar tv = base_load->source.as_or_throw<TensorVar>();
       return AccessPtrInfo{
-          Downcast<BufferLoad>(ptr_call->args[0]),
-          ptr_call->args[2],
+          tv,
+          base_load,
+          tv.shape(),
+          base_load->indices,
+          ptr_call->args[2].as_or_throw<PrimExpr>(),
       };
     }
 
-    if (ptr_call->op.same_as(builtin::tvm_access_ptr())) {
+    if (ptr_call->op.same_as(tl::tvm_access_ptr())) {
       ICHECK_EQ(ptr_call->args.size(), 5U)
           << "tvm_access_ptr expects 5 arguments, but got " << ptr_call->args;
-      const auto *var = ptr_call->args[1].as<VarNode>();
-      ICHECK(var) << "tvm_access_ptr buffer data must be Var, but got "
-                  << ptr_call->args[1];
-      Var buffer_data = Downcast<Var>(ptr_call->args[1]);
-      ICHECK(buffer_data_to_buffer_.count(buffer_data))
-          << "Buffer data var " << buffer_data
-          << " is not registered in buffer_data_to_buffer_.";
-      Buffer flat = buffer_data_to_buffer_[buffer_data].GetFlattenedBuffer();
+      const VarObj* var_ptr = ExtractBufferVarFromPtr(ptr_call->args[1]);
+      ICHECK(var_ptr != nullptr)
+          << "tvm_access_ptr buffer data must resolve to Var, but got " << ptr_call->args[1];
+      Var buffer_var = GetRef<Var>(var_ptr);
+      TensorVar tv{UnsafeInit{}};
+      if (auto direct_tv = buffer_var.as<TensorVar>()) {
+        tv = direct_tv.value();
+      } else {
+        auto registered = var_to_tensor_.Get(buffer_var);
+        ICHECK(registered.has_value())
+            << "Buffer data var " << buffer_var << " is not registered in var_to_tensor_.";
+        tv = registered.value();
+      }
+      PrimExpr offset = ptr_call->args[2].as_or_throw<PrimExpr>();
+      PrimExpr flat_size = ComputeFlatShapeSize(tv.shape());
+      Array<PrimExpr> store_indices = DelinearizeOffset(offset, tv.shape());
       return AccessPtrInfo{
-          BufferLoad(flat, Array<PrimExpr>{ptr_call->args[2]}),
-          ptr_call->args[4],
+          tv,
+          TensorLoad(tv, std::move(store_indices), ptr_call->loc),
+          Array<PrimExpr>{flat_size},
+          Array<PrimExpr>{offset},
+          ptr_call->args[4].as_or_throw<PrimExpr>(),
       };
     }
 
     return std::nullopt;
   }
 
-  AccessPtrInfo GetRequiredAccessPtrInfo(const PrimExpr &expr,
-                                         const char *context) {
+  AccessPtrInfo GetRequiredAccessPtrInfo(const Expr& expr, const char* context) {
     std::optional<AccessPtrInfo> info = TryGetAccessPtrInfo(expr);
     ICHECK(info.has_value())
-        << context << " expects tl.access_ptr or tvm_access_ptr, got " << expr;
+        << context << " expects tl.access_ptr or tl.tvm_access_ptr, got " << expr;
     return info.value();
   }
 
-  Array<PrimExpr> CollectAccessPtrConditions(const PrimExpr &expr,
-                                             int required_mask) {
+  Array<PrimExpr> CollectAccessPtrConditions(const Expr& expr, int required_mask) {
     Array<PrimExpr> conditions;
     std::optional<AccessPtrInfo> info = TryGetAccessPtrInfo(expr);
     if (!info.has_value() || !AccessMaskMayUse(info->rw_mask, required_mask)) {
       return conditions;
     }
 
-    SafeMemChecker checker(analyzer_, /*recursively_collect_conds=*/false);
+    auto checker = make_object<SafeMemChecker>(GetSyncedAnalyzer(),
+                                               /*recursively_collect_conds=*/false);
     bool is_load = (GetConstAccessMask(info->rw_mask) & kAccessRead) != 0;
-    checker.CheckBufferIndices(info->base_load->buffer,
-                               info->base_load->indices, is_load,
-                               /*throw_warning=*/false);
-    return checker.GetConditions();
+    checker->CheckTensorIndices(info->buffer, info->check_shape, info->check_indices, is_load,
+                                /*throw_warning=*/false);
+    return checker->GetConditions();
   }
 
-  Array<PrimExpr> CollectCallAccessPtrConditions(const Call &call) {
+  Array<PrimExpr> CollectCallAccessPtrConditions(const Call& call) {
     Array<PrimExpr> conditions;
-    for (const PrimExpr &arg : call->args) {
-      for (const PrimExpr &cond :
-           CollectAccessPtrConditions(arg, kAccessReadWrite)) {
+    for (const Expr& arg : call->args) {
+      for (const PrimExpr& cond : CollectAccessPtrConditions(arg, kAccessReadWrite)) {
         conditions.push_back(cond);
       }
     }
     return conditions;
   }
 
-  bool NeedsEvaluateBoundaryCheck(const Call &call) {
-    return call->op == builtin::call_extern() ||
-           (call->op.as<OpNode>() && IsAtomicOp(Downcast<Op>(call->op)));
+  bool NeedsEvaluateBoundaryCheck(const Call& call) const {
+    return call->op.same_as(tirx::call_extern_op()) ||
+           (call->op.as<OpObj>() && IsAtomicOp(call->op.as_or_throw<Op>()));
   }
 
-  Array<PrimExpr> CollectCPAsyncConditions(const Call &call) {
+  Array<PrimExpr> CollectCPAsyncConditions(const Call& call) {
     ICHECK_GE(call->args.size(), 3U)
         << "cp.async expects at least 3 arguments, but got " << call->args;
     Array<PrimExpr> conditions;
-    AccessPtrInfo src_info =
-        GetRequiredAccessPtrInfo(call->args[kCPAsyncSrcPtrArg], "cp.async");
+    AccessPtrInfo src_info = GetRequiredAccessPtrInfo(call->args[kCPAsyncSrcPtrArg], "cp.async");
     if (!AccessMaskMayUse(src_info.rw_mask, kAccessRead)) {
       return conditions;
     }
 
-    SafeMemChecker checker(analyzer_, /*recursively_collect_conds=*/false);
-    checker.CheckBufferIndices(src_info.base_load->buffer,
-                               src_info.base_load->indices,
-                               /*is_load=*/true, /*throw_warning=*/false);
-    return checker.GetConditions();
+    auto checker = make_object<SafeMemChecker>(GetSyncedAnalyzer(),
+                                               /*recursively_collect_conds=*/false);
+    checker->CheckTensorIndices(src_info.buffer, src_info.check_shape, src_info.check_indices,
+                                /*is_load=*/true, /*throw_warning=*/false);
+    return checker->GetConditions();
   }
 
-  Buffer GetCPAsyncSourceBuffer(const Call &call) {
+  TensorVar GetCPAsyncSourceBuffer(const Call& call) {
     ICHECK_GE(call->args.size(), 3U)
         << "cp.async expects at least 3 arguments, but got " << call->args;
-    AccessPtrInfo src_info =
-        GetRequiredAccessPtrInfo(call->args[kCPAsyncSrcPtrArg], "cp.async");
-    return src_info.base_load->buffer;
+    AccessPtrInfo src_info = GetRequiredAccessPtrInfo(call->args[kCPAsyncSrcPtrArg], "cp.async");
+    return src_info.buffer;
   }
 
-  bool CanFlattenConditions(const Array<PrimExpr> &conditions) {
-    for (const PrimExpr &condition : conditions) {
-      ICHECK(condition.dtype() == DataType::Bool(1))
-          << "Safe-memory condition must be a scalar boolean, but got "
-          << condition.dtype() << ": " << condition;
+  bool CanFlattenConditions(const Array<PrimExpr>& conditions) const {
+    for (const PrimExpr& condition : conditions) {
+      ICHECK(condition.ty() == PrimType::Bool())
+          << "Safe-memory condition must be a scalar boolean, but got " << condition.ty() << ": "
+          << condition;
 
       if (SideEffect(condition) > CallEffectKind::kPure) {
         return false;
       }
 
       bool is_total = true;
-      PostOrderVisit(condition, [&](const ObjectRef &node) {
-        if (node.as<CallNode>() || node.as<BufferLoadNode>() ||
-            node.as<ProducerLoadNode>() || node.as<DivNode>() ||
-            node.as<ModNode>() || node.as<FloorDivNode>() ||
-            node.as<FloorModNode>()) {
-          is_total = false;
-        }
-      });
+      ffi::StructuralWalk<ffi::WalkOrder::kPreOrder>(
+          condition,
+          [&](const CallObj*) -> ffi::Expected<ffi::WalkResult> {
+            is_total = false;
+            return ffi::WalkResult::Interrupt();
+          },
+          [&](const TensorLoadObj*) -> ffi::Expected<ffi::WalkResult> {
+            is_total = false;
+            return ffi::WalkResult::Interrupt();
+          },
+          [&](const prim::DivObj*) -> ffi::Expected<ffi::WalkResult> {
+            is_total = false;
+            return ffi::WalkResult::Interrupt();
+          },
+          [&](const prim::ModObj*) -> ffi::Expected<ffi::WalkResult> {
+            is_total = false;
+            return ffi::WalkResult::Interrupt();
+          },
+          [&](const prim::FloorDivObj*) -> ffi::Expected<ffi::WalkResult> {
+            is_total = false;
+            return ffi::WalkResult::Interrupt();
+          },
+          [&](const prim::FloorModObj*) -> ffi::Expected<ffi::WalkResult> {
+            is_total = false;
+            return ffi::WalkResult::Interrupt();
+          });
       if (!is_total) {
         return false;
       }
@@ -657,188 +942,164 @@ private:
     return true;
   }
 
-  PrimExpr CombineConditionsFrom(const Array<PrimExpr> &conditions, size_t i) {
+  Optional<PrimExpr> CombineConditionsFrom(const Array<PrimExpr>& conditions, size_t i,
+                                           AnalyzerContext* ana) {
     if (i == conditions.size()) {
-      return PrimExpr();
+      return std::nullopt;
     }
 
     PrimExpr condition = conditions[i];
     bool implied = false;
     try {
-      implied =
-          analyzer_->CanProve(condition, arith::ProofStrength::kSymbolicBound);
-    } catch (const std::exception &) {
+      implied = ana->CanProve(condition, sym::ProofStrength::kSymbolicBound);
+    } catch (const std::exception&) {
       // Keep the runtime guard if proving fails.
     }
     if (implied) {
-      return CombineConditionsFrom(conditions, i + 1);
+      return CombineConditionsFrom(conditions, i + 1, ana);
     }
 
-    With<arith::ConstraintContext> constraint(analyzer_, condition);
-    PrimExpr rest = CombineConditionsFrom(conditions, i + 1);
-    return rest.defined() ? tirx::And(condition, rest) : condition;
+    auto guard = ana->WithConstraint(condition);
+    Optional<PrimExpr> rest = CombineConditionsFrom(conditions, i + 1, ana);
+    return rest.has_value() ? prim::And(condition, rest.value()) : condition;
   }
 
-  PrimExpr CombineConditions(const Array<PrimExpr> &conditions) {
+  PrimExpr CombineConditions(const Array<PrimExpr>& conditions) {
     ICHECK(!conditions.empty());
-    for (const PrimExpr &condition : conditions) {
-      ICHECK(condition.dtype() == DataType::Bool(1))
-          << "Safe-memory condition must be a scalar boolean, but got "
-          << condition.dtype() << ": " << condition;
+    for (const PrimExpr& condition : conditions) {
+      ICHECK(condition.ty() == PrimType::Bool())
+          << "Safe-memory condition must be a scalar boolean, but got " << condition.ty() << ": "
+          << condition;
     }
-    PrimExpr combined = CombineConditionsFrom(conditions, 0);
-    ICHECK(combined.defined());
-    return analyzer_->Simplify(combined);
+    AnalyzerContext local_ana(constraints);
+    Optional<PrimExpr> combined = CombineConditionsFrom(conditions, 0, &local_ana);
+    ICHECK(combined.has_value());
+    return local_ana.Simplify(combined.value());
   }
 
-  Optional<PrimExpr> GetCPAsyncPredicate(const Call &call) {
+  Optional<PrimExpr> GetCPAsyncPredicate(const Call& call) const {
     if (call->args.size() >= 4U) {
-      return call->args[3];
+      return call->args[3].as_or_throw<PrimExpr>();
     }
-    return Optional<PrimExpr>();
+    return std::nullopt;
   }
 
-  Stmt RewriteCPAsync(const Evaluate &evaluate, const Call &call,
-                      const Array<PrimExpr> &conditions) {
+  Stmt RewriteCPAsync(const Evaluate& evaluate, const Call& call,
+                      const Array<PrimExpr>& conditions) {
     if (conditions.empty()) {
       return evaluate;
     }
 
     ICHECK_GE(call->args.size(), 3U)
         << "cp.async expects at least 3 arguments, but got " << call->args;
-    AccessPtrInfo dst_info =
-        GetRequiredAccessPtrInfo(call->args[kCPAsyncDstPtrArg], "cp.async");
-    Buffer src_buffer = GetCPAsyncSourceBuffer(call);
+    AccessPtrInfo dst_info = GetRequiredAccessPtrInfo(call->args[kCPAsyncDstPtrArg], "cp.async");
+    TensorVar src_buffer = GetCPAsyncSourceBuffer(call);
 
     PrimExpr combined = CombineConditions(conditions);
     Optional<PrimExpr> existing_predicate = GetCPAsyncPredicate(call);
 
     PrimExpr safe_value = GetSafeValue(src_buffer);
-    DataType dst_dtype = dst_info.base_load->buffer->dtype;
-    if (safe_value.dtype() != dst_dtype) {
-      safe_value = Cast(dst_dtype, safe_value);
+    PrimType dst_dtype = dst_info.buffer.dtype();
+    if (safe_value.ty() != dst_dtype) {
+      safe_value = prim::Cast(dst_dtype, safe_value);
     }
-    safe_value = analyzer_->Simplify(safe_value);
+    sym::AnalyzerObj* ana = GetSyncedAnalyzer();
+    safe_value = ana->Simplify(safe_value);
 
     // Hardware zero-fill requires an all-zero bit pattern.
     if (IsZeroBitPattern(safe_value)) {
-      PrimExpr predicate = existing_predicate.defined()
-                               ? analyzer_->Simplify(tirx::And(
-                                     existing_predicate.value(), combined))
-                               : combined;
-      Array<PrimExpr> new_args{call->args[0], call->args[1], call->args[2]};
-      new_args.push_back(predicate);
+      PrimExpr predicate =
+          existing_predicate.has_value()
+              ? ana->Simplify(prim::And(existing_predicate.value(), combined))
+              : combined;
+      Array<Expr> new_args{call->args[0], call->args[1], call->args[2], predicate};
       return Evaluate(
-          Call(call->dtype, call->op, new_args, call->annotations, call->span));
+          Call(call->ty, call->op, std::move(new_args), call->attrs, call->ty_args, call->loc),
+          evaluate->loc);
     }
 
-    Stmt else_case = BufferStore(dst_info.base_load->buffer, safe_value,
-                                 dst_info.base_load->indices);
-    return IfThenElse(combined, evaluate, else_case, evaluate->span);
+    Stmt else_case = TensorStore(dst_info.base_load->source, dst_info.base_load->indices,
+                                 safe_value, evaluate->loc);
+    return If(combined, SeqStmt(evaluate), SeqStmt(std::move(else_case)), evaluate->loc);
   }
 
-  Stmt WrapEvaluateWithConditions(const Evaluate &evaluate,
-                                  const Array<PrimExpr> &conditions) {
+  Stmt WrapEvaluateWithConditions(const Evaluate& evaluate, const Array<PrimExpr>& conditions) {
     if (conditions.empty()) {
       return evaluate;
     }
     Stmt evaluate_with_conditions = evaluate;
-    for (auto cond : conditions) {
+    for (const PrimExpr& cond : conditions) {
       evaluate_with_conditions =
-          IfThenElse(cond, evaluate_with_conditions, Stmt(), evaluate->span);
+          If(cond, SeqStmt(std::move(evaluate_with_conditions)), std::nullopt, evaluate->loc);
     }
     return evaluate_with_conditions;
   }
 
-  Stmt VisitStmt_(const EvaluateNode *op) final {
-    auto evaluate = Downcast<Evaluate>(op);
+  UnchangedOr<Stmt> Mutate_(const EvaluateObj* op, InplaceMode mode) final {
+    (void)mode;
+    Evaluate evaluate = GetRef<Evaluate>(op);
 
-    if (const CallNode *call_node = op->value.as<CallNode>()) {
-      Call call = Downcast<Call>(op->value);
-      if (call->op.as<OpNode>() && IsCPAsyncOp(Downcast<Op>(call->op))) {
+    if (const auto* call_node = op->value.as<CallObj>()) {
+      Call call = GetRef<Call>(call_node);
+      if (call->op.as<OpObj>() && IsCPAsyncOp(call->op.as_or_throw<Op>())) {
         Array<PrimExpr> conditions = CollectCPAsyncConditions(call);
         if (conditions.empty()) {
           // Fallback when we cannot recover the underlying buffer access
           // directly from the access_ptr arguments.
-          SafeMemChecker checker(analyzer_, /*recursively_collect_conds=*/true);
-          checker(call);
-          conditions = checker.GetConditions();
+          auto checker = make_object<SafeMemChecker>(GetSyncedAnalyzer(),
+                                                     /*recursively_collect_conds=*/true);
+          checker->Visit(call);
+          conditions = checker->GetConditions();
         }
         return RewriteCPAsync(evaluate, call, conditions);
       }
 
       if (NeedsEvaluateBoundaryCheck(call)) {
         // For side-effect calls (extern/atomic), recursively collect
-        // conditions from all children. We avoid rewriting BufferLoad in call
+        // conditions from all children. We avoid rewriting TensorLoad in call
         // arguments directly to prevent nullptr issues in downstream lowering.
-        SafeMemChecker checker(analyzer_, /*recursively_collect_conds=*/true);
-        checker(call);
-        Array<PrimExpr> conditions = checker.GetConditions();
+        auto checker = make_object<SafeMemChecker>(GetSyncedAnalyzer(),
+                                                   /*recursively_collect_conds=*/true);
+        checker->Visit(call);
+        Array<PrimExpr> conditions = checker->GetConditions();
         return WrapEvaluateWithConditions(evaluate, conditions);
       }
     }
 
-    return evaluate;
+    return Unchanged();
   }
 
-  Stmt VisitStmt_(const SBlockNode *op) final {
-    for (auto buffer : op->alloc_buffers) {
-      buffer_data_to_buffer_.Set(buffer->data, buffer);
+  PrimExpr GetSafeValue(const TensorVar& buffer) const {
+    if (auto val = annotated_safe_value_by_var_.Get(buffer)) {
+      return val.value();
     }
-    if (op->annotations.count(attr::kSafeValueMap)) {
-      auto map = op->annotations.Get(attr::kSafeValueMap)
-                     ->as<Map<Var, PrimExpr>>()
-                     .value();
-      for (const auto &[var, safe_value] : map) {
-        ICHECK(buffer_data_to_buffer_.count(var))
-            << "buffer " << var << " is not found in the block "
-            << buffer_data_to_buffer_;
-        auto buffer = buffer_data_to_buffer_[var];
-        annotated_safe_value_map_.Set(buffer, safe_value);
-        annotated_safe_value_by_data_.Set(var, safe_value);
-      }
-    }
-    return IRMutatorWithAnalyzer::VisitStmt_(op);
+    return MakeZero(buffer.dtype());
   }
 
-  // Get the safe value of the buffer
-  PrimExpr GetSafeValue(const Buffer &buffer) {
-    if (annotated_safe_value_map_.count(buffer)) {
-      return annotated_safe_value_map_[buffer];
-    }
-    if (annotated_safe_value_by_data_.count(buffer->data)) {
-      return annotated_safe_value_by_data_[buffer->data];
-    }
-    return make_zero(buffer->dtype);
-  }
-
-  Map<Var, Buffer> buffer_data_to_buffer_;
-  Map<Buffer, PrimExpr> annotated_safe_value_map_;
-  Map<Var, PrimExpr> annotated_safe_value_by_data_;
+  Map<Var, TensorVar> var_to_tensor_;
+  Map<Var, PrimExpr> annotated_safe_value_by_var_;
 };
 
-// Create a pass that legalizes vectorized loops in the IRModule
+}  // namespace
+
 tvm::transform::Pass LegalizeSafeMemoryAccess() {
   using namespace tirx::transform;
-  // Define the transformation function to be applied
-  auto pass_func = [=](PrimFunc f, const IRModule &m, PassContext ctx) {
+  auto pass_func = [](tirx::Function f, IRModule m, PassContext ctx) {
+    (void)m;
     bool disable_safe_memory_legalize =
-        ctx->GetConfig<Bool>(kDisableSafeMemoryLegalize, Bool(false)).value();
+        ctx->GetConfig<bool>(kDisableSafeMemoryLegalize).value_or(false);
     if (disable_safe_memory_legalize) {
       return f;
     }
     return SafeMemorysRewriter::Substitute(std::move(f));
   };
-  // Create and return a PrimFunc pass with the transformation function
-  return CreatePrimFuncPass(pass_func, 0, "tl.LegalizeSafeMemoryAccess", {});
+  return CreateFunctionPass(pass_func, 0, "tl.LegalizeSafeMemoryAccess");
 }
 
-// Register the pass globally so it can be used in the compilation pipeline
 TVM_FFI_STATIC_INIT_BLOCK() {
   namespace refl = reflection;
-  refl::GlobalDef().def("tl.transform.LegalizeSafeMemoryAccess",
-                        LegalizeSafeMemoryAccess);
+  refl::GlobalDef().def("tl.transform.LegalizeSafeMemoryAccess", LegalizeSafeMemoryAccess);
 }
 
-} // namespace tl
-} // namespace tvm
+}  // namespace tl
+}  // namespace tvm

@@ -15,16 +15,18 @@
  * atomics are already lowered to plain RMW loops by src/cpu/op/atomic_add.cc
  * and atomic_reduce.cc) and before LegalizeVectorizedLoop /
  * LegalizeSafeMemoryAccess / LowerAccessPtr, so every downstream pass and
- * both CPU codegens only ever see plain BufferLoad/BufferStore. This is also
- * why no CPU codegen changes are needed: the `c` codegen rejects unknown
- * intrinsics at compile time with an `Unresolved call` InternalError
- * (3rdparty/tvm/src/target/source/codegen_c.cc), and the `llvm` codegen
- * (vendored TVM) rejects them as unknown intrinsics.
+ * both CPU codegens only ever see plain TensorLoad/TensorStore.
  */
 
+#include "op/builtin.h"
 #include "support/check.h"
-#include <tvm/ir/cast.h>
-#include <tvm/tirx/op.h>
+#include "support/tirx_compat.h"
+
+#include <tvm/ffi/reflection/registry.h>
+#include <tvm/ir/prim/op.h>
+#include <tvm/ir/prim/vector_expr.h>
+#include <tvm/tirx/expr.h>
+#include <tvm/tirx/function.h>
 #include <tvm/tirx/stmt.h>
 #include <tvm/tirx/stmt_functor.h>
 #include <tvm/tirx/transform.h>
@@ -33,8 +35,6 @@
 #include <string>
 #include <utility>
 #include <vector>
-
-#include "op/builtin.h"
 
 namespace tvm {
 namespace tl {
@@ -54,7 +54,7 @@ struct AtomicRMWOp {
 };
 
 /// Match all 12 side-effect atomic elem ops (everything but atomic_load).
-std::optional<AtomicRMWOp> MatchAtomicRMWOp(const ObjectRef &op) {
+std::optional<AtomicRMWOp> MatchAtomicRMWOp(const Expr &op) {
   if (op.same_as(atomic_add_elem_op()))
     return AtomicRMWOp{AtomicRMWKind::kAdd, 1, false};
   if (op.same_as(atomic_add_ret_elem_op()))
@@ -82,9 +82,9 @@ std::optional<AtomicRMWOp> MatchAtomicRMWOp(const ObjectRef &op) {
   return std::nullopt;
 }
 
-/// Buffer and element indices recovered from a `tl.access_ptr` argument.
+/// Tensor and element indices recovered from a `tl.access_ptr` argument.
 struct AtomicAccess {
-  Buffer buffer;
+  tirx::TensorVar buffer{ffi::UnsafeInit{}};
   Array<PrimExpr> indices;
 };
 
@@ -95,75 +95,118 @@ PrimExpr MakeRMWCombine(AtomicRMWKind kind, const PrimExpr &old,
   case AtomicRMWKind::kAddVec:
     return old + value;
   case AtomicRMWKind::kMax:
-    return Max(old, value);
+    return prim::Max(old, value);
   case AtomicRMWKind::kMin:
-    return Min(old, value);
+    return prim::Min(old, value);
   case AtomicRMWKind::kOr:
-    return old | value;
+    return tvm::bitwise_or(old, value);
   case AtomicRMWKind::kStore:
     return value;
   }
   LOG(FATAL) << "Unreachable atomic RMW kind";
-  return PrimExpr();
+  return old;
 }
 
-PrimExpr CastIfNeeded(DataType dtype, const PrimExpr &value) {
-  return value->dtype == dtype ? value : Cast(dtype, value);
+PrimExpr CastIfNeeded(PrimType dtype, const PrimExpr &value) {
+  return value.ty() == dtype ? value : prim::cast(value, dtype);
+}
+
+void AppendFlattened(const Stmt &stmt, Array<Stmt> *out) {
+  if (const auto *seq = stmt.as<SeqStmtObj>()) {
+    for (const Stmt &s : seq->seq) {
+      AppendFlattened(s, out);
+    }
+  } else {
+    out->push_back(stmt);
+  }
 }
 
 class CPUAtomicRewriter : public StmtExprMutator {
-public:
-  CPUAtomicRewriter() = default;
+ public:
+  using StmtExprMutator::Mutate;
+  using StmtExprMutator::Mutate_;
 
-  static PrimFunc Rewrite(PrimFunc func) {
+  static tirx::Function Rewrite(tirx::Function func) {
     if (!func.defined() || !func->body.defined()) {
       return func;
     }
-    CPUAtomicRewriter rewriter;
-    PrimFuncNode *n = func.CopyOnWrite();
-    n->body = rewriter(std::move(n->body));
+    auto rewriter = ffi::make_object<CPUAtomicRewriter>();
+    auto body_res = rewriter->Mutate(
+        func->body,
+        func.unique() ? ffi::InplaceMode::kAllow : ffi::InplaceMode::kDisallow);
+    if (!body_res.UnchangedOrSameAs(func->body)) {
+      func.CopyOnWrite()->body = std::move(body_res).ValueUnchecked();
+    }
     return func;
   }
 
   // A `return_prev` rewrite records (Bind of the old value, RMW store) pairs
   // while visiting expressions; each statement is wrapped so that the pairs
   // execute before the original statement:
-  //   SeqStmt(Bind(old, BufferLoad(dst, idx)),
-  //           BufferStore(dst, old <op> v, idx),
+  //   SeqStmt(Bind(old, TensorLoad(dst, idx)),
+  //           TensorStore(dst, idx, old <op> v),
   //           <stmt using old>)
-  // Bind has no body: the variable is visible in the subsequent statements
-  // of the enclosing SeqStmt, so the old value is read before the store.
-  Stmt VisitStmt(const Stmt &stmt) final {
-    std::vector<Stmt> outer_prefix = std::move(pending_prefix_);
-    pending_prefix_.clear();
+  UnchangedOr<Any> Mutate(AnyView input, InplaceMode inplace_mode) final {
+    if (input.as<StmtObj>() != nullptr && input.as<SeqStmtObj>() == nullptr) {
+      std::vector<Stmt> outer_prefix = std::move(pending_prefix_);
+      pending_prefix_.clear();
 
-    Stmt result = StmtExprMutator::VisitStmt(stmt);
+      UnchangedOr<Any> result = StmtExprMutator::Mutate(input, inplace_mode);
+      if (!pending_prefix_.empty()) {
+        Stmt stmt = result.IsUnchanged()
+                        ? input.cast<Stmt>()
+                        : std::move(result).ValueUnchecked().cast<Stmt>();
+        Array<Stmt> flat;
+        flat.reserve(pending_prefix_.size() + 1);
+        for (const Stmt &s : pending_prefix_) {
+          AppendFlattened(s, &flat);
+        }
+        AppendFlattened(stmt, &flat);
+        pending_prefix_ = std::move(outer_prefix);
+        return Any(Stmt(SeqStmt(std::move(flat))));
+      }
 
-    if (!pending_prefix_.empty()) {
-      pending_prefix_.push_back(result);
-      result = SeqStmt::Flatten(pending_prefix_);
+      pending_prefix_ = std::move(outer_prefix);
+      return result;
     }
-
-    pending_prefix_ = std::move(outer_prefix);
-    return result;
+    return StmtExprMutator::Mutate(input, inplace_mode);
   }
 
-  Stmt VisitStmt_(const EvaluateNode *op) final {
+  UnchangedOr<Stmt> Mutate_(const SeqStmtObj *op, InplaceMode inplace_mode) final {
+    Array<Stmt> new_seq;
+    new_seq.reserve(op->seq.size());
+    bool changed = false;
+    for (const Stmt &elem : op->seq) {
+      auto res = Mutate(elem, inplace_mode);
+      if (!res.UnchangedOrSameAs(elem)) {
+        changed = true;
+        AppendFlattened(std::move(res).ValueUnchecked(), &new_seq);
+      } else {
+        new_seq.push_back(elem);
+      }
+    }
+    if (!changed) {
+      return ffi::Unchanged();
+    }
+    return SeqStmt(std::move(new_seq), op->loc);
+  }
+
+  UnchangedOr<Stmt> Mutate_(const EvaluateObj *op, InplaceMode inplace_mode) final {
     // Statement position: the result (if any) is discarded, so `_ret`
     // variants lower to the same plain RMW as their base op.
-    if (const auto *call = op->value.as<CallNode>()) {
+    if (const auto *call = op->value.as<CallObj>()) {
       if (std::optional<AtomicRMWOp> rmw = MatchAtomicRMWOp(call->op)) {
         return LowerStmtAtomic(*call, *rmw);
       }
     }
-    return StmtExprMutator::VisitStmt_(op);
+    return StmtExprMutator::Mutate_(op, inplace_mode);
   }
 
-  PrimExpr VisitExpr_(const CallNode *op) final {
+  UnchangedOr<Expr> Mutate_(const CallObj *op, InplaceMode inplace_mode) final {
     if (op->op.same_as(atomic_load_elem_op())) {
       // Pure read on a serial target.
       AtomicAccess access = ParseAtomicAccessPtr(op->args[0], "atomic_load");
-      return BufferLoad(access.buffer, MutateIndices(access.indices));
+      return Expr(TensorLoad(access.buffer, MutateIndices(access.indices)));
     }
     if (std::optional<AtomicRMWOp> rmw = MatchAtomicRMWOp(op->op)) {
       ICHECK(rmw->returns_prev)
@@ -175,29 +218,29 @@ public:
           << " with return_prev=True is not supported on CPU (the previous "
              "vector value cannot be represented without TIR vector "
              "construction); drop return_prev or use scalar atomic_add.";
-      return RewriteRetAtomic(*op, *rmw);
+      return Expr(RewriteRetAtomic(*op, *rmw));
     }
-    return StmtExprMutator::VisitExpr_(op);
+    return StmtExprMutator::Mutate_(op, inplace_mode);
   }
 
-private:
-  AtomicAccess ParseAtomicAccessPtr(const PrimExpr &ptr, const char *role) {
-    const auto *call = ptr.as<CallNode>();
+ private:
+  AtomicAccess ParseAtomicAccessPtr(const Expr &ptr, const char *role) {
+    const auto *call = ptr.as<CallObj>();
     ICHECK(call != nullptr && call->op.same_as(tl::access_ptr()))
         << "CPU atomic lowering expects the " << role
         << " argument to be a tl.access_ptr call, but got: " << ptr;
-    const auto *load = call->args[0].as<BufferLoadNode>();
+    const auto *load = call->args[0].as<TensorLoadObj>();
     ICHECK(load != nullptr)
         << "CPU atomic lowering expects the tl.access_ptr base of " << role
-        << " to be a BufferLoad, but got: " << call->args[0];
-    return {load->buffer, load->indices};
+        << " to be a TensorLoad, but got: " << call->args[0];
+    return {load->source.as_or_throw<tirx::TensorVar>(), load->indices};
   }
 
   Array<PrimExpr> MutateIndices(const Array<PrimExpr> &indices) {
     Array<PrimExpr> mutated;
     mutated.reserve(indices.size());
     for (const PrimExpr &index : indices) {
-      mutated.push_back(VisitExpr(index));
+      mutated.push_back(Mutate(index).ValueOrUnchanged(index));
     }
     return mutated;
   }
@@ -210,65 +253,72 @@ private:
       return indices;
     }
     PrimExpr last = indices.back();
-    if (const auto *ramp = last.as<RampNode>()) {
+    if (const auto *ramp = last.as<prim::RampObj>()) {
       indices.Set(indices.size() - 1,
-                  ramp->base + make_const(ramp->base->dtype, k) * ramp->stride);
+                  ramp->base + MakeConst(ramp->base.ty(), k) * ramp->stride);
     } else {
-      indices.Set(indices.size() - 1, last + make_const(last->dtype, k));
+      indices.Set(indices.size() - 1, last + MakeConst(last.ty(), k));
     }
     return indices;
   }
 
   // Expression position `_ret`: bind the pre-update value to a fresh var
   // (executed first), perform the RMW store, and evaluate to the old value.
-  PrimExpr RewriteRetAtomic(const CallNode &call, const AtomicRMWOp &rmw) {
+  PrimExpr RewriteRetAtomic(const CallObj &call, const AtomicRMWOp &rmw) {
     AtomicAccess dst = ParseAtomicAccessPtr(call.args[0], "atomic dst");
     Array<PrimExpr> indices = MutateIndices(dst.indices);
-    PrimExpr value = CastIfNeeded(dst.buffer->dtype, VisitExpr(call.args[1]));
+    PrimExpr orig_val = call.args[1].as_or_throw<PrimExpr>();
+    PrimExpr value =
+        CastIfNeeded(dst.buffer.dtype(), Mutate(orig_val).ValueOrUnchanged(orig_val));
 
-    BufferLoad old_load(dst.buffer, indices);
-    Var old_var("atomic_old_" + std::to_string(atomic_old_counter_++),
-                old_load->dtype);
+    TensorLoad old_load(dst.buffer, indices);
+    PrimVar old_var("atomic_old_" + std::to_string(atomic_old_counter_++),
+                    old_load.ty());
     pending_prefix_.push_back(Bind(old_var, old_load));
-    pending_prefix_.push_back(BufferStore(
-        dst.buffer, MakeRMWCombine(rmw.kind, old_var, value), indices));
+    pending_prefix_.push_back(TensorStore(
+        dst.buffer, indices, MakeRMWCombine(rmw.kind, old_var, value)));
     return old_var;
   }
 
-  Stmt LowerStmtAtomic(const CallNode &call, const AtomicRMWOp &rmw) {
+  Stmt LowerStmtAtomic(const CallObj &call, const AtomicRMWOp &rmw) {
     AtomicAccess dst = ParseAtomicAccessPtr(call.args[0], "atomic dst");
 
     if (rmw.kind == AtomicRMWKind::kAddVec) {
       // args = (dst access_ptr, value access_ptr): expand to per-element RMW.
       AtomicAccess src = ParseAtomicAccessPtr(call.args[1], "atomic_addx");
-      std::vector<Stmt> stores;
+      Array<Stmt> stores;
+      stores.reserve(rmw.lanes);
       for (int k = 0; k < rmw.lanes; ++k) {
         Array<PrimExpr> dst_indices =
             MutateIndices(ElemIndices(dst.indices, k));
         Array<PrimExpr> src_indices =
             MutateIndices(ElemIndices(src.indices, k));
-        PrimExpr elem = CastIfNeeded(dst.buffer->dtype,
-                                     BufferLoad(src.buffer, src_indices));
-        stores.push_back(BufferStore(dst.buffer,
-                                     BufferLoad(dst.buffer, dst_indices) + elem,
-                                     dst_indices));
+        PrimExpr elem = CastIfNeeded(dst.buffer.dtype(),
+                                     TensorLoad(src.buffer, src_indices));
+        stores.push_back(TensorStore(
+            dst.buffer, dst_indices,
+            TensorLoad(dst.buffer, dst_indices) + elem));
       }
-      return SeqStmt::Flatten(stores);
+      if (stores.size() == 1) {
+        return stores[0];
+      }
+      return SeqStmt(std::move(stores));
     }
 
     // Scalar forms: args = (ptr, value[, memory_order]); the optional
     // trailing memory_order id is intentionally ignored on a serial target.
     Array<PrimExpr> indices = MutateIndices(dst.indices);
-    PrimExpr value = CastIfNeeded(dst.buffer->dtype, VisitExpr(call.args[1]));
-    return BufferStore(
-        dst.buffer,
-        MakeRMWCombine(rmw.kind, BufferLoad(dst.buffer, indices), value),
-        indices);
+    PrimExpr orig_val = call.args[1].as_or_throw<PrimExpr>();
+    PrimExpr value =
+        CastIfNeeded(dst.buffer.dtype(), Mutate(orig_val).ValueOrUnchanged(orig_val));
+    return TensorStore(
+        dst.buffer, indices,
+        MakeRMWCombine(rmw.kind, TensorLoad(dst.buffer, indices), value));
   }
 
   int atomic_old_counter_ = 0;
   // Bind/Store prefix statements recorded by `return_prev` rewrites, spliced
-  // before the enclosing statement by VisitStmt.
+  // before the enclosing statement by Mutate.
   std::vector<Stmt> pending_prefix_;
 };
 
@@ -277,12 +327,14 @@ private:
 namespace transform {
 
 tvm::transform::Pass LowerCPUAtomics() {
-  auto pass_func = [](PrimFunc f, const IRModule &m,
-                      const tvm::transform::PassContext &ctx) {
+  auto pass_func = [](tirx::Function f, IRModule m,
+                      tvm::transform::PassContext ctx) -> tirx::Function {
+    (void)m;
+    (void)ctx;
     return CPUAtomicRewriter::Rewrite(std::move(f));
   };
-  return tvm::tirx::transform::CreatePrimFuncPass(pass_func, 0,
-                                                  "tl.LowerCPUAtomics", {});
+  return tirx::transform::CreateFunctionPass(pass_func, 0,
+                                             "tl.LowerCPUAtomics");
 }
 
 TVM_FFI_STATIC_INIT_BLOCK() {

@@ -8,12 +8,14 @@ from __future__ import annotations
 from dataclasses import dataclass, replace
 
 import tilelang
-from tilelang import tvm as tvm
+import tvm_tirx as tvm
 from tilelang import env
 from tilelang.jit import JITImpl
 from tilelang.jit.kernel import JITKernel
-from tvm.tirx import PrimFunc, Var
-from tvm.target import Target
+from tvm_tirx import tirx
+from tvm_tirx.ir import Var
+from tvm_tirx.tirx import Function
+from tvm_tirx.target import Target
 import inspect
 from functools import partial
 from typing import Generic, Literal, Any, ParamSpec, TypeVar
@@ -324,7 +326,7 @@ class AutoTuner:
         self._kernel_parameters = k_parameters
         self._function_parameters = f_parameters
 
-    def _validate_input_supply_requirements(self, prim_func: PrimFunc, out_idx: list[int] | int | None):
+    def _validate_input_supply_requirements(self, prim_func: Function, out_idx: list[int] | int | None):
         if self.profile_args.supply_prog is not None:
             return
 
@@ -338,7 +340,7 @@ class AutoTuner:
         for i, param in enumerate(prim_func.params):
             if i in result_idx:
                 continue
-            if param not in prim_func.buffer_map:
+            if not tirx.is_tensor_var(param):
                 kernel_name = get_prim_func_name(prim_func, "<unknown>")
                 raise ValueError(
                     f"Auto-tuning kernel '{kernel_name}' does not support auto-generated scalar inputs. "
@@ -425,13 +427,13 @@ class AutoTuner:
         compile_args = self._merge_pass_configs_into_compile_args(per_config_pass_configs)
         return compile_args.compile_program(self.fn(**config_arg))
 
-    def _default_elaborate(self, **config_arg) -> PrimFunc:
+    def _default_elaborate(self, **config_arg) -> Function:
         config_arg.pop(_PASS_CONFIGS_KEY, None)
         return self.fn(**config_arg)
 
     def _ensure_jit_functions(
         self,
-    ) -> tuple[Callable[..., tilelang.JITKernel], Callable[..., PrimFunc]]:
+    ) -> tuple[Callable[..., tilelang.JITKernel], Callable[..., Function]]:
         compile_func = self.jit_compile
         elaborate_func = self.jit_elaborate
         if compile_func is None:
@@ -485,7 +487,7 @@ class AutoTuner:
         grouped_compile_active: bool,
         group_compile_size: int,
         compile_func: Callable[..., tilelang.JITKernel],
-        elaborate_func: Callable[..., PrimFunc],
+        elaborate_func: Callable[..., Function],
     ) -> tuple[
         concurrent.futures.ThreadPoolExecutor,
         list[concurrent.futures.Future],
@@ -906,7 +908,7 @@ class AutoTuner:
             if key is not None and env.is_cache_enabled() and not env.is_autotune_cache_disabled():
                 # First check in-memory cache
                 if key in self._memory_cache:
-                    # Include PrimFunc name when hitting autotuner memory cache
+                    # Include Function name when hitting autotuner memory cache
                     cached_result = self._memory_cache[key]
                     prim = getattr(cached_result, "func", None)
                     kernel_name = get_prim_func_name(prim, "<unknown>")
@@ -1352,7 +1354,7 @@ class AutoTuneImpl(Generic[_P, _T]):
 
 
 def autotune(  # This is the new public interface
-    func: Callable[_P, _T] | PrimFunc | None = None,
+    func: Callable[_P, _T] | Function | None = None,
     *,  # Indicates subsequent arguments are keyword-only
     configs: dict | Callable,
     # profile arguments
@@ -1426,7 +1428,7 @@ def autotune(  # This is the new public interface
         # Case 1: Used as @autotune (func_or_out_idx is the function, others are defaults)
         # This is a placeholder for a real auto tuner implementation
         raise ValueError("Use tilelang.autotune to decorate func without arguments is not supported yet.")
-    elif isinstance(func, PrimFunc):
+    elif isinstance(func, Function):
         raise ValueError("Use tilelang.jit to decorate prim_func is not supported yet.")
     else:
 

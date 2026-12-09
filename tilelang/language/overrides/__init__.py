@@ -1,9 +1,6 @@
 """TileLang-specific runtime overrides.
 
-Importing this package registers custom handlers that extend or override
-behavior from upstream TVMScript for TileLang semantics.
+Legacy TVMScript parser and Buffer overrides were removed after rebasing onto
+external ``apache/tvm-tirx``, where the eager AST builder drives all parsing
+and ``TensorVar`` indexing validates dimensionality natively.
 """
-
-# Register parser overrides upon import.
-from . import parser  # noqa: F401
-from . import buffer  # noqa: F401

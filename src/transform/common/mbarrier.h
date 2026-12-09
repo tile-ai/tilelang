@@ -1,12 +1,17 @@
 #ifndef TVM_TL_TRANSFORM_COMMON_MBARRIER_H_
 #define TVM_TL_TRANSFORM_COMMON_MBARRIER_H_
 
-#include "../../op/builtin.h"
+#include <tvm/ffi/string.h>
 #include <tvm/ir/expr.h>
-#include <tvm/tirx/builtin.h>
+#include <tvm/runtime/memory_scope.h>
 #include <tvm/tirx/expr.h>
-#include <tvm/tirx/op.h>
-#include <tvm/tirx/stmt.h>
+#include <tvm/tirx/type.h>
+
+#include <string>
+#include <utility>
+
+#include "op/builtin.h"
+#include "support/tirx_compat.h"
 
 namespace tvm {
 namespace tl {
@@ -14,31 +19,33 @@ namespace tl {
 using namespace tirx;
 
 /*!
- * \brief Create an mbarrier buffer with shared.barrier storage scope.
+ * \brief Create an mbarrier tensor with shared.barrier storage scope.
  *
- * \param name The name of the buffer.
- * \param num_barriers The number of barriers in the buffer.
- * \return A Buffer object for mbarrier with shared.barrier scope.
+ * \param name The name of the tensor.
+ * \param num_barriers The number of barriers in the tensor.
+ * \return A TensorVar for mbarrier with shared.barrier scope.
  */
-inline Buffer CreateMBarrierBuffer(const std::string &name, int num_barriers) {
-  Var data(name, PointerType(PrimType(DataType::UInt(64)), "shared.barrier"));
-  return Buffer(data, DataType::UInt(64),
-                {IntImm(DataType::Int(32), num_barriers)}, {}, PrimExpr(), name,
-                0, 0, kDefault);
+inline tirx::TensorVar CreateMBarrierBuffer(const ffi::String &name,
+                                            int num_barriers) {
+  RegisterTileLangMemoryScopes();
+  tirx::TensorType tensor_ty({IntImm::Int32(num_barriers)}, PrimType::UInt(64),
+                             runtime::MemoryScope::Get("shared.barrier"));
+  return tirx::TensorVar(name, std::move(tensor_ty));
 }
 
 /*!
- * \brief Create a BufferLoad reference to a specific barrier slot.
+ * \brief Create a TensorLoad reference to a specific barrier slot.
  *
- * \param barrier_buf The shared.barrier scope buffer.
+ * \param barrier_buf The shared.barrier scope tensor.
  * \param barrier_id  The index expression for the barrier slot.
- * \return A BufferLoad expression referencing the barrier.
+ * \return A TensorLoad expression referencing the barrier.
  */
-inline PrimExpr MakeBarrierRef(const Buffer &barrier_buf, PrimExpr barrier_id) {
-  return BufferLoad(barrier_buf, {std::move(barrier_id)});
+inline PrimExpr MakeBarrierRef(const tirx::TensorVar &barrier_buf,
+                               PrimExpr barrier_id) {
+  return TensorLoad(barrier_buf, {std::move(barrier_id)});
 }
 
-const std::string injected_mbarrier_name_ =
+inline const std::string injected_mbarrier_name_ =
     "mbarrier"; // todo: avoid conflict with user-defined mbarriers
 
 } // namespace tl

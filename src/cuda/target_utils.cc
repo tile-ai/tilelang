@@ -142,126 +142,138 @@ bool TargetHasSMVersionGE(Target target, int version) {
   return arch >= version;
 }
 
-bool IsCudaVectorizableFP8(DataType dtype) {
+bool IsCudaVectorizableFP8(PrimType dtype) {
   // NOTE: E8M0 is a special type of FP8 which is not handled here.
   // We only handle FP8 types which can be represented with
   // __nv_fp8_interpretation_t here.
-  return dtype.is_float8_e4m3() || dtype.is_float8_e4m3fn() ||
-         dtype.is_float8_e5m2();
+  return dtype.bits() == 8 &&
+         dtype.MatchesCode(DLDataTypeCode::kDLFloat8_e4m3,
+                           DLDataTypeCode::kDLFloat8_e4m3fn,
+                           DLDataTypeCode::kDLFloat8_e5m2);
 }
 
-bool IsCudaVectorizableCast(DataType from_ty, DataType target_ty) {
+bool IsCudaVectorizableCast(PrimType from_ty, PrimType target_ty) {
+  auto is_f16 = [](const PrimType &ty) {
+    return ty.MatchesElementType(DLDataTypeCode::kDLFloat, 16);
+  };
+  auto is_f32 = [](const PrimType &ty) {
+    return ty.MatchesElementType(DLDataTypeCode::kDLFloat, 32);
+  };
+  auto is_f64 = [](const PrimType &ty) {
+    return ty.MatchesElementType(DLDataTypeCode::kDLFloat, 64);
+  };
+  auto is_bf16 = [](const PrimType &ty) {
+    return ty.MatchesElementType(DLDataTypeCode::kDLBfloat, 16);
+  };
+  auto is_e8m0 = [](const PrimType &ty) {
+    return ty.MatchesElementType(DLDataTypeCode::kDLFloat8_e8m0fnu, 8);
+  };
+  auto is_fp4 = [](const PrimType &ty) {
+    return ty.MatchesElementType(DLDataTypeCode::kDLFloat4_e2m1fn, 4);
+  };
+
   // float16 -> float32
-  if (from_ty.is_float16() && target_ty.is_float() && target_ty.bits() == 32)
+  if (is_f16(from_ty) && is_f32(target_ty))
     return true;
 
   // float32 -> float16
-  if (from_ty.is_float() && from_ty.bits() == 32 && target_ty.is_float16())
+  if (is_f32(from_ty) && is_f16(target_ty))
     return true;
 
   // bfloat16 -> float32
-  if (from_ty.is_bfloat16() && target_ty.is_float() && target_ty.bits() == 32)
+  if (is_bf16(from_ty) && is_f32(target_ty))
     return true;
 
   // float32 -> bfloat16
-  if (from_ty.is_float() && from_ty.bits() == 32 && target_ty.is_bfloat16())
+  if (is_f32(from_ty) && is_bf16(target_ty))
     return true;
 
   // float32 -> float8 (E4M3/E5M2)
-  if (from_ty.is_float() && from_ty.bits() == 32 &&
-      IsCudaVectorizableFP8(target_ty))
+  if (is_f32(from_ty) && IsCudaVectorizableFP8(target_ty))
     return true;
 
   // float8 (E4M3/E5M2) -> float32
-  if (IsCudaVectorizableFP8(from_ty) && target_ty.is_float() &&
-      target_ty.bits() == 32)
+  if (IsCudaVectorizableFP8(from_ty) && is_f32(target_ty))
     return true;
 
   // float8 (E4M3/E5M2) -> float16
-  if (IsCudaVectorizableFP8(from_ty) && target_ty.is_float16())
+  if (IsCudaVectorizableFP8(from_ty) && is_f16(target_ty))
     return true;
 
   // float8 (E4M3/E5M2) -> bfloat16
-  if (IsCudaVectorizableFP8(from_ty) && target_ty.is_bfloat16())
+  if (IsCudaVectorizableFP8(from_ty) && is_bf16(target_ty))
     return true;
 
   // float16 -> float8 (E4M3/E5M2)
-  if (from_ty.is_float16() && IsCudaVectorizableFP8(target_ty))
+  if (is_f16(from_ty) && IsCudaVectorizableFP8(target_ty))
     return true;
 
   // bfloat16 -> float8 (E4M3/E5M2)
-  if (from_ty.is_bfloat16() && IsCudaVectorizableFP8(target_ty))
+  if (is_bf16(from_ty) && IsCudaVectorizableFP8(target_ty))
     return true;
 
   // Not implemented for now
 
   // float64(double) -> float8 (E4M3/E5M2)
-  // if (from_ty.is_float() && from_ty.bits() == 64 &&
-  //     IsCudaVectorizableFP8(target_ty))
+  // if (is_f64(from_ty) && IsCudaVectorizableFP8(target_ty))
   //   return true;
 
   // float8 (E4M3/E5M2) -> float64(double)
-  // if (IsCudaVectorizableFP8(from_ty) && target_ty.is_float() &&
-  //     target_ty.bits() == 64)
+  // if (IsCudaVectorizableFP8(from_ty) && is_f64(target_ty))
   //   return true;
 
   // float8 (E8M0) -> bfloat16
-  if (from_ty.is_float8_e8m0fnu() && target_ty.is_bfloat16())
+  if (is_e8m0(from_ty) && is_bf16(target_ty))
     return true;
 
   // bfloat16 -> float8 (E8M0)
-  if (from_ty.is_bfloat16() && target_ty.is_float8_e8m0fnu())
+  if (is_bf16(from_ty) && is_e8m0(target_ty))
     return true;
 
   // float32 -> float8 (E8M0)
-  if (from_ty.is_float() && from_ty.bits() == 32 &&
-      target_ty.is_float8_e8m0fnu())
+  if (is_f32(from_ty) && is_e8m0(target_ty))
     return true;
 
   // float64(double) -> float8 (E8M0)
-  if (from_ty.is_float() && from_ty.bits() == 64 &&
-      target_ty.is_float8_e8m0fnu())
+  if (is_f64(from_ty) && is_e8m0(target_ty))
     return true;
 
   // float4_e2m1fn -> float16
-  if (from_ty.is_float4_e2m1fn() && target_ty.is_float16())
+  if (is_fp4(from_ty) && is_f16(target_ty))
     return true;
 
   // float16 -> float4_e2m1fn
-  if (from_ty.is_float16() && target_ty.is_float4_e2m1fn())
+  if (is_f16(from_ty) && is_fp4(target_ty))
     return true;
 
   // float4_e2m1fn -> float32
-  if (from_ty.is_float4_e2m1fn() && target_ty.is_float() &&
-      target_ty.bits() == 32)
+  if (is_fp4(from_ty) && is_f32(target_ty))
     return true;
 
   // float32 -> float4_e2m1fn
-  if (from_ty.is_float() && from_ty.bits() == 32 &&
-      target_ty.is_float4_e2m1fn())
+  if (is_f32(from_ty) && is_fp4(target_ty))
     return true;
 
   // float4_e2m1fn -> float64(double)
-  if (from_ty.is_float4_e2m1fn() && target_ty.is_float() &&
-      target_ty.bits() == 64)
+  if (is_fp4(from_ty) && is_f64(target_ty))
     return true;
 
   // float64(double) -> float4_e2m1fn
-  if (from_ty.is_float() && from_ty.bits() == 64 &&
-      target_ty.is_float4_e2m1fn())
+  if (is_f64(from_ty) && is_fp4(target_ty))
     return true;
 
   // float4_e2m1fn -> bfloat16
-  if (from_ty.is_float4_e2m1fn() && target_ty.is_bfloat16())
+  if (is_fp4(from_ty) && is_bf16(target_ty))
     return true;
 
   // bfloat16 -> float4_e2m1fn
-  if (from_ty.is_bfloat16() && target_ty.is_float4_e2m1fn())
+  if (is_bf16(from_ty) && is_fp4(target_ty))
     return true;
 
   // float4_e2m1fn -> float8 (E4M3)
-  if (from_ty.is_float4_e2m1fn() &&
-      (target_ty.is_float8_e4m3() || target_ty.is_float8_e4m3fn()))
+  if (is_fp4(from_ty) && target_ty.bits() == 8 &&
+      target_ty.MatchesCode(DLDataTypeCode::kDLFloat8_e4m3,
+                            DLDataTypeCode::kDLFloat8_e4m3fn))
     return true;
 
   return false;

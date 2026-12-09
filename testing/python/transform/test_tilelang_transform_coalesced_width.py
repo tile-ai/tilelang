@@ -18,8 +18,7 @@ def copy_target(request):
 
 
 def _lower_without_device_compile(func, target):
-    with target:
-        return tl.lower(func, target=target, enable_device_compile=False)
+    return tl.lower(func, target=target, enable_device_compile=False)
 
 
 def test_ragged_copy_coalesced_width_clamps_with_warning(capfd, copy_target):
