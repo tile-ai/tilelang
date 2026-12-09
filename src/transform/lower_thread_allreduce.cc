@@ -103,6 +103,8 @@ public:
                                   const Array<Var> &params,
                                   bool is_dynamic = false)
       : target_(target),
+        is_rocm_target_(target->kind->name == "rocm" ||
+                        target->kind->name == "hip"),
         warp_size_(static_cast<int>(
             target->GetAttr<int64_t>("thread_warp_size", 1).value())),
         max_num_threads_(static_cast<int>(
@@ -437,8 +439,10 @@ private:
     if (IsWarpReduction(dtypes, group_extent, reduce_extent,
                         contiguous_reduce_extent)) {
       std::vector<PrimExpr> reduce_results;
+      PrimType mask_dtype =
+          is_rocm_target_ ? PrimType::UInt(64) : PrimType::UInt(32);
       PrimExpr mask =
-          Call(PrimType::UInt(32), tirx::gpu_warp_activemask_op(), {})
+          Call(mask_dtype, tirx::gpu_warp_activemask_op(), {})
               .as_or_throw<PrimExpr>();
 
       if (reduce_extent <= warp_size_) {
@@ -778,9 +782,10 @@ private:
       PrimExpr in_warp_cond =
           reduce_index < MakeConst(reduce_index.ty(), reduce_align >> 1);
 
-      PrimVar active_mask("allreduce_active_mask", PrimType::UInt(32));
-      PrimVar participant_mask("allreduce_participant_mask",
-                               PrimType::UInt(32));
+      PrimType buf_mask_dtype =
+          is_rocm_target_ ? PrimType::UInt(64) : PrimType::UInt(32);
+      PrimVar active_mask("allreduce_active_mask", buf_mask_dtype);
+      PrimVar participant_mask("allreduce_participant_mask", buf_mask_dtype);
 
       Array<Stmt> in_warp_seq;
       while (reduce_align > 1) {
@@ -813,10 +818,15 @@ private:
                {active_mask, in_warp_cond})
               .as_or_throw<PrimExpr>();
 
+      seq.push_back(Bind(active_mask,
+                         is_rocm_target_
+                             ? active_mask_value
+                             : prim::cast(active_mask_value, PrimType::UInt(32))));
       seq.push_back(
-          Bind(active_mask, prim::cast(active_mask_value, PrimType::UInt(32))));
-      seq.push_back(Bind(participant_mask,
-                         prim::cast(participant_mask_value, PrimType::UInt(32))));
+          Bind(participant_mask,
+               is_rocm_target_
+                   ? participant_mask_value
+                   : prim::cast(participant_mask_value, PrimType::UInt(32))));
       seq.push_back(If(in_warp_cond, std::move(warp_body)));
       seq.push_back(SyncThread(shared_scope_name_));
     }
@@ -869,7 +879,7 @@ private:
     if (need_warp_shuffle_mask_ && mask_tensor.has_value()) {
       mask = TensorLoad(mask_tensor.value(), indices);
     } else {
-      mask = IntImm::Int32(0);
+      mask = MakeZero(is_rocm_target_ ? PrimType::UInt(64) : PrimType::UInt(32));
     }
     PrimExpr width = IntImm::Int32(warp_size_);
     Array<Expr> args{mask, val, std::move(delta_or_lane), width, width};
@@ -878,7 +888,9 @@ private:
 
   bool IsWarpReduction(const std::vector<PrimType> &dtypes, int group_extent,
                        int reduce_extent, int contiguous_reduce_extent) {
-    if ((target_->kind->name != "cuda") && (target_->kind->name != "rocm") &&
+    const bool is_rocm_target =
+        target_->kind->name == "rocm" || target_->kind->name == "hip";
+    if ((target_->kind->name != "cuda") && !is_rocm_target &&
         (target_->kind->name != "metal") && (target_->kind->name != "webgpu")) {
       return false;
     }
@@ -887,7 +899,7 @@ private:
         target_->kind->name != "metal" && target_->kind->name != "webgpu";
 
     // ROCm only supports 32-bit operands for shuffling at the moment.
-    if ((target_->kind->name == "rocm") &&
+    if (is_rocm_target &&
         std::any_of(dtypes.begin(), dtypes.end(), [](const PrimType &ty) {
           int lanes = ty.lanes();
           if (lanes > 1) {
@@ -922,7 +934,7 @@ private:
       return false;
     }
 
-    if (target_->kind->name == "rocm") {
+    if (is_rocm_target) {
       return reduce_extent == warp_size_;
     }
     if (reduce_extent == 1) {
@@ -952,6 +964,7 @@ private:
   }
 
   const TargetObj *target_{nullptr};
+  bool is_rocm_target_{false};
   runtime::MemoryScope shared_scope_;
   String shared_scope_name_;
   int warp_size_{1};

@@ -470,15 +470,15 @@ void CodeGenTileLangMetal::BindThreadIndex(const PrimVar &var,
 
 void CodeGenTileLangMetal::PrintType(const PrimType &t,
                                      std::ostream &os) {  // NOLINT(*)
+  if (t.IsVoid()) {
+    os << "void";
+    return;
+  }
+
   int lanes = t.lanes();
   if (t.MatchesCode(DLDataTypeCode::kDLOpaqueHandle)) {
     TVM_FFI_ICHECK_EQ(lanes, 1) << "do not yet support vector types";
     os << "void*";
-    return;
-  }
-
-  if (t.IsVoid()) {
-    os << "void";
     return;
   }
   if (t == PrimType::Bool()) {
@@ -1947,7 +1947,10 @@ namespace {
 std::string GenerateMetalSource(IRModule mod, const Target &target,
                                 bool run_postproc) {
   bool output_ssa = false;
-  mod = tirx::transform::PointerValueTypeRewrite()(std::move(mod));
+  auto pvt_rewrite =
+      tvm::ffi::Function::GetGlobalRequired("tl.transform.PointerValueTypeRewrite")()
+          .cast<tvm::transform::Pass>();
+  mod = pvt_rewrite(std::move(mod));
 
   std::ostringstream source_maker;
   const auto fmetal_postproc =

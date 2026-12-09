@@ -19,15 +19,14 @@ def test_clamp_symmetric_codegen(arch, threads, dtype):
                 C[i] = T.clamp_symmetric(A[i], 1.0)
 
     target = tvm.target.Target({"kind": "cuda", "arch": arch})
-    with target:
-        if arch == "sm_80":
-            with pytest.raises(Exception, match="requires CUDA SM86 or newer"):
-                lower(main, target=target)
-        else:
-            source = lower(main, target=target).kernel_source
-            helper = "tl::clamp_symmetric2(" if dtype != "float32" and threads < 128 else "tl::clamp_symmetric("
-            assert helper in source
-            assert "tl::clamp(" not in source
+    if arch == "sm_80":
+        with pytest.raises(Exception, match="requires CUDA SM86 or newer"):
+            lower(main, target=target)
+    else:
+        source = lower(main, target=target).kernel_source
+        helper = "tl::clamp_symmetric2(" if dtype != "float32" and threads < 128 else "tl::clamp_symmetric("
+        assert helper in source
+        assert "tl::clamp(" not in source
 
 
 @tilelang.testing.requires_cuda
@@ -35,8 +34,8 @@ def test_clamp_symmetric_codegen(arch, threads, dtype):
 def test_clamp_symmetric_types(dtype):
     x = T.Var("x", dtype + "x4")
     result = T.clamp_symmetric(x, 1.0)
-    assert result.dtype == dtype + "x4"
-    assert all(arg.dtype == dtype + "x4" for arg in result.args)
+    assert str(result.ty) == dtype + "x4"
+    assert all(str(arg.ty) == dtype + "x4" for arg in result.args)
     with pytest.raises(TypeError, match="float32"):
         T.clamp_symmetric(T.Var("double_x", "float64"), 1.0)
     with pytest.raises(TypeError, match="matching operand dtypes"):

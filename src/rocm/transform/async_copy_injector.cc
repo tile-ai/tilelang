@@ -2,25 +2,29 @@
  * \brief Inject eligible global->shared copies into ROCm async-copy intrinsics.
  * \file rocm/transform/async_copy_injector.cc
  */
-#include "support/check.h"
+#include "rocm/transform/async_copy_injector.h"
+
+#include <tvm/ir/expr.h>
+#include <tvm/ir/prim/expr.h>
+#include <tvm/ir/prim/op.h>
+#include <tvm/ir/prim/vector_expr.h>
+#include <tvm/ir/stmt.h>
 #include <tvm/runtime/logging.h>
-#include <tvm/tirx/analysis.h>
-#include <tvm/tirx/builtin.h>
 #include <tvm/tirx/expr.h>
-#include <tvm/tirx/op.h>
 #include <tvm/tirx/stmt_functor.h>
-#include <tvm/tirx/transform.h>
 
 #include <algorithm>
 #include <cstdint>
 #include <limits>
 #include <optional>
+#include <utility>
 #include <vector>
 
 #include "op/utils.h"
 #include "rocm/op/builtin.h"
-#include "rocm/transform/async_copy_injector.h"
-#include "tir/ir/buffer_common.h"
+#include "support/analyzer_context.h"
+#include "support/check.h"
+#include "support/tirx_compat.h"
 
 namespace tvm {
 namespace tl {
@@ -28,8 +32,11 @@ namespace tl {
 using namespace tirx;
 using namespace ffi;
 
-class ROCmAsyncCopyInjector : public StmtMutator {
+class ROCmAsyncCopyInjector : public StmtExprMutator {
 public:
+  using StmtExprMutator::Mutate;
+  using StmtExprMutator::Mutate_;
+
   explicit ROCmAsyncCopyInjector(bool async_without_async_commit_wait)
       : async_without_async_commit_wait_(async_without_async_commit_wait) {}
 
@@ -44,107 +51,86 @@ public:
 
     Array<Stmt> seq;
     seq.reserve(3);
-    seq.push_back(body);
+    seq.push_back(std::move(body));
     AppendSyncVisibility(&seq, uncommitted_sync_copies_);
     pending_sync_copies_ = false;
     uncommitted_sync_copies_ = false;
-    return SeqStmt(seq);
+    return SeqStmt(std::move(seq));
   }
 
-  Stmt VisitStmt_(const ForNode *op) final {
-    // Track nested vectorized loop extents so we can decide whether an
-    // element-wise copy has a legal final cp.async width after later loop
-    // vectorization:
-    //   for v in T.vectorized(k): tl.ptx_cp_async(dst, src, elem_count)
-    // => tl.ptx_cp_async(dst_base, src_base, elem_count * k)
-    //
-    // TileLang currently uses tl.ptx_cp_async as the async-copy IR marker.
-    // HIP codegen maps it to ROCm async-copy intrinsics. The final byte width
-    // is derived later from the access_ptr dtype, so subbyte dtypes such as
-    // int4/fp4/int2/int1 remain representable here.
+  UnchangedOr<Stmt> Mutate_(const ForObj *op, InplaceMode inplace_mode) final {
     int previous_vectorized_lanes = current_vectorized_lanes_;
     bool pushed_vectorized_loop = false;
     if (op->kind == ForKind::kVectorized) {
-      const auto *extent_imm = op->extent.as<IntImmNode>();
-      ICHECK(extent_imm)
-          << "Vectorized loops must have constant extent, but got "
-          << op->extent;
-      int lanes = static_cast<int>(extent_imm->value);
+      PrimExpr extent = Range::GetExtentFromBeginEnd(op->begin, op->end);
+      auto extent_val = AsConstInt(extent);
+      ICHECK(extent_val.has_value())
+          << "Vectorized loops must have constant extent, but got " << extent;
+      int lanes = static_cast<int>(*extent_val);
       if (lanes > 1 && current_vectorized_lanes_ <=
                            std::numeric_limits<int>::max() / lanes) {
         current_vectorized_lanes_ *= lanes;
-        active_vectorized_loops_.push_back({op->loop_var, lanes});
+        active_vectorized_loops_.push_back({op->var, lanes});
         pushed_vectorized_loop = true;
       }
     }
-    Stmt stmt = StmtMutator::VisitStmt_(op);
+    auto res = StmtExprMutator::Mutate_(op, inplace_mode);
     if (pushed_vectorized_loop) {
       active_vectorized_loops_.pop_back();
     }
     current_vectorized_lanes_ = previous_vectorized_lanes;
-    return stmt;
+    return res;
   }
 
   Optional<Stmt>
-  TryInjectROCmAsyncCopy(const BufferLoadNode *load,
-                         const BufferStoreNode *store, bool predicated = false,
-                         const PrimExpr &predicate_value = PrimExpr()) {
-    // Pipeline:
-    // 1) Analyze source/destination indices and transfer width eligibility.
-    // 2) Build the async-copy IR marker with scalar/vectorized base offsets
-    //    when the eventual transfer byte width is representable.
+  TryInjectROCmAsyncCopy(const TensorLoadObj *load, const TensorStoreObj *store,
+                         bool predicated = false,
+                         const Optional<PrimExpr> &predicate_value =
+                             std::nullopt) {
     std::optional<CopyIndexInfo> index_info = PrepareCopyIndexInfo(load, store);
     if (!index_info.has_value()) {
-      return Optional<Stmt>();
+      return std::nullopt;
     }
+
+    TensorVar store_tv = store->dest.as_or_throw<TensorVar>();
+    TensorVar load_tv = load->source.as_or_throw<TensorVar>();
 
     if (index_info->index_lanes == 1) {
       if (current_vectorized_lanes_ > 1 &&
           !HasContiguousVectorizedOffsets(index_info->src_index,
                                           index_info->dst_index)) {
-        return Optional<Stmt>();
+        return std::nullopt;
       }
       return MakeCPAsyncStmtFromLoads(
-          store,
-          /*dst_base_load=*/BufferLoad(store->buffer, store->indices),
-          /*src_base_load=*/BufferLoad(load->buffer, load->indices),
-          /*num_elems=*/index_info->per_access_num_elems, predicated,
-          predicate_value);
+          store_tv, TensorLoad(store_tv, store->indices),
+          TensorLoad(load_tv, load->indices), index_info->per_access_num_elems,
+          predicated, predicate_value);
     }
 
     Optional<Array<PrimExpr>> src_base_indices =
         ExtractVectorBaseIndices(load->indices);
     Optional<Array<PrimExpr>> dst_base_indices =
         ExtractVectorBaseIndices(store->indices);
-    if (!src_base_indices.defined() || !dst_base_indices.defined()) {
-      // If we can't extract base indices from vectorized accesses, fall back.
+    if (!src_base_indices.has_value() || !dst_base_indices.has_value()) {
       if (predicated) {
         LOG(WARNING)
             << "Cannot extract base indices from vectorized accesses for "
-               "predicated cp.async; falling back to regular buffer store/load";
+               "predicated cp.async; falling back to regular tensor store/load";
       }
-      return Optional<Stmt>();
+      return std::nullopt;
     }
     return MakeCPAsyncStmtFromLoads(
-        store,
-        /*dst_base_load=*/BufferLoad(store->buffer, dst_base_indices.value()),
-        /*src_base_load=*/BufferLoad(load->buffer, src_base_indices.value()),
-        /*num_elems=*/index_info->per_access_num_elems, predicated,
-        predicate_value);
+        store_tv, TensorLoad(store_tv, dst_base_indices.value()),
+        TensorLoad(load_tv, src_base_indices.value()),
+        index_info->per_access_num_elems, predicated, predicate_value);
   }
 
-  Stmt VisitStmt_(const SeqStmtNode *op) final {
+  UnchangedOr<Stmt> Mutate_(const SeqStmtObj *op,
+                            InplaceMode inplace_mode) final {
     if (UseExplicitAsyncSemantics()) {
-      return StmtMutator::VisitStmt_(op);
+      return StmtExprMutator::Mutate_(op, inplace_mode);
     }
 
-    // Insert commit+wait at statement boundaries to preserve synchronous
-    // semantics for normal global->shared BufferStore copies.
-    //
-    // Important: avoid flushing inside inner loop bodies just because there
-    // are trailing no-op statements (e.g., Evaluate(0)) after the injected
-    // cp.async. Instead, treat "pure copy region" statements as part of the
-    // copy run and only flush right before the next non-copy statement.
     Array<Stmt> out;
     out.reserve(op->seq.size() + 2);
 
@@ -153,19 +139,15 @@ public:
     uncommitted_sync_copies_ = false;
 
     for (const Stmt &stmt : op->seq) {
-      VisitedStmtInfo visited_info = VisitAndAnalyzeStmt(stmt);
+      VisitedStmtInfo visited_info = VisitAndAnalyzeStmt(stmt, inplace_mode);
       bool stmt_is_pure_copy_region = visited_info.analysis.is_pure_copy_region;
 
-      // Before we execute a non-copy statement, we must preserve synchronous
-      // semantics for injected cp.async stores by making the data visible.
       if (sync_state.open_copy_region && !stmt_is_pure_copy_region) {
         AppendSyncVisibility(&out, sync_state.uncommitted_transfers);
         sync_state.open_copy_region = false;
         sync_state.uncommitted_transfers = false;
       }
 
-      // If we are carrying uncommitted injected cp.async into an explicit wait,
-      // ensure they are committed so the wait actually covers them.
       if (sync_state.open_copy_region && sync_state.uncommitted_transfers &&
           visited_info.analysis.wait > 0) {
         out.push_back(MakeCommitGroupStmt());
@@ -182,14 +164,10 @@ public:
       }
 
       if (visited_info.analysis.commit > 0) {
-        // A commit closes the currently open group, so there are no longer any
-        // uncommitted injected cp.async transfers.
         sync_state.uncommitted_transfers = false;
       }
 
       if (visited_info.analysis.wait > 0) {
-        // Any explicit wait serves as a synchronization boundary for injected
-        // synchronous copies.
         sync_state.open_copy_region = false;
         sync_state.uncommitted_transfers = false;
       }
@@ -201,36 +179,32 @@ public:
     if (out.empty()) {
       return Evaluate(0);
     }
-    if (out.size() == 1) {
-      return out[0];
-    }
-    return SeqStmt(out);
+    return SeqStmt(std::move(out), op->loc);
   }
 
-  Stmt VisitStmt_(const IfThenElseNode *op) final {
+  UnchangedOr<Stmt> Mutate_(const IfObj *op, InplaceMode inplace_mode) final {
     if (UseExplicitAsyncSemantics()) {
-      return StmtMutator::VisitStmt_(op);
+      return StmtExprMutator::Mutate_(op, inplace_mode);
     }
 
-    // Treat branches as separate control flow paths. We propagate pending
-    // synchronous copies into both branches (they occur before the branch),
-    // but do not let mutations in one branch affect the other.
     bool pending_before = pending_sync_copies_;
     bool uncommitted_before = uncommitted_sync_copies_;
 
     pending_sync_copies_ = pending_before;
     uncommitted_sync_copies_ = uncommitted_before;
-    Stmt then_case = this->VisitStmt(op->then_case);
+    SeqStmt then_case =
+        this->Mutate(op->then_case, inplace_mode).ValueOrUnchanged(op->then_case);
     bool pending_then = pending_sync_copies_;
     bool uncommitted_then = uncommitted_sync_copies_;
 
     bool pending_else = pending_before;
     bool uncommitted_else = uncommitted_before;
-    Optional<Stmt> else_case;
-    if (op->else_case.defined()) {
+    Optional<SeqStmt> else_case;
+    if (op->else_case.has_value()) {
       pending_sync_copies_ = pending_before;
       uncommitted_sync_copies_ = uncommitted_before;
-      else_case = this->VisitStmt(op->else_case.value());
+      else_case = this->Mutate(op->else_case.value(), inplace_mode)
+                      .ValueOrUnchanged(op->else_case.value());
       pending_else = pending_sync_copies_;
       uncommitted_else = uncommitted_sync_copies_;
     }
@@ -239,25 +213,28 @@ public:
     uncommitted_sync_copies_ = uncommitted_then || uncommitted_else;
 
     if (then_case.same_as(op->then_case) &&
-        (!else_case.defined() || else_case.same_as(op->else_case))) {
-      return GetRef<Stmt>(op);
+        (!else_case.has_value() ||
+         else_case.value().same_as(op->else_case.value()))) {
+      return ffi::Unchanged();
     }
-    return IfThenElse(op->condition, then_case, else_case);
+    return If(op->condition, std::move(then_case), std::move(else_case),
+              op->loc);
   }
 
-  Stmt VisitStmt_(const BufferStoreNode *store) final {
-    if (!IsSharedBuffer(store->buffer)) {
-      return StmtMutator::VisitStmt_(store);
+  UnchangedOr<Stmt> Mutate_(const TensorStoreObj *store,
+                            InplaceMode inplace_mode) final {
+    auto store_tv = store->dest.as<TensorVar>();
+    if (!store_tv.has_value() || !IsSharedBuffer(store_tv.value())) {
+      return StmtExprMutator::Mutate_(store, inplace_mode);
     }
 
     Optional<PrimExpr> predicate = std::nullopt;
-    const BufferLoadNode *load =
+    const TensorLoadObj *load =
         MatchZeroFillBufferLoad(store->value, &predicate);
-    if (load) {
-      Optional<Stmt> injected = TryInjectROCmAsyncCopy(
-          load, store, predicate.defined(),
-          predicate.defined() ? predicate.value() : PrimExpr());
-      if (injected.defined()) {
+    if (load != nullptr) {
+      Optional<Stmt> injected =
+          TryInjectROCmAsyncCopy(load, store, predicate.has_value(), predicate);
+      if (injected.has_value()) {
         injected_rocm_async_copy_ = true;
         if (!UseExplicitAsyncSemantics()) {
           pending_sync_copies_ = true;
@@ -267,7 +244,7 @@ public:
       }
     }
 
-    return StmtMutator::VisitStmt_(store);
+    return StmtExprMutator::Mutate_(store, inplace_mode);
   }
 
 private:
@@ -275,106 +252,110 @@ private:
     return async_without_async_commit_wait_;
   }
 
-  // A copy candidate represented after flattening source/destination indexing.
   struct CopyIndexInfo {
-    PrimExpr src_index;
-    PrimExpr dst_index;
+    PrimExpr src_index{UnsafeInit{}};
+    PrimExpr dst_index{UnsafeInit{}};
     int index_lanes{1};
     int per_access_num_elems{0};
   };
 
-  // Synchronization state for injected cp.async runs carried across statements.
   struct CopySyncState {
     bool open_copy_region{false};
     bool uncommitted_transfers{false};
   };
 
   struct ActiveVectorizedLoop {
-    Var loop_var;
-    int extent;
+    PrimVar loop_var{UnsafeInit{}};
+    int extent{1};
   };
 
-  // ---- Copy candidate analysis helpers ----
-  static const BufferLoadNode *
+  static const TensorLoadObj *
   MatchZeroFillBufferLoad(const PrimExpr &value,
                           Optional<PrimExpr> *predicate) {
-    if (const auto *load = value.as<BufferLoadNode>()) {
+    if (const auto *load = value.as<TensorLoadObj>()) {
       return load;
     }
 
-    const auto *call = value.as<CallNode>();
-    if (!call || !call->op.same_as(builtin::if_then_else()) ||
-        !IsZeroBitPattern(call->args[2])) {
+    const auto *call = value.as<CallObj>();
+    if (!call || !call->op.same_as(prim::if_then_else_op()) ||
+        call->args.size() != 3U) {
+      return nullptr;
+    }
+    auto else_pe = call->args[2].as<PrimExpr>();
+    if (!else_pe.has_value() || !IsZeroBitPattern(else_pe.value())) {
+      return nullptr;
+    }
+    auto then_pe = call->args[1].as<PrimExpr>();
+    if (!then_pe.has_value()) {
       return nullptr;
     }
 
-    const BufferLoadNode *load =
-        MatchZeroFillBufferLoad(call->args[1], predicate);
+    const TensorLoadObj *load =
+        MatchZeroFillBufferLoad(then_pe.value(), predicate);
     if (load == nullptr) {
       return nullptr;
     }
 
-    *predicate =
-        predicate->defined()
-            ? Optional<PrimExpr>(And(call->args[0], predicate->value()))
-            : Optional<PrimExpr>(call->args[0]);
+    PrimExpr cond = call->args[0].as_or_throw<PrimExpr>();
+    *predicate = predicate->has_value()
+                     ? Optional<PrimExpr>(prim::And(cond, predicate->value()))
+                     : Optional<PrimExpr>(cond);
     return load;
   }
 
   static Optional<PrimExpr>
-  FlattenToLinearOffset(const Buffer &buf, const Array<PrimExpr> &indices) {
-    // Convert N-D indices (potentially with axis_separators) into a single
-    // row-major linear element offset.
-    Array<PrimExpr> physical = buf.OffsetOf(indices);
-    Buffer flattened_buf = buf.GetFlattenedBuffer();
-    if (physical.size() != flattened_buf->shape.size() || physical.empty()) {
-      return Optional<PrimExpr>();
+  FlattenToLinearOffset(const TensorVar &buf, const Array<PrimExpr> &indices) {
+    Array<PrimExpr> physical = buf.ty()->ElemOffset(indices);
+    if (physical.empty()) {
+      return std::nullopt;
     }
-
+    if (physical.size() == 1U) {
+      return physical[0];
+    }
+    if (physical.size() != buf.shape().size()) {
+      return std::nullopt;
+    }
     PrimExpr linear = physical[0];
     for (size_t i = 1; i < physical.size(); ++i) {
-      linear = linear * flattened_buf->shape[i] + physical[i];
+      linear = linear * buf.shape()[i] + physical[i];
     }
     return linear;
   }
 
   std::optional<CopyIndexInfo>
-  PrepareCopyIndexInfo(const BufferLoadNode *load,
-                       const BufferStoreNode *store) {
-    if (!IsGlobalBuffer(load->buffer)) {
+  PrepareCopyIndexInfo(const TensorLoadObj *load,
+                       const TensorStoreObj *store) {
+    auto load_tv = load->source.as<TensorVar>();
+    auto store_tv = store->dest.as<TensorVar>();
+    if (!load_tv.has_value() || !store_tv.has_value() ||
+        !IsGlobalBuffer(load_tv.value())) {
       return std::nullopt;
     }
 
     Optional<PrimExpr> src_index_opt =
-        FlattenToLinearOffset(load->buffer, load->indices);
+        FlattenToLinearOffset(load_tv.value(), load->indices);
     Optional<PrimExpr> dst_index_opt =
-        FlattenToLinearOffset(store->buffer, store->indices);
-    if (!src_index_opt.defined() || !dst_index_opt.defined()) {
+        FlattenToLinearOffset(store_tv.value(), store->indices);
+    if (!src_index_opt.has_value() || !dst_index_opt.has_value()) {
       return std::nullopt;
     }
 
     PrimExpr src_index = src_index_opt.value();
     PrimExpr dst_index = dst_index_opt.value();
-    if (src_index->dtype.lanes() != dst_index->dtype.lanes()) {
-      // Not a straightforward vectorized copy; skip.
+    if (src_index.ty().lanes() != dst_index.ty().lanes()) {
       return std::nullopt;
     }
 
-    const int index_lanes = src_index->dtype.lanes();
-    const int value_lanes = load->dtype.lanes();
+    const int index_lanes = src_index.ty().lanes();
+    PrimType load_ty = load->ty.as_or_throw<PrimType>();
+    const int value_lanes = load_ty.lanes();
     if (value_lanes > 1 && index_lanes > 1 && value_lanes != index_lanes) {
-      // Mismatched vector lane representations; be conservative.
       return std::nullopt;
     }
 
     const int effective_lanes = std::max(value_lanes, index_lanes);
-    const int per_access_bits = effective_lanes * load->dtype.bits();
-    const int total_bits = static_cast<int>(per_access_bits) *
-                           static_cast<int>(current_vectorized_lanes_);
-    // The async-copy marker is byte-granular. `tl.ptx_cp_async` stores logical
-    // element counts, but we still need to know that the eventual vectorized
-    // transfer can map to a legal byte width without over-copying packed
-    // subbyte data.
+    const int per_access_bits = effective_lanes * load_ty.bits();
+    const int total_bits = per_access_bits * current_vectorized_lanes_;
     if (total_bits % 8 != 0) {
       return std::nullopt;
     }
@@ -384,55 +365,51 @@ private:
     }
 
     CopyIndexInfo info;
-    info.src_index = src_index;
-    info.dst_index = dst_index;
+    info.src_index = std::move(src_index);
+    info.dst_index = std::move(dst_index);
     info.index_lanes = index_lanes;
     info.per_access_num_elems = effective_lanes;
     return info;
   }
 
-  static PrimExpr ExtractVectorBase(const PrimExpr &index) {
-    if (index.dtype().lanes() == 1) {
+  static Optional<PrimExpr> ExtractVectorBase(const PrimExpr &index) {
+    if (index.ty().lanes() == 1) {
       return index;
     }
-    if (const auto *broadcast = index.as<BroadcastNode>()) {
+    if (const auto *broadcast = index.as<prim::BroadcastObj>()) {
       return broadcast->value;
     }
-    if (const auto *ramp = index.as<RampNode>()) {
-      if (!is_one(ramp->stride)) {
-        return PrimExpr();
+    if (const auto *ramp = index.as<prim::RampObj>()) {
+      if (!prim::IsOne(ramp->stride)) {
+        return std::nullopt;
       }
       return ramp->base;
     }
 
-    const auto *add = index.as<AddNode>();
+    const auto *add = index.as<prim::AddObj>();
     if (!add) {
-      return PrimExpr();
+      return std::nullopt;
     }
 
-    // Common pattern after flattening a vectorized N-D buffer access:
-    //   (broadcast(base_offset) + ramp(vec_base, 1, lanes))
-    // or its commuted form:
-    //   (ramp(vec_base, 1, lanes) + broadcast(base_offset))
     const PrimExpr &lhs = add->a;
     const PrimExpr &rhs = add->b;
-    if (const auto *lhs_ramp = lhs.as<RampNode>()) {
-      if (!is_one(lhs_ramp->stride)) {
-        return PrimExpr();
+    if (const auto *lhs_ramp = lhs.as<prim::RampObj>()) {
+      if (!prim::IsOne(lhs_ramp->stride)) {
+        return std::nullopt;
       }
-      if (const auto *rhs_broadcast = rhs.as<BroadcastNode>()) {
-        return tirx::Add(lhs_ramp->base, rhs_broadcast->value);
-      }
-    }
-    if (const auto *rhs_ramp = rhs.as<RampNode>()) {
-      if (!is_one(rhs_ramp->stride)) {
-        return PrimExpr();
-      }
-      if (const auto *lhs_broadcast = lhs.as<BroadcastNode>()) {
-        return tirx::Add(rhs_ramp->base, lhs_broadcast->value);
+      if (const auto *rhs_broadcast = rhs.as<prim::BroadcastObj>()) {
+        return prim::Add(lhs_ramp->base, rhs_broadcast->value);
       }
     }
-    return PrimExpr();
+    if (const auto *rhs_ramp = rhs.as<prim::RampObj>()) {
+      if (!prim::IsOne(rhs_ramp->stride)) {
+        return std::nullopt;
+      }
+      if (const auto *lhs_broadcast = lhs.as<prim::BroadcastObj>()) {
+        return prim::Add(rhs_ramp->base, lhs_broadcast->value);
+      }
+    }
+    return std::nullopt;
   }
 
   static Optional<Array<PrimExpr>>
@@ -440,78 +417,71 @@ private:
     Array<PrimExpr> base_indices;
     base_indices.reserve(indices.size());
     for (const PrimExpr &index : indices) {
-      PrimExpr base = ExtractVectorBase(index);
-      if (!base.defined()) {
-        return Optional<Array<PrimExpr>>();
+      Optional<PrimExpr> base = ExtractVectorBase(index);
+      if (!base.has_value()) {
+        return std::nullopt;
       }
-      base_indices.push_back(base);
+      base_indices.push_back(base.value());
     }
     return base_indices;
   }
 
-  static PrimExpr MakeAccessPtrFromLoad(const BufferLoad &base_load, int extent,
-                                        int rw_mask) {
-    return Call(DataType::Handle(), tvm::tl::access_ptr(),
-                {base_load, IntImm(DataType::Int(32), extent),
-                 IntImm(DataType::Int(32), rw_mask)});
+  static Expr MakeAccessPtrFromLoad(const TensorLoad &base_load, int extent,
+                                    int rw_mask) {
+    TensorVar tv = base_load->source.as_or_throw<TensorVar>();
+    return Call(tv.ty()->DataPtrType(), tvm::tl::access_ptr(),
+                {base_load, IntImm::Int32(extent), IntImm::Int32(rw_mask)});
   }
 
   static Optional<Stmt>
-  MakeCPAsyncStmtFromLoads(const BufferStoreNode *store,
-                           const BufferLoad &dst_base_load,
-                           const BufferLoad &src_base_load, int num_elems,
-                           bool predicated, const PrimExpr &predicate_value) {
-    PrimExpr dst_access_ptr =
+  MakeCPAsyncStmtFromLoads(const TensorVar &store_tv,
+                           const TensorLoad &dst_base_load,
+                           const TensorLoad &src_base_load, int num_elems,
+                           bool predicated,
+                           const Optional<PrimExpr> &predicate_value) {
+    Expr dst_access_ptr =
         MakeAccessPtrFromLoad(dst_base_load, num_elems, /*rw_mask=*/2);
-    PrimExpr src_access_ptr =
+    Expr src_access_ptr =
         MakeAccessPtrFromLoad(src_base_load, num_elems, /*rw_mask=*/1);
 
-    Array<PrimExpr> cp_async_args;
+    Array<Expr> cp_async_args;
     if (predicated) {
-      cp_async_args = {dst_access_ptr, src_access_ptr, PrimExpr(num_elems),
-                       predicate_value};
+      ICHECK(predicate_value.has_value());
+      cp_async_args = {dst_access_ptr, src_access_ptr, IntImm::Int32(num_elems),
+                       predicate_value.value()};
     } else {
-      cp_async_args = {dst_access_ptr, src_access_ptr, PrimExpr(num_elems)};
+      cp_async_args = {dst_access_ptr, src_access_ptr, IntImm::Int32(num_elems)};
     }
     return Evaluate(
-        Call(store->buffer->dtype, tvm::tl::ptx_cp_async(), cp_async_args));
+        Call(store_tv.dtype(), tvm::tl::ptx_cp_async(), std::move(cp_async_args)));
   }
 
   static Stmt MakeCommitGroupStmt() {
-    return Evaluate(Call(DataType::Handle(), builtin::ptx_commit_group(), {}));
+    return Evaluate(Call(PrimType::Void(), tl::ptx_commit_group(), {}));
   }
 
   static Stmt MakeWaitGroupStmt(int n) {
-    return Evaluate(Call(DataType::Handle(), builtin::ptx_wait_group(),
-                         {IntImm(DataType::Int(32), n)}));
-  }
-
-  // ---- Vectorized-offset contiguity helpers ----
-  static bool TryGetConstInt64(const PrimExpr &expr, int64_t *value) {
-    if (const auto *imm = expr.as<IntImmNode>()) {
-      *value = imm->value;
-      return true;
-    }
-    return false;
+    return Evaluate(
+        Call(PrimType::Void(), tl::ptx_wait_group(), {IntImm::Int32(n)}));
   }
 
   bool HasUnitStrideForVectorizedLoop(const PrimExpr &expr,
                                       const ActiveVectorizedLoop &loop) {
-    PrimExpr prev = analyzer_.Simplify(
-        Substitute(expr, {{loop.loop_var, IntImm(loop.loop_var->dtype, 0)}}));
+    PrimExpr prev = analyzer_.Simplify(SubstituteMap(
+        expr, {{loop.loop_var, IntImm(loop.loop_var.ty(), 0)}}));
 
     int64_t stride = 0;
     for (int value = 1; value < loop.extent; ++value) {
-      PrimExpr curr = analyzer_.Simplify(Substitute(
-          expr, {{loop.loop_var, IntImm(loop.loop_var->dtype, value)}}));
+      PrimExpr curr = analyzer_.Simplify(SubstituteMap(
+          expr, {{loop.loop_var, IntImm(loop.loop_var.ty(), value)}}));
       PrimExpr delta = analyzer_.Simplify(curr - prev);
-      int64_t delta_value = 0;
-      if (!TryGetConstInt64(delta, &delta_value)) {
+      auto delta_val = AsConstInt(delta);
+      if (!delta_val.has_value()) {
         return false;
       }
       if (value == 1) {
-        stride = delta_value;
-      } else if (delta_value != stride) {
+        stride = *delta_val;
+      } else if (*delta_val != stride) {
         return false;
       }
       prev = curr;
@@ -531,7 +501,6 @@ private:
     return true;
   }
 
-  // ---- Copy-region synchronization analysis helpers ----
   struct CopyRegionAnalysis {
     bool is_pure_copy_region = true;
     int commit = 0;
@@ -539,7 +508,7 @@ private:
   };
 
   struct VisitedStmtInfo {
-    Stmt visited;
+    Stmt visited{UnsafeInit{}};
     CopyRegionAnalysis analysis;
     bool opens_copy_region{false};
     bool has_uncommitted_transfers{false};
@@ -558,86 +527,65 @@ private:
     if (!stmt.defined()) {
       return out;
     }
-    if (const auto *seq = stmt.as<SeqStmtNode>()) {
+    if (const auto *seq = stmt.as<SeqStmtObj>()) {
       for (const Stmt &s : seq->seq) {
         out = MergeCopyRegionAnalysis(out, AnalyzeCopyRegion(s));
       }
       return out;
     }
-    if (const auto *ite = stmt.as<IfThenElseNode>()) {
-      // Ignore the condition: treat it as pure control flow, and only care
-      // whether the branches are pure copy regions so we can hoist sync out.
+    if (const auto *ite = stmt.as<IfObj>()) {
       out = MergeCopyRegionAnalysis(out, AnalyzeCopyRegion(ite->then_case));
-      if (ite->else_case.defined()) {
+      if (ite->else_case.has_value()) {
         out = MergeCopyRegionAnalysis(
             out, AnalyzeCopyRegion(ite->else_case.value()));
       }
       return out;
     }
-    if (const auto *eval = stmt.as<EvaluateNode>()) {
-      if (is_const_int(eval->value)) {
-        return out;
+    if (const auto *eval = stmt.as<EvaluateObj>()) {
+      if (auto pe = eval->value.as<PrimExpr>()) {
+        if (AsConstInt(pe.value()).has_value()) {
+          return out;
+        }
       }
-      const auto *call = eval->value.as<CallNode>();
+      const auto *call = eval->value.as<CallObj>();
       if (!call) {
         out.is_pure_copy_region = false;
         return out;
       }
-      if (call->op.same_as(builtin::ptx_cp_async()) ||
-          call->op.same_as(tl::ptx_cp_async())) {
+      if (call->op.same_as(tl::ptx_cp_async())) {
         return out;
       }
-      if (call->op.same_as(builtin::ptx_commit_group())) {
+      if (call->op.same_as(tl::ptx_commit_group())) {
         out.commit += 1;
         return out;
       }
-      if (call->op.same_as(builtin::ptx_wait_group())) {
+      if (call->op.same_as(tl::ptx_wait_group())) {
         out.wait += 1;
         return out;
       }
       out.is_pure_copy_region = false;
       return out;
     }
-    if (stmt.as<BindNode>()) {
-      CopyRegionAnalysis out;
+    if (stmt.as<BindObj>()) {
       out.is_pure_copy_region = false;
       return out;
     }
-    if (const auto *attr = stmt.as<AttrStmtNode>()) {
-      return AnalyzeCopyRegion(attr->body);
+    if (const auto *region = stmt.as<RegionStmtObj>()) {
+      return AnalyzeCopyRegion(region->body);
     }
-    if (const auto *loop = stmt.as<ForNode>()) {
+    if (const auto *loop = stmt.as<ForObj>()) {
       return AnalyzeCopyRegion(loop->body);
-    }
-    if (const auto *block = stmt.as<SBlockNode>()) {
-      if (block->init.defined()) {
-        out = MergeCopyRegionAnalysis(out,
-                                      AnalyzeCopyRegion(block->init.value()));
-      }
-      out = MergeCopyRegionAnalysis(out, AnalyzeCopyRegion(block->body));
-      return out;
-    }
-    if (const auto *realize = stmt.as<SBlockRealizeNode>()) {
-      // Treat the predicate as pure control flow (no side effects). We only
-      // care whether the realized body is a pure copy region so we can hoist
-      // the final commit+wait out of sequential loop nests.
-      const SBlockNode *block = realize->block.get();
-      if (block->init.defined()) {
-        out = MergeCopyRegionAnalysis(out,
-                                      AnalyzeCopyRegion(block->init.value()));
-      }
-      out = MergeCopyRegionAnalysis(out, AnalyzeCopyRegion(block->body));
-      return out;
     }
     out.is_pure_copy_region = false;
     return out;
   }
 
-  VisitedStmtInfo VisitAndAnalyzeStmt(const Stmt &stmt) {
+  VisitedStmtInfo VisitAndAnalyzeStmt(const Stmt &stmt,
+                                      InplaceMode inplace_mode) {
     pending_sync_copies_ = false;
     uncommitted_sync_copies_ = false;
 
-    Stmt visited = this->VisitStmt(stmt);
+    Stmt visited = this->Mutate(stmt, inplace_mode).ValueOrUnchanged(stmt);
     VisitedStmtInfo out;
     out.visited = visited;
     out.analysis = AnalyzeCopyRegion(visited);
@@ -646,7 +594,6 @@ private:
     return out;
   }
 
-  // ---- Synchronization emission helpers ----
   void AppendSyncVisibility(Array<Stmt> *seq, bool include_commit) const {
     if (include_commit) {
       seq->push_back(MakeCommitGroupStmt());
@@ -654,13 +601,10 @@ private:
     seq->push_back(MakeWaitGroupStmt(0));
   }
 
-  // Note: AnalyzeCopyRegion replaces both the old `IsPureCopyRegion` and
-  // `SummarizeAsyncIntrinsics` helpers to avoid redundant traversals.
-
   bool async_without_async_commit_wait_{false};
   int current_vectorized_lanes_{1};
   std::vector<ActiveVectorizedLoop> active_vectorized_loops_;
-  arith::Analyzer analyzer_;
+  AnalyzerContext analyzer_;
   bool injected_rocm_async_copy_{false};
   bool pending_sync_copies_{false};
   bool uncommitted_sync_copies_{false};
@@ -668,9 +612,12 @@ private:
 
 ROCmAsyncCopyInjectResult
 InjectROCmAsyncCopy(const Stmt &body, bool async_without_async_commit_wait) {
-  ROCmAsyncCopyInjector injector(async_without_async_commit_wait);
-  Stmt injected = injector(body);
-  return {injector.Finalize(injected), injector.InjectedROCmAsyncCopy()};
+  auto injector =
+      ffi::make_object<ROCmAsyncCopyInjector>(async_without_async_commit_wait);
+  Stmt injected =
+      injector->Mutate(body, InplaceMode::kDisallow).ValueOrUnchanged(body);
+  return {injector->Finalize(std::move(injected)),
+          injector->InjectedROCmAsyncCopy()};
 }
 
 } // namespace tl

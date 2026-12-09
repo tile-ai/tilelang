@@ -55,6 +55,7 @@
   _(hipGetErrorName)                                                           \
   _(hipGetErrorString)                                                         \
   _(hipGetLastError)                                                           \
+  _(hipPeekAtLastError)                                                        \
   _(hipSetDevice)                                                              \
   _(hipGetDevice)                                                              \
   _(hipGetDeviceCount)                                                         \
@@ -100,6 +101,7 @@ struct TILELANG_HIP_STUB_API HIPDriverAPI {
   const char *(*hipGetErrorName_)(hipError_t);
   const char *(*hipGetErrorString_)(hipError_t);
   hipError_t (*hipGetLastError_)(void);
+  hipError_t (*hipPeekAtLastError_)(void);
   hipError_t (*hipSetDevice_)(int);
   hipError_t (*hipGetDevice_)(int *);
   hipError_t (*hipGetDeviceCount_)(int *);
@@ -157,6 +159,7 @@ extern "C" {
 TILELANG_HIP_STUB_API const char *hipGetErrorName(hipError_t error);
 TILELANG_HIP_STUB_API const char *hipGetErrorString(hipError_t error);
 TILELANG_HIP_STUB_API hipError_t hipGetLastError(void);
+TILELANG_HIP_STUB_API hipError_t hipPeekAtLastError(void);
 
 TILELANG_HIP_STUB_API hipError_t hipSetDevice(int deviceId);
 TILELANG_HIP_STUB_API hipError_t hipGetDevice(int *deviceId);

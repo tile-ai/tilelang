@@ -1,6 +1,7 @@
 from __future__ import annotations
 
-from tvm_tirx import IRModule, tirx
+import tvm_ffi
+from tvm_tirx import IRModule, ir, tirx
 from tvm_tirx.target import Target
 
 import tilelang
@@ -96,4 +97,22 @@ def WebGPUPassPipelineBody(mod: IRModule, target: Target) -> IRModule:
     mod = tilelang.transform.MakePackedAPI()(mod)
     mod = tilelang.transform.Simplify()(mod)
     mod = tilelang.transform.LowerDeviceKernelLaunch()(mod)
-    return mod
+
+    # tvm-tirx CodeGenWebGPU only accepts core TIRx RegionStmt ops (launch_thread);
+    # unwrap TileLang's lexical_alloc_scope wrapper before device codegen.
+    lexical_alloc_op = ir.Op.get("tl.lexical_alloc_scope")
+
+    def _on_region(stmt: ir.RegionStmt, mutator):
+        mutated = mutator.default_mutate(stmt)
+        if mutated.op.same_as(lexical_alloc_op):
+            return mutated.body
+        return mutated
+
+    new_functions = {}
+    for gvar, func in mod.functions.items():
+        if isinstance(func, tirx.Function):
+            new_body = tvm_ffi.structural_mutate(func.body, [(ir.RegionStmt, _on_region)])
+            if not new_body.same_as(func.body):
+                func = func.with_body(new_body, loc=func.loc)
+        new_functions[gvar] = func
+    return IRModule(new_functions, attrs=mod.attrs)

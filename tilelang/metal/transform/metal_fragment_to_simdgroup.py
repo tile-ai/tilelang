@@ -11,7 +11,7 @@ from functools import lru_cache
 
 import tvm_ffi
 from tvm_tirx import IRModule, tirx
-from tvm_tirx.ir import Bind, Call, Evaluate, IntImm, Op, RegionStmt, Stmt, StringImm, TensorLoad, Var
+from tvm_tirx.ir import Bind, Call, Evaluate, Op, Stmt, TensorLoad, Var
 from tvm_tirx.tirx import Function, TensorType
 from tvm_tirx.tirx.transform import function_pass
 
@@ -28,23 +28,6 @@ def _extract_buffer_var_from_region(region_call):
     if isinstance(buf_load, TensorLoad):
         return buf_load.source
     return None
-
-
-def _get_num_warps_from_body(body: Stmt) -> int:
-    warp_size = 32
-    num_threads = None
-    launch_thread_op = Op.get("tirx.launch_thread")
-
-    def _visitor(node):
-        nonlocal num_threads
-        if isinstance(node, RegionStmt) and node.op.same_as(launch_thread_op) and len(node.args) >= 2:
-            tag_arg, extent_arg = node.args[0], node.args[1]
-            tag = tag_arg.value if isinstance(tag_arg, StringImm) else str(tag_arg)
-            if "threadIdx.x" in tag and isinstance(extent_arg, IntImm):
-                num_threads = int(extent_arg.value)
-
-    tvm_ffi.structural_walk(body, _visitor, order="post")
-    return num_threads // warp_size if num_threads is not None else 1
 
 
 def _collect_fragment_gemm_accum_vars(body: Stmt) -> set[Var]:
@@ -99,15 +82,9 @@ def _metal_fragment_to_simdgroup(func: Function, mod: IRModule, ctx) -> Function
     if not accum_vars:
         return func
 
-    num_warps = _get_num_warps_from_body(func.body)
     var_map: dict[Var, Var] = {}
     for var in accum_vars:
-        total = 1
-        for s in var.shape:
-            total *= int(s.value) if isinstance(s, IntImm) else s
-        new_total = total // num_warps if num_warps > 1 else total
-        new_dim = IntImm("int32", new_total) if isinstance(new_total, int) else new_total
-        new_ty = TensorType((new_dim,), var.dtype, scope="metal.simdgroup", align=var.ty.data_alignment)
+        new_ty = TensorType(var.shape, var.dtype, scope="metal.simdgroup", align=var.ty.data_alignment)
         var_map[var] = Var(var.name, new_ty, loc=var.loc)
 
     return func.with_body(_rewrite_scope(func.body, var_map), loc=func.loc)

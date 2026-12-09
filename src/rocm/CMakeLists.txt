@@ -5,6 +5,7 @@
 file(GLOB TILE_LANG_ROCM_ALWAYS_SRCS
   src/rocm/codegen/intrin_rule_hip.cc
   src/rocm/op/builtin.cc
+  src/rocm/target.cc
   src/rocm/target_utils.cc
 )
 list(APPEND TILE_LANG_SRCS ${TILE_LANG_ROCM_ALWAYS_SRCS})
@@ -114,6 +115,7 @@ if(TILELANG_USE_HIP_STUBS)
 endif()
 
 file(GLOB TILE_LANG_ROCM_ACTIVE_SRCS
+  src/rocm/runtime_module.cc
   src/rocm/codegen/codegen_hip.cc
   src/rocm/codegen/rt_mod_hip.cc
   src/rocm/op/*.cc

@@ -3,7 +3,7 @@ import pytest
 
 import tilelang.testing
 from tilelang import tvm as tvm
-from tvm.target import Target
+from tvm_tirx.target import Target
 
 from tilelang.backend.target import determine_target
 from tilelang.rocm.target import (
@@ -110,9 +110,25 @@ def test_rdna_gfx1151_target_classification():
     assert target_get_warp_size(target) == 32
 
 
+@pytest.mark.parametrize("bad_mcpu", ["gfxabc", "gfx942-bad", "gfx", "gfx:sramecc+", "sm_90"])
+def test_hip_target_rejects_invalid_mcpu(bad_mcpu):
+    with pytest.raises(ValueError):
+        _hip_target(bad_mcpu)
+
+
+@pytest.mark.parametrize(
+    ("mcpu", "expected_warp_size"),
+    [("gfx90a", 64), ("gfx942:sramecc+:xnack-", 64), ("gfx1151:sramecc+:xnack-", 32), ("gfx1200", 32)],
+)
+def test_hip_target_warp_size_consistency(mcpu, expected_warp_size):
+    target = _hip_target(mcpu)
+    assert int(target.attrs["thread_warp_size"]) == expected_warp_size
+    assert target_get_warp_size(target) == expected_warp_size
+
+
 @pytest.mark.skipif(
-    not tvm.runtime.enabled("rocm"),
-    reason="Requires the ROCm runtime to be built",
+    not tilelang.testing.rocm_backend_compiled(),
+    reason="Requires the ROCm backend to be built",
 )
 def test_rocm_device_existence_probe_does_not_raise():
     # Linux builds enable USE_ROCM with hip_stub even on hosts without ROCm

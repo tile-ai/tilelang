@@ -40,14 +40,13 @@ def repro_gemm(dtype: str):
 def lower_to_metal(dtype: str) -> str:
     prim_func = repro_gemm.get_tir(dtype)
     target = tvm.target.Target("metal", tvm.target.Target("llvm"))
-    with target:
-        artifact = tilelang.lower(
-            prim_func,
-            target=target,
-            target_host="llvm",
-            enable_host_codegen=False,
-            enable_device_compile=False,
-        )
+    artifact = tilelang.lower(
+        prim_func,
+        target=target,
+        target_host="llvm",
+        enable_host_codegen=False,
+        enable_device_compile=False,
+    )
     return artifact.kernel_source or ""
 
 

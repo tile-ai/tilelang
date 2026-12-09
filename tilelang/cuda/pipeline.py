@@ -60,7 +60,7 @@ def _module_has_shared_barrier(mod: IRModule) -> bool:
             and str(node.var.scope()) in ("shared.barrier", "shared.cluster_barrier")
         ):
             found = True
-            raise tvm_ffi.VisitInterrupt()
+            return tvm_ffi.VisitInterrupt(True)
 
     for _, func in mod.functions.items():
         if isinstance(func, Function):

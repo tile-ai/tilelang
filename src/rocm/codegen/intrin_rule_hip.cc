@@ -8,7 +8,6 @@
 #include <tvm/ir/prim/op.h>
 #include <tvm/tirx/op/abi.h>
 #include <tvm/tirx/op/attr.h>
-#include <tvm/tirx/op/gpu.h>
 
 #include <string>
 
@@ -155,37 +154,6 @@ struct HIPPopcount {
   }
 };
 
-struct HIPWarpIntrinsic {
-  Op operator()(const PrimType& t, const Op& orig_op) const {
-    (void)t;
-    if (orig_op.same_as(tirx::gpu_warp_shuffle_op())) {
-      return Op::Get("tirx.hip.__shfl_sync");
-    } else if (orig_op.same_as(tirx::gpu_warp_shuffle_up_op())) {
-      return Op::Get("tirx.hip.__shfl_up_sync");
-    } else {
-      ICHECK(orig_op.same_as(tirx::gpu_warp_shuffle_down_op()));
-      return Op::Get("tirx.hip.__shfl_down_sync");
-    }
-  }
-};
-
-static PrimExpr DispatchHIPWarpActiveMask(const PrimExpr& e, const Target& target) {
-  (void)target;
-  const CallObj* call = e.as<CallObj>();
-  ICHECK(call != nullptr);
-  return Call(e.ty(), Op::Get("tirx.hip.__activemask"), {}).as_or_throw<PrimExpr>();
-}
-
-template <typename T>
-static PrimExpr DispatchHIPShuffle(const PrimExpr& e, const Target& target) {
-  (void)target;
-  const CallObj* call = e.as<CallObj>();
-  ICHECK(call != nullptr);
-  ICHECK_EQ(call->args.size(), 5U);  // mask, value, warp_id, width, warp_size
-  Array<Expr> hip_args{call->args[0], call->args[1], call->args[2], call->args[3]};
-  return Call(e.ty(), T()(e.ty(), call->op.as_or_throw<Op>()), hip_args).as_or_throw<PrimExpr>();
-}
-
 TVM_FFI_STATIC_INIT_BLOCK() {
   OpDef("prim.clz")
       .set_attr<FLowerIntrinsic>("hip.FLowerIntrinsic",
@@ -219,39 +187,6 @@ TVM_FFI_STATIC_INIT_BLOCK() {
   OpDef("prim.popcount")
       .set_attr<FLowerIntrinsic>("hip.FLowerIntrinsic", DispatchPureExtern<HIPPopcount>,
                                  /*override=*/true);
-
-  OpDef("tirx.gpu_warp_shuffle")
-      .set_attr<FLowerIntrinsic>("hip.FLowerIntrinsic", DispatchHIPShuffle<HIPWarpIntrinsic>,
-                                 /*override=*/true);
-  OpDef("tirx.gpu_warp_shuffle_up")
-      .set_attr<FLowerIntrinsic>("hip.FLowerIntrinsic", DispatchHIPShuffle<HIPWarpIntrinsic>,
-                                 /*override=*/true);
-  OpDef("tirx.gpu_warp_shuffle_down")
-      .set_attr<FLowerIntrinsic>("hip.FLowerIntrinsic", DispatchHIPShuffle<HIPWarpIntrinsic>,
-                                 /*override=*/true);
-  OpDef("tirx.gpu_warp_activemask")
-      .set_attr<FLowerIntrinsic>("hip.FLowerIntrinsic", DispatchHIPWarpActiveMask,
-                                 /*override=*/true);
-
-  OpDef("tirx.hip.__shfl_sync")
-      .set_attr(tirx::op_attr::kGlobalSymbol, ffi::String("__shfl_sync"), /*override=*/true)
-      .set_attr(tvm::op_attr::kCallEffectKind, CallEffectKind::kOpaque, /*override=*/true)
-      .set_attr<bool>("hip.need_warp_shuffle", true, /*override=*/true);
-
-  OpDef("tirx.hip.__shfl_up_sync")
-      .set_attr(tirx::op_attr::kGlobalSymbol, ffi::String("__shfl_up_sync"), /*override=*/true)
-      .set_attr(tvm::op_attr::kCallEffectKind, CallEffectKind::kOpaque, /*override=*/true)
-      .set_attr<bool>("hip.need_warp_shuffle", true, /*override=*/true);
-
-  OpDef("tirx.hip.__shfl_down_sync")
-      .set_attr(tirx::op_attr::kGlobalSymbol, ffi::String("__shfl_down_sync"), /*override=*/true)
-      .set_attr(tvm::op_attr::kCallEffectKind, CallEffectKind::kOpaque, /*override=*/true)
-      .set_attr<bool>("hip.need_warp_shuffle", true, /*override=*/true);
-
-  OpDef("tirx.hip.__activemask")
-      .set_attr(tirx::op_attr::kGlobalSymbol, ffi::String("__activemask"), /*override=*/true)
-      .set_attr(tvm::op_attr::kCallEffectKind, CallEffectKind::kPure, /*override=*/true)
-      .set_attr<bool>("hip.need_warp_shuffle", true, /*override=*/true);
 }
 
 }  // namespace intrin

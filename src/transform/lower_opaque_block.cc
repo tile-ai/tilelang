@@ -70,7 +70,8 @@ bool IsPragmaKey(const std::string& key) {
 
 bool IsPreservedCodeBlockAttr(const std::string& key) {
   return IsPragmaKey(key) || tl::attr::IsCodeBlockKey(key) || key == "metal_context" ||
-         key == "tl.simtvf_scope" || key == "tl.simdvf_scope";
+         key == "tl.simtvf_scope" || key == "tl.simdvf_scope" ||
+         key == "threadblock_swizzle_pattern";
 }
 
 Array<IntImm> ExtractClusterDims(const Any& raw) {

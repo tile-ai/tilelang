@@ -4,8 +4,10 @@
  */
 
 #include "op/gemm.h"
+#include "layout/layout.h"
 #include "op/utils.h"
 #include "support/check.h"
+#include "support/tirx_compat.h"
 #include <tvm/runtime/logging.h>
 
 #include "rocm/target_utils.h"
@@ -26,18 +28,23 @@ namespace {
 constexpr const char *kROCmMFMA = "rocm.mfma";
 constexpr const char *kROCmWMMA = "rocm.wmma";
 
-bool IsFullSharedTile(const BufferRegion &region, int rows, int cols) {
-  const Buffer &buffer = region->buffer;
-  if (!IsSharedBuffer(buffer) || buffer->shape.size() != 2 ||
-      !buffer->strides.empty() || buffer->data_alignment < 16 ||
-      buffer->data_alignment % 16 != 0) {
+bool IsFullSharedTile(const TensorRegion &region, int rows, int cols) {
+  auto buffer_opt = region->source.as<TensorVar>();
+  if (!buffer_opt.has_value()) {
     return false;
   }
-  return is_const_int(buffer->shape[0], rows) &&
-         is_const_int(buffer->shape[1], cols) && is_zero(buffer->elem_offset) &&
-         is_zero(region->region[0]->min) && is_zero(region->region[1]->min) &&
-         is_const_int(region->region[0]->extent, rows) &&
-         is_const_int(region->region[1]->extent, cols);
+  const TensorVar &buffer = buffer_opt.value();
+  const Array<PrimExpr> &shape = buffer.shape();
+  if (!IsSharedBuffer(buffer) || shape.size() != 2 ||
+      buffer.ty()->layout.has_value() || buffer.ty()->data_alignment < 16 ||
+      buffer.ty()->data_alignment % 16 != 0) {
+    return false;
+  }
+  return IsConstInt(shape[0], rows) && IsConstInt(shape[1], cols) &&
+         prim::IsZero(region->region[0]->begin) &&
+         prim::IsZero(region->region[1]->begin) &&
+         IsConstInt(region->region[0]->extent, rows) &&
+         IsConstInt(region->region[1]->extent, cols);
 }
 
 std::pair<int, int>
@@ -163,16 +170,16 @@ struct Gemm {
 
   static bool ReuseExistingSharedLayout(ffi::String gemm_inst,
                                         const tvm::tl::Gemm &op,
-                                        const Buffer &buffer,
+                                        const tirx::TensorVar &buffer,
                                         const Layout &layout,
                                         const Target &target) {
     if (gemm_inst != kROCmWMMA || !TargetIsGfx1200(target) || op->transA_ ||
         op->transB_ || op->kPack_ != 1 ||
         (!buffer.same_as(op->a_) && !buffer.same_as(op->b_)) ||
-        op->a_->dtype != op->b_->dtype ||
-        (op->a_->dtype != DataType::BFloat(16) &&
-         op->a_->dtype != DataType::Float(16)) ||
-        op->c_->dtype != DataType::Float(32) || op->m_ % 16 != 0 ||
+        op->a_.dtype() != op->b_.dtype() ||
+        (op->a_.dtype() != PrimType::BFloat(16) &&
+         op->a_.dtype() != PrimType::Float(16)) ||
+        op->c_.dtype() != PrimType::Float(32) || op->m_ % 16 != 0 ||
         op->n_ % 16 != 0 || op->k_ % 16 != 0 ||
         !IsFullSharedTile(op->aRegion_, op->m_, op->k_) ||
         !IsFullSharedTile(op->bRegion_, op->k_, op->n_) ||
@@ -186,7 +193,7 @@ struct Gemm {
     // complete physical mapping, not just matching logical tile dimensions.
     // Transposes, mixed shared/register operands and leading stage axes keep
     // their existing inferred-layout requirements.
-    return layout->IsEqual(MakeLinearLayout(buffer->shape).operator->());
+    return layout->IsEqual(MakeLinearLayout(buffer.shape()).get());
   }
 };
 

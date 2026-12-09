@@ -27,6 +27,7 @@
 #include <unordered_set>
 #include <utility>
 
+#include "op/builtin.h"
 #include "support/check.h"
 #include "support/tirx_compat.h"
 
@@ -118,6 +119,9 @@ struct KernelInfo {
 
   // Cluster dimensions for SM90+ cluster launch.
   Optional<Array<IntImm>> cluster_dims{std::nullopt};
+
+  // Whether the kernel uses grid-wide cooperative synchronization.
+  bool use_cooperative_launch{false};
 };
 
 /*!
@@ -141,6 +145,10 @@ class DeviceInfoCollector : public StmtExprVisitor {
                                    << " is missing target attribute";
     auto collector = ffi::make_object<DeviceInfoCollector>(opt_target.value().WithoutHost());
     collector->info_.params = func->params;
+
+    if (func->HasNonzeroAttr("use_cooperative_groups")) {
+      collector->use_cooperative_launch_ = true;
+    }
 
     if (auto requested = func->GetAttr(tvm::tirx::attr::kKernelLaunchParams)) {
       for (const String& tag : requested.value()) {
@@ -187,6 +195,7 @@ class DeviceInfoCollector : public StmtExprVisitor {
     }
     collector->info_.dyn_shmem_size = collector->dyn_shmem_size;
     collector->info_.thread_extent = collector->thread_extent;
+    collector->info_.use_cooperative_launch = collector->use_cooperative_launch_;
 
     // Prepend cluster dim tags and static values so the runtime can read them
     // from packed-function args at launch time.
@@ -233,6 +242,15 @@ class DeviceInfoCollector : public StmtExprVisitor {
         << "Compute kernel requires launch parameter \"" << launch_param
         << "\", but Function does not contain a tirx.launch_thread region defining this extent";
     return extent.value();
+  }
+
+  Optional<VisitInterrupt> Visit_(const EvaluateObj* op) final {
+    if (const auto* call = op->value.as<CallObj>()) {
+      if (call->op.same_as(tl::sync_grid())) {
+        use_cooperative_launch_ = true;
+      }
+    }
+    return StmtExprVisitor::Visit_(op);
   }
 
   Optional<VisitInterrupt> Visit_(const BindObj* op) final {
@@ -365,6 +383,9 @@ class DeviceKernelMutator : public StmtExprMutator {
                       tvm::CallingConv::kDeviceKernelLaunch);
       func = WithAttr(std::move(func), tvm::tirx::attr::kKernelLaunchParams, info.launch_params);
       func = WithAttr(std::move(func), tvm::attr::kGlobalSymbol, info.global_symbol);
+      if (info.use_cooperative_launch) {
+        func = WithAttr(std::move(func), "use_cooperative_groups", true);
+      }
     }
 
     // Preserve any global_symbol chosen earlier during device splitting.

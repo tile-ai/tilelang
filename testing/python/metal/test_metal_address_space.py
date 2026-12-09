@@ -45,14 +45,13 @@ def shared_alias_gemm():
 
 def lower_to_metal(enable_device_compile: bool) -> str:
     target = tvm.target.Target("metal", tvm.target.Target("llvm"))
-    with target:
-        artifact = tilelang.lower(
-            shared_alias_gemm(),
-            target=target,
-            target_host="llvm",
-            enable_host_codegen=False,
-            enable_device_compile=enable_device_compile,
-        )
+    artifact = tilelang.lower(
+        shared_alias_gemm(),
+        target=target,
+        target_host="llvm",
+        enable_host_codegen=False,
+        enable_device_compile=enable_device_compile,
+    )
     source = artifact.kernel_source
     assert source, f"empty Metal kernel source (enable_device_compile={enable_device_compile})"
     return source

@@ -23,7 +23,7 @@ def region_gemm(
 
 
 def test_region_offsets_lower_for_transposed_rhs():
-    with tvm.transform.PassContext(), tvm.target.Target("metal"):
+    with tvm.transform.PassContext():
         tilelang.lower(region_gemm, target="metal")
 
 

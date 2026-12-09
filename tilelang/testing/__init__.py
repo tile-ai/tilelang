@@ -118,6 +118,13 @@ def requires_package(*packages: str):
     return pytest.mark.skipif(bool(missing), reason=f"Requires package(s): {', '.join(missing)}")
 
 
+def rocm_backend_compiled() -> bool:
+    """Whether this build includes the ROCm/HIP backend (USE_ROCM)."""
+    import tvm_ffi
+
+    return tvm_ffi.get_global_func("target.build.tilelang_hip_without_compile", allow_missing=True) is not None
+
+
 requires_cuda = Feature(
     "cuda",
     "CUDA",
@@ -127,7 +134,7 @@ requires_cuda = Feature(
 requires_rocm = Feature(
     "rocm",
     "ROCm",
-    compile_time_check=lambda: _tvm_testing_env._runtime_enabled("rocm"),
+    compile_time_check=rocm_backend_compiled,
     run_time_check=_tvm_testing_env.has_rocm,
 )
 requires_metal = Feature(
@@ -152,6 +159,7 @@ __all__ = [
     "requires_cuda_or_cdna",
     "requires_gfx950",
     "main",
+    "rocm_backend_compiled",
     "ascend_backend_compiled",
     "requires_ascend",
     "requires_cutedsl",

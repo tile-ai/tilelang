@@ -1,6 +1,7 @@
 """CuTeDSL FP8 elementwise codegen: arithmetic widens to f16x2 through helpers."""
 
 import pytest
+import tvm_ffi
 
 import tilelang.language as T
 import tilelang.testing
@@ -32,15 +33,14 @@ def _op_kernel(dtype, op, lanes=4):
 
 
 def _source(dtype, op, lanes=4):
-    if tvm.ffi.get_global_func(BUILD, allow_missing=True) is None:
+    if tvm_ffi.get_global_func(BUILD, allow_missing=True) is None:
         pytest.skip(f"{BUILD} is not enabled in this build")
     from tilelang.cuda.target import normalize_cutedsl_target
 
     target = normalize_cutedsl_target({"kind": "cutedsl", "arch": "sm_80"})
     cuda_target = tvm.target.Target({"kind": "cuda", "arch": "sm_80"})
-    with cuda_target:
-        artifact = lower(_op_kernel(dtype, op, lanes), target=cuda_target)
-    return tvm.ffi.get_global_func(BUILD)(artifact.device_mod, target).inspect_source()
+    artifact = lower(_op_kernel(dtype, op, lanes), target=cuda_target)
+    return tvm_ffi.get_global_func(BUILD)(artifact.device_mod, target).inspect_source()
 
 
 @pytest.mark.cutedsl

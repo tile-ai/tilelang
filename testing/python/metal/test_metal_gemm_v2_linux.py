@@ -6,6 +6,8 @@ without requiring a Metal runtime or macOS.
 """
 
 import pytest
+import tvm_ffi
+from tvm_tirx.tirx.layout import Axis, Iter
 
 import tilelang
 from tilelang import tvm as tvm
@@ -132,7 +134,7 @@ def assert_metal_gemm_v2_codegen(
     accum_dtype=T.float32,
 ):
     func = matmul_gemm_v2(M, N, K, block_M, block_N, block_K, dtype=dtype, accum_dtype=accum_dtype)
-    with tvm.transform.PassContext(), tvm.target.Target("metal"):
+    with tvm.transform.PassContext():
         artifact = tilelang.lower(func, target="metal")
 
     src_code = artifact.kernel_source
@@ -155,7 +157,7 @@ def assert_metal_gemm_v2_cooperative_tensor_codegen(
     accum_dtype=T.float32,
 ):
     func = matmul_gemm_v2_shared_c(M, N, K, block_M, block_N, block_K, dtype=dtype, accum_dtype=accum_dtype)
-    with tvm.transform.PassContext(), METAL4_TARGET:
+    with tvm.transform.PassContext():
         artifact = tilelang.lower(func, target=METAL4_TARGET)
 
     src_code = artifact.kernel_source
@@ -189,7 +191,7 @@ def assert_metal_gemm_v2_global_cooperative_tensor_codegen(
         swizzle_panel=swizzle_panel,
         swizzle_order=swizzle_order,
     )
-    with tvm.transform.PassContext(), METAL4_TARGET:
+    with tvm.transform.PassContext():
         artifact = tilelang.lower(func, target=METAL4_TARGET)
 
     src_code = artifact.kernel_source
@@ -238,7 +240,7 @@ def test_metal_gemm_v2_cooperative_tensor_codegen():
 
 def test_metal_gemm_v2_without_metal4_uses_simdgroup():
     func = matmul_gemm_v2_shared_c(128, 128, 128, 32, 64, 32, dtype=T.float16)
-    with tvm.transform.PassContext(), METAL_TARGET:
+    with tvm.transform.PassContext():
         artifact = tilelang.lower(func, target=METAL_TARGET)
 
     src_code = artifact.kernel_source
@@ -274,22 +276,26 @@ def test_metal_gemm_v2_small_blocks():
 
 
 def test_metal_gemm_validates_explicit_buffer_strides():
-    padded_buffer = tvm.tirx.decl_buffer(
-        (16, 16),
-        T.float16,
-        strides=(32, 1),
-        scope="shared",
+    padded_layout = tvm.tirx.TileLayout.from_iters(
+        [Iter(tvm.ir.IntImm("int32", 16), tvm.ir.IntImm("int32", 32), Axis.m), Iter(tvm.ir.IntImm("int32", 16), tvm.ir.IntImm("int32", 1), Axis.m)],
+        [],
+    )
+    padded_buffer = tvm.ir.Var(
+        "padded",
+        tvm.tirx.TensorType((16, 16), T.float16, scope="shared", layout=padded_layout),
     )
 
     *_, stride = MPSIntrinEmitter._parse_buffer_nd(padded_buffer)
 
-    assert tvm.ir.structural_equal(stride, tvm.tirx.IntImm("int32", 32))
+    assert tvm_ffi.structural_equal(stride, tvm.ir.IntImm("int32", 32))
 
-    noncontiguous_buffer = tvm.tirx.decl_buffer(
-        (16, 16),
-        T.float16,
-        strides=(32, 2),
-        scope="shared",
+    noncontiguous_layout = tvm.tirx.TileLayout.from_iters(
+        [Iter(tvm.ir.IntImm("int32", 16), tvm.ir.IntImm("int32", 32), Axis.m), Iter(tvm.ir.IntImm("int32", 16), tvm.ir.IntImm("int32", 2), Axis.m)],
+        [],
+    )
+    noncontiguous_buffer = tvm.ir.Var(
+        "noncontiguous",
+        tvm.tirx.TensorType((16, 16), T.float16, scope="shared", layout=noncontiguous_layout),
     )
 
     with pytest.raises(ValueError, match="contiguous innermost dimension"):

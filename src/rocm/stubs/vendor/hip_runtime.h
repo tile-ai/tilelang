@@ -72,6 +72,7 @@ typedef int hipDeviceAttribute_t;
 const char *hipGetErrorName(hipError_t error);
 const char *hipGetErrorString(hipError_t error);
 hipError_t hipGetLastError(void);
+hipError_t hipPeekAtLastError(void);
 
 hipError_t hipSetDevice(int deviceId);
 hipError_t hipGetDevice(int *deviceId);
@@ -118,6 +119,22 @@ hipError_t hipModuleLaunchKernel(hipFunction_t f, unsigned int gridDimX,
                                  unsigned int sharedMemBytes,
                                  hipStream_t stream, void **kernelParams,
                                  void **extra);
+
+hipError_t hipModuleLaunchCooperativeKernel(
+    hipFunction_t f, unsigned int gridDimX, unsigned int gridDimY,
+    unsigned int gridDimZ, unsigned int blockDimX, unsigned int blockDimY,
+    unsigned int blockDimZ, unsigned int sharedMemBytes, hipStream_t stream,
+    void **kernelParams);
+
+#ifndef HIP_LAUNCH_PARAM_BUFFER_POINTER
+#define HIP_LAUNCH_PARAM_BUFFER_POINTER ((void *)0x01)
+#endif
+#ifndef HIP_LAUNCH_PARAM_BUFFER_SIZE
+#define HIP_LAUNCH_PARAM_BUFFER_SIZE ((void *)0x02)
+#endif
+#ifndef HIP_LAUNCH_PARAM_END
+#define HIP_LAUNCH_PARAM_END ((void *)0x03)
+#endif
 
 #ifdef __cplusplus
 } // extern "C"
