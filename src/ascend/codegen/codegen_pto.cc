@@ -5351,7 +5351,8 @@ CodeGenTileLangPTO::PtoValueKind CodeGenTileLangPTO::ClassifyVmiCallResult_(
     return PtoValueKind::kVmiMask;
   }
   if (name == "tl.vmi.vintlv" || name == "tl.vmi.vdintlv" ||
-      name == "tl.vmi.vunzip" || name == "tl.vmi.vmull") {
+      name == "tl.vmi.vunzip" || name == "tl.vmi.vmull" ||
+      op->op.same_as(tl::vmi_vfloordivmod())) {
     return PtoValueKind::kVmiPair;
   }
   if (name == "tl.vmi.vload") {
@@ -5374,6 +5375,10 @@ CodeGenTileLangPTO::PtoValueKind CodeGenTileLangPTO::ClassifyVmiCallResult_(
   }
   if (name == "tl.vmi.vstore" || name == "tl.vmi.vscatter") {
     return PtoValueKind::kVoid;
+  }
+  if (op->op.same_as(tl::vmi_vfloordiv()) ||
+      op->op.same_as(tl::vmi_vfloormod())) {
+    return PtoValueKind::kVmiData;
   }
   static const std::unordered_set<std::string> kDataOps = {
       "tl.vmi.vci",     "tl.vmi.vbrc",
@@ -5494,6 +5499,23 @@ void CodeGenTileLangPTO::PrintPtoVmiCall_(const CallNode *op,
   std::string op_name = opt_call_op.value()->name;
   ICHECK(StartsWith(op_name, "tl.vmi."))
       << "Expected a tl.vmi.* call, got " << op_name;
+
+  const bool divmod = op->op.same_as(tl::vmi_vfloordivmod());
+  const bool remainder = op->op.same_as(tl::vmi_vfloormod());
+  if (divmod || remainder || op->op.same_as(tl::vmi_vfloordiv())) {
+    ICHECK_EQ(op->args.size(), 3U) << op_name << " expects (lhs, rhs, mask)";
+    const DataType dtype = op->dtype.element_of();
+    os << (divmod ? "tl.vmi_integer_divmod(" : "tl.vmi_integer_floor(")
+       << PrintExpr_(op->args[0]) << ", " << PrintExpr_(op->args[1]) << ", "
+       << PrintExpr_(op->args[2]) << ", lanes=" << op->dtype.lanes()
+       << ", bits=" << dtype.bits()
+       << ", signed=" << (dtype.is_int() ? "True" : "False");
+    if (!divmod) {
+      os << ", remainder=" << (remainder ? "True" : "False");
+    }
+    os << ")";
+    return;
+  }
 
   // vload/vstore accept no dist_mode annotation, and their access shape is
   // described only by stride, block_stride and group.  The descriptor pass also
@@ -5832,23 +5854,43 @@ void CodeGenTileLangPTO::VisitExpr_(const CallNode *op,
     return;
   }
 
+  if (op->op.same_as(builtin::bitwise_not()) && op->dtype.is_scalar() &&
+      !op->dtype.is_bool()) {
+    ICHECK_EQ(op->args.size(), 1U);
+    ICHECK(op->dtype.is_int() || op->dtype.is_uint())
+        << "PTO bitwise-not requires integer data, got " << op->dtype;
+    CheckPtoScalarOperand_(op->args[0], "PTO bitwise-not operand");
+    if (op->dtype == DataType::UInt(64)) {
+      // PTODSL materializes i64 constants through a signed 64-bit API.
+      os << "(";
+      PrintExpr_(op->args[0], os);
+      os << " ^ pto.const(-1, dtype=pto.ui64))";
+      return;
+    }
+    // PTODSL scalar values support XOR with a typed all-ones value.
+    PrimExpr all_ones =
+        op->dtype.is_uint() ? max_value(op->dtype) : make_const(op->dtype, -1);
+    PrintBinaryExpr_("^", op->dtype, op->args[0], all_ones, os);
+    return;
+  }
+
   const bool is_shift_left = op->op.same_as(builtin::shift_left());
   const bool is_shift_right = op->op.same_as(builtin::shift_right());
   if (is_shift_left || is_shift_right) {
     const char *shift_name = is_shift_left ? "shift_left" : "shift_right";
     int64_t shift = 0;
-    ICHECK(TryGetConstInt(op->args[1], &shift) && shift >= 0)
-        << "PTO codegen only supports constant non-negative " << shift_name;
     DataType dtype = op->args[0].dtype();
     ICHECK(dtype.is_scalar() && (dtype.is_int() || dtype.is_uint()))
         << "PTO " << shift_name << " expects a scalar integer operand, got "
         << dtype;
-    ICHECK_LT(shift, dtype.bits())
-        << "PTO " << shift_name << " amount " << shift
-        << " must be smaller than operand bit width " << dtype.bits();
+    if (TryGetConstInt(op->args[1], &shift)) {
+      ICHECK(shift >= 0 && shift < dtype.bits())
+          << "PTO " << shift_name << " amount " << shift << " must be in [0, "
+          << dtype.bits() << ")";
+    }
 
     PrintBinaryExpr_(is_shift_left ? "<<" : ">>", op->dtype, op->args[0],
-                     IntImm(op->args[1].dtype(), shift), os);
+                     op->args[1], os);
     return;
   }
 
@@ -6176,6 +6218,10 @@ void CodeGenTileLangPTO::VisitExpr_(const CallNode *op,
       ICHECK_EQ(source_dtype.bits(), target_dtype.bits())
           << "PTO scalar reinterpret requires equal bit widths, got source "
           << source_dtype << " and target " << target_dtype;
+      if (op->args[0].as<IntImmNode>() || op->args[0].as<FloatImmNode>()) {
+        value =
+            "pto.const(" + value + ", dtype=" + ScalarType(source_dtype) + ")";
+      }
       os << "pto.bitcast(" << value << ", " << ScalarType(target_dtype) << ")";
     }
     return;
