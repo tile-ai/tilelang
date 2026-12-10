@@ -198,7 +198,7 @@ def test_scalar_select_uses_base_ternary_path():
     source = _build_scalar_select_source()
 
     assignments = [line for line in source.splitlines() if "?" in line and "=" in line]
-    assert assignments == ["  output[0] = ((mask[0] > 0.000000e+00f) ? input[0] : 0.000000e+00f);"]
+    assert assignments == ["  output[0] = ((mask[0] > 0x0p+0f/*0.000000e+00*/) ? input[0] : 0x0p+0f/*0.000000e+00*/);"]
 
 
 def test_eight_lane_select_keeps_masked_loads_in_ternary_branches():
@@ -297,7 +297,7 @@ def test_vector_packed_call_keeps_argument_load_in_select_branch():
 
     assignments = [line for line in source.splitlines() if "?" in line and "=" in line]
     assert len(assignments) == 2
-    assert all("+ 1.000000e+00f" in line for line in assignments)
+    assert all("+ 0x1p+0f/*1.000000e+00*/" in line for line in assignments)
     for lane, assignment in enumerate(assignments):
         assert f"? (input[{lane}]" in assignment
     assert "tl::add2" not in source
