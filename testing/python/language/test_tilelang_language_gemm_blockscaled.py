@@ -670,21 +670,23 @@ def _make_mxfp8_inputs(M, N, K, sf_granularity_k):
 @tilelang.testing.requires_cuda_compute_version(10)
 @tilelang.testing.requires_cuda_compute_version_lt(11)
 @pytest.mark.parametrize(
-    "gemm_api, defer_arrival, block_M",
+    "gemm_api, defer_arrival, block_M, block_N",
     [
-        ("gemm_blockscaled", False, 128),
-        ("gemm_blockscaled", False, 256),
-        ("tcgen05_gemm_blockscaled", False, 128),
-        ("tcgen05_gemm_blockscaled", True, 128),
+        ("gemm_blockscaled", False, 128, 128),
+        ("gemm_blockscaled", False, 256, 128),
+        # Two N=192 atoms require SFB offsets of 0 and 6 TMEM columns.
+        ("gemm_blockscaled", False, 128, 384),
+        ("tcgen05_gemm_blockscaled", False, 128, 128),
+        ("tcgen05_gemm_blockscaled", True, 128, 128),
     ],
 )
-def test_sm100_1cta_blockscaled_gemm_lowers_to_tcgen05(gemm_api, defer_arrival, block_M):
+def test_sm100_1cta_blockscaled_gemm_lowers_to_tcgen05(gemm_api, defer_arrival, block_M, block_N):
     import torch
 
     torch.manual_seed(0)
-    M, N, K = 256, 256, 512
+    M, N, K = 256, max(256, block_N), 512
     sf_granularity_k = 128
-    kernel = _make_mxfp8_1cta_kernel(gemm_api, block_M, 128, 128, 2, sf_granularity_k, defer_arrival)
+    kernel = _make_mxfp8_1cta_kernel(gemm_api, block_M, block_N, 128, 2, sf_granularity_k, defer_arrival)
 
     a, b, sfa_u8, sfb_u8 = _make_mxfp8_inputs(M, N, K, sf_granularity_k)
     sfa, sfb = _pack_sf_words(sfa_u8), _pack_sf_words(sfb_u8)
