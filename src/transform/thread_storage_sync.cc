@@ -1649,7 +1649,7 @@ struct TileLangThreadSyncPlanner : public ConstrVisitor {
       }
     }
 
-    if (loop != nullptr) {
+    if (loop != nullptr && !HasAtMostOneIteration(loop)) {
       bool has_read_in_scope = false;
       for (const StmtEntry &s : seq) {
         for (const AccessEntry &acc : s.access) {
@@ -1817,8 +1817,24 @@ struct TileLangThreadSyncPlanner : public ConstrVisitor {
     return false;
   }
 
+  bool HasAtMostOneIteration(const ForObj *loop) const {
+    if (loop == nullptr) {
+      return false;
+    }
+    PrimExpr full_extent = Range::GetExtentFromBeginEnd(loop->begin, loop->end);
+    PrimExpr step = loop->step;
+    AnalyzerContext analyzer;
+    GetConstrSet().Populate(analyzer);
+    return analyzer.CanProve(prim::Or(
+        full_extent <= MakeZero(full_extent.ty()),
+        prim::And(step > MakeZero(step.ty()), full_extent <= step)));
+  }
+
   bool FindConflict(const AccessEntry &prev, const AccessEntry &curr,
                     const ForObj *loop) {
+    if (HasAtMostOneIteration(loop)) {
+      return false;
+    }
     if (prev.type == kWrite && curr.type == kWrite && prev.is_async_copy &&
         curr.is_async_copy) {
       return false;

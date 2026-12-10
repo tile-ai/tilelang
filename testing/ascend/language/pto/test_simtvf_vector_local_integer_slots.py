@@ -2,7 +2,7 @@
 
 import pytest
 import torch
-import torch_npu  # noqa: F401
+torch_npu = pytest.importorskip("torch_npu")  # noqa: F401
 
 import tilelang
 import tilelang.testing

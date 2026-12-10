@@ -1,27 +1,46 @@
 #include "codegen_ascend.h"
+#include "ascend/codegen/sfu_precision.h"
 #include "ascend/op/nd2nz.h"
 
 #include <algorithm>
 #include <cmath>
+#include <cstdint>
+#include <functional>
+#include <limits>
+#include <optional>
 #include <sstream>
 #include <string>
 #include <unordered_map>
 #include <unordered_set>
 #include <vector>
 
-#include <tvm/arith/analyzer.h>
+#include <tvm/ffi/cast.h>
+#include <tvm/ffi/extra/structural_visit.h>
+#include <tvm/ir/analysis.h>
+#include <tvm/ir/op.h>
+#include <tvm/ir/prim/op.h>
+#include <tvm/ir/prim/pattern_match.h>
 #include <tvm/ir/transform.h>
+#include <tvm/ir/unique_name_supply.h>
 #include <tvm/runtime/logging.h>
-#include <tvm/s_tir/stmt.h>
+#include <tvm/runtime/memory_scope.h>
 #include <tvm/tirx/analysis.h>
-#include <tvm/tirx/builtin.h>
+#include <tvm/tirx/op/abi.h>
+#include <tvm/tirx/op/attr.h>
+#include <tvm/tirx/op/gpu.h>
+#include <tvm/tirx/op/memory.h>
+#include <tvm/tirx/op/region.h>
 #include <tvm/tirx/stmt_functor.h>
-
-#include "arith/pattern_match.h"
 
 #include "ascend/op/builtin.h"
 #include "ascend/op/utils.h"
-#include "backend/common/target_utils.h"
+#include "ascend/target_utils.h"
+#include "op/builtin.h"
+#include "op/operator.h"
+#include "op/utils.h"
+#include "support/analyzer_context.h"
+#include "support/tirx_compat.h"
+#include "transform/common/assume.h"
 #include "transform/common/attr.h"
 
 namespace tvm {
@@ -33,7 +52,23 @@ namespace {
 constexpr const char *kModeMerging = "MODE_MERGING";
 constexpr const char *kSimdOpPrefix = "tl.simd.";
 
-bool IsSimdOp(const CallNode *op, std::string *op_name = nullptr) {
+bool IsPrimHandle(const PrimType &dtype) {
+  return dtype.MatchesCode(DLDataTypeCode::kDLOpaqueHandle) && !dtype.IsVoid();
+}
+
+bool IsFloat8Type(const PrimType &dtype) {
+  return dtype.MatchesCode(
+      DLDataTypeCode::kDLFloat8_e3m4, DLDataTypeCode::kDLFloat8_e4m3,
+      DLDataTypeCode::kDLFloat8_e4m3b11fnuz, DLDataTypeCode::kDLFloat8_e4m3fn,
+      DLDataTypeCode::kDLFloat8_e4m3fnuz, DLDataTypeCode::kDLFloat8_e5m2,
+      DLDataTypeCode::kDLFloat8_e5m2fnuz, DLDataTypeCode::kDLFloat8_e8m0fnu);
+}
+
+bool IsFloat4Type(const PrimType &dtype) {
+  return dtype.MatchesCode(DLDataTypeCode::kDLFloat4_e2m1fn);
+}
+
+bool IsSimdOp(const CallObj *op, std::string *op_name = nullptr) {
   if (auto call_op = op->op.as<Op>()) {
     const std::string &name = call_op.value()->name;
     if (name.rfind(kSimdOpPrefix, 0) == 0) {
@@ -46,7 +81,7 @@ bool IsSimdOp(const CallNode *op, std::string *op_name = nullptr) {
   return false;
 }
 
-bool IsVmiOp(const CallNode *op, std::string *op_name = nullptr) {
+bool IsVmiOp(const CallObj *op, std::string *op_name = nullptr) {
   if (auto opt_call_op = op->op.as<Op>()) {
     const std::string &name = opt_call_op.value()->name;
     if (name.rfind("tl.vmi.", 0) == 0) {
@@ -59,12 +94,22 @@ bool IsVmiOp(const CallNode *op, std::string *op_name = nullptr) {
   return false;
 }
 
-bool IsSimdMergingCall(const CallNode *op,
+bool IsAscendVoidType(const Type &ty) {
+  if (tvm::IsVoidType(ty)) {
+    return true;
+  }
+  if (auto prim = ty.as<PrimType>()) {
+    return prim.value().IsVoid();
+  }
+  return false;
+}
+
+bool IsSimdMergingCall(const CallObj *op,
                        std::string *intrinsic_name = nullptr) {
-  if (!op->dtype.is_void() || op->args.empty()) {
+  if (!IsAscendVoidType(op->ty) || op->args.empty()) {
     return false;
   }
-  const auto *mode = op->args.back().as<StringImmNode>();
+  const auto *mode = op->args.back().as<StringImmObj>();
   if (mode == nullptr || mode->value != kModeMerging) {
     return false;
   }
@@ -78,32 +123,305 @@ bool IsSimdMergingCall(const CallNode *op,
   return true;
 }
 
+struct LinearRamp {
+  int lanes{0};
+  PrimType elem_ty{PrimType::Int(32)};
+  bool is_unit_stride{false};
+  std::optional<PrimExpr> unit_stride_base;
+  std::function<PrimExpr(int)> lane_fn;
+
+  PrimExpr lane_index(int i) const { return lane_fn(i); }
+};
+
+std::optional<PrimExpr> ExtractBroadcastScalar(const PrimExpr &expr,
+                                               int expected_lanes) {
+  if (const auto *bc = expr.as<prim::BroadcastObj>()) {
+    auto lanes_opt = tl::AsConstInt(bc->lanes);
+    if (!lanes_opt.has_value() || *lanes_opt <= 0) {
+      return std::nullopt;
+    }
+    if (expected_lanes > 0 && *lanes_opt != expected_lanes) {
+      return std::nullopt;
+    }
+    return bc->value;
+  }
+  if (const auto *cast = expr.as<prim::CastObj>()) {
+    PrimType dst_ty = cast->ty.as_or_throw<PrimType>();
+    if (!dst_ty.IsFixedLengthVector()) {
+      return std::nullopt;
+    }
+    if (expected_lanes > 0 && dst_ty.lanes() != expected_lanes) {
+      return std::nullopt;
+    }
+    if (auto inner = ExtractBroadcastScalar(cast->value, dst_ty.lanes())) {
+      PrimType dst_elem = tl::ElementOf(dst_ty);
+      return inner->ty() == dst_elem ? *inner : prim::cast(*inner, dst_elem);
+    }
+  }
+  return std::nullopt;
+}
+
+bool CanProveUnitStrideCastSafe(const PrimExpr &base, int lanes,
+                                 const PrimType &dst_elem_ty,
+                                 tl::AnalyzerContext &analyzer) {
+  PrimType src_ty = base.ty();
+  if (src_ty == dst_elem_ty) {
+    return true;
+  }
+  if (!(tl::IsIntType(src_ty) || tl::IsUIntType(src_ty)) ||
+      !(tl::IsIntType(dst_elem_ty) || tl::IsUIntType(dst_elem_ty))) {
+    return false;
+  }
+  if (lanes <= 1) {
+    return true;
+  }
+  int src_bits = src_ty.bits();
+  int dst_bits = dst_elem_ty.bits();
+  if (tl::IsIntType(src_ty)) {
+    if (src_bits > 64) {
+      return false;
+    }
+    int64_t src_max = (src_bits == 64)
+                          ? std::numeric_limits<int64_t>::max()
+                          : ((int64_t{1} << (src_bits - 1)) - 1);
+    if (!analyzer.CanProve(
+            base <= tl::MakeConst(src_ty, src_max - (lanes - 1)))) {
+      return false;
+    }
+    if (tl::IsUIntType(dst_elem_ty) &&
+        !analyzer.CanProve(base >= tl::MakeZero(src_ty))) {
+      return false;
+    }
+  } else {
+    if (src_bits >= 64) {
+      return false;
+    }
+    int64_t src_max = static_cast<int64_t>((uint64_t{1} << src_bits) - 1);
+    if (!analyzer.CanProve(
+            base <= tl::MakeConst(src_ty, src_max - (lanes - 1)))) {
+      return false;
+    }
+  }
+  if (dst_bits < src_bits ||
+      (dst_bits == src_bits && tl::IsUIntType(src_ty) &&
+       tl::IsIntType(dst_elem_ty))) {
+    if (tl::IsIntType(dst_elem_ty)) {
+      int64_t dst_min = -(int64_t{1} << (dst_bits - 1));
+      int64_t dst_max = (int64_t{1} << (dst_bits - 1)) - 1;
+      if (tl::IsIntType(src_ty) &&
+          !analyzer.CanProve(base >= tl::MakeConst(src_ty, dst_min))) {
+        return false;
+      }
+      if (!analyzer.CanProve(
+              base <= tl::MakeConst(src_ty, dst_max - (lanes - 1)))) {
+        return false;
+      }
+    } else {
+      if (dst_bits >= 64) {
+        return false;
+      }
+      int64_t dst_max = static_cast<int64_t>((uint64_t{1} << dst_bits) - 1);
+      if (!analyzer.CanProve(
+              base <= tl::MakeConst(src_ty, dst_max - (lanes - 1)))) {
+        return false;
+      }
+    }
+  }
+  return true;
+}
+
+std::optional<LinearRamp> ExtractLinearRamp(const PrimExpr &expr,
+                                            tl::AnalyzerContext &analyzer) {
+  if (const auto *ramp = expr.as<prim::RampObj>()) {
+    auto lanes_opt = tl::AsConstInt(ramp->lanes);
+    if (!lanes_opt.has_value() || *lanes_opt <= 0) {
+      return std::nullopt;
+    }
+    LinearRamp res;
+    res.lanes = static_cast<int>(*lanes_opt);
+    res.elem_ty = ramp->base.ty();
+    res.is_unit_stride = prim::IsOne(ramp->stride);
+    if (res.is_unit_stride) {
+      res.unit_stride_base = ramp->base;
+    }
+    PrimExpr base = ramp->base;
+    PrimExpr stride = ramp->stride;
+    res.lane_fn = [base, stride](int i) -> PrimExpr {
+      if (i == 0) {
+        return base;
+      }
+      return base + stride * tl::MakeConst(base.ty(), i);
+    };
+    return res;
+  }
+
+  if (const auto *cast = expr.as<prim::CastObj>()) {
+    PrimType dst_vec_ty = cast->ty.as_or_throw<PrimType>();
+    if (!dst_vec_ty.IsFixedLengthVector()) {
+      return std::nullopt;
+    }
+    auto inner = ExtractLinearRamp(cast->value, analyzer);
+    if (!inner.has_value() || inner->lanes != dst_vec_ty.lanes()) {
+      return std::nullopt;
+    }
+    PrimType dst_elem_ty = tl::ElementOf(dst_vec_ty);
+    LinearRamp res;
+    res.lanes = inner->lanes;
+    res.elem_ty = dst_elem_ty;
+    res.is_unit_stride = inner->is_unit_stride;
+    if (inner->unit_stride_base.has_value() &&
+        CanProveUnitStrideCastSafe(*inner->unit_stride_base, res.lanes,
+                                    dst_elem_ty, analyzer)) {
+      PrimExpr base = *inner->unit_stride_base;
+      res.unit_stride_base =
+          (base.ty() == dst_elem_ty) ? base : prim::cast(base, dst_elem_ty);
+    }
+    auto inner_fn = std::move(inner->lane_fn);
+    res.lane_fn = [inner_fn, dst_elem_ty](int i) -> PrimExpr {
+      PrimExpr lane = inner_fn(i);
+      return (lane.ty() == dst_elem_ty) ? lane : prim::cast(lane, dst_elem_ty);
+    };
+    return res;
+  }
+
+  if (const auto *add = expr.as<prim::AddObj>()) {
+    auto combine_add = [&](const PrimExpr &ramp_expr,
+                           const PrimExpr &bcast_expr)
+        -> std::optional<LinearRamp> {
+      auto inner = ExtractLinearRamp(ramp_expr, analyzer);
+      if (!inner.has_value()) {
+        return std::nullopt;
+      }
+      auto scalar_off = ExtractBroadcastScalar(bcast_expr, inner->lanes);
+      if (!scalar_off.has_value()) {
+        return std::nullopt;
+      }
+      PrimType elem_ty = tl::ElementOf(expr.ty());
+      PrimExpr off = (*scalar_off).ty() == elem_ty
+                         ? *scalar_off
+                         : prim::cast(*scalar_off, elem_ty);
+      LinearRamp res;
+      res.lanes = inner->lanes;
+      res.elem_ty = elem_ty;
+      res.is_unit_stride = inner->is_unit_stride;
+      if (inner->unit_stride_base.has_value()) {
+        PrimExpr base = *inner->unit_stride_base;
+        if (base.ty() == elem_ty) {
+          res.unit_stride_base = base + off;
+        } else if (CanProveUnitStrideCastSafe(base, res.lanes, elem_ty,
+                                              analyzer)) {
+          res.unit_stride_base = prim::cast(base, elem_ty) + off;
+        }
+      }
+      auto inner_fn = std::move(inner->lane_fn);
+      res.lane_fn = [inner_fn, off, elem_ty](int i) -> PrimExpr {
+        PrimExpr lane = inner_fn(i);
+        if (lane.ty() != elem_ty) {
+          lane = prim::cast(lane, elem_ty);
+        }
+        return lane + off;
+      };
+      return res;
+    };
+    if (auto res = combine_add(add->a, add->b)) {
+      return res;
+    }
+    return combine_add(add->b, add->a);
+  }
+
+  if (const auto *sub = expr.as<prim::SubObj>()) {
+    auto inner = ExtractLinearRamp(sub->a, analyzer);
+    if (!inner.has_value()) {
+      return std::nullopt;
+    }
+    auto scalar_off = ExtractBroadcastScalar(sub->b, inner->lanes);
+    if (!scalar_off.has_value()) {
+      return std::nullopt;
+    }
+    PrimType elem_ty = tl::ElementOf(expr.ty());
+    PrimExpr off = (*scalar_off).ty() == elem_ty
+                       ? *scalar_off
+                       : prim::cast(*scalar_off, elem_ty);
+    LinearRamp res;
+    res.lanes = inner->lanes;
+    res.elem_ty = elem_ty;
+    res.is_unit_stride = inner->is_unit_stride;
+    if (inner->unit_stride_base.has_value()) {
+      PrimExpr base = *inner->unit_stride_base;
+      if (base.ty() == elem_ty) {
+        res.unit_stride_base = base - off;
+      } else if (CanProveUnitStrideCastSafe(base, res.lanes, elem_ty,
+                                            analyzer)) {
+        res.unit_stride_base = prim::cast(base, elem_ty) - off;
+      }
+    }
+    auto inner_fn = std::move(inner->lane_fn);
+    res.lane_fn = [inner_fn, off, elem_ty](int i) -> PrimExpr {
+      PrimExpr lane = inner_fn(i);
+      if (lane.ty() != elem_ty) {
+        lane = prim::cast(lane, elem_ty);
+      }
+      return lane - off;
+    };
+    return res;
+  }
+
+  return std::nullopt;
+}
+
+class PureAnalyzerBindChecker final : public tirx::StmtExprVisitor {
+public:
+  static bool Check(const PrimExpr &expr) {
+    PureAnalyzerBindChecker visitor;
+    visitor.Visit(expr);
+    return visitor.pure_;
+  }
+
+private:
+  ffi::Optional<ffi::VisitInterrupt> Visit_(const TensorLoadObj *op) final {
+    pure_ = false;
+    return std::nullopt;
+  }
+
+  ffi::Optional<ffi::VisitInterrupt> Visit_(const CallObj *op) final {
+    pure_ = false;
+    return std::nullopt;
+  }
+
+  bool pure_{true};
+};
+
+bool IsPureAnalyzerBindExpr(const PrimExpr &expr) {
+  return PureAnalyzerBindChecker::Check(expr);
+}
+
 // CCE merging overloads validated on dav-3510. Keep the existing C API path
 // for other element types, including FP8 and 64-bit vector representations.
-bool SupportsNativeSimdMerging(const std::string &name, DataType dtype) {
+bool SupportsNativeSimdMerging(const std::string &name, const PrimType &dtype) {
   const bool is_integer =
-      (dtype.is_int() || dtype.is_uint()) &&
+      (tl::IsIntType(dtype) || tl::IsUIntType(dtype)) &&
       (dtype.bits() == 8 || dtype.bits() == 16 || dtype.bits() == 32);
-  const bool is_float =
-      dtype.is_float() && (dtype.bits() == 16 || dtype.bits() == 32);
-  if (!is_integer && !is_float && !dtype.is_bfloat16()) {
+  const bool is_float = dtype.MatchesCode(DLDataTypeCode::kDLFloat) &&
+                        (dtype.bits() == 16 || dtype.bits() == 32);
+  const bool is_bf16 = dtype.MatchesElementType(DLDataTypeCode::kDLBfloat, 16);
+  if (!is_integer && !is_float && !is_bf16) {
     return false;
   }
   if (name == "vdup") {
     // CANN 9.2's scalar BF16 overload merges into an uninitialized temporary
     // instead of the old destination. Vector broadcast uses a different
     // overload.
-    return !dtype.is_bfloat16();
+    return !is_bf16;
   }
   if (name == "vabs" || name == "vneg") {
-    return (is_integer && dtype.is_int()) || is_float;
+    return (is_integer && tl::IsIntType(dtype)) || is_float;
   }
   if (name == "vabsdif" || name == "vexp" || name == "vln" || name == "vsqrt" ||
       name == "vaxpy") {
     return is_float;
   }
   if (name == "vrelu") {
-    return is_float || (dtype.is_int() && dtype.bits() == 32);
+    return is_float || (tl::IsIntType(dtype) && dtype.bits() == 32);
   }
   if (name == "vshl" || name == "vshr" || name == "vshls" || name == "vshrs") {
     return is_integer;
@@ -117,54 +435,15 @@ bool SupportsNativeSimdMerging(const std::string &name, DataType dtype) {
   return true;
 }
 
-// ---------------------------------------------------------------------------
-// Per-op SFU precision resolution.
-//
-// Priority (high -> low):
-//   1. per-op "precision" annotation (Python `precision=` kwarg)
-//   2. `fallback` (legacy: fast_math for vdiv; bare SFU otherwise)
-//
-// The Python side (tilelang/ascend/language/simd.py) is the single source
-// of truth for alias resolution: string aliases are normalized to integer
-// codes (0=hw, 1=exact, 2=ftz_false) before they reach codegen, so no
-// alias table lives here (mirrors the l2_cache_ctrl pattern).
-// ---------------------------------------------------------------------------
-enum class SfuPrecision { kHw, kExact, kKeepSub };
-
-static SfuPrecision PrecisionFromCode(int code) {
-  if (code == 1)
-    return SfuPrecision::kExact;
-  if (code == 2)
-    return SfuPrecision::kKeepSub;
-  return SfuPrecision::kHw;
+bool IsAscendWarpReduceDType(const PrimType &dtype) {
+  return dtype.IsScalar() &&
+         ((dtype.MatchesCode(DLDataTypeCode::kDLFloat) &&
+           (dtype.bits() == 16 || dtype.bits() == 32)) ||
+          ((tl::IsIntType(dtype) || tl::IsUIntType(dtype)) &&
+           dtype.bits() == 32));
 }
 
-// MODE_MERGING calls are legalized to void calls, so use the explicit result
-// dtype supplied by the caller rather than reading op->dtype here.
-SfuPrecision ResolveSfuPrecision(const Call &op, DataType result_dtype,
-                                 SfuPrecision fallback) {
-  // Precise paths (vdiv_0ulp_ftz_true, *_ftz_false wrappers) are float32-only:
-  // non-fp32 keeps the hardware instruction regardless of annotations
-  // (historical UsePreciseVdiv contract: "non-fp32 always uses hardware").
-  if (!result_dtype.is_float() || result_dtype.bits() != 32) {
-    return fallback;
-  }
-  // Per-op "precision" annotation (int code from the Python side,
-  // normalized from the string aliases in tilelang/ascend/language/simd.py
-  // -- no alias table here, mirroring the l2_cache_ctrl pattern).
-  if (auto p = op->annotations.Get("precision")) {
-    return PrecisionFromCode(Downcast<IntImm>(p.value())->value);
-  }
-  return fallback;
-}
-
-bool IsAscendWarpReduceDType(DataType dtype) {
-  return dtype.is_scalar() &&
-         ((dtype.is_float() && (dtype.bits() == 16 || dtype.bits() == 32)) ||
-          ((dtype.is_int() || dtype.is_uint()) && dtype.bits() == 32));
-}
-
-static std::string GetAscendScopeQualifier(const std::string &scope) {
+std::string GetAscendScopeQualifier(const std::string &scope) {
   // Keep scalar accesses volatile for the vendor compiler. SS accesses in
   // TIR follow ordinary Buffer optimization and synchronization semantics.
   if (scope == "shared.ss" || scope == "shared.ss.dyn")
@@ -213,18 +492,19 @@ std::string FixIndent(const std::string &body) {
   return oss.str();
 }
 
-// Map a TVM DataType to the Ascend CCE vector type suffix (e.g. Float32 ->
+// Map a TVM PrimType to the Ascend CCE vector type suffix (e.g. Float32 ->
 // "f32").
-std::string CCEVectorSuffix(DataType dtype) {
-  if (dtype.is_float8_e4m3() || dtype.is_float8_e4m3fn())
+std::string CCEVectorSuffix(const PrimType &dtype) {
+  if (dtype.MatchesCode(DLDataTypeCode::kDLFloat8_e4m3,
+                        DLDataTypeCode::kDLFloat8_e4m3fn))
     return "f8e4m3";
-  if (dtype.is_float8_e5m2())
+  if (dtype.MatchesCode(DLDataTypeCode::kDLFloat8_e5m2))
     return "f8e5m2";
-  if (dtype.is_float8_e8m0fnu())
+  if (dtype.MatchesCode(DLDataTypeCode::kDLFloat8_e8m0fnu))
     return "f8e8m0";
-  if (dtype.is_float4_e2m1fn())
+  if (dtype.MatchesCode(DLDataTypeCode::kDLFloat4_e2m1fn))
     return "f4e2m1x2";
-  if (dtype.is_float()) {
+  if (dtype.MatchesCode(DLDataTypeCode::kDLFloat)) {
     if (dtype.bits() == 16)
       return "f16";
     if (dtype.bits() == 32)
@@ -232,13 +512,13 @@ std::string CCEVectorSuffix(DataType dtype) {
     LOG(FATAL) << "Unsupported Ascend SIMD floating-point element type "
                << dtype;
   }
-  if (dtype.is_bfloat16())
+  if (dtype.MatchesElementType(DLDataTypeCode::kDLBfloat, 16))
     return "bf16";
-  if (dtype.is_int() && (dtype.bits() == 8 || dtype.bits() == 16 ||
-                         dtype.bits() == 32 || dtype.bits() == 64))
+  if (tl::IsIntType(dtype) && (dtype.bits() == 8 || dtype.bits() == 16 ||
+                               dtype.bits() == 32 || dtype.bits() == 64))
     return "s" + std::to_string(dtype.bits());
-  if (dtype.is_uint() && (dtype.bits() == 8 || dtype.bits() == 16 ||
-                          dtype.bits() == 32 || dtype.bits() == 64))
+  if (tl::IsUIntType(dtype) && (dtype.bits() == 8 || dtype.bits() == 16 ||
+                                dtype.bits() == 32 || dtype.bits() == 64))
     return "u" + std::to_string(dtype.bits());
   LOG(FATAL) << "Unsupported Ascend SIMD vector element type " << dtype;
   return "";
@@ -246,29 +526,30 @@ std::string CCEVectorSuffix(DataType dtype) {
 
 // Get element width in bits for choosing b8/b16/b32 predicate/load/store
 // variants.
-int CCEElemWidthBits(DataType dtype) {
-  if (dtype.is_float4_e2m1fn())
+int CCEElemWidthBits(const PrimType &dtype) {
+  if (dtype.MatchesCode(DLDataTypeCode::kDLFloat4_e2m1fn))
     return 8;
   return dtype.bits();
 }
 
-// Map DataType to the C++ type name used in __ubuf__ pointer casts.
-std::string CCEUBufType(DataType dtype) {
-  if (dtype.is_float8_e4m3() || dtype.is_float8_e4m3fn())
+// Map PrimType to the C++ type name used in __ubuf__ pointer casts.
+std::string CCEUBufType(const PrimType &dtype) {
+  if (dtype.MatchesCode(DLDataTypeCode::kDLFloat8_e4m3,
+                        DLDataTypeCode::kDLFloat8_e4m3fn))
     return "float8_e4m3_t";
-  if (dtype.is_float8_e5m2())
+  if (dtype.MatchesCode(DLDataTypeCode::kDLFloat8_e5m2))
     return "float8_e5m2_t";
-  if (dtype.is_float8_e8m0fnu())
+  if (dtype.MatchesCode(DLDataTypeCode::kDLFloat8_e8m0fnu))
     return "float8_e8m0_t";
-  if (dtype.is_float4_e2m1fn())
+  if (dtype.MatchesCode(DLDataTypeCode::kDLFloat4_e2m1fn))
     return "float4_e2m1x2_t";
-  if (dtype.is_float())
+  if (dtype.MatchesCode(DLDataTypeCode::kDLFloat))
     return (dtype.bits() == 16) ? "half" : "float";
-  if (dtype.is_bfloat16())
+  if (dtype.MatchesElementType(DLDataTypeCode::kDLBfloat, 16))
     return "bfloat16_t";
-  if (dtype.is_int())
+  if (tl::IsIntType(dtype))
     return "int" + std::to_string(dtype.bits()) + "_t";
-  if (dtype.is_uint())
+  if (tl::IsUIntType(dtype))
     return "uint" + std::to_string(dtype.bits()) + "_t";
   return "float";
 }
@@ -307,24 +588,24 @@ const char *GetCrossCoreSyncScope(int64_t mode_id) {
   }
 }
 
-int64_t GetIntImmArg(const CallNode *op, size_t index, const char *intrinsic,
+int64_t GetIntImmArg(const CallObj *op, size_t index, const char *intrinsic,
                      const char *argument_name) {
   ICHECK_LT(index, op->args.size()) << intrinsic << " is missing argument "
                                     << index << " (" << argument_name << ")";
-  const auto *value = op->args[index].as<IntImmNode>();
+  const auto *value = op->args[index].as<IntImmObj>();
   ICHECK(value) << intrinsic << " argument " << index << " (" << argument_name
                 << ") must be an IntImm, but got " << op->args[index];
-  return value->value;
+  return tl::IntImmVal(value);
 }
 
-std::string GetStringImmArg(const CallNode *op, size_t index,
+std::string GetStringImmArg(const CallObj *op, size_t index,
                             const char *intrinsic, const char *argument_name) {
   ICHECK_LT(index, op->args.size()) << intrinsic << " is missing argument "
                                     << index << " (" << argument_name << ")";
-  const auto *value = op->args[index].as<StringImmNode>();
+  const auto *value = op->args[index].as<StringImmObj>();
   ICHECK(value) << intrinsic << " argument " << index << " (" << argument_name
                 << ") must be a StringImm, but got " << op->args[index];
-  return value->value;
+  return static_cast<std::string>(value->value);
 }
 } // namespace
 
@@ -347,7 +628,7 @@ void CodeGenTileLangAscend::Init(bool output_ssa) {
   CodeGenC::Init(output_ssa);
   auto pass_ctx = tvm::transform::PassContext::Current();
   enable_fast_math_ =
-      pass_ctx->GetConfig<Bool>(tl::kEnableFastMath, Bool(false)).value();
+      pass_ctx->GetConfig<bool>(tl::kEnableFastMath).value_or(false);
   preamble_stream_ << "#include <tl_templates/ascend/common.h>\n";
   preamble_stream_ << "#include <tl_templates/ascend/debug.h>\n";
 }
@@ -372,15 +653,16 @@ void CodeGenTileLangAscend::PrintFuncPrefix(std::ostream &os) {
   }
 }
 
-void CodeGenTileLangAscend::PrintCCEVectorSuffix(DataType t, std::ostream &os) {
+void CodeGenTileLangAscend::PrintCCEVectorSuffix(const PrimType &t,
+                                                 std::ostream &os) {
   os << CCEVectorSuffix(t);
 }
 
-static std::string GetAscendFP8Type(DataType type) {
+static std::string GetAscendFP8Type(const PrimType &type) {
   std::stringstream stream;
   int32_t lanes = type.lanes();
   std::string vec;
-  if (type.is_scalar()) {
+  if (type.IsScalar()) {
     vec = "";
   } else if (lanes == 2) {
     vec = "_2";
@@ -392,11 +674,12 @@ static std::string GetAscendFP8Type(DataType type) {
     LOG(FATAL) << "Only support scalar and vector types of width (2, 4, 8) for "
                   "Ascend fp8";
   }
-  if (type.is_float8_e4m3() || type.is_float8_e4m3fn()) {
+  if (type.MatchesCode(DLDataTypeCode::kDLFloat8_e4m3,
+                       DLDataTypeCode::kDLFloat8_e4m3fn)) {
     stream << "fp8_e4" << vec << "_t";
-  } else if (type.is_float8_e5m2()) {
+  } else if (type.MatchesCode(DLDataTypeCode::kDLFloat8_e5m2)) {
     stream << "fp8_e5" << vec << "_t";
-  } else if (type.is_float8_e8m0fnu()) {
+  } else if (type.MatchesCode(DLDataTypeCode::kDLFloat8_e8m0fnu)) {
     stream << "fp8_e8" << vec << "_t";
   } else {
     LOG(FATAL) << "Unsupported Ascend fp8 type " << type;
@@ -404,11 +687,12 @@ static std::string GetAscendFP8Type(DataType type) {
   return stream.str();
 }
 
-static std::string GetAscendFP8ScalarValueType(DataType type) {
-  if (type.is_float8_e4m3() || type.is_float8_e4m3fn()) {
+static std::string GetAscendFP8ScalarValueType(const PrimType &type) {
+  if (type.MatchesCode(DLDataTypeCode::kDLFloat8_e4m3,
+                       DLDataTypeCode::kDLFloat8_e4m3fn)) {
     return "tl::float_e4m3_t";
   }
-  if (type.is_float8_e5m2()) {
+  if (type.MatchesCode(DLDataTypeCode::kDLFloat8_e5m2)) {
     return "tl::float_e5m2_t";
   }
   LOG(FATAL) << "Unsupported Ascend scalar fp8 conversion type " << type;
@@ -428,12 +712,12 @@ const char *CodeGenTileLangAscend::VFModeName(VFMode mode) const {
 }
 
 void CodeGenTileLangAscend::ValidateSimdVectorType(
-    DataType dtype, const std::string &context) const {
+    const PrimType &dtype, const std::string &context) const {
   if (dtype.lanes() <= 1) {
     LOG(FATAL) << context << " expects an Ascend SIMD vector register, got "
                << dtype;
   }
-  if (dtype.is_bool()) {
+  if (tl::IsBoolType(dtype)) {
     if (dtype.lanes() != 256) {
       LOG(FATAL) << context << " has invalid SIMD predicate type " << dtype
                  << ": SimdVF predicates must be boolx256";
@@ -441,7 +725,7 @@ void CodeGenTileLangAscend::ValidateSimdVectorType(
     return;
   }
 
-  DataType element_dtype = dtype.element_of();
+  PrimType element_dtype = tl::ElementOf(dtype);
   CCEVectorSuffix(element_dtype);
   int64_t register_bits =
       static_cast<int64_t>(element_dtype.bits()) * dtype.lanes();
@@ -454,8 +738,8 @@ void CodeGenTileLangAscend::ValidateSimdVectorType(
   }
 }
 
-void CodeGenTileLangAscend::RejectGenericVectorInSimd(const char *op_name,
-                                                      DataType dtype) const {
+void CodeGenTileLangAscend::RejectGenericVectorInSimd(
+    const char *op_name, const PrimType &dtype) const {
   if (IsInsideSimdVF() && dtype.lanes() > 1) {
     LOG(FATAL) << "Generic vector " << op_name << " with dtype " << dtype
                << " cannot be emitted inside SimdVF; use an explicit "
@@ -464,30 +748,42 @@ void CodeGenTileLangAscend::RejectGenericVectorInSimd(const char *op_name,
 }
 
 void CodeGenTileLangAscend::ValidateGenericVectorType(const char *op_name,
-                                                      DataType dtype) {
+                                                      const PrimType &dtype) {
   RejectGenericVectorInSimd(op_name, dtype);
   std::ostringstream type;
   PrintType(dtype, type);
 }
 
-void CodeGenTileLangAscend::PrintType(DataType t, std::ostream &os) {
+void CodeGenTileLangAscend::PrintType(const PrimType &t, std::ostream &os) {
+  if (t.IsVoid()) {
+    os << "void";
+    return;
+  }
   int lanes = t.lanes();
-  if (t.is_handle()) {
+  if (IsPrimHandle(t)) {
     ICHECK_EQ(lanes, 1) << "does not support vector types for handles";
     os << "void*";
     return;
   }
 
+  // Packed fp4 pair (float4_e2m1fnx2, 8 bits = 1 byte) is the C storage and
+  // pointer element type `float4_e2m1x2_t` in all modes; a SimdVF FP4 vector
+  // register is `float4_e2m1fnx512` (2048 bits -> `vector_f4e2m1x2`).
+  if (IsFloat4Type(t) && lanes == 2) {
+    os << "float4_e2m1x2_t";
+    return;
+  }
+
   if (IsInsideSimdVF() && lanes > 1) {
     ValidateSimdVectorType(t, "SimdVF type");
-    os << (t.is_bool() ? "vector_bool"
-                       : "vector_" + CCEVectorSuffix(t.element_of()));
+    os << (tl::IsBoolType(t) ? "vector_bool"
+                             : "vector_" + CCEVectorSuffix(tl::ElementOf(t)));
     return;
   }
   if (lanes > 1) {
     // SIMT vector comparisons use one ushort per predicate lane. Wider
     // predicates and 16-bit values use uint carriers.
-    if (t.is_bool() && lanes <= 8) {
+    if (tl::IsBoolType(t) && lanes <= 8) {
       ICHECK(lanes <= 4 || lanes % 2 == 0)
           << "Ascend wide vector bool type requires an even lane count, got "
           << t;
@@ -495,39 +791,36 @@ void CodeGenTileLangAscend::PrintType(DataType t, std::ostream &os) {
                         : "uint" + std::to_string(lanes / 2));
       return;
     }
-    if ((t.is_float16() || t.is_bfloat16()) && lanes <= 8 && lanes % 2 == 0) {
+    if ((t.MatchesElementType(DLDataTypeCode::kDLFloat, 16) ||
+         t.MatchesElementType(DLDataTypeCode::kDLBfloat, 16)) &&
+        lanes <= 8 && lanes % 2 == 0) {
       os << "uint" << lanes / 2;
       return;
     }
-    if ((t.is_float() && t.bits() == 32) ||
-        ((t.is_int() || t.is_uint()) && t.bits() == 32)) {
+    if ((t.MatchesElementType(DLDataTypeCode::kDLFloat, 32)) ||
+        ((tl::IsIntType(t) || tl::IsUIntType(t)) && t.bits() == 32)) {
       if (lanes == 2 || lanes == 4) {
-        os << (t.is_float() ? "float" : t.is_int() ? "int" : "uint") << lanes;
+        os << (t.MatchesCode(DLDataTypeCode::kDLFloat) ? "float"
+               : tl::IsIntType(t)                      ? "int"
+                                                       : "uint")
+           << lanes;
         return;
       }
     }
-    if (t.is_float8() && (lanes == 2 || lanes == 4 || lanes == 8)) {
+    if (IsFloat8Type(t) && (lanes == 2 || lanes == 4 || lanes == 8)) {
       os << GetAscendFP8Type(t);
-      return;
-    }
-    if (t.is_float4_e2m1fn() && lanes == 2) {
-      os << "float4_e2m1x2_t";
       return;
     }
     LOG(FATAL) << VFModeName(vf_mode_) << " cannot convert vector type " << t
                << " to an Ascend type";
   }
 
-  if (t.is_void()) {
-    os << "void";
-    return;
-  }
-  if (t == DataType::Bool()) {
+  if (t == PrimType::Bool()) {
     os << "bool";
     return;
   }
 
-  if (t.is_float()) {
+  if (t.MatchesCode(DLDataTypeCode::kDLFloat)) {
     if (t.bits() == 16) {
       os << "half";
     } else if (t.bits() == 32) {
@@ -538,43 +831,150 @@ void CodeGenTileLangAscend::PrintType(DataType t, std::ostream &os) {
       LOG(FATAL) << "Cannot convert scalar type " << t << " to Ascend type";
     }
     return;
-  } else if (t.is_bfloat16()) {
+  } else if (t.MatchesElementType(DLDataTypeCode::kDLBfloat, 16)) {
     os << "bfloat16_t";
     return;
-  } else if (t.is_float8()) {
+  } else if (IsFloat8Type(t)) {
     os << (IsInsideSimtVF() ? GetAscendFP8ScalarValueType(t)
                             : GetAscendFP8Type(t));
     return;
-  } else if (t.is_float4_e2m1fn()) {
+  } else if (IsFloat4Type(t)) {
     os << "float4_e2m1x2_t";
     return;
-  } else if (t.is_int() || t.is_uint()) {
+  } else if (tl::IsIntType(t) || tl::IsUIntType(t)) {
     if (t.bits() == 8 || t.bits() == 16 || t.bits() == 32 || t.bits() == 64) {
-      os << (t.is_int() ? "int" : "uint") << t.bits() << "_t";
+      os << (tl::IsIntType(t) ? "int" : "uint") << t.bits() << "_t";
       return;
     }
   }
   LOG(FATAL) << "Cannot convert scalar type " << t << " to Ascend type";
 }
 
-void CodeGenTileLangAscend::AddFunction(const PrimFunc &f) {
-  ICHECK(IsOutsideVF())
-      << "Ascend VF mode leaked across PrimFunc code generation";
-  this->InitFuncState(f);
+runtime::MemoryScope
+CodeGenTileLangAscend::GetPtrStorageScope(const VarObj *var) const {
+  if (auto it = alloc_storage_scope_.find(var);
+      it != alloc_storage_scope_.end()) {
+    return it->second;
+  }
+  if (const auto *tt = var->ty.as<TensorTypeObj>()) {
+    return tt->scope;
+  }
+  if (const auto *pt = var->ty.as<PtrTypeObj>()) {
+    return pt->scope;
+  }
+  return runtime::MemoryScope::Global();
+}
+
+static std::string GetCodeBlockName(const RegionStmtObj *op) {
+  if (op == nullptr || !op->op.same_as(tl::region_op::code_block()) ||
+      !op->attrs.defined()) {
+    return "";
+  }
+  if (auto val = op->attrs->dict.Get(tl::kBlockNameAttr)) {
+    if (const auto *s = val.value().as<StringImmObj>()) {
+      return static_cast<std::string>(s->value);
+    }
+    if (auto s = val.value().try_cast<ffi::String>()) {
+      return static_cast<std::string>(s.value());
+    }
+  }
+  return "";
+}
+
+bool CodeGenTileLangAscend::IsHandleTaggedVar(const VarObj *var) const {
+  if (var == nullptr) {
+    return false;
+  }
+  auto tag = tl::GetTensorDtypeTag(dtype_tags_, ffi::GetRef<Var>(var));
+  return tag.has_value() && tag.value() == "handle";
+}
+
+bool CodeGenTileLangAscend::IsHandleLocalVar(const VarObj *var,
+                                             const PrimType &dtype) const {
+  return IsPrimHandle(dtype) || IsHandleTaggedVar(var);
+}
+
+bool CodeGenTileLangAscend::IsHandleExpr(const Expr &expr) const {
+  if (expr->ty.as<PtrTypeObj>() != nullptr) {
+    return true;
+  }
+  if (const auto *prim = expr->ty.as<PrimTypeObj>()) {
+    if (IsPrimHandle(ffi::GetRef<PrimType>(prim))) {
+      return true;
+    }
+  }
+  if (const auto *load = expr.as<TensorLoadObj>()) {
+    if (const auto *buf_var = load->source.as<VarObj>()) {
+      return IsHandleTaggedVar(buf_var);
+    }
+  }
+  return false;
+}
+
+Expr CodeGenTileLangAscend::UnwrapHandleCarrierReinterpret_(
+    const Expr &expr) const {
+  if (const auto *call = expr.as<CallObj>();
+      call != nullptr && call->op.same_as(tirx::reinterpret_op()) &&
+      call->args.size() == 1U) {
+    if (const auto *prim = call->ty.as<PrimTypeObj>();
+        prim != nullptr &&
+        ffi::GetRef<PrimType>(prim) == PrimType::UInt(64) &&
+        IsHandleExpr(call->args[0])) {
+      return call->args[0];
+    }
+  }
+  return expr;
+}
+
+void CodeGenTileLangAscend::InitFuncState(const tirx::Function &f) {
+  CodeGenTileLangCBase::InitFuncState(f);
   has_gemm_l0_ = false;
   has_gemm_l1_ = false;
   has_philox_rng_ = false;
   require_batch_mode_ = false;
   ascend_rng_state_var_.clear();
   unroll_factor_.clear();
-  ReserveKeywordsAsUnique();
+  local_var_init_map_.clear();
+  dtype_tags_.clear();
+  preferred_ptr_names_.clear();
+  analyzer_ = tl::AnalyzerContext();
   name_supply_->ReserveName("block_idx");
+
+  if (auto opt = f->GetAttr<ffi::Map<Var, PrimExpr>>(tl::attr::kLocalVarInit)) {
+    local_var_init_map_ = opt.value();
+  }
+  if (auto opt = f->GetAttr<ffi::Map<Var, ffi::String>>(tl::kDtypeTagsAttr)) {
+    dtype_tags_ = opt.value();
+  }
+  ffi::StructuralWalk<ffi::WalkOrder::kPreOrder>(
+      f->body, [&](const BindObj *bind) -> ffi::Expected<ffi::WalkResult> {
+        const auto *call = bind->value.as<CallObj>();
+        if (call && call->op.same_as(tirx::decl_tensor_op()) &&
+            !call->args.empty()) {
+          const VarObj *src = call->args[0].as<VarObj>();
+          if (src == nullptr) {
+            if (const auto *dcall = call->args[0].as<CallObj>();
+                dcall && dcall->op.same_as(tirx::tensor_data_ptr_op()) &&
+                dcall->args.size() == 1U) {
+              src = dcall->args[0].as<VarObj>();
+            }
+          }
+          if (src != nullptr && (src->name.empty() || src->name == "v") &&
+              src->ty.as<PtrTypeObj>() != nullptr &&
+              !bind->var->name.empty() && bind->var->name != "v") {
+            preferred_ptr_names_.emplace(
+                src, static_cast<std::string>(bind->var->name));
+          }
+        }
+        return ffi::WalkResult::Advance();
+      });
 
   // Register function parameters with their storage scope for codegen
   for (const auto &param : f->params) {
-    if (param->dtype.is_handle()) {
-      auto scope = GetPtrStorageScope(param);
-      alloc_storage_scope_[param.get()] = scope;
+    if (const auto *tt = param->ty.as<TensorTypeObj>()) {
+      alloc_storage_scope_[param.get()] = tt->scope;
+    } else if (const auto *pt = param->ty.as<PtrTypeObj>()) {
+      alloc_storage_scope_[param.get()] = pt->scope;
     }
   }
 
@@ -584,65 +984,75 @@ void CodeGenTileLangAscend::AddFunction(const PrimFunc &f) {
   bool has_nd2nz_post_copy = false;
   bool has_cooperative_groups = false;
   int vector_count = 2;
-  tirx::PostOrderVisit(f->body, [&](const ffi::ObjectRef &n) {
-    if (const auto *block = n.as<SBlockNode>()) {
-      if (block->name_hint == "CUBE")
-        has_cube = true;
-      else if (block->name_hint == "VECTOR") {
-        has_vector = true;
-        if (auto opt = block->annotations.Get("vector_count")) {
-          has_vector_subcores = true;
-          const auto *count = opt.value().as<IntImmNode>();
-          ICHECK(count != nullptr && (count->value == 1 || count->value == 2))
-              << "Mixed-kernel vector_count must be the constant integer 1 or "
-                 "2, got "
-              << opt.value();
-          vector_count = count->value;
+  ffi::StructuralWalk<ffi::WalkOrder::kPostOrder>(
+      f->body,
+      [&](const RegionStmtObj *reg) -> ffi::Expected<ffi::WalkResult> {
+        std::string block_name = GetCodeBlockName(reg);
+        if (block_name == "CUBE") {
+          has_cube = true;
+        } else if (block_name == "VECTOR") {
+          has_vector = true;
+          if (reg->attrs.defined()) {
+            if (auto opt = reg->attrs->dict.Get("vector_count")) {
+              has_vector_subcores = true;
+              int64_t count_val = -1;
+              if (const auto *imm = opt.value().as<IntImmObj>()) {
+                count_val = tl::IntImmVal(imm);
+              } else if (auto c = opt.value().try_cast<int64_t>()) {
+                count_val = *c;
+              }
+              ICHECK(count_val == 1 || count_val == 2)
+                  << "Mixed-kernel vector_count must be the constant integer 1 "
+                     "or 2, got "
+                  << opt.value();
+              vector_count = static_cast<int>(count_val);
+            }
+          }
         }
-      }
-    }
-    if (const auto *call = n.as<CallNode>()) {
-      if (call->op.same_as(tl::ascend_cross_core_set_flag()) ||
-          call->op.same_as(tl::ascend_cross_core_wait_flag())) {
-        ICHECK_EQ(call->args.size(), 3)
-            << Downcast<Op>(call->op)->name
-            << " expects exactly 3 arguments (mode_id int, pipe string, "
-               "flag_id)";
-        const auto *mode = call->args[0].as<IntImmNode>();
-        ICHECK(mode) << "Cross-core synchronization mode must be constant";
-        // Full AIC/AIV barriers and combined full-core protocols all contain
-        // a mode-0 phase. Local mode-1/2/4 handshakes do not require batch
-        // mode.
-        if (mode->value == 0)
-          require_batch_mode_ = true;
-      }
-      if (call->op.same_as(tl::ascend_gemm_l1()) ||
-          call->op.same_as(tl::ascend_blockscaled_gemm_l1())) {
-        has_gemm_l1_ = true;
-      }
-      if (call->op.same_as(tl::ascend_mad()) ||
-          call->op.same_as(tl::ascend_mad_mx())) {
-        has_gemm_l0_ = true;
-      }
-      if (call->op.same_as(tl::ascend_nd2nz_scatter()) ||
-          call->op.same_as(tl::ascend_nd2nz_post_copy())) {
-        has_nd2nz_copy_ = true;
-      }
-      if (call->op.same_as(tl::ascend_nd2nz_post_copy())) {
-        has_nd2nz_post_copy = true;
-      }
-      if (call->op.same_as(tl::ascend_read_gm_bypass_dcache()) ||
-          call->op.same_as(tl::ascend_write_gm_bypass_dcache())) {
-        has_gm_bypass_dcache_ = true;
-      }
-      if (call->op.same_as(tl::rng_init())) {
-        has_philox_rng_ = true;
-      }
-      if (call->op.same_as(tl::sync_warp())) {
-        has_cooperative_groups = true;
-      }
-    }
-  });
+        return ffi::WalkResult::Advance();
+      },
+      [&](const CallObj *call) -> ffi::Expected<ffi::WalkResult> {
+        if (call->op.same_as(tl::ascend_cross_core_set_flag()) ||
+            call->op.same_as(tl::ascend_cross_core_wait_flag())) {
+          ICHECK_EQ(call->args.size(), 3)
+              << call->op.as_or_throw<Op>()->name
+              << " expects exactly 3 arguments (mode_id int, pipe string, "
+                 "flag_id)";
+          const auto *mode = call->args[0].as<IntImmObj>();
+          ICHECK(mode) << "Cross-core synchronization mode must be constant";
+          // Full AIC/AIV barriers and combined full-core protocols all contain
+          // a mode-0 phase. Local mode-1/2/4 handshakes do not require batch
+          // mode.
+          if (tl::IntImmVal(mode) == 0)
+            require_batch_mode_ = true;
+        }
+        if (call->op.same_as(tl::ascend_gemm_l1()) ||
+            call->op.same_as(tl::ascend_blockscaled_gemm_l1())) {
+          has_gemm_l1_ = true;
+        }
+        if (call->op.same_as(tl::ascend_mad()) ||
+            call->op.same_as(tl::ascend_mad_mx())) {
+          has_gemm_l0_ = true;
+        }
+        if (call->op.same_as(tl::ascend_nd2nz_scatter()) ||
+            call->op.same_as(tl::ascend_nd2nz_post_copy())) {
+          has_nd2nz_copy_ = true;
+        }
+        if (call->op.same_as(tl::ascend_nd2nz_post_copy())) {
+          has_nd2nz_post_copy = true;
+        }
+        if (call->op.same_as(tl::ascend_read_gm_bypass_dcache()) ||
+            call->op.same_as(tl::ascend_write_gm_bypass_dcache())) {
+          has_gm_bypass_dcache_ = true;
+        }
+        if (call->op.same_as(tl::rng_init())) {
+          has_philox_rng_ = true;
+        }
+        if (call->op.same_as(tl::sync_warp())) {
+          has_cooperative_groups = true;
+        }
+        return ffi::WalkResult::Advance();
+      });
 
   // Conditionally include gemm.h when ascend_gemm_l1 is used
   if (has_gemm_l1_ && !has_gemm_l1_included_) {
@@ -691,66 +1101,76 @@ void CodeGenTileLangAscend::AddFunction(const PrimFunc &f) {
   } else {
     kernel_mode_ = AscendKernelMode::kVector;
   }
+}
 
-  auto global_symbol = f->GetAttr<ffi::String>(tvm::attr::kGlobalSymbol);
-  ICHECK(global_symbol) << "CodeGenTileLangAscend: Expect PrimFunc to have the "
-                           "global_symbol attribute";
-  current_function_name_ = global_symbol.value();
-  bool no_alias = f->HasNonzeroAttr(tirx::attr::kNoAlias);
+void CodeGenTileLangAscend::PrintFunctionSignature(
+    const ffi::String &function_name, const tirx::Function &func,
+    std::ostream &os) {
+  static const auto kGridConstantScope =
+      runtime::MemoryScope::Get("grid_constant");
+  bool no_alias = func->HasNonzeroAttr(tirx::attr::kNoAlias.name);
 
-  this->PrintFuncPrefix(stream);
-  CodeGenC::PrintType(f->ret_type, stream);
-  CodeGenC::PrintExtraAttrs(f, stream);
-  this->stream << " " << static_cast<std::string>(global_symbol.value()) << "(";
+  this->PrintFuncPrefix(os);
+  this->PrintType(func->ret_type, os);
+  this->PrintExtraAttrs(func, os);
+  os << " " << function_name << "(";
 
-  for (size_t i = 0; i < f->params.size(); ++i) {
-    tirx::Var v = f->params[i];
+  for (size_t i = 0; i < func->params.size(); ++i) {
+    Var v = func->params[i];
     std::string vid = AllocVarID(v.get());
     if (i != 0) {
-      stream << ", ";
+      os << ", ";
     }
-    if (v.dtype().is_handle()) {
-      if (auto *ptr = v->type_annotation.as<PointerTypeNode>()) {
-        if (ptr->storage_scope == "grid_constant") {
-          stream << "__grid_constant__ const ";
-          CodeGenC::PrintType(ptr->element_type, stream);
-          stream << ' ' << vid;
-          continue;
-        }
-      }
-
+    const auto *ptr = v->ty.as<PtrTypeObj>();
+    const auto *tt = v->ty.as<TensorTypeObj>();
+    if (ptr && ptr->scope == kGridConstantScope) {
+      os << "__grid_constant__ const ";
+      this->PrintType(ptr->element_type, os);
+      os << ' ' << vid;
+      continue;
+    }
+    if (ptr != nullptr || tt != nullptr) {
       auto it = alloc_storage_scope_.find(v.get());
       if (it != alloc_storage_scope_.end()) {
-        PrintStorageScope(it->second, stream);
+        PrintStorageScope(it->second, os);
       }
 
-      CodeGenC::PrintType(GetType(v), stream);
-      if (auto *ptr = v->type_annotation.as<PointerTypeNode>()) {
-        if (auto *prim = ptr->element_type.as<PrimTypeNode>()) {
-          RegisterHandleType(v.get(), prim->dtype);
+      if (ptr != nullptr) {
+        this->PrintType(v->ty, os);
+        if (auto *prim = ptr->element_type.as<PrimTypeObj>()) {
+          RegisterHandleType(v.get(), ffi::GetRef<PrimType>(prim));
         }
+      } else {
+        this->PrintType(tt->DataPtrType(), os);
+        RegisterHandleType(v.get(), tt->dtype);
       }
 
       if (no_alias) {
-        PrintRestrict(v, stream);
+        PrintRestrict(v, os);
       }
     } else {
-      CodeGenC::PrintType(GetType(v), stream);
+      this->PrintType(v->ty, os);
     }
-    stream << ' ' << vid;
+    os << ' ' << vid;
   }
-  stream << ") {\n";
-  this->PreFunctionBody(f);
-  int func_scope = this->BeginScope();
-  this->PrintStmt(f->body);
-  this->EndScope(func_scope);
-  this->PrintIndent();
-  this->stream << "}\n\n";
-  ICHECK(IsOutsideVF())
-      << "Ascend VF mode leaked after PrimFunc code generation";
+  os << ")";
 }
 
-void CodeGenTileLangAscend::PreFunctionBody(const PrimFunc &f) {
+void CodeGenTileLangAscend::AddFunction(const GlobalVar &gvar,
+                                        const tirx::Function &f) {
+  ICHECK(IsOutsideVF())
+      << "Ascend VF mode leaked across tirx::Function code generation";
+  auto global_symbol = f->GetAttr<ffi::String>(tvm::attr::kGlobalSymbol);
+  ICHECK(global_symbol.has_value())
+      << "CodeGenTileLangAscend: Expect tirx::Function to have the "
+         "global_symbol attribute";
+  current_function_name_ = static_cast<std::string>(global_symbol.value());
+  CodeGenTileLangCBase::AddFunction(gvar, f);
+  ICHECK(IsOutsideVF())
+      << "Ascend VF mode leaked after tirx::Function code generation";
+}
+
+void CodeGenTileLangAscend::PreFunctionBody(const tirx::Function &f) {
   this->stream << "  asc_init();\n";
   // Emit the function-entry #line anchor after the compiler prologue, so the
   // directive's line mapping is not consumed by generated code.
@@ -758,15 +1178,24 @@ void CodeGenTileLangAscend::PreFunctionBody(const PrimFunc &f) {
 }
 
 ffi::Array<Var>
-CodeGenTileLangAscend::CollectVFCaptures(const SBlockNode *op) const {
+CodeGenTileLangAscend::CollectVFCaptures(const RegionStmtObj *op) const {
   ffi::Array<Var> predefined;
-  for (const Buffer &buf : op->alloc_buffers) {
-    predefined.push_back(buf->data);
+  for (const Var &param : op->body_params) {
+    predefined.push_back(param);
   }
 
+  std::string block_name = GetCodeBlockName(op);
   ffi::Array<Var> undefined = UndefinedVars(op->body, predefined);
   ffi::Array<Var> captures;
-  std::unordered_set<const VarNode *> seen;
+  std::unordered_set<const VarObj *> seen;
+  std::unordered_map<std::string, Var> seen_names;
+  auto resolve_capture_name = [this](const Var &v) -> std::string {
+    auto it = var_idmap_.find(v.get());
+    std::string name =
+        (it != var_idmap_.end()) ? it->second : std::string(v->name);
+    std::replace(name.begin(), name.end(), '.', '_');
+    return name;
+  };
   for (const Var &var : undefined) {
     if (seen.count(var.get())) {
       continue;
@@ -775,39 +1204,77 @@ CodeGenTileLangAscend::CollectVFCaptures(const SBlockNode *op) const {
     // context, so their block index must not be captured. A plain __simd_vf__
     // helper has no such context, so block_idx is passed as a parameter.
     auto it = var_idmap_.find(var.get());
-    if (op->name_hint == "SIMT_VF" && it != var_idmap_.end() &&
+    if (block_name == "SIMT_VF" && it != var_idmap_.end() &&
         it->second == "block_idx") {
       continue;
     }
     seen.insert(var.get());
 
-    const DataType dtype = var->dtype;
-    ICHECK(dtype.lanes() == 1 &&
-           (dtype.is_int() || dtype.is_uint() || dtype.is_float() ||
-            dtype.is_handle() || dtype.is_bool()))
-        << op->name_hint << " capture variable `" << var
-        << "` has unsupported dtype `" << dtype
-        << "`. Only scalar int/uint/float/bool/handle are supported.";
+    const bool is_ptr = (var->ty.as<TensorTypeObj>() != nullptr) ||
+                        (var->ty.as<PtrTypeObj>() != nullptr);
+    if (const auto *prim = var->ty.as<PrimTypeObj>()) {
+      PrimType dtype = ffi::GetRef<PrimType>(prim);
+      ICHECK(dtype.lanes() == 1 &&
+             (tl::IsIntType(dtype) || tl::IsUIntType(dtype) ||
+              dtype.MatchesCode(DLDataTypeCode::kDLFloat) ||
+              IsPrimHandle(dtype) || tl::IsBoolType(dtype)))
+          << block_name << " capture variable `" << var
+          << "` has unsupported dtype `" << dtype
+          << "`. Only scalar int/uint/float/bool/handle are supported.";
+    } else {
+      ICHECK(is_ptr)
+          << block_name << " capture variable `" << var
+          << "` has unsupported type `" << var->ty << "`";
+    }
+
+    std::string resolved_name = resolve_capture_name(var);
+    if (auto prev_it = seen_names.find(resolved_name);
+        prev_it != seen_names.end()) {
+      const Var &prev = prev_it->second;
+      const bool prev_is_ptr = (prev->ty.as<TensorTypeObj>() != nullptr) ||
+                               (prev->ty.as<PtrTypeObj>() != nullptr);
+      ICHECK_EQ(is_ptr, prev_is_ptr)
+          << block_name << " capture variable `" << var
+          << "` collides on C identifier `" << resolved_name
+          << "` with incompatible kind `" << prev << "`";
+      if (is_ptr) {
+        ICHECK_EQ(GetPtrStorageScope(var.get()).name(),
+                  GetPtrStorageScope(prev.get()).name())
+            << block_name << " capture alias `" << var
+            << "` has mismatched storage scope vs `" << prev
+            << "` for C identifier `" << resolved_name << "`";
+        auto h1 = handle_data_type_.find(var.get());
+        auto h2 = handle_data_type_.find(prev.get());
+        if (h1 != handle_data_type_.end() && h2 != handle_data_type_.end()) {
+          ICHECK(ffi::StructuralEqual()(h1->second, h2->second))
+              << block_name << " capture alias `" << var
+              << "` has mismatched element dtype vs `" << prev
+              << "` for C identifier `" << resolved_name << "`";
+        }
+      }
+      continue;
+    }
+    seen_names.emplace(std::move(resolved_name), var);
     captures.push_back(var);
   }
   return captures;
 }
 
-void CodeGenTileLangAscend::EmitVFFunction(const SBlockNode *op,
+void CodeGenTileLangAscend::EmitVFFunction(const RegionStmtObj *op,
                                            const ffi::Array<Var> &captures,
                                            const std::string &helper_name,
                                            const std::string &func_attrs,
                                            VFMode vf_mode) {
   for (const auto &v : captures) {
-    if (v->type_annotation.as<PointerTypeNode>()) {
-      alloc_storage_scope_[v.get()] = GetPtrStorageScope(v);
+    if (v->ty.as<TensorTypeObj>() || v->ty.as<PtrTypeObj>()) {
+      alloc_storage_scope_[v.get()] = GetPtrStorageScope(v.get());
     }
   }
 
-  std::unordered_map<const VarNode *, std::string> saved_var_idmap;
+  std::unordered_map<const VarObj *, std::string> saved_var_idmap;
   saved_var_idmap.swap(var_idmap_);
-  NameSupply saved_name_supply = name_supply_;
-  name_supply_ = NameSupply();
+  UniqueNameSupply saved_name_supply = name_supply_;
+  name_supply_ = UniqueNameSupply();
   for (const auto &kv : saved_var_idmap) {
     var_idmap_[kv.first] = kv.second;
   }
@@ -816,23 +1283,32 @@ void CodeGenTileLangAscend::EmitVFFunction(const SBlockNode *op,
   // sanitized parameter name. The sanitized name is written back into the
   // body-local var_idmap_ so body references print the parameter, and recorded
   // in vf_param_name for use in the function signature.
-  std::unordered_map<const VarNode *, std::string> vf_param_name;
+  std::unordered_map<const VarObj *, std::string> vf_param_name;
+  std::unordered_map<std::string, std::string> sanitized_name_aliases;
   for (const auto &v : captures) {
     auto it = var_idmap_.find(v.get());
-    std::string name =
-        (it != var_idmap_.end()) ? it->second : std::string(v->name_hint);
+    std::string raw_name =
+        (it != var_idmap_.end()) ? it->second : std::string(v->name);
+    std::string name = raw_name;
     if (name.find('.') != std::string::npos) {
       std::replace(name.begin(), name.end(), '.', '_');
       var_idmap_[v.get()] = name;
+      sanitized_name_aliases.emplace(raw_name, name);
     }
     vf_param_name[v.get()] = name;
   }
-  // Reserve all capture parameter names in the fresh NameSupply so that
+  for (auto &kv : var_idmap_) {
+    if (auto sit = sanitized_name_aliases.find(kv.second);
+        sit != sanitized_name_aliases.end()) {
+      kv.second = sit->second;
+    }
+  }
+  // Reserve all capture parameter names in the fresh UniqueNameSupply so that
   // newly generated variables inside the VF body do not shadow them.
   for (const auto &v : captures) {
     auto it = var_idmap_.find(v.get());
     std::string cap_name =
-        (it != var_idmap_.end()) ? it->second : std::string(v->name_hint);
+        (it != var_idmap_.end()) ? it->second : std::string(v->name);
     name_supply_->ReserveName(cap_name, false);
   }
   // Render body to temporary stream
@@ -844,7 +1320,7 @@ void CodeGenTileLangAscend::EmitVFFunction(const SBlockNode *op,
     // the helper signature use the surrounding kernel ABI, so keeping them in
     // VF mode can change scalar capture types (for example fp8_e4_t).
     VFModeScope vf_mode_scope(this, vf_mode);
-    this->VisitStmt(op->body);
+    this->PrintStmt(op->body);
     helper_body = FixIndent(stream.str());
   }
   stream.str("");
@@ -859,7 +1335,7 @@ void CodeGenTileLangAscend::EmitVFFunction(const SBlockNode *op,
     if (it != var_idmap_.end()) {
       return it->second;
     }
-    return v->name_hint;
+    return std::string(v->name);
   };
 
   decl_stream << func_attrs << " " << helper_name << "(";
@@ -871,34 +1347,64 @@ void CodeGenTileLangAscend::EmitVFFunction(const SBlockNode *op,
     auto pit = vf_param_name.find(v.get());
     std::string vname =
         (pit != vf_param_name.end()) ? pit->second : resolve_var_name(v);
-    if (!v->type_annotation.as<PointerTypeNode>()) {
-      PrintType(v.dtype(), decl_stream);
+    const bool is_ptr =
+        (v->ty.as<TensorTypeObj>() != nullptr) ||
+        (v->ty.as<PtrTypeObj>() != nullptr);
+    if (!is_ptr) {
+      PrintType(v->ty, decl_stream);
       decl_stream << " " << vname;
     } else {
       auto scope_it = alloc_storage_scope_.find(v.get());
       if (scope_it != alloc_storage_scope_.end() &&
-          scope_it->second == "local.var") {
+          scope_it->second.name() == "local.var") {
         auto it = handle_data_type_.find(v.get());
+        PrimType elem_dtype = PrimType::Void();
+        bool has_elem_dtype = false;
         if (it != handle_data_type_.end()) {
-          PrintType(it->second, decl_stream);
+          elem_dtype = it->second;
+          has_elem_dtype = true;
+        } else if (const auto *tt = v->ty.as<TensorTypeObj>()) {
+          elem_dtype = tt->dtype;
+          has_elem_dtype = true;
+        } else if (const auto *pt = v->ty.as<PtrTypeObj>()) {
+          if (const auto *prim = pt->element_type.as<PrimTypeObj>()) {
+            elem_dtype = ffi::GetRef<PrimType>(prim);
+            has_elem_dtype = true;
+          }
+        }
+        if ((has_elem_dtype && IsHandleLocalVar(v.get(), elem_dtype)) ||
+            (!has_elem_dtype && IsHandleTaggedVar(v.get()))) {
+          decl_stream << "__ubuf__ void*";
+        } else if (has_elem_dtype) {
+          PrintType(elem_dtype, decl_stream);
         } else {
-          PrintType(v.dtype(), decl_stream);
+          PrintType(v->ty, decl_stream);
         }
         decl_stream << " " << vname;
       } else {
         auto it = handle_data_type_.find(v.get());
         if (it == handle_data_type_.end()) {
           for (const auto &kv : handle_data_type_) {
-            if (kv.first->name_hint == v->name_hint) {
+            if (kv.first->name == v->name) {
               it = handle_data_type_.find(kv.first);
               break;
             }
           }
         }
-        PrintStorageScope(GetPtrStorageScope(v), decl_stream);
+        PrintStorageScope(GetPtrStorageScope(v.get()), decl_stream);
         if (it != handle_data_type_.end()) {
           PrintType(it->second, decl_stream);
           decl_stream << "* " << vname;
+        } else if (const auto *tt = v->ty.as<TensorTypeObj>()) {
+          PrintType(tt->dtype, decl_stream);
+          decl_stream << "* " << vname;
+        } else if (const auto *pt = v->ty.as<PtrTypeObj>()) {
+          if (const auto *prim = pt->element_type.as<PrimTypeObj>()) {
+            PrintType(ffi::GetRef<PrimType>(prim), decl_stream);
+            decl_stream << "* " << vname;
+          } else {
+            decl_stream << "void* " << vname;
+          }
         } else {
           decl_stream << "void* " << vname;
         }
@@ -908,158 +1414,258 @@ void CodeGenTileLangAscend::EmitVFFunction(const SBlockNode *op,
   decl_stream << ") {\n" << helper_body << "}\n\n";
 }
 
-void CodeGenTileLangAscend::VisitStmt_(const SBlockNode *op) {
-  if (op->name_hint == "CUBE") {
-    if (kernel_mode_ == AscendKernelMode::kMix) {
-      PrintIndent();
-      stream << "if ASC_IS_AIC {\n";
-      int scope = BeginScope();
-      PrintStmt(op->body);
-      EndScope(scope);
-      PrintIndent();
-      stream << "}\n";
-    } else {
-      PrintStmt(op->body);
+void CodeGenTileLangAscend::Dispatch_(const RegionStmtObj *op) {
+  struct DtypeTagsGuard {
+    ffi::Map<Var, ffi::String> &ref;
+    ffi::Map<Var, ffi::String> saved;
+    bool active{false};
+    ~DtypeTagsGuard() {
+      if (active) {
+        ref = std::move(saved);
+      }
     }
-    return;
+  } dtype_tags_guard{dtype_tags_};
+  if (op->attrs.defined()) {
+    if (auto tags_val = op->attrs->dict.Get(tl::kDtypeTagsAttr)) {
+      if (auto tags = tags_val.value().try_cast<ffi::Map<Var, ffi::String>>()) {
+        dtype_tags_guard.saved = dtype_tags_;
+        dtype_tags_guard.active = true;
+        for (const auto &[k, v] : tags.value()) {
+          dtype_tags_.Set(k, v);
+        }
+      }
+    }
   }
-  if (op->name_hint == "VECTOR") {
-    if (kernel_mode_ == AscendKernelMode::kMix) {
-      PrintIndent();
-      stream << "if ASC_IS_AIV {\n";
-      int scope = BeginScope();
-      if (mix_aiv_count_ == 1) {
+  if (op->op.same_as(tl::region_op::code_block())) {
+    std::string block_name = GetCodeBlockName(op);
+    if (block_name == "CUBE") {
+      if (kernel_mode_ == AscendKernelMode::kMix) {
         PrintIndent();
-        stream << "if (asc_get_sub_block_id() == 0) {\n";
-        int active_aiv_scope = BeginScope();
+        stream << "if ASC_IS_AIC {\n";
+        int scope = BeginScope();
         PrintStmt(op->body);
-        EndScope(active_aiv_scope);
+        EndScope(scope);
         PrintIndent();
         stream << "}\n";
       } else {
         PrintStmt(op->body);
       }
-      EndScope(scope);
+      return;
+    }
+    if (block_name == "VECTOR") {
+      if (kernel_mode_ == AscendKernelMode::kMix) {
+        PrintIndent();
+        stream << "if ASC_IS_AIV {\n";
+        int scope = BeginScope();
+        if (mix_aiv_count_ == 1) {
+          PrintIndent();
+          stream << "if (asc_get_sub_block_id() == 0) {\n";
+          int active_aiv_scope = BeginScope();
+          PrintStmt(op->body);
+          EndScope(active_aiv_scope);
+          PrintIndent();
+          stream << "}\n";
+        } else {
+          PrintStmt(op->body);
+        }
+        EndScope(scope);
+        PrintIndent();
+        stream << "}\n";
+      } else {
+        PrintStmt(op->body);
+      }
+      return;
+    }
+    if (block_name == "SIMD_VF") {
+      if (!has_simd_inst_included_) {
+        preamble_stream_ << "#include <tl_templates/ascend/simd_inst.h>\n";
+        has_simd_inst_included_ = true;
+      }
+      auto captures = CollectVFCaptures(op);
+      int64_t vf_idx = simdvf_helper_counter_++;
+      if (op->attrs.defined()) {
+        if (auto val = op->attrs->dict.Get("tl.vf_source_index")) {
+          if (const auto *imm = val.value().as<IntImmObj>()) {
+            vf_idx = tl::IntImmVal(imm);
+          } else if (auto v = val.value().try_cast<int64_t>()) {
+            vf_idx = *v;
+          }
+        }
+      }
+      // Unrolling can clone a VF region while preserving its source index.
+      std::string helper_name = name_supply_->FreshName(
+          current_function_name_ + "_simd_vf_" + std::to_string(vf_idx));
+      EmitVFFunction(op, captures, helper_name, "__simd_vf__ inline void",
+                     VFMode::kSimd);
+
       PrintIndent();
-      stream << "}\n";
+      stream << helper_name << "(";
+      for (size_t i = 0; i < captures.size(); ++i) {
+        if (i != 0)
+          stream << ", ";
+        auto it = var_idmap_.find(captures[i].get());
+        stream << (it != var_idmap_.end()
+                       ? it->second
+                       : std::string(captures[i]->name));
+      }
+      stream << ");\n";
+      return;
+    }
+    if (block_name == "SIMT_VF") {
+      int64_t thread_x = 1, thread_y = 1, thread_z = 1;
+      // Detect the threadIdx.{x,y,z} extents with a visitor rather than
+      // assuming the launch_thread regions lead the block body. Earlier passes
+      // (e.g. buffer allocation planning) may emit alloc_tensor/decl_tensor
+      // statements before the thread bindings; a positional scan would then
+      // miss them and wrongly fall back to a single thread.
+      ffi::StructuralWalk<ffi::WalkOrder::kPostOrder>(
+          op->body,
+          [&](const RegionStmtObj *reg) -> ffi::Expected<ffi::WalkResult> {
+            if (!reg->op.same_as(tirx::launch_thread_op()) ||
+                reg->args.size() < 2U) {
+              return ffi::WalkResult::Advance();
+            }
+            const auto *tag_imm = reg->args[0].as<StringImmObj>();
+            const auto *ext_imm = reg->args[1].as<IntImmObj>();
+            if (tag_imm == nullptr || ext_imm == nullptr) {
+              return ffi::WalkResult::Advance();
+            }
+            int64_t ext = tl::IntImmVal(ext_imm);
+            if (tag_imm->value == "threadIdx.x") {
+              thread_x = ext;
+            } else if (tag_imm->value == "threadIdx.y") {
+              thread_y = ext;
+            } else if (tag_imm->value == "threadIdx.z") {
+              thread_z = ext;
+            }
+            return ffi::WalkResult::Advance();
+          });
+
+      auto captures = CollectVFCaptures(op);
+      int64_t vf_idx = simtvf_helper_counter_++;
+      if (op->attrs.defined()) {
+        if (auto val = op->attrs->dict.Get("tl.vf_source_index")) {
+          if (const auto *imm = val.value().as<IntImmObj>()) {
+            vf_idx = tl::IntImmVal(imm);
+          } else if (auto v = val.value().try_cast<int64_t>()) {
+            vf_idx = *v;
+          }
+        }
+      }
+      // Unrolling can clone a VF region while preserving its source index.
+      std::string helper_name = name_supply_->FreshName(
+          current_function_name_ + "_simt_vf_" + std::to_string(vf_idx));
+
+      int64_t total_threads = thread_x * thread_y * thread_z;
+      std::string func_attrs = "__simt_vf__ ";
+      if (total_threads > 0) {
+        func_attrs +=
+            "__launch_bounds__(" + std::to_string(total_threads) + ") ";
+      }
+      func_attrs += "inline void";
+      EmitVFFunction(op, captures, helper_name, func_attrs, VFMode::kSimt);
+
+      PrintIndent();
+      stream << "asc_vf_call<" << helper_name << ">(cce::dim3(" << thread_x;
+      if (thread_y > 1 || thread_z > 1) {
+        stream << ", " << thread_y;
+        if (thread_z > 1)
+          stream << ", " << thread_z;
+      }
+      stream << ")";
+      for (size_t i = 0; i < captures.size(); ++i) {
+        auto it = var_idmap_.find(captures[i].get());
+        stream << ", "
+               << (it != var_idmap_.end()
+                       ? it->second
+                       : std::string(captures[i]->name));
+      }
+      stream << ");\n";
+      return;
+    }
+    if (op->attrs.defined()) {
+      if (op->attrs->dict.Get("tl.simdvf_scope").has_value() ||
+          op->attrs->dict.Get("tl.simtvf_scope").has_value()) {
+        PrintStmt(op->body);
+        return;
+      }
+      if (auto val = op->attrs->dict.Get("pragma_unroll_factor");
+          val.has_value() && !op->args.empty()) {
+        if (const auto *loop_var = op->args[0].as<VarObj>()) {
+          if (const auto *imm = val.value().as<IntImmObj>()) {
+            unroll_factor_.insert_or_assign(GetRef<Var>(loop_var),
+                                            GetRef<IntImm>(imm));
+          } else if (auto factor = val.value().try_cast<int64_t>()) {
+            unroll_factor_.insert_or_assign(
+                GetRef<Var>(loop_var), IntImm(PrimType::Int(32), *factor));
+          }
+        }
+      }
+    }
+    CodeGenTileLangCBase::Dispatch_(op);
+    return;
+  }
+
+  if (op->op.same_as(tirx::launch_thread_op())) {
+    ICHECK_GE(op->args.size(), 2U);
+    ICHECK_GE(op->body_params.size(), 1U);
+    std::string thread_tag =
+        static_cast<std::string>(op->args[0].as_or_throw<StringImm>()->value);
+    Var var = op->body_params[0].as_or_throw<Var>();
+    if ((thread_tag == "threadIdx.x" || thread_tag == "threadIdx.y" ||
+         thread_tag == "threadIdx.z") &&
+        IsOutsideVF()) {
+      this->PrintStmt(op->body);
+      return;
+    }
+    if (thread_tag.find("threadIdx.") == std::string::npos &&
+        thread_tag.find("blockIdx.") == std::string::npos) {
+      PrintIndent();
+      PrintType(var->ty, stream);
+      stream << " " << AllocVarID(var.get()) << " = ";
+      if (thread_tag == "cthread") {
+        stream << "asc_get_sub_block_id()";
+      } else {
+        stream << "0";
+      }
+      stream << ";\n";
+    } else if (thread_tag == "blockIdx.x") {
+      var_idmap_[var.get()] = "block_idx";
     } else {
-      PrintStmt(op->body);
+      var_idmap_[var.get()] = thread_tag;
     }
+    this->PrintStmt(op->body);
     return;
   }
-  if (op->name_hint == "SIMD_VF") {
-    if (!has_simd_inst_included_) {
-      preamble_stream_ << "#include <tl_templates/ascend/simd_inst.h>\n";
-      has_simd_inst_included_ = true;
-    }
-    auto captures = CollectVFCaptures(op);
-    int64_t vf_idx = simdvf_helper_counter_++;
-    {
-      auto it = op->annotations.find("tl.vf_source_index");
-      if (it != op->annotations.end()) {
-        if (auto *imm = (*it).second.as<IntImmNode>()) {
-          vf_idx = imm->value;
+
+  if (op->op.same_as(tl::region_op::kernel_root()) && op->attrs.defined()) {
+    if (auto opt = op->attrs->dict.Get(tl::attr::kLocalVarInit)) {
+      if (auto map = opt.value().try_cast<ffi::Map<Var, PrimExpr>>()) {
+        for (const auto &[k, v] : map.value()) {
+          local_var_init_map_.Set(k, v);
         }
       }
     }
-    // Unrolling can clone a VF region while preserving its source index.
-    std::string helper_name = name_supply_->FreshName(
-        current_function_name_ + "_simd_vf_" + std::to_string(vf_idx));
-    EmitVFFunction(op, captures, helper_name, "__simd_vf__ inline void",
-                   VFMode::kSimd);
-
-    PrintIndent();
-    stream << helper_name << "(";
-    for (size_t i = 0; i < captures.size(); ++i) {
-      if (i != 0)
-        stream << ", ";
-      auto it = var_idmap_.find(captures[i].get());
-      stream << (it != var_idmap_.end() ? it->second
-                                        : std::string(captures[i]->name_hint));
-    }
-    stream << ");\n";
-    return;
   }
-  if (op->name_hint == "SIMT_VF") {
-    int64_t thread_x = 1, thread_y = 1, thread_z = 1;
-    // Detect the threadIdx.{x,y,z} extents with a visitor rather than assuming
-    // the thread_extent AttrStmts lead the block body. Earlier passes (e.g.
-    // buffer allocation planning) may emit AllocBuffer/DeclBuffer statements
-    // before the thread bindings; a positional scan would then miss them and
-    // wrongly fall back to a single thread.
-    tirx::PostOrderVisit(op->body, [&](const ffi::ObjectRef &node) {
-      const auto *attr = node.as<AttrStmtNode>();
-      if (attr == nullptr || attr->attr_key != tirx::attr::thread_extent) {
-        return;
-      }
-      const auto *iv = attr->node.as<IterVarNode>();
-      const auto *imm = attr->value.as<IntImmNode>();
-      if (iv == nullptr || imm == nullptr) {
-        return;
-      }
-      if (iv->thread_tag == "threadIdx.x") {
-        thread_x = imm->value;
-      } else if (iv->thread_tag == "threadIdx.y") {
-        thread_y = imm->value;
-      } else if (iv->thread_tag == "threadIdx.z") {
-        thread_z = imm->value;
-      }
-    });
 
-    auto captures = CollectVFCaptures(op);
-    int64_t vf_idx = simtvf_helper_counter_++;
-    {
-      auto it = op->annotations.find("tl.vf_source_index");
-      if (it != op->annotations.end()) {
-        if (auto *imm = (*it).second.as<IntImmNode>()) {
-          vf_idx = imm->value;
-        }
-      }
-    }
-    // Unrolling can clone a VF region while preserving its source index.
-    std::string helper_name = name_supply_->FreshName(
-        current_function_name_ + "_simt_vf_" + std::to_string(vf_idx));
-
-    int64_t total_threads = thread_x * thread_y * thread_z;
-    std::string func_attrs = "__simt_vf__ ";
-    if (total_threads > 0) {
-      func_attrs += "__launch_bounds__(" + std::to_string(total_threads) + ") ";
-    }
-    func_attrs += "inline void";
-    EmitVFFunction(op, captures, helper_name, func_attrs, VFMode::kSimt);
-
-    PrintIndent();
-    stream << "asc_vf_call<" << helper_name << ">(cce::dim3(" << thread_x;
-    if (thread_y > 1 || thread_z > 1) {
-      stream << ", " << thread_y;
-      if (thread_z > 1)
-        stream << ", " << thread_z;
-    }
-    stream << ")";
-    for (size_t i = 0; i < captures.size(); ++i) {
-      auto it = var_idmap_.find(captures[i].get());
-      stream << ", "
-             << (it != var_idmap_.end() ? it->second
-                                        : std::string(captures[i]->name_hint));
-    }
-    stream << ");\n";
-    return;
-  }
-  PrintStmt(op->body);
+  CodeGenTileLangCBase::Dispatch_(op);
 }
 
-void CodeGenTileLangAscend::VisitExpr_(const BroadcastNode *op,
+void CodeGenTileLangAscend::Dispatch_(const prim::BroadcastObj *op,
                                        std::ostream &os) { // NOLINT(*)
-  int lanes = static_cast<int>(Downcast<IntImm>(op->lanes)->value);
-  RejectGenericVectorInSimd("Broadcast", op->dtype);
+  PrimType op_ty = op->ty.as_or_throw<PrimType>();
+  auto lanes_opt = tl::AsConstInt(op->lanes);
+  ICHECK(lanes_opt.has_value()) << "Broadcast lanes must be constant";
+  int lanes = static_cast<int>(*lanes_opt);
+  RejectGenericVectorInSimd("Broadcast", op_ty);
 
   // Keep casts outside broadcasts so the vector value is converted as a
   // whole. Besides avoiding target-specific Broadcast(Cast(Call)) patterns,
   // this lets vector casts use packed conversion intrinsics such as
   // float2 -> bfloat16x2.
-  if (const auto *cast = op->value.as<CastNode>()) {
-    PrimExpr source = Broadcast(cast->value, op->lanes);
-    PrintExpr(Cast(op->dtype, source), os);
+  if (const auto *cast = op->value.as<prim::CastObj>()) {
+    PrimExpr source = prim::Broadcast(cast->value, op->lanes);
+    PrintExpr(prim::Cast(op_ty, source), os);
     return;
   }
 
@@ -1067,30 +1673,31 @@ void CodeGenTileLangAscend::VisitExpr_(const BroadcastNode *op,
   // leaves an opaque scalar RNG call under Broadcast, and target codegen
   // replaces the vector with one backend runtime call. Ascend's default 64-bit
   // vector width makes the FP32 case a float2.
-  const CallNode *rng_call = op->value.as<CallNode>();
+  const CallObj *rng_call = op->value.as<CallObj>();
   if (rng_call != nullptr) {
-    const CallNode *call = rng_call;
+    const CallObj *call = rng_call;
+    PrimType call_ty = call->ty.as_or_throw<PrimType>();
     if (call->op.same_as(tl::rng_rand_float()) && (lanes == 2 || lanes == 4) &&
-        call->dtype.is_float() && call->dtype.bits() == 32) {
+        call_ty.MatchesCode(DLDataTypeCode::kDLFloat) && call_ty.bits() == 32) {
       ICHECK_EQ(call->args.size(), 1);
-      const auto *dist = call->args[0].as<StringImmNode>();
+      const auto *dist = call->args[0].as<StringImmObj>();
       ICHECK(dist != nullptr) << "Ascend RNG distribution must be constant";
-      if (dist->value == "uniform" || dist->value == "normal") {
-        EmitPhiloxVectorFloat(os, dist->value, lanes);
+      std::string dist_str(dist->value);
+      if (dist_str == "uniform" || dist_str == "normal") {
+        EmitPhiloxVectorFloat(os, dist_str, lanes);
         return;
       }
     }
   }
 
-  if ((op->dtype.is_int() || op->dtype.is_uint()) && op->dtype.bits() == 8) {
-    const int64_t *p = as_const_int(op->value);
-    if (p) {
+  if ((tl::IsIntType(op_ty) || tl::IsUIntType(op_ty)) && op_ty.bits() == 8) {
+    auto p = tl::AsConstInt(op->value);
+    if (p.has_value()) {
       if (lanes == 4) {
         // make_int8x4
-        ICHECK(p);
         int64_t v = *p & 0xFF;
         v = (v << 24) | (v << 16) | (v << 8) | v;
-        if (op->dtype.is_uint()) {
+        if (tl::IsUIntType(op_ty)) {
           os << "(uint)" << v;
         } else {
           os << "(int)" << v;
@@ -1098,11 +1705,9 @@ void CodeGenTileLangAscend::VisitExpr_(const BroadcastNode *op,
         return;
       } else if (lanes == 32 && IsInsideSimtVF()) {
         // make_int8x32
-        const int64_t *p = as_const_int(op->value);
-        ICHECK(p);
         int64_t v = *p & 0xFF;
         v = (v << 24) | (v << 16) | (v << 8) | v;
-        if (op->dtype.is_uint()) {
+        if (tl::IsUIntType(op_ty)) {
           os << "make_ulonglong4(" << v << ", " << v << ", " << v << ", " << v
              << ")";
         } else {
@@ -1114,8 +1719,8 @@ void CodeGenTileLangAscend::VisitExpr_(const BroadcastNode *op,
     }
   }
 
-  if (op->dtype.is_float() && op->dtype.bits() == 32 &&
-      op->dtype.lanes() == 8) {
+  if (op_ty.MatchesElementType(DLDataTypeCode::kDLFloat, 32) &&
+      op_ty.lanes() == 8) {
     std::string v = PrintExpr(op->value);
     os << "make_ulonglong4(";
     for (int i = 0; i < 4; ++i) {
@@ -1127,16 +1732,16 @@ void CodeGenTileLangAscend::VisitExpr_(const BroadcastNode *op,
     return;
   }
 
-  if ((op->dtype.is_int() || op->dtype.is_uint()) && op->dtype.bits() == 4) {
+  if ((tl::IsIntType(op_ty) || tl::IsUIntType(op_ty)) && op_ty.bits() == 4) {
     bool fail = false;
-    const int64_t *p = as_const_int(op->value);
-    ICHECK(p) << "BroadcastNode " << op << " value: " << op->value
-              << " is not a constant";
+    auto p = tl::AsConstInt(op->value);
+    ICHECK(p.has_value()) << "BroadcastObj " << GetRef<PrimExpr>(op)
+                          << " value: " << op->value << " is not a constant";
     int64_t v = *p & 0xF;
 
     if (lanes == 4) {
       v = (v << 12) | (v << 8) | (v << 4) | v;
-      if (op->dtype.is_uint()) {
+      if (tl::IsUIntType(op_ty)) {
         os << "(uint16_t)" << v;
       } else {
         os << "(int16_t)" << v;
@@ -1145,19 +1750,19 @@ void CodeGenTileLangAscend::VisitExpr_(const BroadcastNode *op,
       v = (v << 28) | (v << 24) | (v << 20) | (v << 16) | (v << 12) | (v << 8) |
           (v << 4) | v;
       if (lanes == 8) {
-        if (op->dtype.is_uint()) {
+        if (tl::IsUIntType(op_ty)) {
           os << "(uint)" << v;
         } else {
           os << "(int)" << v;
         }
       } else if (lanes == 16 || lanes == 32) {
         os << "make_";
-        PrintType(op->dtype, os);
+        PrintType(op_ty, os);
         os << '(';
         for (int i = 0; i < lanes / 8; ++i) {
           if (i != 0)
             os << ", ";
-          if (op->dtype.is_uint()) {
+          if (tl::IsUIntType(op_ty)) {
             os << "(uint)" << v;
           } else {
             os << "(int)" << v;
@@ -1177,10 +1782,11 @@ void CodeGenTileLangAscend::VisitExpr_(const BroadcastNode *op,
   // Legacy packed broadcast carriers do not denote addressable SIMT vectors,
   // so materialize them lane by lane.
   const bool is_packed_16 =
-      (op->dtype.is_float16() || op->dtype.is_bfloat16()) && lanes <= 8 &&
-      lanes % 2 == 0;
+      (op_ty.MatchesElementType(DLDataTypeCode::kDLFloat, 16) ||
+       op_ty.MatchesElementType(DLDataTypeCode::kDLBfloat, 16)) &&
+      lanes <= 8 && lanes % 2 == 0;
   const bool is_packed_predicate =
-      op->dtype.is_bool() && lanes > 4 && lanes <= 8 && lanes % 2 == 0;
+      tl::IsBoolType(op_ty) && lanes > 4 && lanes <= 8 && lanes % 2 == 0;
   if (is_packed_16 || is_packed_predicate) {
     // Small FP16/BF16 vectors and wide predicates use uint carriers in
     // generated Ascend C. Materialize the carrier lane by lane instead of
@@ -1190,15 +1796,15 @@ void CodeGenTileLangAscend::VisitExpr_(const BroadcastNode *op,
     TVM_FFI_ICHECK_LE(lanes, 8)
         << "Ascend packed Broadcast supports at most 8 lanes outside SIMD "
            "intrinsics, got "
-        << op->dtype;
+        << op_ty;
     std::string result = name_supply_->FreshName("_");
     PrintIndent();
-    PrintType(op->dtype, stream);
+    PrintType(op_ty, stream);
     stream << ' ' << result << ";\n";
     SSAOperationScope ssa_scope(this);
-    std::string value = SSAGetID(PrintExpr(op->value), op->value.dtype());
+    std::string value = SSAGetID(PrintExpr(op->value), op->value.ty());
     for (int i = 0; i < lanes; ++i) {
-      PrintVecElemStore(result, op->dtype, i, value);
+      PrintVecElemStore(result, op_ty, i, value);
     }
     os << result;
     return;
@@ -1206,7 +1812,7 @@ void CodeGenTileLangAscend::VisitExpr_(const BroadcastNode *op,
 
   std::string v = PrintExpr(op->value);
   os << "make_";
-  PrintType(op->dtype, os);
+  PrintType(op_ty, os);
   os << '(';
   for (int i = 0; i < lanes; ++i) {
     if (i != 0)
@@ -1216,12 +1822,15 @@ void CodeGenTileLangAscend::VisitExpr_(const BroadcastNode *op,
   os << ')';
 }
 
-void CodeGenTileLangAscend::VisitExpr_(const RampNode *op,
+void CodeGenTileLangAscend::Dispatch_(const prim::RampObj *op,
                                        std::ostream &os) { // NOLINT(*)
-  int lanes = static_cast<int>(Downcast<IntImm>(op->lanes)->value);
-  ValidateGenericVectorType("Ramp", op->dtype);
+  PrimType op_ty = op->ty.as_or_throw<PrimType>();
+  auto lanes_opt = tl::AsConstInt(op->lanes);
+  ICHECK(lanes_opt.has_value()) << "Ramp lanes must be constant";
+  int lanes = static_cast<int>(*lanes_opt);
+  ValidateGenericVectorType("Ramp", op_ty);
   os << "make_";
-  PrintType(op->dtype, os);
+  PrintType(op_ty, os);
   os << '(';
   for (int i = 0; i < lanes; ++i) {
     if (i != 0) {
@@ -1233,17 +1842,17 @@ void CodeGenTileLangAscend::VisitExpr_(const RampNode *op,
   os << ')';
 }
 
-std::string
-CodeGenTileLangAscend::ResolveSimdIntrinsicName_(const Call &call,
-                                                 DataType result_dtype) const {
-  const std::string op_name = Downcast<Op>(call->op)->name;
+std::string CodeGenTileLangAscend::ResolveSimdIntrinsicName_(
+    const Call &call, const PrimType &result_dtype) const {
+  const std::string op_name = call->op.as_or_throw<Op>()->name;
   const std::string intrinsic_name =
       op_name.substr(std::string(kSimdOpPrefix).size());
 
   // Both zeroing and merging calls use the same precision wrapper. Merging
   // calls are void, so their actual result dtype is supplied by the caller.
   if (intrinsic_name == "vdiv") {
-    const bool is_f32 = result_dtype.is_float() && result_dtype.bits() == 32;
+    const bool is_f32 =
+        result_dtype.MatchesElementType(DLDataTypeCode::kDLFloat, 32);
     const SfuPrecision prec = ResolveSfuPrecision(call, result_dtype,
                                                   (is_f32 && !enable_fast_math_)
                                                       ? SfuPrecision::kExact
@@ -1267,7 +1876,9 @@ CodeGenTileLangAscend::ResolveSimdIntrinsicName_(const Call &call,
 void CodeGenTileLangAscend::PrintSimdCall_(const Call &call,
                                            size_t num_expr_args,
                                            std::ostream &os) {
-  os << "simd_inst::" << ResolveSimdIntrinsicName_(call, call->dtype) << "(";
+  const PrimType result_dtype =
+      call->ty.as<PrimType>().value_or(PrimType::Void());
+  os << "simd_inst::" << ResolveSimdIntrinsicName_(call, result_dtype) << "(";
   for (size_t i = 0; i < call->args.size(); ++i) {
     if (i != 0) {
       os << ", ";
@@ -1276,13 +1887,13 @@ void CodeGenTileLangAscend::PrintSimdCall_(const Call &call,
       PrintExpr(call->args[i], os);
     } else {
       // Trailing arguments name control enums and must stay unquoted.
-      os << Downcast<StringImm>(call->args[i])->value;
+      os << call->args[i].as_or_throw<StringImm>()->value;
     }
   }
   os << ")";
 }
 
-bool CodeGenTileLangAscend::EmitSimdMergingCall(const CallNode *op,
+bool CodeGenTileLangAscend::EmitSimdMergingCall(const CallObj *op,
                                                 std::ostream &os) {
   std::string intrinsic_name;
   if (!IsSimdMergingCall(op, &intrinsic_name)) {
@@ -1292,18 +1903,78 @@ bool CodeGenTileLangAscend::EmitSimdMergingCall(const CallNode *op,
   ICHECK_GE(op->args.size(), 3)
       << "Legalized MODE_MERGING call must contain a destination, operands, "
          "and mode";
-  ICHECK(op->args[0].dtype().is_handle())
+  const bool arg0_is_handle =
+      op->args[0]->ty.as<PtrTypeObj>() != nullptr ||
+      (op->args[0]->ty.as<PrimTypeObj>() != nullptr &&
+       IsPrimHandle(op->args[0]->ty.as_or_throw<PrimType>()));
+  ICHECK(arg0_is_handle)
       << "Legalized MODE_MERGING destination must be a pointer";
+  PrimType dtype = op->args[1]->ty.as_or_throw<PrimType>();
   std::string resolved_name =
-      ResolveSimdIntrinsicName_(GetRef<Call>(op), op->args[1].dtype());
-  DataType dtype = op->args[1].dtype();
+      ResolveSimdIntrinsicName_(GetRef<Call>(op), dtype);
+  const auto *destination = op->args[0].as<CallObj>();
+  auto extract_tvm_access_ptr_var = [](const Expr &arg) -> const VarObj * {
+    if (const auto *var = arg.as<VarObj>()) {
+      return var;
+    }
+    if (const auto *dcall = arg.as<CallObj>();
+        dcall && dcall->op.same_as(tirx::tensor_data_ptr_op()) &&
+        dcall->args.size() == 1U) {
+      return dcall->args[0].as<VarObj>();
+    }
+    return nullptr;
+  };
+  const VarObj *dest_var = nullptr;
+  if (destination != nullptr) {
+    if ((destination->op.same_as(tirx::address_of_op()) ||
+         destination->op.same_as(tl::access_ptr())) &&
+        !destination->args.empty()) {
+      if (const auto *load = destination->args[0].as<TensorLoadObj>()) {
+        if (auto tv = load->source.as<TensorVar>()) {
+          dest_var = tv.value().get();
+        } else {
+          dest_var = load->source.as<VarObj>();
+        }
+      } else if (const auto *var = destination->args[0].as<VarObj>()) {
+        dest_var = var;
+      }
+    } else if (destination->op.same_as(tl::tvm_access_ptr()) &&
+               destination->args.size() >= 2U) {
+      dest_var = extract_tvm_access_ptr_var(destination->args[1]);
+    }
+  }
   if (intrinsic_name == "vdup") {
     // Scalar broadcast overloads are selected by the destination vector type.
-    const auto *destination = op->args[0].as<CallNode>();
     ICHECK(destination &&
-           destination->op.same_as(tirx::builtin::address_of()) &&
-           destination->args.size() == 1);
-    dtype = destination->args[0].dtype();
+           (((destination->op.same_as(tirx::address_of_op()) ||
+              destination->op.same_as(tl::access_ptr())) &&
+             !destination->args.empty()) ||
+            (destination->op.same_as(tl::tvm_access_ptr()) &&
+             destination->args.size() >= 3U)))
+        << "Legalized MODE_MERGING vdup destination must be address_of, "
+           "tl.access_ptr, or tl.tvm_access_ptr, got "
+        << op->args[0];
+    if (destination->op.same_as(tl::tvm_access_ptr())) {
+      if (auto prim = destination->args[0]->ty.as<PrimType>()) {
+        dtype = prim.value();
+      } else if (dest_var != nullptr) {
+        if (const auto *tt = dest_var->ty.as<TensorTypeObj>()) {
+          dtype = tt->dtype;
+        } else if (const auto *pt = dest_var->ty.as<PtrTypeObj>()) {
+          dtype = pt->element_type.as_or_throw<PrimType>();
+        } else {
+          auto it = handle_data_type_.find(dest_var);
+          ICHECK(it != handle_data_type_.end())
+              << "Cannot infer vdup destination dtype from " << op->args[0];
+          dtype = it->second;
+        }
+      } else {
+        LOG(FATAL) << "Cannot infer vdup destination dtype from "
+                   << op->args[0];
+      }
+    } else {
+      dtype = destination->args[0]->ty.as_or_throw<PrimType>();
+    }
   }
 
   // Use CCE merging for the validated overloads of these C API wrappers.
@@ -1320,12 +1991,40 @@ bool CodeGenTileLangAscend::EmitSimdMergingCall(const CallNode *op,
   if (!use_wrapper && intrinsic_name == "vdupv") {
     resolved_name = "vdup";
   }
-  os << (use_wrapper ? "simd_inst::" : "::") << resolved_name << "(*(";
-  PrintExpr(op->args[0], os);
-  os << ")";
+  auto is_local_var_buffer = [this](const VarObj *var) -> bool {
+    if (var == nullptr) {
+      return false;
+    }
+    auto scope_it = alloc_storage_scope_.find(var);
+    if (scope_it != alloc_storage_scope_.end()) {
+      return scope_it->second.name() == "local.var";
+    }
+    if (const auto *tt = var->ty.as<TensorTypeObj>()) {
+      return tt->scope.name() == "local.var";
+    }
+    if (const auto *pt = var->ty.as<PtrTypeObj>()) {
+      return pt->scope.name() == "local.var";
+    }
+    return false;
+  };
+  os << (use_wrapper ? "simd_inst::" : "::") << resolved_name << "(";
+  if (is_local_var_buffer(dest_var)) {
+    if (destination != nullptr &&
+        destination->op.same_as(tl::tvm_access_ptr()) &&
+        destination->args.size() >= 3U) {
+      PrimExpr offset = destination->args[2].as_or_throw<PrimExpr>();
+      ICHECK(tl::IsConstInt(offset, 0))
+          << "local.var tvm_access_ptr expects zero offset, got " << offset;
+    }
+    os << GetVarID(dest_var);
+  } else {
+    os << "*(";
+    PrintExpr(op->args[0], os);
+    os << ")";
+  }
   for (size_t i = 1; i < op->args.size(); ++i) {
     os << ", ";
-    if (const auto *string_arg = op->args[i].as<StringImmNode>()) {
+    if (const auto *string_arg = op->args[i].as<StringImmObj>()) {
       os << string_arg->value;
     } else {
       PrintExpr(op->args[i], os);
@@ -1370,7 +2069,7 @@ void CodeGenTileLangAscend::EmitCApiCall_(
   stream << ");\n";
 }
 
-void CodeGenTileLangAscend::EmitPipeBarrier_(const CallNode *op) {
+void CodeGenTileLangAscend::EmitPipeBarrier_(const CallObj *op) {
   ICHECK_EQ(op->args.size(), 1)
       << "tl.ascend_pipe_barrier expects exactly 1 argument (pipe_t string)";
   const std::string pipe =
@@ -1392,7 +2091,7 @@ void CodeGenTileLangAscend::EmitPipeBarrier_(const CallNode *op) {
   }
 }
 
-void CodeGenTileLangAscend::EmitHardEventSync_(const CallNode *op,
+void CodeGenTileLangAscend::EmitHardEventSync_(const CallObj *op,
                                                bool notify) {
   const char *intrinsic = notify ? "tl.ascend_set_flag" : "tl.ascend_wait_flag";
   ICHECK_EQ(op->args.size(), 2)
@@ -1409,7 +2108,7 @@ void CodeGenTileLangAscend::EmitHardEventSync_(const CallNode *op,
          << "));\n";
 }
 
-void CodeGenTileLangAscend::EmitCrossCoreSync_(const CallNode *op,
+void CodeGenTileLangAscend::EmitCrossCoreSync_(const CallObj *op,
                                                bool arrive) {
   const char *intrinsic = arrive ? "tl.ascend_cross_core_set_flag"
                                  : "tl.ascend_cross_core_wait_flag";
@@ -1426,23 +2125,39 @@ void CodeGenTileLangAscend::EmitCrossCoreSync_(const CallNode *op,
          << ", " << flag_id << ");\n";
 }
 
-void CodeGenTileLangAscend::EmitGmToUbufCopy_(const CallNode *op) {
+void CodeGenTileLangAscend::EmitGmToUbufCopy_(const CallObj *op) {
   ICHECK_EQ(op->args.size(), 11)
       << "tl.ascend_copy_gm_to_ubuf expects exactly 11 arguments";
 
   // burstLen and stride use bytes; right_pad uses elements of the buffer dtype.
   std::string pointer_type = "uint8_t";
-  const auto *right_pad = op->args[6].as<IntImmNode>();
-  if (right_pad && right_pad->value != 0) {
-    DataType element_type = op->args[0].dtype();
-    if (element_type.is_handle()) {
-      if (const auto *call = op->args[0].as<CallNode>()) {
-        if (!call->args.empty()) {
-          element_type = call->args[0].dtype();
+  const auto *right_pad = op->args[6].as<IntImmObj>();
+  if (right_pad && tl::IntImmVal(right_pad) != 0) {
+    ffi::Optional<PrimType> element_type;
+    if (auto prim = op->args[0]->ty.as<PrimType>()) {
+      if (!prim.value().IsVoid()) {
+        element_type = prim.value();
+      }
+    } else if (const auto *ptr = op->args[0]->ty.as<PtrTypeObj>()) {
+      if (auto elem_prim = ptr->element_type.as<PrimType>()) {
+        if (!elem_prim.value().IsVoid()) {
+          element_type = elem_prim.value();
         }
       }
     }
-    const int bits = element_type.bits();
+    if (const auto *call = op->args[0].as<CallObj>()) {
+      if (!call->args.empty()) {
+        if (auto arg_prim = call->args[0]->ty.as<PrimType>()) {
+          if (!arg_prim.value().IsVoid()) {
+            element_type = arg_prim.value();
+          }
+        }
+      }
+    }
+    ICHECK(element_type.has_value())
+        << "Cannot infer element type for Ascend padded GM->UB copy from "
+        << op->args[0];
+    const int bits = element_type.value().bits();
     ICHECK(bits == 8 || bits == 16 || bits == 32)
         << "Ascend padded GM->UB copy supports 8/16/32-bit elements, got "
         << bits;
@@ -1463,7 +2178,7 @@ void CodeGenTileLangAscend::EmitGmToUbufCopy_(const CallNode *op) {
                  {op->args[10]}});
 }
 
-void CodeGenTileLangAscend::EmitUbufToGmCopy_(const CallNode *op) {
+void CodeGenTileLangAscend::EmitUbufToGmCopy_(const CallObj *op) {
   ICHECK_EQ(op->args.size(), 8)
       << "tl.ascend_copy_ubuf_to_gm expects exactly 8 arguments";
 
@@ -1478,7 +2193,7 @@ void CodeGenTileLangAscend::EmitUbufToGmCopy_(const CallNode *op) {
                  {op->args[7]}});
 }
 
-void CodeGenTileLangAscend::EmitGmToL1Copy_(const CallNode *op) {
+void CodeGenTileLangAscend::EmitGmToL1Copy_(const CallObj *op) {
   ICHECK(op->args.size() == 12 || op->args.size() == 14)
       << "tl.ascend_copy_gm_to_cbuf expects 12 or 14 arguments";
 
@@ -1517,7 +2232,7 @@ void CodeGenTileLangAscend::EmitGmToL1Copy_(const CallNode *op) {
                  {op->args[8]}});
 }
 
-void CodeGenTileLangAscend::EmitL0cToUbufCopy_(const CallNode *op) {
+void CodeGenTileLangAscend::EmitL0cToUbufCopy_(const CallObj *op) {
   ICHECK_EQ(op->args.size(), 26)
       << "tl.ascend_copy_matrix_cc_to_ub expects exactly 26 arguments";
 
@@ -1541,7 +2256,7 @@ void CodeGenTileLangAscend::EmitL0cToUbufCopy_(const CallNode *op) {
                  {op->args[9]}});
 }
 
-void CodeGenTileLangAscend::EmitL0cToGmCopy_(const CallNode *op) {
+void CodeGenTileLangAscend::EmitL0cToGmCopy_(const CallObj *op) {
   ICHECK_EQ(op->args.size(), 25)
       << "tl.ascend_copy_matrix_cc_to_gm expects exactly 25 arguments";
 
@@ -1564,17 +2279,18 @@ void CodeGenTileLangAscend::EmitL0cToGmCopy_(const CallNode *op) {
                  {op->args[8]}});
 }
 
-void CodeGenTileLangAscend::EmitSetCopyPadValue_(const CallNode *op) {
+void CodeGenTileLangAscend::EmitSetCopyPadValue_(const CallObj *op) {
   ICHECK_EQ(op->args.size(), 1)
       << "tl.ascend_set_copy_pad_value expects exactly 1 argument";
-  const int bit_width = op->args[0].dtype().bits();
+  PrimType arg_ty = op->args[0]->ty.as_or_throw<PrimType>();
+  const int bit_width = arg_ty.bits();
   ICHECK(bit_width == 8 || bit_width == 16 || bit_width == 32)
-      << "Data type: " << op->args[0].dtype() << " is not supported in ascend";
+      << "Data type: " << arg_ty << " is not supported in ascend";
 
   const std::string value = PrintExpr(op->args[0]);
   const std::string target_value = name_supply_->FreshName("__asc_pad_val");
   PrintIndent();
-  PrintType(op->args[0].dtype(), stream);
+  PrintType(arg_ty, stream);
   stream << " " << target_value << " = " << value << ";\n";
 
   PrintIndent();
@@ -1582,7 +2298,7 @@ void CodeGenTileLangAscend::EmitSetCopyPadValue_(const CallNode *op) {
          << "_t*>(&" << target_value << "));\n";
 }
 
-void CodeGenTileLangAscend::EmitFillL1_(const CallNode *op) {
+void CodeGenTileLangAscend::EmitFillL1_(const CallObj *op) {
   constexpr const char *kIntrinsic = "tl.ascend_fill_l1";
   ICHECK_EQ(op->args.size(), 7) << kIntrinsic << " expects exactly 7 arguments";
   const int64_t fill_word_bits =
@@ -1605,7 +2321,7 @@ void CodeGenTileLangAscend::EmitFillL1_(const CallNode *op) {
          << "), .dst_gap = static_cast<uint64_t>(" << arguments[5] << ")});\n";
 }
 
-void CodeGenTileLangAscend::EmitL1ToL0Copy_(const CallNode *op, bool is_l0a) {
+void CodeGenTileLangAscend::EmitL1ToL0Copy_(const CallObj *op, bool is_l0a) {
   const char *intrinsic =
       is_l0a ? "tl.ascend_load_cbuf_to_ca" : "tl.ascend_load_cbuf_to_cb";
   ICHECK_EQ(op->args.size(), 9)
@@ -1626,7 +2342,7 @@ void CodeGenTileLangAscend::EmitL1ToL0Copy_(const CallNode *op, bool is_l0a) {
                                 {op->args[7]}});
 }
 
-void CodeGenTileLangAscend::EmitMxSfLoad_(const CallNode *op, bool is_l0a) {
+void CodeGenTileLangAscend::EmitMxSfLoad_(const CallObj *op, bool is_l0a) {
   const char *intrinsic =
       is_l0a ? "tl.ascend_load_ca_sf" : "tl.ascend_load_cb_sf";
   ICHECK_EQ(op->args.size(), 8)
@@ -1645,7 +2361,7 @@ void CodeGenTileLangAscend::EmitMxSfLoad_(const CallNode *op, bool is_l0a) {
                  {op->args[7]}});
 }
 
-void CodeGenTileLangAscend::EmitUbufToL1Copy_(const CallNode *op) {
+void CodeGenTileLangAscend::EmitUbufToL1Copy_(const CallObj *op) {
   ICHECK_EQ(op->args.size(), 7)
       << "tl.ascend_copy_ubuf_to_cbuf expects exactly 7 arguments";
 
@@ -1658,7 +2374,7 @@ void CodeGenTileLangAscend::EmitUbufToL1Copy_(const CallNode *op) {
                                    {op->args[6]}});
 }
 
-void CodeGenTileLangAscend::EmitNd2NzScatter_(const CallNode *op) {
+void CodeGenTileLangAscend::EmitNd2NzScatter_(const CallObj *op) {
   auto geometry = tl::ParseNd2NzGeometry(op, true);
   if (geometry.Empty())
     return;
@@ -1678,7 +2394,7 @@ void CodeGenTileLangAscend::EmitNd2NzScatter_(const CallNode *op) {
                  {op->args[1], "(__ubuf__ " + dst_dtype + "*)(", ")"}});
 }
 
-void CodeGenTileLangAscend::EmitNd2NzPostCopy_(const CallNode *op) {
+void CodeGenTileLangAscend::EmitNd2NzPostCopy_(const CallObj *op) {
   auto geometry = tl::ParseNd2NzGeometry(op, false);
   if (geometry.Empty())
     return;
@@ -1696,7 +2412,7 @@ void CodeGenTileLangAscend::EmitNd2NzPostCopy_(const CallNode *op) {
          << ");\n";
 }
 
-void CodeGenTileLangAscend::EmitMad_(const CallNode *op, bool is_mx) {
+void CodeGenTileLangAscend::EmitMad_(const CallObj *op, bool is_mx) {
   const char *intrinsic = is_mx ? "tl.ascend_mad_mx" : "tl.ascend_mad";
   ICHECK_EQ(op->args.size(), 10)
       << intrinsic << " expects exactly 10 arguments";
@@ -1712,7 +2428,7 @@ void CodeGenTileLangAscend::EmitMad_(const CallNode *op, bool is_mx) {
                                                      {op->args[9]}});
 }
 
-void CodeGenTileLangAscend::EmitGemmL1_(const CallNode *op) {
+void CodeGenTileLangAscend::EmitGemmL1_(const CallObj *op) {
   constexpr const char *kIntrinsic = "tl.ascend_gemm_l1";
   ICHECK_EQ(op->args.size(), 12)
       << kIntrinsic << " expects exactly 12 arguments";
@@ -1735,7 +2451,7 @@ void CodeGenTileLangAscend::EmitGemmL1_(const CallNode *op) {
                                       {op->args[11]}});
 }
 
-void CodeGenTileLangAscend::EmitBlockscaledGemmL1_(const CallNode *op) {
+void CodeGenTileLangAscend::EmitBlockscaledGemmL1_(const CallObj *op) {
   constexpr const char *kIntrinsic = "tl.ascend_blockscaled_gemm_l1";
   ICHECK_EQ(op->args.size(), 18)
       << kIntrinsic << " expects exactly 18 arguments";
@@ -1771,7 +2487,7 @@ void CodeGenTileLangAscend::EmitBlockscaledGemmL1_(const CallNode *op) {
                  {op->args[17]}});
 }
 
-bool CodeGenTileLangAscend::EmitAscendMemoryCall_(const CallNode *op) {
+bool CodeGenTileLangAscend::EmitAscendMemoryCall_(const CallObj *op) {
   if (op->op.same_as(tl::ascend_copy_gm_to_ubuf())) {
     EmitGmToUbufCopy_(op);
   } else if (op->op.same_as(tl::ascend_set_copy_pad_value())) {
@@ -1811,20 +2527,31 @@ bool CodeGenTileLangAscend::EmitAscendMemoryCall_(const CallNode *op) {
   return true;
 }
 
-void CodeGenTileLangAscend::VisitExpr_(const CallNode *op, std::ostream &os) {
+void CodeGenTileLangAscend::Dispatch_(const prim::BitwiseNotObj *op,
+                                       std::ostream &os) {
+  PrimType op_ty = op->ty.as_or_throw<PrimType>();
+  if (op_ty.lanes() > 1) {
+    RejectGenericVectorInSimd("bitwise Not", op_ty);
+    if (tl::IsBoolType(op_ty) && op_ty.lanes() <= 8) {
+      EmitSimtVectorPredicateNot(op->a, op_ty, os);
+      return;
+    }
+  }
+  CodeGenC::Dispatch_(op, os);
+}
+
+void CodeGenTileLangAscend::Dispatch_(const CallObj *op, std::ostream &os) {
   std::string simd_op_name;
   if (IsSimdOp(op, &simd_op_name)) {
     if (!IsInsideSimdVF()) {
       LOG(FATAL) << simd_op_name << " can only be emitted inside SimdVF";
     }
   }
-  if (op->op.same_as(builtin::bitwise_not()) && op->dtype.lanes() > 1) {
-    RejectGenericVectorInSimd("bitwise Not", op->dtype);
-    if (op->dtype.is_vector_bool() && op->dtype.lanes() <= 8) {
-      ICHECK_EQ(op->args.size(), 1U);
-      EmitSimtVectorPredicateNot(op->args[0], op->dtype, os);
-      return;
-    }
+  if (op->op.same_as(tl::tl_cast_op())) {
+    ICHECK_GE(op->args.size(), 1U);
+    EmitCast_(op->args[0].as_or_throw<PrimExpr>(),
+              op->ty.as_or_throw<PrimType>(), os);
+    return;
   }
   if (EmitSimdMergingCall(op, os)) {
     return;
@@ -1832,9 +2559,25 @@ void CodeGenTileLangAscend::VisitExpr_(const CallNode *op, std::ostream &os) {
   if (EmitAscendMemoryCall_(op)) {
     return;
   }
-  if (op->op.same_as(builtin::reinterpret())) {
+  if (op->op.same_as(tirx::reinterpret_op())) {
+    if (const auto *ptr_ty = op->ty.as<PtrTypeObj>()) {
+      const auto *elem_prim = ptr_ty->element_type.as<PrimTypeObj>();
+      if (elem_prim != nullptr &&
+          ffi::GetRef<PrimType>(elem_prim).IsVoid() &&
+          ptr_ty->scope.name() == "global" && op->args.size() == 1U) {
+        if (const auto *load = op->args[0].as<TensorLoadObj>()) {
+          if (const auto *buf_var = load->source.as<VarObj>();
+              IsHandleTaggedVar(buf_var) ||
+              (load->ty.as<PrimTypeObj>() != nullptr &&
+               IsPrimHandle(load->ty.as_or_throw<PrimType>()))) {
+            PrintExpr(op->args[0], os);
+            return;
+          }
+        }
+      }
+    }
     SSAOperationScope ssa_scope(this);
-    CodeGenC::VisitExpr_(op, os);
+    CodeGenC::Dispatch_(op, os);
     return;
   }
   if (op->op.same_as(tl::device_assert())) {
@@ -1894,8 +2637,9 @@ void CodeGenTileLangAscend::VisitExpr_(const CallNode *op, std::ostream &os) {
     ICHECK_EQ(op->args.size(), 3)
         << "tl.ascend_get_buf expects exactly 3 arguments "
            "(pipe string, buf_id, mode)";
-    std::string pipe_str = Downcast<StringImm>(op->args[0])->value;
-    int64_t mode = Downcast<IntImm>(op->args[2])->value;
+    std::string pipe_str =
+        static_cast<std::string>(op->args[0].as_or_throw<StringImm>()->value);
+    int64_t mode = tl::IntImmVal(op->args[2].as_or_throw<IntImm>());
     this->PrintIndent();
     this->stream << "asc_lock(" << pipe_str << ", ";
     this->PrintExpr(op->args[1], this->stream);
@@ -1906,8 +2650,9 @@ void CodeGenTileLangAscend::VisitExpr_(const CallNode *op, std::ostream &os) {
     ICHECK_EQ(op->args.size(), 3)
         << "tl.ascend_rls_buf expects exactly 3 arguments "
            "(pipe string, buf_id, mode)";
-    std::string pipe_str = Downcast<StringImm>(op->args[0])->value;
-    int64_t mode = Downcast<IntImm>(op->args[2])->value;
+    std::string pipe_str =
+        static_cast<std::string>(op->args[0].as_or_throw<StringImm>()->value);
+    int64_t mode = tl::IntImmVal(op->args[2].as_or_throw<IntImm>());
     this->PrintIndent();
     this->stream << "asc_unlock(" << pipe_str << ", ";
     this->PrintExpr(op->args[1], this->stream);
@@ -1918,7 +2663,7 @@ void CodeGenTileLangAscend::VisitExpr_(const CallNode *op, std::ostream &os) {
   } else if (op->op.same_as(tl::ascend_set_hf32_mode())) {
     ICHECK_EQ(op->args.size(), 1)
         << "tl.ascend_set_hf32_mode expects exactly 1 argument (mode_int)";
-    int mode = Downcast<IntImm>(op->args[0])->value;
+    int64_t mode = tl::IntImmVal(op->args[0].as_or_throw<IntImm>());
     this->PrintIndent();
     if (mode == 0) {
       this->stream << "asc_disable_hf32();\n";
@@ -1932,7 +2677,7 @@ void CodeGenTileLangAscend::VisitExpr_(const CallNode *op, std::ostream &os) {
     }
   } else if (op->op.same_as(tl::ascend_set_mmad_direction())) {
     ICHECK_EQ(op->args.size(), 1);
-    const auto *direction = op->args[0].as<StringImmNode>();
+    const auto *direction = op->args[0].as<StringImmObj>();
     ICHECK(direction && (direction->value == "m" || direction->value == "n"))
         << "tl.ascend_set_mmad_direction expects 'm' or 'n'";
     this->PrintIndent();
@@ -1940,19 +2685,20 @@ void CodeGenTileLangAscend::VisitExpr_(const CallNode *op, std::ostream &os) {
   } else if (op->op.same_as(tl::ascend_set_atomic())) {
     ICHECK_EQ(op->args.size(), 2)
         << "tl.ascend_set_atomic expects 2 arguments (op_str, typed_zero)";
-    std::string atomic_op = Downcast<StringImm>(op->args[0])->value;
+    std::string atomic_op =
+        static_cast<std::string>(op->args[0].as_or_throw<StringImm>()->value);
     const char *fn = atomic_op == "max"   ? "asc_set_atomic_max"
                      : atomic_op == "min" ? "asc_set_atomic_min"
                                           : "asc_set_atomic_add";
     ICHECK(atomic_op == "add" || atomic_op == "max" || atomic_op == "min")
         << "tl.ascend_set_atomic op must be add/max/min, got " << atomic_op;
 
-    DataType atomic_dtype = op->args[1].dtype();
+    PrimType atomic_dtype = op->args[1]->ty.as_or_throw<PrimType>();
     bool supported_dtype =
-        atomic_dtype.is_bfloat16() ||
-        (atomic_dtype.is_float() &&
+        atomic_dtype.MatchesElementType(DLDataTypeCode::kDLBfloat, 16) ||
+        (atomic_dtype.MatchesCode(DLDataTypeCode::kDLFloat) &&
          (atomic_dtype.bits() == 16 || atomic_dtype.bits() == 32)) ||
-        (atomic_dtype.is_int() &&
+        (tl::IsIntType(atomic_dtype) &&
          (atomic_dtype.bits() == 8 || atomic_dtype.bits() == 16 ||
           atomic_dtype.bits() == 32));
     ICHECK(supported_dtype)
@@ -1960,17 +2706,17 @@ void CodeGenTileLangAscend::VisitExpr_(const CallNode *op, std::ostream &os) {
 
     this->PrintIndent();
     this->stream << fn;
-    if (atomic_dtype.is_bfloat16()) {
+    if (atomic_dtype.MatchesElementType(DLDataTypeCode::kDLBfloat, 16)) {
       this->stream << "_bfloat";
-    } else if (atomic_dtype.is_float() && atomic_dtype.bits() == 16) {
+    } else if (atomic_dtype.MatchesElementType(DLDataTypeCode::kDLFloat, 16)) {
       this->stream << "_float16";
-    } else if (atomic_dtype.is_float() && atomic_dtype.bits() == 32) {
+    } else if (atomic_dtype.MatchesElementType(DLDataTypeCode::kDLFloat, 32)) {
       this->stream << "_float";
-    } else if (atomic_dtype.is_int() && atomic_dtype.bits() == 8) {
+    } else if (tl::IsIntType(atomic_dtype) && atomic_dtype.bits() == 8) {
       this->stream << "_int8";
-    } else if (atomic_dtype.is_int() && atomic_dtype.bits() == 16) {
+    } else if (tl::IsIntType(atomic_dtype) && atomic_dtype.bits() == 16) {
       this->stream << "_int16";
-    } else if (atomic_dtype.is_int() && atomic_dtype.bits() == 32) {
+    } else if (tl::IsIntType(atomic_dtype) && atomic_dtype.bits() == 32) {
       this->stream << "_int32";
     }
 
@@ -1985,7 +2731,7 @@ void CodeGenTileLangAscend::VisitExpr_(const CallNode *op, std::ostream &os) {
              op->op.same_as(tl::warp_reduce_min())) {
     ICHECK_EQ(op->args.size(), 1U)
         << "Ascend hardware warp reduction expects exactly one argument";
-    DataType dtype = op->args[0].dtype();
+    PrimType dtype = op->args[0]->ty.as_or_throw<PrimType>();
     ICHECK(IsAscendWarpReduceDType(dtype))
         << "Ascend hardware warp reduction supports only scalar float16, "
            "float32, int32, and uint32 values, but got "
@@ -1999,114 +2745,164 @@ void CodeGenTileLangAscend::VisitExpr_(const CallNode *op, std::ostream &os) {
   } else if (op->op.same_as(tl::ascend_cross_core_set_flag()) ||
              op->op.same_as(tl::ascend_cross_core_wait_flag())) {
     EmitCrossCoreSync_(op, op->op.same_as(tl::ascend_cross_core_set_flag()));
-  } else if (op->op.same_as(tirx::builtin::address_of())) {
-    const auto *load = op->args[0].as<BufferLoadNode>();
-    ICHECK(op->args.size() == 1 && load);
-    const auto *buf_var = load->buffer->data.get();
-    std::string scope;
-    if (alloc_storage_scope_.count(buf_var)) {
-      scope = alloc_storage_scope_.at(buf_var);
-    }
-    bool needs_ptr_arith = (scope.find("l0") != std::string::npos ||
-                            scope.find("l1") != std::string::npos);
-    // SimdVF: `local` vector-register array (alloc_local). access_ptr lowering
-    // expands the 64-lane element access into a Ramp index; recover the element
-    // index (ramp base / lanes) and take the address of that register slot.
-    bool is_local_vreg = IsInsideSimdVF() && scope == "local" &&
-                         load->indices.size() == 1 &&
-                         load->indices[0].dtype().lanes() > 1;
-    // Packed fp4 (float4_e2m1fnx2) held in GM/UBuf: emitted as the 1-byte
-    // `float4_e2m1x2_t`. Handle only after the local-vreg / L0-L1 cases, since
-    // a fp4 SIMD register slot must still use the register-index addressing
-    // below.
-    bool is_fp4_ptr = load->dtype.is_float4_e2m1fn() &&
-                      load->indices.size() == 1 && !is_local_vreg &&
-                      !needs_ptr_arith;
-    if (is_local_vreg) {
-      PrimExpr index = load->indices[0];
-      ValidateSimdVectorType(load->dtype,
-                             "SimdVF local register array element");
-      const auto *ramp = index.as<RampNode>();
-      PrimExpr base = ramp ? ramp->base : index;
-      int lanes = index.dtype().lanes();
-      PrimExpr elem_idx =
-          analyzer_.Simplify(floordiv(base, make_const(base.dtype(), lanes)));
-      os << "(&(" << GetVarID(buf_var) << "[";
-      PrintExpr(elem_idx, os);
-      os << "]))";
-    } else if (needs_ptr_arith) {
-      os << "((";
-      PrintStorageScope(scope, os);
-      PrintType(load->dtype, os);
-      os << "*)" << GetVarID(buf_var);
-      if (load->indices.size() == 1) {
-        PrimExpr idx = load->indices[0];
-        // LowerIntrin represents an fp4x2 access as a 2-lane Ramp and scales
-        // its packed-byte offset by the lane count.  L0/L1 pointers need the
-        // same scalar-byte recovery as GM/UB pointers below; otherwise this
-        // prints invalid pointer arithmetic such as `ptr + int2(...)`.
-        if (load->dtype.is_float4_e2m1fn() && idx.dtype().lanes() > 1) {
-          const auto *ramp = idx.as<RampNode>();
-          ICHECK(ramp) << "Expected a Ramp index for packed fp4 L0/L1 access, "
-                       << "got " << idx;
-          idx = analyzer_.Simplify(floordiv(
-              ramp->base, make_const(ramp->base.dtype(), idx.dtype().lanes())));
+  } else if (op->op.same_as(tirx::address_of_op()) ||
+             op->op.same_as(tl::access_ptr())) {
+    const bool is_access_ptr = op->op.same_as(tl::access_ptr());
+    ICHECK_EQ(op->args.size(), is_access_ptr ? 3U : 1U);
+    if (const auto *load = op->args[0].as<TensorLoadObj>()) {
+      TensorVar buf = load->source.as_or_throw<TensorVar>();
+      const VarObj *buf_var = buf.get();
+      PrimType load_dtype = load->ty.as_or_throw<PrimType>();
+      runtime::MemoryScope mem_scope = GetPtrStorageScope(buf_var);
+      std::string scope(mem_scope.name());
+      bool is_local_var = (scope == "local.var");
+      bool needs_ptr_arith = (scope.find("l0") != std::string::npos ||
+                              scope.find("l1") != std::string::npos);
+      // SimdVF: `local` vector-register array (alloc_local). access_ptr
+      // lowering expands the 64-lane element access into a Ramp index; recover
+      // the element index (ramp base / lanes) and take the address of that
+      // register slot.
+      bool is_local_vreg = IsInsideSimdVF() && scope == "local" &&
+                           load->indices.size() == 1 &&
+                           load->indices[0].ty().lanes() > 1;
+      // Packed fp4 (float4_e2m1fnx2) held in GM/UBuf: emitted as the 1-byte
+      // `float4_e2m1x2_t`. Handle only after the local-vreg / L0-L1 cases,
+      // since a fp4 SIMD register slot must still use the register-index
+      // addressing below.
+      bool is_fp4_ptr = IsFloat4Type(load_dtype) && load->indices.size() == 1 &&
+                        !is_local_var && !is_local_vreg && !needs_ptr_arith;
+      if (is_local_var) {
+        os << "(&(" << GetVarID(buf_var) << "))";
+      } else if (is_local_vreg) {
+        PrimExpr index = load->indices[0];
+        ValidateSimdVectorType(load_dtype,
+                               "SimdVF local register array element");
+        int lanes = index.ty().lanes();
+        auto ramp = ExtractLinearRamp(index, analyzer_);
+        PrimExpr base =
+            ramp.has_value()
+                ? ramp->lane_index(0)
+                : ExtractBroadcastScalar(index, lanes).value_or(index);
+        PrimExpr elem_idx = analyzer_.Simplify(
+            tvm::floordiv(base, tl::MakeConst(base.ty(), lanes)));
+        os << "(&(" << GetVarID(buf_var) << "[";
+        PrintExpr(elem_idx, os);
+        os << "]))";
+      } else if (needs_ptr_arith) {
+        os << "((";
+        PrintStorageScope(mem_scope, os);
+        PrintType(load_dtype, os);
+        os << "*)" << GetVarID(buf_var);
+        if (load->indices.size() == 1) {
+          PrimExpr idx = load->indices[0];
+          // LowerIntrin represents an fp4x2 access as a 2-lane Ramp and scales
+          // its packed-byte offset by the lane count.  L0/L1 pointers need the
+          // same scalar-byte recovery as GM/UB pointers below; otherwise this
+          // prints invalid pointer arithmetic such as `ptr + int2(...)`.
+          if (IsFloat4Type(load_dtype) && idx.ty().lanes() > 1) {
+            auto ramp = ExtractLinearRamp(idx, analyzer_);
+            ICHECK(ramp.has_value())
+                << "Expected a Ramp index for packed fp4 L0/L1 access, got "
+                << idx;
+            PrimExpr base = ramp->lane_index(0);
+            idx = analyzer_.Simplify(
+                tvm::floordiv(base, tl::MakeConst(base.ty(), ramp->lanes)));
+          }
+          if (!prim::IsZero(idx)) {
+            os << " + ";
+            PrintExpr(idx, os);
+          }
         }
-        if (!is_zero(idx)) {
-          os << " + ";
-          PrintExpr(idx, os);
-        }
+        os << ")";
+      } else if (is_fp4_ptr) {
+        // Packed fp4 (float4_e2m1fnx2): the tvm_access_ptr lowering scaled the
+        // offset by lanes and wrapped a Ramp (treating the packed pair as a
+        // 2-wide vector). Recover the scalar byte index (ramp base / lanes) and
+        // emit a plain 1-byte pointer
+        // `(&(((scope float4_e2m1x2_t*)var)[byte]))`.
+        PrimExpr index = load->indices[0];
+        int lanes = index.ty().lanes();
+        auto ramp = ExtractLinearRamp(index, analyzer_);
+        PrimExpr base =
+            ramp.has_value()
+                ? ramp->lane_index(0)
+                : ExtractBroadcastScalar(index, lanes).value_or(index);
+        PrimExpr byte_idx =
+            lanes > 1 ? analyzer_.Simplify(tvm::floordiv(
+                            base, tl::MakeConst(base.ty(), lanes)))
+                      : base;
+        os << "(&(((";
+        PrintStorageScope(mem_scope, os);
+        os << "float4_e2m1x2_t*)" << GetVarID(buf_var) << ")[";
+        PrintExpr(byte_idx, os);
+        os << "]))";
+      } else if (is_access_ptr) {
+        Call addr_call(op->ty, tirx::address_of_op(), {op->args[0]}, op->attrs,
+                       op->ty_args, op->loc);
+        CodeGenC::Dispatch_(addr_call.get(), os);
+      } else {
+        CodeGenC::Dispatch_(op, os);
       }
-      os << ")";
-    } else if (is_fp4_ptr) {
-      // Packed fp4 (float4_e2m1fnx2): the tvm_access_ptr lowering scaled the
-      // offset by lanes and wrapped a Ramp (treating the packed pair as a
-      // 2-wide vector). Recover the scalar byte index (ramp base / lanes) and
-      // emit a plain 1-byte pointer `(&(((scope float4_e2m1x2_t*)var)[byte]))`.
-      std::string fp4_scope =
-          !scope.empty() ? scope
-                         : std::string(GetPtrStorageScope(load->buffer->data));
-      PrimExpr index = load->indices[0];
-      const auto *ramp = index.as<RampNode>();
-      PrimExpr base = ramp ? ramp->base : index;
-      int lanes = index.dtype().lanes();
-      PrimExpr byte_idx =
-          lanes > 1 ? analyzer_.Simplify(
-                          floordiv(base, make_const(base.dtype(), lanes)))
-                    : base;
-      os << "(&(((";
-      PrintStorageScope(fp4_scope, os);
-      os << "float4_e2m1x2_t*)" << GetVarID(buf_var) << ")[";
-      PrintExpr(byte_idx, os);
-      os << "]))";
     } else {
-      CodeGenC::VisitExpr_(op, os);
+      ICHECK(!is_access_ptr)
+          << "tl.access_ptr expects TensorLoad as args[0], got " << op->args[0];
+      CodeGenC::Dispatch_(op, os);
     }
+  } else if (op->op.same_as(tl::tvm_access_ptr())) {
+    ICHECK_EQ(op->args.size(), 5U);
+    const VarObj *buffer_var = op->args[1].as<VarObj>();
+    if (const auto *dcall = op->args[1].as<CallObj>();
+        dcall && dcall->op.same_as(tirx::tensor_data_ptr_op()) &&
+        dcall->args.size() == 1U) {
+      buffer_var = dcall->args[0].as<VarObj>();
+    }
+    if (buffer_var != nullptr) {
+      auto scope_it = alloc_storage_scope_.find(buffer_var);
+      const bool is_local_var =
+          (scope_it != alloc_storage_scope_.end() &&
+           scope_it->second.name() == "local.var") ||
+          (buffer_var->ty.as<TensorTypeObj>() != nullptr &&
+           buffer_var->ty.as<TensorTypeObj>()->scope.name() == "local.var") ||
+          (buffer_var->ty.as<PtrTypeObj>() != nullptr &&
+           buffer_var->ty.as<PtrTypeObj>()->scope.name() == "local.var");
+      if (is_local_var) {
+        PrimExpr offset = op->args[2].as_or_throw<PrimExpr>();
+        ICHECK(tl::IsConstInt(offset, 0))
+            << "local.var tvm_access_ptr expects zero offset, got " << offset;
+        os << "(&(" << GetVarID(buffer_var) << "))";
+        return;
+      }
+    }
+    CodeGenC::Dispatch_(op, os);
   }
   // --- Scalar GM dcache bypass intrinsics ---
   else if (op->op.same_as(tl::ascend_read_gm_bypass_dcache())) {
-    // ascend_read_gm_bypass_dcache(address_of(BufferLoad))
+    // ascend_read_gm_bypass_dcache(address_of(TensorLoad))
     ICHECK_EQ(op->args.size(), 1);
-    const auto *addr = op->args[0].as<CallNode>();
-    ICHECK(addr && addr->op.same_as(tirx::builtin::address_of()));
-    const auto *load = addr->args[0].as<BufferLoadNode>();
+    const auto *addr = op->args[0].as<CallObj>();
+    ICHECK(addr && addr->op.same_as(tirx::address_of_op()));
+    const auto *load = addr->args[0].as<TensorLoadObj>();
     ICHECK(load && load->indices.size() == 1);
     os << "tl::read_gm_bypass_dcache("
-       << GetGmBypassPtr(load->dtype, load->buffer.get(), load->indices[0])
+       << GetGmBypassPtr(load->ty.as_or_throw<PrimType>(),
+                         load->source.as_or_throw<TensorVar>().get(),
+                         load->indices[0])
        << ")";
   } else if (op->op.same_as(tl::ascend_write_gm_bypass_dcache())) {
-    // ascend_write_gm_bypass_dcache(address_of(BufferLoad), value)
+    // ascend_write_gm_bypass_dcache(address_of(TensorLoad), value)
     ICHECK_EQ(op->args.size(), 2);
-    const auto *addr = op->args[0].as<CallNode>();
-    ICHECK(addr && addr->op.same_as(tirx::builtin::address_of()));
-    const auto *load = addr->args[0].as<BufferLoadNode>();
+    const auto *addr = op->args[0].as<CallObj>();
+    ICHECK(addr && addr->op.same_as(tirx::address_of_op()));
+    const auto *load = addr->args[0].as<TensorLoadObj>();
     ICHECK(load && load->indices.size() == 1);
     // Evaluate ptr and value to strings first. The string PrintExpr overload
     // flushes any SSA statements (e.g. from if_then_else) to this->stream
     // before returning the expression text, so they land ahead of the call
     // line instead of being injected into the argument list.
     std::string ptr =
-        GetGmBypassPtr(load->dtype, load->buffer.get(), load->indices[0]);
+        GetGmBypassPtr(load->ty.as_or_throw<PrimType>(),
+                       load->source.as_or_throw<TensorVar>().get(),
+                       load->indices[0]);
     std::string value = this->PrintExpr(op->args[1]);
     this->PrintIndent();
     this->stream << "tl::write_gm_bypass_dcache(" << ptr << ", " << value
@@ -2131,11 +2927,12 @@ void CodeGenTileLangAscend::VisitExpr_(const CallNode *op, std::ostream &os) {
     PrintExpr(op->args[1], os); // src
     os << ", ";
     PrintExpr(op->args[2], os); // mask
-    const auto *bin = op->args[3].as<IntImmNode>();
+    const auto *bin = op->args[3].as<IntImmObj>();
     ICHECK(bin) << name << " requires bin to be the integer 0 or 1";
-    ICHECK(bin->value == 0 || bin->value == 1)
-        << name << " only supports bin=0 or bin=1, but got " << bin->value;
-    os << ", Bin_N" << bin->value;
+    int64_t bin_val = tl::IntImmVal(bin);
+    ICHECK(bin_val == 0 || bin_val == 1)
+        << name << " only supports bin=0 or bin=1, but got " << bin_val;
+    os << ", Bin_N" << bin_val;
     os << ")";
   }
   // --- SimdVF carry arithmetic: (src0, src1, mask) -> (carry, result) ---
@@ -2164,7 +2961,8 @@ void CodeGenTileLangAscend::VisitExpr_(const CallNode *op, std::ostream &os) {
   // --- SimdVF runtime tail predicate: (value, width) ---
   else if (op->op.same_as(tl::simd_update_mask())) {
     ICHECK_EQ(op->args.size(), 2);
-    int width = (int)Downcast<IntImm>(op->args[1])->value;
+    int width = static_cast<int>(
+        tl::IntImmVal(op->args[1].as_or_throw<IntImm>()));
     os << "simd_inst::update_mask_b" << width << "(";
     PrintExpr(op->args[0], os); // value
     os << ")";
@@ -2181,7 +2979,8 @@ void CodeGenTileLangAscend::VisitExpr_(const CallNode *op, std::ostream &os) {
            op->op.same_as(tl::simd_pdintlv())) {
     ICHECK_EQ(op->args.size(), 3);
     const char *name = op->op.same_as(tl::simd_pintlv()) ? "pintlv" : "pdintlv";
-    int width = (int)Downcast<IntImm>(op->args[2])->value;
+    int width = static_cast<int>(
+        tl::IntImmVal(op->args[2].as_or_throw<IntImm>()));
     os << "simd_inst::" << name << "_b" << width << "(";
     PrintExpr(op->args[0], os); // src0
     os << ", ";
@@ -2196,7 +2995,7 @@ void CodeGenTileLangAscend::VisitExpr_(const CallNode *op, std::ostream &os) {
   // --- SimdVF unsqueeze: (mask) -> prefix count ---
   else if (op->op.same_as(tl::simd_vusqz())) {
     ICHECK_EQ(op->args.size(), 1);
-    DataType elem = op->dtype.element_of();
+    PrimType elem = tl::ElementOf(op->ty.as_or_throw<PrimType>());
     os << "simd_inst::vusqz<";
     PrintType(elem, os);
     os << ">(";
@@ -2251,17 +3050,18 @@ void CodeGenTileLangAscend::VisitExpr_(const CallNode *op, std::ostream &os) {
   // --- SimdVF index ramp: (index, order) -> vci<T>(index, order) ---
   else if (op->op.same_as(tl::simd_vci())) {
     ICHECK_EQ(op->args.size(), 2);
-    DataType elem = op->dtype.element_of();
+    PrimType elem = tl::ElementOf(op->ty.as_or_throw<PrimType>());
     os << "simd_inst::vci<";
     PrintType(elem, os);
     os << ">(";
-    PrintExpr(op->args[0], os);                                   // index
-    os << ", " << Downcast<StringImm>(op->args[1])->value << ")"; // order
+    PrintExpr(op->args[0], os);                                           // index
+    os << ", " << op->args[1].as_or_throw<StringImm>()->value << ")"; // order
   }
   // --- SimdVF compare: (src0, src1, mask, op) -> vcmp_<op>(...) ---
   else if (op->op.same_as(tl::simd_vcmp())) {
     ICHECK_EQ(op->args.size(), 4);
-    os << "simd_inst::vcmp_" << Downcast<StringImm>(op->args[3])->value << "(";
+    os << "simd_inst::vcmp_" << op->args[3].as_or_throw<StringImm>()->value
+       << "(";
     PrintExpr(op->args[0], os); // src0
     os << ", ";
     PrintExpr(op->args[1], os); // src1
@@ -2272,7 +3072,8 @@ void CodeGenTileLangAscend::VisitExpr_(const CallNode *op, std::ostream &os) {
   // --- SimdVF compare-scalar: (src, scalar, mask, op) -> vcmps_<op>(...) ---
   else if (op->op.same_as(tl::simd_vcmps())) {
     ICHECK_EQ(op->args.size(), 4);
-    os << "simd_inst::vcmps_" << Downcast<StringImm>(op->args[3])->value << "(";
+    os << "simd_inst::vcmps_" << op->args[3].as_or_throw<StringImm>()->value
+       << "(";
     PrintExpr(op->args[0], os); // src
     os << ", ";
     PrintExpr(op->args[1], os); // scalar
@@ -2290,18 +3091,19 @@ void CodeGenTileLangAscend::VisitExpr_(const CallNode *op, std::ostream &os) {
   else if (op->op.same_as(tl::simd_pair_get())) {
     ICHECK_EQ(op->args.size(), 2);
     PrintExpr(op->args[0], os); // pair
-    int idx = (int)Downcast<IntImm>(op->args[1])->value;
+    int idx = static_cast<int>(
+        tl::IntImmVal(op->args[1].as_or_throw<IntImm>()));
     os << (idx == 0 ? ".v0" : ".v1");
   }
   // --- SimdVF register pack: (src, part) ---
   else if (op->op.same_as(tl::simd_vpack())) {
     ICHECK_EQ(op->args.size(), 2);
-    DataType elem = op->dtype.element_of();
+    PrimType elem = tl::ElementOf(op->ty.as_or_throw<PrimType>());
     os << "simd_inst::vpack<";
     PrintType(elem, os);
     os << ">(";
     PrintExpr(op->args[0], os); // src
-    os << ", " << Downcast<StringImm>(op->args[1])->value << ")";
+    os << ", " << op->args[1].as_or_throw<StringImm>()->value << ")";
   }
   // --- SimdVF vector broadcast vdupv: (src, mask, pos, mode) ---
   else if (op->op.same_as(tl::simd_vdupv())) {
@@ -2311,7 +3113,7 @@ void CodeGenTileLangAscend::VisitExpr_(const CallNode *op, std::ostream &os) {
   // --- SimdVF gather 32B blocks: (base, index [, mask]) ---
   else if (op->op.same_as(tl::simd_vgatherb())) {
     ICHECK(op->args.size() == 2 || op->args.size() == 3);
-    DataType elem = op->dtype.element_of();
+    PrimType elem = tl::ElementOf(op->ty.as_or_throw<PrimType>());
     os << "simd_inst::vgatherb<";
     PrintType(elem, os);
     os << ">((" << "__ubuf__" << " ";
@@ -2337,7 +3139,8 @@ void CodeGenTileLangAscend::VisitExpr_(const CallNode *op, std::ostream &os) {
   // --- SimdVF predicate load: (addr, dist) ---
   else if (op->op.same_as(tl::simd_pld())) {
     ICHECK_EQ(op->args.size(), 2);
-    std::string dist = Downcast<StringImm>(op->args[1])->value;
+    std::string dist =
+        static_cast<std::string>(op->args[1].as_or_throw<StringImm>()->value);
     static const std::unordered_map<std::string, std::string> kPldFn = {
         {"NORM", "plds_norm"},
         {"US", "plds_upsample"},
@@ -2355,7 +3158,8 @@ void CodeGenTileLangAscend::VisitExpr_(const CallNode *op, std::ostream &os) {
     ICHECK_EQ(op->args.size(), 3);
     std::string addr = this->PrintExpr(op->args[0]);
     std::string src = this->PrintExpr(op->args[1]);
-    std::string dist = Downcast<StringImm>(op->args[2])->value;
+    std::string dist =
+        static_cast<std::string>(op->args[2].as_or_throw<StringImm>()->value);
     static const std::unordered_map<std::string, std::string> kPstFn = {
         {"NORM", "psts_norm"},
         {"PK", "psts_pack"},
@@ -2371,8 +3175,9 @@ void CodeGenTileLangAscend::VisitExpr_(const CallNode *op, std::ostream &os) {
   else if (op->op.same_as(tl::simd_vld())) {
     ICHECK(op->args.size() == 2 || op->args.size() == 3);
     bool post_update = op->args.size() == 3;
-    DataType elem = op->dtype.element_of();
-    std::string dist = Downcast<StringImm>(op->args[1])->value;
+    PrimType elem = tl::ElementOf(op->ty.as_or_throw<PrimType>());
+    std::string dist =
+        static_cast<std::string>(op->args[1].as_or_throw<StringImm>()->value);
     // Each load distribution maps to a dedicated single-purpose entry point;
     // the element width (B8/B16/B32) is carried by the type argument, so the
     // width-suffixed dist names collapse onto one function per family.
@@ -2414,8 +3219,9 @@ void CodeGenTileLangAscend::VisitExpr_(const CallNode *op, std::ostream &os) {
   // --- SimdVF dual-dest load: (addr, dist [, offset]) -> vec_pair ---
   else if (op->op.same_as(tl::simd_vld2())) {
     ICHECK(op->args.size() >= 2 && op->args.size() <= 3);
-    DataType elem = op->dtype.element_of();
-    std::string dist = Downcast<StringImm>(op->args[1])->value;
+    PrimType elem = tl::ElementOf(op->ty.as_or_throw<PrimType>());
+    std::string dist =
+        static_cast<std::string>(op->args[1].as_or_throw<StringImm>()->value);
     bool has_off = (op->args.size() == 3);
     os << "simd_inst::vld_x2<" << CCEUBufType(elem) << ">((" << "__ubuf__"
        << " " << CCEUBufType(elem) << "*)";
@@ -2433,8 +3239,9 @@ void CodeGenTileLangAscend::VisitExpr_(const CallNode *op, std::ostream &os) {
   // --- SimdVF store: (addr, src, mask, dist) ---
   else if (op->op.same_as(tl::simd_vsts())) {
     ICHECK_EQ(op->args.size(), 4);
-    DataType dtype = op->args[1].dtype().element_of();
-    std::string dist = Downcast<StringImm>(op->args[3])->value;
+    PrimType dtype = tl::ElementOf(op->args[1]->ty.as_or_throw<PrimType>());
+    std::string dist =
+        static_cast<std::string>(op->args[3].as_or_throw<StringImm>()->value);
     // Each store distribution maps to a dedicated single-purpose entry point;
     // the element width (B8/B16/B32) is carried by the type argument, so the
     // width-suffixed dist names collapse onto one function per family.
@@ -2463,7 +3270,7 @@ void CodeGenTileLangAscend::VisitExpr_(const CallNode *op, std::ostream &os) {
   // --- SimdVF dual-source interleaved store: (addr, src0, src1) ---
   else if (op->op.same_as(tl::simd_vst2())) {
     ICHECK_EQ(op->args.size(), 3);
-    DataType dtype = op->args[1].dtype().element_of();
+    PrimType dtype = tl::ElementOf(op->args[1]->ty.as_or_throw<PrimType>());
     std::string src0 = this->PrintExpr(op->args[1]);
     std::string src1 = this->PrintExpr(op->args[2]);
     std::string addr = this->PrintExpr(op->args[0]);
@@ -2477,8 +3284,12 @@ void CodeGenTileLangAscend::VisitExpr_(const CallNode *op, std::ostream &os) {
   else if (op->op.same_as(tl::simd_vsstb())) {
     ICHECK(op->args.size() == 4 || op->args.size() == 5);
     bool post_update = op->args.size() == 5;
-    ICHECK_EQ(op->dtype.is_handle(), post_update);
-    DataType dtype = op->args[0].dtype().element_of();
+    const bool ret_is_handle =
+        op->ty.as<PtrTypeObj>() != nullptr ||
+        (op->ty.as<PrimTypeObj>() != nullptr &&
+         IsPrimHandle(op->ty.as_or_throw<PrimType>()));
+    ICHECK_EQ(ret_is_handle, post_update);
+    PrimType dtype = tl::ElementOf(op->args[0]->ty.as_or_throw<PrimType>());
     // Capture operands first so SSA temporaries (e.g. from reinterpret) are
     // emitted on their own lines before the call statement.
     std::string src = this->PrintExpr(op->args[0]);
@@ -2488,7 +3299,8 @@ void CodeGenTileLangAscend::VisitExpr_(const CallNode *op, std::ostream &os) {
     if (post_update) {
       // Keep POST_UPDATE as an expression so the frontend can write the
       // advanced pointer back into its mutable handle carrier.
-      std::string post = Downcast<StringImm>(op->args[4])->value;
+      std::string post = static_cast<std::string>(
+          op->args[4].as_or_throw<StringImm>()->value);
       ICHECK_EQ(post, "POST_UPDATE");
       os << "simd_inst::vsstb(" << src << ", (__ubuf__ " << CCEUBufType(dtype)
          << "*)" << base << ", " << stride << ", " << mask << ", " << post
@@ -2503,7 +3315,7 @@ void CodeGenTileLangAscend::VisitExpr_(const CallNode *op, std::ostream &os) {
   // --- SimdVF scatter-store: (src, base, index, mask) ---
   else if (op->op.same_as(tl::simd_vscatter())) {
     ICHECK_EQ(op->args.size(), 4);
-    DataType dtype = op->args[0].dtype().element_of();
+    PrimType dtype = tl::ElementOf(op->args[0]->ty.as_or_throw<PrimType>());
     // Capture operands first so SSA temporaries (e.g. from reinterpret) are
     // emitted on their own lines before the call statement.
     std::string src = this->PrintExpr(op->args[0]);
@@ -2518,19 +3330,19 @@ void CodeGenTileLangAscend::VisitExpr_(const CallNode *op, std::ostream &os) {
   // --- SimdVF dup: scalar broadcast ---
   else if (op->op.same_as(tl::simd_vdup())) {
     ICHECK_EQ(op->args.size(), 3);
-    DataType elem = op->dtype.element_of();
+    PrimType elem = tl::ElementOf(op->ty.as_or_throw<PrimType>());
     os << "simd_inst::vdup<";
     PrintType(elem, os);
     os << ">(";
     PrintExpr(op->args[0], os); // scalar
     os << ", ";
-    PrintExpr(op->args[1], os);                                   // mask
-    os << ", " << Downcast<StringImm>(op->args[2])->value << ")"; // mode
+    PrintExpr(op->args[1], os); // mask
+    os << ", " << op->args[2].as_or_throw<StringImm>()->value << ")"; // mode
   }
   // --- SimdVF cast: (src, mask, ...extra) ---
   else if (op->op.same_as(tl::simd_vcvt())) {
     ICHECK(op->args.size() >= 4 && op->args.size() <= 6);
-    DataType elem = op->dtype.element_of();
+    PrimType elem = tl::ElementOf(op->ty.as_or_throw<PrimType>());
     os << "simd_inst::vcvt<";
     PrintType(elem, os);
     os << ">(";
@@ -2538,7 +3350,7 @@ void CodeGenTileLangAscend::VisitExpr_(const CallNode *op, std::ostream &os) {
     os << ", ";
     PrintExpr(op->args[1], os); // mask
     for (int i = 2; i < static_cast<int>(op->args.size()); ++i) {
-      os << ", " << Downcast<StringImm>(op->args[i])->value;
+      os << ", " << op->args[i].as_or_throw<StringImm>()->value;
     }
     os << ")";
   }
@@ -2553,7 +3365,8 @@ void CodeGenTileLangAscend::VisitExpr_(const CallNode *op, std::ostream &os) {
     ICHECK_EQ(op->args.size(), 2);
     PrintSimdCall_(GetRef<Call>(op), 2, os);
   } else if (op->op.same_as(tl::simd_mem_bar())) {
-    std::string mem_type_str = Downcast<StringImm>(op->args[0])->value;
+    std::string mem_type_str =
+        static_cast<std::string>(op->args[0].as_or_throw<StringImm>()->value);
     this->PrintIndent();
     this->stream << "simd_inst::mem_bar(" << mem_type_str << ");\n";
   } else if (op->op.same_as(tl::loop_break())) {
@@ -2582,7 +3395,7 @@ void CodeGenTileLangAscend::VisitExpr_(const CallNode *op, std::ostream &os) {
              op->op.same_as(tl::atomic_max_ret_elem_op()) ||
              op->op.same_as(tl::atomic_min_ret_elem_op());
     auto emit_ptr_and_val = [&](std::ostream &out) {
-      // args[0] is address_of(BufferLoad); its codegen already emits a
+      // args[0] is address_of(TensorLoad); its codegen already emits a
       // correctly scoped, element-typed, offset pointer.
       out << "asc_atomic_" << fn << "(" << PrintExpr(op->args[0]) << ", ";
       PrintExpr(op->args[1], out);
@@ -2619,149 +3432,155 @@ void CodeGenTileLangAscend::VisitExpr_(const CallNode *op, std::ostream &os) {
     ICHECK(!ascend_rng_state_var_.empty())
         << "tl.rng_rand_float requires a preceding T.rng_init call in the "
            "same T.SimtVF() block";
-    ICHECK_NE(op->dtype.bits(), 64)
+    ICHECK_NE(op->ty.as_or_throw<PrimType>().bits(), 64)
         << "float64 RNG (tl.rng_rand_float bit=64) is not supported on Ascend";
-    const std::string dist = op->args[0].as<StringImmNode>()->value;
+    const std::string dist =
+        static_cast<std::string>(op->args[0].as_or_throw<StringImm>()->value);
     ICHECK(dist == "uniform" || dist == "normal")
         << "Unsupported RNG distribution on Ascend: " << dist;
     os << "tl::philox_rand_" << dist << "(&" << ascend_rng_state_var_ << ")";
   } else {
     std::string op_name;
-    // Evaluate statements print their value through this CallNode visitor, so
+    // Evaluate statements print their value through this CallObj visitor, so
     // statement-form VMI calls such as vstore are rejected here as well.
     if (IsVmiOp(op, &op_name)) {
       LOG(FATAL) << "Ascend CCE codegen does not support " << op_name
                  << "; use target='pto' for T.vmi.*";
     }
-    CodeGenC::VisitExpr_(op, os);
+    CodeGenC::Dispatch_(op, os);
   }
 }
 
-void CodeGenTileLangAscend::VisitExpr_(const NotNode *op, std::ostream &os) {
-  if (op->dtype.lanes() > 1) {
-    RejectGenericVectorInSimd("Not", op->dtype);
-    if (op->dtype.is_vector_bool() && op->dtype.lanes() <= 8) {
-      EmitSimtVectorPredicateNot(op->a, op->dtype, os);
+void CodeGenTileLangAscend::Dispatch_(const prim::NotObj *op,
+                                       std::ostream &os) {
+  PrimType op_ty = op->ty.as_or_throw<PrimType>();
+  if (op_ty.lanes() > 1) {
+    RejectGenericVectorInSimd("Not", op_ty);
+    if (tl::IsBoolType(op_ty) && op_ty.lanes() <= 8) {
+      EmitSimtVectorPredicateNot(op->a, op_ty, os);
       return;
     }
   }
-  CodeGenC::VisitExpr_(op, os);
+  CodeGenC::Dispatch_(op, os);
 }
 
-bool CodeGenTileLangAscend::IsGlobalGmBuffer(const BufferNode *buffer) const {
-  const VarNode *buf_var = buffer->data.get();
-  auto it = alloc_storage_scope_.find(buf_var);
-  std::string scope = (it != alloc_storage_scope_.end())
-                          ? it->second
-                          : std::string(GetPtrStorageScope(buffer->data));
-  return scope == "global";
+bool CodeGenTileLangAscend::IsGlobalGmBuffer(const VarObj *buffer) const {
+  return GetPtrStorageScope(buffer).name() == "global";
 }
 
-std::string CodeGenTileLangAscend::GetGmBypassPtr(DataType dtype,
-                                                  const BufferNode *buffer,
+std::string CodeGenTileLangAscend::GetGmBypassPtr(const PrimType &dtype,
+                                                  const VarObj *buffer,
                                                   PrimExpr index) {
-  const VarNode *buf_var = buffer->data.get();
   std::ostringstream os;
   os << "((";
-  PrintStorageScope("global", os);
+  PrintStorageScope(runtime::MemoryScope::Global(), os);
   PrintType(dtype, os);
-  os << "*)" << GetVarID(buf_var) << " + ";
+  os << "*)" << GetVarID(buffer) << " + ";
   PrintExpr(index, os);
   os << ")";
   return os.str();
 }
 
-void CodeGenTileLangAscend::VisitExpr_(const BufferLoadNode *op,
+void CodeGenTileLangAscend::Dispatch_(const TensorLoadObj *op,
                                        std::ostream &os) {
-  DataType value_dtype = op->dtype;
-  const VarNode *buf_var = op->buffer->data.get();
+  PrimType value_dtype = op->ty.as_or_throw<PrimType>();
+  TensorVar buf = op->source.as_or_throw<TensorVar>();
+  const VarObj *buf_var = buf.get();
 
   // For Ascend: scalar FP8 loads from shared/UBUF memory need conversion
   // through raw bytes, because the scalar FP8 type (tl::float_e4m3_t) is a
   // struct whose operator= does not support __ubuf__ to local assignment.
-  if (value_dtype.is_scalar() && tl::IsAscendVectorizableFP8(value_dtype)) {
-    auto it = alloc_storage_scope_.find(buf_var);
-    if (it != alloc_storage_scope_.end()) {
-      const std::string &scope = it->second;
-      if (scope == "shared" || scope == "shared.dyn") {
-        // __ubuf__ does not support custom struct pointer
-        ICHECK_EQ(op->indices.size(), 1);
-        PrimExpr index = op->indices[0];
-        std::string buf_name = GetVarID(buf_var);
+  if (value_dtype.IsScalar() && tl::IsAscendVectorizableFP8(value_dtype)) {
+    runtime::MemoryScope mem_scope = GetPtrStorageScope(buf_var);
+    std::string scope(mem_scope.name());
+    if (scope == "shared" || scope == "shared.dyn") {
+      // __ubuf__ does not support custom struct pointer
+      ICHECK_EQ(op->indices.size(), 1);
+      PrimExpr index = op->indices[0];
+      std::string buf_name = GetVarID(buf_var);
 
-        // tl::float_e4m3_t::from_bits(*(__ubuf__ uint8_t*)(buf + off))
-        os << GetAscendFP8ScalarValueType(value_dtype) << "::from_bits("
-           << "*(";
-        PrintStorageScope(scope, os);
-        os << "uint8_t*)(" << buf_name;
-        if (!is_zero(index)) {
-          os << " + ";
-          PrintExpr(index, os);
-        }
-        os << "))";
-        return;
+      // tl::float_e4m3_t::from_bits(*(__ubuf__ uint8_t*)(buf + off))
+      os << GetAscendFP8ScalarValueType(value_dtype) << "::from_bits("
+         << "*(";
+      PrintStorageScope(mem_scope, os);
+      os << "uint8_t*)(" << buf_name;
+      if (!prim::IsZero(index)) {
+        os << " + ";
+        PrintExpr(index, os);
       }
+      os << "))";
+      return;
     }
   }
 
   // emit a real vector load when provably aligned, otherwise a brute-force
   // per-lane scalar gather.
-  DataType element_dtype = op->buffer->dtype;
+  PrimType element_dtype = buf.dtype();
   if (value_dtype.lanes() > 1 && value_dtype.lanes() != element_dtype.lanes() &&
       op->indices.size() == 1) {
     EmitScalarizedLoad(op, os);
     return;
   }
 
-  CodeGenC::VisitExpr_(op, os);
+  CodeGenC::Dispatch_(op, os);
 }
 
 bool CodeGenTileLangAscend::VectorAccessIsAligned(const PrimExpr &index,
                                                   int lanes) {
   // Only a unit-stride ramp can become a reinterpret-cast vector access.
-  arith::PVar<PrimExpr> base;
-  if (!arith::ramp(base, 1, lanes).Match(index)) {
+  auto ramp = ExtractLinearRamp(index, analyzer_);
+  if (!ramp.has_value() || ramp->lanes != lanes ||
+      !ramp->unit_stride_base.has_value()) {
     return false;
   }
   // Prove the ramp base is divisible by the vector width.
-  PrimExpr ramp_base = base.Eval();
-  PrimExpr lanes_const = make_const(ramp_base.dtype(), lanes);
-  return analyzer_.CanProveEqual(floormod(ramp_base, lanes_const),
-                                 make_zero(ramp_base.dtype()));
+  PrimExpr ramp_base = *ramp->unit_stride_base;
+  PrimExpr lanes_const = tl::MakeConst(ramp_base.ty(), lanes);
+  return analyzer_.CanProveEqual(tvm::floormod(ramp_base, lanes_const),
+                                 tl::MakeZero(ramp_base.ty()));
 }
 
-void CodeGenTileLangAscend::EmitScalarizedLoad(const BufferLoadNode *op,
+void CodeGenTileLangAscend::EmitScalarizedLoad(const TensorLoadObj *op,
                                                std::ostream &os) {
-  DataType value_dtype = op->dtype;
-  ValidateGenericVectorType("BufferLoad", value_dtype);
+  PrimType value_dtype = op->ty.as_or_throw<PrimType>();
+  TensorVar buf = op->source.as_or_throw<TensorVar>();
+  ValidateGenericVectorType("TensorLoad", value_dtype);
   int lanes = value_dtype.lanes();
   PrimExpr index = op->indices[0];
 
   // A vectorized GM access on the scalar core (outside any VF body) has no
   // valid lowering: the only scalar-pipe GM path is the per-element
-  // read_gm_bypass_dcache emitted in VisitExpr_. Vector GM traffic must go
+  // read_gm_bypass_dcache emitted in Dispatch_. Vector GM traffic must go
   // through an MTE copy (T.copy) or a SimtVF/SimdVF region.
-  if (IsOutsideVF() && IsGlobalGmBuffer(op->buffer.get())) {
-    LOG(FATAL) << "Ascend: cannot vectorize GM access of " << op->buffer->name
+  if (IsOutsideVF() && IsGlobalGmBuffer(buf.get())) {
+    LOG(FATAL) << "Ascend: cannot vectorize GM access of " << buf->name
                << " (lanes=" << lanes
                << ") on the scalar core. Scalar-core GM reads must be a single "
                   "scalar element (lowered to read_gm_bypass_dcache); use "
                   "T.copy or a T.SimtVF/T.SimdVF region for vector GM traffic.";
   }
 
+  auto ramp = ExtractLinearRamp(index, analyzer_);
+
   // Provably aligned: a single reinterpret-cast vector load (fast path).
   if (VectorAccessIsAligned(index, lanes)) {
-    arith::PVar<PrimExpr> base;
-    ICHECK(arith::ramp(base, 1, lanes).Match(index));
-    std::string ref = GetVecLoad(value_dtype, op->buffer.get(), base.Eval());
+    ICHECK(ramp.has_value() && ramp->unit_stride_base.has_value());
+    std::string ref =
+        GetVecLoad(value_dtype, buf.get(), *ramp->unit_stride_base);
     HandleVolatileLoads(ref, op, os);
     return;
   }
 
   // Otherwise scalarize: load each lane from its scalar element offset and pack
   // with a brace-initializer (which bisheng accepts, unlike `T(a, b)`).
-  DataType elem_dtype = value_dtype.element_of();
-  const RampNode *ramp = index.as<RampNode>();
+  PrimType elem_dtype = tl::ElementOf(value_dtype);
+  std::optional<PrimExpr> broadcast_scalar =
+      ramp.has_value() ? std::nullopt : ExtractBroadcastScalar(index, lanes);
+  if (!ramp.has_value() && !broadcast_scalar.has_value()) {
+    ICHECK(index.ty().IsScalar())
+        << "scalarized load expects a ramp, broadcast, or scalar index, got "
+        << index;
+  }
   std::ostringstream init;
   PrintType(value_dtype, init);
   init << "{";
@@ -2770,9 +3589,10 @@ void CodeGenTileLangAscend::EmitScalarizedLoad(const BufferLoadNode *op,
       init << ", ";
     }
     PrimExpr lane_index =
-        ramp ? (ramp->base + ramp->stride * make_const(ramp->base.dtype(), i))
-             : index;
-    std::string lane_ref = GetBufferRef(elem_dtype, op->buffer.get(),
+        ramp.has_value()
+            ? ramp->lane_index(i)
+            : (broadcast_scalar.has_value() ? *broadcast_scalar : index);
+    std::string lane_ref = GetBufferRef(elem_dtype, buf.get(),
                                         analyzer_.Simplify(lane_index));
     init << lane_ref;
   }
@@ -2780,10 +3600,29 @@ void CodeGenTileLangAscend::EmitScalarizedLoad(const BufferLoadNode *op,
   os << init.str();
 }
 
-void CodeGenTileLangAscend::VisitStmt_(const BufferStoreNode *op) {
-  DataType value_dtype = op->value.dtype();
-  DataType element_dtype = op->buffer->dtype;
-  const VarNode *buf_var = op->buffer->data.get();
+void CodeGenTileLangAscend::Dispatch_(const TensorStoreObj *op) {
+  PrimType value_dtype = op->value.ty();
+  TensorVar buf = op->dest.as_or_throw<TensorVar>();
+  PrimType element_dtype = buf.dtype();
+  const VarObj *buf_var = buf.get();
+  {
+    auto scope_it = alloc_storage_scope_.find(buf_var);
+    std::string buffer_scope(buf.scope().name());
+    bool is_local_var_scope =
+        buffer_scope == "local.var" ||
+        (scope_it != alloc_storage_scope_.end() &&
+         scope_it->second.name() == "local.var");
+    if (is_local_var_scope && IsHandleLocalVar(buf_var, element_dtype)) {
+      ICHECK_EQ(op->indices.size(), 1U);
+      Expr unwrapped = UnwrapHandleCarrierReinterpret_(op->value);
+      SSAOperationScope ssa_scope(this);
+      std::string value_str = PrintExpr(unwrapped);
+      PrintIndent();
+      stream << GetVarID(buf_var) << " = (__ubuf__ void*)(" << value_str
+             << ");\n";
+      return;
+    }
+  }
   PrimExpr index_expr = op->indices[0];
 
   // A vector store that stays on the scalar core (outside any VF body) cannot
@@ -2792,58 +3631,58 @@ void CodeGenTileLangAscend::VisitStmt_(const BufferStoreNode *op) {
   // element-wise scalar work, so emit one scalar store per lane.
   if (IsOutsideVF() && value_dtype.lanes() > 1 &&
       value_dtype.lanes() != element_dtype.lanes() && op->indices.size() == 1 &&
-      !IsGlobalGmBuffer(op->buffer.get()) && EmitOutOfVFBroadcastStore(op)) {
+      !IsGlobalGmBuffer(buf_var) && EmitOutOfVFBroadcastStore(op)) {
     return;
   }
 
   if (value_dtype.lanes() > 1 && op->indices.size() == 1) {
-    const auto *broadcast_index = index_expr.as<BroadcastNode>();
+    const auto *broadcast_index = index_expr.as<prim::BroadcastObj>();
     auto scope_it = alloc_storage_scope_.find(buf_var);
-    std::string buffer_scope = op->buffer.scope();
+    std::string buffer_scope(buf.scope().name());
     bool is_local_scope =
         buffer_scope == "local" || buffer_scope == "local.var" ||
         (scope_it != alloc_storage_scope_.end() &&
-         (scope_it->second == "local" || scope_it->second == "local.var"));
-    if (broadcast_index && is_local_scope &&
-        value_dtype.lanes() ==
-            Downcast<IntImm>(broadcast_index->lanes)->value) {
-      std::string buf_name = GetVarID(buf_var);
-      std::string value = PrintExpr(op->value);
+         (scope_it->second.name() == "local" ||
+          scope_it->second.name() == "local.var"));
+    if (broadcast_index && is_local_scope) {
+      auto lanes_opt = tl::AsConstInt(broadcast_index->lanes);
+      if (lanes_opt.has_value() && value_dtype.lanes() == *lanes_opt) {
+        std::string buf_name = GetVarID(buf_var);
+        std::string value = PrintExpr(op->value);
 
-      PrintIndent();
-      stream << "*(";
-      PrintType(value_dtype, stream);
-      stream << "*)(" << buf_name;
-      if (!is_zero(broadcast_index->value)) {
-        stream << " + ";
-        PrintExpr(broadcast_index->value, stream);
+        PrintIndent();
+        stream << "*(";
+        PrintType(value_dtype, stream);
+        stream << "*)(" << buf_name;
+        if (!prim::IsZero(broadcast_index->value)) {
+          stream << " + ";
+          PrintExpr(broadcast_index->value, stream);
+        }
+        stream << ") = " << value << ";\n";
+        return;
       }
-      stream << ") = " << value << ";\n";
-      return;
     }
   }
 
   // For Ascend: scalar FP8 stores to shared/UBUF memory need to write the raw
   // .data byte, because tl::float_e4m3_t::operator= does not accept a local
   // struct on a __ubuf__ lvalue target.
-  if (value_dtype.is_scalar() && tl::IsAscendVectorizableFP8(value_dtype)) {
-    auto it = alloc_storage_scope_.find(buf_var);
-    if (it != alloc_storage_scope_.end()) {
-      const std::string &scope = it->second;
-      if (scope == "shared" || scope == "shared.dyn") {
-        // __ubuf__ does not support custom struct pointer
-        ICHECK_EQ(op->indices.size(), 1);
-        std::string buf_name = GetVarID(buf_var);
-        std::string value = PrintExpr(op->value);
+  if (value_dtype.IsScalar() && tl::IsAscendVectorizableFP8(value_dtype)) {
+    runtime::MemoryScope mem_scope = GetPtrStorageScope(buf_var);
+    std::string scope(mem_scope.name());
+    if (scope == "shared" || scope == "shared.dyn") {
+      // __ubuf__ does not support custom struct pointer
+      ICHECK_EQ(op->indices.size(), 1);
+      std::string buf_name = GetVarID(buf_var);
+      std::string value = PrintExpr(op->value);
 
-        // ((__ubuf__ uint8_t*)buf)[off] = value.data;
-        PrintIndent();
-        stream << "((";
-        PrintStorageScope(scope, stream);
-        stream << "uint8_t*)" << buf_name << ")[" << PrintExpr(index_expr)
-               << "] = " << value << ".data;\n";
-        return;
-      }
+      // ((__ubuf__ uint8_t*)buf)[off] = value.data;
+      PrintIndent();
+      stream << "((";
+      PrintStorageScope(mem_scope, stream);
+      stream << "uint8_t*)" << buf_name << ")[" << PrintExpr(index_expr)
+             << "] = " << value << ".data;\n";
+      return;
     }
   }
 
@@ -2854,70 +3693,90 @@ void CodeGenTileLangAscend::VisitStmt_(const BufferStoreNode *op) {
     }
   }
 
-  CodeGenC::VisitStmt_(op);
+  CodeGenC::Dispatch_(op);
 }
 
 bool CodeGenTileLangAscend::EmitOutOfVFBroadcastStore(
-    const BufferStoreNode *op) {
-  const auto *broadcast = op->value.as<BroadcastNode>();
-  const auto *ramp = op->indices[0].as<RampNode>();
-  if (broadcast == nullptr || ramp == nullptr || !is_one(ramp->stride) ||
-      op->buffer->dtype.lanes() != 1) {
+    const TensorStoreObj *op) {
+  const auto *broadcast = op->value.as<prim::BroadcastObj>();
+  TensorVar buf = op->dest.as_or_throw<TensorVar>();
+  if (broadcast == nullptr || buf.dtype().lanes() != 1) {
     return false;
   }
-  const IntImmNode *lanes = Downcast<IntImm>(broadcast->lanes).as<IntImmNode>();
-  ICHECK(lanes != nullptr) << "Broadcast lanes must be constant";
-  DataType elem_dtype = op->buffer->dtype;
+  auto lanes_opt = tl::AsConstInt(broadcast->lanes);
+  ICHECK(lanes_opt.has_value()) << "Broadcast lanes must be constant";
+  int64_t lanes = *lanes_opt;
+  auto ramp = ExtractLinearRamp(op->indices[0], analyzer_);
+  if (!ramp.has_value() || !ramp->is_unit_stride || ramp->lanes != lanes) {
+    return false;
+  }
+  PrimType elem_dtype = buf.dtype();
   SSAOperationScope ssa_scope(this);
   std::string value = SSAGetID(PrintExpr(broadcast->value), elem_dtype);
-  for (int i = 0; i < lanes->value; ++i) {
+  for (int64_t i = 0; i < lanes; ++i) {
     PrimExpr lane_index =
-        analyzer_.Simplify(ramp->base + make_const(ramp->base.dtype(), i));
+        analyzer_.Simplify(ramp->lane_index(static_cast<int>(i)));
     PrintIndent();
-    stream << GetBufferRef(elem_dtype, op->buffer.get(), lane_index) << " = "
-           << value << ";\n";
+    stream << GetBufferRef(elem_dtype, buf.get(), lane_index) << " = " << value
+           << ";\n";
   }
   return true;
 }
 
-bool CodeGenTileLangAscend::EmitScalarizedStore(const BufferStoreNode *op) {
-  DataType value_dtype = op->value.dtype();
-  ValidateGenericVectorType("BufferStore", value_dtype);
+bool CodeGenTileLangAscend::EmitScalarizedStore(const TensorStoreObj *op) {
+  PrimType value_dtype = op->value.ty();
+  TensorVar buf = op->dest.as_or_throw<TensorVar>();
+  ValidateGenericVectorType("TensorStore", value_dtype);
   int lanes = value_dtype.lanes();
   PrimExpr index = op->indices[0];
 
   // A vectorized GM access on the scalar core (outside any VF body) has no
   // valid lowering: the only scalar-pipe GM path is the per-element
-  // write_gm_bypass_dcache emitted in VisitStmt_. Vector GM traffic must go
+  // write_gm_bypass_dcache emitted in Dispatch_. Vector GM traffic must go
   // through an MTE copy (T.copy) or a SimtVF/SimdVF region.
-  if (IsOutsideVF() && IsGlobalGmBuffer(op->buffer.get())) {
+  if (IsOutsideVF() && IsGlobalGmBuffer(buf.get())) {
     LOG(FATAL)
-        << "Ascend: cannot vectorize GM access of " << op->buffer->name
+        << "Ascend: cannot vectorize GM access of " << buf->name
         << " (lanes=" << lanes
         << ") on the scalar core. Scalar-core GM writes must be a single "
            "scalar element (lowered to write_gm_bypass_dcache); use "
            "T.copy or a T.SimtVF/T.SimdVF region for vector GM traffic.";
   }
 
+  auto ramp = ExtractLinearRamp(index, analyzer_);
+
   // Provably aligned: let the base class emit a single reinterpret vector
   // store.
-  if (VectorAccessIsAligned(index, lanes)) {
-    return false;
+  if (value_dtype.code() != DLDataTypeCode::kDLFloat4_e2m1fn &&
+      VectorAccessIsAligned(index, lanes)) {
+    if (index.as<prim::RampObj>() != nullptr) {
+      return false;
+    }
+    ICHECK(ramp.has_value() && ramp->unit_stride_base.has_value());
+    PrimExpr base = *ramp->unit_stride_base;
+    TensorStore normalized(
+        buf,
+        {prim::Ramp(base, tl::MakeOne(base.ty()), lanes, op->loc)},
+        op->value, op->loc);
+    CodeGenC::Dispatch_(normalized.get());
+    return true;
   }
 
   // Otherwise scalarize: evaluate the value once, then store each lane to its
   // scalar element offset. PrintVecElemLoad reads lane i from the value temp;
   // no vector index is constructed.
-  const RampNode *ramp = index.as<RampNode>();
-  ICHECK(ramp) << "scalarized store expects a ramp index, got " << index;
-  DataType elem_dtype = value_dtype.element_of();
+  std::optional<PrimExpr> broadcast_scalar =
+      ramp.has_value() ? std::nullopt : ExtractBroadcastScalar(index, lanes);
+  ICHECK(ramp.has_value() || broadcast_scalar.has_value())
+      << "scalarized store expects a ramp index, got " << index;
+  PrimType elem_dtype = tl::ElementOf(value_dtype);
   SSAOperationScope ssa_scope(this);
   std::string value = SSAGetID(PrintExpr(op->value), value_dtype);
   for (int i = 0; i < lanes; ++i) {
     PrimExpr lane_index =
-        ramp->base + ramp->stride * make_const(ramp->base.dtype(), i);
-    std::string lane_ref = GetBufferRef(elem_dtype, op->buffer.get(),
-                                        analyzer_.Simplify(lane_index));
+        ramp.has_value() ? ramp->lane_index(i) : *broadcast_scalar;
+    std::string lane_ref =
+        GetBufferRef(elem_dtype, buf.get(), analyzer_.Simplify(lane_index));
     std::ostringstream lane_val;
     PrintVecElemLoad(value, value_dtype, i, lane_val);
     PrintIndent();
@@ -2926,56 +3785,58 @@ bool CodeGenTileLangAscend::EmitScalarizedStore(const BufferStoreNode *op) {
   return true;
 }
 
-void CodeGenTileLangAscend::VisitExpr_(const SelectNode *op,
+void CodeGenTileLangAscend::Dispatch_(const prim::SelectObj *op,
                                        std::ostream &os) { // NOLINT(*)
-  if (!op->condition.dtype().is_fixed_length_vector()) {
-    CodeGenC::VisitExpr_(op, os);
+  PrimType cond_ty = op->condition.ty();
+  PrimType op_ty = op->ty.as_or_throw<PrimType>();
+  if (!cond_ty.IsFixedLengthVector()) {
+    CodeGenC::Dispatch_(op, os);
     return;
   }
 
-  ValidateGenericVectorType("Select", op->condition.dtype());
-  ValidateGenericVectorType("Select", op->dtype);
+  ValidateGenericVectorType("Select", cond_ty);
+  ValidateGenericVectorType("Select", op_ty);
 
-  TVM_FFI_ICHECK(op->false_value->dtype == op->dtype &&
-                 op->true_value->dtype == op->dtype &&
-                 op->dtype.lanes() == op->condition.dtype().lanes());
+  TVM_FFI_ICHECK(op->false_value.ty() == op_ty &&
+                 op->true_value.ty() == op_ty &&
+                 op_ty.lanes() == cond_ty.lanes());
 
   std::string result = name_supply_->FreshName("_");
   this->PrintIndent();
-  this->PrintType(op->dtype, stream);
+  this->PrintType(op_ty, stream);
   stream << ' ' << result << ";\n";
   SSAOperationScope ssa_scope(this);
   {
-    std::string condition =
-        SSAGetID(PrintExpr(op->condition), op->condition.dtype());
-    std::string true_value = SSAGetID(PrintExpr(op->true_value), op->dtype);
-    std::string false_value = SSAGetID(PrintExpr(op->false_value), op->dtype);
+    std::string condition = SSAGetID(PrintExpr(op->condition), cond_ty);
+    std::string true_value = SSAGetID(PrintExpr(op->true_value), op_ty);
+    std::string false_value = SSAGetID(PrintExpr(op->false_value), op_ty);
 
-    int lanes = op->dtype.lanes();
+    int lanes = op_ty.lanes();
     for (int i = 0; i < lanes; ++i) {
       std::ostringstream value;
       value << "(bool(";
-      PrintVecElemLoad(condition, op->condition.dtype(), i, value);
+      PrintVecElemLoad(condition, cond_ty, i, value);
       value << ")?";
-      PrintVecElemLoad(true_value, op->dtype, i, value);
+      PrintVecElemLoad(true_value, op_ty, i, value);
       value << ':';
-      PrintVecElemLoad(false_value, op->dtype, i, value);
+      PrintVecElemLoad(false_value, op_ty, i, value);
       value << ')';
-      PrintVecElemStore(result, op->dtype, i, value.str());
+      PrintVecElemStore(result, op_ty, i, value.str());
     }
   }
   os << result;
 }
 
-void CodeGenTileLangAscend::VisitExpr_(const ShuffleNode *op,
+void CodeGenTileLangAscend::Dispatch_(const prim::ShuffleObj *op,
                                        std::ostream &os) { // NOLINT(*)
+  PrimType op_ty = op->ty.as_or_throw<PrimType>();
   for (const PrimExpr &vector : op->vectors) {
-    if (vector.dtype().lanes() > 1) {
-      ValidateGenericVectorType("Shuffle", vector.dtype());
+    if (vector.ty().lanes() > 1) {
+      ValidateGenericVectorType("Shuffle", vector.ty());
     }
   }
-  if (op->dtype.lanes() > 1) {
-    ValidateGenericVectorType("Shuffle", op->dtype);
+  if (op_ty.lanes() > 1) {
+    ValidateGenericVectorType("Shuffle", op_ty);
   }
   SSAOperationScope ssa_scope(this);
 
@@ -2985,14 +3846,14 @@ void CodeGenTileLangAscend::VisitExpr_(const ShuffleNode *op,
   // element-wise access through their uint carrier.
   std::vector<std::string> input_lanes;
   for (const PrimExpr &vector : op->vectors) {
-    std::string vector_value = SSAGetID(PrintExpr(vector), vector.dtype());
-    if (vector.dtype().is_scalar()) {
+    std::string vector_value = SSAGetID(PrintExpr(vector), vector.ty());
+    if (vector.ty().IsScalar()) {
       input_lanes.push_back(std::move(vector_value));
       continue;
     }
-    for (int i = 0; i < vector.dtype().lanes(); ++i) {
+    for (int i = 0; i < vector.ty().lanes(); ++i) {
       std::ostringstream element;
-      PrintVecElemLoad(vector_value, vector.dtype(), i, element);
+      PrintVecElemLoad(vector_value, vector.ty(), i, element);
       input_lanes.push_back(element.str());
     }
   }
@@ -3000,53 +3861,68 @@ void CodeGenTileLangAscend::VisitExpr_(const ShuffleNode *op,
   std::vector<std::string> output_lanes;
   output_lanes.reserve(op->indices.size());
   for (const PrimExpr &index : op->indices) {
-    const auto *constant_index = index.as<IntImmNode>();
+    const auto *constant_index = index.as<IntImmObj>();
     TVM_FFI_ICHECK(constant_index != nullptr)
-        << "ShuffleNode indices must be constants at Ascend codegen time, got "
+        << "ShuffleObj indices must be constants at Ascend codegen time, got "
         << index;
-    TVM_FFI_ICHECK_GE(constant_index->value, 0)
-        << "ShuffleNode index must be non-negative, got "
-        << constant_index->value;
-    TVM_FFI_ICHECK_LT(static_cast<size_t>(constant_index->value),
-                      input_lanes.size())
-        << "ShuffleNode index " << constant_index->value
+    int64_t idx_val = tl::IntImmVal(constant_index);
+    TVM_FFI_ICHECK_GE(idx_val, 0)
+        << "ShuffleObj index must be non-negative, got " << idx_val;
+    TVM_FFI_ICHECK_LT(static_cast<size_t>(idx_val), input_lanes.size())
+        << "ShuffleObj index " << idx_val
         << " is outside the concatenated input with " << input_lanes.size()
         << " lanes";
-    output_lanes.push_back(input_lanes[constant_index->value]);
+    output_lanes.push_back(input_lanes[static_cast<size_t>(idx_val)]);
   }
 
-  if (op->dtype.is_scalar()) {
+  if (op_ty.IsScalar()) {
     TVM_FFI_ICHECK_EQ(output_lanes.size(), 1);
     os << output_lanes[0];
     return;
   }
 
-  TVM_FFI_ICHECK_EQ(static_cast<int>(output_lanes.size()), op->dtype.lanes());
+  TVM_FFI_ICHECK_EQ(static_cast<int>(output_lanes.size()), op_ty.lanes());
   std::string result = name_supply_->FreshName("_");
   PrintIndent();
-  PrintType(op->dtype, stream);
+  PrintType(op_ty, stream);
   stream << ' ' << result << ";\n";
-  for (int i = 0; i < op->dtype.lanes(); ++i) {
-    PrintVecElemStore(result, op->dtype, i, output_lanes[i]);
+  for (int i = 0; i < op_ty.lanes(); ++i) {
+    PrintVecElemStore(result, op_ty, i, output_lanes[i]);
   }
   os << result;
 }
 
-void CodeGenTileLangAscend::VisitStmt_(const ForNode *op) {
-  if (op->kind == tirx::ForKind::kUnrolled) {
+void CodeGenTileLangAscend::Dispatch_(const ForObj *op) {
+  auto scope_guard = analyzer_.WithScope();
+  if (op->HasTrivialStep() ||
+      analyzer_.CanProve(op->step > tl::MakeZero(op->step.ty()))) {
+    analyzer_.Bind(op->var, Range(op->begin, op->end),
+                   /*allow_override=*/true);
+  }
+  if (op->kind == ForKind::kUnrolled) {
     PrintIndent();
-    auto it = unroll_factor_.find(op->loop_var);
-    if (it != unroll_factor_.end()) {
+    if (auto opt = op->annotations.Get("pragma_unroll_factor")) {
+      if (const auto *imm = opt.value().as<IntImmObj>()) {
+        stream << "#pragma unroll " << tl::IntImmVal(imm) << "\n";
+      } else if (auto val = opt.value().try_cast<int64_t>()) {
+        stream << "#pragma unroll " << *val << "\n";
+      } else if (auto expr = opt.value().try_cast<PrimExpr>()) {
+        stream << "#pragma unroll " << PrintExpr(expr.value()) << "\n";
+      } else {
+        stream << "#pragma unroll\n";
+      }
+    } else if (auto it = unroll_factor_.find(op->var);
+               it != unroll_factor_.end()) {
       stream << "#pragma unroll " << PrintExpr(it->second) << "\n";
     } else {
       stream << "#pragma unroll\n";
     }
   }
-  CodeGenC::VisitStmt_(op);
+  CodeGenC::Dispatch_(op);
 }
 
-void CodeGenTileLangAscend::VisitStmt_(const WhileNode *op) {
-  if (is_one(op->condition)) {
+void CodeGenTileLangAscend::Dispatch_(const WhileObj *op) {
+  if (prim::IsOne(op->condition)) {
     PrintIndent();
     stream << "while (1) {\n";
     int while_scope = BeginScope();
@@ -3056,68 +3932,26 @@ void CodeGenTileLangAscend::VisitStmt_(const WhileNode *op) {
     stream << "}\n";
     return;
   }
-  CodeGenC::VisitStmt_(op);
+  CodeGenC::Dispatch_(op);
 }
 
-void CodeGenTileLangAscend::VisitStmt_(const AttrStmtNode *op) {
-  // Push tl.assume facts (e.g. `stride % N == 0`) into analyzer
-  if (op->attr_key == tirx::attr::tilelang_assume) {
-    With<arith::ConstraintContext> cctx(&analyzer_,
-                                        Downcast<PrimExpr>(op->node));
-    this->VisitStmt(op->body);
-    return;
-  }
-  // Ascend text-only backend currently does not lower thread binding attrs into
-  // executable launch semantics. Keep generating the enclosed body instead of
-  // failing in the generic C backend.
-  if (op->attr_key == tirx::attr::thread_extent ||
-      op->attr_key == s_tir::attr::virtual_thread) {
-    if (const auto *iv = op->node.as<IterVarNode>()) {
-      // Materialize a placeholder symbol so later uses (e.g. simtvf_tx) are
-      // printable in expression codegen.
-      if ((iv->thread_tag == "threadIdx.x" || iv->thread_tag == "threadIdx.y" ||
-           iv->thread_tag == "threadIdx.z") &&
-          IsOutsideVF()) {
-        this->VisitStmt(op->body);
-        return;
-      }
-      if (std::string::npos == iv->thread_tag.find("threadIdx.") &&
-          std::string::npos == iv->thread_tag.find("blockIdx.")) {
-        PrintIndent();
-        PrintType(iv->var.dtype(), stream);
-        stream << " " << AllocVarID(iv->var.get()) << " = ";
-        if (iv->thread_tag == "cthread") {
-          stream << "asc_get_sub_block_id()";
-        } else {
-          stream << "0";
-        }
-        stream << ";\n";
-      } else if (iv->thread_tag == "blockIdx.x") {
-        var_idmap_[iv->var.get()] = "block_idx";
-      } else {
-        var_idmap_[iv->var.get()] = iv->thread_tag;
-      }
+void CodeGenTileLangAscend::Dispatch_(const SeqStmtObj *op) {
+  auto scope_guard = analyzer_.WithScope();
+  for (const Stmt &stmt : op->seq) {
+    if (auto assume = tl::GetAssumeAlwaysExpr(stmt)) {
+      analyzer_.EnterConstraint(assume.value(), /*assume_always=*/true);
+      continue;
     }
-    this->VisitStmt(op->body);
-    return;
+    PrintStmt(stmt);
   }
-  // SimdVF scope marker: transparent in codegen, just visit body
-  if (op->attr_key == "tl.simdvf_scope") {
-    this->VisitStmt(op->body);
-    return;
-  }
-  if (op->attr_key == "pragma_unroll_factor") {
-    const auto *factor = op->value.as<IntImmNode>();
-    ICHECK(factor) << "pragma_unroll_factor must be a constant integer";
-    const auto *loop_var = op->node.as<VarNode>();
-    ICHECK(loop_var) << "pragma_unroll_factor must annotate a loop variable";
-    unroll_factor_[ffi::GetRef<Var>(loop_var)] = Downcast<IntImm>(op->value);
-  }
-  CodeGenC::VisitStmt_(op);
 }
 
-void CodeGenTileLangAscend::VisitStmt_(const AllocBufferNode *op) {
-  std::string scope = GetPtrStorageScope(op->buffer->data);
+void CodeGenTileLangAscend::DispatchAllocTensorAscend_(const BindObj *op,
+                                                        const CallObj *call) {
+  TensorType tensor_ty = call->ty_args[0].as_or_throw<TensorType>();
+  TensorVar buffer = op->var.as_or_throw<TensorVar>();
+  runtime::MemoryScope mem_scope = tensor_ty->scope;
+  std::string scope(mem_scope.name());
 
   if (scope == "shared") {
     LOG(FATAL) << "Static shared memory (scope='shared') is not supported on "
@@ -3128,39 +3962,40 @@ void CodeGenTileLangAscend::VisitStmt_(const AllocBufferNode *op) {
 
   // SimdVF: emit vector_<T> for fragment buffers
   if (IsInsideSimdVF() && scope == "local.fragment") {
-    std::string vid = AllocVarID(op->buffer->data.get());
+    std::string vid = AllocVarID(buffer.get());
     this->PrintIndent();
     stream << "vector_";
-    PrintCCEVectorSuffix(op->buffer->dtype, stream);
+    PrintCCEVectorSuffix(tensor_ty->dtype, stream);
     stream << " " << vid << ";\n";
-    alloc_storage_scope_[op->buffer->data.get()] = scope;
-    RegisterHandleType(op->buffer->data.get(), op->buffer->dtype);
+    alloc_storage_scope_[buffer.get()] = mem_scope;
+    RegisterHandleType(buffer.get(), tensor_ty->dtype);
     return;
   }
 
   std::string qualifier = GetAscendScopeQualifier(scope);
   if (!qualifier.empty()) {
-    std::string vid = AllocVarID(op->buffer->data.get());
+    std::string vid = AllocVarID(buffer.get());
     // Generate: __qualifier__ <type> *buf = (__qualifier__ <type> *)0;
-    DataType dtype = op->buffer->dtype;
+    PrimType dtype = tensor_ty->dtype;
     this->PrintIndent();
     stream << qualifier << " ";
     PrintType(dtype, stream);
     stream << " *" << vid << " = (" << qualifier << " ";
     PrintType(dtype, stream);
-    if (tl::IsSSBuffer(op->buffer)) {
+    if (tl::IsSSBuffer(buffer)) {
       ICHECK(kernel_mode_ == AscendKernelMode::kMix && mix_aiv_count_ == 2)
           << "SS buffers require a MIX kernel with two AIVs";
-      auto elements = GetRef<AllocBuffer>(op).ConstantAllocationSize();
+      auto elements = tensor_ty->ConstantAllocationSize();
       ICHECK(elements.has_value() && elements.value() > 0 &&
-             elements.value() <= 3072 / dtype.bytes())
+             static_cast<size_t>(elements.value()) <=
+                 3072 / dtype.StorageBytes())
           << "SS allocations require a static total size of at most 3072 bytes";
     }
     // SS, like L1, starts at zero in its own address space. This is the
     // dav-3510 device value returned by AscendC::GetSsbufBaseAddr().
     stream << " *)0;\n";
-    alloc_storage_scope_[op->buffer->data.get()] = scope;
-    RegisterHandleType(op->buffer->data.get(), dtype);
+    alloc_storage_scope_[buffer.get()] = mem_scope;
+    RegisterHandleType(buffer.get(), dtype);
     return;
   }
 
@@ -3170,87 +4005,115 @@ void CodeGenTileLangAscend::VisitStmt_(const AllocBufferNode *op) {
   // Without this, zero-init via Broadcast expands to make_vector_f32(...)
   // with one argument per lane, which is both verbose and unnecessary.
   if (IsInsideSimdVF() && scope == "local.var" &&
-      op->buffer->dtype.lanes() > 1) {
-    ValidateSimdVectorType(op->buffer->dtype, "SimdVF local.var allocation");
-    std::string vid = AllocVarID(op->buffer->data.get());
+      tensor_ty->dtype.lanes() > 1) {
+    ValidateSimdVectorType(tensor_ty->dtype, "SimdVF local.var allocation");
+    std::string vid = AllocVarID(buffer.get());
     this->PrintIndent();
-    PrintType(op->buffer->dtype, stream);
+    PrintType(tensor_ty->dtype, stream);
     stream << " " << vid << ";\n";
-    alloc_storage_scope_[op->buffer->data.get()] = scope;
-    RegisterHandleType(op->buffer->data.get(), op->buffer->dtype);
+    alloc_storage_scope_[buffer.get()] = mem_scope;
+    RegisterHandleType(buffer.get(), tensor_ty->dtype);
     return;
   }
 
   if (scope == "local.var") {
-    auto alloc = AllocBuffer(ffi::GetRef<AllocBuffer>(op));
-    ICHECK_EQ(alloc.ConstantAllocationSize().value_or(0), 1)
+    ICHECK_EQ(tensor_ty->ConstantAllocationSize().value_or(0), 1)
         << "local.var should be scalar";
-    DataType dtype = op->buffer->dtype;
-    std::string vid = AllocVarID(op->buffer->data.get());
-    ffi::Optional<PrimExpr> init;
-    if (!dtype.is_handle()) {
-      init = tirx::make_const(dtype, 0);
+    PrimType dtype = tensor_ty->dtype;
+    const bool is_handle = IsHandleLocalVar(buffer.get(), dtype);
+    std::string vid = AllocVarID(buffer.get());
+    ffi::Optional<Expr> init;
+    if (!is_handle) {
+      init = tl::MakeZero(dtype);
     }
-    auto init_it = op->annotations.find(tl::attr::kLocalVarInit);
-    if (init_it != op->annotations.end()) {
-      PrimExpr user_init = Downcast<PrimExpr>((*init_it).second);
-      if (!user_init.dtype().is_void() && user_init.dtype() != dtype) {
-        user_init = tirx::Cast(dtype, user_init);
+    ffi::Optional<PrimExpr> user_init_opt;
+    auto annos = tl::GetCallAnnotations(call);
+    if (auto val = annos.Get(tl::attr::kLocalVarInit)) {
+      user_init_opt = val.value().try_cast<PrimExpr>();
+    } else if (auto val = local_var_init_map_.Get(buffer)) {
+      user_init_opt = val.value();
+    }
+    if (user_init_opt.has_value()) {
+      if (is_handle) {
+        init = UnwrapHandleCarrierReinterpret_(user_init_opt.value());
+      } else {
+        PrimExpr user_init = user_init_opt.value();
+        if (!user_init.ty().IsVoid() && user_init.ty() != dtype) {
+          user_init = prim::Cast(dtype, user_init);
+        }
+        init = user_init;
       }
-      init = user_init;
     }
     std::string init_value =
-        init.defined() ? PrintExpr(init.value()) : "nullptr";
+        init.has_value()
+            ? (is_handle ? "(__ubuf__ void*)(" + PrintExpr(init.value()) + ")"
+                         : PrintExpr(init.value()))
+            : "nullptr";
     PrintIndent();
-    if (dtype.is_handle()) {
+    if (is_handle) {
       // Handle local variables are exclusively mutable UB pointers in SimdVF.
       stream << "__ubuf__ void*";
     } else {
       PrintType(dtype, stream);
     }
     stream << " " << vid << " = " << init_value << ";\n";
-    alloc_storage_scope_[op->buffer->data.get()] = scope;
-    RegisterHandleType(op->buffer->data.get(), dtype);
+    alloc_storage_scope_[buffer.get()] = mem_scope;
+    RegisterHandleType(buffer.get(), dtype);
     return;
   }
 
   // For other scopes, use parent class implementation
-  CodeGenC::VisitStmt_(op);
+  CodeGenC::DispatchAllocTensor(op, call);
 }
 
-void CodeGenTileLangAscend::VisitStmt_(const BindNode *op) {
+void CodeGenTileLangAscend::Dispatch_(const BindObj *op) {
+  if (const auto *call = op->value.as<CallObj>()) {
+    if (call->op.same_as(tirx::alloc_tensor_op())) {
+      DispatchAllocTensorAscend_(op, call);
+      return;
+    }
+    if (call->op.same_as(tirx::decl_tensor_op())) {
+      CodeGenC::DispatchDeclTensor(op, call);
+      return;
+    }
+  }
+
   // Inside SimdVF body, bindings for vector registers and masks need concrete
   // CCE-friendly types instead of generic C handle printing.
   if (IsInsideSimdVF()) {
-    if (op->value.dtype().lanes() > 1) {
-      ValidateSimdVectorType(op->value.dtype(), "SimdVF binding");
+    if (const auto *val_prim = op->value->ty.as<PrimTypeObj>()) {
+      if (val_prim->dtype.lanes > 1) {
+        ValidateSimdVectorType(ffi::GetRef<PrimType>(val_prim),
+                               "SimdVF binding");
+      }
     }
     std::string vid = AllocVarID(op->var.get());
-    if (op->var.dtype().is_handle() &&
-        op->var->type_annotation.as<PointerTypeNode>()) {
-      const auto *ptr = op->var->type_annotation.as<PointerTypeNode>();
-      std::string scope = GetPtrStorageScope(op->var);
-      if (scope == "local.fragment") {
-        const auto *prim = ptr->element_type.as<PrimTypeNode>();
+    if (const auto *ptr = op->var->ty.as<PtrTypeObj>()) {
+      runtime::MemoryScope mem_scope = ptr->scope;
+      if (mem_scope.name() == "local.fragment") {
+        const auto *prim = ptr->element_type.as<PrimTypeObj>();
         ICHECK(prim)
             << "SimdVF local.fragment bind expects primitive element type";
+        PrimType elem_dtype = ffi::GetRef<PrimType>(prim);
         PrintIndent();
         stream << "vector_";
-        PrintCCEVectorSuffix(prim->dtype, stream);
+        PrintCCEVectorSuffix(elem_dtype, stream);
         stream << " " << vid << ";\n";
-        alloc_storage_scope_[op->var.get()] = scope;
-        RegisterHandleType(op->var.get(), prim->dtype);
+        alloc_storage_scope_[op->var.get()] = mem_scope;
+        RegisterHandleType(op->var.get(), elem_dtype);
         return;
       }
     }
-    if (const auto *call = op->value.as<CallNode>()) {
+    if (const auto *call = op->value.as<CallObj>()) {
       // simd_pset/pge(elem_width_bits, dist) -> vector_bool vid = p*_bXX(dist);
       if (call->op.same_as(tl::simd_pset()) ||
           call->op.same_as(tl::simd_pge())) {
-        int elem_bits = (int)Downcast<IntImm>(call->args[0])->value;
+        int elem_bits = static_cast<int>(
+            tl::IntImmVal(call->args[0].as_or_throw<IntImm>()));
         std::string dist =
-            (call->args.size() >= 2 && call->args[1].as<StringImmNode>())
-                ? Downcast<StringImm>(call->args[1])->value
+            (call->args.size() >= 2 && call->args[1].as<StringImmObj>())
+                ? static_cast<std::string>(
+                      call->args[1].as_or_throw<StringImm>()->value)
                 : "PAT_ALL";
         PrintIndent();
         stream << "vector_bool " << vid << " = asc_create_mask_b" << elem_bits
@@ -3259,7 +4122,8 @@ void CodeGenTileLangAscend::VisitStmt_(const BindNode *op) {
       }
       // pair_get(pair, idx) -> inline as pair.vN, no auto decl
       if (call->op.same_as(tl::simd_pair_get())) {
-        int idx = (int)Downcast<IntImm>(call->args[1])->value;
+        int idx = static_cast<int>(
+            tl::IntImmVal(call->args[1].as_or_throw<IntImm>()));
         std::ostringstream tmp;
         PrintExpr(call->args[0], tmp);
         tmp << (idx == 0 ? ".v0" : ".v1");
@@ -3278,84 +4142,101 @@ void CodeGenTileLangAscend::VisitStmt_(const BindNode *op) {
     return;
   }
 
-  // A handle var bound by a LetStmt (e.g. the pointer materialized by
+  // A handle var bound by a Bind (e.g. the pointer materialized by
   // T.make_tensor: `src = reinterpret(handle, src_ptrs[0])`) carries its
-  // element type and storage scope in `type_annotation`, but the base
-  // CodeGenC::VisitStmt_ only inspects the scalar DataType (always "handle")
-  // and emits a scope-less `void*`. That loses the `__gm__`/`__ubuf__`
-  // qualifier and the element type, so later casts to `__gm__ T*` are rejected
-  // by bisheng. Read the PointerType directly and emit the qualified pointer.
-  if (op->var.dtype().is_handle()) {
-    if (const auto *ptr = op->var->type_annotation.as<PointerTypeNode>()) {
-      if (const auto *prim = ptr->element_type.as<PrimTypeNode>()) {
-        std::string scope = GetPtrStorageScope(op->var);
-        // Scoped pointer type, e.g. "__gm__ float *".
-        std::ostringstream type_os;
-        PrintStorageScope(scope, type_os);
-        PrintType(prim->dtype, type_os);
-        type_os << " *";
-        std::string ptr_type = type_os.str();
+  // element type and storage scope in `PtrType`, but the base
+  // CodeGenC::Dispatch_ only prints `type*` without Ascend memory scope
+  // handling for integer-to-pointer bit-casts. Read the PtrType directly and
+  // emit the qualified pointer.
+  if (const auto *ptr = op->var->ty.as<PtrTypeObj>()) {
+    if (const auto *prim = ptr->element_type.as<PrimTypeObj>()) {
+      runtime::MemoryScope mem_scope = ptr->scope;
+      PrimType elem_dtype = ffi::GetRef<PrimType>(prim);
+      // Scoped pointer type, e.g. "__gm__ float *".
+      std::ostringstream type_os;
+      PrintStorageScope(mem_scope, type_os);
+      PrintType(elem_dtype, type_os);
+      type_os << " *";
+      std::string ptr_type = type_os.str();
 
-        // A reinterpret from an integer address (the make_tensor case) is
-        // emitted by the base codegen as a `void*` bit-cast, which bisheng
-        // refuses to convert to a scoped pointer. Emit the bit-cast directly
-        // against the scoped pointer type so no `void*` intermediate appears.
-        const auto *call = op->value.as<CallNode>();
-        if (call && call->op.same_as(builtin::reinterpret()) &&
-            !call->args[0]->dtype.is_handle()) {
-          SSAOperationScope ssa_scope(this);
-          std::string rhs =
-              SSAGetID(PrintExpr(call->args[0]), call->args[0]->dtype);
-          std::string vid = AllocVarID(op->var.get());
-          PrintIndent();
-          stream << ptr_type << vid << " = (*(" << ptr_type << " *)(&(" << rhs
-                 << ")));\n";
-        } else {
-          // Emit the value first: PrintExpr may spill helper temporaries into
-          // the stream, which must land before the declaration rather than
-          // inside its initializer.
-          std::string value = PrintExpr(op->value);
-          std::string vid = AllocVarID(op->var.get());
-          PrintIndent();
-          stream << ptr_type << vid << " = (" << ptr_type << ")" << value
-                 << ";\n";
+      // A reinterpret from an integer address (the make_tensor case) is
+      // emitted by the base codegen as a `void*` bit-cast, which bisheng
+      // refuses to convert to a scoped pointer. Emit the bit-cast directly
+      // against the scoped pointer type so no `void*` intermediate appears.
+      auto alloc_ptr_id = [this](const VarObj *v) -> std::string {
+        auto it = preferred_ptr_names_.find(v);
+        if (it != preferred_ptr_names_.end()) {
+          return AllocVarID(v, it->second);
         }
-        alloc_storage_scope_[op->var.get()] = scope;
-        RegisterHandleType(op->var.get(), prim->dtype);
-        return;
+        return AllocVarID(v);
+      };
+      const auto *call = op->value.as<CallObj>();
+      if (call && call->op.same_as(tirx::reinterpret_op()) &&
+          !IsHandleExpr(call->args[0])) {
+        SSAOperationScope ssa_scope(this);
+        std::string rhs = SSAGetID(PrintExpr(call->args[0]), call->args[0]->ty);
+        std::string vid = alloc_ptr_id(op->var.get());
+        PrintIndent();
+        stream << ptr_type << vid << " = (*(" << ptr_type << " *)(&(" << rhs
+               << ")));\n";
+      } else {
+        // Emit the value first: PrintExpr may spill helper temporaries into
+        // the stream, which must land before the declaration rather than
+        // inside its initializer.
+        std::string value = PrintExpr(op->value);
+        std::string vid = alloc_ptr_id(op->var.get());
+        PrintIndent();
+        stream << ptr_type << vid << " = (" << ptr_type << ")" << value
+               << ";\n";
+      }
+      alloc_storage_scope_[op->var.get()] = mem_scope;
+      RegisterHandleType(op->var.get(), elem_dtype);
+      return;
+    }
+  }
+  if (op->var->ty.as<PrimTypeObj>() != nullptr &&
+      !IsHandleTaggedVar(op->var.get())) {
+    if (auto prim_val = op->value.as<PrimExpr>()) {
+      if (prim_val->ty().IsScalar() &&
+          prim_val->ty() == op->var->ty.as_or_throw<PrimType>() &&
+          (tl::IsIntType(prim_val->ty()) || tl::IsUIntType(prim_val->ty())) &&
+          IsPureAnalyzerBindExpr(prim_val.value())) {
+        analyzer_.Bind(op->var, prim_val.value(), /*allow_override=*/true);
       }
     }
   }
-  CodeGenC::VisitStmt_(op);
+  CodeGenC::Dispatch_(op);
 }
 
-inline void PrintConst(const FloatImmNode *op, std::ostream &os,
+inline void PrintConst(const FloatImmObj *op, std::ostream &os,
                        CodeGenTileLangAscend *p) { // NOLINT(*)
+  PrimType dtype = op->ty.as_or_throw<PrimType>();
   // Type code is kBFloat/kFloat16
   // which is indeed CUTLASS supported types currently
-  if (op->dtype.is_bfloat16() || op->dtype.is_float16() ||
-      op->dtype.is_float()) {
+  if (dtype.MatchesElementType(DLDataTypeCode::kDLBfloat, 16) ||
+      dtype.MatchesElementType(DLDataTypeCode::kDLFloat, 16) ||
+      dtype.MatchesCode(DLDataTypeCode::kDLFloat)) {
     std::ostringstream temp;
     if (std::isinf(op->value)) {
       temp << "tl::limits::";
-      if (op->dtype.is_float()) {
+      if (dtype.MatchesCode(DLDataTypeCode::kDLFloat) && dtype.bits() != 16) {
         temp << (op->value < 0 ? "kFloatNInf" : "kFloatInf");
-      } else if (op->dtype.is_float16()) {
+      } else if (dtype.MatchesElementType(DLDataTypeCode::kDLFloat, 16)) {
         temp << (op->value < 0 ? "kHalfNInf" : "kHalfInf");
       } else {
         temp << (op->value < 0 ? "kBf16NInf" : "kBf16Inf");
       }
     } else if (std::isnan(op->value)) {
       temp << "tl::limits::";
-      if (op->dtype.is_float()) {
+      if (dtype.MatchesCode(DLDataTypeCode::kDLFloat) && dtype.bits() != 16) {
         temp << "kFloatNaN";
-      } else if (op->dtype.is_float16()) {
+      } else if (dtype.MatchesElementType(DLDataTypeCode::kDLFloat, 16)) {
         temp << "kHalfNaN";
       } else {
         temp << "kBf16NaN";
       }
     } else {
-      p->PrintType(op->dtype, temp);
+      p->PrintType(dtype, temp);
       temp << '(' << std::hexfloat << op->value << 'f';
       temp << "/*" << std::scientific << op->value << "*/";
       temp << ')';
@@ -3365,77 +4246,89 @@ inline void PrintConst(const FloatImmNode *op, std::ostream &os,
     return;
   }
   // Type code is kFloat8_e5m2 or kE4M4Float
-  if (op->dtype.is_float8() || op->dtype.is_float4()) {
-    p->PrintType(op->dtype, os);
+  if (IsFloat8Type(dtype) || IsFloat4Type(dtype)) {
+    p->PrintType(dtype, os);
     os << '(' << std::hexfloat << op->value << 'f';
     os << "/*" << std::scientific << op->value << "*/";
     os << ')';
     return;
   }
   // Type code is kFloat64/kFloat32 (kFloat16 is handled above)
-  switch (op->dtype.bits()) {
+  switch (dtype.bits()) {
   default:
-    LOG(FATAL) << "Bad bit-width for float: " << op->dtype << "\n";
+    LOG(FATAL) << "Bad bit-width for float: " << dtype << "\n";
   }
 }
 
-void CodeGenTileLangAscend::VisitExpr_(const FloatImmNode *op,
+void CodeGenTileLangAscend::Dispatch_(const FloatImmObj *op,
                                        std::ostream &os) { // NOLINT(*)
   PrintConst(op, os, this);
 }
 
-void CodeGenTileLangAscend::VisitExpr_(const CastNode *op,
-                                       std::ostream &os) { // NOLINT(*)
-  DataType from_ty = op->value.dtype();
-  DataType target_ty = op->dtype;
+void CodeGenTileLangAscend::EmitCast_(const PrimExpr &value,
+                                      const PrimType &target_ty,
+                                      std::ostream &os) {
+  PrimType from_ty = value.ty();
   ICHECK_EQ(target_ty.lanes(), from_ty.lanes());
 
-  if (from_ty.is_scalar()) {
-    if (from_ty.is_float() && from_ty.bits() == 32 &&
-        tl::IsAscendVectorizableFP8(target_ty)) {
+  const bool from_is_f32 =
+      from_ty.MatchesElementType(DLDataTypeCode::kDLFloat, 32);
+  const bool from_is_f16 =
+      from_ty.MatchesElementType(DLDataTypeCode::kDLFloat, 16);
+  const bool from_is_bf16 =
+      from_ty.MatchesElementType(DLDataTypeCode::kDLBfloat, 16);
+  const bool target_is_f32 =
+      target_ty.MatchesElementType(DLDataTypeCode::kDLFloat, 32);
+  const bool target_is_f16 =
+      target_ty.MatchesElementType(DLDataTypeCode::kDLFloat, 16);
+  const bool target_is_bf16 =
+      target_ty.MatchesElementType(DLDataTypeCode::kDLBfloat, 16);
+
+  if (from_ty.IsScalar()) {
+    if (from_is_f32 && tl::IsAscendVectorizableFP8(target_ty)) {
       os << GetAscendFP8ScalarValueType(target_ty) << "(";
-      PrintExpr(op->value, os);
+      PrintExpr(value, os);
       os << ")";
       return;
     }
 
-    if (from_ty.is_float16() && tl::IsAscendVectorizableFP8(target_ty)) {
+    if (from_is_f16 && tl::IsAscendVectorizableFP8(target_ty)) {
       os << GetAscendFP8ScalarValueType(target_ty) << "(static_cast<float>(";
-      PrintExpr(op->value, os);
+      PrintExpr(value, os);
       os << "))";
       return;
     }
 
-    if (from_ty.is_bfloat16() && tl::IsAscendVectorizableFP8(target_ty)) {
+    if (from_is_bf16 && tl::IsAscendVectorizableFP8(target_ty)) {
       os << GetAscendFP8ScalarValueType(target_ty) << "(__bfloat162float(";
-      PrintExpr(op->value, os);
+      PrintExpr(value, os);
       os << "))";
       return;
     }
 
-    if (tl::IsAscendVectorizableFP8(from_ty) && target_ty.is_float() &&
-        target_ty.bits() == 32) {
+    if (tl::IsAscendVectorizableFP8(from_ty) && target_is_f32) {
       os << "static_cast<float>(";
-      PrintExpr(op->value, os);
+      PrintExpr(value, os);
       os << ")";
       return;
     }
 
-    if (tl::IsAscendVectorizableFP8(from_ty) && target_ty.is_float16()) {
+    if (tl::IsAscendVectorizableFP8(from_ty) && target_is_f16) {
       os << "static_cast<half>(static_cast<float>(";
-      PrintExpr(op->value, os);
+      PrintExpr(value, os);
       os << "))";
       return;
     }
 
-    if (tl::IsAscendVectorizableFP8(from_ty) && target_ty.is_bfloat16()) {
+    if (tl::IsAscendVectorizableFP8(from_ty) && target_is_bf16) {
       os << "__float2bfloat16_rn(static_cast<float>(";
-      PrintExpr(op->value, os);
+      PrintExpr(value, os);
       os << "))";
       return;
     }
 
-    return CodeGenC::VisitExpr_(op, os);
+    os << CastFromTo(PrintExpr(value), from_ty, target_ty);
+    return;
   }
 
   ValidateGenericVectorType("Cast", from_ty);
@@ -3448,7 +4341,7 @@ void CodeGenTileLangAscend::VisitExpr_(const CastNode *op,
   this->PrintType(target_ty, stream);
   stream << ' ' << sret << ";\n";
   SSAOperationScope ssa_scope(this);
-  std::string src = SSAGetID(PrintExpr(op->value), from_ty);
+  std::string src = SSAGetID(PrintExpr(value), from_ty);
 
   int lanes = from_ty.lanes();
 
@@ -3475,7 +4368,7 @@ void CodeGenTileLangAscend::VisitExpr_(const CastNode *op,
       };
 
   // Handle conversion from float16 to float32.
-  if (from_ty.is_float16() && target_ty.is_float() && target_ty.bits() == 32) {
+  if (from_is_f16 && target_is_f32) {
     if (lanes == 2 || lanes == 4 || lanes == 8) {
       PrintVectorizedCast("__half22float2", "half2", "float2");
       return;
@@ -3483,7 +4376,7 @@ void CodeGenTileLangAscend::VisitExpr_(const CastNode *op,
   }
 
   // Handle conversion from float32 to float16.
-  if (from_ty.is_float() && from_ty.bits() == 32 && target_ty.is_float16()) {
+  if (from_is_f32 && target_is_f16) {
     if (lanes == 2 || lanes == 4 || lanes == 8) {
       PrintVectorizedCast("__float22half2_rn", "float2", "half2");
       return;
@@ -3491,7 +4384,7 @@ void CodeGenTileLangAscend::VisitExpr_(const CastNode *op,
   }
 
   // Handle conversion from bfloat16 to float32
-  if (from_ty.is_bfloat16() && target_ty.is_float() && target_ty.bits() == 32) {
+  if (from_is_bf16 && target_is_f32) {
     if (lanes == 2 || lanes == 4 || lanes == 8) {
       PrintVectorizedCast("__bfloat1622float2", "bfloat16x2_t", "float2", "",
                           /*src_needs_reinterpret=*/true);
@@ -3500,7 +4393,7 @@ void CodeGenTileLangAscend::VisitExpr_(const CastNode *op,
   }
 
   // Handle conversion from float32 to bfloat16
-  if (from_ty.is_float() && from_ty.bits() == 32 && target_ty.is_bfloat16()) {
+  if (from_is_f32 && target_is_bf16) {
     if (lanes == 2 || lanes == 4 || lanes == 8) {
       PrintVectorizedCast("__float22bfloat162_rn", "float2", "bfloat16x2_t", "",
                           /*src_needs_reinterpret=*/false,
@@ -3510,10 +4403,9 @@ void CodeGenTileLangAscend::VisitExpr_(const CastNode *op,
   }
 
   // Handle conversion from float32 to float8 (E4M3/E5M2)
-  if (from_ty.is_float() && from_ty.bits() == 32 &&
-      tl::IsAscendVectorizableFP8(target_ty)) {
-    bool target_type_is_e4m3 =
-        target_ty.is_float8_e4m3() || target_ty.is_float8_e4m3fn();
+  if (from_is_f32 && tl::IsAscendVectorizableFP8(target_ty)) {
+    bool target_type_is_e4m3 = target_ty.MatchesCode(
+        DLDataTypeCode::kDLFloat8_e4m3, DLDataTypeCode::kDLFloat8_e4m3fn);
     std::string type_suffix = target_type_is_e4m3 ? "__ASC_E4M3" : "__ASC_E5M2";
 
     // Use __asc_cvt_float2_to_fp8x2 for vectorized conversion (float2 -> fp8x2)
@@ -3526,9 +4418,9 @@ void CodeGenTileLangAscend::VisitExpr_(const CastNode *op,
   }
 
   // Handle conversion from float16 to float8 (E4M3/E5M2)
-  if (from_ty.is_float16() && tl::IsAscendVectorizableFP8(target_ty)) {
-    bool target_type_is_e4m3 =
-        target_ty.is_float8_e4m3() || target_ty.is_float8_e4m3fn();
+  if (from_is_f16 && tl::IsAscendVectorizableFP8(target_ty)) {
+    bool target_type_is_e4m3 = target_ty.MatchesCode(
+        DLDataTypeCode::kDLFloat8_e4m3, DLDataTypeCode::kDLFloat8_e4m3fn);
     std::string cvt_func = target_type_is_e4m3
                                ? "tl::detail::cast_half2_to_fp8_e4m3x2"
                                : "tl::detail::cast_half2_to_fp8_e5m2x2";
@@ -3540,9 +4432,9 @@ void CodeGenTileLangAscend::VisitExpr_(const CastNode *op,
   }
 
   // Handle conversion from bfloat16 to float8 (E4M3/E5M2)
-  if (from_ty.is_bfloat16() && tl::IsAscendVectorizableFP8(target_ty)) {
-    bool target_type_is_e4m3 =
-        target_ty.is_float8_e4m3() || target_ty.is_float8_e4m3fn();
+  if (from_is_bf16 && tl::IsAscendVectorizableFP8(target_ty)) {
+    bool target_type_is_e4m3 = target_ty.MatchesCode(
+        DLDataTypeCode::kDLFloat8_e4m3, DLDataTypeCode::kDLFloat8_e4m3fn);
     std::string cvt_func = target_type_is_e4m3
                                ? "tl::detail::cast_bfloat162_to_fp8_e4m3x2"
                                : "tl::detail::cast_bfloat162_to_fp8_e5m2x2";
@@ -3554,10 +4446,9 @@ void CodeGenTileLangAscend::VisitExpr_(const CastNode *op,
   }
 
   // Handle conversion from float8 (E4M3/E5M2) to float32
-  if (tl::IsAscendVectorizableFP8(from_ty) && target_ty.is_float() &&
-      target_ty.bits() == 32) {
-    bool from_type_is_e4m3 =
-        from_ty.is_float8_e4m3() || from_ty.is_float8_e4m3fn();
+  if (tl::IsAscendVectorizableFP8(from_ty) && target_is_f32) {
+    bool from_type_is_e4m3 = from_ty.MatchesCode(
+        DLDataTypeCode::kDLFloat8_e4m3, DLDataTypeCode::kDLFloat8_e4m3fn);
     std::string src_x2_type =
         from_type_is_e4m3 ? "float8_e4m3x2_t" : "float8_e5m2x2_t";
     std::string cvt_func =
@@ -3571,9 +4462,9 @@ void CodeGenTileLangAscend::VisitExpr_(const CastNode *op,
   }
 
   // Handle conversion from float8 (E4M3/E5M2) to float16
-  if (tl::IsAscendVectorizableFP8(from_ty) && target_ty.is_float16()) {
-    bool from_type_is_e4m3 =
-        from_ty.is_float8_e4m3() || from_ty.is_float8_e4m3fn();
+  if (tl::IsAscendVectorizableFP8(from_ty) && target_is_f16) {
+    bool from_type_is_e4m3 = from_ty.MatchesCode(
+        DLDataTypeCode::kDLFloat8_e4m3, DLDataTypeCode::kDLFloat8_e4m3fn);
     std::string src_x2_type =
         from_type_is_e4m3 ? "float8_e4m3x2_t" : "float8_e5m2x2_t";
     std::string cvt_func = from_type_is_e4m3
@@ -3587,9 +4478,9 @@ void CodeGenTileLangAscend::VisitExpr_(const CastNode *op,
   }
 
   // Handle conversion from float8 (E4M3/E5M2) to bfloat16
-  if (tl::IsAscendVectorizableFP8(from_ty) && target_ty.is_bfloat16()) {
-    bool from_type_is_e4m3 =
-        from_ty.is_float8_e4m3() || from_ty.is_float8_e4m3fn();
+  if (tl::IsAscendVectorizableFP8(from_ty) && target_is_bf16) {
+    bool from_type_is_e4m3 = from_ty.MatchesCode(
+        DLDataTypeCode::kDLFloat8_e4m3, DLDataTypeCode::kDLFloat8_e4m3fn);
     std::string src_x2_type =
         from_type_is_e4m3 ? "float8_e4m3x2_t" : "float8_e5m2x2_t";
     std::string cvt_func = from_type_is_e4m3
@@ -3603,10 +4494,15 @@ void CodeGenTileLangAscend::VisitExpr_(const CastNode *op,
     }
   }
 
-  CodeGenC::VisitExpr_(op, os);
+  os << CastFromTo(src, from_ty, target_ty);
 }
 
-void CodeGenTileLangAscend::VisitExpr_(const VarNode *op,
+void CodeGenTileLangAscend::Dispatch_(const prim::CastObj *op,
+                                       std::ostream &os) { // NOLINT(*)
+  EmitCast_(op->value, op->ty.as_or_throw<PrimType>(), os);
+}
+
+void CodeGenTileLangAscend::Dispatch_(const VarObj *op,
                                        std::ostream &os) { // NOLINT(*)
   // block_idx / blockIdx.* / threadIdx.* map to ASC thread builtins,
   // which are unsigned (uint32). The IR binds them to a signed-int loop var
@@ -3617,25 +4513,32 @@ void CodeGenTileLangAscend::VisitExpr_(const VarNode *op,
   // consistent. The sanitized VF-parameter form ("blockIdx_x", no dot) is a
   // real int32 parameter and must not be touched.
   auto it = var_idmap_.find(op);
-  if (it != var_idmap_.end() && op->dtype.is_int() &&
-      (it->second == "block_idx" || it->second.rfind("blockIdx.", 0) == 0 ||
-       it->second.rfind("threadIdx.", 0) == 0)) {
-    os << "((";
-    PrintType(op->dtype, os);
-    os << ")" << it->second << ")";
-    return;
+  if (it != var_idmap_.end()) {
+    if (const auto *prim = op->ty.as<PrimTypeObj>()) {
+      PrimType dtype = ffi::GetRef<PrimType>(prim);
+      if (tl::IsIntType(dtype) &&
+          (it->second == "block_idx" ||
+           it->second.rfind("blockIdx.", 0) == 0 ||
+           it->second.rfind("threadIdx.", 0) == 0)) {
+        os << "((";
+        PrintType(dtype, os);
+        os << ")" << it->second << ")";
+        return;
+      }
+    }
   }
-  CodeGenC::VisitExpr_(op, os);
+  CodeGenC::Dispatch_(op, os);
 }
 
-void CodeGenTileLangAscend::PrintStorageSync(const CallNode *op) {
+void CodeGenTileLangAscend::PrintStorageSync(const CallObj *op) {
   ICHECK_GE(op->args.size(), 1U);
   PrintIndent();
   stream << "asc_syncthreads();\n";
 }
 
-void CodeGenTileLangAscend::PrintStorageScope(const std::string &scope,
-                                              std::ostream &os) {
+void CodeGenTileLangAscend::PrintStorageScope(
+    const runtime::MemoryScope &mem_scope, std::ostream &os) {
+  std::string scope(mem_scope.name());
   if (scope == "global") {
     os << "__gm__ ";
   } else {
@@ -3651,9 +4554,10 @@ bool CodeGenTileLangAscend::IsScopePartOfType() const {
   return true;
 }
 
-void CodeGenTileLangAscend::PrintVecElemLoad(const std::string &vec, DataType t,
-                                             int i, std::ostream &os) {
-  if (t.is_scalar()) {
+void CodeGenTileLangAscend::PrintVecElemLoad(const std::string &vec,
+                                             const PrimType &t, int i,
+                                             std::ostream &os) {
+  if (t.IsScalar()) {
     os << vec;
     return;
   }
@@ -3665,16 +4569,16 @@ void CodeGenTileLangAscend::PrintVecElemLoad(const std::string &vec, DataType t,
   ICHECK(i >= 0 && i < t.lanes() && i < 8)
       << "Ascend " << t << " small-vector lanes max 8" << ": i=" << i
       << " t.bits()=" << t.bits() << " t.lanes()=" << t.lanes();
-  if (t.is_float16()) {
+  if (t.MatchesElementType(DLDataTypeCode::kDLFloat, 16)) {
     os << "((half2*)(&(" << vec << ")))[" << (i / 2) << "]." << access[i % 2];
-  } else if (t.is_bfloat16()) {
+  } else if (t.MatchesElementType(DLDataTypeCode::kDLBfloat, 16)) {
     os << "((bfloat16x2_t*)(&(" << vec << ")))[" << (i / 2) << "]."
        << access[i % 2];
   } else if (tl::IsAscendVectorizableFP8(t)) {
     // Lanes are packed one byte each, so byte i is lane i.
     os << GetAscendFP8ScalarValueType(t) << "::from_bits(((uint8_t*)(&(" << vec
        << ")))[" << i << "])";
-  } else if (t.is_vector_bool() && t.lanes() > 4) {
+  } else if (tl::IsBoolType(t) && t.lanes() > 4) {
     os << "((ushort2*)(&(" << vec << ")))[" << (i / 2) << "]." << access[i % 2];
   } else if (t.lanes() <= 4) {
     os << vec << "." << access[i];
@@ -3684,9 +4588,9 @@ void CodeGenTileLangAscend::PrintVecElemLoad(const std::string &vec, DataType t,
 }
 
 void CodeGenTileLangAscend::PrintVecElemStore(const std::string &vec,
-                                              DataType t, int i,
+                                              const PrimType &t, int i,
                                               const std::string &value) {
-  if (t.is_scalar()) {
+  if (t.IsScalar()) {
     PrintIndent();
     stream << vec << " = " << value << ";\n";
     return;
@@ -3700,10 +4604,10 @@ void CodeGenTileLangAscend::PrintVecElemStore(const std::string &vec,
   ICHECK(i >= 0 && i < t.lanes() && i < 8)
       << "Ascend " << t << " small-vector lanes max 8" << ": i=" << i
       << " t.bits()=" << t.bits() << " t.lanes()=" << t.lanes();
-  if (t.is_float16()) {
+  if (t.MatchesElementType(DLDataTypeCode::kDLFloat, 16)) {
     stream << "((half2*)(&(" << vec << ")))[" << (i / 2) << "]."
            << access[i % 2] << " = " << value << ";\n";
-  } else if (t.is_bfloat16()) {
+  } else if (t.MatchesElementType(DLDataTypeCode::kDLBfloat, 16)) {
     stream << "((bfloat16x2_t*)(&(" << vec << ")))[" << (i / 2) << "]."
            << access[i % 2] << " = " << value << ";\n";
   } else if (tl::IsAscendVectorizableFP8(t)) {
@@ -3711,7 +4615,7 @@ void CodeGenTileLangAscend::PrintVecElemStore(const std::string &vec,
     stream << "((uint8_t*)(&(" << vec << ")))[" << i
            << "] = " << GetAscendFP8ScalarValueType(t) << "(" << value
            << ").data;\n";
-  } else if (t.is_vector_bool() && t.lanes() > 4) {
+  } else if (tl::IsBoolType(t) && t.lanes() > 4) {
     stream << "((ushort2*)(&(" << vec << ")))[" << (i / 2) << "]."
            << access[i % 2] << " = " << value << ";\n";
   } else if (t.lanes() <= 4) {
@@ -3721,28 +4625,27 @@ void CodeGenTileLangAscend::PrintVecElemStore(const std::string &vec,
   }
 }
 
-std::string CodeGenTileLangAscend::GetBufferRef(DataType t,
-                                                const BufferNode *buffer,
+std::string CodeGenTileLangAscend::GetBufferRef(const PrimType &t,
+                                                const VarObj *buffer,
                                                 PrimExpr index) {
-  if (tl::IsSSBuffer(GetRef<Buffer>(buffer))) {
-    ICHECK(vf_mode_ == VFMode::kNone && t.is_uint() &&
-           (t.bits() == 32 || t.bits() == 64) && t.lanes() == 1)
-        << "SS supports scalar uint32/uint64 accesses outside VF blocks only";
+  if (buffer->ty.as<TensorTypeObj>()) {
+    if (tl::IsSSBuffer(TensorVar(ffi::GetRef<Var>(buffer)))) {
+      ICHECK(vf_mode_ == VFMode::kNone && tl::IsUIntType(t) &&
+             (t.bits() == 32 || t.bits() == 64) && t.lanes() == 1)
+          << "SS supports scalar uint32/uint64 accesses outside VF blocks only";
+    }
   }
-  const VarNode *buffer_var = buffer->data.get();
-  std::string scope;
-  if (alloc_storage_scope_.count(buffer_var)) {
-    scope = alloc_storage_scope_.at(buffer_var);
-  }
-  if (scope == "local.var") {
-    return GetVarID(buffer_var);
+  auto scope_it = alloc_storage_scope_.find(buffer);
+  if (scope_it != alloc_storage_scope_.end() &&
+      scope_it->second.name() == "local.var") {
+    return GetVarID(buffer);
   }
   return CodeGenC::GetBufferRef(t, buffer, index);
 }
 
-void CodeGenTileLangAscend::PrintVecBinaryOp(const std::string &op, DataType t,
-                                             PrimExpr lhs, PrimExpr rhs,
-                                             std::ostream &os) {
+void CodeGenTileLangAscend::PrintVecBinaryOp(const std::string &op,
+                                             const PrimType &t, PrimExpr lhs,
+                                             PrimExpr rhs, std::ostream &os) {
   ValidateGenericVectorType("binary operation", t);
   // Comparisons need per-lane predicates for Select. Scalarize operations
   // without a native vector form and FP16/BF16/FP8 values carried in integers.
@@ -3750,8 +4653,11 @@ void CodeGenTileLangAscend::PrintVecBinaryOp(const std::string &op, DataType t,
                                       op == "fmod" || op == "min" ||
                                       op == "max";
   bool needs_scalarization =
-      t.is_vector_bool() || (lacks_vector_operation && t.lanes() > 1) ||
-      t.is_float16() || t.is_bfloat16() || tl::IsAscendVectorizableFP8(t);
+      (tl::IsBoolType(t) && t.lanes() > 1) ||
+      (lacks_vector_operation && t.lanes() > 1) ||
+      t.MatchesElementType(DLDataTypeCode::kDLFloat, 16) ||
+      t.MatchesElementType(DLDataTypeCode::kDLBfloat, 16) ||
+      tl::IsAscendVectorizableFP8(t);
   if (!needs_scalarization) {
     CodeGenC::PrintVecBinaryOp(op, t, lhs, rhs, os);
     return;
@@ -3763,21 +4669,21 @@ void CodeGenTileLangAscend::PrintVecBinaryOp(const std::string &op, DataType t,
   stream << ' ' << sret << ";\n";
   SSAOperationScope ssa_scope(this);
   {
-    std::string vlhs = SSAGetID(PrintExpr(lhs), lhs.dtype());
-    std::string vrhs = SSAGetID(PrintExpr(rhs), rhs.dtype());
+    std::string vlhs = SSAGetID(PrintExpr(lhs), lhs.ty());
+    std::string vrhs = SSAGetID(PrintExpr(rhs), rhs.ty());
     for (int i = 0; i < t.lanes(); ++i) {
       std::ostringstream value_temp;
       if (isalpha(op[0])) {
         value_temp << op << "(";
-        PrintVecElemLoad(vlhs, lhs.dtype(), i, value_temp);
+        PrintVecElemLoad(vlhs, lhs.ty(), i, value_temp);
         value_temp << ", ";
-        PrintVecElemLoad(vrhs, rhs.dtype(), i, value_temp);
+        PrintVecElemLoad(vrhs, rhs.ty(), i, value_temp);
         value_temp << ")";
       } else {
         value_temp << "(";
-        PrintVecElemLoad(vlhs, lhs.dtype(), i, value_temp);
+        PrintVecElemLoad(vlhs, lhs.ty(), i, value_temp);
         value_temp << op;
-        PrintVecElemLoad(vrhs, rhs.dtype(), i, value_temp);
+        PrintVecElemLoad(vrhs, rhs.ty(), i, value_temp);
         value_temp << ")";
       }
       PrintVecElemStore(sret, t, i, value_temp.str());
@@ -3787,12 +4693,12 @@ void CodeGenTileLangAscend::PrintVecBinaryOp(const std::string &op, DataType t,
 }
 
 void CodeGenTileLangAscend::EmitSimtVectorPredicateNot(const PrimExpr &value,
-                                                       DataType dtype,
+                                                       const PrimType &dtype,
                                                        std::ostream &os) {
-  ICHECK(dtype.is_vector_bool() && dtype.lanes() <= 8)
+  ICHECK(tl::IsBoolType(dtype) && dtype.lanes() > 1 && dtype.lanes() <= 8)
       << "Ascend SIMT predicate not expects a small predicate vector, got "
       << dtype;
-  ICHECK_EQ(value.dtype(), dtype)
+  ICHECK_EQ(value.ty(), dtype)
       << "Ascend small-vector predicate not dtype mismatch";
 
   std::string result = name_supply_->FreshName("_");
@@ -3800,11 +4706,11 @@ void CodeGenTileLangAscend::EmitSimtVectorPredicateNot(const PrimExpr &value,
   PrintType(dtype, stream);
   stream << ' ' << result << ";\n";
   SSAOperationScope ssa_scope(this);
-  std::string operand = SSAGetID(PrintExpr(value), value.dtype());
+  std::string operand = SSAGetID(PrintExpr(value), value.ty());
   for (int i = 0; i < dtype.lanes(); ++i) {
     std::ostringstream lane_value;
     lane_value << "(!";
-    PrintVecElemLoad(operand, value.dtype(), i, lane_value);
+    PrintVecElemLoad(operand, value.ty(), i, lane_value);
     lane_value << ')';
     PrintVecElemStore(result, dtype, i, lane_value.str());
   }
@@ -3813,52 +4719,56 @@ void CodeGenTileLangAscend::EmitSimtVectorPredicateNot(const PrimExpr &value,
 
 void CodeGenTileLangAscend::PrintCallExtern(Type ret_type,
                                             ffi::String global_symbol,
-                                            const ffi::Array<PrimExpr> &args,
+                                            const ffi::Array<Expr> &args,
                                             bool skip_first_arg,
                                             std::ostream &os) {
-  DataType ret_dtype = GetRuntimeDataType(ret_type);
-  // LowerIntrin names float32 sqrt "sqrtf" in every execution domain.
-  // Select the scalar-core implementation using the existing VF context.
-  if (IsOutsideVF() && ret_dtype == DataType::Float(32) &&
-      global_symbol == "sqrtf") {
-    global_symbol = "AscendC::Std::sqrt";
-    if (!has_ascend_std_math_included_) {
-      // The Std headers use AscendC annotations from kernel_operator.h.
-      decl_stream << "#include <kernel_operator.h>\n";
-      decl_stream << "#include <utils/std/cmath.h>\n";
-      has_ascend_std_math_included_ = true;
-    }
-  }
-  if (ret_dtype.is_fixed_length_vector()) {
-    ValidateGenericVectorType("external call", ret_dtype);
-    // Scalarize: for each lane, extract scalar args, call the scalar
-    // function, store result into the result vector lane.
-    std::string sret = name_supply_->FreshName("_");
-    this->PrintIndent();
-    this->PrintType(ret_dtype, stream);
-    stream << ' ' << sret << ";\n";
-    SSAOperationScope ssa_scope(this);
-    {
-      std::vector<std::string> sargs;
-      size_t arg_begin = static_cast<size_t>(skip_first_arg);
-      for (size_t i = arg_begin; i < args.size(); ++i) {
-        std::string val = SSAGetID(PrintExpr(args[i]), args[i].dtype());
-        sargs.push_back(std::move(val));
+  if (const auto *ret_prim = ret_type.as<PrimTypeObj>()) {
+    PrimType ret_dtype = ffi::GetRef<PrimType>(ret_prim);
+    // LowerIntrin names float32 sqrt "sqrtf" in every execution domain.
+    // Select the scalar-core implementation using the existing VF context.
+    if (IsOutsideVF() && ret_dtype == PrimType::Float(32) &&
+        global_symbol == "sqrtf") {
+      global_symbol = "AscendC::Std::sqrt";
+      if (!has_ascend_std_math_included_) {
+        // The Std headers use AscendC annotations from kernel_operator.h.
+        decl_stream << "#include <kernel_operator.h>\n";
+        decl_stream << "#include <utils/std/cmath.h>\n";
+        has_ascend_std_math_included_ = true;
       }
-      for (int i = 0; i < ret_dtype.lanes(); ++i) {
-        std::ostringstream scall;
-        scall << global_symbol << "(";
-        for (size_t j = 0; j < sargs.size(); ++j) {
-          if (j > 0)
-            scall << ", ";
-          PrintVecElemLoad(sargs[j], args[arg_begin + j].dtype(), i, scall);
+    }
+    if (ret_dtype.IsFixedLengthVector()) {
+      ValidateGenericVectorType("external call", ret_dtype);
+      // Scalarize: for each lane, extract scalar args, call the scalar
+      // function, store result into the result vector lane.
+      std::string sret = name_supply_->FreshName("_");
+      this->PrintIndent();
+      this->PrintType(ret_dtype, stream);
+      stream << ' ' << sret << ";\n";
+      SSAOperationScope ssa_scope(this);
+      {
+        std::vector<std::string> sargs;
+        size_t arg_begin = static_cast<size_t>(skip_first_arg);
+        for (size_t i = arg_begin; i < args.size(); ++i) {
+          std::string val = SSAGetID(PrintExpr(args[i]), args[i]->ty);
+          sargs.push_back(std::move(val));
         }
-        scall << ")";
-        PrintVecElemStore(sret, ret_dtype, i, scall.str());
+        for (int i = 0; i < ret_dtype.lanes(); ++i) {
+          std::ostringstream scall;
+          scall << global_symbol << "(";
+          for (size_t j = 0; j < sargs.size(); ++j) {
+            if (j > 0)
+              scall << ", ";
+            PrintVecElemLoad(sargs[j],
+                             args[arg_begin + j]->ty.as_or_throw<PrimType>(), i,
+                             scall);
+          }
+          scall << ")";
+          PrintVecElemStore(sret, ret_dtype, i, scall.str());
+        }
       }
+      os << sret;
+      return;
     }
-    os << sret;
-    return;
   }
 
   CodeGenC::PrintCallExtern(ret_type, global_symbol, args, skip_first_arg, os);

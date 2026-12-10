@@ -11,12 +11,20 @@
 #ifndef TVM_TL_ASCEND_TRANSFORM_PARALLEL_TO_PTO_UTILS_H_
 #define TVM_TL_ASCEND_TRANSFORM_PARALLEL_TO_PTO_UTILS_H_
 
-#include "support/check.h"
-#include <tvm/arith/analyzer.h>
-#include <tvm/arith/iter_affine_map.h>
-#include <tvm/tirx/buffer.h>
+#include <tvm/ffi/container/array.h>
+#include <tvm/ffi/container/map.h>
+#include <tvm/ffi/optional.h>
+#include <tvm/ffi/string.h>
+#include <tvm/ir/attrs.h>
+#include <tvm/ir/expr.h>
+#include <tvm/ir/prim/expr.h>
+#include <tvm/ir/stmt.h>
+#include <tvm/ir/type.h>
+#include <tvm/sym/analyzer.h>
+#include <tvm/sym/iter_affine_map.h>
 #include <tvm/tirx/expr.h>
 #include <tvm/tirx/stmt.h>
+#include <tvm/tirx/type.h>
 
 #include <optional>
 #include <set>
@@ -29,6 +37,9 @@
 #include "../target_utils.h"
 #include "ascend/layout/pto_index_analysis.h"
 #include "ascend/layout/pto_parallel_layout.h"
+#include "support/analyzer_context.h"
+#include "support/check.h"
+#include "support/tirx_compat.h"
 
 namespace tvm {
 namespace tl {
@@ -69,14 +80,14 @@ std::string AccessPatternToString(AccessPattern pattern);
  * start indices/offset to build tl.access_ptr.
  */
 struct MemoryAccess {
-  Buffer buffer;
-  DataType elem_dtype;
+  TensorVar buffer{ffi::UnsafeInit{}};
+  PrimType elem_dtype{ffi::UnsafeInit{}};
   bool is_write = false;
 
-  /*! Full element offset relative to buffer->data, incl. elem_offset,
+  /*! Full element offset relative to buffer.data(), incl. elem_offset,
    * version dims, outer coordinates and chunk offset (lane term included).
    */
-  PrimExpr data_offset;
+  PrimExpr data_offset{ffi::UnsafeInit{}};
   /*! indices_after_inverse: buffer indices with the inverse-mapped logical
    * coordinates (lane appears via the lane Var in one index). */
   Array<PrimExpr> indices_after_inverse;
@@ -84,7 +95,7 @@ struct MemoryAccess {
    */
   Array<PrimExpr> start_indices;
   /*! data_offset with lane bound to 0. */
-  PrimExpr start_offset;
+  PrimExpr start_offset{ffi::UnsafeInit{}};
   AccessPattern pattern = AccessPattern::kUnknown;
 };
 
@@ -102,9 +113,9 @@ struct MemoryAccess {
  */
 struct PtoInverseMapping {
   /*! Lane variable of the enclosing SIMD_VF (analysis placeholder). */
-  Var lane_var;
+  PrimVar lane_var{ffi::UnsafeInit{}};
   /*! Chunk position variable (per-lane column index). */
-  Var chunk_var;
+  PrimVar chunk_var{ffi::UnsafeInit{}};
   int64_t lanes = 0;
   /*! Logical extent E of the vectorized dimension (the original loop
    * extent, without padding). */
@@ -119,7 +130,7 @@ struct PtoInverseMapping {
   int64_t tail_lanes = 0;
   /*! Inverse expression of the vectorized coordinate:
    * logical index = chunk * L + lane. */
-  PrimExpr index_expr;
+  PrimExpr index_expr{ffi::UnsafeInit{}};
 
   // ------------------------------------------------------------------
   // 2D units. A 2D unit is a two-layer adjacent
@@ -130,8 +141,8 @@ struct PtoInverseMapping {
   /*! True when the unit is a 2D nest. */
   bool is_2d = false;
   /*! Original loop vars of the nest (i = outer, j = inner). */
-  Var outer_var;
-  Var inner_var;
+  PrimVar outer_var{ffi::UnsafeInit{}};
+  PrimVar inner_var{ffi::UnsafeInit{}};
   /*! Extents of the two iterations (i and j). */
   int64_t outer_extent = 0;
   int64_t inner_extent = 0;
@@ -139,14 +150,14 @@ struct PtoInverseMapping {
   bool select_inner = true;
 
   /*! The loop variable substituted into addresses (the vectorized one). */
-  const VarNode *vector_var() const {
+  const VarObj *vector_var() const {
     if (!is_2d) {
       return nullptr; // 1D: the caller passes the single loop var
     }
     return select_inner ? inner_var.get() : outer_var.get();
   }
   /*! The loop variable kept as a serial loop (2D only). */
-  const VarNode *serial_var() const {
+  const VarObj *serial_var() const {
     if (!is_2d) {
       return nullptr;
     }
@@ -165,56 +176,37 @@ PtoInverseMapping InvertPtoLaneLayout(const For &loop);
  * expressed over the loop variable; \p loop_var is the original parallel
  * loop variable. \p bind_env maps Bind vars in scope to their defining
  * expressions so index aliases are resolved before classification
- * pass an empty map when no binds are in scope.
- *
- * The helper resolves bind aliases, substitutes
- * loop_var -> chunk * L + lane_var, computes ElemOffset, and proves the
- * access pattern with the analyzer over the full lane range (continuous:
- * data_offset == start_offset + lane as an identity; lane-uniform: the
- * offset does not depend on lane). Returns a fully populated MemoryAccess
- * or throws PtoAnalysisError with a reason. */
-MemoryAccess AnalyzeBufferAccess(const Buffer &buffer,
+ * pass an empty map when no binds are in scope. */
+MemoryAccess AnalyzeBufferAccess(const TensorVar &buffer,
                                  const Array<PrimExpr> &indices, bool is_write,
-                                 const Var &loop_var,
+                                 const PrimVar &loop_var,
                                  const PtoInverseMapping &mapping,
-                                 arith::Analyzer *analyzer,
+                                 AnalyzerContext *analyzer,
                                  const Map<Var, PrimExpr> &bind_env = {});
 
 /*! Check whether a dtype is supported by the unified element
  * addressing convention: the buffer element dtype itself must not carry
- * vector lanes and must not be a packed sub-byte type (FP4 etc.).
- *
- * E4M3FN and E5M2 are supported element types; the other FP8 variants
- * (float8_e4m3 with its own TIR dtype, E8M0, FNUZ, HiF8) are not, even
- * where the PTO codegen would map them to the same target type — only the
- * two dtypes listed in IsSupportedFloat8 take part in the FP8 conversion
- * matrix. */
-bool IsSupportedElementDType(DataType dtype);
+ * vector lanes and must not be a packed sub-byte type (FP4 etc.). */
+bool IsSupportedElementDType(PrimType dtype);
 
 /*! The two FP8 element types the conversion matrix supports: float8_e4m3fn and
- * float8_e5m2. Deliberately narrower than the codegen's FP8 name mapping:
- * admitting a type here means its conversion directions were validated, not
- * just that a target name exists. */
-bool IsSupportedFloat8(DataType dtype);
+ * float8_e5m2. */
+bool IsSupportedFloat8(PrimType dtype);
 
-/*! Value category of one value-Cast position.  The kind is supplied by the
- * caller (Verify from AnalyzeLaneUse, Vectorize from the converted input
- * shape); the planner never infers it from lanes. */
+/*! Value category of one value-Cast position. */
 enum class CastValueKind {
   kScalar,
   kVectorVmi,
 };
 
-/*! Per-Cast planning context.  `logical_lanes` is validation information
- * only; `value_kind` is the dispatch key. */
+/*! Per-Cast planning context. */
 struct CastContext {
   CastValueKind value_kind = CastValueKind::kScalar;
   int64_t logical_lanes = 1;
 };
 
 /*! Scalar value-Cast plan: either keep the input (identity) or rebuild an
- * ordinary scalar Cast with the validated annotations and the original span.
- * No new scalar rounding/saturation mode is introduced. */
+ * ordinary scalar Cast with the validated annotations and the original loc. */
 enum class ScalarCastAction {
   kKeepInput,
   kRebuildCast,
@@ -222,60 +214,41 @@ enum class ScalarCastAction {
 
 struct ScalarCastPlan {
   ScalarCastAction action = ScalarCastAction::kKeepInput;
-  /*! Validated annotations to carry onto the rebuilt Cast (the same shape as
-   * CastNode::annotations).  Attributes that are proven to match the
-   * existing scalar lowering are normalized away, so this map is empty for
-   * the currently admitted directions. */
+  /*! Validated annotations to carry onto the rebuilt tl.cast call.
+   * Attributes that are proven to match the existing scalar lowering are
+   * normalized away, so this map is empty for the currently admitted
+   * directions. */
   ffi::Map<ffi::String, ffi::Any> annotations;
 };
 
 /*! One ordered vector conversion action. */
 enum class VectorCastOp {
-  /*! Same-sign widening: one logical vcvt. */
   kIntegerExtend,
-  /*! Same-width signedness change / source-sign re-view: one
-   * vinterpret_cast. */
   kIntegerReinterpret,
-  /*! Narrowing including cross-sign: one logical vcvt with NOSAT. */
   kIntegerTruncate,
-  /*! Real non-integer conversion (f16/bf16/FP8 -> f32, f32 -> f16/bf16/FP8);
-   * empty options still mean a conversion, never a no-op. */
   kNonIntegerConvert,
 };
 
 struct VectorCastStep {
   VectorCastOp op = VectorCastOp::kIntegerExtend;
-  DataType from; // element type consumed by this step
-  DataType to;   // element type produced by this step
-  /*! PTODSL rounding annotation value, e.g. "R"; empty when N/A. */
+  PrimType from{ffi::UnsafeInit{}};
+  PrimType to{ffi::UnsafeInit{}};
   std::string rounding;
-  /*! PTODSL saturate annotation value, e.g. "NOSAT"; empty when N/A. */
   std::string saturate;
 };
 
 struct VectorCastPlan {
-  /*! Ordered actions; an empty list is a proven identity (no conversion).
-   * A non-empty list still may be a single real conversion with empty
-   * options (that is not an identity). */
   std::vector<VectorCastStep> steps;
 };
 
 using CastPlan = std::variant<ScalarCastPlan, VectorCastPlan>;
 
-/*! Operation-level type support for the vector arithmetic emitted
- * here. VMI vmul only supports i16/i32/f16/bf16/f32
- * elements; vadd/vsub additionally allow i8; vdiv admits f16/f32 only.
- * Unsupported combinations are rejected instead of synthesizing
- * widening chains. */
-bool IsSupportedVectorUnaryOp(const std::string &tirx_op, DataType dtype);
-bool IsSupportedVectorBinaryOp(const std::string &vmi_op, DataType dtype);
+bool IsSupportedVectorUnaryOp(const std::string &tirx_op, PrimType dtype);
+bool IsSupportedVectorBinaryOp(const std::string &vmi_op, PrimType dtype);
 bool ContainsRuntimeValue(const PrimExpr &expr);
-bool IsFloatFamily(DataType dtype);
+bool IsFloatFamily(PrimType dtype);
 
-/*! Read-only lane-use classification of a value expression.
- * Shared by the metadata check and the operation type check so both
- * consume the same source semantics. Mirrors the structural conversion
- * the Vectorize pass performs (no new algebraic simplification). */
+/*! Read-only lane-use classification of a value expression. */
 enum class LaneUse {
   kUniform, ///< stays scalar under the current conversion rules
   kVarying, ///< needs a vector value (incl. the loop index as a value)
@@ -284,103 +257,51 @@ enum class LaneUse {
 
 std::string LaneUseToString(LaneUse use);
 
-/*! Analysis context for AnalyzeLaneUse: the unit's loop var, inverse
- * mapping and analyzer, the bind-definition environment, a cache of
- * already-classified bind vars, the set of known external scalar vars
- * (params / buffer data pointers / outer-scope definitions), and the
- * recursion guards of the classification walk. */
 struct LaneUseContext {
-  Var loop_var;
+  PrimVar loop_var{ffi::UnsafeInit{}};
   /*! In a 2D unit the coordinate of the non-vectorized dimension
    * is a uniform scalar at the program point. Unset for 1D. */
-  Var serial_var;
+  Optional<PrimVar> serial_var;
   PtoInverseMapping mapping;
-  arith::Analyzer *analyzer = nullptr;
+  AnalyzerContext *analyzer = nullptr;
   Map<Var, PrimExpr> bind_env;
-  Map<Var, Integer> classified; // bind var -> 0 uniform / 1 varying
-  /*! Known external scalar vars: vars outside the unit that are
-   * legitimately defined. A var that is neither in bind_env nor here is
-   * *undefined* -> Unknown, not Uniform. */
-  std::set<const VarNode *> external_defs;
-  /*! Bind vars currently being analyzed (cycle guard). */
-  std::set<const VarNode *> visiting;
-  /*! Recursion budget for on-demand bind analysis. */
+  Map<Var, IntImm> classified; // bind var -> 0 uniform / 1 varying
+  std::set<const VarObj *> external_defs;
+  std::set<const VarObj *> visiting;
   int budget = 256;
 };
 
-/*! Classify \p expr bottom-up. Constants and *known*
- * external scalar vars are Uniform; the loop var as a value is Varying;
- * BufferLoad goes through AnalyzeBufferAccess (uniform load -> Uniform,
- * continuous -> Varying); Add/Mul/Cast propagate operands; original Bind
- * vars use their recorded classification (on-demand analysis is guarded
- * by the visiting set and budget; cycles and exhaustion -> Unknown).
- * \p reason is filled on kUnknown. */
 LaneUse AnalyzeLaneUse(const PrimExpr &expr, LaneUseContext *ctx,
                        std::string *reason);
 
-/*! Metadata-mode lane classification: same Var/Bind/BufferLoad
- * rules as AnalyzeLaneUse, but the *node table* is the metadata table —
- * pure scalar Sub/Div/Mod/FloorDiv/FloorMod/Min/Max/comparison/boolean
- * operators and StringImm constants propagate their operands' lane use
- * instead of being rejected by the value whitelist. Unknown nodes still
- * produce kUnknown. */
 LaneUse AnalyzeLaneUseMeta(const PrimExpr &expr, LaneUseContext *ctx,
                            std::string *reason);
 
-/*! Decide the conversion plan for a value Cast. This is the single admission
- * point for every Cast on the vectorize path; Verify and Vectorize both pass
- * an explicit CastContext and consume the same plan, so they cannot diverge.
- *
- * Dispatch is first scalar vs VMI, then integer vs non-integer:
- *  - scalar: identity KeepInput; integer widening/narrowing and the newly
- *    admitted same-width signedness change rebuild an ordinary scalar Cast;
- *    f16/bf16 <-> f32 keep their existing scalar lowering; non-identity FP8,
- *    float<->int and f16<->bf16 stay rejected;
- *  - VMI integer: identity 0 steps; same-width cross-sign one
- *    vinterpret_cast; same-sign widening one vcvt; cross-sign widening
- *    source-sign widen then same-width vinterpret_cast; narrowing one direct
- *    vcvt NOSAT. All 36 supported pairs are represented; no consumer-layout
- *    feasibility is guessed here;
- *  - VMI non-integer: a real conversion action for f16/bf16/FP8 -> f32
- *    (empty options are not a no-op) and for f32 -> f16/bf16/FP8 with the
- *    existing rounding/saturation policy.
- *
- * `cast` carries the backend annotations written by the frontend cast
- * helpers (rounding mode, saturation flag, stochastic rbits operand). They
- * are read here — never interpreted by the expression visitors — and an
- * attribute the selected conversion cannot honour is a rejection, not a
- * silently dropped hint. When `reason` is non-null it receives a diagnostic
- * naming the category, source/target types, lanes and the offending option. */
-Optional<CastPlan> PlanValueCast(const CastNode *cast,
+/*! Decide the conversion plan for a value Cast (`prim::CastObj` or
+ *  `CallObj(tl::tl_cast_op())`). */
+Optional<CastPlan> PlanValueCast(const prim::CastObj *cast,
+                                 const CastContext &context,
+                                 std::string *reason = nullptr);
+Optional<CastPlan> PlanValueCast(const CallObj *call,
+                                 const CastContext &context,
+                                 std::string *reason = nullptr);
+Optional<CastPlan> PlanValueCast(const PrimExpr &expr,
                                  const CastContext &context,
                                  std::string *reason = nullptr);
 
-/*! Check whether an expression only uses nodes from the supported
- * whitelist: BufferLoad, constants, scalar Vars, loop
- * indices, Add, Mul, limited Cast, Bind values. Returns nullopt when
- * supported; otherwise a short description of the offending node. */
+/*! Check whether an expression only uses nodes from the supported whitelist. */
 std::optional<std::string> FindUnsupportedExprNode(const PrimExpr &expr);
 
-/*! Result of scanning a SIMD_VF region for parallel units. Shared by
- * Verify and Vectorize so both passes agree on skip/reject/convert
- * decisions. */
+/*! Result of scanning a SIMD_VF region for parallel units. */
 struct PtoRegionScan {
-  /*! Sequential 1D parallel units found (outermost For of each chain). */
   std::vector<For> units;
-  /*! True when a Parallel exists under a wrapper we cannot currently
-   * convert (IfThenElse / While / nested 2D+ parallel). Verify
-   * rejects with \p issue; Vectorize treats it as an internal error. */
   bool has_unsupported_wrapper = false;
   std::string issue;
-  /*! True when the region contains a Parallel requiring lane conversion
-   * (directly or under wrappers). Explicit legacy SIMD nests are excluded;
-   * regions with no converting Parallel retain their hand-written behavior. */
   bool has_any_parallel = false;
 };
 
-/*! Scan a SIMD_VF region body (the SBlock's body, including any scope
- * AttrStmt wrapper) for parallel units. One implementation shared by
- * Verify and Vectorize. */
+/*! Scan a SIMD_VF region body (including any tl.simdvf_scope wrapper) for
+ *  parallel units. */
 PtoRegionScan ScanPtoRegion(const Stmt &region);
 
 } // namespace pto

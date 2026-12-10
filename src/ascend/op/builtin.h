@@ -26,7 +26,7 @@ static constexpr const char *kEnableAutoSchedule = "tl.enable_auto_schedule";
  * no `TLOpBuilder`: ParseOperator returns an empty TileOperator, which every
  * tile-op consumer skips via `.defined()`.
  */
-TVM_DLL const Op &conflict_hint();
+TL_DLL const Op &conflict_hint();
 
 /*!
  * \brief Ascend pipeline barrier intrinsic.
@@ -34,7 +34,7 @@ TVM_DLL const Op &conflict_hint();
  * ascend_pipe_barrier(pipe_t_string)
  *
  */
-TVM_DLL const Op &ascend_pipe_barrier();
+TL_DLL const Op &ascend_pipe_barrier();
 
 // Ascend SIMD raw CCE intrinsics (T.simd.* API).
 // TIR ops registered as tl.simd.<name>. Emit raw CCE intrinsics
@@ -42,107 +42,107 @@ TVM_DLL const Op &ascend_pipe_barrier();
 // Fragment registers use vector_<T> types; masks are vector_bool.
 
 // -- Mask
-TVM_DLL const Op &simd_pset();
-TVM_DLL const Op &simd_pge();
-TVM_DLL const Op &simd_pand();
-TVM_DLL const Op &simd_por();
-TVM_DLL const Op &simd_pxor();
-TVM_DLL const Op &simd_pnot();
-TVM_DLL const Op &simd_psel();
+TL_DLL const Op &simd_pset();
+TL_DLL const Op &simd_pge();
+TL_DLL const Op &simd_pand();
+TL_DLL const Op &simd_por();
+TL_DLL const Op &simd_pxor();
+TL_DLL const Op &simd_pnot();
+TL_DLL const Op &simd_psel();
 
 // -- Load / Store
-TVM_DLL const Op &simd_pld();
-TVM_DLL const Op &simd_pst();
-TVM_DLL const Op &simd_vld();
-TVM_DLL const Op &simd_vld2(); // dual-dest load (e.g. DINTLV_B16) → vec_pair
-TVM_DLL const Op &simd_vsts();
-TVM_DLL const Op &simd_vst2();
-TVM_DLL const Op &simd_vsstb();
+TL_DLL const Op &simd_pld();
+TL_DLL const Op &simd_pst();
+TL_DLL const Op &simd_vld();
+TL_DLL const Op &simd_vld2(); // dual-dest load (e.g. DINTLV_B16) → vec_pair
+TL_DLL const Op &simd_vsts();
+TL_DLL const Op &simd_vst2();
+TL_DLL const Op &simd_vsstb();
 
 // -- Binary arithmetic
-TVM_DLL const Op &simd_vadd();
-TVM_DLL const Op &simd_vaddc();
-TVM_DLL const Op &simd_vsubc();
-TVM_DLL const Op &simd_vaddcs();
-TVM_DLL const Op &simd_vsubcs();
-TVM_DLL const Op &simd_vmull();
-TVM_DLL const Op &simd_vlrelu();
-TVM_DLL const Op &simd_vprelu();
-TVM_DLL const Op &simd_update_mask();
-TVM_DLL const Op &simd_ppack();
-TVM_DLL const Op &simd_punpack();
-TVM_DLL const Op &simd_pintlv();
-TVM_DLL const Op &simd_pdintlv();
-TVM_DLL const Op &simd_vunpack();
-TVM_DLL const Op &simd_vusqz();
-TVM_DLL const Op &simd_vsub();
-TVM_DLL const Op &simd_vmul();
-TVM_DLL const Op &simd_vmula();
-TVM_DLL const Op &simd_vmadd();
-TVM_DLL const Op &simd_vaxpy();
-TVM_DLL const Op &simd_vdiv();
-TVM_DLL const Op &simd_vmax();
-TVM_DLL const Op &simd_vmin();
-TVM_DLL const Op &simd_vand();
-TVM_DLL const Op &simd_vor();
-TVM_DLL const Op &simd_vxor();
-TVM_DLL const Op &simd_vshl();
-TVM_DLL const Op &simd_vshr();
+TL_DLL const Op &simd_vadd();
+TL_DLL const Op &simd_vaddc();
+TL_DLL const Op &simd_vsubc();
+TL_DLL const Op &simd_vaddcs();
+TL_DLL const Op &simd_vsubcs();
+TL_DLL const Op &simd_vmull();
+TL_DLL const Op &simd_vlrelu();
+TL_DLL const Op &simd_vprelu();
+TL_DLL const Op &simd_update_mask();
+TL_DLL const Op &simd_ppack();
+TL_DLL const Op &simd_punpack();
+TL_DLL const Op &simd_pintlv();
+TL_DLL const Op &simd_pdintlv();
+TL_DLL const Op &simd_vunpack();
+TL_DLL const Op &simd_vusqz();
+TL_DLL const Op &simd_vsub();
+TL_DLL const Op &simd_vmul();
+TL_DLL const Op &simd_vmula();
+TL_DLL const Op &simd_vmadd();
+TL_DLL const Op &simd_vaxpy();
+TL_DLL const Op &simd_vdiv();
+TL_DLL const Op &simd_vmax();
+TL_DLL const Op &simd_vmin();
+TL_DLL const Op &simd_vand();
+TL_DLL const Op &simd_vor();
+TL_DLL const Op &simd_vxor();
+TL_DLL const Op &simd_vshl();
+TL_DLL const Op &simd_vshr();
 
 // -- Unary
-TVM_DLL const Op &simd_vexp();
-TVM_DLL const Op &simd_vln();
-TVM_DLL const Op &simd_vsqrt();
-TVM_DLL const Op &simd_vabs();
-TVM_DLL const Op &simd_vneg();
-TVM_DLL const Op &simd_vrelu();
-TVM_DLL const Op &simd_vnot();
+TL_DLL const Op &simd_vexp();
+TL_DLL const Op &simd_vln();
+TL_DLL const Op &simd_vsqrt();
+TL_DLL const Op &simd_vabs();
+TL_DLL const Op &simd_vneg();
+TL_DLL const Op &simd_vrelu();
+TL_DLL const Op &simd_vnot();
 
 // -- Broadcast
-TVM_DLL const Op &simd_vdup();
-TVM_DLL const Op &simd_vdupv(); // 5-arg vector→vector lane-N broadcast
+TL_DLL const Op &simd_vdup();
+TL_DLL const Op &simd_vdupv(); // 5-arg vector→vector lane-N broadcast
 
 // -- Cross-lane reduction
-TVM_DLL const Op &simd_vcpadd();
-TVM_DLL const Op &simd_vcadd();
-TVM_DLL const Op &simd_vcmax();
-TVM_DLL const Op &simd_vcmin();
-TVM_DLL const Op &simd_vcgadd();
-TVM_DLL const Op &simd_vcgmax();
-TVM_DLL const Op &simd_vcgmin();
-TVM_DLL const Op &simd_vsqz();
-TVM_DLL const Op &simd_dhistv2();
-TVM_DLL const Op &simd_chistv2();
+TL_DLL const Op &simd_vcpadd();
+TL_DLL const Op &simd_vcadd();
+TL_DLL const Op &simd_vcmax();
+TL_DLL const Op &simd_vcmin();
+TL_DLL const Op &simd_vcgadd();
+TL_DLL const Op &simd_vcgmax();
+TL_DLL const Op &simd_vcgmin();
+TL_DLL const Op &simd_vsqz();
+TL_DLL const Op &simd_dhistv2();
+TL_DLL const Op &simd_chistv2();
 
 // -- Index ramp / compare
-TVM_DLL const Op &simd_vci();
-TVM_DLL const Op &simd_vcmp();
-TVM_DLL const Op &simd_vcmps();
+TL_DLL const Op &simd_vci();
+TL_DLL const Op &simd_vcmp();
+TL_DLL const Op &simd_vcmps();
 
 // -- Register permutation
-TVM_DLL const Op &simd_vintlv();
-TVM_DLL const Op &simd_vgatherb();
-TVM_DLL const Op &simd_vgather2();
-TVM_DLL const Op &simd_vscatter();
-TVM_DLL const Op &simd_vdintlv();
-TVM_DLL const Op &simd_pair_get();
-TVM_DLL const Op &simd_vpack();
+TL_DLL const Op &simd_vintlv();
+TL_DLL const Op &simd_vgatherb();
+TL_DLL const Op &simd_vgather2();
+TL_DLL const Op &simd_vscatter();
+TL_DLL const Op &simd_vdintlv();
+TL_DLL const Op &simd_pair_get();
+TL_DLL const Op &simd_vpack();
 
 // -- Type conversion
-TVM_DLL const Op &simd_vcvt();
+TL_DLL const Op &simd_vcvt();
 
 // -- Special
-TVM_DLL const Op &simd_vsel();
-TVM_DLL const Op &simd_vselr();
-TVM_DLL const Op &simd_vmaxs();
-TVM_DLL const Op &simd_vmins();
-TVM_DLL const Op &simd_vmuls();
-TVM_DLL const Op &simd_vadds();
-TVM_DLL const Op &simd_vshls();
-TVM_DLL const Op &simd_vshrs();
-TVM_DLL const Op &simd_mem_bar();
-TVM_DLL const Op &simd_vexpdif();
-TVM_DLL const Op &simd_vabsdif();
+TL_DLL const Op &simd_vsel();
+TL_DLL const Op &simd_vselr();
+TL_DLL const Op &simd_vmaxs();
+TL_DLL const Op &simd_vmins();
+TL_DLL const Op &simd_vmuls();
+TL_DLL const Op &simd_vadds();
+TL_DLL const Op &simd_vshls();
+TL_DLL const Op &simd_vshrs();
+TL_DLL const Op &simd_mem_bar();
+TL_DLL const Op &simd_vexpdif();
+TL_DLL const Op &simd_vabsdif();
 
 // Ascend VMI virtual vector intrinsics (T.vmi.* API).
 // TIR ops registered as tl.vmi.<name>. These mirror PTODSL's public pto.vmi
@@ -164,71 +164,71 @@ TVM_DLL const Op &simd_vabsdif();
 //   of multi-result VMI calls.
 
 // -- Load / Store / Predicates
-TVM_DLL const Op &vmi_vload();
-TVM_DLL const Op &vmi_vstore();
-TVM_DLL const Op &vmi_create_mask();
+TL_DLL const Op &vmi_vload();
+TL_DLL const Op &vmi_vstore();
+TL_DLL const Op &vmi_create_mask();
 
 // -- Index / Broadcast / Rearrange
-TVM_DLL const Op &vmi_vci();
-TVM_DLL const Op &vmi_vbrc();
-TVM_DLL const Op &vmi_vintlv();
-TVM_DLL const Op &vmi_vdintlv();
-TVM_DLL const Op &vmi_vunzip();
-TVM_DLL const Op &vmi_vzip();
-TVM_DLL const Op &vmi_pair_get();
+TL_DLL const Op &vmi_vci();
+TL_DLL const Op &vmi_vbrc();
+TL_DLL const Op &vmi_vintlv();
+TL_DLL const Op &vmi_vdintlv();
+TL_DLL const Op &vmi_vunzip();
+TL_DLL const Op &vmi_vzip();
+TL_DLL const Op &vmi_pair_get();
 
 // -- Binary arithmetic / bitwise / shifts
-TVM_DLL const Op &vmi_vadd();
-TVM_DLL const Op &vmi_vsub();
-TVM_DLL const Op &vmi_vmul();
-TVM_DLL const Op &vmi_vdiv();
-TVM_DLL const Op &vmi_vmax();
-TVM_DLL const Op &vmi_vmin();
-TVM_DLL const Op &vmi_vand();
-TVM_DLL const Op &vmi_vor();
-TVM_DLL const Op &vmi_vxor();
-TVM_DLL const Op &vmi_vshl();
-TVM_DLL const Op &vmi_vshr();
+TL_DLL const Op &vmi_vadd();
+TL_DLL const Op &vmi_vsub();
+TL_DLL const Op &vmi_vmul();
+TL_DLL const Op &vmi_vdiv();
+TL_DLL const Op &vmi_vmax();
+TL_DLL const Op &vmi_vmin();
+TL_DLL const Op &vmi_vand();
+TL_DLL const Op &vmi_vor();
+TL_DLL const Op &vmi_vxor();
+TL_DLL const Op &vmi_vshl();
+TL_DLL const Op &vmi_vshr();
 
 // -- Unary / math
-TVM_DLL const Op &vmi_vabs();
-TVM_DLL const Op &vmi_vneg();
-TVM_DLL const Op &vmi_vrelu();
-TVM_DLL const Op &vmi_vexp();
-TVM_DLL const Op &vmi_vln();
-TVM_DLL const Op &vmi_vsqrt();
-TVM_DLL const Op &vmi_vnot();
+TL_DLL const Op &vmi_vabs();
+TL_DLL const Op &vmi_vneg();
+TL_DLL const Op &vmi_vrelu();
+TL_DLL const Op &vmi_vexp();
+TL_DLL const Op &vmi_vln();
+TL_DLL const Op &vmi_vsqrt();
+TL_DLL const Op &vmi_vnot();
 
 // -- Vector-scalar arithmetic / shifts
-TVM_DLL const Op &vmi_vadds();
-TVM_DLL const Op &vmi_vmuls();
-TVM_DLL const Op &vmi_vmaxs();
-TVM_DLL const Op &vmi_vmins();
-TVM_DLL const Op &vmi_vshls();
-TVM_DLL const Op &vmi_vshrs();
+TL_DLL const Op &vmi_vadds();
+TL_DLL const Op &vmi_vmuls();
+TL_DLL const Op &vmi_vmaxs();
+TL_DLL const Op &vmi_vmins();
+TL_DLL const Op &vmi_vshls();
+TL_DLL const Op &vmi_vshrs();
 
 // -- Compare / select / reduce / convert
-TVM_DLL const Op &vmi_vcmp();
-TVM_DLL const Op &vmi_vcmps();
-TVM_DLL const Op &vmi_vsel();
-TVM_DLL const Op &vmi_vselr();
-TVM_DLL const Op &vmi_vcadd();
-TVM_DLL const Op &vmi_vcmax();
-TVM_DLL const Op &vmi_vcmin();
-TVM_DLL const Op &vmi_vcvt();
-TVM_DLL const Op &vmi_vinterpret_cast();
+TL_DLL const Op &vmi_vcmp();
+TL_DLL const Op &vmi_vcmps();
+TL_DLL const Op &vmi_vsel();
+TL_DLL const Op &vmi_vselr();
+TL_DLL const Op &vmi_vcadd();
+TL_DLL const Op &vmi_vcmax();
+TL_DLL const Op &vmi_vcmin();
+TL_DLL const Op &vmi_vcvt();
+TL_DLL const Op &vmi_vinterpret_cast();
 
 // -- SFU / irregular / histogram
-TVM_DLL const Op &vmi_vexpdif();
-TVM_DLL const Op &vmi_vaxpy();
-TVM_DLL const Op &vmi_vlrelu();
-TVM_DLL const Op &vmi_vprelu();
-TVM_DLL const Op &vmi_vmull();
-TVM_DLL const Op &vmi_vmula();
-TVM_DLL const Op &vmi_vdhist();
-TVM_DLL const Op &vmi_vchist();
-TVM_DLL const Op &vmi_vgather();
-TVM_DLL const Op &vmi_vscatter();
+TL_DLL const Op &vmi_vexpdif();
+TL_DLL const Op &vmi_vaxpy();
+TL_DLL const Op &vmi_vlrelu();
+TL_DLL const Op &vmi_vprelu();
+TL_DLL const Op &vmi_vmull();
+TL_DLL const Op &vmi_vmula();
+TL_DLL const Op &vmi_vdhist();
+TL_DLL const Op &vmi_vchist();
+TL_DLL const Op &vmi_vgather();
+TL_DLL const Op &vmi_vscatter();
 
 /*!
  * \brief Ascend SetFlag intrinsic for pipeline synchronization.
@@ -236,7 +236,7 @@ TVM_DLL const Op &vmi_vscatter();
  * ascend_set_flag(hard_event_string, event_id)
  *
  */
-TVM_DLL const Op &ascend_set_flag();
+TL_DLL const Op &ascend_set_flag();
 
 /*!
  * \brief Ascend WaitFlag intrinsic for pipeline synchronization.
@@ -244,7 +244,7 @@ TVM_DLL const Op &ascend_set_flag();
  * ascend_wait_flag(hard_event_string, event_id)
  *
  */
-TVM_DLL const Op &ascend_wait_flag();
+TL_DLL const Op &ascend_wait_flag();
 
 /*!
  * \brief Ascend thread fence intrinsic.
@@ -252,7 +252,7 @@ TVM_DLL const Op &ascend_wait_flag();
  * ascend_threadfence()
  *
  */
-TVM_DLL const Op &ascend_threadfence();
+TL_DLL const Op &ascend_threadfence();
 
 /*!
  * \brief Ascend CrossCoreSetFlag intrinsic for cross-core synchronization.
@@ -260,7 +260,7 @@ TVM_DLL const Op &ascend_threadfence();
  * ascend_cross_core_set_flag(mode_id_string, pipe_string, flag_id)
  *
  */
-TVM_DLL const Op &ascend_cross_core_set_flag();
+TL_DLL const Op &ascend_cross_core_set_flag();
 
 /*!
  * \brief Ascend CrossCoreWaitFlag intrinsic for cross-core synchronization.
@@ -268,7 +268,7 @@ TVM_DLL const Op &ascend_cross_core_set_flag();
  * ascend_cross_core_wait_flag(mode_id, pipe_string, flag_id)
  *
  */
-TVM_DLL const Op &ascend_cross_core_wait_flag();
+TL_DLL const Op &ascend_cross_core_wait_flag();
 
 /*!
  * \brief Ascend DMA copy from GM to UBuf.
@@ -278,7 +278,7 @@ TVM_DLL const Op &ascend_cross_core_wait_flag();
  * burstSrcStride, burstDstStride)
  *
  */
-TVM_DLL const Op &ascend_copy_gm_to_ubuf();
+TL_DLL const Op &ascend_copy_gm_to_ubuf();
 
 /*!
  * \brief Ascend set padding fill value for subsequent padded MTE copies.
@@ -290,7 +290,7 @@ TVM_DLL const Op &ascend_copy_gm_to_ubuf();
  * pad value consumed by a following padded GM -> UB/L1 copy.
  *
  */
-TVM_DLL const Op &ascend_set_copy_pad_value();
+TL_DLL const Op &ascend_set_copy_pad_value();
 
 /*!
  * \brief Ascend DMA copy from UBuf to GM.
@@ -299,7 +299,7 @@ TVM_DLL const Op &ascend_set_copy_pad_value();
  * burst_dst_stride, burst_src_stride)
  *
  */
-TVM_DLL const Op &ascend_copy_ubuf_to_gm();
+TL_DLL const Op &ascend_copy_ubuf_to_gm();
 
 /*!
  * \brief Ascend DMA copy from GM to CBuf (L1).
@@ -312,7 +312,7 @@ TVM_DLL const Op &ascend_copy_ubuf_to_gm();
  * When transpose!=0 emits copy_gm_to_cbuf_multi_dn2nz (col-major → NZ),
  * which transposes the N/D mapping — useful for NN matmul on Ascend.
  */
-TVM_DLL const Op &ascend_copy_gm_to_cbuf();
+TL_DLL const Op &ascend_copy_gm_to_cbuf();
 
 /*!
  * \brief Fill an L1 (CBuf) NZ matrix region with a scalar value.
@@ -326,7 +326,7 @@ TVM_DLL const Op &ascend_copy_gm_to_cbuf();
  * adjacent iterations. fill_word_bits selects a raw uint16_t or uint32_t
  * destination view, and raw_value carries the repeated element bit pattern.
  */
-TVM_DLL const Op &ascend_fill_l1();
+TL_DLL const Op &ascend_fill_l1();
 
 /*!
  * \brief Ascend load from CBuf (L1) to CA (L0A).
@@ -334,7 +334,7 @@ TVM_DLL const Op &ascend_fill_l1();
  * ascend_load_cbuf_to_ca(dst, src, mStartPosition, kStartPosition,
  * mStep, kStep, srcStride, dstStride, transpose)
  */
-TVM_DLL const Op &ascend_load_cbuf_to_ca();
+TL_DLL const Op &ascend_load_cbuf_to_ca();
 
 /*!
  * \brief Ascend load from CBuf (L1) to CB (L0B).
@@ -342,7 +342,7 @@ TVM_DLL const Op &ascend_load_cbuf_to_ca();
  * ascend_load_cbuf_to_cb(dst, src, mStartPosition, kStartPosition,
  * mStep, kStep, srcStride, dstStride, transpose)
  */
-TVM_DLL const Op &ascend_load_cbuf_to_cb();
+TL_DLL const Op &ascend_load_cbuf_to_cb();
 
 /*!
  * \brief Ascend standalone MX scale-factor load into the L0A slot shadow of a
@@ -357,13 +357,13 @@ TVM_DLL const Op &ascend_load_cbuf_to_cb();
  * x/y are the L1-source fractal coordinates of the scales, exactly as in the
  * 16-arg companion form of ascend_load_cbuf_to_ca.
  */
-TVM_DLL const Op &ascend_load_ca_sf();
+TL_DLL const Op &ascend_load_ca_sf();
 
 /*!
  * \brief Ascend standalone MX scale-factor load into the L0B slot shadow of a
  *        data tile. Argument protocol mirrors ascend_load_ca_sf.
  */
-TVM_DLL const Op &ascend_load_cb_sf();
+TL_DLL const Op &ascend_load_cb_sf();
 
 /*!
  * \brief Ascend copy matrix from CC (L0C) to UBuf.
@@ -375,7 +375,7 @@ TVM_DLL const Op &ascend_load_cb_sf();
  * loop_enhance_merge_en, C0_pad_en, wino_post_en, broadcast_en, NZ2DN_en)
  *
  */
-TVM_DLL const Op &ascend_copy_matrix_cc_to_ub();
+TL_DLL const Op &ascend_copy_matrix_cc_to_ub();
 
 /*!
  * \brief Ascend DMA copy from UBuf to CBuf (L1).
@@ -384,7 +384,7 @@ TVM_DLL const Op &ascend_copy_matrix_cc_to_ub();
  * src_gap, dst_gap)
  *
  */
-TVM_DLL const Op &ascend_copy_ubuf_to_cbuf();
+TL_DLL const Op &ascend_copy_ubuf_to_cbuf();
 
 /*!
  * \brief Ascend ND→NZ scatter (SimdVF) from UB ND tile to UB NZ tile.
@@ -393,7 +393,7 @@ TVM_DLL const Op &ascend_copy_ubuf_to_cbuf();
  *                      dst_pitch, src_dtype_str, dst_dtype_str)
  *
  */
-TVM_DLL const Op &ascend_nd2nz_scatter();
+TL_DLL const Op &ascend_nd2nz_scatter();
 
 /*!
  * \brief Ascend post-scatter UB→L1 raw DMA with NZ-fractal stride correction.
@@ -402,9 +402,9 @@ TVM_DLL const Op &ascend_nd2nz_scatter();
  * dtype_str)
  *
  */
-TVM_DLL const Op &ascend_nd2nz_post_copy();
+TL_DLL const Op &ascend_nd2nz_post_copy();
 
-TVM_DLL const Op &ascend_copy_matrix_cc_to_gm();
+TL_DLL const Op &ascend_copy_matrix_cc_to_gm();
 
 /*!
  * \brief Ascend Cube MAD (matrix multiply-add) instruction.
@@ -413,7 +413,7 @@ TVM_DLL const Op &ascend_copy_matrix_cc_to_gm();
  * zero_Cmatrix)
  *
  */
-TVM_DLL const Op &ascend_mad();
+TL_DLL const Op &ascend_mad();
 
 /*!
  * \brief Ascend Cube block-scaled MAD (MXFP8) instruction.
@@ -425,7 +425,7 @@ TVM_DLL const Op &ascend_mad();
  * L0A/L0B MX scale registers that must be loaded beforehand (e.g. via
  * T.copy(l1_data, l0, sf=l1_sf) which emits load_cbuf_to_ca_mx/cb_mx).
  */
-TVM_DLL const Op &ascend_mad_mx();
+TL_DLL const Op &ascend_mad_mx();
 
 /*!
  * \brief Ascend GEMM with L1-scoped inputs (auto sub-K pipeline).
@@ -434,7 +434,7 @@ TVM_DLL const Op &ascend_mad_mx();
  * trans_b, clear_accum, dtype_str)
  *
  */
-TVM_DLL const Op &ascend_gemm_l1();
+TL_DLL const Op &ascend_gemm_l1();
 
 /*!
  * \brief Ascend block-scaled GEMM with L1-scoped inputs (MXFP8).
@@ -445,7 +445,7 @@ TVM_DLL const Op &ascend_gemm_l1();
  *
  * Uses blockscaled_gemm.h template with mad_mx instruction.
  */
-TVM_DLL const Op &ascend_blockscaled_gemm_l1();
+TL_DLL const Op &ascend_blockscaled_gemm_l1();
 
 /*!
  * \brief Ascend scalar GM read bypassing dcache.
@@ -455,7 +455,7 @@ TVM_DLL const Op &ascend_blockscaled_gemm_l1();
  * Replaces a scalar BufferLoad from a global buffer that has writes
  * elsewhere.  The codegen emits tl::read_gm_bypass_dcache(ptr).
  */
-TVM_DLL const Op &ascend_read_gm_bypass_dcache();
+TL_DLL const Op &ascend_read_gm_bypass_dcache();
 
 /*!
  * \brief Ascend scalar GM write bypassing dcache.
@@ -465,7 +465,7 @@ TVM_DLL const Op &ascend_read_gm_bypass_dcache();
  * Replaces a scalar BufferStore to a global buffer that has writes
  * elsewhere.  The codegen emits tl::write_gm_bypass_dcache(ptr, val).
  */
-TVM_DLL const Op &ascend_write_gm_bypass_dcache();
+TL_DLL const Op &ascend_write_gm_bypass_dcache();
 
 /*!
  * \brief Ascend get_buf for pipe buffer acquisition.
@@ -473,7 +473,7 @@ TVM_DLL const Op &ascend_write_gm_bypass_dcache();
  * ascend_get_buf(pipe_string, buf_id, mode)
  *
  */
-TVM_DLL const Op &ascend_get_buf();
+TL_DLL const Op &ascend_get_buf();
 
 /*!
  * \brief Ascend rls_buf for pipe buffer release.
@@ -481,7 +481,7 @@ TVM_DLL const Op &ascend_get_buf();
  * ascend_rls_buf(pipe_string, buf_id, mode)
  *
  */
-TVM_DLL const Op &ascend_rls_buf();
+TL_DLL const Op &ascend_rls_buf();
 
 /*!
  * \brief Ascend set HF32 mode for fp32 matmul.
@@ -490,13 +490,13 @@ TVM_DLL const Op &ascend_rls_buf();
  *   mode_int: 0=disable, 1=enable nearest_zero, 2=enable nearest_even
  *
  */
-TVM_DLL const Op &ascend_set_hf32_mode();
+TL_DLL const Op &ascend_set_hf32_mode();
 
 /*!
  * \brief Set the preferred M/N result traversal direction for Ascend MAD.
  * ascend_set_mmad_direction(direction), where direction is "m" or "n".
  */
-TVM_DLL const Op &ascend_set_mmad_direction();
+TL_DLL const Op &ascend_set_mmad_direction();
 
 /*!
  * \brief Ascend arm a hardware store-mode atomic op for GM stores.
@@ -510,14 +510,14 @@ TVM_DLL const Op &ascend_set_mmad_direction();
  * UB->GM stores reduce into GM in hardware. Clear with
  * ascend_set_atomic_none().
  */
-TVM_DLL const Op &ascend_set_atomic();
+TL_DLL const Op &ascend_set_atomic();
 
 /*!
  * \brief Ascend clear the store-mode atomic flag (restore plain store).
  *
  * ascend_set_atomic_none()
  */
-TVM_DLL const Op &ascend_set_atomic_none();
+TL_DLL const Op &ascend_set_atomic_none();
 
 } // namespace tl
 } // namespace tvm

@@ -68,10 +68,36 @@ bool IsPragmaKey(const std::string& key) {
   return key.compare(0, 7, "pragma_") == 0;
 }
 
-bool IsPreservedCodeBlockAttr(const std::string& key) {
-  return IsPragmaKey(key) || tl::attr::IsCodeBlockKey(key) || key == "metal_context" ||
-         key == "tl.simtvf_scope" || key == "tl.simdvf_scope" ||
-         key == "threadblock_swizzle_pattern";
+bool IsPreservedCodeBlockAttr(const std::string& key, bool is_code_block) {
+  if (IsPragmaKey(key) || tl::attr::IsCodeBlockKey(key) || key == "metal_context" ||
+      key == "tl.simtvf_scope" || key == "tl.simdvf_scope" ||
+      key == "threadblock_swizzle_pattern") {
+    return true;
+  }
+  if (is_code_block) {
+    return key == tl::kBlockNameAttr || key == "vector_count" || key == "tl.vf_source_index" ||
+           key == "tl.simdvf_lanes" || key == "tl.vf_latency" || key == "tl.vmi.alloc_kind";
+  }
+  return false;
+}
+
+void MergeBufferAliasMap(Map<Var, Array<Var>>* dst, const Map<Var, Array<Var>>& src) {
+  for (const auto& [k, arr] : src) {
+    Array<Var> merged = dst->Get(k).value_or(Array<Var>());
+    for (const Var& v : arr) {
+      bool exists = false;
+      for (const Var& cur : merged) {
+        if (cur.same_as(v)) {
+          exists = true;
+          break;
+        }
+      }
+      if (!exists) {
+        merged.push_back(v);
+      }
+    }
+    dst->Set(k, std::move(merged));
+  }
 }
 
 Array<IntImm> ExtractClusterDims(const Any& raw) {
@@ -228,6 +254,20 @@ class OpaqueBlockLower : public StmtExprMutator {
           }
         }
       }
+      if (auto existing_addrs = f->GetAttr<Map<Var, IntImm>>(tl::attr::kAscendBufferAddresses)) {
+        lower->ascend_buffer_addresses_ = existing_addrs.value();
+      }
+      if (auto existing_aiv = f->GetAttr<Map<Var, IntImm>>(tl::attr::kAivStorageMap)) {
+        lower->aiv_storage_map_ = existing_aiv.value();
+        lower->has_aiv_storage_map_ = true;
+      }
+      if (auto existing_aliases = f->GetAttr<Map<Var, Array<Var>>>(tl::attr::kBufferAliasMap)) {
+        lower->buffer_alias_map_ = existing_aliases.value();
+        lower->has_buffer_alias_map_ = true;
+      }
+      if (auto existing_versions = f->GetAttr<Map<Var, int>>(tl::attr::kBufferVersion)) {
+        lower->buffer_version_map_ = existing_versions.value();
+      }
     }
 
     lower->storage_align_ = CollectStorageAlignAnnotations(f->body);
@@ -251,6 +291,18 @@ class OpaqueBlockLower : public StmtExprMutator {
     }
     if (!lower->non_restrict_params_.empty()) {
       f = WithAttr(std::move(f), tl::attr::kNonRestrictParams, lower->non_restrict_params_);
+    }
+    if (!lower->ascend_buffer_addresses_.empty()) {
+      f = WithAttr(std::move(f), tl::attr::kAscendBufferAddresses, lower->ascend_buffer_addresses_);
+    }
+    if (lower->has_aiv_storage_map_ || !lower->aiv_storage_map_.empty()) {
+      f = WithAttr(std::move(f), tl::attr::kAivStorageMap, lower->aiv_storage_map_);
+    }
+    if (lower->has_buffer_alias_map_ || !lower->buffer_alias_map_.empty()) {
+      f = WithAttr(std::move(f), tl::attr::kBufferAliasMap, lower->buffer_alias_map_);
+    }
+    if (!lower->buffer_version_map_.empty()) {
+      f = WithAttr(std::move(f), tl::attr::kBufferVersion, lower->buffer_version_map_);
     }
     return f;
   }
@@ -330,9 +382,33 @@ class OpaqueBlockLower : public StmtExprMutator {
           }
         } else if (key_str == tl::attr::kKernelName) {
           kernel_name_val = val;
+        } else if (key_str == tl::attr::kAscendBufferAddresses) {
+          if (auto addr_map = val.try_cast<Map<Var, IntImm>>()) {
+            for (const auto& pair : addr_map.value()) {
+              ascend_buffer_addresses_.Set(pair.first, pair.second);
+            }
+          }
+        } else if (key_str == tl::attr::kAivStorageMap) {
+          if (auto aiv_map = val.try_cast<Map<Var, IntImm>>()) {
+            has_aiv_storage_map_ = true;
+            for (const auto& pair : aiv_map.value()) {
+              aiv_storage_map_.Set(pair.first, pair.second);
+            }
+          }
+        } else if (key_str == tl::attr::kBufferAliasMap) {
+          if (auto alias_map = val.try_cast<Map<Var, Array<Var>>>()) {
+            has_buffer_alias_map_ = true;
+            MergeBufferAliasMap(&buffer_alias_map_, alias_map.value());
+          }
+        } else if (key_str == tl::attr::kBufferVersion) {
+          if (auto version_map = val.try_cast<Map<Var, int>>()) {
+            for (const auto& pair : version_map.value()) {
+              buffer_version_map_.Set(pair.first, pair.second);
+            }
+          }
         } else if (key_str == kBufferDimAlignAttr || key_str == kStorageAlignAttr) {
           // Handled via `storage_align_` onto matching alloc_tensor Bind nodes.
-        } else if (IsPreservedCodeBlockAttr(key_str)) {
+        } else if (IsPreservedCodeBlockAttr(key_str, is_code_block)) {
           preserved_code_block_attrs.Set(key, val);
         }
       }
@@ -519,6 +595,14 @@ class OpaqueBlockLower : public StmtExprMutator {
   /*! \brief Non-restrict tensor parameters collected from region annotations. */
   Array<Var> non_restrict_params_;
   std::unordered_set<const VarObj*> non_restrict_seen_;
+
+  /*! \brief Ascend buffer contracts hoisted onto Function attrs. */
+  Map<Var, IntImm> ascend_buffer_addresses_;
+  Map<Var, IntImm> aiv_storage_map_;
+  bool has_aiv_storage_map_{false};
+  Map<Var, Array<Var>> buffer_alias_map_;
+  bool has_buffer_alias_map_{false};
+  Map<Var, int> buffer_version_map_;
 };
 
 class LexicalAllocScopeUnwrapper : public StmtExprMutator {

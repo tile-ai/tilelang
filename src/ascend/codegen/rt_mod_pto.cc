@@ -1,23 +1,19 @@
 #include "ascend/codegen/codegen_pto.h"
 #include "codegen_ascend.h"
 
-#include "runtime/metadata.h"
+#include "ascend/runtime/ascend_module.h"
 #include "support/check.h"
 
 #include <tvm/ffi/extra/module.h>
 #include <tvm/ffi/reflection/registry.h>
+#include <tvm/ir/function.h>
+#include <tvm/ir/module.h>
 #include <tvm/ir/transform.h>
+#include <tvm/tirx/function.h>
+
+#include <utility>
 
 namespace tvm {
-
-// Defined in src/ascend/runtime/ascend_module.cc.
-namespace ascend {
-ffi::Module
-AscendModuleCreate(ffi::Bytes code, ffi::String fmt,
-                   ffi::Map<ffi::String, runtime::FunctionInfo> fmap,
-                   ffi::Map<ffi::String, ffi::String> source);
-} // namespace ascend
-
 namespace codegen {
 
 namespace {
@@ -25,11 +21,10 @@ namespace {
 std::string PTOCodeGen(IRModule mod) {
   CodeGenTileLangPTO cg;
 
-  for (auto kv : mod->functions) {
-    ICHECK(kv.second->IsInstance<PrimFuncNode>())
-        << "CodeGenTileLangPTO: Can only take PrimFunc";
-    auto gvar = Downcast<GlobalVar>(kv.first);
-    auto f = Downcast<PrimFunc>(kv.second);
+  for (auto [gvar, base_func] : mod->functions) {
+    ICHECK(base_func->IsInstance<tirx::FunctionObj>())
+        << "CodeGenTileLangPTO: Can only take tirx::Function";
+    auto f = base_func.as_or_throw<tirx::Function>();
     cg.AddFunction(gvar, f);
   }
 

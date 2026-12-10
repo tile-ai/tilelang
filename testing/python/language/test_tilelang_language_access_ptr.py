@@ -107,3 +107,9 @@ def test_lower_access_ptr_preserves_buffer_element_offset():
     offset = sym.Analyzer().simplify(acc.args[2])
     assert isinstance(offset, ir.IntImm)
     assert int(offset.value) == 24
+
+
+def test_access_ptr_preserves_buffer_ptr_type():
+    buf = ir.Var("A", tirx.TensorType((64,), "float16", "shared.dyn"))
+    ptr = T.access_ptr(buf, "rw")
+    assert ptr.ty == ir.PtrType(ir.PrimType("float16"), "shared.dyn")

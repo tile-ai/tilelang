@@ -20,19 +20,22 @@ import re
 
 import pytest
 import torch  # noqa: F401  (torch/torch_npu before tilelang/ptodsl)
-import torch_npu  # noqa: F401
+try:
+    import torch_npu  # noqa: F401
+except ImportError:
+    torch_npu = None
 
 import tilelang
 import tilelang.ascend.language as T
-from tilelang import tvm
+import tvm_ffi
+from tvm_tirx import ir
 from tilelang.ascend.target import normalize_pto_target
 
 
 def _lower(func):
     """Lower with an explicit PTO target context (required for fragments)."""
     target = normalize_pto_target("pto")
-    with target:
-        return tilelang.lower(func, target=target)
+    return tilelang.lower(func, target=target)
 
 
 # ---------------------------------------------------------------------------
@@ -218,11 +221,11 @@ def test_vmi_integer_carrier_keeps_signed_type():
     found = []
 
     def visit(node):
-        if isinstance(node, tvm.tirx.Call) and getattr(node.op, "name", "") == "tl.vmi.vload":
+        if isinstance(node, ir.Call) and isinstance(node.op, ir.Op) and node.op.name == "tl.vmi.vload":
             found.append(node)
 
     for func in artifact.device_mod.functions.values():
-        tvm.tirx.stmt_functor.post_order_visit(func.body, visit)
+        tvm_ffi.structural_walk(func.body, visit, order="post")
 
     assert found, "no VMI load in the lowered module"
-    assert any(str(call.dtype) == "int32x64" for call in found), [str(call.dtype) for call in found]
+    assert any(str(call.ty) == "int32x64" for call in found), [str(call.ty) for call in found]

@@ -31,6 +31,8 @@ if REPO_ROOT not in sys.path:
 
 os.environ["TILELANG_DISABLE_DATA_RACE_CHECK"] = "1"
 
+from tvm_tirx import ir  # noqa: E402
+
 import tilelang  # noqa: E402
 import tilelang.ascend.language as T  # noqa: E402
 
@@ -162,14 +164,14 @@ def _f32_to_f8(f8, n, lanes, **kwargs):
     ann = kwargs.pop("annotations", None)
 
     @T.prim_func
-    def main(A: T.Buffer((n,), "float32"), C: T.Buffer((n,), f8)):
+    def main(A: T.Tensor((n,), "float32"), C: T.Tensor((n,), f8)):
         with T.Kernel(1):
             a = T.alloc_shared((n,), "float32")
             c = T.alloc_shared((n,), f8)
             T.copy(A, a)
             with T.SimdVF(lanes=lanes):
                 for i in T.Parallel(n):
-                    c[i] = T.Cast(f8, a[i], annotations=ann) if ann is not None else T.cast(a[i], f8, **kwargs)
+                    c[i] = T.call_intrin(f8, ir.Op.get("tl.cast"), a[i], annotations=ann) if ann is not None else T.cast(a[i], f8, **kwargs)
             T.copy(c, C)
 
     return main
@@ -177,7 +179,7 @@ def _f32_to_f8(f8, n, lanes, **kwargs):
 
 def _f8_to_f32(f8, n, lanes):
     @T.prim_func
-    def main(A: T.Buffer((n,), f8), C: T.Buffer((n,), "float32")):
+    def main(A: T.Tensor((n,), f8), C: T.Tensor((n,), "float32")):
         with T.Kernel(1):
             a = T.alloc_shared((n,), f8)
             c = T.alloc_shared((n,), "float32")
@@ -254,7 +256,7 @@ def _f16_to_f8_two_step(f8, n, lanes):
     supported directions, so this is the accepted way from a half source."""
 
     @T.prim_func
-    def main(A: T.Buffer((n,), "float16"), C: T.Buffer((n,), f8)):
+    def main(A: T.Tensor((n,), "float16"), C: T.Tensor((n,), f8)):
         with T.Kernel(1):
             a = T.alloc_shared((n,), "float16")
             c = T.alloc_shared((n,), f8)
@@ -372,10 +374,10 @@ def _f32_to_fp8_2d_with_ij(f8, m, n, lanes):
 
     @T.prim_func
     def main(
-        A: T.Buffer((n, m), "float32"),
-        S: T.Buffer((m,), "float32"),
-        Tt: T.Buffer((n,), "float32"),
-        C: T.Buffer((n, m), f8),
+        A: T.Tensor((n, m), "float32"),
+        S: T.Tensor((m,), "float32"),
+        Tt: T.Tensor((n,), "float32"),
+        C: T.Tensor((n, m), f8),
     ):
         with T.Kernel(1):
             a = T.alloc_shared((n, m), "float32")
@@ -455,7 +457,7 @@ def _offset_kernel(f8, n, lanes, shift):
     """1D narrowing reading the source at a constant offset."""
 
     @T.prim_func
-    def main(A: T.Buffer((n + shift,), "float32"), C: T.Buffer((n,), f8)):
+    def main(A: T.Tensor((n + shift,), "float32"), C: T.Tensor((n,), f8)):
         with T.Kernel(1):
             a = T.alloc_shared((n + shift,), "float32")
             c = T.alloc_shared((n,), f8)
@@ -475,7 +477,7 @@ def _f32_to_f8_2d(f8, m, n, lanes, column):
     if column:
 
         @T.prim_func
-        def main(A: T.Buffer((n, m), "float32"), C: T.Buffer((n, m), f8)):
+        def main(A: T.Tensor((n, m), "float32"), C: T.Tensor((n, m), f8)):
             with T.Kernel(1):
                 a = T.alloc_shared((n, m), "float32")
                 c = T.alloc_shared((n, m), f8)
@@ -488,7 +490,7 @@ def _f32_to_f8_2d(f8, m, n, lanes, column):
     else:
 
         @T.prim_func
-        def main(A: T.Buffer((m, n), "float32"), C: T.Buffer((m, n), f8)):
+        def main(A: T.Tensor((m, n), "float32"), C: T.Tensor((m, n), f8)):
             with T.Kernel(1):
                 a = T.alloc_shared((m, n), "float32")
                 c = T.alloc_shared((m, n), f8)

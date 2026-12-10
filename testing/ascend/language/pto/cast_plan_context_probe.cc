@@ -12,27 +12,31 @@
  *
  * Build (from the repository root; the library lives in build/lib and the
  * TVM DSOs must be linked explicitly):
- *   c++ -std=c++17 -O0 testing/ascend/language/pto/cast_plan_context_probe.cc \
- *       -Isrc -I3rdparty/tvm/include -I3rdparty/tvm/src \
- *       -I3rdparty/tvm/3rdparty/dlpack/include \
- *       -I3rdparty/tvm/3rdparty/tvm-ffi/include \
- *       -I3rdparty/tvm/3rdparty/tvm-ffi/3rdparty/dlpack/include \
- *       -Lbuild/lib -ltilelang -ltvm_compiler -ltvm_ffi -ltvm_runtime \
- *       -Wl,-rpath,$PWD/build/lib -o /tmp/cast_plan_probe
- *   LD_LIBRARY_PATH=$PWD/build/lib /tmp/cast_plan_probe
+ *   c++ -std=c++20 -O0 testing/ascend/language/pto/cast_plan_context_probe.cc \
+ *       -Isrc -I../tvm-tirx/include \
+ *       -I../tvm-tirx/.venv/lib/python3.12/site-packages/tvm_ffi/include \
+ *       -Lbuild/lib -L../tvm-tirx/build/lib \
+ *       -L../tvm-tirx/.venv/lib/python3.12/site-packages/tvm_ffi/lib \
+ *       -ltilelang -ltvm_tirx_compiler -ltvm_ffi -ltvm_runtime \
+ *       -Wl,-rpath,$PWD/build/lib -Wl,-rpath,$PWD/../tvm-tirx/build/lib \
+ *       -Wl,-rpath,$PWD/../tvm-tirx/.venv/lib/python3.12/site-packages/tvm_ffi/lib \
+ *       -o /tmp/cast_plan_probe
+ *   /tmp/cast_plan_probe
  */
 #include <iostream>
 #include <string>
 #include <variant>
 
 #include "ascend/transform/parallel_to_pto_utils.h"
+#include <tvm/ir/prim/expr.h>
+#include <tvm/ir/type.h>
 #include <tvm/tirx/expr.h>
 
 namespace {
 
-using tvm::DataType;
-using tvm::tirx::Cast;
-using tvm::tirx::Var;
+using tvm::PrimType;
+using tvm::PrimVar;
+using tvm::prim::Cast;
 using tvm::tl::pto::CastContext;
 using tvm::tl::pto::CastValueKind;
 using tvm::tl::pto::PlanValueCast;
@@ -87,10 +91,10 @@ AsScalar(const tvm::ffi::Optional<tvm::tl::pto::CastPlan> &plan,
 } // namespace
 
 int main() {
-  Var x("x", DataType::Int(8));
-  Cast widen(DataType::Int(16), x);
-  Cast cross(DataType::UInt(16), x);
-  Cast same_width(DataType::UInt(8), x);
+  PrimVar x("x", PrimType::Int(8));
+  Cast widen(PrimType::Int(16), x);
+  Cast cross(PrimType::UInt(16), x);
+  Cast same_width(PrimType::UInt(8), x);
 
   std::string why;
   CastContext vector_lane1{CastValueKind::kVectorVmi, 1};
@@ -113,12 +117,12 @@ int main() {
     Check(steps->steps.size() == 2, "int8->uint16 has 2 steps");
     if (steps->steps.size() == 2) {
       Check(steps->steps[0].op == VectorCastOp::kIntegerExtend &&
-                steps->steps[0].from == DataType::Int(8) &&
-                steps->steps[0].to == DataType::Int(16),
+                steps->steps[0].from == PrimType::Int(8) &&
+                steps->steps[0].to == PrimType::Int(16),
             "step 1 extends with the source signedness to the target width");
       Check(steps->steps[1].op == VectorCastOp::kIntegerReinterpret &&
-                steps->steps[1].from == DataType::Int(16) &&
-                steps->steps[1].to == DataType::UInt(16),
+                steps->steps[1].from == PrimType::Int(16) &&
+                steps->steps[1].to == PrimType::UInt(16),
             "step 2 reinterprets at the same width");
     }
   }

@@ -7,6 +7,7 @@
 #include <tvm/ir/prim/op.h>
 #include <tvm/ir/unique_name_supply.h>
 #include <tvm/tirx/op/abi.h>
+#include <tvm/tirx/op/annotation.h>
 #include <tvm/tirx/op/memory.h>
 #include <tvm/tirx/type.h>
 
@@ -632,6 +633,11 @@ void CodeGenTileLangPY::Dispatch_(const SeqStmtObj* op) {
 void CodeGenTileLangPY::Dispatch_(const EvaluateObj* op) {
   if (auto prim = op->value.as<PrimExpr>();
       prim && prim::IsConstInt(prim.value())) {
+    return;
+  }
+  if (const auto* call = op->value.as<CallObj>();
+      call != nullptr && (call->op.same_as(tirx::assume_aligned_op()) ||
+                          call->op.same_as(tirx::assume_always_op()))) {
     return;
   }
 

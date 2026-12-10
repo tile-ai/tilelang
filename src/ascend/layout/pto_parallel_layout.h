@@ -42,8 +42,7 @@ namespace pto {
  * modified; only the Fragment input extent of the vectorized dimension is
  * padded when the logical extent is not a multiple of L.
  */
-Fragment InferPtoParallelLayout(const tirx::For &root,
-                                const Range &lane_bounds);
+Fragment InferPtoParallelLayout(const For &root, const Range &lane_bounds);
 
 } // namespace pto
 } // namespace tl

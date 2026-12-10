@@ -21,6 +21,7 @@ os.environ["TILELANG_DISABLE_DATA_RACE_CHECK"] = "1"
 
 import tilelang
 import tilelang.ascend.language as T
+import tilelang.testing
 
 
 def _require_npu_runtime():
@@ -47,7 +48,7 @@ def _vecadd(n, lanes):
     """C = A * (A + B) over a 1D Parallel, multi-chunk when n > lanes."""
 
     @T.prim_func
-    def main(A: T.Buffer((n,), "float32"), B: T.Buffer((n,), "float32"), C: T.Buffer((n,), "float32")):
+    def main(A: T.Tensor((n,), "float32"), B: T.Tensor((n,), "float32"), C: T.Tensor((n,), "float32")):
         with T.Kernel(1):
             t1 = T.alloc_shared((n,), "float32")
             t2 = T.alloc_shared((n,), "float32")
@@ -67,7 +68,7 @@ def _i32_index(n, lanes):
     integer VCI signless bridge (vinterpret_cast) on the new path."""
 
     @T.prim_func
-    def main(A: T.Buffer((n,), "int32"), C: T.Buffer((n,), "int32")):
+    def main(A: T.Tensor((n,), "int32"), C: T.Tensor((n,), "int32")):
         with T.Kernel(1):
             a = T.alloc_shared((n,), "int32")
             c = T.alloc_shared((n,), "int32")
@@ -84,7 +85,7 @@ def _row_kernel(m, n, lanes):
     """2D j-continuous: c[i, j] = a[i, j] + i + j over T.Parallel(m, n)."""
 
     @T.prim_func
-    def main(A: T.Buffer((m, n), "int32"), C: T.Buffer((m, n), "int32")):
+    def main(A: T.Tensor((m, n), "int32"), C: T.Tensor((m, n), "int32")):
         with T.Kernel(1):
             a = T.alloc_shared((m, n), "int32")
             c = T.alloc_shared((m, n), "int32")
@@ -101,7 +102,7 @@ def _column_kernel(m, n, lanes):
     """2D i-continuous: buffers are (n, m) and accessed [j, i]."""
 
     @T.prim_func
-    def main(A: T.Buffer((n, m), "int32"), C: T.Buffer((n, m), "int32")):
+    def main(A: T.Tensor((n, m), "int32"), C: T.Tensor((n, m), "int32")):
         with T.Kernel(1):
             a = T.alloc_shared((n, m), "int32")
             c = T.alloc_shared((n, m), "int32")
@@ -118,7 +119,7 @@ def _cast_f16_muladd_1d(n, lanes):
     """1D widening cast: c[i] = f32(a[i]) * (f32(a[i]) + f32(b[i]))."""
 
     @T.prim_func
-    def main(A: T.Buffer((n,), "float16"), B: T.Buffer((n,), "float16"), C: T.Buffer((n,), "float32")):
+    def main(A: T.Tensor((n,), "float16"), B: T.Tensor((n,), "float16"), C: T.Tensor((n,), "float32")):
         with T.Kernel(1):
             a = T.alloc_shared((n,), "float16")
             b = T.alloc_shared((n,), "float16")
@@ -137,7 +138,7 @@ def _cast_bf16_add_1d(n, lanes):
     """1D bf16 -> f32: c[i] = f32(a[i]) + f32(a[i])."""
 
     @T.prim_func
-    def main(A: T.Buffer((n,), "bfloat16"), C: T.Buffer((n,), "float32")):
+    def main(A: T.Tensor((n,), "bfloat16"), C: T.Tensor((n,), "float32")):
         with T.Kernel(1):
             a = T.alloc_shared((n,), "bfloat16")
             c = T.alloc_shared((n,), "float32")
@@ -154,7 +155,7 @@ def _cast_i16_square_1d(n, lanes):
     """1D int16 -> int32 widening: c[i] = i32(a[i]) * i32(a[i])."""
 
     @T.prim_func
-    def main(A: T.Buffer((n,), "int16"), C: T.Buffer((n,), "int32")):
+    def main(A: T.Tensor((n,), "int16"), C: T.Tensor((n,), "int32")):
         with T.Kernel(1):
             a = T.alloc_shared((n,), "int16")
             c = T.alloc_shared((n,), "int32")
@@ -171,7 +172,7 @@ def _cast_f16_add_2d(m, n, lanes):
     """2D j-continuous widening cast: c[i, j] = f32(a[i, j]) + f32(b[i, j])."""
 
     @T.prim_func
-    def main(A: T.Buffer((m, n), "float16"), B: T.Buffer((m, n), "float16"), C: T.Buffer((m, n), "float32")):
+    def main(A: T.Tensor((m, n), "float16"), B: T.Tensor((m, n), "float16"), C: T.Tensor((m, n), "float32")):
         with T.Kernel(1):
             a = T.alloc_shared((m, n), "float16")
             b = T.alloc_shared((m, n), "float16")
@@ -190,7 +191,7 @@ def _fp8_cast_1d(n, lanes):
     """Cast to fp8: c[i] = f8(a[i]). Outside the supported dtype set."""
 
     @T.prim_func
-    def main(A: T.Buffer((n,), "float32"), C: T.Buffer((n,), "float8_e4m3")):
+    def main(A: T.Tensor((n,), "float32"), C: T.Tensor((n,), "float8_e4m3")):
         with T.Kernel(1):
             a = T.alloc_shared((n,), "float32")
             c = T.alloc_shared((n,), "float8_e4m3")
@@ -207,7 +208,7 @@ def _i8_add_1d(n, lanes):
     """8-bit control: c[i] = a[i] + b[i] over int8, a whitelisted category."""
 
     @T.prim_func
-    def main(A: T.Buffer((n,), "int8"), B: T.Buffer((n,), "int8"), C: T.Buffer((n,), "int8")):
+    def main(A: T.Tensor((n,), "int8"), B: T.Tensor((n,), "int8"), C: T.Tensor((n,), "int8")):
         with T.Kernel(1):
             a = T.alloc_shared((n,), "int8")
             b = T.alloc_shared((n,), "int8")
@@ -424,6 +425,7 @@ def test_cast_f16_to_f32_2d(npu):
     )
 
 
+@tilelang.testing.requires_ascend
 @pytest.mark.pto
 def test_fp8_element_type_rejected():
     """fp8 is not supported, and the reason is the element
@@ -443,6 +445,7 @@ def test_fp8_element_type_rejected():
     assert "float8_e4m3" in message, message
 
 
+@tilelang.testing.requires_ascend
 @pytest.mark.pto
 def test_int8_control_compiles():
     """8-bit control: int8 sits in a whitelisted category, so the same width
@@ -458,7 +461,7 @@ def test_lane_varying_f16_widening_numeric(npu):
     n = 256
 
     @T.prim_func
-    def main(A: T.Buffer((n,), "float16"), C: T.Buffer((n,), "float32")):
+    def main(A: T.Tensor((n,), "float16"), C: T.Tensor((n,), "float32")):
         with T.Kernel(1):
             a = T.alloc_shared((n,), "float16")
             c = T.alloc_shared((n,), "float32")
@@ -483,7 +486,7 @@ def test_lane_uniform_int_cast_numeric(npu):
     n = 256
 
     @T.prim_func
-    def main(A: T.Buffer((n,), "int32"), C: T.Buffer((n,), "int16")):
+    def main(A: T.Tensor((n,), "int32"), C: T.Tensor((n,), "int16")):
         with T.Kernel(1):
             a = T.alloc_shared((n,), "int32")
             c = T.alloc_shared((n,), "int16")

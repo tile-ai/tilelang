@@ -1,6 +1,9 @@
 """Ascend storage placement, multi-buffer versions and scheduling capacity annotations."""
 
-from tvm_tirx.ir import IntImm
+import tvm_ffi
+from tvm_tirx import ir
+from tvm_tirx.ir import IntImm, Var
+from tvm_tirx.script.ir_builder import IRBuilder
 
 from tilelang.language.annotations import _normalize_layout_map, annotate_region
 
@@ -27,6 +30,69 @@ _BUFFER_PLACEMENT_SCOPES = {
     "shared.l0c": (1024, 256 * 1024),
     "shared.ss": (32, 3 * 1024),
 }
+
+_DECL_TENSOR_UNWRAP_OPS = frozenset(
+    {
+        "tirx.tensor_data_ptr",
+        "tirx.reinterpret",
+        "tirx.ptr_byte_offset",
+        "tirx.handle_add_byte_offset",
+        "tl.tvm_access_ptr",
+        "tl.access_ptr",
+    }
+)
+
+
+def _collect_ir_builder_storage_roots() -> dict[Var, Var]:
+    """Collect alias-to-storage-root mappings from active IRBuilder frames.
+
+    Mirrors C++ ``CollectTensorStorageRoots`` / ``ResolveDeclTensorPointerRoot``
+    in ``ir_structure.h`` so frontend annotations resolve ``tirx.decl_tensor``
+    views (from ``T.reshape``, ``T.view``, ``T.StridedTensor``, ``T.match_buffer``)
+    to their backing ``tirx.alloc_tensor`` storage ``TensorVar``.
+    """
+    if not IRBuilder.is_in_scope():
+        return {}
+    roots: dict[Var, Var] = {}
+
+    def _visit(node: ir.Bind) -> None:
+        val = node.value
+        if not isinstance(val, ir.Call) or not isinstance(val.op, ir.Op):
+            return
+        op_name = val.op.name
+        if op_name == "tirx.alloc_tensor":
+            roots[node.var] = node.var
+        elif op_name == "tirx.decl_tensor" and val.args:
+            cur = val.args[0]
+            while True:
+                if isinstance(cur, ir.TensorLoad):
+                    cur = cur.source
+                elif (
+                    isinstance(cur, ir.Call)
+                    and isinstance(cur.op, ir.Op)
+                    and cur.args
+                    and cur.op.name in _DECL_TENSOR_UNWRAP_OPS
+                ):
+                    cur = cur.args[0]
+                else:
+                    break
+            if isinstance(cur, Var):
+                roots[node.var] = roots.get(cur, cur)
+
+    for frame in IRBuilder.current().frames:
+        for attr_name in ("stmts", "then_stmts", "else_stmts"):
+            stmts = getattr(frame, attr_name, None)
+            if stmts is not None:
+                for stmt in stmts:
+                    tvm_ffi.structural_walk(stmt, (ir.Bind, _visit), order="pre")
+    return roots
+
+
+def _resolve_storage_root(buffer: Var, roots: dict[Var, Var] | None = None) -> Var:
+    """Resolve *buffer* to its backing storage root ``Var`` if aliased."""
+    if roots is None:
+        roots = _collect_ir_builder_storage_roots()
+    return roots.get(buffer, buffer)
 
 
 def annotate_layout(layout_map: dict):
@@ -77,6 +143,7 @@ def annotate_buffer_addresses(buffer_addresses: dict):
     """
     if not buffer_addresses:
         raise ValueError("annotate_buffer_addresses requires a non-empty placement map")
+    roots = _collect_ir_builder_storage_roots()
     addresses = {}
     for buffer, address in buffer_addresses.items():
         scope = str(buffer.scope())
@@ -90,7 +157,7 @@ def annotate_buffer_addresses(buffer_addresses: dict):
             raise ValueError(f"{scope} byte address must be a non-negative integer divisible by {alignment}, got {address!r}")
         if address >= capacity:
             raise ValueError(f"{scope} byte address must be below the {capacity}-byte capacity, got {address}")
-        data = buffer
+        data = _resolve_storage_root(buffer, roots)
         if data in addresses and int(addresses[data]) != address:
             raise ValueError(f"Aliases of one storage require the same byte address: {buffer}")
         addresses[data] = IntImm("int64", address)
@@ -151,6 +218,7 @@ def annotate_buffer_versions(buffer_versions_map: dict):
     ...         with T.Persistent(T.ceildiv(M, block_M), num_stages=4) as i:
     ...             ...
     """
+    roots = _collect_ir_builder_storage_roots()
     versions = {}
     modes = {}
     for buffer, specification in buffer_versions_map.items():
@@ -169,9 +237,9 @@ def annotate_buffer_versions(buffer_versions_map: dict):
             has_num_versions = True
             has_mode = False
 
-        data = buffer
+        data = _resolve_storage_root(buffer, roots)
         if has_num_versions:
-            if not isinstance(num_versions, int) or num_versions < 1:
+            if isinstance(num_versions, bool) or not isinstance(num_versions, int) or num_versions < 1:
                 raise ValueError(f"num_versions must be a positive integer, got {num_versions} for buffer {buffer}")
             if data in versions and versions[data] != num_versions:
                 raise ValueError(f"aliases of one buffer storage must use the same version count, got {versions[data]} and {num_versions}")
@@ -235,11 +303,19 @@ def annotate_manual_multi_buffer(*items):
             raise ValueError(f"manual multi-buffer version count must be >= 1, got {n} for buffer {buffer}")
         return n
 
+    roots = _collect_ir_builder_storage_roots()
     _buffer_versions_map = {}
     for item in items:
         if isinstance(item, dict):
             for buffer, num_versions in item.items():
-                _buffer_versions_map[buffer] = _as_count(num_versions, buffer)
+                data = _resolve_storage_root(buffer, roots)
+                count = _as_count(num_versions, buffer)
+                if data in _buffer_versions_map and _buffer_versions_map[data] != count:
+                    raise ValueError(
+                        f"aliases of one buffer storage must use the same manual multi-buffer version count, "
+                        f"got {_buffer_versions_map[data]} and {count}"
+                    )
+                _buffer_versions_map[data] = count
             continue
         buffer = item
         shape0 = buffer.shape[0]
@@ -248,7 +324,14 @@ def annotate_manual_multi_buffer(*items):
                 f"annotate_manual_multi_buffer needs a constant leading (version) dimension "
                 f"to infer N for buffer {buffer}; pass {{buffer: N}} to specify it explicitly"
             )
-        _buffer_versions_map[buffer] = _as_count(shape0, buffer)
+        data = _resolve_storage_root(buffer, roots)
+        count = _as_count(shape0, buffer)
+        if data in _buffer_versions_map and _buffer_versions_map[data] != count:
+            raise ValueError(
+                f"aliases of one buffer storage must use the same manual multi-buffer version count, "
+                f"got {_buffer_versions_map[data]} and {count}"
+            )
+        _buffer_versions_map[data] = count
     return annotate_region({"tl.manual_multi_buffer": _buffer_versions_map})
 
 

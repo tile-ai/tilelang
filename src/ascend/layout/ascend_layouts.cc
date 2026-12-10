@@ -190,16 +190,29 @@ Layout MakeAscendCompactNZLayout(const TensorVar& buffer) {
     vars.push_back(PrimVar("i" + std::to_string(i), shape[i].ty()));
   }
 
-  PrimExpr stage = IntImm::Int32(0);
+  PrimType stage_ty = cols.ty();
   for (size_t i = 0; i + 2 < shape.size(); ++i) {
-    stage = stage * shape[i] + vars[i];
+    if (shape[i].ty().bits() > stage_ty.bits()) {
+      stage_ty = shape[i].ty();
+    }
+  }
+  PrimExpr stage = MakeZero(stage_ty);
+  for (size_t i = 0; i + 2 < shape.size(); ++i) {
+    PrimExpr dim_i = shape[i].ty() == stage_ty ? shape[i] : prim::cast(shape[i], stage_ty);
+    PrimExpr var_i = vars[i].ty() == stage_ty ? PrimExpr(vars[i]) : prim::cast(vars[i], stage_ty);
+    stage = stage * dim_i + var_i;
   }
   const PrimExpr& row = vars[vars.size() - 2];
   const PrimExpr& col = vars.back();
-  PrimExpr c0_expr = IntImm::Int32(c0);
-  PrimExpr c0_groups = prim::FloorDiv(cols, c0_expr);
-  return Layout(shape, vars, {stage * c0_groups + prim::FloorDiv(col, c0_expr), row,
-                              prim::FloorMod(col, c0_expr)});
+  PrimExpr c0_expr = MakeConst(cols.ty(), c0);
+  PrimExpr c0_groups = tvm::floordiv(cols, c0_expr);
+  PrimExpr col_group = tvm::floordiv(col, c0_expr);
+  PrimExpr c0_groups_stage =
+      c0_groups.ty() == stage_ty ? c0_groups : prim::cast(c0_groups, stage_ty);
+  PrimExpr col_group_stage =
+      col_group.ty() == stage_ty ? col_group : prim::cast(col_group, stage_ty);
+  return Layout(shape, vars,
+                {stage * c0_groups_stage + col_group_stage, row, tvm::floormod(col, c0_expr)});
 }
 
 bool IsAscendCompactNZLayout(const Layout& layout, const TensorVar& buffer) {
@@ -281,15 +294,10 @@ bool TryExtractAscendFractalLayout(const Layout& layout, const TensorVar& buf,
   const auto& shape = buf.shape();
   if (!layout.defined() || shape.size() < 2) return false;
 
-  auto I = [](int64_t v) { return IntImm::Int32(v); };
   size_t n = shape.size();
   PrimExpr rows = shape[n - 2];
   PrimExpr cols = shape[n - 1];
-  PrimExpr row_frac = I(16);
 
-  auto ceildiv_expr = [](const PrimExpr& v, const PrimExpr& f) {
-    return prim::FloorDiv(v + f - IntImm::Int32(1), f);
-  };
   const auto* tagged = layout.as<AscendFractalLayoutNode>();
   ICHECK(tagged != nullptr)
       << "Expected a tagged canonical Ascend fractal layout for buffer " << buf->name
@@ -299,21 +307,28 @@ bool TryExtractAscendFractalLayout(const Layout& layout, const TensorVar& buf,
 
   AscendFractalKind kind = tagged->Kind();
   auto [c0_axis, row16_axis] = GetAxesForKind(kind);
+  auto axis_extent = [&](LogicalAxis axis) { return axis == LogicalAxis::kRow ? rows : cols; };
+  PrimExpr c0_extent = axis_extent(c0_axis);
+  PrimExpr row16_extent = axis_extent(row16_axis);
+  PrimExpr row_frac = MakeConst(row16_extent.ty(), kAscendRowFractal);
   PrimExpr c0 = row_frac;
   if (kind == AscendFractalKind::kL0C) {
-    c0 = row_frac;
+    c0 = MakeConst(c0_extent.ty(), kAscendRowFractal);
   } else if (kind == AscendFractalKind::kSF) {
     int element_bits = buf.dtype().bits();
     ICHECK(element_bits > 0 && 16 % element_bits == 0)
         << "Tagged Ascend SF layout expects element bits to divide 16, got " << element_bits
         << " for buffer " << buf->name;
-    c0 = I(16 / element_bits);
+    c0 = MakeConst(c0_extent.ty(), 16 / element_bits);
   } else {
-    c0 = I(AscendC0(buf.dtype().bits()));
+    c0 = MakeConst(c0_extent.ty(), AscendC0(buf.dtype().bits()));
   }
-  auto axis_extent = [&](LogicalAxis axis) { return axis == LogicalAxis::kRow ? rows : cols; };
-  PrimExpr c0_outer = ceildiv_expr(axis_extent(c0_axis), c0);
-  PrimExpr row16_outer = ceildiv_expr(axis_extent(row16_axis), row_frac);
+  auto ceildiv_expr = [](const PrimExpr& v, const PrimExpr& f) {
+    PrimExpr denom = f.ty() == v.ty() ? f : prim::cast(f, v.ty());
+    return tvm::floordiv(v + denom - MakeOne(v.ty()), denom);
+  };
+  PrimExpr c0_outer = ceildiv_expr(c0_extent, c0);
+  PrimExpr row16_outer = ceildiv_expr(row16_extent, row_frac);
   PrimExpr outer0 = kind == AscendFractalKind::kSF ? row16_outer : c0_outer;
   PrimExpr outer1 = kind == AscendFractalKind::kSF ? c0_outer : row16_outer;
   *out = {kind, c0, row_frac, rows, cols, outer0, outer1, c0_axis, row16_axis};

@@ -7,8 +7,8 @@ import torch
 
 import tilelang
 import tilelang.ascend.language as T
-from tilelang import tvm
-from tvm import tirx
+import tvm_tirx as tvm
+from tvm_tirx import ir, tirx
 from testing.ascend._ir import allocated_buffer, nodes
 
 
@@ -43,7 +43,7 @@ def _publish_to_cube(rounds=8, stage=0, versions=2, version_mode="auto"):
 def test_ss_codegen_materializes_versions_and_uses_mode4(versions, stage, version_mode):
     snapshots = {}
 
-    @tvm.ir.instrument.pass_instrument
+    @tvm.transform.pass_instrument
     class Capture:
         def run_after_pass(self, mod, info):
             if info.name == "tl.MaterializeMultiBuffer":
@@ -56,15 +56,23 @@ def test_ss_codegen_materializes_versions_and_uses_mode4(versions, stage, versio
     actual_versions = int(words.shape[0])
     assert (2 <= actual_versions <= 3) if versions is None else actual_versions == versions
     assert tuple(int(dim) for dim in words.shape) == (actual_versions, 2)
+    aliased_vars = {words}
+    for bind in nodes(materialized, ir.Bind):
+        if isinstance(bind.value, ir.Call) and bind.value.op.name == "tirx.decl_tensor" and bind.value.args:
+            arg0 = bind.value.args[0]
+            if arg0.same_as(words) or (
+                isinstance(arg0, ir.Call) and arg0.op.name == "tirx.tensor_data_ptr" and arg0.args and arg0.args[0].same_as(words)
+            ):
+                aliased_vars.add(bind.var)
     accesses = [
-        access
-        for kind in (tirx.BufferLoad, tirx.BufferStore)
+        (access, access.source if isinstance(access, ir.TensorLoad) else access.dest)
+        for kind in (ir.TensorLoad, ir.TensorStore)
         for access in nodes(materialized, kind)
-        if access.buffer.data.same_as(words.data)
+        if (access.source if isinstance(access, ir.TensorLoad) else access.dest) in aliased_vars
     ]
-    assert {access.buffer.dtype for access in accesses} == {"uint32", "uint64"}
-    assert all(len(access.indices) == 2 for access in accesses)
-    assert all(int(access.buffer.strides[0]) == (2 if access.buffer.dtype == "uint32" else 1) for access in accesses)
+    assert {str(var.dtype) for _, var in accesses} == {"uint32", "uint64"}
+    assert all(len(access.indices) == 2 for access, _ in accesses)
+    assert all(int(var.shape[1]) == (2 if str(var.dtype) == "uint32" else 1) for _, var in accesses)
     assert "volatile __ssbuf__" in source
     assert "(volatile __ssbuf__ uint32_t *)0" in source
     assert re.search(r"volatile __ssbuf__ uint64_t\s*\*", source)
@@ -97,13 +105,13 @@ def test_ss_multiple_allocations_and_total_capacity(size):
             out[sid] = a[sid] + b[sid]
 
     if size == 400:
-        with pytest.raises(tvm.error.InternalError, match="3072"):
+        with pytest.raises(RuntimeError, match="3072"):
             tilelang.lower(main, target="ascend")
     else:
         source = tilelang.lower(main, target="ascend").kernel_source
         assert source.count("(volatile __ssbuf__ uint8_t *)0") == 1
         # Two eight-byte allocations must have separate 32-byte aligned bases.
-        stores = re.findall(r"\)\[(\d+)\] = \(uint32_t\)([12]);", source)
+        stores = re.findall(r"(?:\)|\b[ab])\[(\d+)\] = \(uint32_t\)([12]);", source)
         assert {(int(offset), int(value)) for offset, value in stores} == {(0, 1), (1, 1), (8, 2), (9, 2)}
         assert "asc_sync_intra_" not in source
 
@@ -126,7 +134,7 @@ def test_ss_fixed_versions_check_final_allocation_capacity(size):
     # Fixed version counts are validated after materialization and packing.
     # Two allocations with two versions occupy 3072 or 3200 bytes.
     if size == 100:
-        with pytest.raises(tvm.error.InternalError, match="SS allocations require a static total size of at most 3072 bytes"):
+        with pytest.raises(RuntimeError, match="SS allocations require a static total size of at most 3072 bytes"):
             tilelang.lower(main, target="ascend", enable_device_compile=False)
     else:
         tilelang.lower(main, target="ascend", enable_device_compile=False)
@@ -148,7 +156,7 @@ def test_ss_peer_read_requires_explicit_synchronization(divergent):
             out[sid] = words[1 - sid]
 
     # Subcore projection exposes the missing AIV0 -> AIV1 ordering directly.
-    with pytest.raises(tvm.error.InternalError, match="does not support synchronization between AIV0 and AIV1"):
+    with pytest.raises(RuntimeError, match="does not support synchronization between AIV0 and AIV1"):
         tilelang.lower(main, target="ascend")
 
 
@@ -162,7 +170,7 @@ def test_ss_vf_access_is_rejected():
                 tx = T.get_thread_binding()
                 out[tx + sid * 128] = words[sid]
 
-    with pytest.raises(tvm.error.InternalError, match="SS supports scalar uint32/uint64 accesses outside VF blocks only"):
+    with pytest.raises(RuntimeError, match="SS supports scalar uint32/uint64 accesses outside VF blocks only"):
         tilelang.lower(main, target="ascend")
 
 

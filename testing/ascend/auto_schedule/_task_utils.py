@@ -1,11 +1,12 @@
 """Minimal task input shared by scheduling and latency tests."""
 
-import tilelang.ascend.transform as ascend_transform
+import tvm_ffi
+import tvm_tirx as tvm
+from tvm_tirx import ir, tirx
+
 import tilelang.ascend.language as T
-from tilelang import tvm
+import tilelang.ascend.transform as ascend_transform
 from tilelang.backend.target import determine_target
-from tvm import tirx
-from tvm.tirx.stmt_functor import post_order_visit
 
 
 def _make_program(latency=None, ii=None):
@@ -33,12 +34,13 @@ def _collect_task_metadata(mod):
     metadata = {"latency": [], "ii": [], "core_mask": []}
 
     def visit(node):
-        if isinstance(node, tirx.AttrStmt) and node.attr_key == "tl.ascend_task":
+        if isinstance(node, ir.RegionStmt) and "tl.ascend_task" in node.attrs:
+            task_meta = node.attrs["tl.ascend_task"]
             for key in metadata:
-                if key in node.node:
-                    metadata[key].append(int(node.node[key]))
+                if key in task_meta:
+                    metadata[key].append(int(task_meta[key]))
 
-    post_order_visit(mod["main"].body, visit)
+    tvm_ffi.structural_walk(mod["main"].body, visit, order="post")
     return metadata
 
 
@@ -46,8 +48,8 @@ def _collect_schedule_units(mod):
     units = []
 
     def visit(node):
-        if isinstance(node, tirx.AttrStmt) and node.attr_key == "tl.schedule_unit":
+        if isinstance(node, ir.RegionStmt) and "tl.schedule_unit" in node.attrs:
             units.append(node)
 
-    post_order_visit(mod["main"].body, visit)
+    tvm_ffi.structural_walk(mod["main"].body, visit, order="post")
     return units

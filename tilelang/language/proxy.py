@@ -6,6 +6,7 @@ from collections.abc import Sequence
 from typing import Any, TYPE_CHECKING
 
 from typing_extensions import Self
+import tvm_ffi
 from tvm_tirx import ir, tirx
 from tvm_tirx.ir import Expr, Var
 from tvm_tirx.script.ir_builder import IRBuilder, tirx as T_ib
@@ -390,7 +391,8 @@ def _materialize_pointer_from_addr(addr: Expr, dtype: DType, storage_scope: str 
 
     storage_dtype = _dtypes.get_storage_dtype(dtype)
     ptr_type = ir.PtrType(ir.PrimType(storage_dtype), storage_scope)
-    if isinstance(getattr(addr, "ty", None), ir.PtrType):
+    addr_ty = getattr(addr, "ty", None)
+    if isinstance(addr_ty, ir.PtrType) and tvm_ffi.structural_equal(addr_ty, ptr_type):
         value = addr
     else:
         value = tirx.reinterpret(addr, ty=ptr_type)

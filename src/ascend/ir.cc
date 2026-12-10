@@ -26,10 +26,8 @@ namespace {
 
 Stmt WrapLaunchThreadRegion(const Var& var, const String& thread_tag, const PrimExpr& extent,
                             Stmt inner) {
-  Map<String, Any> attrs;
-  attrs.Set("thread_tag", thread_tag);
   return RegionStmt(tirx::launch_thread_op(), {StringImm(thread_tag), extent}, {var},
-                    DictAttrs(attrs), SeqStmt(std::move(inner)), {});
+                    DictAttrs(), SeqStmt(std::move(inner)), {});
 }
 
 Stmt WrapCodeBlock(const char* name, Map<String, Any> annotations, Stmt body) {

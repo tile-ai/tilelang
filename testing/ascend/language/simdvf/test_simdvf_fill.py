@@ -7,9 +7,10 @@ import tilelang.testing
 import torch
 
 
+@tilelang.testing.requires_ascend
 def test_simdvf_fill_full_unversioned_ub_npu():
     @T.prim_func
-    def kernel(O: T.Buffer((64,), "float32")):
+    def kernel(O: T.Tensor((64,), "float32")):
         with T.Kernel(1):
             temp = T.alloc_shared((64,), "float32")
             with T.SimdVF():
@@ -22,9 +23,10 @@ def test_simdvf_fill_full_unversioned_ub_npu():
     torch.testing.assert_close(out.cpu(), torch.full((64,), 1.0, dtype=torch.float32), rtol=0, atol=0)
 
 
+@tilelang.testing.requires_ascend
 def test_simdvf_fill_2d_ub_npu():
     @T.prim_func
-    def kernel(O: T.Buffer((32, 64), "float32")):
+    def kernel(O: T.Tensor((32, 64), "float32")):
         with T.Kernel(1):
             temp = T.alloc_shared((32, 64), "float32")
             with T.SimdVF():
@@ -37,11 +39,12 @@ def test_simdvf_fill_2d_ub_npu():
     torch.testing.assert_close(out.cpu(), torch.zeros((32, 64), dtype=torch.float32), rtol=0, atol=0)
 
 
+@tilelang.testing.requires_ascend
 def test_simdvf_fill_multibuffered_ub_inside_pipeline_npu():
     tile = 64
 
     @T.prim_func
-    def kernel(A: T.Buffer((8 * tile,), "float32"), C: T.Buffer((8 * tile,), "float32")):
+    def kernel(A: T.Tensor((8 * tile,), "float32"), C: T.Tensor((8 * tile,), "float32")):
         with T.Kernel(1):
             acc = T.alloc_shared((tile,), "float32")
             tmp = T.alloc_shared((tile,), "float32")
@@ -63,9 +66,10 @@ def test_simdvf_fill_multibuffered_ub_inside_pipeline_npu():
     torch.testing.assert_close(c, a + 1.0, rtol=0, atol=1e-5)
 
 
+@tilelang.testing.requires_ascend
 def test_simdvf_fill_aligned_subregion_ub_npu():
     @T.prim_func
-    def kernel(O: T.Buffer((64,), "float32")):
+    def kernel(O: T.Tensor((64,), "float32")):
         with T.Kernel(1):
             temp = T.alloc_shared((128,), "float32")
             with T.SimdVF():
@@ -81,7 +85,7 @@ def test_simdvf_fill_aligned_subregion_ub_npu():
 @pytest.mark.parametrize("start", [1, 4])
 def test_simdvf_fill_misaligned_subregion_rejected(start):
     @T.prim_func
-    def kernel(O: T.Buffer((64,), "float32")):
+    def kernel(O: T.Tensor((64,), "float32")):
         with T.Kernel(1):
             temp = T.alloc_shared((128,), "float32")
             with T.SimdVF():
@@ -89,7 +93,7 @@ def test_simdvf_fill_misaligned_subregion_rejected(start):
             T.copy(temp[start : start + 64], O)
 
     with pytest.raises(ValueError, match="32-byte-aligned"):
-        tilelang.compile(kernel, target="ascend", out_idx=-1)
+        tilelang.lower(kernel, target="ascend")
 
 
 if __name__ == "__main__":

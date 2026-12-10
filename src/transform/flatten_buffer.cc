@@ -52,6 +52,7 @@
 #include <utility>
 
 #include "../op/builtin.h"
+#include "common/attr.h"
 #include "common/int64_promoter.h"
 #include "support/check.h"
 #include "support/tirx_compat.h"
@@ -123,14 +124,198 @@ TensorType MakeFlattenedTensorType(const TensorVar& tensor, sym::AnalyzerObj* an
 
   flat_extent = analyzer->canonical_simplify(flat_extent);
 
-  // Back boolean tensors with int8 storage (matches legacy TileLang FlattenBuffer).
+  // Back scalar boolean tensors with int8 storage (matches legacy TileLang FlattenBuffer).
   PrimType storage_dtype = old_ty->dtype;
-  if (IsBoolType(storage_dtype)) {
-    storage_dtype = WithLanes(PrimType::Int(8), storage_dtype.lanes());
+  if (IsBoolType(storage_dtype) && storage_dtype.IsScalar()) {
+    storage_dtype = PrimType::Int(8);
   }
 
   return TensorType({std::move(flat_extent)}, storage_dtype, old_ty->scope,
                     old_ty->data_alignment, std::nullopt, old_ty->loc);
+}
+
+bool RemapAttrDict(
+    Map<String, ffi::Any>* dict, const Map<Var, Var>& var_remap,
+    const std::unordered_set<TensorVar, ffi::ObjectPtrHash, ffi::ObjectPtrEqual>& extern_tensors) {
+  if (var_remap.empty()) {
+    return false;
+  }
+  bool changed = false;
+
+  if (auto val = dict->Get(tl::attr::kAscendBufferAddresses)) {
+    if (auto addrs = val.value().try_cast<Map<Var, IntImm>>()) {
+      Map<Var, IntImm> new_addrs;
+      bool map_changed = false;
+      for (const auto& [k, v] : addrs.value()) {
+        Var nk = var_remap.Get(k).value_or(k);
+        if (!nk.same_as(k)) {
+          map_changed = true;
+        }
+        auto existing = new_addrs.Get(nk);
+        ICHECK(!existing.has_value() || IntImmVal(existing.value()) == IntImmVal(v))
+            << "Conflicting " << tl::attr::kAscendBufferAddresses << " after remapping " << nk;
+        new_addrs.Set(nk, v);
+      }
+      if (map_changed) {
+        dict->Set(tl::attr::kAscendBufferAddresses, std::move(new_addrs));
+        changed = true;
+      }
+    }
+  }
+
+  if (auto val = dict->Get(tl::attr::kAivStorageMap)) {
+    if (auto aiv_map = val.value().try_cast<Map<Var, IntImm>>()) {
+      Map<Var, IntImm> new_aiv;
+      bool map_changed = false;
+      for (const auto& [k, v] : aiv_map.value()) {
+        Var nk = var_remap.Get(k).value_or(k);
+        if (!nk.same_as(k)) {
+          map_changed = true;
+        }
+        auto existing = new_aiv.Get(nk);
+        ICHECK(!existing.has_value() || IntImmVal(existing.value()) == IntImmVal(v))
+            << "Conflicting " << tl::attr::kAivStorageMap << " after remapping " << nk;
+        new_aiv.Set(nk, v);
+      }
+      if (map_changed) {
+        dict->Set(tl::attr::kAivStorageMap, std::move(new_aiv));
+        changed = true;
+      }
+    }
+  }
+
+  if (auto val = dict->Get(tl::attr::kBufferAliasMap)) {
+    if (auto aliases = val.value().try_cast<Map<Var, Array<Var>>>()) {
+      Map<Var, Array<Var>> new_aliases;
+      bool map_changed = false;
+      for (const auto& [k, arr] : aliases.value()) {
+        Var nk = var_remap.Get(k).value_or(k);
+        if (!nk.same_as(k)) {
+          map_changed = true;
+        }
+        Array<Var> new_arr;
+        std::unordered_set<const VarObj*> seen;
+        for (const Var& e : arr) {
+          Var ne = var_remap.Get(e).value_or(e);
+          if (!ne.same_as(e)) {
+            map_changed = true;
+          }
+          if (ne.same_as(nk)) {
+            map_changed = true;
+            continue;
+          }
+          if (seen.insert(ne.get()).second) {
+            new_arr.push_back(ne);
+          } else {
+            map_changed = true;
+          }
+        }
+        if (auto existing = new_aliases.Get(nk)) {
+          Array<Var> merged = existing.value();
+          std::unordered_set<const VarObj*> merged_seen;
+          for (const Var& v : merged) {
+            merged_seen.insert(v.get());
+          }
+          for (const Var& v : new_arr) {
+            if (!v.same_as(nk) && merged_seen.insert(v.get()).second) {
+              merged.push_back(v);
+            }
+          }
+          new_aliases.Set(nk, std::move(merged));
+          map_changed = true;
+        } else {
+          new_aliases.Set(nk, std::move(new_arr));
+        }
+      }
+      if (map_changed) {
+        dict->Set(tl::attr::kBufferAliasMap, std::move(new_aliases));
+        changed = true;
+      }
+    }
+  }
+
+  if (auto val = dict->Get(tl::kDtypeTagsAttr)) {
+    if (auto tags = val.value().try_cast<Map<Var, String>>()) {
+      Map<Var, String> new_tags;
+      bool map_changed = false;
+      for (const auto& [k, tag] : tags.value()) {
+        auto tv_opt = k.as<TensorVar>();
+        if (tv_opt.has_value() && extern_tensors.count(tv_opt.value()) > 0) {
+          new_tags.Set(k, tag);
+          if (auto repl = var_remap.Get(k)) {
+            new_tags.Set(repl.value(), tag);
+            if (!tags.value().Get(repl.value()).has_value()) {
+              map_changed = true;
+            }
+          }
+        } else {
+          Var nk = var_remap.Get(k).value_or(k);
+          if (!nk.same_as(k)) {
+            map_changed = true;
+          }
+          new_tags.Set(nk, tag);
+        }
+      }
+      if (map_changed) {
+        dict->Set(tl::kDtypeTagsAttr, std::move(new_tags));
+        changed = true;
+      }
+    }
+  }
+
+  if (auto val = dict->Get(tl::attr::kLocalVarInit)) {
+    if (auto init_map = val.value().try_cast<Map<Var, PrimExpr>>()) {
+      Map<Var, PrimExpr> new_init;
+      bool map_changed = false;
+      for (const auto& [k, v] : init_map.value()) {
+        Var nk = var_remap.Get(k).value_or(k);
+        if (!nk.same_as(k)) {
+          map_changed = true;
+        }
+        new_init.Set(nk, v);
+      }
+      if (map_changed) {
+        dict->Set(tl::attr::kLocalVarInit, std::move(new_init));
+        changed = true;
+      }
+    }
+  }
+
+  if (auto val = dict->Get(tl::attr::kBufferVersion)) {
+    if (auto versions = val.value().try_cast<Map<Var, int>>()) {
+      Map<Var, int> new_versions;
+      bool map_changed = false;
+      for (const auto& [k, v] : versions.value()) {
+        Var nk = var_remap.Get(k).value_or(k);
+        if (!nk.same_as(k)) {
+          map_changed = true;
+        }
+        auto existing = new_versions.Get(nk);
+        ICHECK(!existing.has_value() || existing.value() == v)
+            << "Conflicting " << tl::attr::kBufferVersion << " after remapping " << nk;
+        new_versions.Set(nk, v);
+      }
+      if (map_changed) {
+        dict->Set(tl::attr::kBufferVersion, std::move(new_versions));
+        changed = true;
+      }
+    }
+  }
+
+  return changed;
+}
+
+bool HasTrackedAttr(const DictAttrs& attrs) {
+  if (!attrs.defined()) {
+    return false;
+  }
+  const auto& d = attrs->dict;
+  return d.count(tl::attr::kAscendBufferAddresses) > 0 ||
+         d.count(tl::attr::kAivStorageMap) > 0 ||
+         d.count(tl::attr::kBufferAliasMap) > 0 ||
+         d.count(tl::kDtypeTagsAttr) > 0 ||
+         d.count(tl::attr::kLocalVarInit) > 0 ||
+         d.count(tl::attr::kBufferVersion) > 0;
 }
 
 /*!
@@ -190,6 +375,15 @@ class BufferFlattener : public StmtExprMutatorWithConstraintContext {
     if (!body_unchanged) {
       func.CopyOnWrite()->body = std::move(body);
     }
+    if (func->attrs.defined() && !pass->flat_map_.empty()) {
+      Map<Var, Var> var_remap = pass->BuildVarRemap();
+      if (!var_remap.empty()) {
+        Map<String, ffi::Any> dict = func->attrs->dict;
+        if (RemapAttrDict(&dict, var_remap, pass->extern_tensors_)) {
+          func.CopyOnWrite()->attrs = DictAttrs(std::move(dict));
+        }
+      }
+    }
     return func;
   }
 
@@ -221,7 +415,7 @@ class BufferFlattener : public StmtExprMutatorWithConstraintContext {
 
     TensorType flat_ty = MakeFlattenedTensorType(fold_view, GetSyncedAnalyzer(),
                                                  /*fold_origin=*/true);
-    bool orig_is_bool = IsBoolType(buf.dtype());
+    bool orig_is_bool = IsBoolType(buf.dtype()) && buf.dtype().IsScalar();
 
     TensorVar flattened =
         (!extern_tensors_.count(buf) && ffi::StructuralEqual()(flat_ty, buf.ty()))
@@ -267,6 +461,35 @@ class BufferFlattener : public StmtExprMutatorWithConstraintContext {
       }
     }
     return this->IterMapSimplifyWithContext(safe_indices, false);
+  }
+
+  Map<Var, Var> BuildVarRemap() const {
+    Map<Var, Var> var_remap;
+    for (const auto& [orig_var, info] : flat_map_) {
+      if (!info.flattened.same_as(orig_var)) {
+        var_remap.Set(orig_var, info.flattened);
+      }
+    }
+    return var_remap;
+  }
+
+  ffi::UnchangedOr<Stmt> Mutate_(const RegionStmtObj* op, ffi::InplaceMode inplace_mode) final {
+    auto base = Parent::Mutate_(op, inplace_mode);
+    const bool base_unchanged = base.IsUnchanged();
+    RegionStmt region =
+        std::move(base).ValueOrUnchanged(ffi::GetRef<Stmt>(op)).as_or_throw<RegionStmt>();
+    if (!flat_map_.empty() && HasTrackedAttr(region->attrs)) {
+      Map<Var, Var> var_remap = BuildVarRemap();
+      if (!var_remap.empty()) {
+        Map<String, ffi::Any> dict = region->attrs->dict;
+        if (RemapAttrDict(&dict, var_remap, extern_tensors_)) {
+          region.CopyOnWrite()->attrs = DictAttrs(std::move(dict));
+          return Stmt(std::move(region));
+        }
+      }
+    }
+    return base_unchanged ? ffi::UnchangedOr<Stmt>(ffi::Unchanged())
+                          : ffi::UnchangedOr<Stmt>(std::move(region));
   }
 
   ffi::UnchangedOr<Stmt> Mutate_(const BindObj* op, ffi::InplaceMode inplace_mode) final {
@@ -358,7 +581,7 @@ class BufferFlattener : public StmtExprMutatorWithConstraintContext {
     const FlatInfo& info = Lookup(orig_tensor);
     Array<PrimExpr> flattened_indices = GetSimplifiedElemOffset(info, indices);
 
-    if (info.orig_is_bool || IsBoolType(value.ty())) {
+    if (info.orig_is_bool || (!IsBoolType(info.flattened.dtype()) && IsBoolType(value.ty()))) {
       PrimType target_ty = WithLanes(PrimType::Int(8), value.ty().lanes());
       if (value.ty() != target_ty) {
         value = prim::cast(std::move(value), target_ty, op->loc);
@@ -370,7 +593,6 @@ class BufferFlattener : public StmtExprMutatorWithConstraintContext {
   ffi::UnchangedOr<PrimExpr> Mutate_(const TensorLoadObj* op, ffi::InplaceMode inplace_mode) final {
     TensorVar orig_tensor = op->source.as_or_throw<TensorVar>();
     PrimType orig_load_ty = op->ty.as_or_throw<PrimType>();
-    bool load_returns_bool = IsBoolType(orig_load_ty);
 
     Array<PrimExpr> indices =
         Mutate(op->indices, inplace_mode)
@@ -379,6 +601,7 @@ class BufferFlattener : public StmtExprMutatorWithConstraintContext {
 
     tensors_used_.insert(orig_tensor);
     const FlatInfo& info = Lookup(orig_tensor);
+    bool load_returns_bool = IsBoolType(orig_load_ty) && !IsBoolType(info.flattened.dtype());
     Array<PrimExpr> flattened_indices = GetSimplifiedElemOffset(info, indices);
 
     TensorLoad load(info.flattened, std::move(flattened_indices), op->loc);
@@ -449,7 +672,7 @@ class BufferFlattener : public StmtExprMutatorWithConstraintContext {
         PrimExpr val = Mutate(op->args[1], inplace_mode)
                            .ValueOrUnchanged(op->args[1])
                            .as_or_throw<PrimExpr>();
-        if (info.orig_is_bool || IsBoolType(val.ty())) {
+        if (info.orig_is_bool || (!IsBoolType(info.flattened.dtype()) && IsBoolType(val.ty()))) {
           val = prim::cast(std::move(val), WithLanes(PrimType::Int(8), val.ty().lanes()), op->loc);
         }
         args.push_back(std::move(val));
@@ -463,7 +686,8 @@ class BufferFlattener : public StmtExprMutatorWithConstraintContext {
       Type call_ty = op->ty;
       bool load_returns_bool = false;
       if (is_load) {
-        if (auto pty = op->ty.as<PrimType>(); pty.has_value() && IsBoolType(pty.value())) {
+        if (auto pty = op->ty.as<PrimType>();
+            pty.has_value() && IsBoolType(pty.value()) && !IsBoolType(info.flattened.dtype())) {
           load_returns_bool = true;
           call_ty = WithLanes(PrimType::Int(8), pty.value().lanes());
         }

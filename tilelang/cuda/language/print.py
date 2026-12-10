@@ -5,6 +5,7 @@ It includes functionality to print variables, print values in buffers, condition
 
 from tvm_tirx import ir, tirx
 from typing import Any
+from tilelang._typing import BufferLikeType
 from tilelang.cuda.debug import device_assert as device_assert
 from tilelang.language.kernel import get_thread_bindings
 from tilelang.language.common import alloc_shared, copy, macro, serial
@@ -28,7 +29,7 @@ def print_var_with_condition(condition: ir.Expr, var: ir.Expr, msg: str = "") ->
 
 
 @macro
-def print_global_buffer_with_condition(condition: ir.Expr, buffer: ir.Var, elems: int, msg: str = "") -> ir.Expr:
+def print_global_buffer_with_condition(condition: ir.Expr, buffer: BufferLikeType, elems: int, msg: str = "") -> ir.Expr:
     """Conditionally prints the values of a flattened TIRx buffer if the condition is True."""
     if condition:
         # Iterate through the buffer elements and print each one.
@@ -38,7 +39,7 @@ def print_global_buffer_with_condition(condition: ir.Expr, buffer: ir.Var, elems
 
 
 @macro
-def print_shared_buffer_with_condition(condition: ir.Expr, buffer: ir.Var, elems: int, msg: str = "") -> None:
+def print_shared_buffer_with_condition(condition: ir.Expr, buffer: BufferLikeType, elems: int, msg: str = "") -> None:
     """Conditionally prints the values of a flattened TIRx buffer if the condition is True."""
     if condition:
         # Iterate through the buffer elements and print each one.
@@ -48,7 +49,7 @@ def print_shared_buffer_with_condition(condition: ir.Expr, buffer: ir.Var, elems
 
 
 @macro
-def print_fragment_buffer_with_condition(condition: ir.Expr, buffer: ir.Var, elems: int, msg: str = "") -> None:
+def print_fragment_buffer_with_condition(condition: ir.Expr, buffer: BufferLikeType, elems: int, msg: str = "") -> None:
     """Conditionally prints the values of a flattened TIRx buffer if the condition is True."""
     smem = alloc_shared(buffer.shape, buffer.dtype, "shared")
     copy(buffer, smem)
@@ -68,7 +69,7 @@ def print_msg(msg: str) -> None:
 
 
 @macro
-def print_local_buffer_with_condition(condition: ir.Expr, buffer: ir.Var, elems: int, msg: str = "") -> None:
+def print_local_buffer_with_condition(condition: ir.Expr, buffer: BufferLikeType, elems: int, msg: str = "") -> None:
     """Conditionally prints the values of a flattened TIRx buffer if the condition is True."""
     if condition:
         # Iterate through the buffer elements and print each one.

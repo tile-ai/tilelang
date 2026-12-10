@@ -1,5 +1,8 @@
 """Compile mutable SIMD masks with the physical width set before loop use."""
 
+import importlib.util
+import shutil
+
 import pytest
 
 import tilelang
@@ -31,6 +34,8 @@ def test_simd_mask_initialized_before_loop(bits, tmp_path):
             T.copy(output_ub, output)
 
     source = tilelang.lower(main, target="pto", enable_device_compile=False).kernel_source
+    if importlib.util.find_spec("ptodsl") is None or shutil.which("ptoas") is None:
+        pytest.skip("ptodsl/ptoas toolchain is unavailable in the current environment")
     pto_path = tmp_path / "kernel.pto"
     object_path = tmp_path / "kernel.o"
     compile_ptodsl_to_pto(source, parse_pto_kernel_names(source), tmp_path / "kernel.py", pto_path)

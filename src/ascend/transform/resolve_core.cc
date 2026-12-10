@@ -29,9 +29,17 @@
 #include <unordered_set>
 #include <vector>
 
+#include <tvm/ffi/extra/structural_visit.h>
 #include <tvm/ffi/reflection/registry.h>
-#include <tvm/ir/function.h>
+#include <tvm/ir/expr.h>
+#include <tvm/ir/prim/expr.h>
+#include <tvm/ir/prim/op.h>
+#include <tvm/ir/stmt.h>
+#include <tvm/ir/transform.h>
 #include <tvm/runtime/logging.h>
+#include <tvm/tirx/expr.h>
+#include <tvm/tirx/function.h>
+#include <tvm/tirx/stmt_functor.h>
 #include <tvm/tirx/transform.h>
 
 #include "./auto_schedule/ir_structure.h"
@@ -39,6 +47,8 @@
 #include "./auto_schedule/multi_buffer.h"
 #include "./auto_schedule/scheduled_tir.h"
 #include "./auto_schedule/task_analysis.h"
+#include "support/check.h"
+#include "support/tirx_compat.h"
 
 namespace tvm {
 namespace tl {
@@ -108,8 +118,8 @@ private:
               static_cast<uint8_t>((mask & kCoreCube) ? cube_domains : 0)};
     }
   };
-  using DemandMap =
-      std::unordered_map<Var, CoreDemand, ObjectPtrHash, ObjectPtrEqual>;
+  using DemandMap = std::unordered_map<Var, CoreDemand, ffi::ObjectPtrHash,
+                                       ffi::ObjectPtrEqual>;
   using SpecialRegisterDemandMap =
       std::unordered_map<const TaskNode *, CoreDemand>;
   using SpecialRegisterReadDemand =
@@ -169,21 +179,29 @@ private:
     // Pure scalar/register producers and configuration writers inherit their
     // consumers' domains. In particular, an unused binding placed on Cube as
     // a fallback and a break's own condition must not seed shared Cube work.
-    bool external_effect = false;
-    PostOrderVisit(task->stmt, [&](const ObjectRef &node) {
-      if (const auto *store = node.as<BufferStoreNode>())
+    class EffectDetector : public StmtExprVisitor {
+    public:
+      bool external_effect{false};
+
+      ffi::Optional<ffi::VisitInterrupt> Visit_(const TensorStoreObj *op) final {
         external_effect |=
-            !IsRegisterRegion(BufferRegion::FullRegion(store->buffer));
-      if (const auto *call = node.as<CallNode>()) {
-        Call expression = ffi::GetRef<Call>(call);
+            !IsRegisterRegion(TensorRegion(op->dest, {}, TensorRegionType()));
+        return StmtExprVisitor::Visit_(op);
+      }
+
+      ffi::Optional<ffi::VisitInterrupt> Visit_(const CallObj *op) final {
+        Call expression = ffi::GetRef<Call>(op);
         Stmt statement = Evaluate(expression);
         external_effect |=
             SideEffect(expression) > CallEffectKind::kReadState &&
             (AnalyzeSpecialRegisterWrites(statement) == 0 ||
              HasCrossCoreSync(statement));
+        return StmtExprVisitor::Visit_(op);
       }
-    });
-    if (external_effect) {
+    };
+    auto detector = ffi::make_object<EffectDetector>();
+    detector->Visit(task->stmt);
+    if (detector->external_effect) {
       auto sid = GetTaskSubcore(task->stmt);
       demand.cube_domains = sid ? SubcoreCubeDomain(*sid) : kSharedCubeDomain;
     }
@@ -266,9 +284,11 @@ private:
     bool changed = false;
     for (const Var &var : task->GetReadVars())
       changed |= AddDemand(&var_demand_, var, demand);
-    for (const BufferRegion &region : task->GetReadRegions()) {
-      if (IsRegisterRegion(region))
-        changed |= AddDemand(&register_demand_, region->buffer->data, demand);
+    for (const TensorRegion &region : task->GetReadRegions()) {
+      if (IsRegisterRegion(region)) {
+        changed |=
+            AddDemand(&register_demand_, region->source.as_or_throw<Var>(), demand);
+      }
     }
     return changed;
   }
@@ -279,9 +299,11 @@ private:
     bool changed = false;
     for (const Var &var : accesses.read_vars)
       changed |= AddDemand(&var_demand_, var, demand);
-    for (const BufferRegion &region : accesses.read_regions) {
-      if (IsRegisterRegion(region))
-        changed |= AddDemand(&register_demand_, region->buffer->data, demand);
+    for (const TensorRegion &region : accesses.read_regions) {
+      if (IsRegisterRegion(region)) {
+        changed |=
+            AddDemand(&register_demand_, region->source.as_or_throw<Var>(), demand);
+      }
     }
     return changed;
   }
@@ -314,10 +336,10 @@ private:
       if (it != var_demand_.end())
         demand.Merge(it->second);
     }
-    for (const BufferRegion &region : task->GetWriteRegions()) {
+    for (const TensorRegion &region : task->GetWriteRegions()) {
       if (!IsRegisterRegion(region))
         continue;
-      auto it = register_demand_.find(region->buffer->data);
+      auto it = register_demand_.find(region->source.as_or_throw<Var>());
       if (it != register_demand_.end())
         demand.Merge(it->second);
     }
@@ -467,7 +489,7 @@ private:
     // MaterializeMultiBuffer will add one counter load for each returned
     // group, so its writers must exist on every core that executes this task.
     for (const MultiBufferInfo *info : it->second)
-      changed |= AddDemand(&register_demand_, info->counter->data, demand);
+      changed |= AddDemand(&register_demand_, info->counter.value(), demand);
     return changed;
   }
 
@@ -485,7 +507,8 @@ private:
   }
 
   void RegisterStorageEpochGuards() {
-    std::unordered_map<PrimExpr, size_t, ObjectPtrHash, ObjectPtrEqual>
+    std::unordered_map<PrimExpr, size_t, ffi::ObjectPtrHash,
+                       ffi::ObjectPtrEqual>
         guard_indices;
 
     auto intern_guard = [&](const PrimExpr &guard) {
@@ -496,7 +519,7 @@ private:
       return it->second;
     };
     auto add_task_guard = [&](TaskNode *task, const PrimExpr &guard) {
-      if (is_one(guard))
+      if (prim::IsOne(guard))
         return;
       size_t guard_index = intern_guard(guard);
       std::vector<size_t> &task_guards = task_epoch_guards_[task];
@@ -532,9 +555,12 @@ private:
     for (TaskNode *task : all_tasks_) {
       std::vector<const MultiBufferInfo *> groups;
       std::unordered_set<int> seen_groups;
-      auto append = [&](const std::vector<BufferRegion> &regions) {
-        for (const BufferRegion &region : regions) {
-          const MultiBufferInfo *info = plan_.Find(region->buffer);
+      auto append = [&](const std::vector<TensorRegion> &regions) {
+        for (const TensorRegion &region : regions) {
+          auto tv = region->source.as<tirx::TensorVar>();
+          if (!tv.has_value())
+            continue;
+          const MultiBufferInfo *info = plan_.Find(task->StorageRoot(*tv));
           if (info == nullptr || !info->UsesCounter() ||
               IsMultiBufferBroadcastFill(task, info->storage) ||
               !seen_groups.insert(info->counter_group_id).second) {
@@ -542,7 +568,7 @@ private:
           }
           ICHECK(info->FindOwner(task) != nullptr)
               << "Counter-versioned task is outside every owner for storage "
-              << info->storage->name_hint;
+              << info->storage->name;
           groups.push_back(info);
         }
       };
@@ -632,8 +658,8 @@ void ResolveCoreMasks(std::vector<std::shared_ptr<IRStructure>> &root,
 
 tvm::transform::Pass ResolveCore() {
   using namespace tirx::transform;
-  auto pass_func = [](PrimFunc func, const IRModule &,
-                      const tvm::transform::PassContext &) -> PrimFunc {
+  auto pass_func = [](tirx::Function func, const IRModule &,
+                      const tvm::transform::PassContext &) -> tirx::Function {
     return RewriteTilelangKernels(
         std::move(func), "ResolveCore",
         [](const TilelangKernelContext &context) {
@@ -647,7 +673,7 @@ tvm::transform::Pass ResolveCore() {
           return EncodeScheduledTIR(std::move(scheduled_tir));
         });
   };
-  return CreatePrimFuncPass(pass_func, 0, "tl.ResolveCore", {});
+  return CreateFunctionPass(pass_func, 0, "tl.ResolveCore");
 }
 
 TVM_FFI_STATIC_INIT_BLOCK() {

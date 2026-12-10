@@ -17,7 +17,7 @@ from tilelang._typing import DType, ShapeType
 from tilelang.language.allocate import alloc_var as _alloc_var, alloc_local as _alloc_local
 from tilelang.language.annotations import annotate_region
 from tilelang.language.builtin import access_ptr
-from tilelang.language.dtypes import expr_dtype, get_tvm_dtype
+from tilelang.language.dtypes import expr_dtype, get_tensor_dtype_tag, get_tvm_dtype
 from tilelang.language.tir.op import call_intrin as _call_intrin, reinterpret as _reinterpret
 
 _Op = ir.Op.get
@@ -352,7 +352,7 @@ def vld(addr, dist="NORM", *, post_inc=None):
     must agree with it.
     """
     if post_inc is not None:
-        if not (isinstance(addr, TensorLoad) and str(addr.source.scope()) == "local.var" and str(expr_dtype(addr)) == "handle"):
+        if not _is_mutable_ubuf_ptr(addr):
             raise ValueError("vld post_inc requires a mutable pointer from make_ubuf_ptr")
         elem_dtype = _ubuf_ptr_dtype(addr)
         bits = _ELEM_BITS.get(elem_dtype)
@@ -516,7 +516,7 @@ def vsstb(src, base, stride, mask=None, update=False):
     src_dt = expr_dtype(src)
     if mask is None:
         mask = _default_mask(src_dt)
-    mutable_pointer = isinstance(base, TensorLoad) and str(base.source.scope()) == "local.var" and str(expr_dtype(base)) == "handle"
+    mutable_pointer = _is_mutable_ubuf_ptr(base)
     if update:
         if not mutable_pointer:
             raise ValueError("vsstb update=True base must be a pointer from make_ubuf_ptr")
@@ -534,7 +534,13 @@ def vsstb(src, base, stride, mask=None, update=False):
     )
 
 
-def _ubuf_ptr_dtype(addr):
+def _unwrap_ubuf_ptr_load(addr):
+    if isinstance(addr, ir.Call) and isinstance(addr.op, ir.Op) and addr.op.name == "tirx.reinterpret" and addr.args:
+        return addr.args[0]
+    return addr
+
+
+def _lookup_ubuf_ptr_dtype(var):
     if IRBuilder.is_in_scope():
         for frame in reversed(IRBuilder.current().frames):
             for attr_name in ("annotations", "attrs"):
@@ -542,7 +548,7 @@ def _ubuf_ptr_dtype(addr):
                 if annotations is not None:
                     mapping = annotations.get("tl.simd_pointer_dtypes")
                     if mapping is not None:
-                        dtype = mapping.get(addr.source)
+                        dtype = mapping.get(var)
                         if dtype is not None:
                             return str(dtype)
     from tilelang.language.eager.builder import Builder
@@ -552,9 +558,29 @@ def _ubuf_ptr_dtype(addr):
         for attrs in (*builder._pending_region_attrs.values(), builder._host_root_attrs):
             mapping = attrs.get("tl.simd_pointer_dtypes")
             if mapping is not None:
-                dtype = mapping.get(addr.source)
+                dtype = mapping.get(var)
                 if dtype is not None:
                     return str(dtype)
+    return None
+
+
+def _is_mutable_ubuf_ptr(addr):
+    load = _unwrap_ubuf_ptr_load(addr)
+    if not (isinstance(load, TensorLoad) and str(load.source.scope()) == "local.var"):
+        return False
+    return (
+        str(expr_dtype(addr)) == "handle"
+        or get_tensor_dtype_tag(load.source) == "handle"
+        or _lookup_ubuf_ptr_dtype(load.source) is not None
+    )
+
+
+def _ubuf_ptr_dtype(addr):
+    load = _unwrap_ubuf_ptr_load(addr)
+    if isinstance(load, TensorLoad):
+        dtype = _lookup_ubuf_ptr_dtype(load.source)
+        if dtype is not None:
+            return dtype
     raise ValueError("SIMD pointer must be declared with make_ubuf_ptr in the current IRBuilder")
 
 

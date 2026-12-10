@@ -32,7 +32,9 @@ from tilelang.ascend import transform as ascend_transform
 from tilelang.ascend.target import normalize_pto_target
 from tilelang.engine.lower import lower as _lower
 from tilelang.layout.fragment import Fragment
-import tvm
+import tvm_ffi
+import tvm_tirx as tvm
+from tvm_tirx import ir
 
 _PTO_LAYOUT_ATTR = "pto_parallel_loop_layout"
 _SIMT_LAYOUT_ATTR = "parallel_loop_layout"
@@ -49,6 +51,16 @@ def _as_int(expr) -> int:
     value = getattr(expr, "value", None)
     assert value is not None, f"expected an integer constant, got {expr!r}"
     return int(value)
+
+
+def _extent(loop) -> int:
+    return _as_int(loop.end) - _as_int(loop.begin)
+
+
+def _unwrap_seq(stmt):
+    while isinstance(stmt, ir.SeqStmt) and len(stmt.seq) == 1:
+        stmt = stmt.seq[0]
+    return stmt
 
 
 @contextmanager
@@ -79,8 +91,7 @@ def _lower_capture(func, *, expect_error=False):
     error = None
     with _verify_boundary_capture() as captured:
         try:
-            with target:
-                _lower(func, target=target)
+            _lower(func, target=target)
         except Exception as exc:  # noqa: BLE001 - surfaced to the caller
             error = exc
     if error is not None and not expect_error:
@@ -97,10 +108,10 @@ def _pto_parallel_loops(mod):
     loops = []
 
     def visit(node):
-        if isinstance(node, tvm.tirx.For) and _PTO_LAYOUT_ATTR in node.annotations:
+        if isinstance(node, ir.For) and _PTO_LAYOUT_ATTR in node.annotations:
             loops.append(node)
 
-    tvm.tirx.stmt_functor.post_order_visit(_body_of(mod), visit)
+    tvm_ffi.structural_walk(_body_of(mod), visit, order="post")
     return loops
 
 
@@ -120,10 +131,10 @@ def _simd_vf_block(mod):
     blocks = []
 
     def visit(node):
-        if isinstance(node, tvm.tirx.SBlock) and _LANES_ATTR in node.annotations:
+        if isinstance(node, ir.RegionStmt) and _LANES_ATTR in node.attrs:
             blocks.append(node)
 
-    tvm.tirx.stmt_functor.post_order_visit(_body_of(mod), visit)
+    tvm_ffi.structural_walk(_body_of(mod), visit, order="post")
     assert len(blocks) == 1, f"expected exactly one lane-annotated SIMD_VF block, got {len(blocks)}"
     return blocks[0]
 
@@ -136,11 +147,11 @@ def _first_store(body):
     stores = []
 
     def visit(node):
-        if isinstance(node, tvm.tirx.BufferStore) and not stores:
+        if isinstance(node, ir.TensorStore) and not stores:
             stores.append(node)
 
-    tvm.tirx.stmt_functor.post_order_visit(body, visit)
-    assert stores, "expected a BufferStore in the parallel unit"
+    tvm_ffi.structural_walk(body, visit, order="post")
+    assert stores, "expected a TensorStore in the parallel unit"
     return stores[0]
 
 
@@ -152,34 +163,33 @@ def _rewrite_pto_layout_attr(mod, mutate):
     """
 
     def postorder(node):
-        if isinstance(node, tvm.tirx.For) and _PTO_LAYOUT_ATTR in node.annotations:
+        if _PTO_LAYOUT_ATTR in node.annotations:
             annotations = dict(node.annotations)
             replacement = mutate(annotations[_PTO_LAYOUT_ATTR])
             if replacement is None:
                 del annotations[_PTO_LAYOUT_ATTR]
             else:
                 annotations[_PTO_LAYOUT_ATTR] = replacement
-            return tvm.tirx.For(
-                node.loop_var,
-                node.min,
-                node.extent,
+            return ir.For(
+                node.var,
+                node.begin,
+                node.end,
+                node.step,
                 node.kind,
                 node.body,
-                thread_binding=node.thread_binding,
                 annotations=annotations,
+                loc=node.loc,
             )
-        return None
+        return node
 
     func = next(iter(mod.functions.values()))
-    new_body = tvm.tirx.stmt_functor.ir_transform(func.body, None, postorder, ["tirx.For"])
+    new_body = tvm_ffi.structural_map(func.body, (ir.For, postorder))
     new_mod = tvm.IRModule({func.attrs["global_symbol"]: func.with_body(new_body)})
     return new_mod
 
 
 def _run_verify_directly(mod):
-    target = normalize_pto_target("pto")
-    with target:
-        return ascend_transform.VerifyParallelToPTO()(mod)
+    return ascend_transform.VerifyParallelToPTO()(mod)
 
 
 # ---------------------------------------------------------------------------
@@ -339,7 +349,7 @@ def test_1d_nondivisible_keeps_logical_extent_and_pads_fragment():
     mod, _ = _lower_capture(_k1d(E, P, lanes))
     loop = _single_pto_parallel_loop(mod)
 
-    assert _as_int(loop.extent) == E, "the For must keep the logical extent E"
+    assert _extent(loop) == E, "the For must keep the logical extent E"
     assert _SIMT_LAYOUT_ATTR not in loop.annotations, "the PTO lane layout must not use the SIMT key"
 
     fragment = _fragment_of(loop)
@@ -349,7 +359,7 @@ def test_1d_nondivisible_keeps_logical_extent_and_pads_fragment():
     assert E % lanes == 22, "tail_lanes = E % L"
 
     store = _first_store(loop.body)
-    assert store.indices[0].same_as(loop.loop_var), "the store must keep the original loop variable and buffer"
+    assert store.indices[0].same_as(loop.var), "the store must keep the original loop variable and buffer"
 
 
 @pytest.mark.pto
@@ -359,7 +369,7 @@ def test_divisible_extent_keeps_e_and_has_no_tail():
     mod, _ = _lower_capture(_k1d(E, P, lanes))
     loop = _single_pto_parallel_loop(mod)
 
-    assert _as_int(loop.extent) == E
+    assert _extent(loop) == E
     fragment = _fragment_of(loop)
     assert _input_shape(fragment) == [P]
     assert P == E and E % lanes == 0, "divisible extents keep P == E and tail_lanes == 0"
@@ -373,9 +383,9 @@ def test_lane_matrix_agrees_with_the_annotation(lanes):
     mod, _ = _lower_capture(_k1d(E, P, lanes))
     loop = _single_pto_parallel_loop(mod)
 
-    assert _as_int(loop.extent) == E
+    assert _extent(loop) == E
     block = _simd_vf_block(mod)
-    assert _as_int(block.annotations[_LANES_ATTR]) == lanes, "the lanes annotation must match the request"
+    assert _as_int(block.attrs[_LANES_ATTR]) == lanes, "the lanes annotation must match the request"
     fragment = _fragment_of(loop)
     assert _input_shape(fragment) == [P]
     assert _as_int(fragment.get_thread_size()) == lanes
@@ -388,7 +398,7 @@ def test_pto_only_unit_is_collected_without_a_generic_worklist():
     mod, _ = _lower_capture(_k_pto_only(E, lanes))
     loop = _single_pto_parallel_loop(mod)
 
-    assert _as_int(loop.extent) == E
+    assert _extent(loop) == E
     assert _SIMT_LAYOUT_ATTR not in loop.annotations
     fragment = _fragment_of(loop)
     assert _input_shape(fragment) == [P]
@@ -402,18 +412,18 @@ def test_2d_selected_dimension_padded_and_kept_dimension_unchanged():
     mod, _ = _lower_capture(_k2d_row(M, N, lanes))
     loop = _single_pto_parallel_loop(mod)
 
-    inner = loop.body
-    assert isinstance(inner, tvm.tirx.For), "expected the two-layer Parallel nest"
-    assert _as_int(loop.extent) == M, "the outer loop keeps its extent"
-    assert _as_int(inner.extent) == N, "the selected inner loop keeps its logical extent"
+    inner = _unwrap_seq(loop.body)
+    assert isinstance(inner, ir.For), "expected the two-layer Parallel nest"
+    assert _extent(loop) == M, "the outer loop keeps its extent"
+    assert _extent(inner) == N, "the selected inner loop keeps its logical extent"
 
     fragment = _fragment_of(loop)
     assert _input_shape(fragment) == [M, P], "only the selected dimension is padded"
     assert _as_int(fragment.get_thread_size()) == lanes
 
     store = _first_store(inner.body)
-    expected_index = loop.loop_var * P + inner.loop_var
-    assert tvm.ir.structural_equal(store.indices[0], expected_index), "the store keeps the row-major real stride index i * P + j"
+    expected_index = loop.var * P + inner.var
+    assert tvm_ffi.structural_equal(store.indices[0], expected_index), "the store keeps the row-major real stride index i * P + j"
 
 
 @pytest.mark.pto
@@ -423,9 +433,9 @@ def test_2d_column_selection_pads_the_selected_dimension_only():
     mod, _ = _lower_capture(_k2d_col(M, N, lanes))
     loop = _single_pto_parallel_loop(mod)
 
-    inner = loop.body
-    assert _as_int(loop.extent) == M
-    assert _as_int(inner.extent) == N
+    inner = _unwrap_seq(loop.body)
+    assert _extent(loop) == M
+    assert _extent(inner) == N
 
     fragment = _fragment_of(loop)
     assert _input_shape(fragment) == [P, N], "the selected i dimension is padded, j keeps its extent"
@@ -467,28 +477,26 @@ def test_invalid_lane_annotation_is_rejected_by_verify():
     E, lanes = 150, 128
     P = _ceil_to_lanes(E, lanes)
     mod, _ = _lower_capture(_k1d(E, P, lanes))
-    assert _as_int(_simd_vf_block(mod).annotations[_LANES_ATTR]) == lanes
+    assert _as_int(_simd_vf_block(mod).attrs[_LANES_ATTR]) == lanes
 
     func = next(iter(mod.functions.values()))
 
     def postorder(node):
-        if isinstance(node, tvm.tirx.SBlock) and _LANES_ATTR in node.annotations:
-            annotations = dict(node.annotations)
-            annotations[_LANES_ATTR] = tvm.tirx.IntImm("int64", 96)
-            return tvm.tirx.SBlock(
-                node.iter_vars,
-                node.reads,
-                node.writes,
-                node.name_hint,
+        if _LANES_ATTR in node.attrs:
+            attrs = dict(node.attrs)
+            attrs[_LANES_ATTR] = ir.IntImm("int64", 96)
+            return ir.RegionStmt(
+                node.op,
+                node.args,
+                node.body_params,
+                ir.DictAttrs(attrs),
                 node.body,
-                init=node.init,
-                alloc_buffers=node.alloc_buffers,
-                match_buffers=node.match_buffers,
-                annotations=annotations,
+                node.result_vars,
+                loc=node.loc,
             )
-        return None
+        return node
 
-    body = tvm.tirx.stmt_functor.ir_transform(func.body, None, postorder, ["tirx.SBlock"])
+    body = tvm_ffi.structural_map(func.body, (ir.RegionStmt, postorder))
     broken_mod = tvm.IRModule({func.attrs["global_symbol"]: func.with_body(body)})
     with pytest.raises(Exception, match="lanes must be one of"):
         _run_verify_directly(broken_mod)
@@ -536,7 +544,7 @@ def test_verify_bf16_div_rejected():
 
 @pytest.mark.pto
 def test_verify_uint16_div_rejected():
-    with pytest.raises(Exception, match=r"vdiv on uint16.*operation matrix"):
+    with pytest.raises(Exception, match=r"vdiv on .*uint16.*operation matrix"):
         _lower(_binary_kernel(128, 128, "uint16", "div"), target="pto")
 
 

@@ -1,12 +1,13 @@
 """Cube views preserve distinct layouts on one versioned storage allocation."""
 
 import pytest
+import tvm_ffi
+import tvm_tirx as tvm
 import tilelang
 import tilelang.ascend.language as T
 import tilelang.testing
-from tilelang import tvm
 from tilelang.layout import make_ascend_major_k_layout, make_ascend_major_mn_layout
-from tvm import tirx
+from tvm_tirx import ir
 from testing.ascend._ir import nodes
 
 
@@ -81,7 +82,7 @@ def _retimed_layout_views(qk_steps=4, pv_steps=4, alias_kind="view", transpose_p
 def test_storage_views_keep_layouts_and_share_one_version_clock(alias_kind, transpose_pv, annotation):
     snapshots = {}
 
-    @tvm.instrument.pass_instrument
+    @tvm.transform.pass_instrument
     class Capture:
         def run_after_pass(self, mod, info):
             if info.name in (
@@ -92,46 +93,61 @@ def test_storage_views_keep_layouts_and_share_one_version_clock(alias_kind, tran
             ):
                 snapshots[info.name] = mod
 
-    with tvm.target.Target("ascend"), tvm.transform.PassContext(config={"tl.disable_shared_memory_reuse": True}, instruments=[Capture()]):
+    with tvm.transform.PassContext(config={"tl.disable_shared_memory_reuse": True}, instruments=[Capture()]):
         tilelang.lower(_retimed_layout_views(3, 2, alias_kind, transpose_pv, annotation), target="ascend", enable_device_compile=False)
 
     def l0b_layouts(mod):
         return {
             buffer: layout
-            for block in nodes(mod, tirx.SBlock)
-            for buffer, layout in block.annotations.get("layout_map", {}).items()
-            if buffer.scope() == "shared.l0b"
+            for reg in nodes(mod, ir.RegionStmt)
+            for buffer, layout in reg.attrs.get("layout_map", {}).items()
+            if buffer.ty.scope.name == "shared.l0b"
         }
 
     layouts = l0b_layouts(snapshots["tl.NormalizeAscendFractalStorage"])
     assert len(layouts) == 2
     first, second = layouts
-    assert first.data.same_as(second.data)
+    owners = {
+        b.var: b.value.args[0].args[0]
+        for b in nodes(snapshots["tl.NormalizeAscendFractalStorage"], ir.Bind)
+        if isinstance(b.value, ir.Call)
+        and isinstance(b.value.op, ir.Op)
+        and b.value.op.name == "tirx.decl_tensor"
+        and len(b.value.args) > 0
+        and isinstance(b.value.args[0], ir.Call)
+        and isinstance(b.value.args[0].op, ir.Op)
+        and b.value.args[0].op.name == "tirx.tensor_data_ptr"
+    }
+    owner = owners.get(first, first)
+    assert owner.same_as(owners.get(second, second))
     assert not layouts[first].is_equal(layouts[second])
     expected_shapes = {(64, 128), (128, 64)} if transpose_pv else {(64, 128)}
     assert {tuple(int(x) for x in buffer.shape) for buffer in layouts} == expected_shapes
 
     clocks = [
         counter
-        for loop in nodes(snapshots["tl.PrepareMultiBuffer"], tirx.For)
+        for loop in nodes(snapshots["tl.PrepareMultiBuffer"], ir.For)
         for storage, counter in loop.annotations.get("tl.multi_buffer_counter_map", {}).items()
-        if storage.same_as(first.data)
+        if storage.same_as(owner)
     ]
     assert len(clocks) == 2 and clocks[0].same_as(clocks[1])
     expanded = {buffer: layout for buffer, layout in l0b_layouts(snapshots["tl.MaterializeMultiBuffer"]).items() if len(buffer.shape) == 3}
     assert len(expanded) == 2
     for buffer, layout in expanded.items():
-        assert int(buffer.shape[0]) == 4 and int(buffer.strides[0]) == 8192
+        assert int(buffer.shape[0]) == 4 and int(buffer.ty.layout.shard[0].stride) == 8192
         expected = make_ascend_major_k_layout(buffer) if transpose_pv or buffer.name == "bq" else make_ascend_major_mn_layout(buffer)
         assert layout.is_equal(expected)
     allocations = [
-        node.buffer
+        b.var
         for func in snapshots["tl.MergeUBAllocations"].functions.values()
-        for node in nodes(func, tirx.AllocBuffer)
-        if node.buffer.scope().startswith("shared.l0b")
+        for b in nodes(func, ir.Bind)
+        if isinstance(b.value, ir.Call)
+        and isinstance(b.value.op, ir.Op)
+        and b.value.op.name == "tirx.alloc_tensor"
+        and b.var.ty.scope.name.startswith("shared.l0b")
     ]
     assert len(allocations) == 1
-    assert int(allocations[0].shape[0]) * tvm.DataType(allocations[0].dtype).bits // 8 == 65536
+    assert int(allocations[0].shape[0]) * tvm_ffi.dtype(allocations[0].dtype).bits // 8 == 65536
 
 
 @pytest.mark.parametrize(
@@ -144,8 +160,7 @@ def test_view_values_across_owner_lengths_and_launches(alias_kind, transpose_pv,
 
     torch.npu.set_device(0)
     torch.npu.set_op_timeout_ms(30000)
-    with tvm.target.Target("ascend"):
-        kernel = tilelang.compile(_retimed_layout_views(3, 2, alias_kind, transpose_pv, annotation), target="ascend", out_idx=[2, 3])
+    kernel = tilelang.compile(_retimed_layout_views(3, 2, alias_kind, transpose_pv, annotation), target="ascend", out_idx=[2, 3])
     for seed in (7, 11, 19):
         torch.manual_seed(seed)
         q = torch.randint(-2, 3, (64, 128), dtype=torch.int32).to(dtype=torch.bfloat16, device="npu")

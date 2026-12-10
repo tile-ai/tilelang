@@ -2,7 +2,7 @@ import pytest
 
 import tilelang
 import tilelang.testing
-from tvm import tirx
+from tvm_tirx import tirx
 from tilelang.layout import (
     make_ascend_l0c_layout,
     make_ascend_major_k_layout,
@@ -25,15 +25,15 @@ from tilelang.layout import (
     ],
 )
 def test_canonical_layout_tags(factory, shape, dtype, expected):
-    buf = tirx.decl_buffer(shape, dtype, name="A", scope="shared")
+    buf = tirx.Var("A", tirx.TensorType(shape, dtype, "shared"))
     info = try_extract_fractal_layout(factory(buf), buf)
 
     assert (info.kind, info.c0_axis, info.row16_axis) == expected
 
 
 def test_expand_preserves_sf_tag():
-    base_buf = tirx.decl_buffer((16, 1), "uint16", name="SF2", scope="shared")
-    expanded_buf = tirx.decl_buffer((2, 16, 1), "uint16", name="SF3", scope="shared")
+    base_buf = tirx.Var("SF2", tirx.TensorType((16, 1), "uint16", "shared"))
+    expanded_buf = tirx.Var("SF3", tirx.TensorType((2, 16, 1), "uint16", "shared"))
 
     layout = make_ascend_sf_layout(base_buf).expand([2])
     info = try_extract_fractal_layout(layout, expanded_buf)

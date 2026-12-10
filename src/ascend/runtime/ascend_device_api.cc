@@ -15,10 +15,15 @@
  * StreamSync are no-ops. Allocation / copy are not used on this path and throw
  * if reached, to surface accidental misuse rather than silently corrupt state.
  */
+#include <tvm/ffi/any.h>
+#include <tvm/ffi/container/tensor.h>
 #include <tvm/ffi/error.h>
 #include <tvm/ffi/function.h>
+#include <tvm/ffi/optional.h>
 #include <tvm/ffi/reflection/registry.h>
+#include <tvm/ffi/string.h>
 #include <tvm/runtime/device_api.h>
+#include <tvm/runtime/memory_scope.h>
 
 namespace tvm {
 namespace runtime {
@@ -27,23 +32,17 @@ class AscendDeviceAPI final : public DeviceAPI {
 public:
   void SetDevice(Device dev) final {}
 
-  void GetAttr(Device dev, DeviceAttrKind kind, ffi::Any *rv) final {
-    if (kind == kExist) {
-      *rv = 1;
+  ffi::Any GetAttr(DLDevice dev, const ffi::String &name) final {
+    if (name == "exist") {
+      return dev.device_id >= 0;
     }
+    return ffi::Any();
   }
 
-  void *AllocDataSpace(Device dev, size_t nbytes, size_t alignment,
-                       DLDataType type_hint) final {
+  ffi::Tensor Empty(ffi::ShapeView shape, DLDataType dtype, DLDevice device,
+                    ffi::Optional<MemoryScope> mem_scope = std::nullopt) final {
     TVM_FFI_THROW(RuntimeError)
         << "AscendDeviceAPI does not allocate device memory; NPU buffers are "
-           "managed by PyTorch (torch_npu).";
-    TVM_FFI_UNREACHABLE();
-  }
-
-  void FreeDataSpace(Device dev, void *ptr) final {
-    TVM_FFI_THROW(RuntimeError)
-        << "AscendDeviceAPI does not free device memory; NPU buffers are "
            "managed by PyTorch (torch_npu).";
     TVM_FFI_UNREACHABLE();
   }

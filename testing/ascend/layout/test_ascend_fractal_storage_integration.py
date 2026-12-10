@@ -1,12 +1,14 @@
 """Fractal storage integrates with version expansion and numerical copy tails."""
 
 import pytest
+import tvm_ffi
+import tvm_tirx as tvm
+from tvm_tirx import ir, tirx
+
 import tilelang
 import tilelang.ascend.language as T
 import tilelang.testing
-from tilelang import tvm
 from tilelang.layout import make_ascend_l0c_layout
-from tvm import tirx
 from testing.ascend._ir import allocated_buffer, calls, nodes, statements
 
 
@@ -44,13 +46,13 @@ def _nz_fixpipe_kernel(split, dtype="float32", n=64, alias=False):
 def test_nz_fixpipe_layout_survives_full_lowering(alias):
     snapshots = {}
 
-    @tvm.ir.instrument.pass_instrument
+    @tvm.transform.pass_instrument
     class Capture:
         def run_after_pass(self, mod, info):
             if info.name == "tl.AscendLowerTileOp":
                 snapshots[info.name] = mod
 
-    with tvm.target.Target("ascend"), tvm.transform.PassContext(instruments=[Capture()]):
+    with tvm.transform.PassContext(instruments=[Capture()]):
         tilelang.lower(_nz_fixpipe_kernel("m", alias=alias), target="ascend")
     (copy,) = calls(snapshots["tl.AscendLowerTileOp"], "tl.ascend_copy_matrix_cc_to_ub")
     assert int(copy.args[5]) == 48 * 16
@@ -59,7 +61,7 @@ def test_nz_fixpipe_layout_survives_full_lowering(alias):
 
 
 def test_nz_fixpipe_does_not_apply_nd_tail_padding():
-    with tvm.target.Target("ascend"), pytest.raises(ValueError, match="aligned to 16 elements"):
+    with pytest.raises(ValueError, match="aligned to 16 elements"):
         tilelang.lower(_nz_fixpipe_kernel("single", n=9), target="ascend")
 
 
@@ -75,8 +77,7 @@ def test_nz_fixpipe_logical_reads_npu(split, dtype, alias):
     generator = torch.Generator().manual_seed(42)
     a = torch.randint(-4, 5, (32, 16), generator=generator).to(torch.bfloat16)
     b = torch.randint(-4, 5, (64, 16), generator=generator).to(torch.bfloat16)
-    with tvm.target.Target("ascend"):
-        kernel = tilelang.compile(_nz_fixpipe_kernel(split, dtype, alias=alias), out_idx=-1, target="ascend")
+    kernel = tilelang.compile(_nz_fixpipe_kernel(split, dtype, alias=alias), out_idx=-1, target="ascend")
     expected = (a.float() @ b.float().T).to(getattr(torch, dtype))
     for _ in range(2):
         actual = kernel(a.npu(), b.npu())
@@ -98,7 +99,7 @@ def test_padded_alias_storage_sets_the_physical_version_pitch():
 
     snapshots = {}
 
-    @tvm.ir.instrument.pass_instrument
+    @tvm.transform.pass_instrument
     class Capture:
         def run_after_pass(self, mod, info):
             if info.name in {"tl.MaterializeMultiBuffer", "tl.FlattenBuffer"}:
@@ -106,13 +107,20 @@ def test_padded_alias_storage_sets_the_physical_version_pitch():
 
     with tvm.transform.PassContext(instruments=[Capture()]):
         tilelang.lower(main, target="ascend")
-    assert int(allocated_buffer(snapshots["tl.MaterializeMultiBuffer"], "storage").strides[0]) == 256
+    assert int(allocated_buffer(snapshots["tl.MaterializeMultiBuffer"], "storage").ty.layout.shard[0].stride) == 256
     flat = snapshots["tl.FlattenBuffer"]
-    (allocation,) = [node.buffer for node in nodes(flat, tirx.AllocBuffer) if node.buffer.scope() == "shared.l1"]
+    (allocation,) = [
+        b.var
+        for b in nodes(flat, ir.Bind)
+        if isinstance(b.value, ir.Call)
+        and isinstance(b.value.op, ir.Op)
+        and b.value.op.name == "tirx.alloc_tensor"
+        and str(b.var.scope()) == "shared.l1"
+    ]
     assert int(allocation.shape[0]) == 512
-    pointers = [call for call in calls(flat, "tirx.tvm_access_ptr") if call.args[1].type_annotation.storage_scope == "shared.l1"]
+    pointers = [call for call in calls(flat, "tl.tvm_access_ptr") if str(call.args[1].ty.scope) == "shared.l1"]
     assert len(pointers) == 2
-    tvm.ir.assert_structural_equal(pointers[0].args[2], pointers[1].args[2])
+    ir.assert_structural_equal(pointers[0].args[2], pointers[1].args[2])
 
 
 def test_dynamic_fixpipe_padding_survives_full_lowering():
@@ -133,7 +141,7 @@ def test_dynamic_fixpipe_padding_survives_full_lowering():
 
     snapshots = {}
 
-    @tvm.ir.instrument.pass_instrument
+    @tvm.transform.pass_instrument
     class Capture:
         def run_after_pass(self, mod, info):
             if info.name == "tl.AscendLowerTileOp":
@@ -143,16 +151,17 @@ def test_dynamic_fixpipe_padding_survives_full_lowering():
         tilelang.lower(main, target="ascend")
     lowered = snapshots["tl.AscendLowerTileOp"]
     (copy,) = calls(lowered, "tl.ascend_copy_matrix_cc_to_ub")
-    (parents,) = [ancestors for stmt, ancestors in statements(lowered) if isinstance(stmt, tirx.Evaluate) and stmt.value.same_as(copy)]
-    guard = next(parent.condition for parent in reversed(parents) if isinstance(parent, tirx.IfThenElse))
+    (parents,) = [ancestors for stmt, ancestors in statements(lowered) if isinstance(stmt, ir.Evaluate) and stmt.value.same_as(copy)]
+    guard = next(parent.condition for parent in reversed(parents) if isinstance(parent, ir.If))
     n = lowered["main"].params[-1]
-    analyzer = tvm.arith.Analyzer()
+    analyzer = tvm.sym.Analyzer()
     for value in range(5):
-        substitute = {n: tirx.IntImm("int32", value)}
-        assert int(analyzer.simplify(tirx.stmt_functor.substitute(copy.args[3], substitute))) == (8 if value else 0)
-        assert bool(analyzer.simplify(tirx.stmt_functor.substitute(guard, substitute))) == (value > 0)
+        substitute = {n: ir.IntImm("int32", value)}
+        assert int(analyzer.simplify(tvm_ffi.structural_map(copy.args[3], (ir.Var, lambda v: substitute.get(v, v))))) == (8 if value else 0)
+        assert bool(analyzer.simplify(tvm_ffi.structural_map(guard, (ir.Var, lambda v: substitute.get(v, v))))) == (value > 0)
 
 
+@tilelang.testing.requires_ascend
 @pytest.mark.parametrize("use_alias", [False, True])
 def test_full_logical_tile_padding_npu(use_alias):
     import torch
@@ -190,6 +199,7 @@ def test_full_logical_tile_padding_npu(use_alias):
     torch.testing.assert_close(actual, a[:, 112:128].float() @ b[:, :16].float().T, atol=1e-3, rtol=1e-3)
 
 
+@tilelang.testing.requires_ascend
 def test_short_k_slice_does_not_consume_neighboring_gm_values_npu():
     import torch
 

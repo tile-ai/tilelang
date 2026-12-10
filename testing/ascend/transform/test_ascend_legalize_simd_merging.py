@@ -1,11 +1,13 @@
 import pytest
+import tvm_ffi
+import tvm_tirx as tvm
+from tvm_tirx import ir
 
 import tilelang
 import tilelang.ascend.language as T
 import tilelang.testing
-from tilelang import tvm
 from tilelang.ascend import transform
-from tvm import tirx
+from testing.ascend._ir import calls
 
 
 @T.prim_func
@@ -71,27 +73,33 @@ def test_legalize_simd_merging_marks_destination_read_write():
     merging_calls = []
 
     def collect(node):
-        if isinstance(node, tirx.Call) and getattr(node.op, "name", None) == "tl.simd.vadds" and str(node.args[-1]) == '"MODE_MERGING"':
+        if (
+            isinstance(node, ir.Call)
+            and isinstance(node.op, ir.Op)
+            and node.op.name == "tl.simd.vadds"
+            and isinstance(node.args[-1], ir.StringImm)
+            and node.args[-1].value == "MODE_MERGING"
+        ):
             merging_calls.append(node)
 
-    tirx.stmt_functor.post_order_visit(after.body, collect)
+    tvm_ffi.structural_walk(after.body, (ir.Call, collect), order="post")
 
     assert len(merging_calls) == 1
     call = merging_calls[0]
-    assert call.dtype == tvm.DataType("")
+    assert call.ty == ir.TupleType([])
     assert len(call.args) == 5
     destination = call.args[0]
-    assert isinstance(destination, tirx.Call)
+    assert isinstance(destination, ir.Call)
     assert destination.op.name == "tl.access_ptr"
     assert destination.args[1].value == 1
     assert destination.args[2].value == 3
     destination_load = destination.args[0]
-    assert isinstance(destination_load, tirx.BufferLoad)
-    assert destination_load.buffer.name == "dst"
+    assert isinstance(destination_load, ir.TensorLoad)
+    assert destination_load.source.name == "dst"
 
 
 def _inplace_vadds(dtype, mode):
-    bits = tvm.DataType(dtype).bits
+    bits = ir.PrimType(dtype).dtype.bits
     lanes = 2048 // bits
 
     @T.prim_func
@@ -117,19 +125,18 @@ def test_simd_vadds_inplace_destination(dtype, mode):
     before = _as_module(_inplace_vadds(dtype, mode))
     after = transform.LegalizeSimdMerging()(before)
     if mode == "MODE_ZEROING":
-        tvm.ir.assert_structural_equal(after, before)
+        ir.assert_structural_equal(after, before)
         return
-    from testing.ascend._ir import calls
 
     (call,) = calls(after, "tl.simd.vadds")
     destination, source = call.args[:2]
     assert destination.op.name == "tl.access_ptr"
     assert int(destination.args[2]) == 3
-    tvm.ir.assert_structural_equal(destination.args[0], source)
+    ir.assert_structural_equal(destination.args[0], source)
 
 
 def test_simd_merging_requires_mutable_destination():
-    with pytest.raises(tvm.error.InternalError, match="read-modify-write"):
+    with pytest.raises(RuntimeError, match="read-modify-write"):
         transform.LegalizeSimdMerging()(_as_module(merging_without_mutable_destination))
 
 

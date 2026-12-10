@@ -12,6 +12,8 @@
 #ifndef TVM_TL_ASCEND_LAYOUT_PTO_INDEX_ANALYSIS_H_
 #define TVM_TL_ASCEND_LAYOUT_PTO_INDEX_ANALYSIS_H_
 
+#include <tvm/ffi/container/map.h>
+#include <tvm/ffi/optional.h>
 #include <tvm/tirx/expr.h>
 #include <tvm/tirx/stmt.h>
 
@@ -25,8 +27,8 @@ namespace pto {
 
 using ffi::Map;
 using ffi::Optional;
-using tirx::Var;
-using tirx::VarNode;
+using tvm::Var;
+using tvm::VarObj;
 
 /*! Error type thrown by the shared analysis on unsupported input; both
  * passes translate it into their own diagnostics. */
@@ -36,7 +38,7 @@ public:
 };
 
 /*! Substitute `from` -> `to` inside an expression tree. */
-PrimExpr SubstituteVar(const PrimExpr &expr, const VarNode *from, PrimExpr to);
+PrimExpr SubstituteVar(const PrimExpr &expr, const VarObj *from, PrimExpr to);
 
 /*! Resolve Bind aliases inside an index expression recursively with a
  * visited set (cycle-safe) and a depth guard that *rejects* instead of

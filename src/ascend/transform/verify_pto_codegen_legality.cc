@@ -33,12 +33,25 @@
  * without a PTO target pass through unchanged.
  */
 
-#include <tvm/arith/analyzer.h>
-#include <tvm/ir/scope_stack.h>
-#include <tvm/tirx/builtin.h>
-#include <tvm/tirx/op.h>
+#include <tvm/ir/expr.h>
+#include <tvm/ir/op.h>
+#include <tvm/ir/prim/expr.h>
+#include <tvm/ir/prim/op.h>
+#include <tvm/ir/stmt.h>
+#include <tvm/ir/type.h>
+#include <tvm/runtime/memory_scope.h>
+#include <tvm/sym/analyzer.h>
+#include <tvm/tirx/analysis.h>
+#include <tvm/tirx/expr.h>
+#include <tvm/tirx/function.h>
+#include <tvm/tirx/op/annotation.h>
+#include <tvm/tirx/op/attr.h>
+#include <tvm/tirx/op/memory.h>
+#include <tvm/tirx/op/region.h>
+#include <tvm/tirx/stmt.h>
 #include <tvm/tirx/stmt_functor.h>
 #include <tvm/tirx/transform.h>
+#include <tvm/tirx/type.h>
 
 #include <algorithm>
 #include <cstdint>
@@ -50,11 +63,13 @@
 #include <unordered_set>
 #include <utility>
 
-#include "arith/ir_visitor_with_analyzer.h"
-#include "tirx/transform/ir_utils.h"
-
 #include "../target_utils.h"
 #include "ascend/op/builtin.h"
+#include "op/builtin.h"
+#include "op/operator.h"
+#include "support/analyzer_context.h"
+#include "support/tirx_compat.h"
+#include "transform/common/stmt_attr_utils.h"
 
 namespace tvm {
 namespace tl {
@@ -84,9 +99,9 @@ struct ByteAddress {
     kUnknown,
   };
   Kind kind = Kind::kUnknown;
-  const VarNode *root = nullptr;
-  PrimExpr base_bytes;
-  PrimExpr offset_bytes;
+  const VarObj *root = nullptr;
+  PrimExpr base_bytes{ffi::UnsafeInit{}};
+  PrimExpr offset_bytes{ffi::UnsafeInit{}};
   std::string error;
 };
 
@@ -96,15 +111,15 @@ struct StoreMatch {
   const char *mode_name = "";
   int required_alignment = kOrdinaryMaskedStoreAlignment;
   int elem_bytes = 0;
-  DataType value_dtype;
+  PrimType value_dtype = PrimType::Void();
   // Element type of the pointer that reaches the store after descriptor,
   // address_of, typed Var/make_tensor and pure alias resolution.  It is the
   // unit of the instruction offset; it is never defaulted to float32.
-  std::optional<DataType> pointer_dtype;
+  std::optional<PrimType> pointer_dtype;
   bool has_descriptor = false;
-  DataType descriptor_dtype = DataType::Float(32);
-  PrimExpr descriptor_offset;
-  PrimExpr instruction_offset;
+  PrimType descriptor_dtype = PrimType::Float(32);
+  PrimExpr descriptor_offset{ffi::UnsafeInit{}};
+  PrimExpr instruction_offset{ffi::UnsafeInit{}};
 };
 
 struct SeedInfo {
@@ -115,27 +130,46 @@ struct SeedInfo {
 
 struct Proof {
   Outcome outcome = Outcome::kUnknown;
-  PrimExpr byte_offset;
-  PrimExpr remainder;
+  PrimExpr byte_offset{ffi::UnsafeInit{}};
+  PrimExpr remainder{ffi::UnsafeInit{}};
   std::string error;
 };
+
+PrimExpr ExtractRealCondition(const PrimExpr &cond) {
+  if (const auto *call = cond.as<CallObj>()) {
+    if (call->op.same_as(prim::likely_op()) && call->args.size() == 1U) {
+      return call->args[0].as_or_throw<PrimExpr>();
+    }
+  }
+  return cond;
+}
 
 } // namespace
 
 /*! Checker for ordinary explicit-mask VMI stores.  Traversal is scoped:
- * loop/branch/attribute bodies push and pop the pointer/pure-definition
- * maps, and the Analyzer provides the existing range/condition facts. */
-class PTOMaskedStoreAlignmentChecker final
-    : public arith::IRVisitorWithAnalyzer {
+ * loop/branch/region bodies push and pop the pointer/pure-definition
+ * maps, and the AnalyzerContext provides the existing range/condition facts. */
+class PTOMaskedStoreAlignmentChecker final : public StmtExprVisitor {
 public:
   explicit PTOMaskedStoreAlignmentChecker(std::string function_name)
       : function_name_(std::move(function_name)) {}
 
-  using Base = arith::IRVisitorWithAnalyzer;
-  using Base::VisitExpr_;
-  using Base::VisitStmt_;
+  using Base = StmtExprVisitor;
+  using Base::Visit_;
 
-  void Run(const PrimFunc &func) { VisitStmt(func->body); }
+  static void Run(const tirx::Function &func, std::string function_name) {
+    auto checker =
+        ffi::make_object<PTOMaskedStoreAlignmentChecker>(std::move(function_name));
+    for (const Var &p : func->params) {
+      if (const auto *tt = p->ty.as<TensorTypeObj>()) {
+        for (const PrimExpr &dim : tt->shape) {
+          checker->analyzer_.EnterConstraint(dim >= MakeZero(dim.ty()),
+                                             /*assume_always=*/true);
+        }
+      }
+    }
+    checker->Visit(func->body);
+  }
 
   // UB arena roots: PTO codegen materializes the merged dyn-shared
   // allocation at UB byte address 0, and MergeUBAllocations aligns the arena
@@ -143,128 +177,143 @@ public:
   // handle is never assumed aligned.  Roots are recorded in lexical order
   // during the single statement walk, so expression DAGs are never re-walked
   // by a whole-body pre-scan.
-  void VisitStmt_(const AllocBufferNode *op) final {
-    const Var &data = op->buffer->data;
-    const std::string scope = GetPtrStorageScope(data);
-    if (scope == "shared.dyn" || scope == "shared") {
-      ub_roots_.insert(data.get());
+  ffi::Optional<ffi::VisitInterrupt> Visit_(const ForObj *op) final {
+    auto scope = analyzer_.WithScope();
+    PrimExpr extent = Range::GetExtentFromBeginEnd(op->begin, op->end);
+    analyzer_.Bind(op->var, Range::FromMinExtent(op->begin, extent),
+                   /*allow_override=*/true);
+    analyzer_.EnterConstraint(extent > MakeZero(extent.ty()));
+    if (const auto *step = op->step.as<IntImmObj>()) {
+      int64_t step_val = IntImmVal(step);
+      if (step_val > 1) {
+        // Record the real iteration congruence so a positive constant step
+        // such as i = 0, 8, 16, ... can be proven.
+        analyzer_.EnterConstraint(
+            tvm::floormod(op->var - op->begin,
+                          MakeConst(op->var.ty(), step_val)) ==
+            MakeZero(op->var.ty()));
+      }
     }
-    StmtExprVisitor::VisitStmt_(op);
+    AliasScope saved = SaveAliases();
+    auto res = Base::Visit_(op);
+    RestoreAliases(std::move(saved));
+    return res;
   }
 
-  void VisitStmt_(const ForNode *op) final {
-    constraint_scope_.WithNewScope([&]() {
-      analyzer_.Bind(op->loop_var, Range::FromMinExtent(op->min, op->extent));
-      constraint_scope_.Current().Emplace(&analyzer_, op->extent > 0);
-      if (op->step.defined()) {
-        const auto *step = op->step.as<IntImmNode>();
-        if (step != nullptr && step->value > 1) {
-          // The base visitor binds [min, min+extent) but drops the loop
-          // lattice.  Record the real iteration congruence so a positive
-          // constant step such as i = 0, 8, 16, ... can be proven.
-          constraint_scope_.Current().Emplace(
-              &analyzer_,
-              floormod(op->loop_var - op->min, op->step.value()) == 0);
+  ffi::Optional<ffi::VisitInterrupt> Visit_(const RegionStmtObj *op) final {
+    auto scope = analyzer_.WithScope();
+    if (op->op.same_as(tirx::launch_thread_op()) && op->args.size() >= 2U &&
+        !op->body_params.empty()) {
+      PrimExpr extent = op->args[1].as_or_throw<PrimExpr>();
+      analyzer_.Bind(op->body_params[0],
+                     Range::FromMinExtent(MakeZero(extent.ty()), extent),
+                     /*allow_override=*/true);
+    }
+    AliasScope saved = SaveAliases();
+    auto res = Base::Visit_(op);
+    RestoreAliases(std::move(saved));
+    return res;
+  }
+
+  ffi::Optional<ffi::VisitInterrupt> Visit_(const IfObj *op) final {
+    Visit(op->condition);
+    PrimExpr real_condition = ExtractRealCondition(op->condition);
+    {
+      auto then_scope = analyzer_.WithConstraint(real_condition);
+      AliasScope saved = SaveAliases();
+      Visit(op->then_case);
+      RestoreAliases(std::move(saved));
+    }
+    if (op->else_case.has_value()) {
+      auto else_scope = analyzer_.WithConstraint(
+          analyzer_.RewriteSimplify(prim::Not(real_condition)));
+      AliasScope saved = SaveAliases();
+      Visit(op->else_case.value());
+      RestoreAliases(std::move(saved));
+    }
+    return std::nullopt;
+  }
+
+  ffi::Optional<ffi::VisitInterrupt> Visit_(const EvaluateObj *op) final {
+    if (const auto *call = op->value.as<CallObj>()) {
+      if (call->op.same_as(tirx::assume_always_op()) &&
+          call->args.size() == 1U) {
+        if (auto cond = call->args[0].as<PrimExpr>()) {
+          analyzer_.EnterConstraint(cond.value(), /*assume_always=*/true);
         }
       }
-      AliasScope saved = SaveAliases();
-      StmtExprVisitor::VisitStmt_(op);
-      RestoreAliases(std::move(saved));
-    });
+    }
+    return Base::Visit_(op);
   }
 
-  void VisitStmt_(const SBlockNode *op) final {
-    constraint_scope_.WithNewScope([&]() {
-      for (const auto &iter_var : op->iter_vars) {
-        analyzer_.Bind(iter_var->var, iter_var->dom);
+  ffi::Optional<ffi::VisitInterrupt> Visit_(const BindObj *op) final {
+    if (const auto *call = op->value.as<CallObj>()) {
+      if (call->op.same_as(tirx::alloc_tensor_op())) {
+        if (auto tv = op->var.as<TensorVar>()) {
+          const ffi::String scope = tv.value().scope().name();
+          if (scope == "shared.dyn" || scope == "shared") {
+            ub_roots_.insert(tv.value().get());
+          }
+        }
+        for (const Expr &arg : call->args) {
+          Visit(arg);
+        }
+        return std::nullopt;
+      } else if (call->op.same_as(tirx::decl_tensor_op()) &&
+                 !call->args.empty()) {
+        pointer_defs_.insert_or_assign(op->var.get(), call->args[0]);
+        Visit(call->args[0]);
+        return std::nullopt;
       }
-      AliasScope saved = SaveAliases();
-      StmtExprVisitor::VisitStmt_(op);
-      RestoreAliases(std::move(saved));
-    });
-  }
-
-  void VisitStmt_(const IfThenElseNode *op) final {
-    constraint_scope_.WithNewScope([&]() {
-      this->VisitExpr(op->condition);
-      PrimExpr real_condition = ExtractRealCondition(op->condition);
-      constraint_scope_.WithNewScope([&]() {
-        constraint_scope_.Current().Emplace(&analyzer_, real_condition);
-        AliasScope saved = SaveAliases();
-        this->VisitStmt(op->then_case);
-        RestoreAliases(std::move(saved));
-      });
-      if (op->else_case) {
-        constraint_scope_.WithNewScope([&]() {
-          constraint_scope_.Current().Emplace(
-              &analyzer_, analyzer_.rewrite_simplify(Not(real_condition)));
-          AliasScope saved = SaveAliases();
-          this->VisitStmt(op->else_case.value());
-          RestoreAliases(std::move(saved));
-        });
-      }
-    });
-  }
-
-  void VisitStmt_(const AttrStmtNode *op) final {
-    constraint_scope_.WithNewScope([&]() {
-      if (op->attr_key == tirx::attr::thread_extent ||
-          op->attr_key == s_tir::attr::virtual_thread) {
-        IterVar iv = Downcast<IterVar>(op->node);
-        TVM_FFI_ICHECK_NE(iv->thread_tag.length(), 0U);
-        analyzer_.Bind(iv->var, Range::FromMinExtent(
-                                    IntImm(op->value->dtype, 0), op->value));
-      } else if (op->attr_key == tirx::attr::tilelang_assume) {
-        auto condition = Downcast<PrimExpr>(op->node);
-        constraint_scope_.Current().Emplace(&analyzer_, condition,
-                                            /*is_assume=*/true);
-      }
-      AliasScope saved = SaveAliases();
-      StmtExprVisitor::VisitStmt_(op);
-      RestoreAliases(std::move(saved));
-    });
-  }
-
-  void VisitStmt_(const BindNode *op) final {
-    std::unordered_set<const VarNode *> visiting{op->var.get()};
+    }
+    std::unordered_set<const VarObj *> visiting{op->var.get()};
     ExprMemo memo;
     ScalarFacts facts = AnalyzeScalar(op->value, &visiting, &memo);
     if (facts.needs_generic_visit) {
-      this->VisitExpr(op->value);
+      Visit(op->value);
     }
     RegisterDefinition(op->var.get(), op->value, facts);
+    return std::nullopt;
   }
 
-  void VisitExpr_(const LetNode *op) final {
-    std::unordered_set<const VarNode *> visiting{op->var.get()};
+  ffi::Optional<ffi::VisitInterrupt> Visit_(const prim::LetObj *op) final {
+    std::unordered_set<const VarObj *> visiting{op->var.get()};
     ExprMemo value_memo;
     ScalarFacts value_facts = AnalyzeScalar(op->value, &visiting, &value_memo);
     if (value_facts.needs_generic_visit) {
-      this->VisitExpr(op->value);
+      Visit(op->value);
     }
+    auto scope = analyzer_.WithScope();
     AliasScope saved = SaveAliases();
     RegisterDefinition(op->var.get(), op->value, value_facts);
-    std::unordered_set<const VarNode *> body_visiting{op->var.get()};
+    std::unordered_set<const VarObj *> body_visiting{op->var.get()};
     ExprMemo body_memo;
     ScalarFacts body_facts =
         AnalyzeScalar(op->body, &body_visiting, &body_memo);
     if (body_facts.needs_generic_visit) {
-      this->VisitExpr(op->body);
+      Visit(op->body);
     }
     RestoreAliases(std::move(saved));
+    return std::nullopt;
   }
 
-  void VisitExpr_(const CallNode *op) final {
+  ffi::Optional<ffi::VisitInterrupt> Visit_(const CallObj *op) final {
     if (op->op.same_as(tl::vmi_vstore())) {
       CheckStore(op);
     }
-    Base::VisitExpr_(op);
+    auto res = Base::Visit_(op);
+    if (op->attrs.has_value()) {
+      tl::VisitCallAttrsWith(
+          op->attrs, [this](const Expr &e) { this->Visit(e); },
+          [](const Var &) {});
+    }
+    return res;
   }
 
 private:
   struct AliasScope {
-    std::unordered_map<const VarNode *, PrimExpr> pointer_defs;
-    std::unordered_map<const VarNode *, PrimExpr> value_defs;
+    std::unordered_map<const VarObj *, Expr> pointer_defs;
+    std::unordered_map<const VarObj *, PrimExpr> value_defs;
   };
 
   AliasScope SaveAliases() const {
@@ -280,79 +329,97 @@ private:
     bool origin_safe = false;
     bool needs_generic_visit = false;
     bool has_shared_node = false;
+    bool has_tl_cast = false;
   };
   using ExprMemo = std::unordered_map<const ffi::Object *, ScalarFacts>;
   using CanonMemo = std::unordered_map<const ffi::Object *, PrimExpr>;
 
-  // Bottom-up, memoized facts for one expression / right-hand side.
-  //
-  // origin_safe: the expression is a scalar (lanes == 1, non-handle) tree of
-  // immediates, free variables, casts and pure scalar arithmetic, and every
-  // referenced bind definition is origin-safe as well (a lane-1 VMI alias, a
-  // memory read, a Call or a cycle is unsafe).  Plain SSA chains of any length
-  // are classified through the per-Var cache one shallow definition at a time.
-  //
-  // needs_generic_visit: the generic statement/expression walk is required
-  // because the expression may contain a checked store (a void Call), a Let
-  // definition, branch constraints, Reduce axes or an unrecognized node.  A
-  // pure elementwise arithmetic expression cannot contain any of these, so
-  // skipping the walk is safe for nested checked-store discovery.
-  //
-  // has_shared_node: a non-leaf expression node is referenced more than once
-  // within this right-hand side (a DAG).  This only selects the canonicalized
-  // Analyzer binding; the definition and its equality are always kept.
-  ScalarFacts AnalyzeScalar(const PrimExpr &value,
-                            std::unordered_set<const VarNode *> *visiting,
+  static bool IsAnalyzerSafeTlCast(const CallObj *call) {
+    if (call == nullptr || !call->op.same_as(tl::tl_cast_op()) ||
+        call->args.size() != 1U) {
+      return false;
+    }
+    auto dst_ty = call->ty.as<PrimType>();
+    auto src_expr = call->args[0].as<PrimExpr>();
+    if (!dst_ty.has_value() || !src_expr.has_value()) {
+      return false;
+    }
+    const PrimType dst = dst_ty.value();
+    const PrimType src = src_expr.value().ty();
+    if (!(IsIntType(dst) || IsUIntType(dst)) ||
+        !(IsIntType(src) || IsUIntType(src)) || !dst.IsScalar() ||
+        !src.IsScalar() || dst.bits() < 8 || src.bits() < 8) {
+      return false;
+    }
+    const bool is_lossless =
+        (IsIntType(dst) && dst.bits() > src.bits()) ||
+        (IsIntType(dst) == IsIntType(src) && dst.bits() >= src.bits());
+    if (!is_lossless) {
+      return false;
+    }
+    if (call->attrs.has_value()) {
+      auto annos = tl::GetCallAnnotations(call);
+      if (annos.Get("round").has_value() ||
+          annos.Get("tl.cast_dtype").has_value()) {
+        return false;
+      }
+      if (auto sat = annos.Get("sat")) {
+        if (!sat.value().as<IntImmObj>()) {
+          return false;
+        }
+      }
+    }
+    return true;
+  }
+
+  ScalarFacts AnalyzeScalar(const Expr &value,
+                            std::unordered_set<const VarObj *> *visiting,
                             ExprMemo *memo, int depth = 0) {
-    // Recursion/stack-safety guard only, not a complexity or acceptance
-    // bound: repeated work is already bounded by the per-RHS memo and the
-    // per-Var classification cache.  An expression nested deeper than this is
-    // treated conservatively (no Analyzer equality and a generic visit), so a
-    // dependent store is diagnosed as unprovable instead of risking the
-    // compiler stack.
     constexpr int kMaxExpressionRecursionGuard = 4096;
     if (depth > kMaxExpressionRecursionGuard) {
-      return ScalarFacts{false, true, false};
+      return ScalarFacts{false, true, false, false};
     }
-    const DataType dtype = value.dtype();
-    if (value.as<IntImmNode>() || value.as<FloatImmNode>() ||
-        value.as<StringImmNode>()) {
-      return ScalarFacts{true, false, false};
+    auto prim_opt = value.as<PrimExpr>();
+    if (!prim_opt.has_value()) {
+      return ScalarFacts{false, true, false, false};
     }
-    if (const auto *var = value.as<VarNode>()) {
+    const PrimExpr &prim_value = prim_opt.value();
+    const PrimType dtype = prim_value.ty();
+    if (value.as<IntImmObj>() || value.as<FloatImmObj>() ||
+        value.as<StringImmObj>()) {
+      return ScalarFacts{true, false, false, false};
+    }
+    if (const auto *var = value.as<VarObj>()) {
       if (visiting->count(var) != 0) {
-        // Self/cyclic reference: not a lawful SSA definition.
-        return ScalarFacts{false, false, false};
+        return ScalarFacts{false, false, false, false};
       }
       auto safe_it = var_origin_safe_.find(var);
       if (safe_it != var_origin_safe_.end()) {
-        return ScalarFacts{safe_it->second, false, false};
+        return ScalarFacts{safe_it->second, false, false, false};
       }
       auto def_it = value_defs_.find(var);
       if (def_it == value_defs_.end()) {
-        // Function/loop/block parameter without a recorded definition.
-        return ScalarFacts{true, false, false};
+        return ScalarFacts{true, false, false, false};
       }
       visiting->insert(var);
-      // Analyze the definition with its own memo: sharing inside a separate
-      // right-hand side must not mark the current expression as shared.
       ExprMemo def_memo;
       ScalarFacts def_facts =
           AnalyzeScalar(def_it->second, visiting, &def_memo, depth + 1);
       visiting->erase(var);
       var_origin_safe_[var] = def_facts.origin_safe;
-      return ScalarFacts{def_facts.origin_safe, false, false};
+      return ScalarFacts{def_facts.origin_safe, false, false, false};
     }
     auto memo_it = memo->find(value.get());
     if (memo_it != memo->end()) {
       return ScalarFacts{memo_it->second.origin_safe,
-                         memo_it->second.needs_generic_visit, true};
+                         memo_it->second.needs_generic_visit, true,
+                         memo_it->second.has_tl_cast};
     }
-    auto child = [&](const PrimExpr &expr) {
+    auto child = [&](const Expr &expr) {
       return AnalyzeScalar(expr, visiting, memo, depth + 1);
     };
-    const bool scalar_root = !dtype.is_handle() && dtype.lanes() == 1;
-    auto binary = [&](const PrimExpr &a, const PrimExpr &b) {
+    const bool scalar_root = !IsHandleType(dtype) && dtype.IsScalar();
+    auto binary = [&](const Expr &a, const Expr &b) {
       ScalarFacts fa = child(a);
       ScalarFacts fb = child(b);
       ScalarFacts out;
@@ -360,10 +427,10 @@ private:
       out.needs_generic_visit =
           fa.needs_generic_visit || fb.needs_generic_visit;
       out.has_shared_node = fa.has_shared_node || fb.has_shared_node;
+      out.has_tl_cast = fa.has_tl_cast || fb.has_tl_cast;
       return out;
     };
-    auto ternary = [&](const PrimExpr &a, const PrimExpr &b,
-                       const PrimExpr &c) {
+    auto ternary = [&](const Expr &a, const Expr &b, const Expr &c) {
       ScalarFacts fa = child(a);
       ScalarFacts fb = child(b);
       ScalarFacts fc = child(c);
@@ -375,56 +442,69 @@ private:
                                 fc.needs_generic_visit;
       out.has_shared_node =
           fa.has_shared_node || fb.has_shared_node || fc.has_shared_node;
+      out.has_tl_cast = fa.has_tl_cast || fb.has_tl_cast || fc.has_tl_cast;
       return out;
     };
     ScalarFacts facts;
-    if (const auto *node = value.as<CastNode>()) {
+    if (const auto *node = value.as<prim::CastObj>()) {
       ScalarFacts c = child(node->value);
       facts.origin_safe = scalar_root && c.origin_safe;
       facts.needs_generic_visit = c.needs_generic_visit;
       facts.has_shared_node = c.has_shared_node;
-    } else if (const auto *node = value.as<AddNode>()) {
+      facts.has_tl_cast = c.has_tl_cast;
+    } else if (const auto *call = value.as<CallObj>()) {
+      if (call->op.same_as(tl::tl_cast_op()) && call->args.size() == 1U) {
+        ScalarFacts c = child(call->args[0]);
+        facts.origin_safe = scalar_root && c.origin_safe;
+        facts.needs_generic_visit = c.needs_generic_visit;
+        facts.has_shared_node = c.has_shared_node;
+        facts.has_tl_cast = c.has_tl_cast || IsAnalyzerSafeTlCast(call);
+      } else {
+        facts = ScalarFacts{false, true, false, false};
+      }
+    } else if (const auto *node = value.as<prim::AddObj>()) {
       facts = binary(node->a, node->b);
-    } else if (const auto *node = value.as<SubNode>()) {
+    } else if (const auto *node = value.as<prim::SubObj>()) {
       facts = binary(node->a, node->b);
-    } else if (const auto *node = value.as<MulNode>()) {
+    } else if (const auto *node = value.as<prim::MulObj>()) {
       facts = binary(node->a, node->b);
-    } else if (const auto *node = value.as<DivNode>()) {
+    } else if (const auto *node = value.as<prim::DivObj>()) {
       facts = binary(node->a, node->b);
-    } else if (const auto *node = value.as<FloorDivNode>()) {
+    } else if (const auto *node = value.as<prim::FloorDivObj>()) {
       facts = binary(node->a, node->b);
-    } else if (const auto *node = value.as<ModNode>()) {
+    } else if (const auto *node = value.as<prim::ModObj>()) {
       facts = binary(node->a, node->b);
-    } else if (const auto *node = value.as<FloorModNode>()) {
+    } else if (const auto *node = value.as<prim::FloorModObj>()) {
       facts = binary(node->a, node->b);
-    } else if (const auto *node = value.as<MinNode>()) {
+    } else if (const auto *node = value.as<prim::MinObj>()) {
       facts = binary(node->a, node->b);
-    } else if (const auto *node = value.as<MaxNode>()) {
+    } else if (const auto *node = value.as<prim::MaxObj>()) {
       facts = binary(node->a, node->b);
-    } else if (const auto *node = value.as<SelectNode>()) {
+    } else if (const auto *node = value.as<prim::SelectObj>()) {
       facts = ternary(node->condition, node->true_value, node->false_value);
-    } else if (const auto *node = value.as<LENode>()) {
+    } else if (const auto *node = value.as<prim::LEObj>()) {
       facts = binary(node->a, node->b);
-    } else if (const auto *node = value.as<LTNode>()) {
+    } else if (const auto *node = value.as<prim::LTObj>()) {
       facts = binary(node->a, node->b);
-    } else if (const auto *node = value.as<GTNode>()) {
+    } else if (const auto *node = value.as<prim::GTObj>()) {
       facts = binary(node->a, node->b);
-    } else if (const auto *node = value.as<GENode>()) {
+    } else if (const auto *node = value.as<prim::GEObj>()) {
       facts = binary(node->a, node->b);
-    } else if (const auto *node = value.as<EQNode>()) {
+    } else if (const auto *node = value.as<prim::EQObj>()) {
       facts = binary(node->a, node->b);
-    } else if (const auto *node = value.as<NENode>()) {
+    } else if (const auto *node = value.as<prim::NEObj>()) {
       facts = binary(node->a, node->b);
-    } else if (const auto *node = value.as<AndNode>()) {
+    } else if (const auto *node = value.as<prim::AndObj>()) {
       facts = binary(node->a, node->b);
-    } else if (const auto *node = value.as<OrNode>()) {
+    } else if (const auto *node = value.as<prim::OrObj>()) {
       facts = binary(node->a, node->b);
-    } else if (const auto *node = value.as<NotNode>()) {
+    } else if (const auto *node = value.as<prim::NotObj>()) {
       ScalarFacts c = child(node->a);
       facts.origin_safe = scalar_root && c.origin_safe;
       facts.needs_generic_visit = c.needs_generic_visit;
       facts.has_shared_node = c.has_shared_node;
-    } else if (const auto *node = value.as<BufferLoadNode>()) {
+      facts.has_tl_cast = c.has_tl_cast;
+    } else if (const auto *node = value.as<TensorLoadObj>()) {
       bool needs = false;
       bool shared = false;
       for (const auto &index : node->indices) {
@@ -432,19 +512,16 @@ private:
         needs = needs || f.needs_generic_visit;
         shared = shared || f.has_shared_node;
       }
-      if (node->predicate.defined()) {
-        ScalarFacts f = child(node->predicate.value());
-        needs = needs || f.needs_generic_visit;
-        shared = shared || f.has_shared_node;
-      }
-      facts = ScalarFacts{false, needs, shared};
-    } else if (const auto *node = value.as<RampNode>()) {
+      facts = ScalarFacts{false, needs, shared, false};
+    } else if (const auto *node = value.as<prim::RampObj>()) {
       ScalarFacts f = binary(node->base, node->stride);
-      facts = ScalarFacts{false, f.needs_generic_visit, f.has_shared_node};
-    } else if (const auto *node = value.as<BroadcastNode>()) {
+      facts = ScalarFacts{false, f.needs_generic_visit, f.has_shared_node,
+                          false};
+    } else if (const auto *node = value.as<prim::BroadcastObj>()) {
       ScalarFacts f = child(node->value);
-      facts = ScalarFacts{false, f.needs_generic_visit, f.has_shared_node};
-    } else if (const auto *node = value.as<ShuffleNode>()) {
+      facts = ScalarFacts{false, f.needs_generic_visit, f.has_shared_node,
+                          false};
+    } else if (const auto *node = value.as<prim::ShuffleObj>()) {
       bool needs = false;
       bool shared = false;
       for (const auto &vector : node->vectors) {
@@ -457,27 +534,17 @@ private:
         needs = needs || f.needs_generic_visit;
         shared = shared || f.has_shared_node;
       }
-      facts = ScalarFacts{false, needs, shared};
+      facts = ScalarFacts{false, needs, shared, false};
     } else {
-      // Calls (including every VMI producer and vstore), Let, Reduce and
-      // every other opaque node keep the generic walk and are not scalar
-      // equalities.
-      facts = ScalarFacts{false, true, false};
+      facts = ScalarFacts{false, true, false, false};
     }
     (*memo)[value.get()] = facts;
     return facts;
   }
 
-  // Rebuild an origin-safe expression with each distinct non-leaf node bound
-  // to a fresh shallow symbol.  The Analyzer's scalar binding walks its
-  // argument recursively, so handing it a shared DAG (e+k; e=e+e; ...) is
-  // exponential even though the classification above is memoized.  With one
-  // shallow binding per distinct node the substitution graph stays linear and
-  // the equality -- including its modular/alignment consequences -- is fully
-  // preserved.
   PrimExpr CanonicalizeForAnalyzer(const PrimExpr &value, CanonMemo *memo) {
-    if (value.as<IntImmNode>() || value.as<FloatImmNode>() ||
-        value.as<StringImmNode>() || value.as<VarNode>()) {
+    if (value.as<IntImmObj>() || value.as<FloatImmObj>() ||
+        value.as<StringImmObj>() || value.as<VarObj>()) {
       return value;
     }
     auto memo_it = memo->find(value.get());
@@ -487,97 +554,106 @@ private:
     auto canon = [&](const PrimExpr &expr) {
       return CanonicalizeForAnalyzer(expr, memo);
     };
-    PrimExpr rebuilt;
-    if (const auto *node = value.as<CastNode>()) {
-      rebuilt =
-          Cast(node->dtype, canon(node->value), node->annotations, node->span);
-    } else if (const auto *node = value.as<AddNode>()) {
-      rebuilt = Add(canon(node->a), canon(node->b), node->span);
-    } else if (const auto *node = value.as<SubNode>()) {
-      rebuilt = Sub(canon(node->a), canon(node->b), node->span);
-    } else if (const auto *node = value.as<MulNode>()) {
-      rebuilt = Mul(canon(node->a), canon(node->b), node->span);
-    } else if (const auto *node = value.as<DivNode>()) {
-      rebuilt = Div(canon(node->a), canon(node->b), node->span);
-    } else if (const auto *node = value.as<FloorDivNode>()) {
-      rebuilt = FloorDiv(canon(node->a), canon(node->b), node->span);
-    } else if (const auto *node = value.as<ModNode>()) {
-      rebuilt = Mod(canon(node->a), canon(node->b), node->span);
-    } else if (const auto *node = value.as<FloorModNode>()) {
-      rebuilt = FloorMod(canon(node->a), canon(node->b), node->span);
-    } else if (const auto *node = value.as<MinNode>()) {
-      rebuilt = Min(canon(node->a), canon(node->b), node->span);
-    } else if (const auto *node = value.as<MaxNode>()) {
-      rebuilt = Max(canon(node->a), canon(node->b), node->span);
-    } else if (const auto *node = value.as<SelectNode>()) {
-      rebuilt = Select(canon(node->condition), canon(node->true_value),
-                       canon(node->false_value), node->span);
-    } else if (const auto *node = value.as<LENode>()) {
-      rebuilt = LE(canon(node->a), canon(node->b), node->span);
-    } else if (const auto *node = value.as<LTNode>()) {
-      rebuilt = LT(canon(node->a), canon(node->b), node->span);
-    } else if (const auto *node = value.as<GTNode>()) {
-      rebuilt = GT(canon(node->a), canon(node->b), node->span);
-    } else if (const auto *node = value.as<GENode>()) {
-      rebuilt = GE(canon(node->a), canon(node->b), node->span);
-    } else if (const auto *node = value.as<EQNode>()) {
-      rebuilt = EQ(canon(node->a), canon(node->b), node->span);
-    } else if (const auto *node = value.as<NENode>()) {
-      rebuilt = NE(canon(node->a), canon(node->b), node->span);
-    } else if (const auto *node = value.as<AndNode>()) {
-      rebuilt = And(canon(node->a), canon(node->b), node->span);
-    } else if (const auto *node = value.as<OrNode>()) {
-      rebuilt = Or(canon(node->a), canon(node->b), node->span);
-    } else if (const auto *node = value.as<NotNode>()) {
-      rebuilt = Not(canon(node->a), node->span);
-    } else {
-      // Unreachable for a classified origin-safe expression; keep the value
-      // rather than inventing a different semantic.
-      (*memo)[value.get()] = value;
+    PrimExpr rebuilt{ffi::UnsafeInit{}};
+    if (const auto *node = value.as<prim::CastObj>()) {
+      rebuilt = prim::Cast(value.ty(), canon(node->value), node->loc);
+    } else if (const auto *call = value.as<CallObj>()) {
+      if (IsAnalyzerSafeTlCast(call)) {
+        rebuilt = prim::Cast(call->ty.as_or_throw<PrimType>(),
+                             canon(call->args[0].as_or_throw<PrimExpr>()),
+                             call->loc);
+      } else if (call->op.same_as(tl::tl_cast_op()) &&
+                 call->args.size() == 1U) {
+        if (auto inner = call->args[0].as<PrimExpr>()) {
+          rebuilt = Call(call->ty, call->op, {canon(inner.value())},
+                         call->attrs, call->ty_args, call->loc)
+                        .as_or_throw<PrimExpr>();
+        }
+      }
+    } else if (const auto *node = value.as<prim::AddObj>()) {
+      rebuilt = prim::Add(canon(node->a), canon(node->b), node->loc);
+    } else if (const auto *node = value.as<prim::SubObj>()) {
+      rebuilt = prim::Sub(canon(node->a), canon(node->b), node->loc);
+    } else if (const auto *node = value.as<prim::MulObj>()) {
+      rebuilt = prim::Mul(canon(node->a), canon(node->b), node->loc);
+    } else if (const auto *node = value.as<prim::DivObj>()) {
+      rebuilt = prim::Div(canon(node->a), canon(node->b), node->loc);
+    } else if (const auto *node = value.as<prim::FloorDivObj>()) {
+      rebuilt = prim::FloorDiv(canon(node->a), canon(node->b), node->loc);
+    } else if (const auto *node = value.as<prim::ModObj>()) {
+      rebuilt = prim::Mod(canon(node->a), canon(node->b), node->loc);
+    } else if (const auto *node = value.as<prim::FloorModObj>()) {
+      rebuilt = prim::FloorMod(canon(node->a), canon(node->b), node->loc);
+    } else if (const auto *node = value.as<prim::MinObj>()) {
+      rebuilt = prim::Min(canon(node->a), canon(node->b), node->loc);
+    } else if (const auto *node = value.as<prim::MaxObj>()) {
+      rebuilt = prim::Max(canon(node->a), canon(node->b), node->loc);
+    } else if (const auto *node = value.as<prim::SelectObj>()) {
+      rebuilt = prim::Select(canon(node->condition), canon(node->true_value),
+                             canon(node->false_value), node->loc);
+    } else if (const auto *node = value.as<prim::LEObj>()) {
+      rebuilt = prim::LE(canon(node->a), canon(node->b), node->loc);
+    } else if (const auto *node = value.as<prim::LTObj>()) {
+      rebuilt = prim::LT(canon(node->a), canon(node->b), node->loc);
+    } else if (const auto *node = value.as<prim::GTObj>()) {
+      rebuilt = prim::GT(canon(node->a), canon(node->b), node->loc);
+    } else if (const auto *node = value.as<prim::GEObj>()) {
+      rebuilt = prim::GE(canon(node->a), canon(node->b), node->loc);
+    } else if (const auto *node = value.as<prim::EQObj>()) {
+      rebuilt = prim::EQ(canon(node->a), canon(node->b), node->loc);
+    } else if (const auto *node = value.as<prim::NEObj>()) {
+      rebuilt = prim::NE(canon(node->a), canon(node->b), node->loc);
+    } else if (const auto *node = value.as<prim::AndObj>()) {
+      rebuilt = prim::And(canon(node->a), canon(node->b), node->loc);
+    } else if (const auto *node = value.as<prim::OrObj>()) {
+      rebuilt = prim::Or(canon(node->a), canon(node->b), node->loc);
+    } else if (const auto *node = value.as<prim::NotObj>()) {
+      rebuilt = prim::Not(canon(node->a), node->loc);
+    }
+    if (!rebuilt.defined()) {
+      memo->insert_or_assign(value.get(), value);
       return value;
     }
-    Var fresh("__pto_align_dag_" + std::to_string(next_dag_symbol_++),
-              rebuilt.dtype());
-    analyzer_.Bind(fresh, rebuilt);
-    (*memo)[value.get()] = fresh;
+    PrimVar fresh("__pto_align_dag_" + std::to_string(next_dag_symbol_++),
+                  rebuilt.ty());
+    analyzer_.Bind(fresh, rebuilt, /*allow_override=*/true);
+    memo->insert_or_assign(value.get(), fresh);
     return fresh;
   }
 
-  void RegisterDefinition(const VarNode *var, const PrimExpr &value,
+  void RegisterDefinition(const VarObj *var, const Expr &value,
                           const ScalarFacts &facts) {
-    if (value.dtype().is_handle()) {
-      pointer_defs_[var] = value;
+    if (IsHandleType(value->ty) || value->ty.as<TensorTypeObj>()) {
+      pointer_defs_.insert_or_assign(var, value);
       return;
     }
-    // Scalar/index definitions and pointer aliases are recorded separately:
-    // value_defs_ backs the origin-safe scalar check and the mask-seed alias
-    // walk, while pointer_defs_ backs address resolution.  Seed matching only
-    // accepts recognized create_mask/pset calls and compile-time active
-    // counts, so a memory-read definition never classifies as a seed.
-    value_defs_[var] = value;
-    const bool safe = value.dtype().is_scalar() && !value.dtype().is_handle() &&
-                      facts.origin_safe;
+    auto prim_opt = value.as<PrimExpr>();
+    if (!prim_opt.has_value()) {
+      return;
+    }
+    const PrimExpr &prim_value = prim_opt.value();
+    value_defs_.insert_or_assign(var, prim_value);
+    const PrimType value_ty = prim_value.ty();
+    const bool safe =
+        value_ty.IsScalar() && !IsHandleType(value_ty) && facts.origin_safe;
     var_origin_safe_[var] = safe;
     if (!safe) {
       return;
     }
-    if (facts.has_shared_node) {
-      // Preserve the equality with a compact substitution graph instead of
-      // dropping it (which would lose alignment proofs) or expanding the DAG.
+    Var var_ref = ffi::GetRef<Var>(var);
+    if (facts.has_shared_node || facts.has_tl_cast) {
       CanonMemo canon_memo;
-      PrimExpr canonical = CanonicalizeForAnalyzer(value, &canon_memo);
-      analyzer_.Bind(ffi::GetRef<Var>(var), canonical);
+      PrimExpr canonical = CanonicalizeForAnalyzer(prim_value, &canon_memo);
+      analyzer_.Bind(var_ref, canonical, /*allow_override=*/true);
     } else {
-      analyzer_.Bind(ffi::GetRef<Var>(var), value);
+      analyzer_.Bind(var_ref, prim_value, /*allow_override=*/true);
     }
   }
 
-  // Follow immutable SSA aliases iteratively: the length of a plain alias
-  // chain is not a recursion-depth budget.  A visited set detects cycles.
   std::optional<int64_t> ResolveMaskActiveCount(const PrimExpr &expr) const {
     PrimExpr current = expr;
-    std::unordered_set<const VarNode *> seen;
-    while (const auto *var = current.as<VarNode>()) {
+    std::unordered_set<const VarObj *> seen;
+    while (const auto *var = current.as<VarObj>()) {
       if (!seen.insert(var).second) {
         return std::nullopt;
       }
@@ -587,18 +663,18 @@ private:
       }
       current = it->second;
     }
-    if (const auto *imm = current.as<IntImmNode>()) {
-      return imm->value;
+    if (const auto *imm = current.as<IntImmObj>()) {
+      return IntImmVal(imm);
     }
     return std::nullopt;
   }
 
   PrimExpr ResolvePureAlias(const PrimExpr &expr) const {
     PrimExpr current = expr;
-    std::unordered_set<const VarNode *> seen;
-    while (const auto *var = current.as<VarNode>()) {
+    std::unordered_set<const VarObj *> seen;
+    while (const auto *var = current.as<VarObj>()) {
       if (!seen.insert(var).second) {
-        return current; // cycle: not a recognized seed
+        return current;
       }
       auto it = value_defs_.find(var);
       if (it == value_defs_.end()) {
@@ -609,28 +685,19 @@ private:
     return current;
   }
 
-  // Mask seeds recognized by the PTO backend for 1PT_B8/B16/B32 writeback:
-  //
-  // * An ordinary vstore with 1/2/4/8 data lanes can use point
-  //   writeback when its create_mask(active, size) seed has the same lane
-  //   count and a compile-time active count at least as large as size.
-  //   This selects full-active pset_b32 PAT_ALL and one point store per
-  //   logical element. The value need not come from a reduction.
-  // * A pset PAT_ALL mask is also a recognized seed. TileLang does not expose
-  //   a pset operator in its Python API; this branch handles direct TIR calls.
-  // * create_mask(0), partial masks and dynamic active counts do not match.
-  //   These remain ordinary masked stores and require 32-byte alignment.
-  //   Mismatched value/mask lanes are rejected by the backend, and arbitrary
-  //   all-true expressions are not recognized seeds.
   SeedInfo ClassifyMaskSeed(const PrimExpr &mask) const {
     SeedInfo info;
-    const DataType mask_dtype = mask.dtype();
-    if (!mask_dtype.is_bool() || mask_dtype.lanes() <= 0) {
+    const PrimType mask_dtype = mask.ty();
+    if (!IsBoolType(mask_dtype) || mask_dtype.IsScalableVector()) {
       return info;
     }
-    info.mask_lanes = mask_dtype.lanes();
+    const int64_t lanes = mask_dtype.lanes();
+    if (lanes <= 0) {
+      return info;
+    }
+    info.mask_lanes = lanes;
     PrimExpr resolved = ResolvePureAlias(mask);
-    const auto *call = resolved.as<CallNode>();
+    const auto *call = resolved.as<CallObj>();
     if (call == nullptr) {
       return info;
     }
@@ -642,13 +709,15 @@ private:
     if (name == "tl.vmi.create_mask") {
       info.recognized = true;
       if (!call->args.empty()) {
-        std::optional<int64_t> active = ResolveMaskActiveCount(call->args[0]);
-        info.full_active = active.has_value() && *active >= info.mask_lanes;
+        if (auto arg0 = call->args[0].as<PrimExpr>()) {
+          std::optional<int64_t> active = ResolveMaskActiveCount(arg0.value());
+          info.full_active = active.has_value() && *active >= info.mask_lanes;
+        }
       }
       return info;
     }
     if (name == "tl.vmi.pset" && !call->args.empty()) {
-      if (const auto *dist = call->args[0].as<StringImmNode>()) {
+      if (const auto *dist = call->args[0].as<StringImmObj>()) {
         if (dist->value == "PAT_ALL") {
           info.recognized = true;
           info.full_active = true;
@@ -658,152 +727,174 @@ private:
     return info;
   }
 
-  std::optional<DataType> DecodeAccessDType(const PrimExpr &annotation) const {
-    const auto *call = annotation.as<CallNode>();
+  std::optional<PrimType> DecodeAccessDType(const Expr &annotation) const {
+    const auto *call = annotation.as<CallObj>();
     if (call == nullptr) {
       return std::nullopt;
     }
     std::string n;
     if (!call->args.empty()) {
-      if (const auto *name = call->args[0].as<StringImmNode>()) {
+      if (const auto *name = call->args[0].as<StringImmObj>()) {
         n = name->value;
       }
     }
     if (n.empty()) {
-      // The final device IR carries a `tirx.type_annotation` call whose
-      // result dtype is the annotated element type (the call has no
-      // positional arguments at this stage).  Use that dtype so descriptor
-      // and instruction offsets are scaled exactly as codegen does.
-      auto opt_op = call->op.as<Op>();
-      if (!opt_op.has_value() ||
-          opt_op.value()->name != "tirx.type_annotation") {
+      bool is_type_ann = call->op.same_as(tl::type_annotation());
+      if (!is_type_ann) {
+        if (auto opt_op = call->op.as<Op>()) {
+          const std::string &op_name = opt_op.value()->name;
+          is_type_ann = (op_name == "tl.type_annotation" ||
+                         op_name == "tirx.type_annotation");
+        }
+      }
+      if (!is_type_ann) {
         return std::nullopt;
       }
-      DataType annotated = call->dtype;
-      if (!annotated.is_scalar() || annotated.is_handle()) {
+      auto prim_opt = call->ty.as<PrimType>();
+      if (!prim_opt.has_value()) {
+        return std::nullopt;
+      }
+      const PrimType &annotated = prim_opt.value();
+      if (IsHandleType(annotated) || annotated.IsVoid() ||
+          !annotated.IsScalar()) {
         return std::nullopt;
       }
       return annotated;
     }
     if (n == "float" || n == "float32")
-      return DataType::Float(32);
+      return PrimType::Float(32);
     if (n == "half" || n == "float16")
-      return DataType::Float(16);
+      return PrimType::Float(16);
     if (n == "bfloat16" || n == "bfloat16_t")
-      return DataType::BFloat(16);
+      return PrimType::BFloat(16);
     if (n == "float8_e4m3" || n == "float8_e4m3fn") {
-      return DataType::Float8E4M3FN();
+      return PrimType(DLDataTypeCode::kDLFloat8_e4m3fn, 8, 1);
     }
     if (n == "float8_e5m2")
-      return DataType::Float8E5M2();
+      return PrimType(DLDataTypeCode::kDLFloat8_e5m2, 8, 1);
     if (n == "int8")
-      return DataType::Int(8);
+      return PrimType::Int(8);
     if (n == "uint8")
-      return DataType::UInt(8);
+      return PrimType::UInt(8);
     if (n == "int16")
-      return DataType::Int(16);
+      return PrimType::Int(16);
     if (n == "uint16")
-      return DataType::UInt(16);
+      return PrimType::UInt(16);
     if (n == "int32")
-      return DataType::Int(32);
+      return PrimType::Int(32);
     if (n == "uint32")
-      return DataType::UInt(32);
+      return PrimType::UInt(32);
     if (n == "int64")
-      return DataType::Int(64);
+      return PrimType::Int(64);
     if (n == "uint64")
-      return DataType::UInt(64);
+      return PrimType::UInt(64);
     return std::nullopt;
   }
 
-  std::optional<DataType>
-  PointerAnnotationElementType(const VarNode *var) const {
-    const auto *ptr = var->type_annotation.as<PointerTypeNode>();
+  std::optional<PrimType>
+  PointerAnnotationElementType(const VarObj *var) const {
+    if (const auto *tt = var->ty.as<TensorTypeObj>()) {
+      const PrimType &dtype = tt->dtype;
+      if (dtype.IsVoid() || IsHandleType(dtype) || !dtype.IsScalar()) {
+        return std::nullopt;
+      }
+      return dtype;
+    }
+    const auto *ptr = var->ty.as<PtrTypeObj>();
     if (ptr == nullptr) {
       return std::nullopt;
     }
-    const auto *prim = ptr->element_type.as<PrimTypeNode>();
+    const auto *prim = ptr->element_type.as<PrimTypeObj>();
     if (prim == nullptr) {
       return std::nullopt;
     }
-    DataType dtype = prim->dtype;
-    if (dtype.is_void() || dtype.is_handle() || dtype.lanes() != 1) {
+    PrimType dtype = ffi::GetRef<PrimType>(prim);
+    if (dtype.IsVoid() || IsHandleType(dtype) || !dtype.IsScalar()) {
       return std::nullopt;
     }
     return dtype;
   }
 
-  // Element type of the pointer that the store actually receives, matching
-  // codegen exactly (codegen_pto.cc Bind handling):
-  //
-  // * A typed Var bound to ``reinterpret(handle, int_addr)`` (T.make_tensor)
-  //   emits ``v = pto.castptr(addr, ptr<T>)``: this binding's own annotation
-  //   is a real castptr and establishes the type.
-  // * Every other binding emits ``v = <expr>`` with no cast.  A typed
-  //   annotation on a plain alias therefore does NOT re-type the pointer; the
-  //   defining expression's type wins.
-  // * ``tvm_access_ptr``/``address_of`` print through GetPointerExpr and cast
-  //   to their own descriptor/buffer element type, overriding any outer
-  //   annotation.
-  // * A pointer type re-view (``reinterpret(handle, pointer)``) prints the
-  //   inner expression unchanged.
-  //
-  // Plain immutable SSA aliases are followed iteratively (their length is not
-  // a recursion budget); only pointer expression nesting consumes the
-  // stack-safety guard.  Only the Var directly bound to the terminal
-  // expression can establish a type; an untyped/unknown pointer is not
-  // guessed as float32.
-  std::optional<DataType>
-  ResolvePointerElementType(const PrimExpr &ptr,
-                            std::unordered_set<const VarNode *> *visiting,
+  std::optional<PrimType>
+  ResolvePointerElementType(const Expr &ptr,
+                            std::unordered_set<const VarObj *> *visiting,
                             int nesting = 0) const {
-    // Stack-safety guard only; not an alias-length or acceptance limit.
     constexpr int kMaxPointerExpressionNesting = 4096;
     if (nesting > kMaxPointerExpressionNesting) {
       return std::nullopt;
     }
-    const VarNode *defining_var = nullptr;
-    PrimExpr current = ptr;
-    while (const auto *var = current.as<VarNode>()) {
+    const VarObj *defining_var = nullptr;
+    Expr current = ptr;
+    while (const auto *var = current.as<VarObj>()) {
       if (!visiting->insert(var).second) {
-        return std::nullopt; // alias cycle
+        return std::nullopt;
       }
       auto def_it = pointer_defs_.find(var);
       if (def_it == pointer_defs_.end()) {
-        // Terminal Var without a binding (parameter/root): its own annotation
-        // is the type of the pointer it denotes.
         return PointerAnnotationElementType(var);
       }
       defining_var = var;
       current = def_it->second;
     }
-    if (const auto *call = current.as<CallNode>()) {
-      if (call->op.same_as(builtin::tvm_access_ptr())) {
+    if (const auto *call = current.as<CallObj>()) {
+      if (call->op.same_as(tl::tvm_access_ptr())) {
         if (!call->args.empty()) {
           return DecodeAccessDType(call->args[0]);
         }
         return std::nullopt;
       }
-      if (call->op.same_as(builtin::address_of())) {
-        if (call->args.size() == 1U) {
-          if (const auto *load = call->args[0].as<BufferLoadNode>()) {
-            DataType dtype = load->dtype.element_of();
-            if (!dtype.is_void() && !dtype.is_handle()) {
-              return dtype;
+      if (call->op.same_as(tl::access_ptr())) {
+        if (!call->args.empty()) {
+          if (const auto *load = call->args[0].as<TensorLoadObj>()) {
+            if (auto prim = load->ty.as<PrimType>()) {
+              PrimType dtype = ElementOf(prim.value());
+              if (!dtype.IsVoid() && !IsHandleType(dtype)) {
+                return dtype;
+              }
             }
           }
         }
         return std::nullopt;
       }
-      if (call->op.same_as(tirx::builtin::reinterpret()) &&
+      if (call->op.same_as(tirx::address_of_op())) {
+        if (call->args.size() == 1U) {
+          if (const auto *load = call->args[0].as<TensorLoadObj>()) {
+            if (auto prim = load->ty.as<PrimType>()) {
+              PrimType dtype = ElementOf(prim.value());
+              if (!dtype.IsVoid() && !IsHandleType(dtype)) {
+                return dtype;
+              }
+            }
+          }
+        }
+        return std::nullopt;
+      }
+      if (call->op.same_as(tirx::tensor_data_ptr_op()) &&
           call->args.size() == 1U) {
-        if (call->args[0].dtype().is_handle()) {
-          // Pointer type re-view: the inner pointer's type is the emitted
-          // type; an outer Var annotation does not emit a cast.
+        return ResolvePointerElementType(call->args[0], visiting, nesting + 1);
+      }
+      if (call->op.same_as(tirx::ptr_byte_offset_op()) &&
+          call->args.size() == 2U) {
+        if (const auto *pt = call->ty.as<PtrTypeObj>()) {
+          if (const auto *prim = pt->element_type.as<PrimTypeObj>()) {
+            PrimType dtype = ffi::GetRef<PrimType>(prim);
+            if (!dtype.IsVoid() && !IsHandleType(dtype) && dtype.IsScalar()) {
+              return dtype;
+            }
+          }
+        }
+        return ResolvePointerElementType(call->args[0], visiting, nesting + 1);
+      }
+      if (call->op.same_as(tirx::handle_add_byte_offset_op()) &&
+          call->args.size() == 2U) {
+        return ResolvePointerElementType(call->args[0], visiting, nesting + 1);
+      }
+      if (call->op.same_as(tirx::reinterpret_op()) &&
+          call->args.size() == 1U) {
+        if (IsHandleType(call->args[0]->ty)) {
           return ResolvePointerElementType(call->args[0], visiting,
                                            nesting + 1);
         }
-        // Integer-address make_tensor binding: the castptr uses the
-        // annotation of the Var directly bound to this reinterpret.
         if (defining_var != nullptr) {
           return PointerAnnotationElementType(defining_var);
         }
@@ -813,10 +904,10 @@ private:
     return std::nullopt;
   }
 
-  StoreMatch MatchStore(const CallNode *op) const {
+  StoreMatch MatchStore(const CallObj *op) const {
     StoreMatch match;
-    // Ordinary masked form only: no dist_mode or address-mode annotations.
-    for (const auto &entry : op->annotations) {
+    auto annotations = tl::GetCallAnnotations(op);
+    for (const auto &entry : annotations) {
       const std::string key = entry.first;
       if (key == "dist_mode" || key == "group" || key == "stride" ||
           key == "block_stride" || key == "repeat_stride" || key == "pmode") {
@@ -827,43 +918,44 @@ private:
     if (op->args.size() != 4U) {
       return match;
     }
-    const DataType value_dtype = op->args[0].dtype();
-    const DataType elem = value_dtype.element_of();
-    // Boolean (mask-register) values are not part of the b8/b16/b32 data
-    // storage contract; their backend admission stays unchanged.
-    if (elem.is_bool()) {
+    auto val_prim = op->args[0].as<PrimExpr>();
+    auto instr_off = op->args[2].as<PrimExpr>();
+    auto mask_prim = op->args[3].as<PrimExpr>();
+    if (!val_prim.has_value() || !instr_off.has_value() ||
+        !mask_prim.has_value()) {
+      return match;
+    }
+    const PrimType value_dtype = val_prim.value().ty();
+    const PrimType elem = ElementOf(value_dtype);
+    if (IsBoolType(elem)) {
       return match;
     }
     const int bits = elem.bits();
     if (bits != 8 && bits != 16 && bits != 32) {
       return match;
     }
-    const DataType mask_dtype = op->args[3].dtype();
-    if (!mask_dtype.is_bool()) {
+    const PrimType mask_dtype = mask_prim.value().ty();
+    if (!IsBoolType(mask_dtype)) {
       return match;
     }
     match.checked = true;
     match.value_dtype = value_dtype;
     match.elem_bytes = bits / 8;
-    // Record the immediate descriptor only for diagnostics and for the
-    // inherited byte offset (ResolveAddress consumes it).  The instruction
-    // offset unit is resolved from the *resulting* pointer expression and is
-    // never defaulted to float32.
-    if (const auto *ptr_call = op->args[1].as<CallNode>()) {
-      if (ptr_call->op.same_as(builtin::tvm_access_ptr()) &&
+    if (const auto *ptr_call = op->args[1].as<CallObj>()) {
+      if (ptr_call->op.same_as(tl::tvm_access_ptr()) &&
           ptr_call->args.size() == 5U) {
         match.has_descriptor = true;
-        match.descriptor_offset = ptr_call->args[2];
+        match.descriptor_offset = ptr_call->args[2].as_or_throw<PrimExpr>();
         if (auto dtype = DecodeAccessDType(ptr_call->args[0])) {
           match.descriptor_dtype = dtype.value();
         }
       }
     }
-    match.instruction_offset = op->args[2];
+    match.instruction_offset = instr_off.value();
     const int64_t lanes = value_dtype.lanes();
     const bool point_candidate =
         lanes == 1 || lanes == 2 || lanes == 4 || lanes == 8;
-    const SeedInfo seed = ClassifyMaskSeed(op->args[3]);
+    const SeedInfo seed = ClassifyMaskSeed(mask_prim.value());
     if (point_candidate && seed.recognized && seed.full_active &&
         seed.mask_lanes == lanes) {
       match.mode = StoreMode::kPointStores;
@@ -884,21 +976,19 @@ private:
     return addr;
   }
 
-  ByteAddress ResolveAddress(const PrimExpr &ptr,
-                             std::unordered_set<const VarNode *> *visiting,
+  ByteAddress ResolveAddress(const Expr &ptr,
+                             std::unordered_set<const VarObj *> *visiting,
                              int nesting = 0) {
-    // Stack-safety guard only; plain alias length is walked iteratively and
-    // does not consume this budget.
     constexpr int kMaxPointerExpressionNesting = 4096;
     if (nesting > kMaxPointerExpressionNesting) {
       return UnknownAddress(
           "pointer expression nesting exceeds the stack-safety guard");
     }
-    PrimExpr current = ptr;
-    while (const auto *var = current.as<VarNode>()) {
+    Expr current = ptr;
+    while (const auto *var = current.as<VarObj>()) {
       if (!visiting->insert(var).second) {
-        return UnknownAddress("pointer alias cycle at `" + var->name_hint +
-                              "`");
+        return UnknownAddress("pointer alias cycle at `" +
+                              std::string(var->name) + "`");
       }
       auto def_it = pointer_defs_.find(var);
       if (def_it == pointer_defs_.end()) {
@@ -906,20 +996,20 @@ private:
       }
       current = def_it->second;
     }
-    if (const auto *var = current.as<VarNode>()) {
+    if (const auto *var = current.as<VarObj>()) {
       if (ub_roots_.count(var) != 0) {
         ByteAddress addr;
         addr.kind = ByteAddress::Kind::kUbRoot;
         addr.root = var;
-        addr.base_bytes = IntImm(DataType::Int(64), 0);
-        addr.offset_bytes = IntImm(DataType::Int(64), 0);
+        addr.base_bytes = IntImm(PrimType::Int(64), 0);
+        addr.offset_bytes = IntImm(PrimType::Int(64), 0);
         return addr;
       }
       return UnknownAddress("pointer origin unavailable for `" +
-                            var->name_hint + "`");
+                            std::string(var->name) + "`");
     }
-    if (const auto *call = current.as<CallNode>()) {
-      if (call->op.same_as(builtin::tvm_access_ptr())) {
+    if (const auto *call = current.as<CallObj>()) {
+      if (call->op.same_as(tl::tvm_access_ptr())) {
         TVM_FFI_ICHECK_EQ(call->args.size(), 5U)
             << "tvm_access_ptr expects 5 arguments";
         auto dtype = DecodeAccessDType(call->args[0]);
@@ -930,53 +1020,128 @@ private:
         if (base.kind == ByteAddress::Kind::kUnknown) {
           return base;
         }
+        PrimExpr offset = call->args[2].as_or_throw<PrimExpr>();
         base.offset_bytes = analyzer_.Simplify(
             base.offset_bytes +
-            Cast(DataType::Int(64),
-                 call->args[2] *
-                     IntImm(DataType::Int(64), dtype.value().bits() / 8)));
+            prim::cast(offset * IntImm(PrimType::Int(64),
+                                      dtype.value().bits() / 8),
+                      PrimType::Int(64)));
         return base;
       }
-      if (call->op.same_as(builtin::address_of())) {
+      if (call->op.same_as(tirx::tensor_data_ptr_op()) &&
+          call->args.size() == 1U) {
+        return ResolveAddress(call->args[0], visiting, nesting + 1);
+      }
+      if ((call->op.same_as(tirx::ptr_byte_offset_op()) ||
+           call->op.same_as(tirx::handle_add_byte_offset_op())) &&
+          call->args.size() == 2U) {
+        ByteAddress base = ResolveAddress(call->args[0], visiting, nesting + 1);
+        if (base.kind == ByteAddress::Kind::kUnknown) {
+          return base;
+        }
+        PrimExpr byte_off = call->args[1].as_or_throw<PrimExpr>();
+        base.offset_bytes = analyzer_.Simplify(
+            base.offset_bytes + prim::cast(byte_off, PrimType::Int(64)));
+        return base;
+      }
+      if (call->op.same_as(tirx::address_of_op())) {
         if (call->args.size() != 1U) {
           return UnknownAddress("address_of expects one argument");
         }
-        const auto *load = call->args[0].as<BufferLoadNode>();
+        const auto *load = call->args[0].as<TensorLoadObj>();
         if (load == nullptr) {
-          return UnknownAddress("address_of expects a BufferLoad");
+          return UnknownAddress("address_of expects a TensorLoad");
         }
         if (load->indices.size() != 1U) {
           return UnknownAddress(
               "address_of with a non-flat index is unsupported");
         }
-        ByteAddress base =
-            ResolveAddress(load->buffer->data, visiting, nesting + 1);
+        ByteAddress base = ResolveAddress(load->source, visiting, nesting + 1);
         if (base.kind == ByteAddress::Kind::kUnknown) {
           return base;
         }
+        PrimExpr load_ty_bits =
+            IntImm(PrimType::Int(64), load->ty.as_or_throw<PrimType>().bits() / 8);
         base.offset_bytes = analyzer_.Simplify(
             base.offset_bytes +
-            Cast(DataType::Int(64),
-                 load->indices[0] *
-                     IntImm(DataType::Int(64), load->dtype.bits() / 8)));
+            prim::cast(load->indices[0] * load_ty_bits, PrimType::Int(64)));
         return base;
       }
-      if (call->op.same_as(tirx::builtin::reinterpret()) &&
-          call->args.size() == 1U && current.dtype().is_handle()) {
-        if (call->args[0].dtype().is_handle()) {
-          // Pointer type re-view: the byte address is unchanged.
+      if (call->op.same_as(tirx::reinterpret_op()) &&
+          call->args.size() == 1U && IsHandleType(current->ty)) {
+        if (IsHandleType(call->args[0]->ty)) {
           return ResolveAddress(call->args[0], visiting, nesting + 1);
         }
-        if (call->args[0].dtype().is_scalar()) {
+        if (auto prim = call->args[0].as<PrimExpr>();
+            prim.has_value() && prim.value().ty().IsScalar()) {
           ByteAddress addr;
           addr.kind = ByteAddress::Kind::kIntegerBase;
-          addr.base_bytes = Cast(DataType::Int(64), call->args[0]);
-          addr.offset_bytes = IntImm(DataType::Int(64), 0);
+          addr.base_bytes = prim::cast(prim.value(), PrimType::Int(64));
+          addr.offset_bytes = IntImm(PrimType::Int(64), 0);
           return addr;
         }
       }
     }
     return UnknownAddress("unrecognized pointer expression");
+  }
+
+  PrimExpr NormalizeTlCastForAnalyzer(const PrimExpr &expr, CanonMemo *memo) {
+    if (expr.as<IntImmObj>() || expr.as<FloatImmObj>() ||
+        expr.as<StringImmObj>() || expr.as<VarObj>()) {
+      return expr;
+    }
+    auto it = memo->find(expr.get());
+    if (it != memo->end()) {
+      return it->second;
+    }
+    auto norm = [&](const PrimExpr &e) {
+      return NormalizeTlCastForAnalyzer(e, memo);
+    };
+    PrimExpr out = expr;
+    if (const auto *call = expr.as<CallObj>()) {
+      if (IsAnalyzerSafeTlCast(call)) {
+        out = prim::Cast(call->ty.as_or_throw<PrimType>(),
+                         norm(call->args[0].as_or_throw<PrimExpr>()),
+                         call->loc);
+      }
+    } else if (const auto *node = expr.as<prim::CastObj>()) {
+      PrimExpr v = norm(node->value);
+      if (!v.same_as(node->value)) {
+        out = prim::Cast(expr.ty(), std::move(v), node->loc);
+      }
+    } else if (const auto *node = expr.as<prim::AddObj>()) {
+      PrimExpr a = norm(node->a);
+      PrimExpr b = norm(node->b);
+      if (!a.same_as(node->a) || !b.same_as(node->b)) {
+        out = prim::Add(std::move(a), std::move(b), node->loc);
+      }
+    } else if (const auto *node = expr.as<prim::SubObj>()) {
+      PrimExpr a = norm(node->a);
+      PrimExpr b = norm(node->b);
+      if (!a.same_as(node->a) || !b.same_as(node->b)) {
+        out = prim::Sub(std::move(a), std::move(b), node->loc);
+      }
+    } else if (const auto *node = expr.as<prim::MulObj>()) {
+      PrimExpr a = norm(node->a);
+      PrimExpr b = norm(node->b);
+      if (!a.same_as(node->a) || !b.same_as(node->b)) {
+        out = prim::Mul(std::move(a), std::move(b), node->loc);
+      }
+    } else if (const auto *node = expr.as<prim::FloorDivObj>()) {
+      PrimExpr a = norm(node->a);
+      PrimExpr b = norm(node->b);
+      if (!a.same_as(node->a) || !b.same_as(node->b)) {
+        out = prim::FloorDiv(std::move(a), std::move(b), node->loc);
+      }
+    } else if (const auto *node = expr.as<prim::FloorModObj>()) {
+      PrimExpr a = norm(node->a);
+      PrimExpr b = norm(node->b);
+      if (!a.same_as(node->a) || !b.same_as(node->b)) {
+        out = prim::FloorMod(std::move(a), std::move(b), node->loc);
+      }
+    }
+    memo->insert_or_assign(expr.get(), out);
+    return out;
   }
 
   Proof Prove(const ByteAddress &address, const PrimExpr &extra_bytes,
@@ -991,17 +1156,22 @@ private:
       proof.error = address.error;
       return proof;
     }
-    PrimExpr base = address.base_bytes.defined() ? address.base_bytes
-                                                 : IntImm(DataType::Int(64), 0);
-    PrimExpr total = analyzer_.Simplify(Cast(DataType::Int(64), base) +
-                                        address.offset_bytes + extra_bytes);
+    PrimExpr base = address.base_bytes.defined()
+                        ? address.base_bytes
+                        : PrimExpr(IntImm(PrimType::Int(64), 0));
+    CanonMemo norm_memo;
+    PrimExpr raw_total =
+        prim::cast(base, PrimType::Int(64)) +
+        NormalizeTlCastForAnalyzer(address.offset_bytes, &norm_memo) +
+        NormalizeTlCastForAnalyzer(extra_bytes, &norm_memo);
+    PrimExpr total = analyzer_.Simplify(raw_total);
     proof.byte_offset = total;
     PrimExpr remainder = analyzer_.Simplify(
-        floormod(total, IntImm(DataType::Int(64), required_alignment)));
+        tvm::floormod(total, IntImm(PrimType::Int(64), required_alignment)));
     proof.remainder = remainder;
-    if (analyzer_.CanProve(remainder == 0)) {
+    if (analyzer_.CanProve(remainder == IntImm(PrimType::Int(64), 0))) {
       proof.outcome = Outcome::kAligned;
-    } else if (analyzer_.CanProve(remainder != 0)) {
+    } else if (analyzer_.CanProve(remainder != IntImm(PrimType::Int(64), 0))) {
       proof.outcome = Outcome::kMisaligned;
     } else {
       proof.outcome = Outcome::kUnknown;
@@ -1043,7 +1213,7 @@ private:
       oss << "\n  normalized byte offset=" << proof.byte_offset;
     }
     if (address.root != nullptr) {
-      oss << "\n  root=" << address.root->name_hint;
+      oss << "\n  root=" << address.root->name;
     } else if (address.kind == ByteAddress::Kind::kIntegerBase) {
       oss << "\n  base byte address=" << address.base_bytes;
     } else if (!address.error.empty()) {
@@ -1063,15 +1233,15 @@ private:
     LOG(FATAL) << oss.str();
   }
 
-  void CheckStore(const CallNode *op) {
+  void CheckStore(const CallObj *op) {
     StoreMatch match = MatchStore(op);
     if (!match.checked) {
       return;
     }
     const size_t store_index = next_store_index_++;
-    std::unordered_set<const VarNode *> visiting;
+    std::unordered_set<const VarObj *> visiting;
     ByteAddress address = ResolveAddress(op->args[1], &visiting);
-    std::unordered_set<const VarNode *> dtype_visiting;
+    std::unordered_set<const VarObj *> dtype_visiting;
     match.pointer_dtype =
         ResolvePointerElementType(op->args[1], &dtype_visiting);
     Proof proof;
@@ -1080,22 +1250,23 @@ private:
       if (!match.pointer_dtype.has_value()) {
         dtype_error = "resulting pointer element type is unavailable";
       } else {
-        const DataType ptr_dtype = match.pointer_dtype.value();
+        const PrimType ptr_dtype = match.pointer_dtype.value();
         const int ptr_bits = ptr_dtype.bits();
         if (ptr_bits < 8 || ptr_bits % 8 != 0) {
           dtype_error =
               "resulting pointer element type is not byte-addressable";
         } else {
-          const PrimExpr instruction_bytes =
-              Cast(DataType::Int(64),
-                   op->args[2] * IntImm(DataType::Int(64), ptr_bits / 8));
+          const PrimExpr instruction_bytes = prim::cast(
+              op->args[2].as_or_throw<PrimExpr>() *
+                  IntImm(PrimType::Int(64), ptr_bits / 8),
+              PrimType::Int(64));
           proof = Prove(address, instruction_bytes, match.required_alignment);
         }
       }
       if (!dtype_error.empty()) {
         proof.outcome = Outcome::kUnknown;
         proof.error = dtype_error;
-        proof.byte_offset = PrimExpr();
+        proof.byte_offset = PrimExpr{ffi::UnsafeInit{}};
       }
     } else {
       // A one-byte natural requirement holds for every byte address.
@@ -1109,37 +1280,32 @@ private:
 
   std::string function_name_;
   size_t next_store_index_{0};
-  std::unordered_set<const VarNode *> ub_roots_;
-  std::unordered_map<const VarNode *, PrimExpr> pointer_defs_;
-  std::unordered_map<const VarNode *, PrimExpr> value_defs_;
-  // Bind/Let definitions are immutable SSA values with unique VarNode
-  // identity, and every Var a definition references is already defined in an
-  // enclosing scope.  A definition's classification therefore cannot change
-  // while that Var can still be referenced; once its lexical scope exits the
-  // VarNode cannot appear again.  The cache is intentionally not part of
-  // AliasScope, and a Var used before its own definition is classified as a
-  // free parameter (non-SSA IR is not claimed as supported).
-  std::unordered_map<const VarNode *, bool> var_origin_safe_;
+  tl::AnalyzerContext analyzer_;
+  std::unordered_set<const VarObj *> ub_roots_;
+  std::unordered_map<const VarObj *, Expr> pointer_defs_;
+  std::unordered_map<const VarObj *, PrimExpr> value_defs_;
+  std::unordered_map<const VarObj *, bool> var_origin_safe_;
   size_t next_dag_symbol_{0};
 };
 
 tvm::transform::Pass VerifyPTOCodegenLegality() {
-  auto pass_func = [](PrimFunc f, const IRModule &m,
+  auto pass_func = [](tirx::Function f, const IRModule &m,
                       const tvm::transform::PassContext &ctx) {
+    (void)m;
+    (void)ctx;
     auto target = f->GetAttr<Target>(tvm::attr::kTarget);
-    if (!target.defined() || !TargetIsPTO(target.value())) {
+    if (!target.has_value() || !TargetIsPTO(target.value())) {
       return f;
     }
     std::string name = "?";
     if (auto symbol = f->GetAttr<ffi::String>(tvm::attr::kGlobalSymbol)) {
       name = symbol.value();
     }
-    PTOMaskedStoreAlignmentChecker checker(name);
-    checker.Run(f);
+    PTOMaskedStoreAlignmentChecker::Run(f, std::move(name));
     return f;
   };
-  return tvm::tirx::transform::CreatePrimFuncPass(
-      pass_func, 0, "tl.VerifyPTOCodegenLegality", {});
+  return tvm::tirx::transform::CreateFunctionPass(
+      pass_func, 0, "tl.VerifyPTOCodegenLegality");
 }
 
 TVM_FFI_STATIC_INIT_BLOCK() {

@@ -4,9 +4,12 @@ Covers output allocation, dynamic shapes, dynamic shared memory,
 mixed cube/vector programs, exported libraries, and host-controlled launches.
 """
 
+import shutil
+
 import pytest
 import torch
 import torch.profiler
+import tvm_ffi
 
 import tilelang
 import tilelang.testing
@@ -116,9 +119,9 @@ def mixed_gemm(m_dim: int, k_dim: int, n_dim: int):
 
     @T.prim_func
     def main(
-        x: T.Buffer((m_dim, k_dim), "bfloat16"),
-        w: T.Buffer((n_dim, k_dim), "bfloat16"),
-        c: T.Buffer((m_dim, n_dim), "float32"),
+        x: T.Tensor((m_dim, k_dim), "bfloat16"),
+        w: T.Tensor((n_dim, k_dim), "bfloat16"),
+        c: T.Tensor((m_dim, n_dim), "float32"),
     ):
         with T.Kernel(num_blocks) as bx:
             res = T.alloc_l0c((tile_m, tile_n), "float32")
@@ -287,6 +290,11 @@ def test_pto_tvm_ffi_mixed_cube_vector_gemm():
     torch.testing.assert_close(c.cpu(), expected, atol=1e-2, rtol=1e-2)
 
 
+@tilelang.testing.requires_package("ptodsl")
+@pytest.mark.skipif(
+    shutil.which("ptoas") is None or shutil.which("bisheng") is None,
+    reason="Requires PTO toolchain (ptoas and bisheng)",
+)
 def test_pto_tvm_ffi_source_accessors():
     n, tile = 64, 32
     kernel = tilelang.compile(vector_add(n, tile), target="pto", out_idx=-1, execution_backend="tvm_ffi")
@@ -313,7 +321,7 @@ def test_pto_tvm_ffi_export_library_roundtrip(tmp_path, monkeypatch):
     library = tmp_path / "kernel.so"
     kernel.export_library(str(library))
 
-    module = tilelang.tvm.runtime.load_module(str(library))
+    module = tvm_ffi.load_module(str(library))
     entry = module.get_function("main", query_imports=True)
     install_torch_npu_stream_exchange()
     # The callee-allocated-output ABI takes the inputs plus one extra Torch

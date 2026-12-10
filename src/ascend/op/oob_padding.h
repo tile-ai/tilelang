@@ -17,8 +17,8 @@
 #include "ascend/layout/ascend_layouts.h"
 #include "ascend/op/copy.h"
 #include "layout/layout.h"
+#include "support/analyzer_context.h"
 
-#include <tvm/arith/analyzer.h>
 #include <tvm/tirx/expr.h>
 #include <tvm/tirx/stmt.h>
 
@@ -50,14 +50,15 @@ enum class DMAPath {
  * \return The matching Ascend DMA route, or DMAPath::kNone when the copy is
  * not handled by an Ascend DMA instruction.
  */
-DMAPath GetDMAPath(const Buffer &src, const Buffer &dst);
+DMAPath GetDMAPath(const tirx::TensorVar &src, const tirx::TensorVar &dst);
 
 /*!
- * \brief Look up a view's inferred Layout by Buffer identity. Storage aliases
- * may have distinct layouts; an unannotated memory view has no entry here.
+ * \brief Look up a view's inferred Layout by TensorVar identity. Storage
+ * aliases may have distinct layouts; an unannotated memory view has no entry
+ * here.
  */
-Optional<Layout> FindLayoutForBuffer(const LayoutMap &layout_map,
-                                     const Buffer &buffer);
+ffi::Optional<Layout> FindLayoutForBuffer(const LayoutMap &layout_map,
+                                          const tirx::TensorVar &buffer);
 
 /*!
  * \brief Result of clamping a DMA copy's ranges to stay in bounds.
@@ -81,7 +82,7 @@ struct BoundedDMACopyRanges {
  * Pairs non-singleton axes between src and dst (swapping the trailing two for a
  * transposed copy) and shrinks any axis whose range exceeds the buffer shape.
  * Each paired non-singleton tile origin is required to start in bounds
- * (`0 <= min < shape`); only the upper end of the tile may exceed its shape.
+ * (`0 <= begin < shape`); only the upper end of the tile may exceed its shape.
  * Negative or fully out-of-bounds non-singleton origins are outside this
  * helper's contract, except for the leading batch axis of 3-D GM->L1 copies:
  * nonnegative batch origins may be fully out of bounds and skip the copy.
@@ -91,7 +92,7 @@ struct BoundedDMACopyRanges {
  * unsupported.
  */
 BoundedDMACopyRanges ClampDMACopyTail(const AscendCopyNode &op,
-                                      arith::Analyzer *analyzer);
+                                      AnalyzerContext *analyzer);
 
 /*!
  * \brief Build a target-neutral tl.fill for an L1 buffer region.
@@ -100,7 +101,7 @@ BoundedDMACopyRanges ClampDMACopyTail(const AscendCopyNode &op,
  * exact write footprint. Ascend fill lowering converts it to
  * ascend_fill_l1 after scheduling, which codegen emits as asc_fill_l1.
  */
-Stmt MakeL1Fill(const Buffer &dst, const Array<Range> &region,
+Stmt MakeL1Fill(const tirx::TensorVar &dst, const Array<Range> &region,
                 const PrimExpr &value);
 
 /*!
@@ -109,10 +110,10 @@ Stmt MakeL1Fill(const Buffer &dst, const Array<Range> &region,
  *
  * \param valid_cols In-bounds column extent actually filled by the copy.
  */
-Optional<Stmt> MakeL1ColPadding(const AscendCopyNode &op,
-                                const AscendFractalLayoutInfo &layout,
-                                arith::Analyzer *analyzer,
-                                const PrimExpr &valid_cols);
+ffi::Optional<Stmt> MakeL1ColPadding(const AscendCopyNode &op,
+                                     const AscendFractalLayoutInfo &layout,
+                                     AnalyzerContext *analyzer,
+                                     const PrimExpr &valid_cols);
 
 /*!
  * \brief Emit a tl.fill for the row tail of a padded GM->L1 destination, or
@@ -121,10 +122,10 @@ Optional<Stmt> MakeL1ColPadding(const AscendCopyNode &op,
  * A full-row tail denotes a fully out-of-bounds non-singleton tile origin and
  * is omitted according to ClampDMACopyTail's origin contract.
  */
-Optional<Stmt> MakeL1RowPadding(const AscendCopyNode &op,
-                                const AscendFractalLayoutInfo &layout,
-                                arith::Analyzer *analyzer,
-                                const PrimExpr &valid_rows);
+ffi::Optional<Stmt> MakeL1RowPadding(const AscendCopyNode &op,
+                                     const AscendFractalLayoutInfo &layout,
+                                     AnalyzerContext *analyzer,
+                                     const PrimExpr &valid_rows);
 
 } // namespace ascend
 } // namespace tl

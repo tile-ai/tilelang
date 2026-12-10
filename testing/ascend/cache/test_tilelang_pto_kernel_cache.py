@@ -6,6 +6,7 @@ Mirrors the generic kernel-cache coverage in testing/python/cache/ for
 
 import json
 import os
+import shutil
 import subprocess
 import sys
 import uuid
@@ -83,6 +84,11 @@ def _deterministic_inputs(n):
     return a, b
 
 
+@tilelang.testing.requires_package("ptodsl")
+@pytest.mark.skipif(
+    shutil.which("ptoas") is None or shutil.which("bisheng") is None,
+    reason="Requires PTO toolchain (ptoas and bisheng)",
+)
 def test_pto_kernel_cache_layout(monkeypatch, tmp_path):
     """A cold compile stores exactly the PTOTVMFFIKernelCache artifacts."""
     cache_dir = _set_cache_dirs(monkeypatch, tmp_path)

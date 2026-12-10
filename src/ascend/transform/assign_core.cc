@@ -30,11 +30,14 @@
 #include <tvm/ffi/extra/structural_equal.h>
 #include <tvm/ffi/extra/structural_hash.h>
 #include <tvm/ffi/reflection/registry.h>
-#include <tvm/ir/function.h>
+#include <tvm/ir/expr.h>
+#include <tvm/ir/prim/expr.h>
+#include <tvm/ir/prim/op.h>
+#include <tvm/ir/stmt.h>
+#include <tvm/ir/transform.h>
 #include <tvm/runtime/logging.h>
-#include <tvm/tirx/analysis.h>
 #include <tvm/tirx/expr.h>
-#include <tvm/tirx/op.h>
+#include <tvm/tirx/function.h>
 #include <tvm/tirx/stmt_functor.h>
 #include <tvm/tirx/transform.h>
 
@@ -47,6 +50,7 @@
 #include "op/builtin.h"
 #include "op/utils.h"
 #include "support/check.h"
+#include "support/tirx_compat.h"
 
 namespace tvm {
 namespace tl {
@@ -57,7 +61,7 @@ using ffi::GetRef;
 
 namespace {
 
-static CoreMask GetCrossCorePipeCoreMask(const PrimExpr &pipe_arg) {
+static CoreMask GetCrossCorePipeCoreMask(const Expr &pipe_arg) {
   switch (task_analysis_detail::SpecialRegisterForCrossCorePipe(pipe_arg)) {
   case SpecialRegister::kPipeVector:
   case SpecialRegister::kPipeMTE3:
@@ -75,13 +79,13 @@ static CoreMask GetCrossCorePipeCoreMask(const PrimExpr &pipe_arg) {
   }
 }
 
-static Optional<Call> GetCrossCoreCall(const Call &call) {
+static ffi::Optional<Call> GetCrossCoreCall(const Call &call) {
   if (!task_analysis_detail::IsCrossCoreSyncCall(call.get())) {
     return std::nullopt;
   }
   ICHECK_EQ(call->args.size(), 3)
       << "ascend_cross_core_set_flag/wait_flag expects exactly 3 arguments";
-  const auto *mode = call->args[0].as<IntImmNode>();
+  const auto *mode = call->args[0].as<IntImmObj>();
   ICHECK(mode)
       << "Ascend AutoSchedule requires cross-core mode_id to be constant";
   return call;
@@ -93,15 +97,16 @@ static std::vector<Call> CollectCrossCoreCalls(const TaskNode *task) {
     std::vector<Call> calls;
 
   private:
-    void VisitExpr_(const CallNode *op) final {
+    ffi::Optional<ffi::VisitInterrupt> Visit_(const CallObj *op) final {
       Call call = GetRef<Call>(op);
-      if (GetCrossCoreCall(call).defined())
+      if (GetCrossCoreCall(call).has_value())
         calls.push_back(call);
-      StmtExprVisitor::VisitExpr_(op);
+      return StmtExprVisitor::Visit_(op);
     }
-  } collector;
-  collector(task->stmt);
-  return collector.calls;
+  };
+  auto collector = ffi::make_object<Collector>();
+  collector->Visit(task->stmt);
+  return std::move(collector->calls);
 }
 
 using CrossCoreCallMap = std::unordered_map<TaskNode *, std::vector<Call>>;
@@ -153,7 +158,8 @@ static void AssignCrossCoreTasksInList(
       task_capability &= availability.GetTaskReadCoreMask(control->task.get());
     }
     for (const Call &call : cross_core_calls.at(task)) {
-      CrossCorePlacement &placement = placement_for(task)[call->args[2]];
+      CrossCorePlacement &placement =
+          placement_for(task)[call->args[2].as_or_throw<PrimExpr>()];
       CoreMask pipe_core = GetCrossCorePipeCoreMask(call->args[1]);
       if (pipe_core == kCoreVector)
         pipe_core = vector_mask;
@@ -168,7 +174,7 @@ static void AssignCrossCoreTasksInList(
   std::unordered_map<TaskNode *, CoreMask> task_core_masks;
   for (TaskNode *task : scoped_tasks) {
     for (const Call &call : cross_core_calls.at(task)) {
-      const PrimExpr &flag_id = call->args[2];
+      PrimExpr flag_id = call->args[2].as_or_throw<PrimExpr>();
       const CrossCorePlacement &placement = placement_for(task).at(flag_id);
       CoreMask core_mask = placement.pipe_core_mask;
       CoreMask capability = placement.candidate_core_mask;
@@ -293,13 +299,15 @@ private:
   static CoreMask GetScalarMemoryMask(const TaskNode *task) {
     bool touches_vector_memory = false;
     bool touches_cube_memory = false;
-    auto scan = [&](const std::vector<BufferRegion> &regions) {
-      for (const BufferRegion &region : regions) {
-        if (IsSharedBuffer(region->buffer)) {
-          touches_vector_memory = true;
-        } else if (IsL1Buffer(region->buffer) || IsL0ABuffer(region->buffer) ||
-                   IsL0BBuffer(region->buffer) || IsL0CBuffer(region->buffer)) {
-          touches_cube_memory = true;
+    auto scan = [&](const std::vector<TensorRegion> &regions) {
+      for (const TensorRegion &region : regions) {
+        if (auto tv = region->source.as<tirx::TensorVar>()) {
+          if (IsSharedBuffer(*tv)) {
+            touches_vector_memory = true;
+          } else if (IsL1Buffer(*tv) || IsL0ABuffer(*tv) ||
+                     IsL0BBuffer(*tv) || IsL0CBuffer(*tv)) {
+            touches_cube_memory = true;
+          }
         }
       }
     };
@@ -320,11 +328,13 @@ private:
 
   static CoreMask GetMte2Mask(const TaskNode *task) {
     CoreMask result = kCoreUnassigned;
-    for (const BufferRegion &region : task->GetWriteRegions()) {
-      if (IsL1Buffer(region->buffer))
-        result |= kCoreCube;
-      else if (IsSharedBuffer(region->buffer))
-        result |= kCoreVector;
+    for (const TensorRegion &region : task->GetWriteRegions()) {
+      if (auto tv = region->source.as<tirx::TensorVar>()) {
+        if (IsL1Buffer(*tv))
+          result |= kCoreCube;
+        else if (IsSharedBuffer(*tv))
+          result |= kCoreVector;
+      }
     }
     return result == kCoreUnassigned ? kCoreVector : result;
   }
@@ -406,12 +416,12 @@ void AssignCoreMasks(std::vector<std::shared_ptr<IRStructure>> &root,
 
 tvm::transform::Pass AssignCore() {
   using namespace tirx::transform;
-  auto pass_func = [](PrimFunc func, const IRModule &,
-                      const tvm::transform::PassContext &) -> PrimFunc {
+  auto pass_func = [](tirx::Function func, const IRModule &,
+                      const tvm::transform::PassContext &) -> tirx::Function {
     return RewriteTilelangKernels(
         std::move(func), "AssignCore",
         [](const TilelangKernelContext &context) {
-          SBlock root = context.root;
+          RegionStmt root = context.root;
           if (context.outer_sid.has_value())
             root = SubcoreProjector::Rewrite(root, context.outer_ctx,
                                              context.outer_sid.value());
@@ -422,7 +432,7 @@ tvm::transform::Pass AssignCore() {
           return EncodeScheduledTIR(std::move(scheduled_tir));
         });
   };
-  return CreatePrimFuncPass(pass_func, 0, "tl.AssignCore", {});
+  return CreateFunctionPass(pass_func, 0, "tl.AssignCore");
 }
 
 TVM_FFI_STATIC_INIT_BLOCK() {

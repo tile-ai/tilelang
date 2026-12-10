@@ -507,6 +507,20 @@ class HostDeviceSplitter : public StmtExprMutator {
     local_var_init_ = std::move(local_var_init);
   }
 
+  void SetAscendBufferAddresses(Map<Var, IntImm> ascend_buffer_addresses) {
+    ascend_buffer_addresses_ = std::move(ascend_buffer_addresses);
+  }
+
+  void SetAivStorageMap(Map<Var, IntImm> aiv_storage_map) {
+    aiv_storage_map_ = std::move(aiv_storage_map);
+    has_aiv_storage_map_ = true;
+  }
+
+  void SetBufferAliasMap(Map<Var, Array<Var>> buffer_alias_map) {
+    buffer_alias_map_ = std::move(buffer_alias_map);
+    has_buffer_alias_map_ = true;
+  }
+
   UnchangedOr<Any> Mutate(AnyView input, InplaceMode inplace_mode) override {
     if (input.as<ExprObj>()) return ffi::Unchanged();
     return StmtExprMutator::Mutate(input, inplace_mode);
@@ -834,6 +848,38 @@ class HostDeviceSplitter : public StmtExprMutator {
     if (!local_var_init_.empty()) {
       device_attrs.Set(tl::attr::kLocalVarInit, local_var_init_);
     }
+    auto remap_device_var = [&](const Var &v) -> Var {
+      if (auto it = full_var_remap.find(v.get()); it != full_var_remap.end()) {
+        return it->second;
+      }
+      return v;
+    };
+    if (!ascend_buffer_addresses_.empty()) {
+      Map<Var, IntImm> remapped_addrs;
+      for (const auto &[k, v] : ascend_buffer_addresses_) {
+        remapped_addrs.Set(remap_device_var(k), v);
+      }
+      device_attrs.Set(tl::attr::kAscendBufferAddresses, std::move(remapped_addrs));
+    }
+    if (has_aiv_storage_map_ || !aiv_storage_map_.empty()) {
+      Map<Var, IntImm> remapped_aiv;
+      for (const auto &[k, v] : aiv_storage_map_) {
+        remapped_aiv.Set(remap_device_var(k), v);
+      }
+      device_attrs.Set(tl::attr::kAivStorageMap, std::move(remapped_aiv));
+    }
+    if (has_buffer_alias_map_ || !buffer_alias_map_.empty()) {
+      Map<Var, Array<Var>> remapped_aliases;
+      for (const auto &[k, arr] : buffer_alias_map_) {
+        Array<Var> new_arr;
+        new_arr.reserve(arr.size());
+        for (const Var &v : arr) {
+          new_arr.push_back(remap_device_var(v));
+        }
+        remapped_aliases.Set(remap_device_var(k), std::move(new_arr));
+      }
+      device_attrs.Set(tl::attr::kBufferAliasMap, std::move(remapped_aliases));
+    }
     if (auto has_tma = cur_func_->attrs->dict.Get(tl::kHasTMA)) {
       device_attrs.Set(tl::kHasTMA, has_tma.value());
     }
@@ -899,6 +945,11 @@ class HostDeviceSplitter : public StmtExprMutator {
   Map<String, Any> smem_alignment_map_;
   Map<Var, String> dtype_tags_;
   Map<Var, PrimExpr> local_var_init_;
+  Map<Var, IntImm> ascend_buffer_addresses_;
+  Map<Var, IntImm> aiv_storage_map_;
+  bool has_aiv_storage_map_{false};
+  Map<Var, Array<Var>> buffer_alias_map_;
+  bool has_buffer_alias_map_{false};
   std::vector<HostAssumeInfo> host_assumes_;
 };
 
@@ -913,20 +964,17 @@ tirx::Function SplitHostDevice(
   // Propagate non-restrict parameter list from host func to device kernels.
   if (auto opt = func->GetAttr<Array<Var>>(tl::attr::kNonRestrictParams)) {
     splitter->SetNonRestrictParams(opt.value());
-    func = tvm::WithoutAttr(std::move(func), tl::attr::kNonRestrictParams);
   }
   // Propagate cluster_dims from host func to device kernel.
   if (auto opt = func->attrs->dict.Get("cluster_dims")) {
     if (auto arr = opt.value().try_cast<Array<Any>>()) {
       splitter->SetClusterDims(arr.value());
     }
-    func = tvm::WithoutAttr(std::move(func), "cluster_dims");
   }
   // Propagate per-buffer shared-memory alignment requirements onto the device
   // kernel, where MergeSharedMemoryAllocations consumes them.
   if (auto opt = func->GetAttr<Map<String, Any>>(tl::kSmemAlignmentMap)) {
     splitter->SetSmemAlignmentMap(opt.value());
-    func = tvm::WithoutAttr(std::move(func), tl::kSmemAlignmentMap);
   }
   // Propagate Scheme A dtype tags onto the device kernel.
   if (auto opt = func->GetAttr<Map<Var, String>>(tl::kDtypeTagsAttr)) {
@@ -936,10 +984,22 @@ tirx::Function SplitHostDevice(
   if (auto opt = func->GetAttr<Map<Var, PrimExpr>>(tl::attr::kLocalVarInit)) {
     splitter->SetLocalVarInit(opt.value());
   }
+  // Propagate Ascend on-chip buffer contracts onto the device kernel and strip
+  // them from the host wrapper once a device split actually occurs.
+  if (auto opt = func->GetAttr<Map<Var, IntImm>>(tl::attr::kAscendBufferAddresses)) {
+    splitter->SetAscendBufferAddresses(opt.value());
+  }
+  if (auto opt = func->GetAttr<Map<Var, IntImm>>(tl::attr::kAivStorageMap)) {
+    splitter->SetAivStorageMap(opt.value());
+  }
+  if (auto opt = func->GetAttr<Map<Var, Array<Var>>>(tl::attr::kBufferAliasMap)) {
+    splitter->SetBufferAliasMap(opt.value());
+  }
 
   auto body_result = splitter->Mutate(
       func->body,
       func.unique() ? InplaceMode::kAllow : InplaceMode::kDisallow);
+  bool did_split = splitter->found_device_region();
   if (!body_result.UnchangedOrSameAs(func->body)) {
     func.CopyOnWrite()->body = SeqStmt(std::move(body_result).ValueUnchecked());
   } else if (!splitter->found_device_region()) {
@@ -951,8 +1011,20 @@ tirx::Function SplitHostDevice(
           Stmt forced = splitter->ForceSplit(func->body, device_target);
           if (!forced.same_as(func->body)) {
             func.CopyOnWrite()->body = SeqStmt(std::move(forced));
+            did_split = true;
           }
         }
+      }
+    }
+  }
+  if (did_split && func->attrs.defined()) {
+    for (const char *key : {tl::attr::kNonRestrictParams, "cluster_dims",
+                            tl::kSmemAlignmentMap,
+                            tl::attr::kAscendBufferAddresses,
+                            tl::attr::kAivStorageMap,
+                            tl::attr::kBufferAliasMap}) {
+      if (func->attrs->dict.count(key) > 0) {
+        func = tvm::WithoutAttr(std::move(func), key);
       }
     }
   }

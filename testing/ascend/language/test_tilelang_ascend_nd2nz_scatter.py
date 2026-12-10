@@ -10,7 +10,7 @@ import torch
 import tilelang
 import tilelang.ascend.language as T
 import tilelang.testing
-from tilelang import tvm
+import tvm_tirx as tvm
 from tilelang.layout import make_ascend_compact_nz_layout, make_ascend_nz_layout
 
 
@@ -101,6 +101,7 @@ def test_manual_mixed_pipeline_shares_sub_block_id():
     assert "asc_copy_ub2gm_align" in source
 
 
+@tilelang.testing.requires_ascend
 @pytest.mark.parametrize(
     "sd,dd,inside_vf",
     [

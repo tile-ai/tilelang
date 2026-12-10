@@ -29,7 +29,7 @@ if REPO_ROOT not in sys.path:
 
 os.environ["TILELANG_DISABLE_DATA_RACE_CHECK"] = "1"
 
-import torch_npu  # noqa: E402,F401  (import before tilelang/ptodsl)
+torch_npu = pytest.importorskip("torch_npu")  # noqa: E402,F401  (import before tilelang/ptodsl)
 import tilelang  # noqa: E402
 import tilelang.ascend.language as T  # noqa: E402
 

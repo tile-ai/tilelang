@@ -140,12 +140,20 @@ def alloc_var(dtype: DType, init: Expr | int | float | None = None) -> Var:
     if dtype is _ptr_sentinel:
         dtype = _dtypes.int64
 
+    is_handle = dtype == "handle" or str(dtype) == "handle"
+    if is_handle:
+        dtype = _dtypes.uint64
+
     buffer = _alloc_tensor_var([1], dtype, scope="local.var")
+    if is_handle:
+        record_tensor_dtype_tag(buffer, "handle")
     if init is not None:
         # Always emit an explicit TensorStore for reliable initialisation across
         # all backends (e.g. HIP codegen silently dropped literal metadata attrs).
         storage_dtype, _ = split_storage_dtype_and_tag(dtype)
-        if isinstance(init, (bool, int, float)):
+        if is_handle and isinstance(getattr(init, "ty", None), ir.PtrType):
+            init = tirx.reinterpret(init, ty="uint64")
+        elif isinstance(init, (bool, int, float)):
             init = ir.const(init, storage_dtype)
         elif isinstance(init, (IntImm, FloatImm)):
             init = tl_dtype(dtype)(init)

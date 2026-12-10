@@ -174,6 +174,7 @@ def make_input(n: int, torch_dtype: torch.dtype, value_kind: str) -> torch.Tenso
     return x.to(torch_dtype)
 
 
+@tilelang.testing.requires_ascend
 @pytest.mark.parametrize("case", CASES, ids=[c[0] for c in CASES])
 def test_simdvf_cast(case):
     name, in_tl_dtype, out_tl_dtype, in_torch_dtype, out_torch_dtype, value_kind = case

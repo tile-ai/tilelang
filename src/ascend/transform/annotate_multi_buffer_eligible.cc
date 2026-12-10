@@ -32,10 +32,15 @@
  */
 #include <tvm/ffi/container/array.h>
 #include <tvm/ffi/reflection/registry.h>
+#include <tvm/ir/expr.h>
+#include <tvm/ir/op.h>
+#include <tvm/ir/prim/expr.h>
+#include <tvm/ir/prim/op.h>
+#include <tvm/ir/stmt.h>
 #include <tvm/ir/transform.h>
-#include <tvm/tirx/analysis.h>
-#include <tvm/tirx/builtin.h>
-#include <tvm/tirx/op.h>
+#include <tvm/tirx/expr.h>
+#include <tvm/tirx/function.h>
+#include <tvm/tirx/op/region.h>
 #include <tvm/tirx/stmt.h>
 #include <tvm/tirx/stmt_functor.h>
 #include <tvm/tirx/transform.h>
@@ -46,13 +51,18 @@
 #include <utility>
 #include <vector>
 
+#include "ascend/transform/auto_schedule/ir_structure.h"
 #include "ascend/transform/auto_schedule/kernel_rewriter.h"
 #include "ascend/transform/auto_schedule/memory_detector.h"
 #include "ascend/transform/auto_schedule/multi_buffer.h"
 #include "ascend/transform/auto_schedule/scheduled_tir.h"
 #include "ascend/transform/buffer_version.h"
 #include "op/builtin.h"
+#include "op/utils.h"
+#include "support/check.h"
+#include "support/tirx_compat.h"
 #include "transform/common/attr.h"
+#include "transform/common/stmt_attr_utils.h"
 
 namespace tvm {
 namespace tl {
@@ -63,22 +73,23 @@ using namespace ffi;
 
 namespace {
 
-using StorageSet = std::unordered_set<Var, ObjectPtrHash, ObjectPtrEqual>;
+using StorageSet =
+    std::unordered_set<Var, ffi::ObjectPtrHash, ffi::ObjectPtrEqual>;
 using ControlStorageClaims =
     std::unordered_map<ControlNode *, std::vector<Var>>;
 
 Array<Var> NormalizeEligibleStorages(const Any &annotation) {
   Array<Var> result;
   StorageSet seen;
-  for (const Any &item : Downcast<Array<Any>>(annotation)) {
-    Var storage;
-    if (auto buffer = item.try_cast<Buffer>()) {
-      storage = buffer.value()->data;
+  for (const Any &item : annotation.as_or_throw<Array<Any>>()) {
+    Var storage{ffi::UnsafeInit{}};
+    if (auto tv = item.try_cast<tirx::TensorVar>()) {
+      storage = tv.value();
     } else if (auto var = item.try_cast<Var>()) {
       storage = var.value();
     } else {
       LOG(FATAL) << "'" << kMultiBufferEligible
-                 << "' entries must be Buffer or Var objects, got " << item;
+                 << "' entries must be TensorVar or Var objects, got " << item;
     }
     if (seen.insert(storage).second)
       result.push_back(storage);
@@ -173,275 +184,458 @@ AccessOrder AssumeForExecutes(AccessOrder body) {
                                                : body;
 }
 
-class WriteFirstClassifier : public StmtExprVisitor {
+class WriteFirstClassifier {
 public:
-  explicit WriteFirstClassifier(bool physical_reads = false)
-      : physical_reads_(physical_reads) {}
+  explicit WriteFirstClassifier(bool physical_reads = false,
+                                TensorStorageRootMap storage_roots = {})
+      : impl_(ffi::make_object<Impl>(physical_reads,
+                                     std::move(storage_roots))) {}
 
   AccessOrder Classify(const Stmt &s, const Var &storage) {
-    target_storage_ = storage;
-    result_ = AccessOrder::kUntouched;
-    StmtExprVisitor::VisitStmt(s);
-    return result_;
+    return impl_->Classify(s, storage);
   }
 
   AccessOrder Classify(const PrimExpr &e, const Var &storage) {
-    target_storage_ = storage;
-    result_ = AccessOrder::kUntouched;
-    StmtExprVisitor::VisitExpr(e);
-    return result_;
+    return impl_->Classify(e, storage);
   }
 
 private:
-  bool physical_reads_;
-  Var target_storage_;
-  AccessOrder result_ = AccessOrder::kUntouched;
+  class Impl : public StmtExprVisitor {
+   public:
+    using StmtExprVisitor::Visit;
+    using StmtExprVisitor::Visit_;
 
-  // Dispatch short-circuit: skip further work once a terminal is reached.
-  void VisitStmt(const Stmt &s) final {
-    if (IsTerminal(result_))
-      return;
-    StmtExprVisitor::VisitStmt(s);
-  }
-  void VisitExpr(const PrimExpr &e) final {
-    if (IsTerminal(result_))
-      return;
-    StmtExprVisitor::VisitExpr(e);
-  }
+    Impl(bool physical_reads, TensorStorageRootMap storage_roots)
+        : physical_reads_(physical_reads),
+          storage_roots_(std::move(storage_roots)) {}
 
-  template <typename F> AccessOrder ClassifyLocal(F f) {
-    AccessOrder saved = result_;
-    result_ = AccessOrder::kUntouched;
-    f();
-    AccessOrder local = result_;
-    result_ = saved;
-    return local;
-  }
+    AccessOrder Classify(const Stmt &s, const Var &storage) {
+      target_storage_ = storage;
+      result_ = AccessOrder::kUntouched;
+      Visit(s);
+      return result_;
+    }
 
-  void VisitExpr_(const BufferLoadNode *op) final {
-    for (const auto &idx : op->indices) {
-      VisitExpr(idx);
+    AccessOrder Classify(const PrimExpr &e, const Var &storage) {
+      target_storage_ = storage;
+      result_ = AccessOrder::kUntouched;
+      Visit(e);
+      return result_;
+    }
+
+   private:
+    bool physical_reads_;
+    TensorStorageRootMap storage_roots_;
+    Var target_storage_{ffi::UnsafeInit{}};
+    AccessOrder result_ = AccessOrder::kUntouched;
+
+    bool MatchesTarget(const Expr &source) const {
+      if (auto v = source.as<Var>()) {
+        return ResolveTensorStorageRoot(v.value(), storage_roots_)
+            .same_as(target_storage_);
+      }
+      return false;
+    }
+
+    template <typename F> AccessOrder ClassifyLocal(F f) {
+      AccessOrder saved = result_;
+      result_ = AccessOrder::kUntouched;
+      f();
+      AccessOrder local = result_;
+      result_ = saved;
+      return local;
+    }
+
+    ffi::Optional<ffi::VisitInterrupt> Visit(ffi::AnyView value) final {
       if (IsTerminal(result_))
-        return;
+        return ffi::VisitInterrupt{};
+      return StmtExprVisitor::Visit(value);
     }
-    if (target_storage_.same_as(op->buffer->data))
-      result_ = AccessOrder::kReadFirst;
-  }
 
-  void VisitStmt_(const BufferStoreNode *op) final {
-    // value first, then indices, then the store itself.
-    VisitExpr(op->value);
-    if (IsTerminal(result_))
-      return;
-    for (const auto &idx : op->indices) {
-      VisitExpr(idx);
+    ffi::Optional<ffi::VisitInterrupt> Visit_(const TensorLoadObj *op) final {
+      for (const auto &idx : op->indices) {
+        Visit(idx);
+        if (IsTerminal(result_))
+          return ffi::VisitInterrupt{};
+      }
+      if (MatchesTarget(op->source))
+        result_ = AccessOrder::kReadFirst;
+      return IsTerminal(result_) ? ffi::Optional<ffi::VisitInterrupt>(
+                                       ffi::VisitInterrupt{})
+                                 : std::nullopt;
+    }
+
+    ffi::Optional<ffi::VisitInterrupt> Visit_(const TensorStoreObj *op) final {
+      // value first, then indices, then the store itself.
+      Visit(op->value);
       if (IsTerminal(result_))
-        return;
+        return ffi::VisitInterrupt{};
+      for (const auto &idx : op->indices) {
+        Visit(idx);
+        if (IsTerminal(result_))
+          return ffi::VisitInterrupt{};
+      }
+      if (MatchesTarget(op->dest))
+        result_ = AccessOrder::kWriteFirst;
+      return IsTerminal(result_) ? ffi::Optional<ffi::VisitInterrupt>(
+                                       ffi::VisitInterrupt{})
+                                 : std::nullopt;
     }
-    if (target_storage_.same_as(op->buffer->data))
-      result_ = AccessOrder::kWriteFirst;
-  }
 
-  void VisitStmt_(const SeqStmtNode *op) final {
-    for (const auto &s : op->seq) {
-      VisitStmt(s);
+    ffi::Optional<ffi::VisitInterrupt> Visit_(const TensorRegionObj *op) final {
+      for (const Range &r : op->region) {
+        Visit(r->begin);
+        if (IsTerminal(result_))
+          return ffi::VisitInterrupt{};
+        Visit(r->extent);
+        if (IsTerminal(result_))
+          return ffi::VisitInterrupt{};
+      }
+      if (MatchesTarget(op->source))
+        result_ = AccessOrder::kReadFirst;
+      return IsTerminal(result_) ? ffi::Optional<ffi::VisitInterrupt>(
+                                       ffi::VisitInterrupt{})
+                                 : std::nullopt;
+    }
+
+    ffi::Optional<ffi::VisitInterrupt> Visit_(const SeqStmtObj *op) final {
+      for (const auto &s : op->seq) {
+        Visit(s);
+        if (IsTerminal(result_))
+          return ffi::VisitInterrupt{};
+      }
+      return std::nullopt;
+    }
+
+    ffi::Optional<ffi::VisitInterrupt> Visit_(const EvaluateObj *op) final {
+      return Visit(op->value);
+    }
+
+    ffi::Optional<ffi::VisitInterrupt> Visit_(const ForObj *op) final {
+      Visit(op->begin);
       if (IsTerminal(result_))
-        return;
-    }
-  }
-
-  void VisitStmt_(const EvaluateNode *op) final { VisitExpr(op->value); }
-
-  void VisitStmt_(const ForNode *op) final {
-    VisitExpr(op->min);
-    if (IsTerminal(result_))
-      return;
-    VisitExpr(op->extent);
-    if (IsTerminal(result_))
-      return;
-    if (op->step.has_value()) {
-      VisitExpr(op->step.value());
+        return ffi::VisitInterrupt{};
+      Visit(op->end);
       if (IsTerminal(result_))
-        return;
-    }
-    auto body = ClassifyLocal([&] { VisitStmt(op->body); });
-    result_ = SeqCompose(result_, AssumeForExecutes(body));
-  }
-
-  void VisitStmt_(const IfThenElseNode *op) final {
-    VisitExpr(op->condition);
-    if (IsTerminal(result_))
-      return;
-    auto t = ClassifyLocal([&] { VisitStmt(op->then_case); });
-    AccessOrder branch;
-    if (op->else_case) {
-      auto e = ClassifyLocal([&] { VisitStmt(op->else_case.value()); });
-      branch = MergeIfThenElse(t, e);
-    } else {
-      branch = MergeIfThenOnly(t);
-    }
-    result_ = SeqCompose(result_, branch);
-  }
-
-  void VisitStmt_(const BindNode *op) final { VisitExpr(op->value); }
-
-  void VisitStmt_(const AttrStmtNode *op) final {
-    if (CanRewriteMultiBufferAttrNode(op->attr_key, op->node)) {
-      VisitExpr(Downcast<PrimExpr>(op->node));
+        return ffi::VisitInterrupt{};
+      Visit(op->step);
       if (IsTerminal(result_))
-        return;
-    }
-    VisitExpr(op->value);
-    if (IsTerminal(result_))
-      return;
-    VisitStmt(op->body);
-  }
-
-  void VisitStmt_(const WhileNode *op) final {
-    VisitExpr(op->condition);
-    if (IsTerminal(result_))
-      return;
-    auto body = ClassifyLocal([&] { VisitStmt(op->body); });
-    result_ = SeqCompose(result_,
-                         DemoteIfNotMustExecute(body, /*must_execute=*/false));
-  }
-
-  void VisitStmt_(const SBlockNode *op) final {
-    // Reduce-init runs only on the first iteration of the surrounding loop;
-    // its writes are not guaranteed across iterations -> kMaybeWriteFirst.
-    if (op->init.defined()) {
-      auto init = ClassifyLocal([&] { VisitStmt(op->init.value()); });
-      AccessOrder init_eff = init;
-      if (init == AccessOrder::kWriteFirst)
-        init_eff = AccessOrder::kMaybeWriteFirst;
-      result_ = SeqCompose(result_, init_eff);
+        return ffi::VisitInterrupt{};
+      tl::VisitAnnotationsMapWith(
+          op->annotations,
+          [this](const Expr &e) {
+            if (!IsTerminal(result_))
+              Visit(e);
+          },
+          [this](const Var &v) {
+            if (!IsTerminal(result_))
+              Visit(v);
+          });
       if (IsTerminal(result_))
-        return;
+        return ffi::VisitInterrupt{};
+      auto body = ClassifyLocal([&] { Visit(op->body); });
+      result_ = SeqCompose(result_, AssumeForExecutes(body));
+      return IsTerminal(result_) ? ffi::Optional<ffi::VisitInterrupt>(
+                                       ffi::VisitInterrupt{})
+                                 : std::nullopt;
     }
-    VisitStmt(op->body);
-  }
 
-  void VisitStmt_(const SBlockRealizeNode *op) final {
-    VisitExpr(op->predicate);
-    if (IsTerminal(result_))
-      return;
-    bool must_execute = false;
-    if (const auto *imm = op->predicate.as<IntImmNode>())
-      must_execute = (imm->value != 0);
-    auto body = ClassifyLocal([&] { VisitStmt(op->block); });
-    result_ = SeqCompose(result_, DemoteIfNotMustExecute(body, must_execute));
-  }
+    ffi::Optional<ffi::VisitInterrupt> Visit_(const IfObj *op) final {
+      Visit(op->condition);
+      if (IsTerminal(result_))
+        return ffi::VisitInterrupt{};
+      auto t = ClassifyLocal([&] { Visit(op->then_case); });
+      AccessOrder branch;
+      if (op->else_case.has_value()) {
+        auto e = ClassifyLocal([&] { Visit(op->else_case.value()); });
+        branch = MergeIfThenElse(t, e);
+      } else {
+        branch = MergeIfThenOnly(t);
+      }
+      result_ = SeqCompose(result_, branch);
+      return IsTerminal(result_) ? ffi::Optional<ffi::VisitInterrupt>(
+                                       ffi::VisitInterrupt{})
+                                 : std::nullopt;
+    }
 
-  void VisitExpr_(const CallNode *op) final {
-    if (physical_reads_) {
-      // Some TileOps encode a destination as `w` even when they accumulate
-      // onto it (for example reduce(clear=false)). Reuse physical access
-      // accounting for the input side; this does not require dense writes.
-      MemoryAccessDetector accesses(
-          MemoryAccessDetector::AccessMode::kPhysical);
-      accesses.Analyze(Evaluate(ffi::GetRef<Call>(op)));
-      for (const BufferRegion &read : accesses.GetReadRegions()) {
-        if (read->buffer->data.same_as(target_storage_)) {
-          result_ = AccessOrder::kReadFirst;
-          return;
+    ffi::Optional<ffi::VisitInterrupt> Visit_(const BindObj *op) final {
+      return Visit(op->value);
+    }
+
+    ffi::Optional<ffi::VisitInterrupt> Visit_(const RegionStmtObj *op) final {
+      for (const Expr &arg : op->args) {
+        Visit(arg);
+        if (IsTerminal(result_))
+          return ffi::VisitInterrupt{};
+      }
+      if (op->attrs.defined()) {
+        tl::VisitAnnotationsMapWith(
+            op->attrs->dict,
+            [this](const Expr &e) {
+              if (!IsTerminal(result_))
+                Visit(e);
+            },
+            [this](const Var &v) {
+              if (!IsTerminal(result_))
+                Visit(v);
+            });
+        if (IsTerminal(result_))
+          return ffi::VisitInterrupt{};
+      }
+      return Visit(op->body);
+    }
+
+    ffi::Optional<ffi::VisitInterrupt> Visit_(const WhileObj *op) final {
+      Visit(op->condition);
+      if (IsTerminal(result_))
+        return ffi::VisitInterrupt{};
+      auto body = ClassifyLocal([&] { Visit(op->body); });
+      result_ = SeqCompose(
+          result_, DemoteIfNotMustExecute(body, /*must_execute=*/false));
+      return IsTerminal(result_) ? ffi::Optional<ffi::VisitInterrupt>(
+                                       ffi::VisitInterrupt{})
+                                 : std::nullopt;
+    }
+
+    ffi::Optional<ffi::VisitInterrupt> Visit_(const CallObj *op) final {
+      if (physical_reads_) {
+        // Some TileOps encode a destination as `w` even when they accumulate
+        // onto it (for example reduce(clear=false)). Reuse physical access
+        // accounting for the input side; this does not require dense writes.
+        MemoryAccessDetector accesses(
+            MemoryAccessDetector::AccessMode::kPhysical, {}, storage_roots_);
+        accesses.Analyze(Evaluate(ffi::GetRef<Call>(op)));
+        for (const TensorRegion &read : accesses.GetReadRegions()) {
+          if (MatchesTarget(read->source)) {
+            result_ = AccessOrder::kReadFirst;
+            return ffi::VisitInterrupt{};
+          }
         }
       }
-    }
-    static const Op &region_op = region();
-    static const auto access_ptr_op = Op::Get("tl.access_ptr");
+      static const Op &region_op = tl::region();
+      static const Op &access_ptr_op = tl::access_ptr();
 
-    if (op->op.same_as(region_op)) {
-      HandleRegionCall(op);
-      return;
-    }
-    if (op->op.same_as(access_ptr_op)) {
-      HandleAccessPtrCall(op);
-      return;
-    }
-    for (const auto &arg : op->args) {
-      VisitExpr(arg);
-      if (IsTerminal(result_))
-        return;
-    }
-  }
+      if (op->op.same_as(region_op)) {
+        HandleRegionCall(op);
+        return IsTerminal(result_) ? ffi::Optional<ffi::VisitInterrupt>(
+                                         ffi::VisitInterrupt{})
+                                   : std::nullopt;
+      }
+      if (op->op.same_as(access_ptr_op)) {
+        HandleAccessPtrCall(op);
+        return IsTerminal(result_) ? ffi::Optional<ffi::VisitInterrupt>(
+                                         ffi::VisitInterrupt{})
+                                   : std::nullopt;
+      }
 
-  // tl.region(BufferLoad(buf, indices...), access_type, extents...)
-  //   access_type: bit 0 = read, bit 1 = write.
-  void HandleRegionCall(const CallNode *op) {
-    if (op->args.size() < 2) {
+      bool has_tensor_region_arg = false;
       for (const auto &arg : op->args) {
-        VisitExpr(arg);
-        if (IsTerminal(result_))
-          return;
+        if (arg.as<TensorRegionObj>() != nullptr) {
+          has_tensor_region_arg = true;
+          break;
+        }
       }
-      return;
-    }
-    const auto *bl = op->args[0].as<BufferLoadNode>();
-    const auto *mode = op->args[1].as<IntImmNode>();
-    if (!bl || !mode) {
-      for (const auto &arg : op->args) {
-        VisitExpr(arg);
+      if (has_tensor_region_arg) {
+        for (const auto &arg : op->args) {
+          if (const auto *tr = arg.as<TensorRegionObj>()) {
+            for (const Range &r : tr->region) {
+              Visit(r->begin);
+              if (IsTerminal(result_))
+                return ffi::VisitInterrupt{};
+              Visit(r->extent);
+              if (IsTerminal(result_))
+                return ffi::VisitInterrupt{};
+            }
+          } else {
+            Visit(arg);
+            if (IsTerminal(result_))
+              return ffi::VisitInterrupt{};
+          }
+        }
+        tl::VisitCallAttrsWith(
+            op->attrs,
+            [this](const Expr &e) {
+              if (!IsTerminal(result_))
+                Visit(e);
+            },
+            [this](const Var &v) {
+              if (!IsTerminal(result_))
+                Visit(v);
+            });
         if (IsTerminal(result_))
-          return;
+          return ffi::VisitInterrupt{};
+        MemoryAccessDetector accesses(
+            MemoryAccessDetector::AccessMode::kLogical, {}, storage_roots_);
+        accesses.Analyze(Evaluate(ffi::GetRef<Call>(op)));
+        for (const TensorRegion &read : accesses.GetReadRegions()) {
+          if (MatchesTarget(read->source)) {
+            result_ = AccessOrder::kReadFirst;
+            return ffi::VisitInterrupt{};
+          }
+        }
+        for (const Var &opaque : accesses.GetOpaqueAccessVars()) {
+          if (MatchesTarget(opaque)) {
+            result_ = AccessOrder::kReadFirst;
+            return ffi::VisitInterrupt{};
+          }
+        }
+        for (const TensorRegion &write : accesses.GetWriteRegions()) {
+          if (MatchesTarget(write->source)) {
+            result_ = AccessOrder::kWriteFirst;
+            return ffi::VisitInterrupt{};
+          }
+        }
+        return std::nullopt;
       }
-      return;
-    }
-    for (const auto &idx : bl->indices) {
-      VisitExpr(idx);
-      if (IsTerminal(result_))
-        return;
-    }
-    for (size_t i = 2; i < op->args.size(); ++i) {
-      VisitExpr(op->args[i]);
-      if (IsTerminal(result_))
-        return;
-    }
-    if (target_storage_.same_as(bl->buffer->data)) {
-      int m = mode->value;
-      if (m & 1)
-        result_ = AccessOrder::kReadFirst;
-      else if (m & 2)
-        result_ = AccessOrder::kWriteFirst;
-    }
-  }
 
-  // tl.access_ptr(BufferLoad(buf, indices...), extent, rw_mask)
-  //   rw_mask: bit 0 = read, bit 1 = write.
-  void HandleAccessPtrCall(const CallNode *op) {
-    if (op->args.size() < 3) {
       for (const auto &arg : op->args) {
-        VisitExpr(arg);
+        Visit(arg);
+        if (IsTerminal(result_))
+          return ffi::VisitInterrupt{};
+      }
+      tl::VisitCallAttrsWith(
+          op->attrs,
+          [this](const Expr &e) {
+            if (!IsTerminal(result_))
+              Visit(e);
+          },
+          [this](const Var &v) {
+            if (!IsTerminal(result_))
+              Visit(v);
+          });
+      return IsTerminal(result_) ? ffi::Optional<ffi::VisitInterrupt>(
+                                       ffi::VisitInterrupt{})
+                                 : std::nullopt;
+    }
+
+    // tl.region(TensorLoad|TensorRegion, access_type, extents...)
+    //   access_type: bit 0 = read, bit 1 = write.
+    void HandleRegionCall(const CallObj *op) {
+      if (op->args.size() < 2) {
+        for (const auto &arg : op->args) {
+          Visit(arg);
+          if (IsTerminal(result_))
+            return;
+        }
+        return;
+      }
+      const auto *mode = op->args[1].as<IntImmObj>();
+      if (!mode) {
+        for (const auto &arg : op->args) {
+          Visit(arg);
+          if (IsTerminal(result_))
+            return;
+        }
+        return;
+      }
+      Expr source{ffi::UnsafeInit{}};
+      bool decoded = false;
+      if (const auto *bl = op->args[0].as<TensorLoadObj>()) {
+        for (const auto &idx : bl->indices) {
+          Visit(idx);
+          if (IsTerminal(result_))
+            return;
+        }
+        source = bl->source;
+        decoded = true;
+      } else if (const auto *tr = op->args[0].as<TensorRegionObj>()) {
+        for (const Range &r : tr->region) {
+          Visit(r->begin);
+          if (IsTerminal(result_))
+            return;
+          Visit(r->extent);
+          if (IsTerminal(result_))
+            return;
+        }
+        source = tr->source;
+        decoded = true;
+      }
+      if (!decoded) {
+        for (const auto &arg : op->args) {
+          Visit(arg);
+          if (IsTerminal(result_))
+            return;
+        }
+        return;
+      }
+      for (size_t i = 2; i < op->args.size(); ++i) {
+        Visit(op->args[i]);
         if (IsTerminal(result_))
           return;
       }
-      return;
-    }
-    const auto *bl = op->args[0].as<BufferLoadNode>();
-    const auto *mask = op->args[2].as<IntImmNode>();
-    if (!bl || !mask) {
-      for (const auto &arg : op->args) {
-        VisitExpr(arg);
-        if (IsTerminal(result_))
-          return;
+      if (MatchesTarget(source)) {
+        int m = static_cast<int>(tl::IntImmVal(mode));
+        if (m & 1)
+          result_ = AccessOrder::kReadFirst;
+        else if (m & 2)
+          result_ = AccessOrder::kWriteFirst;
       }
-      return;
     }
-    for (const auto &idx : bl->indices) {
-      VisitExpr(idx);
+
+    // tl.access_ptr(TensorLoad|TensorRegion, extent, rw_mask)
+    //   rw_mask: bit 0 = read, bit 1 = write.
+    void HandleAccessPtrCall(const CallObj *op) {
+      if (op->args.size() < 3) {
+        for (const auto &arg : op->args) {
+          Visit(arg);
+          if (IsTerminal(result_))
+            return;
+        }
+        return;
+      }
+      const auto *mask = op->args[2].as<IntImmObj>();
+      if (!mask) {
+        for (const auto &arg : op->args) {
+          Visit(arg);
+          if (IsTerminal(result_))
+            return;
+        }
+        return;
+      }
+      Expr source{ffi::UnsafeInit{}};
+      bool decoded = false;
+      if (const auto *bl = op->args[0].as<TensorLoadObj>()) {
+        for (const auto &idx : bl->indices) {
+          Visit(idx);
+          if (IsTerminal(result_))
+            return;
+        }
+        source = bl->source;
+        decoded = true;
+      } else if (const auto *tr = op->args[0].as<TensorRegionObj>()) {
+        for (const Range &r : tr->region) {
+          Visit(r->begin);
+          if (IsTerminal(result_))
+            return;
+          Visit(r->extent);
+          if (IsTerminal(result_))
+            return;
+        }
+        source = tr->source;
+        decoded = true;
+      }
+      if (!decoded) {
+        for (const auto &arg : op->args) {
+          Visit(arg);
+          if (IsTerminal(result_))
+            return;
+        }
+        return;
+      }
+      Visit(op->args[1]);
       if (IsTerminal(result_))
         return;
+      if (MatchesTarget(source)) {
+        int rw = static_cast<int>(tl::IntImmVal(mask));
+        if (rw & 1)
+          result_ = AccessOrder::kReadFirst;
+        else if (rw & 2)
+          result_ = AccessOrder::kWriteFirst;
+      }
     }
-    VisitExpr(op->args[1]);
-    if (IsTerminal(result_))
-      return;
-    if (target_storage_.same_as(bl->buffer->data)) {
-      int rw = mask->value;
-      if (rw & 1)
-        result_ = AccessOrder::kReadFirst;
-      else if (rw & 2)
-        result_ = AccessOrder::kWriteFirst;
-    }
-  }
+  };
+
+  ffi::ObjectPtr<Impl> impl_;
 };
 
 int RequestedStage(const IRStructure *node) {
@@ -480,17 +674,19 @@ public:
   static AccessOrder
   Classify(const std::vector<std::shared_ptr<IRStructure>> &nodes,
            const Var &storage, const ConstrSet &outer_ctx,
+           const TensorStorageRootMap &storage_roots = {},
            bool writes_only = false) {
     State state;
     for (const IRStructure *node : GetWriteFirstOrder(nodes)) {
       if (!writes_only || node->WritesStorage(storage))
-        ProcessNode(node, storage, outer_ctx, &state, writes_only);
+        ProcessNode(node, storage, outer_ctx, storage_roots, &state,
+                    writes_only);
       if (state.unsafe)
         return AccessOrder::kReadFirst;
     }
     if (!state.touched)
       return AccessOrder::kUntouched;
-    return IsCovered(Bool(true), state.written_guard, outer_ctx)
+    return IsCovered(IntImm::Bool(true), state.written_guard, outer_ctx)
                ? AccessOrder::kWriteFirst
                : AccessOrder::kMaybeWriteFirst;
   }
@@ -499,7 +695,7 @@ private:
   struct State {
     bool touched{false};
     bool unsafe{false};
-    PrimExpr written_guard{Bool(false)};
+    PrimExpr written_guard{IntImm::Bool(false)};
   };
 
   static bool IsCovered(const PrimExpr &access_guard,
@@ -511,9 +707,9 @@ private:
 
   static PrimExpr MergeWriteGuard(const PrimExpr &known, const PrimExpr &added,
                                   const ConstrSet &outer_ctx) {
-    if (is_zero(known))
+    if (prim::IsZero(known))
       return added;
-    if (is_zero(added) || GuardsEquivalent(known, added, outer_ctx) ||
+    if (prim::IsZero(added) || GuardsEquivalent(known, added, outer_ctx) ||
         GuardImplies(added, known, outer_ctx)) {
       return known;
     }
@@ -539,8 +735,11 @@ private:
   }
 
   static AccessOrder ClassifyPayload(const IRStructure *node,
-                                     const Var &storage, bool writes_only) {
-    WriteFirstClassifier classifier(/*physical_reads=*/writes_only);
+                                     const Var &storage,
+                                     const TensorStorageRootMap &storage_roots,
+                                     bool writes_only) {
+    WriteFirstClassifier classifier(/*physical_reads=*/writes_only,
+                                    storage_roots);
     if (node->IsTask()) {
       return classifier.Classify(static_cast<const TaskNode *>(node)->stmt,
                                  storage);
@@ -557,16 +756,18 @@ private:
     // incoming conditional writes and earlier-trip writes before an RMW.
     // This only guides owner inference; explicit write-counter owners can
     // express updates that the four-state heuristic does not recognize.
-    AccessOrder body = Classify(control->children, storage,
-                                control->GetLoopBodyContext(), writes_only);
+    AccessOrder body =
+        Classify(control->children, storage, control->GetLoopBodyContext(),
+                 storage_roots, writes_only);
     return SeqCompose(header, AssumeForExecutes(body));
   }
 
   static void ProcessNode(const IRStructure *node, const Var &storage,
-                          const ConstrSet &outer_ctx, State *state,
-                          bool writes_only) {
-    PrimExpr active_guard = Bool(true);
-    WriteFirstClassifier classifier;
+                          const ConstrSet &outer_ctx,
+                          const TensorStorageRootMap &storage_roots,
+                          State *state, bool writes_only) {
+    PrimExpr active_guard = IntImm::Bool(true);
+    WriteFirstClassifier classifier(/*physical_reads=*/false, storage_roots);
     for (const auto &guard : node->GetGuards()) {
       if (guard->IsCondition()) {
         const PrimExpr &condition =
@@ -574,7 +775,7 @@ private:
         ProcessAccess(classifier.Classify(condition, storage), active_guard,
                       outer_ctx, state);
         active_guard =
-            is_one(active_guard) ? condition : active_guard && condition;
+            prim::IsOne(active_guard) ? condition : active_guard && condition;
         continue;
       }
 
@@ -584,8 +785,9 @@ private:
                       active_guard, outer_ctx, state);
       }
     }
-    ProcessAccess(ClassifyPayload(node, storage, writes_only), active_guard,
-                  outer_ctx, state);
+    ProcessAccess(
+        ClassifyPayload(node, storage, storage_roots, writes_only),
+        active_guard, outer_ctx, state);
   }
 };
 
@@ -601,8 +803,9 @@ public:
   static ControlStorageClaims
   Plan(const std::vector<std::shared_ptr<IRStructure>> &root,
        const StorageSet &excluded_storages, const StorageSet &write_counters,
-       const L0StorageGroups &groups) {
-    MultiBufferOwnerPlanner planner;
+       const L0StorageGroups &groups,
+       const TensorStorageRootMap &storage_roots) {
+    MultiBufferOwnerPlanner planner(storage_roots);
     StorageSet seen;
     for (const auto &node : root) {
       for (const Var &storage : node->GetOnChipStorages()) {
@@ -615,7 +818,7 @@ public:
         CoveragePlan plan = planner.PlanList(root, members, write_counter);
         ICHECK(!write_counter || (plan.IsComplete() && !plan.owners.empty()))
             << "Cannot infer complete loop owners for write_counter storage "
-            << storage->name_hint
+            << storage->name
             << "; put every access, including fills, inside a loop and write "
                "each new value before updating it, or select the update "
                "scope explicitly with multi_buffer_eligible";
@@ -629,12 +832,15 @@ public:
     for (const Var &storage : write_counters)
       ICHECK(excluded_storages.count(storage) ||
              seen.count(groups.Representative(storage)))
-          << "write_counter storage " << storage->name_hint
+          << "write_counter storage " << storage->name
           << " has no accesses from which to infer an owner loop";
     return std::move(planner.claims_);
   }
 
 private:
+  explicit MultiBufferOwnerPlanner(TensorStorageRootMap storage_roots)
+      : storage_roots_(std::move(storage_roots)) {}
+
   // Ordered from least to most restrictive; sibling composition takes max.
   enum class Coverage {
     kUntouched,
@@ -667,18 +873,20 @@ private:
   };
 
   ControlStorageClaims claims_;
+  TensorStorageRootMap storage_roots_;
 
-  static CoveragePlan PlanLeaf(const TaskNode *task, const Array<Var> &members,
-                               bool write_counter) {
+  CoveragePlan PlanLeaf(const TaskNode *task, const Array<Var> &members,
+                        bool write_counter) const {
     CoveragePlan result;
     for (const Var &storage : members) {
       if (!task->TouchesStorage(storage))
         continue;
       // A write-counter fill creates a value and must belong to an owner;
       // it cannot initialize every slot outside the generation protocol.
-      bool broadcast_fill = !write_counter && members.size() == 1 &&
-                            !task->GuardsTouchStorage(storage) &&
-                            CanBroadcastFillToStorage(task->stmt, storage);
+      bool broadcast_fill =
+          !write_counter && members.size() == 1 &&
+          !task->GuardsTouchStorage(storage) &&
+          CanBroadcastFillToStorage(task->stmt, storage, storage_roots_);
       if (!broadcast_fill)
         result.AddUncoveredAccess();
       else if (result.coverage == Coverage::kUntouched)
@@ -712,7 +920,7 @@ private:
       for (const Var &storage : members) {
         AccessOrder order = IRWriteFirstClassifier::Classify(
             control->children, storage, control->GetLoopBodyContext(),
-            /*writes_only=*/write_counter);
+            storage_roots_, /*writes_only=*/write_counter);
         write_first &= order != AccessOrder::kReadFirst;
       }
       // A write owner cannot exit before publishing its update. An enclosing
@@ -757,11 +965,11 @@ public:
         continue;
       ICHECK(scheduled_tir->metadata.buffer_versions.count(storage))
           << "write_counter requires an explicit version count for "
-          << storage->name_hint << "; use (num_versions, \"write_counter\")";
+          << storage->name << "; use (num_versions, \"write_counter\")";
       ICHECK(!manual_buffers.count(storage))
           << "write_counter cannot be combined with manual physical versions "
              "for "
-          << storage->name_hint;
+          << storage->name;
       write_counters.insert(storage);
     }
     StorageSet expanded;
@@ -769,8 +977,11 @@ public:
       for (const Var &member : groups.Members(storage))
         expanded.insert(member);
     excluded_storages = std::move(expanded);
+    TensorStorageRootMap storage_roots =
+        CollectTensorStorageRoots(scheduled_tir->metadata.kernel_root);
     ControlStorageClaims claims = MultiBufferOwnerPlanner::Plan(
-        scheduled_tir->tree, excluded_storages, write_counters, groups);
+        scheduled_tir->tree, excluded_storages, write_counters, groups,
+        storage_roots);
     MultiBufferAnnotator annotator(std::move(claims), std::move(manual_buffers),
                                    std::move(single_version_buffers), groups);
     annotator.RewriteNodes(scheduled_tir->tree);
@@ -828,7 +1039,7 @@ private:
         if (manual_buffers_.count(storage)) {
           if (warned_excluded_storages_.insert(storage).second) {
             LOG(WARNING) << "Ignoring explicit '" << kMultiBufferEligible
-                         << "' claim for storage " << storage->name_hint
+                         << "' claim for storage " << storage->name
                          << " because it is already manually multi-buffered";
           }
           continue;
@@ -836,7 +1047,7 @@ private:
         if (single_version_buffers_.count(storage)) {
           if (warned_excluded_storages_.insert(storage).second) {
             LOG(WARNING) << "Ignoring explicit '" << kMultiBufferEligible
-                         << "' claim for storage " << storage->name_hint
+                         << "' claim for storage " << storage->name
                          << " because T.annotate_buffer_versions({buf: 1}) "
                             "disables multi-buffer eligibility; use "
                             "{buf: (1, \"auto\")} to retain eligibility with "
@@ -869,7 +1080,8 @@ private:
 using namespace tirx::transform;
 
 tvm::transform::Pass AnnotateMultiBufferEligible() {
-  auto pass_func = [=](PrimFunc f, const IRModule &, const PassContext &) {
+  auto pass_func = [=](tirx::Function f, const IRModule &,
+                       const PassContext &) {
     return RewriteTilelangKernels(
         std::move(f), "AnnotateMultiBufferEligible",
         [](const TilelangKernelContext &context) {
@@ -886,6 +1098,7 @@ tvm::transform::Pass AnnotateMultiBufferEligible() {
           StorageSet manual_buffers;
           for (const auto &[storage, _] :
                scheduled_tir.metadata.manual_buffer_versions) {
+            (void)_;
             manual_buffers.insert(storage);
           }
           MultiBufferAnnotator::Rewrite(&scheduled_tir,
@@ -894,7 +1107,7 @@ tvm::transform::Pass AnnotateMultiBufferEligible() {
         },
         /*require_kernel=*/false);
   };
-  return CreatePrimFuncPass(pass_func, 0, "tl.AnnotateMultiBufferEligible", {});
+  return CreateFunctionPass(pass_func, 0, "tl.AnnotateMultiBufferEligible");
 }
 
 TVM_FFI_STATIC_INIT_BLOCK() {

@@ -3,15 +3,20 @@
  * \brief Ascend intrinsic rules for math functions.
  *
  * The default FloatSuffix lowering uses exact dtype matching
- * (t == DataType::Float(32)) which fails for vectorized types.
- * AscendMath uses t.is_float() like CUDAMath to support any lane count.
+ * (t == PrimType::Float(32)) which fails for vectorized types.
+ * AscendMath uses t.MatchesCode(DLDataTypeCode::kDLFloat) like CUDAMath to
+ * support any lane count.
  *
  * Registered with "ascend.FLowerIntrinsic" for the split Ascend backend.
  */
-#include <tvm/tirx/builtin.h>
-#include <tvm/tirx/op_attr_types.h>
+#include <tvm/codegen/intrin_rule.h>
+#include <tvm/ffi/reflection/registry.h>
+#include <tvm/ir/op.h>
+#include <tvm/ir/prim/op.h>
+#include <tvm/tirx/op/abi.h>
+#include <tvm/tirx/op/attr.h>
 
-#include "target/intrin_rule.h"
+#include <string>
 
 namespace tvm {
 namespace codegen {
@@ -20,8 +25,8 @@ namespace intrin {
 using tirx::FLowerIntrinsic;
 
 struct AscendMath {
-  std::string operator()(DataType t, std::string name) const {
-    if (t.is_float()) {
+  std::string operator()(const PrimType &t, std::string name) const {
+    if (t.MatchesCode(DLDataTypeCode::kDLFloat)) {
       switch (t.bits()) {
       case 64:
         return name;
@@ -37,34 +42,20 @@ struct AscendMath {
   }
 };
 
-#define REGISTER_ASCEND_INTRIN(OpName)                                         \
-  TVM_REGISTER_OP("tirx." OpName)                                              \
-      .set_attr<FLowerIntrinsic>("ascend.FLowerIntrinsic",                     \
-                                 DispatchPureExtern<AscendMath>)
-
-REGISTER_ASCEND_INTRIN("sqrt");
-REGISTER_ASCEND_INTRIN("rsqrt");
-REGISTER_ASCEND_INTRIN("exp");
-REGISTER_ASCEND_INTRIN("exp2");
-REGISTER_ASCEND_INTRIN("exp10");
-REGISTER_ASCEND_INTRIN("log");
-REGISTER_ASCEND_INTRIN("log2");
-REGISTER_ASCEND_INTRIN("log10");
-REGISTER_ASCEND_INTRIN("log1p");
-REGISTER_ASCEND_INTRIN("tanh");
-REGISTER_ASCEND_INTRIN("tan");
-REGISTER_ASCEND_INTRIN("sin");
-REGISTER_ASCEND_INTRIN("cos");
-REGISTER_ASCEND_INTRIN("atan");
-REGISTER_ASCEND_INTRIN("atan2");
-REGISTER_ASCEND_INTRIN("erf");
-REGISTER_ASCEND_INTRIN("floor");
-REGISTER_ASCEND_INTRIN("ceil");
-REGISTER_ASCEND_INTRIN("fabs");
-REGISTER_ASCEND_INTRIN("round");
-REGISTER_ASCEND_INTRIN("trunc");
-
-#undef REGISTER_ASCEND_INTRIN
+TVM_FFI_STATIC_INIT_BLOCK() {
+  const char *kAscendMathOps[] = {
+      "prim.sqrt",  "prim.rsqrt", "prim.exp",   "prim.exp2",  "prim.exp10",
+      "prim.log",   "prim.log2",  "prim.log10", "prim.log1p", "prim.tanh",
+      "prim.tan",   "prim.sin",   "prim.cos",   "prim.atan",  "prim.atan2",
+      "prim.erf",   "prim.floor", "prim.ceil",  "prim.fabs",  "prim.round",
+      "prim.trunc",
+  };
+  for (const char *op_name : kAscendMathOps) {
+    OpDef(op_name).set_attr<FLowerIntrinsic>(
+        "ascend.FLowerIntrinsic", DispatchPureExtern<AscendMath>,
+        /*override=*/true);
+  }
+}
 
 } // namespace intrin
 } // namespace codegen

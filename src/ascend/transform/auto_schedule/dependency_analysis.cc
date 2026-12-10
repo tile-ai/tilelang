@@ -34,14 +34,15 @@
 #include <utility>
 #include <vector>
 
-#include <tvm/arith/analyzer.h>
-#include <tvm/runtime/logging.h>
-#include <tvm/tirx/analysis.h>
+#include <tvm/ir/prim/expr.h>
+#include <tvm/ir/prim/op.h>
 #include <tvm/tirx/expr.h>
 #include <tvm/tirx/stmt_functor.h>
 
 #include "ascend/layout/ascend_layouts.h"
+#include "support/analyzer_context.h"
 #include "support/check.h"
+#include "support/tirx_compat.h"
 #include "transform/common/attr.h"
 #include "transform/common/constr_visitor.h"
 #include "transform/common/int64_promoter.h"
@@ -52,18 +53,37 @@ namespace ascend {
 
 using namespace tirx;
 
+struct OptionalVarHash {
+  size_t operator()(const ffi::Optional<Var> &v) const noexcept {
+    return v.has_value() ? ffi::ObjectPtrHash()(v.value()) : 0;
+  }
+};
+struct OptionalVarEqual {
+  bool operator()(const ffi::Optional<Var> &a,
+                  const ffi::Optional<Var> &b) const noexcept {
+    if (a.has_value() != b.has_value())
+      return false;
+    return !a.has_value() || a.value().same_as(b.value());
+  }
+};
+
 // An undefined storage key groups explicit conflicts between distinct storage.
 using CoveredDependencyMap =
     std::unordered_map<ffi::Optional<Var>, std::set<DependencyTaskPair>,
-                       ffi::ObjectPtrHash, ffi::ObjectPtrEqual>;
+                       OptionalVarHash, OptionalVarEqual>;
 
-// A bare buffer hint matches every region using its storage. A region hint
-// matches only the same logical buffer and exact footprint.
-static bool HintOperandMatches(const Any &hint, const BufferRegion &query) {
-  if (auto var = hint.as<Var>())
-    return var.value().same_as(query->buffer->data);
-  BufferRegion hint_region = Downcast<BufferRegion>(hint);
-  return hint_region->buffer.same_as(query->buffer) &&
+// A bare tensor hint matches every region using its storage. A region hint
+// matches only the same logical tensor and exact footprint.
+static bool HintOperandMatches(const ffi::Any &hint, const TensorRegion &query,
+                               const TensorStorageRootMap &roots) {
+  if (auto var = hint.as<Var>()) {
+    Var query_storage =
+        ResolveTensorStorageRoot(query->source.as_or_throw<Var>(), roots);
+    Var hint_storage = ResolveTensorStorageRoot(var.value(), roots);
+    return hint_storage.same_as(query_storage);
+  }
+  TensorRegion hint_region = hint.cast<TensorRegion>();
+  return hint_region->source.same_as(query->source) &&
          RegionsEqual(hint_region->region, query->region);
 }
 
@@ -76,13 +96,16 @@ ActiveConflictHints(ControlNode *loop, const ConflictHintList &root_hints) {
                          : ConflictHintList{};
 }
 
-static bool IsConflictHint(const Array<Any> &hint) {
+static bool IsConflictHint(const ffi::Array<ffi::Any> &hint) {
   ICHECK_EQ(hint.size(), 4u)
       << "conflict_hint annotation expects 4-element entries";
-  const auto *is_conflict = hint[3].as<IntImmNode>();
-  ICHECK(is_conflict != nullptr && is_conflict->dtype.is_bool())
+  const auto *is_conflict = hint[3].as<IntImmObj>();
+  auto is_conflict_ty =
+      is_conflict != nullptr ? is_conflict->ty.as<PrimType>() : std::nullopt;
+  ICHECK(is_conflict != nullptr && is_conflict_ty.has_value() &&
+         tl::IsBoolType(*is_conflict_ty))
       << "conflict_hint annotation expects a constant boolean polarity";
-  return is_conflict->value;
+  return tl::IntImmVal(ffi::GetRef<IntImm>(is_conflict)) != 0;
 }
 
 // Return the suffix of the enclosing loop nest that forms one storage-local
@@ -116,28 +139,30 @@ std::vector<const ControlNode *> StorageIterationNest(ControlNode *loop,
   return {controls.begin() + first, controls.end()};
 }
 
-bool RegionsMayConflict(const ConstrSet &a_ctx, const BufferRegion &a_region,
-                        const ConstrSet &b_ctx, const BufferRegion &b_region,
+bool RegionsMayConflict(const ConstrSet &a_ctx, const TensorRegion &a_region,
+                        const ConstrSet &b_ctx, const TensorRegion &b_region,
                         ControlNode *loop, int offset,
                         size_t num_storage_owners,
                         const ConflictHintList &root_conflicts,
-                        Optional<PrimExpr> a_pitch,
-                        Optional<PrimExpr> b_pitch) {
+                        ffi::Optional<PrimExpr> a_pitch,
+                        ffi::Optional<PrimExpr> b_pitch,
+                        const TensorStorageRootMap &a_roots,
+                        const TensorStorageRootMap &b_roots) {
   const bool cross = offset != 0;
   if (cross && loop == nullptr)
     return false;
 
   bool declared_no_conflict = false;
-  for (const Any &entry : ActiveConflictHints(loop, root_conflicts)) {
-    Array<Any> hint = Downcast<Array<Any>>(entry);
+  for (const ffi::Any &entry : ActiveConflictHints(loop, root_conflicts)) {
+    ffi::Array<ffi::Any> hint = entry.cast<ffi::Array<ffi::Any>>();
     bool is_conflict = IsConflictHint(hint);
-    int64_t cross_code = Downcast<IntImm>(hint[2])->value;
+    int64_t cross_code = tl::IntImmVal(hint[2].cast<IntImm>());
     if (cross_code != -1 && (cross_code == 1) != cross)
       continue;
-    bool matches = (HintOperandMatches(hint[0], a_region) &&
-                    HintOperandMatches(hint[1], b_region)) ||
-                   (HintOperandMatches(hint[0], b_region) &&
-                    HintOperandMatches(hint[1], a_region));
+    bool matches = (HintOperandMatches(hint[0], a_region, a_roots) &&
+                    HintOperandMatches(hint[1], b_region, b_roots)) ||
+                   (HintOperandMatches(hint[0], b_region, b_roots) &&
+                    HintOperandMatches(hint[1], a_region, a_roots));
     if (!matches)
       continue;
     if (is_conflict)
@@ -148,23 +173,27 @@ bool RegionsMayConflict(const ConstrSet &a_ctx, const BufferRegion &a_region,
   if (declared_no_conflict)
     return false;
 
-  if (!a_region->buffer->data.same_as(b_region->buffer->data))
+  Var a_storage =
+      ResolveTensorStorageRoot(a_region->source.as_or_throw<Var>(), a_roots);
+  Var b_storage =
+      ResolveTensorStorageRoot(b_region->source.as_or_throw<Var>(), b_roots);
+  if (!a_storage.same_as(b_storage))
     return false;
 
-  // Same storage but different logical buffer (T.view/T.reshape): regions may
+  // Same storage but different logical tensor (T.view/T.reshape): regions may
   // differ in rank/dtype/strides, so keep the dependency conservatively.
-  if (!a_region->buffer.same_as(b_region->buffer))
+  if (!a_region->source.same_as(b_region->source))
     return true;
 
-  const Array<Range> &a_rng = a_region->region;
-  const Array<Range> &b_rng = b_region->region;
+  const ffi::Array<Range> &a_rng = a_region->region;
+  const ffi::Array<Range> &b_rng = b_region->region;
   if (a_rng.size() != b_rng.size())
     return true; // shape mismatch — be safe
   const size_t ndim = a_rng.size();
 
-  arith::Analyzer ana;
-  ana.z3_prover.SetRLimit(50000);
-  Map<Var, PrimExpr> a_sub, b_sub;
+  tl::AnalyzerContext ana;
+  ana.RawAnalyzer()->z3_prover.SetRLimit(50000);
+  ffi::Map<Var, PrimExpr> a_sub, b_sub;
   ConstrSet a_local_ctx = a_ctx;
   ConstrSet b_local_ctx = b_ctx;
   ConstrSet loop_ctx;
@@ -175,41 +204,42 @@ bool RegionsMayConflict(const ConstrSet &a_ctx, const BufferRegion &a_region,
   // branches mutually exclusive across different iterations.
   auto seed_iteration_vars = [&](const ControlNode *scope) {
     for (const Var &var : scope->GetWriteVars()) {
-      if (!a_sub.count(var))
-        a_sub.Set(var, var.copy_with_suffix("_p"));
-      if (!b_sub.count(var))
-        b_sub.Set(var, var.copy_with_suffix("_c"));
+      if (auto pvar = var.as<PrimVar>()) {
+        if (!a_sub.count(var))
+          a_sub.Set(var, pvar->CopyWithSuffix("_p"));
+        if (!b_sub.count(var))
+          b_sub.Set(var, pvar->CopyWithSuffix("_c"));
+      }
     }
   };
   if (cross) {
     if (offset < 0) {
       std::vector<const ControlNode *> iteration_nest =
-          num_storage_owners > 1
-              ? loop->GetAncestorControls()
-              : StorageIterationNest(loop, a_region->buffer->data);
+          num_storage_owners > 1 ? loop->GetAncestorControls()
+                                 : StorageIterationNest(loop, a_storage);
       ICHECK(!iteration_nest.empty());
       seed_iteration_vars(iteration_nest.front());
-      Var pivot_lv = iteration_nest.front()->control->loop_var;
+      Var pivot_lv(iteration_nest.front()->control->var);
       a_local_ctx = a_local_ctx.RenameFrom("_p", a_sub, pivot_lv);
       b_local_ctx = b_local_ctx.RenameFrom("_c", b_sub, pivot_lv);
       if (num_storage_owners <= 1) {
-        PrimExpr different_iteration = Bool(false);
+        PrimExpr different_iteration = IntImm::Bool(false);
         for (const ControlNode *control : iteration_nest) {
-          Var iteration = control->control->loop_var;
-          PrimExpr p = Substitute(iteration, a_sub);
-          PrimExpr c = Substitute(iteration, b_sub);
+          PrimVar iteration = control->control->var;
+          PrimExpr p = tl::SubstituteMap(iteration, a_sub);
+          PrimExpr c = tl::SubstituteMap(iteration, b_sub);
           different_iteration = different_iteration || (p != c);
         }
         loop_ctx.AddConstr(different_iteration);
       }
     } else {
       seed_iteration_vars(loop);
-      Var iteration = loop->control->loop_var;
-      a_local_ctx = a_local_ctx.RenameFrom("_p", a_sub, iteration);
-      b_local_ctx = b_local_ctx.RenameFrom("_c", b_sub, iteration);
-      PrimExpr p = Substitute(iteration, a_sub);
-      PrimExpr c = Substitute(iteration, b_sub);
-      loop_ctx.AddConstr(c == p + IntImm(iteration.dtype(), offset));
+      PrimVar iteration = loop->control->var;
+      a_local_ctx = a_local_ctx.RenameFrom("_p", a_sub, Var(iteration));
+      b_local_ctx = b_local_ctx.RenameFrom("_c", b_sub, Var(iteration));
+      PrimExpr p = tl::SubstituteMap(iteration, a_sub);
+      PrimExpr c = tl::SubstituteMap(iteration, b_sub);
+      loop_ctx.AddConstr(c == p + IntImm(iteration.ty(), offset));
     }
   }
   loop_ctx.Merge(a_local_ctx).Merge(b_local_ctx).Populate(ana);
@@ -217,32 +247,36 @@ bool RegionsMayConflict(const ConstrSet &a_ctx, const BufferRegion &a_region,
   FreshenMutableReads freshen_a(FreshenMutableReads::Mode::kSnapshot);
   FreshenMutableReads freshen_b(FreshenMutableReads::Mode::kSnapshot);
   size_t compared_dims = ndim;
-  const Buffer &buffer = a_region->buffer;
-  if (IsL0ABuffer(buffer) || IsL0BBuffer(buffer) || IsL0CBuffer(buffer)) {
-    bool same_pitch = false;
-    if (a_pitch.defined() && b_pitch.defined()) {
-      PrimExpr equal = freshen_a(Substitute(a_pitch.value(), a_sub)) ==
-                       freshen_b(Substitute(b_pitch.value(), b_sub));
-      same_pitch = ana.CanProve(equal) || ana.z3_prover.CanProve(equal);
+  if (auto buffer = a_region->source.as<TensorVar>()) {
+    if (IsL0ABuffer(*buffer) || IsL0BBuffer(*buffer) || IsL0CBuffer(*buffer)) {
+      bool same_pitch = false;
+      if (a_pitch.has_value() && b_pitch.has_value()) {
+        PrimExpr equal = freshen_a(tl::SubstituteMap(a_pitch.value(), a_sub)) ==
+                         freshen_b(tl::SubstituteMap(b_pitch.value(), b_sub));
+        same_pitch = ana.CanProve(equal) ||
+                     ana.RawAnalyzer()->z3_prover.CanProve(equal);
+      }
+      // L0 matrix regions may overlap unless their pitches are provably equal.
+      if (!same_pitch)
+        compared_dims = ndim > 2 ? ndim - 2 : 0;
     }
-    // L0 matrix regions may overlap unless their pitches are provably equal.
-    if (!same_pitch)
-      compared_dims = ndim > 2 ? ndim - 2 : 0;
   }
-  PrimExpr any_dim_disjoint = Bool(false);
+  PrimExpr any_dim_disjoint = IntImm::Bool(false);
   Int64Promoter promoter;
   auto widen_index = [&](const PrimExpr &value) {
-    return cast(DataType::Int(64), promoter(value));
+    return prim::cast(promoter(value), PrimType::Int(64));
   };
   for (size_t i = 0; i < compared_dims; ++i) {
     // Widen the arithmetic before forming endpoints. Casting a whole int32
     // expression hides min/max tail bounds from the arithmetic simplifier.
-    PrimExpr a_min = widen_index(freshen_a(Substitute(a_rng[i]->min, a_sub)));
+    PrimExpr a_min =
+        widen_index(freshen_a(tl::SubstituteMap(a_rng[i]->begin, a_sub)));
     PrimExpr a_extent =
-        widen_index(freshen_a(Substitute(a_rng[i]->extent, a_sub)));
-    PrimExpr b_min = widen_index(freshen_b(Substitute(b_rng[i]->min, b_sub)));
+        widen_index(freshen_a(tl::SubstituteMap(a_rng[i]->extent, a_sub)));
+    PrimExpr b_min =
+        widen_index(freshen_b(tl::SubstituteMap(b_rng[i]->begin, b_sub)));
     PrimExpr b_extent =
-        widen_index(freshen_b(Substitute(b_rng[i]->extent, b_sub)));
+        widen_index(freshen_b(tl::SubstituteMap(b_rng[i]->extent, b_sub)));
     // A half-open endpoint can exceed the int32 index range by one even
     // for an ordinary single-element access.
     PrimExpr a_end = a_min + a_extent;
@@ -254,7 +288,7 @@ bool RegionsMayConflict(const ConstrSet &a_ctx, const BufferRegion &a_region,
   // Raw Z3 as a fallback catches the infeasible-context case that Analyzer's
   // constant-fold short-circuit misses.
   return !(ana.CanProve(any_dim_disjoint) ||
-           ana.z3_prover.CanProve(any_dim_disjoint));
+           ana.RawAnalyzer()->z3_prover.CanProve(any_dim_disjoint));
 }
 
 std::vector<DepInfo>
@@ -280,7 +314,7 @@ AnalyzeDependencies(std::vector<IRStructure *> nodes, ControlNode *loop,
 
   struct RegionAccess {
     TaskNode *task;
-    BufferRegion region;
+    TensorRegion region;
   };
   struct NodeAccesses {
     std::vector<RegionAccess> reads;
@@ -291,9 +325,9 @@ AnalyzeDependencies(std::vector<IRStructure *> nodes, ControlNode *loop,
     std::vector<TaskNode *> tasks;
     CollectAllTaskNodes(nodes[i], tasks);
     for (TaskNode *task : tasks) {
-      for (const BufferRegion &region : task->GetReadRegions())
+      for (const TensorRegion &region : task->GetReadRegions())
         accesses[i].reads.push_back({task, region});
-      for (const BufferRegion &region : task->GetWriteRegions())
+      for (const TensorRegion &region : task->GetWriteRegions())
         accesses[i].writes.push_back({task, region});
     }
   }
@@ -398,8 +432,10 @@ AnalyzeDependencies(std::vector<IRStructure *> nodes, ControlNode *loop,
                           const std::vector<RegionAccess> &rhs_accesses) {
         for (const RegionAccess &lhs : lhs_accesses) {
           for (const RegionAccess &rhs : rhs_accesses) {
-            if (IsSharedBuffer(lhs.region->buffer) &&
-                IsSharedBuffer(rhs.region->buffer)) {
+            auto lhs_tv = lhs.region->source.as<TensorVar>();
+            auto rhs_tv = rhs.region->source.as<TensorVar>();
+            if (lhs_tv.has_value() && rhs_tv.has_value() &&
+                IsSharedBuffer(*lhs_tv) && IsSharedBuffer(*rhs_tv)) {
               // A common UB offset (e.g. a hardware dual-copy destination)
               // still names different physical memory on the two AIVs.
               auto local_sid = [](const TaskNode *task) -> std::optional<int> {
@@ -411,8 +447,17 @@ AnalyzeDependencies(std::vector<IRStructure *> nodes, ControlNode *loop,
               if (lhs_sid && rhs_sid && *lhs_sid != *rhs_sid)
                 continue;
             }
-            const Var &lhs_storage = lhs.region->buffer->data;
-            const Var &rhs_storage = rhs.region->buffer->data;
+            Var lhs_storage =
+                lhs.task->StorageRoot(lhs.region->source.as_or_throw<Var>());
+            Var rhs_storage =
+                rhs.task->StorageRoot(rhs.region->source.as_or_throw<Var>());
+            const TensorStorageRootMap empty_roots;
+            const auto &lhs_roots = lhs.task->GetStorageRoots()
+                                        ? *lhs.task->GetStorageRoots()
+                                        : empty_roots;
+            const auto &rhs_roots = rhs.task->GetStorageRoots()
+                                        ? *rhs.task->GetStorageRoots()
+                                        : empty_roots;
             ffi::Optional<Var> storage;
             if (lhs_storage.same_as(rhs_storage))
               storage = lhs_storage;
@@ -426,11 +471,12 @@ AnalyzeDependencies(std::vector<IRStructure *> nodes, ControlNode *loop,
             int manual_versions = get_manual_versions(storage);
             if (manual_versions && !owner_exclusion) {
               for (int d = (i < j ? 0 : 1); d <= manual_versions; ++d) {
-                if (RegionsMayConflict(lhs.task->outer_ctx, lhs.region,
-                                       rhs.task->outer_ctx, rhs.region, loop, d,
-                                       /*num_storage_owners=*/0, root_conflicts,
-                                       lhs.task->GetL0Pitch(lhs_storage),
-                                       rhs.task->GetL0Pitch(rhs_storage))) {
+                if (RegionsMayConflict(
+                        lhs.task->outer_ctx, lhs.region, rhs.task->outer_ctx,
+                        rhs.region, loop, d, /*num_storage_owners=*/0,
+                        root_conflicts, lhs.task->GetL0Pitch(lhs_storage),
+                        rhs.task->GetL0Pitch(rhs_storage), lhs_roots,
+                        rhs_roots)) {
                   add_pair(storage, d, lhs.task, rhs.task);
                   break;
                 }
@@ -442,12 +488,13 @@ AnalyzeDependencies(std::vector<IRStructure *> nodes, ControlNode *loop,
                 continue;
               if (distance < 0 && loop == nullptr)
                 continue;
-              if (RegionsMayConflict(lhs.task->outer_ctx, lhs.region,
-                                     rhs.task->outer_ctx, rhs.region, loop,
-                                     distance, get_num_storage_owners(storage),
-                                     root_conflicts,
-                                     lhs.task->GetL0Pitch(lhs_storage),
-                                     rhs.task->GetL0Pitch(rhs_storage))) {
+              if (RegionsMayConflict(
+                      lhs.task->outer_ctx, lhs.region, rhs.task->outer_ctx,
+                      rhs.region, loop, distance,
+                      get_num_storage_owners(storage), root_conflicts,
+                      lhs.task->GetL0Pitch(lhs_storage),
+                      rhs.task->GetL0Pitch(rhs_storage), lhs_roots,
+                      rhs_roots)) {
                 add_pair(storage, owner_exclusion ? 0 : distance, lhs.task,
                          rhs.task,
                          owner_exclusion ? DependencyKind::kOwnerExclusion

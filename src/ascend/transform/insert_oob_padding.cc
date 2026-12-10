@@ -23,19 +23,25 @@
  * Both stages share the clamp/fill helpers in oob_padding.h.
  */
 
-#include <tvm/arith/analyzer.h>
 #include <tvm/ffi/function.h>
 #include <tvm/ffi/reflection/registry.h>
-#include <tvm/tirx/op.h>
+#include <tvm/ir/expr.h>
+#include <tvm/ir/prim/op.h>
+#include <tvm/ir/stmt.h>
+#include <tvm/ir/type.h>
+#include <tvm/sym/analyzer.h>
+#include <tvm/tirx/expr.h>
+#include <tvm/tirx/function.h>
+#include <tvm/tirx/op/region.h>
 #include <tvm/tirx/stmt.h>
 #include <tvm/tirx/stmt_functor.h>
+#include <tvm/tirx/stmt_functor_with_constraint_context.h>
 #include <tvm/tirx/transform.h>
 
 #include <optional>
 #include <unordered_map>
 #include <vector>
 
-#include "arith/ir_mutator_with_analyzer.h"
 #include "ascend/op/ascend_mte_plan.h"
 #include "ascend/op/oob_padding.h"
 #include "ascend/op/utils.h"
@@ -44,7 +50,10 @@
 #include "op/copy.h"
 #include "op/gemm.h"
 #include "op/gemm_blockscaled.h"
+#include "op/operator.h"
 #include "op/utils.h"
+#include "support/analyzer_context.h"
+#include "support/tirx_compat.h"
 
 namespace tvm {
 namespace tl {
@@ -54,58 +63,61 @@ using namespace tirx::transform;
 
 namespace {
 
-// Rebuild a tl.region call from a buffer, its clamped per-axis ranges and the
-// access mask, matching the builtin's argument layout:
-//   region(BufferLoad(buffer, mins), access_mask, extent0, extent1, ...)
-PrimExpr MakeRegionCall(const Buffer &buffer, const Array<Range> &ranges,
-                        int access_mask) {
+inline bool IsFloat8Type(const PrimType &ty) {
+  return ty.MatchesCode(
+      DLDataTypeCode::kDLFloat8_e3m4, DLDataTypeCode::kDLFloat8_e4m3,
+      DLDataTypeCode::kDLFloat8_e4m3b11fnuz, DLDataTypeCode::kDLFloat8_e4m3fn,
+      DLDataTypeCode::kDLFloat8_e4m3fnuz, DLDataTypeCode::kDLFloat8_e5m2,
+      DLDataTypeCode::kDLFloat8_e5m2fnuz, DLDataTypeCode::kDLFloat8_e8m0fnu);
+}
+
+// Rebuild a region expression (TensorRegion or tl.region Call) from a buffer,
+// its clamped per-axis ranges, and the access mask.
+Expr MakeRegionExpr(const Expr &orig_region, const TensorVar &buffer,
+                    const ffi::Array<Range> &ranges, int access_mask) {
+  if (const auto *tr = orig_region.as<TensorRegionObj>()) {
+    return TensorRegion(buffer, ranges, tr->ty, tr->loc);
+  }
   static const Op &region_op = region();
-  Array<PrimExpr> mins;
-  Array<PrimExpr> args;
+  ffi::Array<PrimExpr> mins;
+  ffi::Array<Expr> args;
   for (const auto &r : ranges)
-    mins.push_back(r->min);
-  args.push_back(BufferLoad(buffer, mins));
-  args.push_back(IntImm(DataType::Int(32), access_mask));
+    mins.push_back(r->begin);
+  args.push_back(TensorLoad(buffer, mins, orig_region->loc));
+  args.push_back(IntImm(PrimType::Int(32), access_mask));
   for (const auto &r : ranges)
     args.push_back(r->extent);
-  return Call(DataType::Handle(), region_op, args);
+  if (const auto *call = orig_region.as<CallObj>()) {
+    return Call(call->ty, region_op, std::move(args), call->attrs,
+                call->ty_args, call->loc);
+  }
+  return Call(TensorRegionType(), region_op, std::move(args), std::nullopt, {},
+              orig_region->loc);
 }
 
 // Build the standalone padding fill statements for a padded GM->L1 copy, or an
-// empty vector when the copy needs no padding. Mirrors copy.cc's
-// DMAPath::kGMToL1 major-layout branch (valid extents from the clamped source,
-// dst geometry from the full destination range).
+// empty vector when the copy needs no padding.
 std::vector<Stmt> MakeL1PaddingStmts(const AscendCopyNode *copy,
                                      const LayoutMap &layout_map,
-                                     arith::Analyzer *analyzer) {
+                                     AnalyzerContext *analyzer) {
   std::vector<Stmt> stmts;
   if (!(IsGlobalBuffer(copy->src) && IsL1Buffer(copy->dst)))
     return stmts;
   if (copy->dst_range.size() < 2 || copy->src_range.size() < 2)
     return stmts;
 
-  Optional<Layout> layout = ascend::FindLayoutForBuffer(layout_map, copy->dst);
-  if (!layout.defined())
+  ffi::Optional<Layout> layout =
+      ascend::FindLayoutForBuffer(layout_map, copy->dst);
+  if (!layout.has_value())
     return stmts;
   AscendFractalLayoutInfo dst_layout;
   if (!TryExtractAscendFractalLayout(layout.value(), copy->dst, &dst_layout))
     return stmts;
-  // Only the major-like (data) NZ fractal needs an explicit padding fill; the
-  // scale-factor (kSF) layout does not go through this path.
   if (!IsAscendMajorKind(dst_layout.kind))
     return stmts;
 
-  // Clamp the copy's ranges the same way copy.cc lowering will, to recover the
-  // valid (in-bounds) source extents that determine the padding tail size.
   ascend::BoundedDMACopyRanges bounded =
       ascend::ClampDMACopyTail(*copy, analyzer);
-  // Only pad the tail that an out-of-bounds clamp actually cut off. A copy
-  // whose destination L1 buffer is merely over-allocated (larger than the valid
-  // source region, but the source itself is fully in bounds) is left untouched:
-  // its extra columns/rows are not clamped, so no fill is emitted. When the
-  // source *is* clamped (OOB), we pad each partial tail dimension (M/N and the
-  // K reduction axis). A row extent that is provably either full or empty does
-  // not receive a row fill.
   if (!bounded.clamped)
     return stmts;
   auto [src_layout, dst_region_layout] = NormalizeGMToL1Copy(
@@ -123,43 +135,44 @@ std::vector<Stmt> MakeL1PaddingStmts(const AscendCopyNode *copy,
   if (dst_region_layout.modes.size() == 3) {
     int batch_axis = dst_region_layout.modes[2].axis;
     PrimExpr valid_batches = bounded.dst[batch_axis]->extent;
-    if (analyzer->CanProve(valid_batches == 0))
+    if (analyzer->CanProve(valid_batches == MakeZero(valid_batches.ty())))
       return stmts;
-    // Only valid batches need M/N tail fills; skipped batches stay untouched.
     matrix_copy.CopyOnWrite()->dst_range.Set(batch_axis,
                                              bounded.dst[batch_axis]);
   }
 
-  Optional<Stmt> col_padding = ascend::MakeL1ColPadding(
+  ffi::Optional<Stmt> col_padding = ascend::MakeL1ColPadding(
       *matrix_copy.get(), dst_layout, analyzer, valid_cols);
-  if (col_padding.defined())
+  if (col_padding.has_value())
     stmts.push_back(col_padding.value());
 
-  Optional<Stmt> row_padding = ascend::MakeL1RowPadding(
+  ffi::Optional<Stmt> row_padding = ascend::MakeL1RowPadding(
       *matrix_copy.get(), dst_layout, analyzer, valid_rows);
-  if (row_padding.defined())
+  if (row_padding.has_value())
     stmts.push_back(row_padding.value());
 
   return stmts;
 }
 
 using VarAxisMap =
-    std::unordered_map<Var, LogicalAxis, ObjectPtrHash, ObjectPtrEqual>;
+    std::unordered_map<Var, LogicalAxis, ffi::ObjectPtrHash,
+                       ffi::ObjectPtrEqual>;
 
-void SetKAxis(VarAxisMap *axes, const Buffer &buffer, LogicalAxis axis) {
-  auto [it, inserted] = axes->emplace(buffer->data, axis);
+void SetKAxis(VarAxisMap *axes, const TensorVar &buffer, LogicalAxis axis) {
+  auto [it, inserted] = axes->emplace(buffer, axis);
   ICHECK(inserted || it->second == axis)
       << "Conflicting MX K-axis uses for buffer " << buffer->name;
 }
 
 // Match a dense or block-scaled GEMM tile op and parse the typed reference.
-std::optional<Gemm> ParseGemmLikeCall(const CallNode *op) {
+std::optional<Gemm> ParseGemmLikeCall(const CallObj *op) {
   static const Op &gemm_op = Op::Get("tl.tileop.gemm");
   static const Op &gemm_blockscaled_op = Op::Get("tl.tileop.gemm_blockscaled");
+  auto annos = GetCallAnnotations(op);
   if (op->op.same_as(gemm_blockscaled_op))
-    return GemmBlockScaled(op->args, op->annotations);
+    return GemmBlockScaled(op->args, annos);
   if (op->op.same_as(gemm_op))
-    return Gemm(op->args, op->annotations);
+    return Gemm(op->args, annos);
   return std::nullopt;
 }
 
@@ -167,20 +180,18 @@ bool IsBlockScaledGemm(const Gemm &gemm) {
   return gemm->IsInstance<GemmBlockScaledNode>();
 }
 
-// First recover the semantic K axis of each blockscaled GEMM operand. This is
-// deliberately independent of the inferred layout tag: a physical [K, MN]
-// buffer can carry the same 2-D map tag as a [MN, K] buffer while the GEMM
-// transpose flag gives the unambiguous operand meaning.
 class MxOperandKAxisCollector : public StmtExprVisitor {
 public:
   static VarAxisMap Collect(const Stmt &stmt) {
-    MxOperandKAxisCollector collector;
-    collector(stmt);
-    return std::move(collector.result_);
+    auto collector = ffi::make_object<MxOperandKAxisCollector>();
+    collector->Visit(stmt);
+    return std::move(collector->result_);
   }
 
 private:
-  void VisitExpr_(const CallNode *op) final {
+  using StmtExprVisitor::Visit_;
+
+  ffi::Optional<ffi::VisitInterrupt> Visit_(const CallObj *op) final {
     if (std::optional<Gemm> gemm_opt = ParseGemmLikeCall(op)) {
       const Gemm &gemm = *gemm_opt;
       if (IsBlockScaledGemm(gemm)) {
@@ -190,35 +201,31 @@ private:
                  gemm->transB_ ? LogicalAxis::kCol : LogicalAxis::kRow);
       }
     }
-    StmtExprVisitor::VisitExpr_(op);
+    return StmtExprVisitor::Visit_(op);
   }
 
   VarAxisMap result_;
 };
 
-// Then propagate the GEMM K axis backwards through scale-bearing L1->L0
-// copies. A user-requested L1->L0 transpose swaps the source axis. Any earlier
-// GM->L1 transpose is already reflected in the L1 destination region.
 class MxL1KAxisCollector : public StmtExprVisitor {
 public:
   static VarAxisMap Collect(const Stmt &stmt) {
     VarAxisMap operand_axes = MxOperandKAxisCollector::Collect(stmt);
-    MxL1KAxisCollector collector(operand_axes);
-    collector(stmt);
-    return std::move(collector.result_);
+    auto collector = ffi::make_object<MxL1KAxisCollector>(operand_axes);
+    collector->Visit(stmt);
+    return std::move(collector->result_);
   }
 
-private:
   explicit MxL1KAxisCollector(const VarAxisMap &operand_axes)
       : operand_axes_(operand_axes) {}
 
-  void VisitExpr_(const CallNode *op) final {
+private:
+  using StmtExprVisitor::Visit_;
+
+  ffi::Optional<ffi::VisitInterrupt> Visit_(const CallObj *op) final {
     if (IsAscendCopyCall(op)) {
-      AscendCopy copy(op->args, op->annotations);
-      auto it = operand_axes_.find(copy->dst->data);
-      // Only L1->L0 DATA loads feeding a block-scaled GEMM propagate; the
-      // standalone MX scale loads target the shared.l0a.sf/.l0b.sf handle
-      // scopes, which the L0 data predicates exclude.
+      AscendCopy copy(op->args, GetCallAnnotations(op));
+      auto it = operand_axes_.find(copy->dst);
       if (IsL1Buffer(copy->src) &&
           (IsL0ABuffer(copy->dst) || IsL0BBuffer(copy->dst)) &&
           it != operand_axes_.end()) {
@@ -232,45 +239,42 @@ private:
     } else if (std::optional<Gemm> gemm_opt = ParseGemmLikeCall(op)) {
       const Gemm &gemm = *gemm_opt;
       if (IsL1Buffer(gemm->a_)) {
-        auto it = operand_axes_.find(gemm->a_->data);
+        auto it = operand_axes_.find(gemm->a_);
         if (it != operand_axes_.end())
           SetKAxis(&result_, gemm->a_, it->second);
       }
       if (IsL1Buffer(gemm->b_)) {
-        auto it = operand_axes_.find(gemm->b_->data);
+        auto it = operand_axes_.find(gemm->b_);
         if (it != operand_axes_.end())
           SetKAxis(&result_, gemm->b_, it->second);
       }
     }
-    StmtExprVisitor::VisitExpr_(op);
+    return StmtExprVisitor::Visit_(op);
   }
 
   const VarAxisMap &operand_axes_;
   VarAxisMap result_;
 };
 
-// Build DeepGEMM's fill_tail_block for an actual-sized MX GM->L1 copy. The
-// destination allocation retains the full static tile geometry while the copy
-// ranges carry actual_mn/actual_k. LayoutInference has already tagged the L1
-// buffer as MajorK or MajorMN, so the physical fill can be selected without
-// exposing layout details on the Python surface.
-Optional<Stmt> MakeMxKTailFill(const Copy &copy, LogicalAxis semantic_k_axis,
-                               const LayoutMap &layout_map,
-                               arith::Analyzer *analyzer) {
+ffi::Optional<Stmt> MakeMxKTailFill(const Copy &copy,
+                                    LogicalAxis semantic_k_axis,
+                                    const LayoutMap &layout_map,
+                                    AnalyzerContext *analyzer) {
   if (!IsGlobalBuffer(copy->src) || !IsL1Buffer(copy->dst)) {
     return std::nullopt;
   }
-  // Fill geometry is defined entirely by the destination L1 region and its
-  // semantic K axis, so a GM->L1 transpose does not change it.
-  if (copy->dst->dtype.lanes() != 1 ||
-      (!copy->dst->dtype.is_float8() && !copy->dst->dtype.is_float4_e2m1fn()) ||
-      copy->dst_range.size() != copy->dst->shape.size() ||
+  const PrimType dst_dtype = copy->dst.dtype();
+  if (!dst_dtype.IsScalar() ||
+      (!IsFloat8Type(dst_dtype) &&
+       !dst_dtype.MatchesCode(DLDataTypeCode::kDLFloat4_e2m1fn)) ||
+      copy->dst_range.size() != copy->dst.shape().size() ||
       copy->dst_range.size() < 2) {
     return std::nullopt;
   }
 
-  Optional<Layout> layout = ascend::FindLayoutForBuffer(layout_map, copy->dst);
-  if (!layout.defined())
+  ffi::Optional<Layout> layout =
+      ascend::FindLayoutForBuffer(layout_map, copy->dst);
+  if (!layout.has_value())
     return std::nullopt;
   AscendFractalLayoutInfo info;
   if (!TryExtractAscendFractalLayout(layout.value(), copy->dst, &info) ||
@@ -281,39 +285,49 @@ Optional<Stmt> MakeMxKTailFill(const Copy &copy, LogicalAxis semantic_k_axis,
   size_t ndim = copy->dst_range.size();
   size_t k_axis = semantic_k_axis == LogicalAxis::kRow ? ndim - 2 : ndim - 1;
   size_t mn_axis = semantic_k_axis == LogicalAxis::kRow ? ndim - 1 : ndim - 2;
-  PrimExpr zero = make_zero(copy->dst_range[k_axis]->extent.dtype());
-  if (!analyzer->CanProveEqual(copy->dst_range[k_axis]->min, zero) ||
-      !analyzer->CanProveEqual(copy->dst_range[mn_axis]->min, zero)) {
+  PrimExpr zero = MakeZero(copy->dst_range[k_axis]->begin.ty());
+  if (!analyzer->CanProveEqual(copy->dst_range[k_axis]->begin, zero) ||
+      !analyzer->CanProveEqual(
+          copy->dst_range[mn_axis]->begin,
+          MakeZero(copy->dst_range[mn_axis]->begin.ty()))) {
     return std::nullopt;
   }
 
   PrimExpr actual_k = analyzer->Simplify(copy->dst_range[k_axis]->extent);
-  PrimExpr shape_k = copy->dst->shape[k_axis];
-  PrimExpr shape_mn = copy->dst->shape[mn_axis];
-  auto C = [&](int64_t value) { return make_const(actual_k.dtype(), value); };
-  PrimExpr k64 = analyzer->Simplify(FloorDiv(actual_k + C(63), C(64)) * C(64));
-  ICHECK(analyzer->CanProveEqual(FloorMod(shape_k, C(64)), C(0)))
+  PrimExpr shape_k = copy->dst.shape()[k_axis];
+  PrimExpr shape_mn = copy->dst.shape()[mn_axis];
+  auto C = [&](int64_t value) { return MakeConst(actual_k.ty(), value); };
+  if (shape_k.ty() != actual_k.ty()) {
+    shape_k = prim::cast(shape_k, actual_k.ty());
+  }
+  if (shape_mn.ty() != actual_k.ty()) {
+    shape_mn = prim::cast(shape_mn, actual_k.ty());
+  }
+  PrimExpr k64 =
+      analyzer->Simplify(tvm::floordiv(actual_k + C(63), C(64)) * C(64));
+  ICHECK(analyzer->CanProveEqual(tvm::floormod(shape_k, C(64)), C(0)))
       << "Ascend MX K-tail fill requires the L1 K allocation extent to "
          "be divisible by 64, got "
       << shape_k << " for buffer " << copy->dst->name << " with shape "
-      << copy->dst->shape << " and layout kind " << static_cast<int>(info.kind);
+      << copy->dst.shape() << " and layout kind " << static_cast<int>(info.kind);
 
   bool is_k_major = semantic_k_axis == info.c0_axis;
 
-  Array<Range> fill_region = copy->dst_range;
-  PrimExpr needs_fill;
+  ffi::Array<Range> fill_region = copy->dst_range;
+  PrimExpr needs_fill{ffi::UnsafeInit{}};
   if (is_k_major) {
-    // GM->L1 already clears one complete C0, including 64 logical FP4
-    // elements. Only MX values beyond that hardware padding need a fill.
-    int64_t c0 = 256 / copy->dst->dtype.bits();
-    PrimExpr padded_k =
-        analyzer->Simplify(FloorDiv(actual_k + C(c0 - 1), C(c0)) * C(c0));
+    int64_t c0 = 256 / dst_dtype.bits();
+    PrimExpr padded_k = analyzer->Simplify(
+        tvm::floordiv(actual_k + C(c0 - 1), C(c0)) * C(c0));
     needs_fill = analyzer->Simplify(padded_k < k64);
     fill_region.Set(k_axis, Range::FromMinExtent(
                                 padded_k, analyzer->Simplify(k64 - padded_k)));
     fill_region.Set(mn_axis, Range::FromMinExtent(C(0), shape_mn));
   } else {
-    ICHECK(analyzer->CanProveEqual(FloorMod(shape_mn, info.c0), C(0)))
+    PrimExpr info_c0 = info.c0.ty() == actual_k.ty()
+                           ? info.c0
+                           : prim::cast(info.c0, actual_k.ty());
+    ICHECK(analyzer->CanProveEqual(tvm::floormod(shape_mn, info_c0), C(0)))
         << "Ascend MX K-tail fill requires a MajorMN extent divisible by "
            "the operand C0 width, got MN="
         << shape_mn << " and C0=" << info.c0;
@@ -323,52 +337,59 @@ Optional<Stmt> MakeMxKTailFill(const Copy &copy, LogicalAxis semantic_k_axis,
     fill_region.Set(mn_axis, Range::FromMinExtent(C(0), shape_mn));
   }
 
-  if (is_zero(needs_fill) || analyzer->CanProve(Not(needs_fill)))
+  if (prim::IsZero(needs_fill) || analyzer->CanProve(prim::Not(needs_fill)))
     return std::nullopt;
 
   Stmt fill =
-      ascend::MakeL1Fill(copy->dst, fill_region, make_zero(copy->dst->dtype));
+      ascend::MakeL1Fill(copy->dst, fill_region, MakeZero(dst_dtype));
   if (!analyzer->CanProve(needs_fill))
-    fill = IfThenElse(needs_fill, fill);
+    fill = If(needs_fill, SeqStmt(std::move(fill)));
   return fill;
 }
 
-class OOBPaddingInserter : public arith::IRMutatorWithAnalyzer {
+class OOBPaddingInserter : public StmtExprMutatorWithConstraintContext {
 public:
-  static Stmt Apply(Stmt stmt, arith::Analyzer *analyzer) {
-    OOBPaddingInserter inserter(analyzer);
-    return inserter(std::move(stmt));
+  using Parent = StmtExprMutatorWithConstraintContext;
+  using Parent::Mutate;
+  using Parent::Mutate_;
+
+  static tirx::Function Apply(tirx::Function func) {
+    auto inserter = ffi::make_object<OOBPaddingInserter>();
+    inserter->GetSyncedAnalyzer()->z3_prover.SetRLimit(50000);
+    inserter->AddParamConstraints(func);
+    auto res = inserter->Mutate(func->body, ffi::InplaceMode::kDisallow);
+    if (!res.UnchangedOrSameAs(func->body)) {
+      func.CopyOnWrite()->body = std::move(res).ValueUnchecked();
+    }
+    return func;
   }
+
+  OOBPaddingInserter() = default;
 
 private:
-  using Parent = arith::IRMutatorWithAnalyzer;
-  explicit OOBPaddingInserter(arith::Analyzer *analyzer) : Parent(analyzer) {}
-
-  Stmt VisitStmt_(const AttrStmtNode *op) final {
-    const bool is_task = op->attr_key == attr::kAscendTask;
-    task_depth_ += is_task;
-    Stmt stmt = Parent::VisitStmt_(op);
-    task_depth_ -= is_task;
-    return stmt;
+  bool IsMxL1Data(const TensorVar &buffer) const {
+    return mx_l1_k_axes_.count(buffer) != 0;
   }
 
-  bool IsMxL1Data(const Buffer &buffer) const {
-    return mx_l1_k_axes_.count(buffer->data) != 0;
-  }
-
-  LogicalAxis GetMxKAxis(const Buffer &buffer) const {
-    auto it = mx_l1_k_axes_.find(buffer->data);
+  LogicalAxis GetMxKAxis(const TensorVar &buffer) const {
+    auto it = mx_l1_k_axes_.find(buffer);
     ICHECK(it != mx_l1_k_axes_.end())
         << "Missing collected MX K axis for L1 buffer " << buffer->name;
     return it->second;
   }
 
-  Stmt VisitStmt_(const SBlockNode *op) final {
+  ffi::UnchangedOr<Stmt> Mutate_(const RegionStmtObj *op,
+                                 ffi::InplaceMode mode) final {
+    const bool is_task =
+        op->op.same_as(region_op::code_block()) && op->attrs.defined() &&
+        op->attrs->dict.Get(attr::kAscendTask).has_value();
     LayoutMap saved = layout_map_;
     VarAxisMap saved_mx_l1_k_axes = mx_l1_k_axes_;
-    if (auto layout_map_ref = op->annotations.Get(attr::kLayoutMap)) {
-      if (auto map = layout_map_ref.value().as<Map<Buffer, Layout>>()) {
-        layout_map_ = map.value();
+    if (op->attrs.defined()) {
+      if (auto layout_map_ref = op->attrs->dict.Get(attr::kLayoutMap)) {
+        if (auto map = layout_map_ref.value().try_cast<LayoutMap>()) {
+          layout_map_ = map.value();
+        }
       }
     }
     VarAxisMap local_mx_l1_k_axes = MxL1KAxisCollector::Collect(op->body);
@@ -377,76 +398,82 @@ private:
       ICHECK(inserted || it->second == axis)
           << "Conflicting nested MX K-axis uses for L1 buffer data";
     }
-    // Parent binds this block's iter vars into the analyzer before recursing.
-    Stmt stmt = Parent::VisitStmt_(op);
-    layout_map_ = saved;
+    task_depth_ += is_task;
+    auto stmt = Parent::Mutate_(op, mode);
+    task_depth_ -= is_task;
+    layout_map_ = std::move(saved);
     mx_l1_k_axes_ = std::move(saved_mx_l1_k_axes);
     return stmt;
   }
 
-  Stmt VisitStmt_(const EvaluateNode *op) final {
-    const auto *call = op->value.as<CallNode>();
+  ffi::UnchangedOr<Stmt> Mutate_(const EvaluateObj *op,
+                                 ffi::InplaceMode mode) final {
+    const auto *call = op->value.as<CallObj>();
     if (!call || !IsAscendCopyCall(call)) {
-      return Parent::VisitStmt_(op);
+      return Parent::Mutate_(op, mode);
     }
 
-    AscendCopy copy_obj(call->args, call->annotations);
+    auto annos = GetCallAnnotations(call);
+    AscendCopy copy_obj(call->args, annos);
     const AscendCopyNode *copy = copy_obj.get();
 
     ascend::DMAPath dma_path = ascend::GetDMAPath(copy->src, copy->dst);
-    // Only GM-facing paths need semantic range clamping. All DMA paths receive
-    // their empty-tile guard later in LowerDMACopy.
     bool clampable = dma_path == ascend::DMAPath::kGMToUB ||
                      dma_path == ascend::DMAPath::kUBToGM ||
                      dma_path == ascend::DMAPath::kGMToL1 ||
                      dma_path == ascend::DMAPath::kL0CToGM;
     if (!clampable) {
-      return Parent::VisitStmt_(op);
+      return Parent::Mutate_(op, mode);
     }
 
-    // Clamp the copy's tail to the in-bounds region. The traversal analyzer
-    // has the enclosing loop / thread / block-iter ranges bound (via
-    // IRMutatorWithAnalyzer), matching copy.cc's lowering-time analyzer.
-    ascend::BoundedDMACopyRanges bounded =
-        ascend::ClampDMACopyTail(*copy, analyzer_);
+    GetSyncedAnalyzer();
+    AnalyzerContext analyzer_ctx(constraints);
+    analyzer_ctx.RawAnalyzer()->z3_prover.SetRLimit(50000);
 
-    // Rebuild the copy call with clamped ranges when clamping shrank them.
-    Stmt copy_stmt = GetRef<Stmt>(op);
+    ascend::BoundedDMACopyRanges bounded =
+        ascend::ClampDMACopyTail(*copy, &analyzer_ctx);
+
+    Stmt copy_stmt = ffi::GetRef<Stmt>(op);
     if (bounded.clamped) {
       int src_mask = NormalizeToAccessRegion(call->args[0]).access_mask;
       int dst_mask = NormalizeToAccessRegion(call->args[1]).access_mask;
-      Array<PrimExpr> new_args = call->args;
-      new_args.Set(0, MakeRegionCall(copy->src, bounded.src, src_mask));
-      new_args.Set(1, MakeRegionCall(copy->dst, bounded.dst, dst_mask));
-      copy_stmt =
-          Evaluate(Call(call->dtype, call->op, new_args, call->annotations));
+      ffi::Array<Expr> new_args = call->args;
+      new_args.Set(
+          0, MakeRegionExpr(call->args[0], copy->src, bounded.src, src_mask));
+      new_args.Set(
+          1, MakeRegionExpr(call->args[1], copy->dst, bounded.dst, dst_mask));
+      copy_stmt = Evaluate(
+          Call(call->ty, call->op, std::move(new_args), call->attrs,
+               call->ty_args, call->loc),
+          op->loc);
     }
 
-    // Keep every padding write with the copy that prepares this L1 tile.
-    // An MX predicate guards only its tail fill, not the data copy or task.
-    std::vector<Stmt> fills = MakeL1PaddingStmts(copy, layout_map_, analyzer_);
+    std::vector<Stmt> fills =
+        MakeL1PaddingStmts(copy, layout_map_, &analyzer_ctx);
     if (IsMxL1Data(copy->dst)) {
-      Optional<Stmt> mx_fill = MakeMxKTailFill(copy_obj, GetMxKAxis(copy->dst),
-                                               layout_map_, analyzer_);
-      if (mx_fill.defined())
+      ffi::Optional<Stmt> mx_fill = MakeMxKTailFill(
+          copy_obj, GetMxKAxis(copy->dst), layout_map_, &analyzer_ctx);
+      if (mx_fill.has_value())
         fills.push_back(mx_fill.value());
     }
 
-    if (fills.empty())
-      return copy_stmt;
-    Array<Stmt> seq;
+    if (fills.empty()) {
+      return bounded.clamped ? ffi::UnchangedOr<Stmt>(std::move(copy_stmt))
+                             : ffi::UnchangedOr<Stmt>(ffi::Unchanged());
+    }
+    ffi::Array<Stmt> seq;
     seq.push_back(copy_stmt);
     for (auto &fill : fills)
       seq.push_back(fill);
-    Stmt body = SeqStmt(seq);
-    // A data copy and its zero padding prepare one L1 tile on MTE2. Publish
-    // completion only after both, without inserting a barrier between them.
-    // Reuse an explicit task scope instead of nesting another task.
+    SeqStmt body(std::move(seq), op->loc);
     if (task_depth_ == 0) {
-      return AttrStmt(IntImm(DataType::Int(32), 0), attr::kAscendTask,
-                      Integer(1), body);
+      ffi::Map<ffi::String, ffi::Any> task_attrs;
+      task_attrs.Set(attr::kAscendTask, IntImm(PrimType::Int(32), 1));
+      return Stmt(RegionStmt(region_op::code_block(), {}, {},
+                             DictAttrs(std::move(task_attrs)), std::move(body),
+                             {}, op->loc));
     }
-    return body;
+    return Stmt(std::move(body));
   }
 
   int task_depth_{0};
@@ -457,17 +484,13 @@ private:
 } // namespace
 
 tvm::transform::Pass AscendInsertOOBPadding() {
-  auto pass_func = [](PrimFunc func, const IRModule &mod,
+  auto pass_func = [](tirx::Function func, const IRModule &mod,
                       const PassContext &ctx) {
-    arith::Analyzer analyzer;
-    // Dynamic Persistent-loop tail proofs can exceed the default 10k budget.
-    analyzer.z3_prover.SetRLimit(50000);
-    PrimFuncNode *write_ptr = func.CopyOnWrite();
-    write_ptr->body =
-        OOBPaddingInserter::Apply(std::move(write_ptr->body), &analyzer);
-    return func;
+    (void)mod;
+    (void)ctx;
+    return OOBPaddingInserter::Apply(std::move(func));
   };
-  return CreatePrimFuncPass(pass_func, 0, "tl.AscendInsertOOBPadding", {});
+  return CreateFunctionPass(pass_func, 0, "tl.AscendInsertOOBPadding");
 }
 
 TVM_FFI_STATIC_INIT_BLOCK() {

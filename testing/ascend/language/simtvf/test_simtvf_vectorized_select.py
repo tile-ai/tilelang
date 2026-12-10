@@ -8,7 +8,7 @@ import tilelang.testing
 
 
 def _source(func, *, target, pass_configs=None):
-    with tilelang.tvm.target.Target(target), tilelang.transform.PassContext(config=pass_configs or {}):
+    with tilelang.transform.PassContext(config=pass_configs or {}):
         return tilelang.lower(func, target=target).kernel_source
 
 

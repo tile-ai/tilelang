@@ -168,7 +168,7 @@ inline bool IsSharedBuffer(const tirx::TensorVar &buffer,
   if (!buffer.defined()) {
     return false;
   }
-  const ffi::String &scope = buffer.scope().name();
+  ffi::String scope = buffer.scope().name();
   if (allow_dynamic) {
     return scope == "shared" || scope == "shared.dyn";
   }
@@ -197,7 +197,7 @@ inline bool IsLocalBuffer(const tirx::TensorVar &buffer,
   if (!buffer.defined()) {
     return false;
   }
-  const ffi::String &scope = buffer.scope().name();
+  ffi::String scope = buffer.scope().name();
   if (allow_var) {
     return scope == "local" || scope == "local.var";
   }

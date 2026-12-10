@@ -21,13 +21,25 @@
  *  \brief Prepare logical storage epochs and physical multi-buffer protocols.
  */
 
-#include <tvm/arith/analyzer.h>
 #include <tvm/ffi/extra/structural_equal.h>
+#include <tvm/ffi/extra/structural_visit.h>
 #include <tvm/ffi/reflection/registry.h>
-#include <tvm/tirx/analysis.h>
+#include <tvm/ir/attrs.h>
+#include <tvm/ir/expr.h>
+#include <tvm/ir/prim/expr.h>
+#include <tvm/ir/prim/op.h>
+#include <tvm/ir/stmt.h>
+#include <tvm/ir/transform.h>
+#include <tvm/runtime/memory_scope.h>
+#include <tvm/tirx/expr.h>
+#include <tvm/tirx/function.h>
+#include <tvm/tirx/layout.h>
+#include <tvm/tirx/op/memory.h>
+#include <tvm/tirx/op/region.h>
 #include <tvm/tirx/stmt.h>
 #include <tvm/tirx/stmt_functor.h>
 #include <tvm/tirx/transform.h>
+#include <tvm/tirx/type.h>
 
 #include <algorithm>
 #include <functional>
@@ -40,6 +52,7 @@
 #include <utility>
 #include <vector>
 
+#include "./auto_schedule/ir_structure.h"
 #include "./auto_schedule/kernel_rewriter.h"
 #include "./auto_schedule/multi_buffer.h"
 #include "./auto_schedule/scheduled_tir.h"
@@ -47,7 +60,11 @@
 #include "./auto_schedule/task_annotations.h"
 #include "ascend/transform/attr.h"
 #include "ascend/transform/buffer_version.h"
-#include "tir/transforms/ir_utils.h"
+#include "layout/layout.h"
+#include "op/utils.h"
+#include "support/analyzer_context.h"
+#include "support/check.h"
+#include "support/tirx_compat.h"
 
 namespace tvm {
 namespace tl {
@@ -57,24 +74,71 @@ using namespace ascend;
 
 namespace {
 
-using VarSet = std::unordered_set<Var, ObjectPtrHash, ObjectPtrEqual>;
+using VarSet =
+    std::unordered_set<Var, ffi::ObjectPtrHash, ffi::ObjectPtrEqual>;
+
+inline SeqStmt AsSeqStmt(Stmt stmt) {
+  if (auto seq = stmt.as<SeqStmt>()) {
+    return seq.value();
+  }
+  return SeqStmt({std::move(stmt)});
+}
+
+inline SeqStmt FlattenSeq(const ffi::Array<Stmt> &statements) {
+  ffi::Array<Stmt> flat;
+  flat.reserve(statements.size());
+  for (const Stmt &stmt : statements) {
+    if (const auto *seq = stmt.as<SeqStmtObj>()) {
+      for (const Stmt &sub : seq->seq) {
+        flat.push_back(sub);
+      }
+    } else {
+      flat.push_back(stmt);
+    }
+  }
+  return SeqStmt(std::move(flat));
+}
+
+inline std::string GetVarMemoryScope(const Var &var) {
+  if (const auto *tt = var->ty.as<tirx::TensorTypeObj>()) {
+    return std::string(tt->scope.name());
+  }
+  if (const auto *pt = var->ty.as<PtrTypeObj>()) {
+    return std::string(pt->scope.name());
+  }
+  LOG(FATAL) << "Expected TensorType or PtrType for storage var " << var
+             << ", got " << var->ty.GetTypeKey();
+  return "";
+}
+
+std::vector<Var> CollectExprVars(const PrimExpr &expr) {
+  std::vector<Var> vars;
+  VarSet seen;
+  ffi::StructuralWalk<ffi::WalkOrder::kPreOrder>(
+      expr, [&](const VarObj *op) -> ffi::Expected<ffi::WalkResult> {
+        Var v = ffi::GetRef<Var>(op);
+        if (seen.insert(v).second) {
+          vars.push_back(std::move(v));
+        }
+        return ffi::WalkResult::Advance();
+      });
+  return vars;
+}
 
 bool GuardExprEqual(const PrimExpr &a, const PrimExpr &b) {
   return a.same_as(b) || ffi::StructuralEqual()(a, b);
 }
 
 PrimExpr DisjoinGuards(const PrimExpr &a, const PrimExpr &b,
-                       arith::Analyzer *analyzer) {
-  if (is_zero(a) || is_one(b))
+                       AnalyzerContext *analyzer) {
+  if (prim::IsZero(a) || prim::IsOne(b))
     return b;
-  if (is_zero(b) || is_one(a) || GuardExprEqual(a, b))
+  if (prim::IsZero(b) || prim::IsOne(a) || GuardExprEqual(a, b))
     return a;
 
   auto implies = [&](const PrimExpr &premise, const PrimExpr &conclusion) {
-    auto exit_constraint = analyzer->EnterConstraint(premise);
-    bool result = analyzer->CanProve(conclusion);
-    exit_constraint();
-    return result;
+    auto scope = analyzer->WithConstraint(premise);
+    return analyzer->CanProve(conclusion);
   };
   if (analyzer->CanProve(a == b) || implies(b, a))
     return a;
@@ -92,7 +156,7 @@ using GuardCube = std::vector<GuardLiteral>;
 
 void FlattenGuardDisjunction(const PrimExpr &expr,
                              std::vector<PrimExpr> *terms) {
-  if (const auto *op = expr.as<OrNode>()) {
+  if (const auto *op = expr.as<prim::OrObj>()) {
     FlattenGuardDisjunction(op->a, terms);
     FlattenGuardDisjunction(op->b, terms);
     return;
@@ -102,7 +166,7 @@ void FlattenGuardDisjunction(const PrimExpr &expr,
 
 void FlattenGuardConjunction(const PrimExpr &expr,
                              std::vector<PrimExpr> *literals) {
-  if (const auto *op = expr.as<AndNode>()) {
+  if (const auto *op = expr.as<prim::AndObj>()) {
     FlattenGuardConjunction(op->a, literals);
     FlattenGuardConjunction(op->b, literals);
     return;
@@ -113,14 +177,14 @@ void FlattenGuardConjunction(const PrimExpr &expr,
 bool AddGuardLiteral(const PrimExpr &expr, GuardCube *cube) {
   PrimExpr base = expr;
   bool negated = false;
-  while (const auto *op = base.as<NotNode>()) {
+  while (const auto *op = base.as<prim::NotObj>()) {
     negated = !negated;
     base = op->a;
   }
 
-  if (is_one(base))
+  if (prim::IsOne(base))
     return !negated;
-  if (is_zero(base))
+  if (prim::IsZero(base))
     return negated;
 
   for (const GuardLiteral &literal : *cube) {
@@ -211,10 +275,10 @@ std::optional<GuardCube> TryMergeGuardCubes(const GuardCube &a,
 }
 
 PrimExpr RebuildGuardCube(const GuardCube &cube) {
-  PrimExpr result = Bool(true);
+  PrimExpr result = IntImm::Bool(true);
   for (const GuardLiteral &literal : cube) {
     PrimExpr expr = literal.negated ? !literal.expr : literal.expr;
-    result = is_one(result) ? expr : result && expr;
+    result = prim::IsOne(result) ? expr : result && expr;
   }
   return result;
 }
@@ -234,7 +298,7 @@ PrimExpr SimplifyGuardUnion(const PrimExpr &guard) {
       cubes.push_back(std::move(cube.value()));
   }
   if (cubes.empty())
-    return Bool(false);
+    return IntImm::Bool(false);
 
   RemoveAbsorbedGuardCubes(&cubes);
   while (true) {
@@ -256,27 +320,27 @@ PrimExpr SimplifyGuardUnion(const PrimExpr &guard) {
       break;
   }
 
-  PrimExpr result = Bool(false);
+  PrimExpr result = IntImm::Bool(false);
   for (const GuardCube &cube : cubes) {
     PrimExpr term = RebuildGuardCube(cube);
-    result = is_zero(result) ? term : result || term;
+    result = prim::IsZero(result) ? term : result || term;
   }
   return result;
 }
 
 PrimExpr CombineGuardTerms(const std::vector<PrimExpr> &terms,
-                           arith::Analyzer *analyzer) {
-  PrimExpr result = Bool(false);
+                           AnalyzerContext *analyzer) {
+  PrimExpr result = IntImm::Bool(false);
   for (const PrimExpr &term : terms) {
     result = DisjoinGuards(result, term, analyzer);
-    if (is_one(result))
+    if (prim::IsOne(result))
       break;
   }
   return SimplifyGuardUnion(result);
 }
 
 struct StorageEpochAnalysis {
-  PrimExpr active_guard{Bool(false)};
+  PrimExpr active_guard{IntImm::Bool(false)};
   // Latest loop-body position that defines a variable used by active_guard.
   // Earlier representatives dominate every later proof-equivalent snapshot.
   int guard_ready_position{-1};
@@ -284,12 +348,13 @@ struct StorageEpochAnalysis {
   bool needs_write_flag{false};
 };
 
-StorageEpochAnalysis AnalyzeStorageEpoch(const Array<Var> &storages,
+StorageEpochAnalysis AnalyzeStorageEpoch(const ffi::Array<Var> &storages,
                                          ControlNode *loop,
                                          bool writes_only = false) {
   std::vector<PrimExpr> guard_terms;
-  std::unordered_map<Var, int, ObjectPtrHash, ObjectPtrEqual> guard_definitions;
-  arith::Analyzer analyzer;
+  std::unordered_map<Var, int, ffi::ObjectPtrHash, ffi::ObjectPtrEqual>
+      guard_definitions;
+  AnalyzerContext analyzer;
   loop->GetLoopBodyContext().Populate(analyzer);
 
   int first_access = -1;
@@ -341,12 +406,12 @@ StorageEpochAnalysis AnalyzeStorageEpoch(const Array<Var> &storages,
     // Snapshot guards from different stages describe different logical
     // iterations after pipeline lowering and cannot form one loop-local active
     // epoch. Keep the lexical domain unconditional instead.
-    result.active_guard = Bool(true);
+    result.active_guard = IntImm::Bool(true);
     result.needs_write_flag |= writes_only;
     return result;
   }
   result.active_guard = CombineGuardTerms(guard_terms, &analyzer);
-  for (const Var &var : UndefinedVars(result.active_guard)) {
+  for (const Var &var : CollectExprVars(result.active_guard)) {
     auto definition = guard_definitions.find(var);
     if (definition != guard_definitions.end()) {
       result.guard_ready_position =
@@ -357,7 +422,7 @@ StorageEpochAnalysis AnalyzeStorageEpoch(const Array<Var> &storages,
     result.needs_write_flag |= writes_only;
     // A guard defined after the first storage access cannot safely guard a
     // loop-boundary protocol.
-    result.active_guard = Bool(true);
+    result.active_guard = IntImm::Bool(true);
     result.guard_ready_position = -1;
   }
   return result;
@@ -369,14 +434,17 @@ AnalyzeStorageEpoch(const Var &storage, ControlNode *loop,
   return AnalyzeStorageEpoch(groups.Members(storage), loop);
 }
 
-std::vector<Var> CollectLoopStorages(ControlNode *loop) {
+std::vector<Var> CollectLoopStorages(ControlNode *loop,
+                                     const TensorStorageRootMap &storage_roots) {
   std::vector<Var> result;
   VarSet seen;
-  auto append = [&](const std::vector<BufferRegion> &regions) {
-    for (const BufferRegion &region : regions) {
-      const Var &storage = region->buffer->data;
-      if (seen.insert(storage).second)
-        result.push_back(storage);
+  auto append = [&](const std::vector<TensorRegion> &regions) {
+    for (const TensorRegion &region : regions) {
+      if (auto src = region->source.as<Var>()) {
+        Var storage = ResolveTensorStorageRoot(*src, storage_roots);
+        if (seen.insert(storage).second)
+          result.push_back(storage);
+      }
     }
   };
   for (const auto &child : loop->children) {
@@ -428,13 +496,13 @@ CoreMask GetStorageAccessCoreMask(const Var &storage, IRStructure *root,
 bool ExprUsesAnyVar(const PrimExpr &expr, const VarSet &vars) {
   if (!expr.defined() || vars.empty())
     return false;
-  return UsesVar(expr, [&](const VarNode *var) {
-    return vars.count(ffi::GetRef<Var>(var));
+  return tl::UsesVar(expr, [&](const VarObj *var) {
+    return vars.count(ffi::GetRef<Var>(var)) != 0;
   });
 }
 
 struct StorageState {
-  Var storage;
+  Var storage{ffi::UnsafeInit{}};
   int num_versions{1};
   BufferVersionMode requested{BufferVersionMode::kAuto};
   std::vector<ControlNode *> owners;
@@ -459,9 +527,11 @@ public:
                          const BufferVersionMap &selected_versions,
                          const BufferVersionModeTable &requested_modes,
                          const ffi::Optional<Var> &outer_sid,
-                         L0StorageGroups groups)
+                         L0StorageGroups groups,
+                         TensorStorageRootMap storage_roots)
       : root_(root), selected_versions_(selected_versions),
-        requested_modes_(requested_modes), groups_(std::move(groups)) {
+        requested_modes_(requested_modes), groups_(std::move(groups)),
+        storage_roots_(std::move(storage_roots)) {
     if (outer_sid.has_value())
       availability_.SetExternalVarCoreMask(outer_sid.value(), kCoreVector);
   }
@@ -472,7 +542,8 @@ public:
     CollectAllTaskNodes(root_, all_tasks);
     availability_.AddTasks(all_tasks);
     for (const TaskNode *task : all_tasks) {
-      if (Optional<Bind> bind = GetFlatTaskBind(task->stmt); bind.defined())
+      if (ffi::Optional<Bind> bind = GetFlatTaskBind(task->stmt);
+          bind.has_value())
         bind_definitions_.emplace(bind.value()->var, task);
     }
     MultiBufferOwnerMap owners_by_storage =
@@ -490,7 +561,7 @@ public:
                std::is_permutation(member_owners->second.begin(),
                                    member_owners->second.end(),
                                    state.owners.begin()))
-            << "Bound L0 data/SF group " << state.storage->name_hint
+            << "Bound L0 data/SF group " << state.storage->name
             << " must have the same owner loops for every member";
       }
     }
@@ -498,7 +569,7 @@ public:
     std::vector<PreparedStorage> prepared;
     for (StorageState &state : storages_) {
       ICHECK(!state.owners.empty())
-          << "Automatic multi-buffer storage " << state.storage->name_hint
+          << "Automatic multi-buffer storage " << state.storage->name
           << " has no annotated owner loop";
       ValidateOwnersDisjoint(state);
       for (const Var &member : groups_.Members(state.storage)) {
@@ -521,14 +592,14 @@ public:
             storage.write_events.push_back(task);
         }
         ICHECK(!storage.write_events.empty())
-            << "write_counter storage " << state.storage->name_hint
+            << "write_counter storage " << state.storage->name
             << " has no writing Task";
       }
       bool needs_counter = state.owners.size() > 1;
       for (ControlNode *owner : state.owners) {
         PreparedOwner prepared_owner = AnalyzeOwner(state.storage, owner);
         if (storage.info.write_counter)
-          prepared_owner.info.active_guard = Bool(true);
+          prepared_owner.info.active_guard = IntImm::Bool(true);
         needs_counter |= prepared_owner.needs_counter;
         storage.info.owners.push_back(std::move(prepared_owner.info));
         storage.storage_stages.push_back(-1);
@@ -547,7 +618,7 @@ public:
       ICHECK(state.requested != BufferVersionMode::kIteration ||
              state.owners.size() == 1U)
           << "Explicit iteration buffer versioning for storage "
-          << state.storage->name_hint
+          << state.storage->name
           << " requires exactly one owner; use counter mode for disjoint "
              "owners";
       bool can_fallback_to_iteration = state.owners.size() == 1U;
@@ -560,7 +631,7 @@ public:
         for (size_t i = 0; i < storage.info.owners.size(); ++i) {
           if (!counter_stages[i].has_value()) {
             LOG(FATAL)
-                << "Counter multi-buffer storage " << state.storage->name_hint
+                << "Counter multi-buffer storage " << state.storage->name
                 << " is accessed at multiple schedule stages in one owner "
                    "loop. Align their T.Stage values, provide a compatible "
                    "manual owner, or use iteration mode with one owner";
@@ -572,11 +643,11 @@ public:
       } else {
         ICHECK_EQ(storage.info.owners.size(), 1U)
             << "Iteration multi-buffering requires exactly one owner";
-        storage.info.owners.front().active_guard = Bool(true);
+        storage.info.owners.front().active_guard = IntImm::Bool(true);
         ControlNode *owner = storage.info.owners.front().loop;
         if (HasNonAffineLoopPath(owner)) {
           LOG(WARNING) << "Iteration buffer versioning for storage "
-                       << state.storage->name_hint
+                       << state.storage->name
                        << " uses a non-affine loop nest"
                        << (counter_available ? "; consider counter mode."
                                              : ".");
@@ -620,7 +691,7 @@ private:
     }
     // A range may look like a pure Var while its Bind is re-evaluated inside
     // an enclosing loop body and can therefore change between iterations.
-    return UsesVar(expr, [&](const VarNode *node) {
+    return tl::UsesVar(expr, [&](const VarObj *node) {
       auto definition = bind_definitions_.find(ffi::GetRef<Var>(node));
       if (definition == bind_definitions_.end())
         return false;
@@ -640,15 +711,12 @@ private:
         return true;
       const For &loop = control->control;
       bool non_affine =
-          RangeUsesLoopVariantValue(loop->min, outer_loop_vars, outer_loops) ||
-          RangeUsesLoopVariantValue(loop->extent, outer_loop_vars, outer_loops);
-      if (loop->step.has_value()) {
-        non_affine |= RangeUsesLoopVariantValue(loop->step.value(),
-                                                outer_loop_vars, outer_loops);
-      }
+          RangeUsesLoopVariantValue(loop->begin, outer_loop_vars, outer_loops) ||
+          RangeUsesLoopVariantValue(loop->end, outer_loop_vars, outer_loops) ||
+          RangeUsesLoopVariantValue(loop->step, outer_loop_vars, outer_loops);
       if (non_affine)
         return true;
-      outer_loop_vars.insert(loop->loop_var);
+      outer_loop_vars.insert(loop->var);
       outer_loops.push_back(control);
     }
     return false;
@@ -686,7 +754,7 @@ private:
         result |= GetStorageAccessCoreMask(member, owner.loop,
                                            /*skip_broadcast_fills=*/true);
     ICHECK_NE(result, kCoreUnassigned)
-        << "Counter multi-buffer storage " << storage->name_hint
+        << "Counter multi-buffer storage " << storage->name
         << " has no core-assigned owner access";
     return result;
   }
@@ -696,7 +764,7 @@ private:
         AnalyzeStorageEpoch(storage, owner, groups_);
     bool has_non_affine_loop_path = HasNonAffineLoopPath(owner);
     bool needs_counter =
-        !is_one(analysis.active_guard) || has_non_affine_loop_path;
+        !prim::IsOne(analysis.active_guard) || has_non_affine_loop_path;
 
     PreparedOwner result;
     result.info.loop = owner;
@@ -715,7 +783,7 @@ private:
       std::vector<int> storage_stages;
       CoreMask protocol_core_mask;
       int counter_group_id;
-      Buffer counter;
+      tirx::TensorVar counter;
       bool write_counter;
       std::vector<TaskNode *> write_events;
     };
@@ -748,6 +816,7 @@ private:
       return true;
     };
 
+    tl::RegisterTileLangMemoryScopes();
     std::vector<CounterGroup> groups;
     int next_counter_group_id = 1;
     for (PreparedStorage &storage : *storages) {
@@ -766,12 +835,15 @@ private:
         // this ID with the concrete owner loop, which uniquely selects that
         // owner's active guard.
         int counter_group_id = next_counter_group_id++;
-        Buffer counter = decl_buffer(
-            {IntImm(DataType::Int(32), 1)},
-            storage.info.write_counter ? DataType::Int(64) : DataType::Int(32),
-            storage.info.storage->name_hint + "_version_counter_" +
+        TensorType counter_ty(
+            {IntImm::Int32(1)},
+            storage.info.write_counter ? PrimType::Int(64)
+                                       : PrimType::Int(32),
+            runtime::MemoryScope("local.var"));
+        tirx::TensorVar counter(
+            storage.info.storage->name + "_version_counter_" +
                 std::to_string(counter_group_id),
-            "local.var");
+            std::move(counter_ty));
         std::vector<CoreMask> guard_core_masks;
         for (const MultiBufferOwnerInfo &owner : storage.info.owners) {
           guard_core_masks.push_back(
@@ -802,20 +874,22 @@ private:
       for (size_t j = i + 1; j < state.owners.size(); ++j) {
         ICHECK(!state.owners[i]->IsWithin(state.owners[j]) &&
                !state.owners[j]->IsWithin(state.owners[i]))
-            << "Automatic multi-buffer storage " << state.storage->name_hint
+            << "Automatic multi-buffer storage " << state.storage->name
             << " has nested owner loops; owners for one storage must be "
                "disjoint";
       }
     }
   }
 
-  static bool ExprTouchesStorage(const PrimExpr &expr, const Var &storage) {
+  bool ExprTouchesStorage(const PrimExpr &expr, const Var &storage) const {
     return expr.defined() &&
-           TaskAccessesStorage(AnalyzeTaskAccesses(Evaluate(expr)), storage);
+           TaskAccessesStorage(
+               AnalyzeTaskAccesses(Evaluate(expr), {}, storage_roots_),
+               storage);
   }
 
   static bool IsL1Storage(const Var &storage) {
-    ffi::String scope = GetPtrStorageScope(storage);
+    std::string scope = GetVarMemoryScope(storage);
     return scope == "shared.l1" || scope == "shared.l1.dyn";
   }
 
@@ -844,23 +918,24 @@ private:
         for (ControlNode *owner : state.owners)
           owner_count += task->IsWithin(owner);
         ICHECK_LE(owner_count, 1U)
-            << "Automatic multi-buffer storage " << state.storage->name_hint
+            << "Automatic multi-buffer storage " << state.storage->name
             << " has a task inside nested owner loops";
         if (owner_count == 1)
           return;
         ICHECK(!task->GuardsTouchStorage(state.storage))
-            << "Automatic multi-buffer storage " << state.storage->name_hint
+            << "Automatic multi-buffer storage " << state.storage->name
             << " is accessed by a task guard outside its annotated owner "
                "loops; guards can follow a physical version only when they "
                "are strictly inside one owner";
-        ICHECK(CanBroadcastFillToStorage(task->stmt, state.storage))
-            << "Automatic multi-buffer storage " << state.storage->name_hint
+        ICHECK(CanBroadcastFillToStorage(task->stmt, state.storage,
+                                         storage_roots_))
+            << "Automatic multi-buffer storage " << state.storage->name
             << " is accessed outside its annotated owner loops; "
                "only T.fill accesses that can be rewritten independently "
                "may target every physical version; offending task: "
             << task->stmt;
         ICHECK(state.num_versions <= 1 || !IsL1Storage(state.storage))
-            << "Broadcast fill for L1 storage " << state.storage->name_hint
+            << "Broadcast fill for L1 storage " << state.storage->name
             << " with " << state.num_versions << " versions is not supported";
         // ResolveCore needs this marker to exempt the owner-external task for
         // every logical multi-buffer plan. MaterializeMultiBuffer later clears
@@ -871,19 +946,18 @@ private:
       auto *control = static_cast<ControlNode *>(node);
       const For &loop = control->control;
       bool range_touches_storage =
-          ExprTouchesStorage(loop->min, state.storage) ||
-          ExprTouchesStorage(loop->extent, state.storage) ||
-          (loop->step.has_value() &&
-           ExprTouchesStorage(loop->step.value(), state.storage));
+          ExprTouchesStorage(loop->begin, state.storage) ||
+          ExprTouchesStorage(loop->end, state.storage) ||
+          ExprTouchesStorage(loop->step, state.storage);
       ICHECK(!range_touches_storage)
-          << "Automatic multi-buffer storage " << state.storage->name_hint
+          << "Automatic multi-buffer storage " << state.storage->name
           << " is used by an unnormalized loop bound; run "
              "NormalizeControlFlowForSchedule before MaterializeScheduleUnits "
              "so buffer-dependent loop bounds become schedulable tasks";
       bool guard_touches_storage = control->GuardsTouchStorage(state.storage);
       if (guard_touches_storage) {
         ICHECK(IsStrictlyWithinOneOwner(state, control))
-            << "Automatic multi-buffer storage " << state.storage->name_hint
+            << "Automatic multi-buffer storage " << state.storage->name
             << " is used by a guard outside its owner; only guards strictly "
                "inside one owner can follow that owner's physical version";
       }
@@ -898,8 +972,10 @@ private:
   const BufferVersionMap &selected_versions_;
   const BufferVersionModeTable &requested_modes_;
   L0StorageGroups groups_;
+  TensorStorageRootMap storage_roots_;
   std::vector<StorageState> storages_;
-  std::unordered_map<Var, const TaskNode *, ObjectPtrHash, ObjectPtrEqual>
+  std::unordered_map<Var, const TaskNode *, ffi::ObjectPtrHash,
+                     ffi::ObjectPtrEqual>
       bind_definitions_;
   CoreMaskAvailability availability_;
   MultiBufferPlan plan_;
@@ -910,9 +986,10 @@ BuildMultiBufferPlan(const std::vector<std::shared_ptr<IRStructure>> &root,
                      const BufferVersionMap &selected_versions,
                      const BufferVersionModeTable &requested_modes,
                      const ffi::Optional<Var> &outer_sid,
-                     const L0StorageGroups &groups) {
+                     const L0StorageGroups &groups,
+                     const TensorStorageRootMap &storage_roots) {
   return MultiBufferPlanBuilder(root, selected_versions, requested_modes,
-                                outer_sid, groups)
+                                outer_sid, groups, storage_roots)
       .Build();
 }
 
@@ -954,7 +1031,7 @@ struct CounterAdvancePlan {
 
 struct CounterOwnerPlan {
   ControlNode *loop;
-  Optional<Buffer> advanced;
+  ffi::Optional<tirx::TensorVar> advanced;
   int stage{0};
   std::vector<CounterAdvancePlan> advances;
 };
@@ -970,7 +1047,8 @@ using CounterProtocolPlans = std::map<int, CounterProtocolPlan>;
 LoopEpochPlans AnalyzeStorageEpochs(
     const std::vector<std::shared_ptr<IRStructure>> &root,
     const MultiBufferPlan &plan, const BufferVersionMap &manual_buffer_versions,
-    const ffi::Optional<Var> &outer_sid, const L0StorageGroups &groups) {
+    const ffi::Optional<Var> &outer_sid, const L0StorageGroups &groups,
+    const TensorStorageRootMap &storage_roots) {
   std::vector<TaskNode *> tasks;
   CollectAllTaskNodes(root, tasks);
   CoreMaskAvailability availability(tasks);
@@ -1017,10 +1095,11 @@ LoopEpochPlans AnalyzeStorageEpochs(
     std::vector<StorageEpoch> lexical_epochs;
 
     std::vector<Var> storages;
-    std::unordered_set<Var, ObjectPtrHash, ObjectPtrEqual> seen;
-    for (const Var &touched : CollectLoopStorages(loop)) {
-      Array<Var> members =
-          plan.Find(touched) ? groups.Members(touched) : Array<Var>{touched};
+    std::unordered_set<Var, ffi::ObjectPtrHash, ffi::ObjectPtrEqual> seen;
+    for (const Var &touched : CollectLoopStorages(loop, storage_roots)) {
+      ffi::Array<Var> members =
+          plan.Find(touched) ? groups.Members(touched)
+                             : ffi::Array<Var>{touched};
       for (const Var &member : members)
         if (seen.insert(member).second)
           storages.push_back(member);
@@ -1038,7 +1117,7 @@ LoopEpochPlans AnalyzeStorageEpochs(
           // Counter domains cover the owner and all of its descendants. Only
           // the concrete owner serializes the physical counter binding.
           if (owner->loop == loop) {
-            counter_map.Set(storage, info->counter);
+            counter_map.Set(storage, info->counter.value());
             // Keep the guard and readiness position from the same storage.
             // Counter-group compatibility proves semantic equivalence, while
             // the merge below selects one representative that dominates every
@@ -1056,7 +1135,7 @@ LoopEpochPlans AnalyzeStorageEpochs(
       if (manual_buffer_versions.count(storage)) {
         continue;
       }
-      std::string storage_scope = GetPtrStorageScope(storage);
+      std::string storage_scope = GetVarMemoryScope(storage);
       if (storage_scope == "local" || storage_scope == "local.var" ||
           storage_scope == "local.fragment") {
         continue;
@@ -1065,7 +1144,7 @@ LoopEpochPlans AnalyzeStorageEpochs(
       // A read-only storage cannot induce an intra-loop RAW/WAW/WAR epoch.
       // Its enclosing dependency is represented in an ancestor lexical
       // domain, so avoid creating loop-local domains that no edge can select.
-      if (analysis.has_write && !is_one(analysis.active_guard)) {
+      if (analysis.has_write && !prim::IsOne(analysis.active_guard)) {
         lexical_epochs.push_back({
             storage,
             analysis.active_guard,
@@ -1098,8 +1177,8 @@ LoopEpochPlans AnalyzeStorageEpochs(
       CoreMask available_core_mask;
     };
     std::vector<GuardRepresentative> guard_representatives{
-        {Bool(true), kCoreAll}};
-    arith::Analyzer domain_analyzer;
+        {IntImm::Bool(true), kCoreAll}};
+    AnalyzerContext domain_analyzer;
     loop->GetLoopBodyContext().Populate(domain_analyzer);
     StorageEpochGuardMap guard_map;
     for (const StorageEpoch &epoch : storage_epochs) {
@@ -1148,7 +1227,7 @@ LoopEpochPlans AnalyzeStorageEpochs(
       auto epoch = result.find(owner.loop);
       ICHECK(epoch != result.end())
           << "Counter owner is missing prepared epoch metadata for storage "
-          << info.storage->name_hint;
+          << info.storage->name;
       ICHECK(epoch->second.counters.count(info.storage));
       ICHECK(epoch->second.guards.count(info.storage));
     }
@@ -1156,19 +1235,11 @@ LoopEpochPlans AnalyzeStorageEpochs(
   return result;
 }
 
-// An explicit write_counter annotation promises that reads see an initialized
-// generation and that an update does not start by reading the previous value.
-// Trust this storage-level contract, like an explicit multi_buffer_eligible
-// claim: do not re-prove data initialization, first-write dominance or region
-// coverage here. Such proofs reject valid multi-Task/loop/sparse updates.
-// Automatic owner inference is still a heuristic; users can select the owner
-// explicitly when it fails. Violating the contract can read stale/uninitialized
-// data without a diagnostic. Allocation reuse keeps its own must-write proof.
-// Only structural requirements of counter lowering are checked below.
 class WriteCounterValidator {
 public:
-  WriteCounterValidator(const MultiBufferInfo &info, const LayoutMap &layouts)
-      : info_(info), layouts_(layouts) {}
+  WriteCounterValidator(const MultiBufferInfo &info, const LayoutMap &layouts,
+                        const TensorStorageRootMap &storage_roots)
+      : info_(info), layouts_(layouts), storage_roots_(storage_roots) {}
 
   void Validate(const std::vector<std::shared_ptr<IRStructure>> &root) {
     std::vector<TaskNode *> tasks;
@@ -1178,30 +1249,46 @@ public:
       VarSet variables = CollectIterationVariantVars(owner.loop);
       varying_geometry.insert(variables.begin(), variables.end());
     }
-    auto check_geometry = [&](const BufferRegion &region) {
-      if (!region->buffer->data.same_as(info_.storage))
+    auto check_geometry = [&](const TensorRegion &region) {
+      auto tv = region->source.as<tirx::TensorVar>();
+      if (!tv.has_value())
         return;
-      const Buffer &buffer = region->buffer;
+      if (!ResolveTensorStorageRoot(*tv, storage_roots_)
+               .same_as(info_.storage))
+        return;
+      TensorType tt = tv.value().ty();
       auto stable = [&](const PrimExpr &expr) {
         return SideEffect(expr) <= CallEffectKind::kPure &&
-               !UsesVar(expr, [&](const VarNode *var) {
-                 return varying_geometry.count(ffi::GetRef<Var>(var));
+               !tl::UsesVar(expr, [&](const VarObj *var) {
+                 return varying_geometry.count(ffi::GetRef<Var>(var)) != 0;
                });
       };
-      bool invariant = stable(buffer->elem_offset);
-      for (const PrimExpr &extent : buffer->shape)
+      bool invariant = true;
+      for (const PrimExpr &extent : tt->shape)
         invariant &= stable(extent);
-      for (const PrimExpr &stride : buffer->strides)
-        invariant &= stable(stride);
+      if (tt->layout.has_value()) {
+        if (auto tile = tt->layout.value().as<tirx::TileLayout>()) {
+          for (const tirx::Iter &iter : tile.value()->shard) {
+            invariant &= stable(iter->extent) && stable(iter->stride);
+          }
+          for (const tirx::Iter &iter : tile.value()->replica) {
+            invariant &= stable(iter->extent) && stable(iter->stride);
+          }
+          for (const auto &[axis, offset_expr] : tile.value()->offset) {
+            (void)axis;
+            invariant &= stable(offset_expr);
+          }
+        }
+      }
       ICHECK(invariant)
           << "write_counter requires loop-invariant buffer view geometry for "
-          << info_.storage->name_hint
+          << info_.storage->name
           << "; express changing footprints with explicit regions instead of "
              "a changing shape, stride or elem_offset";
     };
     for (TaskNode *task : tasks) {
       MemoryAccessDetector accesses(MemoryAccessDetector::AccessMode::kPhysical,
-                                    layouts_);
+                                    layouts_, storage_roots_);
       accesses.Analyze(task->stmt);
       for (const auto &region : accesses.GetReadRegions())
         check_geometry(region);
@@ -1210,24 +1297,24 @@ public:
       for (const Var &opaque : accesses.GetOpaqueAccessVars())
         ICHECK(!opaque.same_as(info_.storage))
             << "write_counter cannot bind an opaque pointer access to "
-            << info_.storage->name_hint << "; use explicit buffer regions";
+            << info_.storage->name << "; use explicit buffer regions";
       ICHECK(!task->GuardsTouchStorage(info_.storage))
-          << "write_counter storage " << info_.storage->name_hint
+          << "write_counter storage " << info_.storage->name
           << " is read by an unsnapshotted guard; bind the predicate in a "
              "separate Task before the write";
       if (!task->TouchesStorage(info_.storage))
         continue;
       ICHECK(SideEffect(task->GetConditionGuard()) <= CallEffectKind::kPure)
           << "write_counter requires snapshotted task predicates for "
-          << info_.storage->name_hint
+          << info_.storage->name
           << "; run NormalizeControlFlowForSchedule before preparation";
       ICHECK(info_.FindOwner(task))
           << "write_counter requires all accesses, including fills, inside "
              "its owner loops: "
-          << info_.storage->name_hint;
+          << info_.storage->name;
       ICHECK(!task->IsPerCoreTask())
           << "write_counter requires a uniform writing/reading Task for "
-          << info_.storage->name_hint;
+          << info_.storage->name;
     }
     CheckStructure(root);
   }
@@ -1244,39 +1331,42 @@ private:
       ICHECK_EQ(stage, node->GetStage())
           << "write_counter accesses must have equal T.Stage values in each "
              "containing loop: "
-          << info_.storage->name_hint;
+          << info_.storage->name;
       if (node->IsTask())
         continue;
       auto *loop = static_cast<ControlNode *>(node.get());
       ICHECK(!loop->GuardsTouchStorage(info_.storage))
           << "write_counter control guards must snapshot reads of "
-          << info_.storage->name_hint << " in a separate Task";
+          << info_.storage->name << " in a separate Task";
       const MultiBufferOwnerInfo *owner = info_.FindOwner(loop);
       ICHECK(!owner || owner->loop != loop || !loop->BodyHasLoopBreak())
           << "write_counter does not yet support loop_break in its owner "
              "loop: "
-          << info_.storage->name_hint;
+          << info_.storage->name;
       CheckStructure(loop->children);
     }
   }
 
   const MultiBufferInfo &info_;
   const LayoutMap &layouts_;
+  const TensorStorageRootMap &storage_roots_;
 };
 
-CounterProtocolPlans PlanCounterProtocols(const ScheduledTIR &scheduled,
-                                          const MultiBufferPlan &plan,
-                                          LoopEpochPlans *epochs) {
+CounterProtocolPlans
+PlanCounterProtocols(const ScheduledTIR &scheduled, const MultiBufferPlan &plan,
+                     LoopEpochPlans *epochs,
+                     const TensorStorageRootMap &storage_roots) {
   LayoutMap layouts;
-  if (auto value =
-          scheduled.metadata.kernel_root->annotations.Get("layout_map"))
+  if (auto value = scheduled.metadata.kernel_root->attrs->dict.Get(
+          attr::kLayoutMap))
     layouts = value.value().cast<LayoutMap>();
   CounterProtocolPlans protocols;
   for (const MultiBufferInfo &info : plan.Infos()) {
     if (!info.UsesCounter())
       continue;
     if (info.write_counter)
-      WriteCounterValidator(info, layouts).Validate(scheduled.tree);
+      WriteCounterValidator(info, layouts, storage_roots)
+          .Validate(scheduled.tree);
     CounterProtocolPlan &protocol = protocols[info.counter_group_id];
     if (!protocol.info) {
       protocol.info = &info;
@@ -1290,7 +1380,9 @@ CounterProtocolPlans PlanCounterProtocols(const ScheduledTIR &scheduled,
     protocol.storages.push_back(info.storage);
   }
 
+  tl::RegisterTileLangMemoryScopes();
   for (auto &[_, protocol] : protocols) {
+    (void)_;
     const MultiBufferInfo &info = *protocol.info;
     auto touches = [&](const IRStructure *node, bool writes_only) {
       for (const Var &storage : protocol.storages)
@@ -1300,35 +1392,36 @@ CounterProtocolPlans PlanCounterProtocols(const ScheduledTIR &scheduled,
       return false;
     };
     for (const MultiBufferOwnerInfo &owner : info.owners) {
-      CounterOwnerPlan placement{owner.loop, {}, 0, {}};
+      CounterOwnerPlan placement{owner.loop, std::nullopt, 0, {}};
       LoopEpochPlan &epoch_plan = epochs->at(owner.loop);
       if (!info.write_counter) {
-        PrimExpr active_guard;
+        ffi::Optional<PrimExpr> active_guard;
         for (const Var &storage : protocol.storages) {
           auto guard = epoch_plan.guards.Get(storage);
           ICHECK(guard.has_value())
               << "Counter owner is missing the epoch guard for storage "
-              << storage->name_hint;
-          if (!active_guard.defined()) {
+              << storage->name;
+          if (!active_guard.has_value()) {
             active_guard = guard.value();
           } else {
-            ICHECK(active_guard.same_as(guard.value()))
+            ICHECK(active_guard.value().same_as(guard.value()))
                 << "Shared counter storages must use one canonical epoch guard";
           }
         }
-        ICHECK(active_guard.defined());
+        ICHECK(active_guard.has_value());
         IRStructure *anchor = nullptr;
         for (const auto &child : owner.loop->children)
           if (touches(child.get(), /*writes_only=*/false))
             anchor = child.get();
         ICHECK(anchor) << "Counter multi-buffer owner has no storage access";
-        placement.advances.push_back({anchor, active_guard});
+        placement.advances.push_back({anchor, active_guard.value()});
       } else {
         // Advancing the shared clock redirects every member's reads. A read
         // of any member between writers must therefore keep the old version
         // until the first writing Task actually executes.
         StorageEpochAnalysis epoch = AnalyzeStorageEpoch(
-            Array<Var>(protocol.storages), owner.loop, /*writes_only=*/true);
+            ffi::Array<Var>(protocol.storages), owner.loop,
+            /*writes_only=*/true);
         PrimExpr active_guard = epoch.active_guard;
         for (const auto &child : owner.loop->children)
           if (touches(child.get(), /*writes_only=*/true)) {
@@ -1336,11 +1429,12 @@ CounterProtocolPlans PlanCounterProtocols(const ScheduledTIR &scheduled,
             break;
           }
         if (epoch.needs_write_flag) {
-          Buffer advanced =
-              decl_buffer({1}, DataType::Bool(),
-                          info.storage->name_hint + "_advanced", "local.var");
+          TensorType adv_ty({IntImm::Int32(1)}, PrimType::Bool(),
+                            runtime::MemoryScope("local.var"));
+          tirx::TensorVar advanced(info.storage->name + "_advanced",
+                                   std::move(adv_ty));
           placement.advanced = advanced;
-          active_guard = BufferLoad(advanced, {0});
+          active_guard = TensorLoad(advanced, {IntImm::Int32(0)});
         }
         for (const Var &storage : protocol.storages)
           epoch_plan.write_updates.Set(storage, active_guard);
@@ -1350,10 +1444,10 @@ CounterProtocolPlans PlanCounterProtocols(const ScheduledTIR &scheduled,
                 if (node->IsControl()) {
                   collect(static_cast<ControlNode *>(node.get())->children);
                 } else if (touches(node.get(), /*writes_only=*/true) &&
-                           (placement.advanced.defined() ||
+                           (placement.advanced.has_value() ||
                             placement.advances.empty())) {
                   PrimExpr guard =
-                      placement.advanced.defined()
+                      placement.advanced.has_value()
                           ? node->GetConditionGuard() && !active_guard
                           : active_guard;
                   placement.advances.push_back({node.get(), guard});
@@ -1370,8 +1464,12 @@ CounterProtocolPlans PlanCounterProtocols(const ScheduledTIR &scheduled,
 
 Stmt MakeCompilerTask(const Stmt &body) {
   TaskMetadata metadata;
-  return AttrStmt(MergeTaskMetadata(metadata, IntImm(DataType::Int(32), 0)),
-                  attr::kAscendTask, Integer(1), body, body->span);
+  ffi::Map<ffi::String, ffi::Any> attrs;
+  attrs.Set(attr::kAscendTask,
+            MergeTaskMetadata(metadata, IntImm::Int32(0)));
+  return RegionStmt(tl::region_op::code_block(), {}, {},
+                    DictAttrs(std::move(attrs)), AsSeqStmt(body), {},
+                    body->loc);
 }
 
 std::shared_ptr<TaskNode> MakeCounterTask(const Stmt &body, int stage) {
@@ -1390,7 +1488,7 @@ void MaterializeMultiBufferPreparation(ScheduledTIR *scheduled,
                                        const CounterProtocolPlans &protocols) {
   for (const auto &[loop, epoch] : epochs) {
     For rewritten = loop->control;
-    ForNode *node = rewritten.CopyOnWrite();
+    ForObj *node = rewritten.CopyOnWrite();
     if (!epoch.counters.empty())
       node->annotations.Set(kMultiBufferCounterMap, epoch.counters);
     if (!epoch.write_updates.empty())
@@ -1407,39 +1505,45 @@ void MaterializeMultiBufferPreparation(ScheduledTIR *scheduled,
   std::unordered_map<IRStructure *, CounterInsertions> insertions;
   std::unordered_map<ControlNode *, NodeList> prefixes;
   NodeList initializers;
-  Array<Buffer> buffers = scheduled->metadata.kernel_root->alloc_buffers;
   // Keep the existing allocation and initialization order for mixed modes.
   // Both modes use the same insertion machinery and edit the tree only once.
   for (bool write_counter : {false, true}) {
     NodeList group_initializers;
     for (const auto &[_, protocol] : protocols) {
+      (void)_;
       const MultiBufferInfo &info = *protocol.info;
       if (info.write_counter != write_counter)
         continue;
-      buffers.push_back(info.counter);
+      const tirx::TensorVar &counter = info.counter.value();
+      scheduled->metadata.tensor_allocs.push_back(
+          tl::MakeAllocTensorStmt(counter).as_or_throw<Bind>());
       group_initializers.push_back(MakeCounterTask(
-          BufferStore(info.counter,
-                      make_const(info.counter->dtype, write_counter ? -1 : 0),
-                      {0}),
+          TensorStore(counter, {IntImm::Int32(0)},
+                      tl::MakeConst(counter.dtype(), write_counter ? -1 : 0)),
           0));
       for (const CounterOwnerPlan &owner : protocol.owners) {
-        if (owner.advanced.defined()) {
-          const Buffer &advanced = owner.advanced.value();
-          buffers.push_back(advanced);
+        if (owner.advanced.has_value()) {
+          const tirx::TensorVar &advanced = owner.advanced.value();
+          scheduled->metadata.tensor_allocs.push_back(
+              tl::MakeAllocTensorStmt(advanced).as_or_throw<Bind>());
           NodeList &prefix = prefixes[owner.loop];
-          prefix.insert(prefix.begin(),
-                        MakeCounterTask(BufferStore(advanced, Bool(false), {0}),
-                                        owner.stage));
+          prefix.insert(
+              prefix.begin(),
+              MakeCounterTask(TensorStore(advanced, {IntImm::Int32(0)},
+                                          IntImm::Bool(false)),
+                              owner.stage));
         }
         for (const CounterAdvancePlan &placement : owner.advances) {
           IRStructure *anchor = placement.anchor;
           const PrimExpr &guard = placement.guard;
-          PrimExpr value = BufferLoad(info.counter, {0});
-          Stmt body = BufferStore(info.counter,
-                                  value + make_const(value.dtype(), 1), {0});
-          if (owner.advanced.defined()) {
-            body = SeqStmt::Flatten(
-                body, BufferStore(owner.advanced.value(), Bool(true), {0}));
+          PrimExpr value = TensorLoad(counter, {IntImm::Int32(0)});
+          Stmt body = TensorStore(
+              counter, {IntImm::Int32(0)},
+              value + tl::MakeConst(value.ty().as_or_throw<PrimType>(), 1));
+          if (owner.advanced.has_value()) {
+            body = FlattenSeq(
+                {body, TensorStore(owner.advanced.value(), {IntImm::Int32(0)},
+                                   IntImm::Bool(true))});
           }
           // Ordinary counters advance after their last access; their guard is
           // part of the scalar task body. Write counters advance before their
@@ -1447,7 +1551,7 @@ void MaterializeMultiBufferPreparation(ScheduledTIR *scheduled,
           if (!write_counter)
             body = WrapWithGuard(std::move(body), guard);
           auto advance = MakeCounterTask(body, anchor->GetStage());
-          if (write_counter && !is_one(guard)) {
+          if (write_counter && !prim::IsOne(guard)) {
             GuardList guards;
             guards.push_back(std::make_unique<ConditionGuard>(guard));
             advance->SetGuards(std::move(guards));
@@ -1490,17 +1594,14 @@ void MaterializeMultiBufferPreparation(ScheduledTIR *scheduled,
         nodes = std::move(result);
       };
   rewrite(scheduled->tree, nullptr);
-  SBlock root = scheduled->metadata.kernel_root;
-  root.CopyOnWrite()->alloc_buffers = std::move(buffers);
-  scheduled->metadata.kernel_root = std::move(root);
 }
 
 } // namespace
 
 tvm::transform::Pass PrepareMultiBuffer() {
   using namespace tirx::transform;
-  auto pass_func = [](PrimFunc func, const IRModule &,
-                      const tvm::transform::PassContext &) -> PrimFunc {
+  auto pass_func = [](tirx::Function func, const IRModule &,
+                      const tvm::transform::PassContext &) -> tirx::Function {
     return RewriteTilelangKernels(
         std::move(func), "PrepareMultiBuffer",
         [](const TilelangKernelContext &context) {
@@ -1512,6 +1613,8 @@ tvm::transform::Pass PrepareMultiBuffer() {
             ICHECK_NE(task->GetCoreMask(), kCoreUnassigned)
                 << "PrepareMultiBuffer requires AssignCore to run first";
           }
+          TensorStorageRootMap storage_roots =
+              CollectTensorStorageRoots(context.root);
           L0StorageGroups groups(CollectL0SFBindings(context.root));
           auto &metadata = scheduled_tir.metadata;
           BufferVersionMap selected_versions = ExpandL0StorageGroupValues(
@@ -1523,25 +1626,25 @@ tvm::transform::Pass PrepareMultiBuffer() {
           for (const auto &[storage, mode] : modes)
             ICHECK(mode != BufferVersionMode::kWriteCounter ||
                    selected_versions.count(storage))
-                << "write_counter storage " << storage->name_hint
+                << "write_counter storage " << storage->name
                 << " has no selected version count/owner; the requested "
                    "mode cannot be silently disabled";
           MultiBufferPlan plan =
               BuildMultiBufferPlan(scheduled_tir.tree, selected_versions, modes,
-                                   context.outer_sid, groups);
+                                   context.outer_sid, groups, storage_roots);
           LoopEpochPlans epochs = AnalyzeStorageEpochs(
               scheduled_tir.tree, plan,
               scheduled_tir.metadata.manual_buffer_versions, context.outer_sid,
-              groups);
+              groups, storage_roots);
           CounterProtocolPlans protocols =
-              PlanCounterProtocols(scheduled_tir, plan, &epochs);
+              PlanCounterProtocols(scheduled_tir, plan, &epochs, storage_roots);
           metadata.buffer_versions = std::move(selected_versions);
           metadata.buffer_version_modes = {};
           MaterializeMultiBufferPreparation(&scheduled_tir, epochs, protocols);
           return EncodeScheduledTIR(std::move(scheduled_tir));
         });
   };
-  return CreatePrimFuncPass(pass_func, 0, "tl.PrepareMultiBuffer", {});
+  return CreateFunctionPass(pass_func, 0, "tl.PrepareMultiBuffer");
 }
 
 TVM_FFI_STATIC_INIT_BLOCK() {

@@ -205,7 +205,7 @@ def access_ptr(
                 extent_1d = extent_1d * prim.convert(dim)
 
     return call_intrin(
-        "handle",
+        buf.data.ty,
         ir.Op.get("tl.access_ptr"),
         base_load,
         extent_1d,

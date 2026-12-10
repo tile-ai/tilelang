@@ -26,11 +26,15 @@
 
 #include <tvm/ffi/reflection/registry.h>
 #include <tvm/ir/attrs.h>
-#include <tvm/ir/cast.h>
+#include <tvm/ir/stmt.h>
+#include <tvm/tirx/function.h>
+#include <tvm/tirx/op/region.h>
 #include <tvm/tirx/stmt_functor.h>
 #include <tvm/tirx/transform.h>
 
 #include "support/check.h"
+#include "support/tirx_compat.h"
+#include "transform/common/attr.h"
 
 namespace tvm {
 namespace tl {
@@ -40,60 +44,90 @@ using namespace tirx::transform;
 
 namespace {
 
-class BufferVersionNormalizer : public StmtMutator {
+class BufferVersionNormalizer : public StmtExprMutator {
 public:
-  static PrimFunc Rewrite(PrimFunc func) {
+  static tirx::Function Rewrite(tirx::Function func) {
     ICHECK(!func->attrs.defined() ||
            !func->attrs->dict.count(tl::attr::kBufferVersion))
         << "'" << tl::attr::kBufferVersion
         << "' is compiler-internal and must not be provided by the frontend";
 
-    BufferVersionNormalizer normalizer;
-    PrimFuncNode *writer = func.CopyOnWrite();
-    writer->body = normalizer(std::move(writer->body));
+    auto normalizer = ffi::make_object<BufferVersionNormalizer>();
+    auto res = normalizer->Mutate(func->body, ffi::InplaceMode::kDisallow);
+    if (!res.UnchangedOrSameAs(func->body)) {
+      func.CopyOnWrite()->body = std::move(res).ValueUnchecked();
+    }
+    if (!normalizer->func_versions_.empty()) {
+      func = WithAttr(std::move(func), tl::attr::kBufferVersion,
+                      std::move(normalizer->func_versions_));
+    }
     return func;
   }
 
 private:
-  Stmt VisitStmt_(const SBlockNode *op) final {
-    SBlock block = Downcast<SBlock>(StmtMutator::VisitStmt_(op));
-    ICHECK(!block->annotations.count(tl::attr::kBufferVersion))
+  using StmtExprMutator::Mutate_;
+
+  BufferVersionMap func_versions_;
+
+  ffi::UnchangedOr<Stmt> Mutate_(const RegionStmtObj *op,
+                                 ffi::InplaceMode mode) final {
+    auto base = StmtExprMutator::Mutate_(op, mode);
+    if (!op->op.same_as(region_op::kernel_root()) &&
+        !op->op.same_as(region_op::code_block())) {
+      return base;
+    }
+
+    RegionStmt region = std::move(base)
+                            .ValueOrUnchanged(ffi::GetRef<Stmt>(op))
+                            .as_or_throw<RegionStmt>();
+    if (!region->attrs.defined()) {
+      return base.IsUnchanged() ? ffi::UnchangedOr<Stmt>(ffi::Unchanged())
+                                : ffi::UnchangedOr<Stmt>(std::move(region));
+    }
+
+    ICHECK(!region->attrs->dict.count(tl::attr::kBufferVersion))
         << "'" << tl::attr::kBufferVersion
         << "' is compiler-internal and must not be provided by the frontend";
 
-    auto staged = block->annotations.Get(kManualMultiBuffer);
+    auto staged = region->attrs->dict.Get(kManualMultiBuffer);
     if (!staged.has_value()) {
-      return block;
+      return base.IsUnchanged() ? ffi::UnchangedOr<Stmt>(ffi::Unchanged())
+                                : ffi::UnchangedOr<Stmt>(std::move(region));
     }
 
-    ffi::Map<ffi::String, ffi::Any> annotations = block->annotations;
-    annotations.erase(kManualMultiBuffer);
+    ffi::Map<ffi::String, ffi::Any> attrs = region->attrs->dict;
+    attrs.erase(kManualMultiBuffer);
 
     BufferVersionMap staged_versions = staged.value().cast<BufferVersionMap>();
-    for (const auto &[_, version] : staged_versions) {
+    for (const auto &[storage, version] : staged_versions) {
       ICHECK_GT(version, 0) << "'" << kManualMultiBuffer
                             << "' values must be positive version counts";
+      auto existing = func_versions_.find(storage);
+      ICHECK(existing == func_versions_.end() || (*existing).second == version)
+          << "Conflicting '" << kManualMultiBuffer << "' counts for storage "
+          << storage;
+      func_versions_.Set(storage, version);
     }
 
-    SBlockNode *writer = block.CopyOnWrite();
-    writer->annotations = std::move(annotations);
     if (!staged_versions.empty()) {
-      writer->body =
-          AttrStmt(std::move(staged_versions), tl::attr::kBufferVersion,
-                   Integer(1), std::move(writer->body));
+      attrs.Set(tl::attr::kBufferVersion, std::move(staged_versions));
     }
-    return block;
+    RegionStmtObj *writer = region.CopyOnWrite();
+    writer->attrs = DictAttrs(std::move(attrs));
+    return Stmt(std::move(region));
   }
 };
 
 } // namespace
 
 tvm::transform::Pass NormalizeBufferVersion() {
-  auto pass_func = [](PrimFunc func, const IRModule &mod,
+  auto pass_func = [](tirx::Function func, const IRModule &mod,
                       const tvm::transform::PassContext &ctx) {
+    (void)mod;
+    (void)ctx;
     return BufferVersionNormalizer::Rewrite(std::move(func));
   };
-  return CreatePrimFuncPass(pass_func, 0, "tl.NormalizeBufferVersion", {});
+  return CreateFunctionPass(pass_func, 0, "tl.NormalizeBufferVersion");
 }
 
 TVM_FFI_STATIC_INIT_BLOCK() {

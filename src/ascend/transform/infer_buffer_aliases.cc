@@ -23,15 +23,22 @@
  */
 #include "buffer_alias.h"
 #include "merge_ub_common.h"
+#include "support/analyzer_context.h"
 #include "support/check.h"
-#include <tvm/arith/analyzer.h>
+#include "support/tirx_compat.h"
 #include <tvm/ffi/function.h>
 #include <tvm/ffi/reflection/registry.h>
-#include <tvm/ir/cast.h>
+#include <tvm/ir/expr.h>
+#include <tvm/ir/prim/expr.h>
+#include <tvm/ir/prim/op.h>
+#include <tvm/ir/stmt.h>
 #include <tvm/runtime/logging.h>
-#include <tvm/s_tir/stmt.h>
+#include <tvm/sym/analyzer.h>
 #include <tvm/tirx/expr.h>
-#include <tvm/tirx/op.h>
+#include <tvm/tirx/function.h>
+#include <tvm/tirx/op/memory.h>
+#include <tvm/tirx/op/region.h>
+#include <tvm/tirx/stmt.h>
 #include <tvm/tirx/stmt_functor.h>
 #include <tvm/tirx/transform.h>
 
@@ -51,10 +58,9 @@
 #include "ascend_pipe.h"
 #include "core_mask.h"
 #include "op/builtin.h"
-#include "runtime/thread_storage_scope.h"
-#include "tir/transforms/ir_utils.h"
-#include <tvm/tirx/function.h>
-#include <tvm/tirx/stmt.h>
+#include "op/utils.h"
+#include "transform/common/attr.h"
+#include "transform/common/stmt_attr_utils.h"
 
 namespace tvm {
 namespace tl {
@@ -69,7 +75,7 @@ using namespace merge_ub;
 // Sync-Aware Linearizer
 
 enum class EventKind : uint8_t {
-  kBufferAccess,  // BufferLoad or BufferStore
+  kBufferAccess,  // TensorLoad or TensorStore
   kSetFlag,       // ascend_set_flag
   kWaitFlag,      // ascend_wait_flag
   kPipeBarrier,   // ascend_pipe_barrier
@@ -95,24 +101,24 @@ struct LinearEvent {
   int scope_level; // nesting depth
 
   // Buffer access
-  std::vector<const VarNode *> touched;
+  std::vector<const VarObj *> touched;
   std::vector<bool> is_write; // parallel to touched
 
   // Sync primitives
   std::string hard_event;
-  PrimExpr event_id_expr; // raw event_id expression (may contain loop vars)
+  PrimExpr event_id_expr{IntImm::Int32(0)}; // raw event_id expression
   std::string pipe_name;  // for pipe_barrier
   int mode_id = 0;        // for cross_core
   CoreMask core_mask = kCoreUnassigned;
   ResourcePipe exec_pipe = ResourcePipe::kUnknown;
 
   // Scope markers
-  const ForNode *for_node = nullptr;
-  const IfThenElseNode *if_node = nullptr;
+  const ForObj *for_node = nullptr;
+  const IfObj *if_node = nullptr;
 
   // Alloc info
   struct AllocInfo {
-    const AllocBufferNode *alloc = nullptr;
+    TensorVar alloc{UnsafeInit{}};
     size_t scope_level = 0;
   };
   bool IsBufferAccess() const { return kind == EventKind::kBufferAccess; }
@@ -125,21 +131,23 @@ struct LinearEvent {
 };
 
 // Visitor that checks whether a PrimExpr references a Var with "sid" in its
-// name_hint — used to detect cross-core sid-dependent event_id expressions.
+// name — used to detect cross-core sid-dependent event_id expressions.
 class SidDetector : public ExprVisitor {
 public:
   bool found = false;
-  void VisitExpr_(const VarNode *op) final {
-    if (std::string(op->name_hint).find("sid") != std::string::npos)
+  Optional<VisitInterrupt> Visit_(const VarObj *op) final {
+    if (std::string_view(op->name.data(), op->name.size()).find("sid") !=
+        std::string_view::npos) {
       found = true;
-    ExprVisitor::VisitExpr_(op);
+    }
+    return ExprVisitor::Visit_(op);
   }
 };
 
 static bool ContainsSid(const PrimExpr &e) {
-  SidDetector d;
-  d(e);
-  return d.found;
+  auto d = make_object<SidDetector>();
+  d->Visit(e);
+  return d->found;
 }
 
 class SyncAwareLinearizer : public StmtExprVisitor {
@@ -148,7 +156,7 @@ public:
       : target_scope_(target_scope) {}
 
   std::vector<LinearEvent> linear_events;
-  std::unordered_map<const VarNode *, LinearEvent::AllocInfo> alloc_info;
+  std::unordered_map<const VarObj *, LinearEvent::AllocInfo> alloc_info;
   // Pipe-relevant op names that the shared classifier could not map.
   std::unordered_set<std::string> unknown_instr_ops;
 
@@ -159,19 +167,42 @@ private:
     return IsDynamicSharedMemory(var);
   }
 
-  void VisitStmt_(const AllocBufferNode *op) final {
-    size_t level = scope_stack_.size();
-    const VarNode *buf = op->buffer->data.get();
-    if (IsTargetMemory(op->buffer->data)) {
-      LinearEvent::AllocInfo info;
-      info.alloc = op;
-      info.scope_level = level;
-      alloc_info[buf] = info;
-    }
-    StmtExprVisitor::VisitStmt_(op);
+  const VarObj *ResolveRootPtr(const VarObj *v) const {
+    if (v == nullptr)
+      return nullptr;
+    auto it = tensor_aliases_.find(v);
+    if (it != tensor_aliases_.end())
+      return it->second;
+    return v;
   }
 
-  void VisitStmt_(const ForNode *op) final {
+  Optional<VisitInterrupt> Visit_(const BindObj *op) final {
+    size_t level = scope_stack_.size();
+    if (const auto *call = op->value.as<CallObj>()) {
+      if (call->op.same_as(tirx::alloc_tensor_op())) {
+        if (auto tv_opt = op->var.as<TensorVar>()) {
+          const TensorVar &tv = tv_opt.value();
+          if (IsTargetMemory(tv)) {
+            LinearEvent::AllocInfo info;
+            info.alloc = tv;
+            info.scope_level = level;
+            alloc_info.emplace(tv.get(), std::move(info));
+          }
+        }
+        return std::nullopt;
+      }
+      if (call->op.same_as(tirx::decl_tensor_op()) && !call->args.empty()) {
+        if (auto src = GetBufferDataVar(call->args[0])) {
+          const VarObj *root = ResolveRootPtr(src.value().get());
+          tensor_aliases_.emplace(op->var.get(), root);
+        }
+        return std::nullopt;
+      }
+    }
+    return StmtExprVisitor::Visit_(op);
+  }
+
+  Optional<VisitInterrupt> Visit_(const ForObj *op) final {
     LinearEvent begin;
     begin.kind = EventKind::kForBegin;
     begin.scope_level = static_cast<int>(scope_stack_.size());
@@ -179,7 +210,7 @@ private:
     linear_events.push_back(begin);
 
     loop_stack_.push_back(op);
-    StmtExprVisitor::VisitStmt_(op);
+    StmtExprVisitor::Visit_(op);
     loop_stack_.pop_back();
 
     LinearEvent end;
@@ -187,25 +218,26 @@ private:
     end.scope_level = static_cast<int>(scope_stack_.size());
     end.for_node = op;
     linear_events.push_back(end);
+    return std::nullopt;
   }
 
-  void VisitStmt_(const IfThenElseNode *op) final {
+  Optional<VisitInterrupt> Visit_(const IfObj *op) final {
     LinearEvent if_begin;
     if_begin.kind = EventKind::kIfBegin;
     if_begin.scope_level = static_cast<int>(scope_stack_.size());
     if_begin.if_node = op;
     linear_events.push_back(if_begin);
 
-    StmtExprVisitor::VisitStmt(op->then_case);
+    Visit(op->then_case);
 
-    if (op->else_case.defined()) {
+    if (op->else_case.has_value()) {
       LinearEvent else_begin;
       else_begin.kind = EventKind::kElseBegin;
       else_begin.scope_level = static_cast<int>(scope_stack_.size());
       else_begin.if_node = op;
       linear_events.push_back(else_begin);
 
-      StmtExprVisitor::VisitStmt(op->else_case.value());
+      Visit(op->else_case.value());
     }
 
     LinearEvent if_end;
@@ -213,50 +245,60 @@ private:
     if_end.scope_level = static_cast<int>(scope_stack_.size());
     if_end.if_node = op;
     linear_events.push_back(if_end);
+    return std::nullopt;
   }
 
-  void VisitStmt_(const SBlockNode *op) final {
+  Optional<VisitInterrupt> Visit_(const RegionStmtObj *op) final {
+    bool pushed_scope = false;
+    bool entered_thread = false;
+    if (op->op.same_as(tirx::launch_thread_op())) {
+      if (IsVirtualThreadLaunch(op)) {
+        scope_stack_.push_back(op);
+        pushed_scope = true;
+      } else if (!in_thread_env_) {
+        in_thread_env_ = true;
+        entered_thread = true;
+        scope_stack_.push_back(op);
+        pushed_scope = true;
+      }
+    } else if (op->op.same_as(tirx::device_context_op()) ||
+               op->op.same_as(tirx::compute_scope_op())) {
+      scope_stack_.push_back(op);
+      pushed_scope = true;
+    }
+
     CoreMask saved = current_core_mask_;
-    if (op->name_hint == "VECTOR")
-      current_core_mask_ = kCoreVector;
-    else if (op->name_hint == "CUBE")
-      current_core_mask_ = kCoreCube;
-    // Scope blocks provide the pipe for bare BufferStore/BufferLoad accesses
-    // that are not nested in an instruction call.
-    ResourcePipe block_pipe = GetAscendBlockPipe(op->name_hint);
+    ResourcePipe block_pipe = ResourcePipe::kUnknown;
+    if (op->attrs.defined()) {
+      if (auto bname = op->attrs->dict.Get(kBlockNameAttr)) {
+        String name = bname.value().cast<String>();
+        if (name == "VECTOR")
+          current_core_mask_ = kCoreVector;
+        else if (name == "CUBE")
+          current_core_mask_ = kCoreCube;
+        // Scope blocks provide the pipe for bare TensorStore/TensorLoad accesses
+        // that are not nested in an instruction call.
+        block_pipe = GetAscendBlockPipe(std::string(name.data(), name.size()));
+      }
+    }
     bool has_block_pipe = block_pipe != ResourcePipe::kUnknown;
     if (has_block_pipe)
       pipe_stack_.push_back(block_pipe);
-    StmtExprVisitor::VisitStmt_(op);
+    StmtExprVisitor::Visit_(op);
     if (has_block_pipe)
       pipe_stack_.pop_back();
     current_core_mask_ = saved;
-  }
-
-  void VisitStmt_(const AttrStmtNode *op) final {
-    if (op->attr_key == tirx::attr::thread_extent && !in_thread_env_) {
-      in_thread_env_ = true;
-      scope_stack_.push_back(op);
-      StmtExprVisitor::VisitStmt_(op);
+    if (pushed_scope)
       scope_stack_.pop_back();
+    if (entered_thread)
       in_thread_env_ = false;
-    } else if (op->attr_key == tirx::attr::extern_scope) {
-      scope_stack_.push_back(op);
-      StmtExprVisitor::VisitStmt_(op);
-      scope_stack_.pop_back();
-    } else if (op->attr_key == s_tir::attr::virtual_thread) {
-      scope_stack_.push_back(op);
-      StmtExprVisitor::VisitStmt_(op);
-      scope_stack_.pop_back();
-    } else {
-      StmtExprVisitor::VisitStmt_(op);
-    }
+    return std::nullopt;
   }
 
-  void VisitStmt_(const BufferStoreNode *op) final {
-    StmtExprVisitor::VisitStmt_(op);
-    const VarNode *buf = op->buffer->data.get();
-    if (alloc_info.count(buf)) {
+  Optional<VisitInterrupt> Visit_(const TensorStoreObj *op) final {
+    StmtExprVisitor::Visit_(op);
+    const VarObj *buf = ResolveRootPtr(op->dest.as<VarObj>());
+    if (buf != nullptr && alloc_info.count(buf)) {
       LinearEvent e;
       e.kind = EventKind::kBufferAccess;
       e.scope_level = static_cast<int>(scope_stack_.size());
@@ -266,12 +308,13 @@ private:
       e.exec_pipe = CurrentExecPipe();
       linear_events.push_back(e);
     }
+    return std::nullopt;
   }
 
-  void VisitExpr_(const BufferLoadNode *op) final {
-    StmtExprVisitor::VisitExpr_(op);
-    const VarNode *buf = op->buffer->data.get();
-    if (alloc_info.count(buf)) {
+  Optional<VisitInterrupt> Visit_(const TensorLoadObj *op) final {
+    StmtExprVisitor::Visit_(op);
+    const VarObj *buf = ResolveRootPtr(op->source.as<VarObj>());
+    if (buf != nullptr && alloc_info.count(buf)) {
       LinearEvent e;
       e.kind = EventKind::kBufferAccess;
       e.scope_level = static_cast<int>(scope_stack_.size());
@@ -281,39 +324,42 @@ private:
       e.exec_pipe = CurrentExecPipe();
       linear_events.push_back(e);
     }
+    return std::nullopt;
   }
 
-  void VisitExpr_(const VarNode *op) final {
+  Optional<VisitInterrupt> Visit_(const VarObj *op) final {
     // Direct variable references count as reads for liveness.  Buffer-var
-    // arguments of tvm_access_ptr are handled by the CallNode override below
+    // arguments of tvm_access_ptr are handled by the CallObj override below
     // (which knows the read/write mask); suppress the generic read here so we
     // do not mislabel every access_ptr operand as a read.
     if (suppress_var_read_.count(op))
-      return;
-    if (alloc_info.count(op)) {
+      return std::nullopt;
+    const VarObj *buf = ResolveRootPtr(op);
+    if (buf != nullptr && alloc_info.count(buf)) {
       LinearEvent e;
       e.kind = EventKind::kBufferAccess;
       e.scope_level = static_cast<int>(scope_stack_.size());
-      e.touched.push_back(op);
+      e.touched.push_back(buf);
       e.is_write.push_back(false);
       e.core_mask = current_core_mask_;
       e.exec_pipe = CurrentExecPipe();
       linear_events.push_back(e);
     }
+    return std::nullopt;
   }
 
-  void VisitStmt_(const EvaluateNode *op) final {
+  Optional<VisitInterrupt> Visit_(const EvaluateObj *op) final {
     // Check if this Evaluate wraps a sync Call.
-    if (auto *call = op->value.as<CallNode>()) {
+    if (const auto *call = op->value.as<CallObj>()) {
       if (TryRecordSync(call))
-        return;
+        return std::nullopt;
     }
-    StmtExprVisitor::VisitStmt_(op);
+    return StmtExprVisitor::Visit_(op);
   }
 
-  void VisitExpr_(const CallNode *op) final {
+  Optional<VisitInterrupt> Visit_(const CallObj *op) final {
     if (TryRecordSync(op))
-      return;
+      return std::nullopt;
     Call call = GetRef<Call>(op);
     uint16_t pipe_mask = GetAscendCallPipeMask(call);
     // Composite instructions expose a pipe for each operand. In particular,
@@ -323,10 +369,10 @@ private:
       for (size_t arg_idx = 0; arg_idx < op->args.size(); ++arg_idx) {
         ResourcePipe operand_pipe = GetAscendCallArgumentPipe(call, arg_idx);
         pipe_stack_.push_back(operand_pipe);
-        VisitExpr(op->args[arg_idx]);
+        Visit(op->args[arg_idx]);
         pipe_stack_.pop_back();
       }
-      return;
+      return std::nullopt;
     }
 
     ResourcePipe inst_pipe = GetAscendCallArgumentPipe(call, 0);
@@ -334,19 +380,48 @@ private:
     if (inst_pipe != ResourcePipe::kUnknown) {
       pipe_stack_.push_back(inst_pipe);
       pushed_pipe = true;
-    } else if (!op->op.same_as(builtin::tvm_access_ptr()) &&
+    } else if (!op->op.same_as(tl::tvm_access_ptr()) &&
                IsAscendPipeRelevantCall(call)) {
-      unknown_instr_ops.insert(call->op.as<Op>().value()->name);
+      if (auto op_ref = call->op.as<Op>()) {
+        const String &name = op_ref.value()->name;
+        unknown_instr_ops.emplace(name.data(), name.size());
+      }
+    }
+    if ((op->op.same_as(tirx::masked_load_op()) ||
+         op->op.same_as(tirx::masked_store_op())) &&
+        !op->args.empty()) {
+      if (const auto *raw = op->args[0].as<VarObj>()) {
+        const VarObj *buf = ResolveRootPtr(raw);
+        if (buf != nullptr && alloc_info.count(buf)) {
+          LinearEvent e;
+          e.kind = EventKind::kBufferAccess;
+          e.scope_level = static_cast<int>(scope_stack_.size());
+          e.touched.push_back(buf);
+          e.is_write.push_back(op->op.same_as(tirx::masked_store_op()));
+          e.core_mask = current_core_mask_;
+          e.exec_pipe = CurrentExecPipe();
+          linear_events.push_back(e);
+          suppress_var_read_.insert(raw);
+          for (const Expr &arg : op->args)
+            Visit(arg);
+          suppress_var_read_.erase(raw);
+          if (pushed_pipe)
+            pipe_stack_.pop_back();
+          return std::nullopt;
+        }
+      }
     }
     // tvm_access_ptr(type, buffer_var, offset, extent, rw_mask): record the
     // access with the correct read/write flag from rw_mask (1=read, 2=write,
     // 3=read+write) instead of letting the bare buffer_var count as a read.
-    if (op->op.same_as(builtin::tvm_access_ptr()) && op->args.size() >= 5) {
-      if (const auto *buf = op->args[1].as<VarNode>()) {
-        if (alloc_info.count(buf)) {
+    if (op->op.same_as(tl::tvm_access_ptr()) && op->args.size() >= 5) {
+      if (auto raw_opt = GetBufferDataVar(op->args[1])) {
+        const VarObj *raw = raw_opt.value().get();
+        const VarObj *buf = ResolveRootPtr(raw);
+        if (buf != nullptr && alloc_info.count(buf)) {
           int64_t rw = 0;
-          if (const auto *imm = op->args[4].as<IntImmNode>())
-            rw = imm->value;
+          if (const auto *imm = op->args[4].as<IntImmObj>())
+            rw = IntImmVal(imm);
           bool is_read = (rw & 1) != 0;
           bool is_write = (rw & 2) != 0;
           // A pure access_ptr with an unknown/zero mask is treated as a read
@@ -361,34 +436,37 @@ private:
           e.core_mask = current_core_mask_;
           e.exec_pipe = CurrentExecPipe();
           linear_events.push_back(e);
-          // Suppress the generic VarNode read for this buffer var while we
+          // Suppress the generic VarObj read for this buffer var while we
           // visit the rest of the access_ptr sub-expression.
-          suppress_var_read_.insert(buf);
-          for (const PrimExpr &arg : op->args)
-            VisitExpr(arg);
-          suppress_var_read_.erase(buf);
-          return;
+          suppress_var_read_.insert(raw);
+          for (const Expr &arg : op->args)
+            Visit(arg);
+          suppress_var_read_.erase(raw);
+          if (pushed_pipe)
+            pipe_stack_.pop_back();
+          return std::nullopt;
         }
       }
     }
-    StmtExprVisitor::VisitExpr_(op);
+    StmtExprVisitor::Visit_(op);
     if (pushed_pipe) {
       pipe_stack_.pop_back();
     }
+    return std::nullopt;
   }
 
-  bool TryRecordSync(const CallNode *call) {
+  bool TryRecordSync(const CallObj *call) {
     LinearEvent e;
     e.scope_level = static_cast<int>(scope_stack_.size());
 
     if (call->op.same_as(ascend_set_flag())) {
       e.kind = EventKind::kSetFlag;
       ICHECK_GE(call->args.size(), 2U);
-      if (auto *str_imm = call->args[0].as<StringImmNode>()) {
-        e.hard_event = str_imm->value;
+      if (const auto *str_imm = call->args[0].as<StringImmObj>()) {
+        e.hard_event.assign(str_imm->value.data(), str_imm->value.size());
         e.exec_pipe = GetFlagEndpointPipe(e.hard_event, FlagEndpoint::kSet);
       }
-      e.event_id_expr = call->args[1];
+      e.event_id_expr = call->args[1].as_or_throw<PrimExpr>();
       e.core_mask = current_core_mask_;
       linear_events.push_back(e);
       return true;
@@ -396,11 +474,11 @@ private:
     if (call->op.same_as(ascend_wait_flag())) {
       e.kind = EventKind::kWaitFlag;
       ICHECK_GE(call->args.size(), 2U);
-      if (auto *str_imm = call->args[0].as<StringImmNode>()) {
-        e.hard_event = str_imm->value;
+      if (const auto *str_imm = call->args[0].as<StringImmObj>()) {
+        e.hard_event.assign(str_imm->value.data(), str_imm->value.size());
         e.exec_pipe = GetFlagEndpointPipe(e.hard_event, FlagEndpoint::kWait);
       }
-      e.event_id_expr = call->args[1];
+      e.event_id_expr = call->args[1].as_or_throw<PrimExpr>();
       e.core_mask = current_core_mask_;
       linear_events.push_back(e);
       return true;
@@ -408,8 +486,8 @@ private:
     if (call->op.same_as(ascend_pipe_barrier())) {
       e.kind = EventKind::kPipeBarrier;
       ICHECK_GE(call->args.size(), 1U);
-      if (auto *str_imm = call->args[0].as<StringImmNode>()) {
-        e.hard_event = str_imm->value; // store pipe name in hard_event
+      if (const auto *str_imm = call->args[0].as<StringImmObj>()) {
+        e.hard_event.assign(str_imm->value.data(), str_imm->value.size());
         e.exec_pipe = ParseAscendPipe(e.hard_event);
       }
       e.core_mask = current_core_mask_;
@@ -419,13 +497,13 @@ private:
     if (call->op.same_as(ascend_cross_core_set_flag())) {
       e.kind = EventKind::kCrossCoreSet;
       ICHECK_GE(call->args.size(), 3U);
-      if (auto *int_imm = call->args[0].as<IntImmNode>())
-        e.mode_id = static_cast<int>(int_imm->value);
-      if (auto *str_imm = call->args[1].as<StringImmNode>()) {
-        e.hard_event = str_imm->value; // store pipe name
+      if (const auto *int_imm = call->args[0].as<IntImmObj>())
+        e.mode_id = static_cast<int>(IntImmVal(int_imm));
+      if (const auto *str_imm = call->args[1].as<StringImmObj>()) {
+        e.hard_event.assign(str_imm->value.data(), str_imm->value.size());
         e.exec_pipe = ParseAscendPipe(e.hard_event);
       }
-      e.event_id_expr = call->args[2];
+      e.event_id_expr = call->args[2].as_or_throw<PrimExpr>();
       e.core_mask = current_core_mask_;
       linear_events.push_back(e);
       return true;
@@ -433,13 +511,13 @@ private:
     if (call->op.same_as(ascend_cross_core_wait_flag())) {
       e.kind = EventKind::kCrossCoreWait;
       ICHECK_GE(call->args.size(), 3U);
-      if (auto *int_imm = call->args[0].as<IntImmNode>())
-        e.mode_id = static_cast<int>(int_imm->value);
-      if (auto *str_imm = call->args[1].as<StringImmNode>()) {
-        e.hard_event = str_imm->value;
+      if (const auto *int_imm = call->args[0].as<IntImmObj>())
+        e.mode_id = static_cast<int>(IntImmVal(int_imm));
+      if (const auto *str_imm = call->args[1].as<StringImmObj>()) {
+        e.hard_event.assign(str_imm->value.data(), str_imm->value.size());
         e.exec_pipe = ParseAscendPipe(e.hard_event);
       }
-      e.event_id_expr = call->args[2];
+      e.event_id_expr = call->args[2].as_or_throw<PrimExpr>();
       e.core_mask = current_core_mask_;
       linear_events.push_back(e);
       return true;
@@ -455,11 +533,12 @@ private:
   ResourcePipe CurrentExecPipe() const {
     return pipe_stack_.empty() ? ResourcePipe::kUnknown : pipe_stack_.back();
   }
-  // Buffer vars whose bare VarNode read should be suppressed because the
+  std::unordered_map<const VarObj *, const VarObj *> tensor_aliases_;
+  // Buffer vars whose bare VarObj read should be suppressed because the
   // enclosing tvm_access_ptr already recorded the access with its rw_mask.
-  std::unordered_set<const VarNode *> suppress_var_read_;
+  std::unordered_set<const VarObj *> suppress_var_read_;
   std::vector<const Object *> scope_stack_; // generic scope tracking
-  std::vector<const ForNode *> loop_stack_; // active For loops
+  std::vector<const ForObj *> loop_stack_;  // active For loops
 };
 
 // Coalesce runs of consecutive buffer-access events into fewer events to keep
@@ -469,7 +548,7 @@ CoalesceBufferAccessRuns(const std::vector<LinearEvent> &events) {
   std::vector<LinearEvent> out;
   out.reserve(events.size());
   // Within the current run: buffer var → index in `out` of its access node.
-  std::unordered_map<const VarNode *, int> run_nodes;
+  std::unordered_map<const VarObj *, int> run_nodes;
   std::optional<CoreMask> run_core_mask;
   std::optional<ResourcePipe> run_exec_pipe;
   auto reset_run = [&]() {
@@ -491,7 +570,7 @@ CoalesceBufferAccessRuns(const std::vector<LinearEvent> &events) {
     run_exec_pipe = ev.exec_pipe;
     // Each access event touches exactly one buffer (see SyncAwareLinearizer).
     ICHECK_EQ(ev.touched.size(), 1U);
-    const VarNode *buf = ev.touched[0];
+    const VarObj *buf = ev.touched[0];
     bool w = !ev.is_write.empty() && ev.is_write[0];
     auto it = run_nodes.find(buf);
     if (it == run_nodes.end()) {
@@ -510,7 +589,7 @@ CoalesceBufferAccessRuns(const std::vector<LinearEvent> &events) {
 
 struct UnrollPlan {
   // The For loop this plan covers (nullptr for non-loop / toplevel).
-  const ForNode *for_node = nullptr;
+  const ForObj *for_node = nullptr;
   int phys_count = 1;
   // Force accesses in this loop to be treated as co-resident for reuse. This
   // is used by conservative fallbacks that cannot precisely materialize every
@@ -543,25 +622,20 @@ struct ActiveRange {
 // Parse `loop_var >= loop_start + K * step` and return K. Zero also
 // represents either a zero offset or an unrecognized condition; callers only
 // need positive prologue offsets.
-static int ParseLowerGuardOffset(const PrimExpr &cond,
-                                 const ForNode *for_node) {
-  const auto *ge = cond.as<GENode>();
-  if (ge == nullptr || ge->a.as<VarNode>() != for_node->loop_var.get())
+static int ParseLowerGuardOffset(const PrimExpr &cond, const ForObj *for_node) {
+  const auto *ge = cond.as<prim::GEObj>();
+  if (ge == nullptr || ge->a.as<VarObj>() != for_node->var.get())
     return 0;
-  const auto *add = ge->b.as<AddNode>();
+  const auto *add = ge->b.as<prim::AddObj>();
   if (add == nullptr)
     return 0;
-  const auto *offset = add->b.as<IntImmNode>();
-  if (offset == nullptr)
+  auto offset = AsConstInt(add->b);
+  if (!offset.has_value())
     return 0;
 
-  int64_t step = 1;
-  if (for_node->step.defined()) {
-    if (const auto *step_imm = for_node->step.value().as<IntImmNode>())
-      step = step_imm->value;
-  }
+  int64_t step = AsConstInt(for_node->step).value_or(1);
   if (step != 0)
-    return static_cast<int>(offset->value / step);
+    return static_cast<int>(*offset / step);
   return 0;
 }
 
@@ -575,20 +649,19 @@ static int ParseLowerGuardOffset(const PrimExpr &cond,
 // (e.g. `if 3 <= k`, `if k < 3 and 1 <= k`) are placed in exactly the
 // physical iterations where they actually run — which is what makes their
 // loop-var-dependent flag ids (k-1, k%2+2, ...) evaluate correctly.
-static int EvalGuardAtLoopVal(const PrimExpr &cond, const ForNode *for_node,
+static int EvalGuardAtLoopVal(const PrimExpr &cond, const ForObj *for_node,
                               int64_t loop_val) {
   Map<Var, PrimExpr> subs;
-  subs.Set(GetRef<Var>(for_node->loop_var.get()),
-           IntImm(for_node->loop_var->dtype, loop_val));
-  PrimExpr e = Substitute(cond, subs);
-  arith::Analyzer analyzer;
+  subs.Set(for_node->var, IntImm(for_node->var.ty(), loop_val));
+  PrimExpr e = tl::SubstituteMap(cond, subs);
+  AnalyzerContext analyzer;
   e = analyzer.Simplify(e);
-  if (const auto *imm = e.as<IntImmNode>())
-    return imm->value != 0 ? 1 : 0;
+  if (auto imm = AsConstInt(e))
+    return *imm != 0 ? 1 : 0;
   return -1;
 }
 
-static UnrollPlan MakeConservativeLoopPlan(const ForNode *for_node,
+static UnrollPlan MakeConservativeLoopPlan(const ForObj *for_node,
                                            int phys_count,
                                            int64_t loop_start_val,
                                            int begin_idx, int end_idx) {
@@ -598,7 +671,7 @@ static UnrollPlan MakeConservativeLoopPlan(const ForNode *for_node,
   fallback.force_loop_live = phys_count > 1;
   fallback.phys_for_unrolled.push_back(0);
   fallback.loop_var_vals.push_back(
-      IntImm(for_node->loop_var->dtype, loop_start_val));
+      IntImm(for_node->var.ty(), loop_start_val));
   for (int i = begin_idx; i <= end_idx; ++i)
     fallback.event_unrolled_iters[i].push_back(0);
   return fallback;
@@ -619,7 +692,7 @@ static UnrollPlan MakeConservativeLoopPlan(const ForNode *for_node,
 // phys_count - N ≈ 0, NOT N, so large loops don't force a large unroll.
 class LoopVarConstCollector : public ExprVisitor {
 public:
-  explicit LoopVarConstCollector(const VarNode *loop_var, int64_t loop_start)
+  explicit LoopVarConstCollector(const VarObj *loop_var, int64_t loop_start)
       : loop_var_(loop_var), loop_start_(loop_start) {}
 
   int max_lower = 0;  // largest (C - loop_start) from C <= k
@@ -628,19 +701,29 @@ public:
   int max_mod = 1;    // largest modulus M from k % M
   int mod_period = 1; // lcm of non-trivial moduli from k % M
 
-  static bool RefersLoopVar(const PrimExpr &e, const VarNode *lv) {
-    bool found = false;
-    PostOrderVisit(e, [&](const ObjectRef &n) {
-      if (n.get() == lv)
-        found = true;
-    });
-    return found;
+  static bool RefersLoopVar(const PrimExpr &e, const VarObj *lv) {
+    class Finder : public ExprVisitor {
+    public:
+      explicit Finder(const VarObj *target) : target_(target) {}
+      bool found = false;
+      Optional<VisitInterrupt> Visit_(const VarObj *op) final {
+        if (op == target_) {
+          found = true;
+          return VisitInterrupt();
+        }
+        return ExprVisitor::Visit_(op);
+      }
+      const VarObj *target_;
+    };
+    auto finder = make_object<Finder>(lv);
+    finder->Visit(e);
+    return finder->found;
   }
 
   void RecordMod(const PrimExpr &a, const PrimExpr &b) {
     if (RefersLoopVar(a, loop_var_)) {
-      if (const auto *c = b.as<IntImmNode>()) {
-        int mod = static_cast<int>(c->value);
+      if (auto c = AsConstInt(b)) {
+        int mod = static_cast<int>(*c);
         max_mod = std::max(max_mod, mod);
         if (mod > 1) {
           int gcd = std::gcd(mod_period, mod);
@@ -649,13 +732,13 @@ public:
       }
     }
   }
-  void VisitExpr_(const ModNode *op) final {
+  Optional<VisitInterrupt> Visit_(const prim::ModObj *op) final {
     RecordMod(op->a, op->b);
-    ExprVisitor::VisitExpr_(op);
+    return ExprVisitor::Visit_(op);
   }
-  void VisitExpr_(const FloorModNode *op) final {
+  Optional<VisitInterrupt> Visit_(const prim::FloorModObj *op) final {
     RecordMod(op->a, op->b);
-    ExprVisitor::VisitExpr_(op);
+    return ExprVisitor::Visit_(op);
   }
 
   // lower bound: loop_var side >= const
@@ -668,78 +751,78 @@ public:
   }
 
   //   a < b
-  void VisitExpr_(const LTNode *op) final {
+  Optional<VisitInterrupt> Visit_(const prim::LTObj *op) final {
     if (RefersLoopVar(op->a, loop_var_)) {
-      if (const auto *c = op->b.as<IntImmNode>())
-        RecordUpper(c->value); // k < C
+      if (auto c = AsConstInt(op->b))
+        RecordUpper(*c); // k < C
     } else if (RefersLoopVar(op->b, loop_var_)) {
-      if (const auto *c = op->a.as<IntImmNode>())
-        RecordLower(c->value + 1); // C < k  → k >= C+1
+      if (auto c = AsConstInt(op->a))
+        RecordLower(*c + 1); // C < k  → k >= C+1
     }
-    ExprVisitor::VisitExpr_(op);
+    return ExprVisitor::Visit_(op);
   }
   //   a <= b
-  void VisitExpr_(const LENode *op) final {
+  Optional<VisitInterrupt> Visit_(const prim::LEObj *op) final {
     if (RefersLoopVar(op->a, loop_var_)) {
-      if (const auto *c = op->b.as<IntImmNode>())
-        RecordUpper(c->value + 1); // k <= C → k < C+1
+      if (auto c = AsConstInt(op->b))
+        RecordUpper(*c + 1); // k <= C → k < C+1
     } else if (RefersLoopVar(op->b, loop_var_)) {
-      if (const auto *c = op->a.as<IntImmNode>())
-        RecordLower(c->value); // C <= k
+      if (auto c = AsConstInt(op->a))
+        RecordLower(*c); // C <= k
     }
-    ExprVisitor::VisitExpr_(op);
+    return ExprVisitor::Visit_(op);
   }
-  void VisitExpr_(const GTNode *op) final {
+  Optional<VisitInterrupt> Visit_(const prim::GTObj *op) final {
     if (RefersLoopVar(op->a, loop_var_)) {
-      if (const auto *c = op->b.as<IntImmNode>())
-        RecordLower(c->value + 1); // k > C → k >= C+1
+      if (auto c = AsConstInt(op->b))
+        RecordLower(*c + 1); // k > C → k >= C+1
     } else if (RefersLoopVar(op->b, loop_var_)) {
-      if (const auto *c = op->a.as<IntImmNode>())
-        RecordUpper(c->value); // C > k → k < C
+      if (auto c = AsConstInt(op->a))
+        RecordUpper(*c); // C > k → k < C
     }
-    ExprVisitor::VisitExpr_(op);
+    return ExprVisitor::Visit_(op);
   }
-  void VisitExpr_(const GENode *op) final {
+  Optional<VisitInterrupt> Visit_(const prim::GEObj *op) final {
     if (RefersLoopVar(op->a, loop_var_)) {
-      if (const auto *c = op->b.as<IntImmNode>())
-        RecordLower(c->value); // k >= C
+      if (auto c = AsConstInt(op->b))
+        RecordLower(*c); // k >= C
     } else if (RefersLoopVar(op->b, loop_var_)) {
-      if (const auto *c = op->a.as<IntImmNode>())
-        RecordUpper(c->value + 1); // C >= k → k <= C → k < C+1
+      if (auto c = AsConstInt(op->a))
+        RecordUpper(*c + 1); // C >= k → k <= C → k < C+1
     }
-    ExprVisitor::VisitExpr_(op);
+    return ExprVisitor::Visit_(op);
   }
-  void VisitExpr_(const EQNode *op) final {
+  Optional<VisitInterrupt> Visit_(const prim::EQObj *op) final {
     // k == C constrains both ends.
-    const IntImmNode *c = nullptr;
+    std::optional<int64_t> c;
     if (RefersLoopVar(op->a, loop_var_))
-      c = op->b.as<IntImmNode>();
+      c = AsConstInt(op->b);
     else if (RefersLoopVar(op->b, loop_var_))
-      c = op->a.as<IntImmNode>();
-    if (c) {
-      RecordLower(c->value);
-      RecordUpper(c->value + 1);
+      c = AsConstInt(op->a);
+    if (c.has_value()) {
+      RecordLower(*c);
+      RecordUpper(*c + 1);
     }
-    ExprVisitor::VisitExpr_(op);
+    return ExprVisitor::Visit_(op);
   }
-  void VisitExpr_(const SubNode *op) final {
+  Optional<VisitInterrupt> Visit_(const prim::SubObj *op) final {
     if (RefersLoopVar(op->a, loop_var_))
-      if (const auto *c = op->b.as<IntImmNode>())
-        max_offset = std::max<int>(max_offset, static_cast<int>(c->value));
-    ExprVisitor::VisitExpr_(op);
+      if (auto c = AsConstInt(op->b))
+        max_offset = std::max<int>(max_offset, static_cast<int>(*c));
+    return ExprVisitor::Visit_(op);
   }
-  void VisitExpr_(const AddNode *op) final {
+  Optional<VisitInterrupt> Visit_(const prim::AddObj *op) final {
     if (RefersLoopVar(op->a, loop_var_))
-      if (const auto *c = op->b.as<IntImmNode>())
-        max_offset = std::max<int>(max_offset, static_cast<int>(c->value));
+      if (auto c = AsConstInt(op->b))
+        max_offset = std::max<int>(max_offset, static_cast<int>(*c));
     if (RefersLoopVar(op->b, loop_var_))
-      if (const auto *c = op->a.as<IntImmNode>())
-        max_offset = std::max<int>(max_offset, static_cast<int>(c->value));
-    ExprVisitor::VisitExpr_(op);
+      if (auto c = AsConstInt(op->a))
+        max_offset = std::max<int>(max_offset, static_cast<int>(*c));
+    return ExprVisitor::Visit_(op);
   }
 
 private:
-  const VarNode *loop_var_;
+  const VarObj *loop_var_;
   int64_t loop_start_;
 };
 
@@ -747,81 +830,55 @@ private:
 //
 // We walk the linear events between kForBegin / kForEnd and examine
 // kIfBegin conditions to determine the stage active ranges.
-static UnrollPlan BuildLoopUnrollPlan(const ForNode *for_node,
+static UnrollPlan BuildLoopUnrollPlan(const ForObj *for_node,
                                       const std::vector<LinearEvent> &events,
                                       int begin_idx, int end_idx) {
   UnrollPlan plan;
   plan.for_node = for_node;
 
-  int64_t phys_extent_val = 1;
-  if (auto *ext_imm = for_node->extent.as<IntImmNode>())
-    phys_extent_val = ext_imm->value;
-  else
-    phys_extent_val = 256; // conservative fallback
+  AnalyzerContext extent_analyzer;
+  PrimExpr extent_expr = extent_analyzer.Simplify(for_node->end - for_node->begin);
+  auto ext_imm = AsConstInt(extent_expr);
+  int64_t phys_extent_val = ext_imm.has_value() ? *ext_imm : 256;
   plan.phys_count = static_cast<int>(phys_extent_val);
 
-  int64_t step_val = 1;
-  if (for_node->step.defined())
-    if (auto *s = for_node->step.value().as<IntImmNode>())
-      step_val = s->value;
+  int64_t step_val = AsConstInt(for_node->step).value_or(1);
 
-  int64_t loop_start_val = 0;
-  if (auto *s = for_node->min.as<IntImmNode>())
-    loop_start_val = s->value;
-  DataType loop_var_dtype = for_node->loop_var->dtype;
+  int64_t loop_start_val = AsConstInt(for_node->begin).value_or(0);
+  PrimType loop_var_dtype = for_node->var.ty();
 
   // Bounded unroll path for software-pipelined loops.
-  //
-  // A loop annotated `enable_offset` was software-pipelined by the scheduler:
-  // its set/wait flag ids are loop-var-dependent (k, k-1, k%2+2, ...) and its
-  // body statements are wrapped in stage guards (`if 3 <= k`,
-  // `if k < 3 and 1 <= k`, ...). Correct happens-before recovery needs each
-  // materialized iteration to carry its true k value so every flag id
-  // evaluates to the concrete number the hardware uses and set/wait pair up.
-  // The old prologue/steady/epilogue approximation produced only 2 unrolled
-  // iterations (k∈{0,1}) with mis-parsed bounds, so ids like `k-1` evaluated
-  // to -1 and distinct iterations aliased onto the same id.
-  //
-  // We do NOT fully unroll (the extent can be large, e.g. 32 KV blocks →
-  // O(N^3) reachability blow-up). Instead we unroll only as many head and
-  // tail iterations as the loop-var-related constants require: the largest
-  // comparison bound / modulus / additive offset found in the guards and flag
-  // ids determines the stage depth. Head iterations [0, B) cover the prologue
-  // where guards switch on; tail iterations [phys-B, phys) cover the epilogue;
-  // between them we materialize `period` aligned steady iterations that repeat
-  // the id pattern. This keeps every flag id exact where it matters while
-  // bounding the number of unrolled iterations.
   bool enable_offset = false;
   if (auto ann = for_node->annotations.Get("enable_offset"))
     enable_offset = ann.value().cast<bool>();
-  if (enable_offset && for_node->extent.as<IntImmNode>() &&
-      plan.phys_count >= 1) {
+  if (enable_offset && ext_imm.has_value() && plan.phys_count >= 1) {
     // 1) Scan guards + flag-id expressions for loop-var-related constants.
-    LoopVarConstCollector coll(for_node->loop_var.get(), loop_start_val);
+    auto coll = make_object<LoopVarConstCollector>(for_node->var.get(),
+                                                   loop_start_val);
     for (int i = begin_idx; i <= end_idx; ++i) {
       const LinearEvent &ev = events[i];
       if (ev.kind == EventKind::kIfBegin && ev.if_node) {
-        coll(ev.if_node->condition);
+        coll->Visit(ev.if_node->condition);
       }
       if ((ev.kind == EventKind::kSetFlag || ev.kind == EventKind::kWaitFlag ||
            ev.kind == EventKind::kCrossCoreSet ||
-           ev.kind == EventKind::kCrossCoreWait) &&
-          ev.event_id_expr.defined()) {
-        coll(ev.event_id_expr);
+           ev.kind == EventKind::kCrossCoreWait)) {
+        coll->Visit(ev.event_id_expr);
       }
     }
     // Head depth: prologue guards (C <= k) plus additive-offset context.
     // Tail depth: how many iterations before the end an upper-bound guard
     // (k < C) switches off, i.e. phys_count - (C - loop_start); plus offset.
-    int head_depth = coll.max_lower + coll.max_offset + coll.max_mod;
-    int tail_depth = coll.max_offset + coll.max_mod;
-    if (coll.max_upper >= 0) {
+    int head_depth = coll->max_lower + coll->max_offset + coll->max_mod;
+    int tail_depth = coll->max_offset + coll->max_mod;
+    if (coll->max_upper >= 0) {
       int upper_from_end =
-          plan.phys_count - (coll.max_upper - static_cast<int>(loop_start_val));
-      tail_depth =
-          std::max(tail_depth, upper_from_end + coll.max_offset + coll.max_mod);
+          plan.phys_count -
+          (coll->max_upper - static_cast<int>(loop_start_val));
+      tail_depth = std::max(
+          tail_depth, upper_from_end + coll->max_offset + coll->max_mod);
     }
-    int period = std::max(coll.mod_period, 1);
+    int period = std::max(coll->mod_period, 1);
     head_depth = std::max(head_depth, period);
     tail_depth = std::max(tail_depth, period);
 
@@ -844,19 +901,16 @@ static UnrollPlan BuildLoopUnrollPlan(const ForNode *for_node,
     phys_list.erase(std::unique(phys_list.begin(), phys_list.end()),
                     phys_list.end());
 
-    // Hard cap on total analysis work. The happens-before closure is
-    // superlinear in the instance count (≈ events_in_loop × materialized
-    // iterations). Loops that exceed the budget fall back to a conservative
-    // single-instance plan with whole-loop liveness protection.
+    // Hard cap on total analysis work.
     constexpr int kMaxInstances = 8000;
     int events_in_loop = end_idx - begin_idx + 1;
     if (static_cast<int64_t>(events_in_loop) *
             static_cast<int64_t>(phys_list.size()) >
         kMaxInstances) {
       LOG(WARNING) << "InferBufferAliases precise unroll budget exceeded for "
-                   << "loop " << for_node->loop_var->name_hint << ": "
-                   << events_in_loop << " events * " << phys_list.size()
-                   << " iterations > " << kMaxInstances
+                   << "loop " << for_node->var->name << ": " << events_in_loop
+                   << " events * " << phys_list.size() << " iterations > "
+                   << kMaxInstances
                    << "; falling back to conservative whole-loop liveness";
       return MakeConservativeLoopPlan(for_node, plan.phys_count, loop_start_val,
                                       begin_idx, end_idx);
@@ -912,9 +966,6 @@ static UnrollPlan BuildLoopUnrollPlan(const ForNode *for_node,
   }
 
   // Collect per-event active ranges from If-guards.
-  // For events not inside any If-guard, the range is [0, phys_count-1].
-  // We track the "current active range" that applies to events inside an
-  // If-block.
   std::vector<ActiveRange> event_ranges(events.size());
   std::vector<ActiveRange> range_stack; // stack of active ranges
 
@@ -930,7 +981,7 @@ static UnrollPlan BuildLoopUnrollPlan(const ForNode *for_node,
         // Check for loop_var >= loop_start + K
         int lb_off = ParseLowerGuardOffset(cond, for_node);
         // Check for conjunction
-        if (auto *and_node = cond.as<AndNode>()) {
+        if (const auto *and_node = cond.as<prim::AndObj>()) {
           lb_off = ParseLowerGuardOffset(and_node->a, for_node);
           if (lb_off == 0)
             lb_off = ParseLowerGuardOffset(and_node->b, for_node);
@@ -973,9 +1024,7 @@ static UnrollPlan BuildLoopUnrollPlan(const ForNode *for_node,
   if (!has_set || !has_wait) {
     // Non-pipelined loop: single unrolled iteration.
     plan.phys_for_unrolled.push_back(0);
-    int64_t start_val = 0;
-    if (auto *s = for_node->min.as<IntImmNode>())
-      start_val = s->value;
+    int64_t start_val = AsConstInt(for_node->begin).value_or(0);
     plan.loop_var_vals.push_back(IntImm(loop_var_dtype, start_val));
     for (int i = begin_idx; i <= end_idx; ++i)
       plan.event_unrolled_iters[i].push_back(0);
@@ -1060,12 +1109,12 @@ struct EventInstance {
   int linear_idx;    // index into LinearEvent array
   int unrolled_iter; // which unrolled iteration
   int physical_iter; // physical loop iteration
-  PrimExpr loop_val; // loop variable value at this instance
+  PrimExpr loop_val{IntImm::Int32(0)}; // loop variable value at this instance
   EventKind kind;
-  std::vector<const VarNode *> touched;
+  std::vector<const VarObj *> touched;
   std::vector<bool> is_write;
   std::string hard_event;
-  PrimExpr event_id_expr;
+  PrimExpr event_id_expr{IntImm::Int32(0)};
   int mode_id = 0;
   CoreMask core_mask = kCoreUnassigned;
   ResourcePipe exec_pipe = ResourcePipe::kUnknown;
@@ -1157,7 +1206,7 @@ static void BuildEventInstancesRecursive(
       inst.linear_idx = idx;
       inst.unrolled_iter = 0;
       inst.physical_iter = 0;
-      inst.loop_val = IntImm(DataType::Int(32), 0);
+      inst.loop_val = IntImm::Int32(0);
       inst.kind = ev.kind;
       inst.touched = ev.touched;
       inst.is_write = ev.is_write;
@@ -1246,13 +1295,13 @@ struct HappensBeforeGraph {
   // Collect *every* node id that touches `var` — no per-iteration first/last
   // collapsing. Used by buffer reuse analysis for the strict "all access
   // pairs" ordering rule.
-  void GetAllBufferAccessNodes(const VarNode *var,
+  void GetAllBufferAccessNodes(const VarObj *var,
                                std::vector<int> &ids) const {
     for (int i = 0; i < N; ++i) {
       const EventInstance &inst = instances[i];
       if (inst.kind != EventKind::kBufferAccess)
         continue;
-      for (const VarNode *v : inst.touched) {
+      for (const VarObj *v : inst.touched) {
         if (v == var) {
           ids.push_back(i);
           break;
@@ -1262,14 +1311,8 @@ struct HappensBeforeGraph {
   }
 
   // For each buffer, collect the node ids of its first and last accesses.
-  void GetBufferAccessNodes(const VarNode *var, std::vector<int> &first_ids,
+  void GetBufferAccessNodes(const VarObj *var, std::vector<int> &first_ids,
                             std::vector<int> &last_ids) const {
-    // Track the "earliest" and "latest" access per unrolled iteration.
-    // An access is a "first access" if it has no earlier access in the same
-    // iteration.  Since we only have happens-before edges (not linear time),
-    // we use the program order: among accesses to var in the same unrolled
-    // iteration, the one with smallest linear_idx is the first, largest is
-    // the last.
     std::unordered_map<int, int> first_per_iter; // unrolled_iter → node_id
     std::unordered_map<int, int> last_per_iter;  // unrolled_iter → node_id
 
@@ -1278,7 +1321,7 @@ struct HappensBeforeGraph {
       if (inst.kind != EventKind::kBufferAccess)
         continue;
       bool touches = false;
-      for (const VarNode *v : inst.touched) {
+      for (const VarObj *v : inst.touched) {
         if (v == var) {
           touches = true;
           break;
@@ -1315,6 +1358,7 @@ private:
   }
 
   void AddProgramOrderEdges(const std::vector<LinearEvent> &events) {
+    (void)events;
     // Within each unrolled iteration, model program order as release-acquire:
     //   - Sync events (set/wait/pipe_barrier/cross_core_*) form a linear
     //     chain in lin order.
@@ -1602,6 +1646,7 @@ private:
   }
 
   void AddPipeBarrierEdges(const std::vector<LinearEvent> &events) {
+    (void)events;
     // Collect pipe_barrier instances, grouped by unrolled iteration.
     std::unordered_map<int, std::vector<int>> barriers_by_iter;
     for (int i = 0; i < N; ++i) {
@@ -1765,44 +1810,51 @@ private:
     class LoopVarFinder : public ExprVisitor {
     public:
       std::vector<Var> loop_vars;
-      void VisitExpr_(const VarNode *op) final {
-        if (std::string(op->name_hint).find("sid") == std::string::npos)
-          loop_vars.push_back(tvm::ffi::GetRef<Var>(op));
-        ExprVisitor::VisitExpr_(op);
+      Optional<VisitInterrupt> Visit_(const VarObj *op) final {
+        if (std::string_view(op->name.data(), op->name.size()).find("sid") ==
+            std::string_view::npos) {
+          loop_vars.push_back(GetRef<Var>(op));
+        }
+        return ExprVisitor::Visit_(op);
       }
     };
 
-    LoopVarFinder finder;
-    finder(e);
+    auto finder = make_object<LoopVarFinder>();
+    finder->Visit(e);
 
     Map<Var, PrimExpr> subs;
-    for (const Var &v : finder.loop_vars)
+    for (const Var &v : finder->loop_vars)
       subs.Set(v, loop_val);
 
     if (has_sid) {
       // Find the sid Var and substitute it.
       class SidVarFinder : public ExprVisitor {
       public:
-        Var sid_var;
-        void VisitExpr_(const VarNode *op) final {
-          if (std::string(op->name_hint).find("sid") != std::string::npos)
-            sid_var = tvm::ffi::GetRef<Var>(op);
-          ExprVisitor::VisitExpr_(op);
+        Optional<Var> sid_var;
+        Optional<VisitInterrupt> Visit_(const VarObj *op) final {
+          if (std::string_view(op->name.data(), op->name.size()).find("sid") !=
+              std::string_view::npos) {
+            sid_var = GetRef<Var>(op);
+          }
+          return ExprVisitor::Visit_(op);
         }
       };
-      SidVarFinder svf;
-      svf(e);
-      if (svf.sid_var.defined())
-        subs.Set(svf.sid_var, IntImm(DataType::Int(32), sid_val));
+      auto svf = make_object<SidVarFinder>();
+      svf->Visit(e);
+      if (svf->sid_var.has_value()) {
+        PrimType sid_ty =
+            svf->sid_var.value()->ty.as<PrimType>().value_or(PrimType::Int(32));
+        subs.Set(svf->sid_var.value(), IntImm(sid_ty, sid_val));
+      }
     }
 
-    e = Substitute(e, subs);
+    e = tl::SubstituteMap(e, subs);
 
-    arith::Analyzer analyzer;
+    AnalyzerContext analyzer;
     e = analyzer.Simplify(e);
 
-    if (auto *imm = e.as<IntImmNode>()) {
-      *out = imm->value;
+    if (auto imm = AsConstInt(e)) {
+      *out = *imm;
       return true;
     }
     return false;
@@ -1814,7 +1866,7 @@ private:
 class BufferReuseAnalysis {
 public:
   int num_buffers = 0;
-  std::vector<const VarNode *> buffer_vars; // index → VarNode*
+  std::vector<const VarObj *> buffer_vars; // index → VarObj*
   // ordered[A][B] means every access to A happens before every access to B.
   std::vector<std::vector<bool>> ordered;
 
@@ -1824,25 +1876,25 @@ public:
     return ordered[lhs][rhs] != ordered[rhs][lhs];
   }
 
-  void Build(const HappensBeforeGraph &hb,
-             const std::unordered_map<const VarNode *, const AllocBufferNode *>
-                 &shmem_allocs,
-             const std::vector<const VarNode *> &alloc_order) {
-    for (const VarNode *v : alloc_order) {
+  void Build(const HappensBeforeGraph &hb, const AllocationMap &shmem_allocs,
+             const AllocationOrder &alloc_order) {
+    for (const VarObj *v : alloc_order) {
       if (shmem_allocs.count(v))
         buffer_vars.push_back(v);
     }
     if (buffer_vars.size() < shmem_allocs.size()) {
-      std::unordered_set<const VarNode *> seen(buffer_vars.begin(),
-                                               buffer_vars.end());
-      std::vector<const VarNode *> tail;
+      std::unordered_set<const VarObj *> seen(buffer_vars.begin(),
+                                              buffer_vars.end());
+      std::vector<const VarObj *> tail;
       for (const auto &kv : shmem_allocs)
         if (!seen.count(kv.first))
           tail.push_back(kv.first);
       std::sort(tail.begin(), tail.end(),
-                [](const VarNode *a, const VarNode *b) {
-                  if (a->name_hint != b->name_hint)
-                    return a->name_hint < b->name_hint;
+                [](const VarObj *a, const VarObj *b) {
+                  std::string_view sa(a->name.data(), a->name.size());
+                  std::string_view sb(b->name.data(), b->name.size());
+                  if (sa != sb)
+                    return sa < sb;
                   return a < b;
                 });
       buffer_vars.insert(buffer_vars.end(), tail.begin(), tail.end());
@@ -1938,11 +1990,11 @@ InferBufferAliasesForScope(const Stmt &stmt, const AllocationMap &allocations,
       AddBufferAliasStorage(&aliases, GetRef<Var>(var));
     return aliases;
   }
-  SyncAwareLinearizer linearizer(target_scope);
-  linearizer(stmt);
-  if (verbose && !linearizer.unknown_instr_ops.empty()) {
-    std::vector<std::string> ops(linearizer.unknown_instr_ops.begin(),
-                                 linearizer.unknown_instr_ops.end());
+  auto linearizer = make_object<SyncAwareLinearizer>(target_scope);
+  linearizer->Visit(stmt);
+  if (verbose && !linearizer->unknown_instr_ops.empty()) {
+    std::vector<std::string> ops(linearizer->unknown_instr_ops.begin(),
+                                 linearizer->unknown_instr_ops.end());
     std::sort(ops.begin(), ops.end());
 
     LOG(WARNING)
@@ -1956,7 +2008,7 @@ InferBufferAliasesForScope(const Stmt &stmt, const AllocationMap &allocations,
       LOG(WARNING) << " - " << name;
   }
   std::vector<LinearEvent> events =
-      CoalesceBufferAccessRuns(linearizer.linear_events);
+      CoalesceBufferAccessRuns(linearizer->linear_events);
   HappensBeforeGraph happens_before;
   happens_before.Build(events);
 
@@ -1964,7 +2016,7 @@ InferBufferAliasesForScope(const Stmt &stmt, const AllocationMap &allocations,
   reuse_analysis.Build(happens_before, allocations, allocation_order);
 
   BufferAliasMap aliases;
-  for (const VarNode *var : reuse_analysis.buffer_vars)
+  for (const VarObj *var : reuse_analysis.buffer_vars)
     AddBufferAliasStorage(&aliases, GetRef<Var>(var));
   for (int lhs = 0; lhs < reuse_analysis.num_buffers; ++lhs) {
     for (int rhs = lhs + 1; rhs < reuse_analysis.num_buffers; ++rhs) {
@@ -1981,10 +2033,10 @@ InferBufferAliasesForScope(const Stmt &stmt, const AllocationMap &allocations,
                << target_scope << "\":";
     for (int a = 0; a < reuse_analysis.num_buffers; ++a) {
       std::stringstream stream;
-      stream << "    " << reuse_analysis.buffer_vars[a]->name_hint << " -> {";
+      stream << "    " << reuse_analysis.buffer_vars[a]->name << " -> {";
       for (int b = 0; b < reuse_analysis.num_buffers; ++b) {
         if (a != b && reuse_analysis.CanReuse(a, b)) {
-          stream << reuse_analysis.buffer_vars[b]->name_hint << " ";
+          stream << reuse_analysis.buffer_vars[b]->name << " ";
         }
       }
       stream << "}";
@@ -2010,19 +2062,45 @@ void MergeBufferAliasMaps(BufferAliasMap *destination,
   }
 }
 
-class BufferAliasContractStripper : public StmtMutator {
+class BufferAliasContractStripper : public StmtExprMutator {
+public:
+  tirx::Function Strip(tirx::Function func) {
+    if (func->attrs.defined() && func->attrs->dict.count(kBufferAliasMap)) {
+      func = WithoutAttr(std::move(func), kBufferAliasMap);
+    }
+    Stmt new_body = Mutate(func->body, InplaceMode::kDisallow)
+                        .ValueOrUnchanged(func->body);
+    if (!new_body.same_as(func->body)) {
+      func.CopyOnWrite()->body = std::move(new_body);
+    }
+    return func;
+  }
+
 private:
-  Stmt VisitStmt_(const AttrStmtNode *op) final {
-    if (op->attr_key == kBufferAliasMap)
-      return VisitStmt(op->body);
-    return StmtMutator::VisitStmt_(op);
+  UnchangedOr<Stmt> Mutate_(const RegionStmtObj *op, InplaceMode mode) final {
+    auto res = StmtExprMutator::Mutate_(op, mode);
+    const bool body_unchanged = res.IsUnchanged();
+    RegionStmt region =
+        std::move(res).ValueOrUnchanged(GetRef<Stmt>(op)).as_or_throw<RegionStmt>();
+    if (region->attrs.defined() && region->attrs->dict.count(kBufferAliasMap)) {
+      Map<String, Any> dict = region->attrs->dict;
+      dict.erase(kBufferAliasMap);
+      region.CopyOnWrite()->attrs = DictAttrs(std::move(dict));
+      return Stmt(std::move(region));
+    }
+    if (body_unchanged) {
+      return Unchanged();
+    }
+    return Stmt(std::move(region));
   }
 };
 
-Stmt InferBufferAliases(Stmt stmt, bool verbose, bool disable_reuse) {
-  stmt = BufferAliasContractStripper()(std::move(stmt));
-  AllocateCollector collector;
-  collector(stmt);
+tirx::Function InferBufferAliases(tirx::Function func, bool verbose,
+                                    bool disable_reuse) {
+  func = make_object<BufferAliasContractStripper>()->Strip(std::move(func));
+  Stmt stmt = func->body;
+  auto collector = make_object<AllocateCollector>();
+  collector->Visit(stmt);
   BufferAliasMap aliases;
   auto analyze_scope = [&](const AllocationMap &allocations,
                            const AllocationOrder &allocation_order,
@@ -2035,19 +2113,26 @@ Stmt InferBufferAliases(Stmt stmt, bool verbose, bool disable_reuse) {
     MergeBufferAliasMaps(&aliases, local);
   };
 
-  analyze_scope(collector.dyn_shmem_allocs, collector.dyn_shmem_order, "");
+  analyze_scope(collector->dyn_shmem_allocs, collector->dyn_shmem_order, "");
   std::vector<std::string> scopes;
-  scopes.reserve(collector.ascend_scope_allocs.size());
-  for (const auto &[scope, _] : collector.ascend_scope_allocs)
+  scopes.reserve(collector->ascend_scope_allocs.size());
+  for (const auto &[scope, _] : collector->ascend_scope_allocs)
     scopes.push_back(scope);
   std::sort(scopes.begin(), scopes.end());
   for (const std::string &scope : scopes) {
-    analyze_scope(collector.ascend_scope_allocs.at(scope),
-                  collector.ascend_scope_order.at(scope), scope);
+    analyze_scope(collector->ascend_scope_allocs.at(scope),
+                  collector->ascend_scope_order.at(scope), scope);
   }
   ValidateBufferAliasMap(aliases);
-  return AttrStmt(std::move(aliases), kBufferAliasMap, Integer(1),
-                  std::move(stmt));
+  if (auto region = func->body.as<RegionStmt>()) {
+    RegionStmt updated = region.value();
+    Map<String, Any> dict =
+        updated->attrs.defined() ? updated->attrs->dict : Map<String, Any>{};
+    dict.Set(kBufferAliasMap, aliases);
+    updated.CopyOnWrite()->attrs = DictAttrs(std::move(dict));
+    func.CopyOnWrite()->body = std::move(updated);
+  }
+  return WithAttr(std::move(func), kBufferAliasMap, std::move(aliases));
 }
 
 } // namespace
@@ -2057,20 +2142,16 @@ using namespace tirx::transform;
 namespace transform {
 
 Pass InferBufferAliases() {
-  auto pass_func = [](PrimFunc func, const IRModule &, PassContext context) {
+  auto pass_func = [](tirx::Function func, const IRModule &,
+                      PassContext context) {
     bool verbose =
-        context
-            ->GetConfig<Bool>(kDebugMergeSharedMemoryAllocations, Bool(false))
-            .value();
+        context->GetConfig<bool>(kDebugMergeSharedMemoryAllocations)
+            .value_or(false);
     bool disable_reuse =
-        context->GetConfig<Bool>(kDisableSharedMemoryReuse, Bool(false))
-            .value();
-    PrimFuncNode *writer = func.CopyOnWrite();
-    writer->body =
-        tl::InferBufferAliases(std::move(writer->body), verbose, disable_reuse);
-    return func;
+        context->GetConfig<bool>(kDisableSharedMemoryReuse).value_or(false);
+    return tl::InferBufferAliases(std::move(func), verbose, disable_reuse);
   };
-  return CreatePrimFuncPass(pass_func, 0, "tl.InferBufferAliases", {});
+  return CreateFunctionPass(pass_func, 0, "tl.InferBufferAliases");
 }
 
 TVM_FFI_STATIC_INIT_BLOCK() {

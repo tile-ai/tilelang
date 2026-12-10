@@ -90,11 +90,20 @@ _MERGE_MAP_ATTR_KEYS = frozenset(
         "reducer_info_v2",
         "tl.dtype_tags",
         "tl.ws_pipeline_depth",
+        "tl.manual_multi_buffer",
+        "tl.buffer_versions_map",
+        "tl.buffer_version_mode",
+        "tl.ascend_buffer_addresses",
+        "tl.l0_sf_bindings",
+        "tl.vmi.alloc_kind",
+        "tl.simd_pointer_dtypes",
+        "tl.aiv_storage_map",
+        "tl.local_var_init",
     }
 )
 
 # Region/block attribute keys whose values are sequences concatenated across calls.
-_MERGE_LIST_ATTR_KEYS = frozenset({"tl.non_restrict_params"})
+_MERGE_LIST_ATTR_KEYS = frozenset({"tl.non_restrict_params", "tl.unlimit_memory_scopes"})
 
 
 def _merge_attr_dicts(target: dict[str, Any], incoming: dict[str, Any]) -> dict[str, Any]:
@@ -108,7 +117,11 @@ def _merge_attr_dicts(target: dict[str, Any], incoming: dict[str, Any]) -> dict[
         elif key in _MERGE_LIST_ATTR_KEYS and key in merged:
             prev_list = list(merged[key])
             for item in value:
-                if not any(isinstance(p, ir.Node) and isinstance(item, ir.Node) and p.same_as(item) for p in prev_list):
+                if not any(
+                    (isinstance(p, ir.Node) and isinstance(item, ir.Node) and p.same_as(item))
+                    or (not isinstance(p, ir.Node) and not isinstance(item, ir.Node) and p == item)
+                    for p in prev_list
+                ):
                     prev_list.append(item)
             merged[key] = prev_list
         elif key == "pragma_import_c" and key in merged:
@@ -145,7 +158,10 @@ def unwrap_expr(expr) -> Expr | int | float:
     if isinstance(expr, Ref):
         return expr.load()
     elif is_var(expr):
-        expr = TensorLoad(expr, [IntImm("int32", 0)])
+        load = TensorLoad(expr, [IntImm("int32", 0)])
+        if _is_handle_var(expr):
+            return tirx.reinterpret(load, ty=ir.PtrType(ir.PrimType("void")))
+        expr = load
     elif isinstance(expr, (EqualOp, NotEqualOp)):
         expr = expr.__tvm_ffi_object__()
     return expr
@@ -318,6 +334,13 @@ def register_var_scope_frame(frame_type: type) -> None:
 
 def is_var(v: Any) -> bool:
     return is_tensor_var(v) and str(v.scope()) == "local.var"
+
+
+def _is_handle_var(v: Any) -> bool:
+    return is_var(v) and (
+        getattr(v, "_tl_dtype_tag", None) == "handle"
+        or ((b := Builder.current()) is not None and b.lookup_dtype_tag(v) == "handle")
+    )
 
 
 # phase1: eager jit obtain function signature
@@ -833,9 +856,14 @@ class Builder(BaseBuilder):
         if isinstance(orig_value, Ref) and (isinstance(value, (int, float)) or ir.is_prim_expr(value)):
             orig_value.store(value)
             return orig_value
-        if is_var(orig_value) and (isinstance(value, (int, float)) or ir.is_prim_expr(value)):
-            tirx.tensor_store(orig_value, [IntImm("int32", 0)], value)
-            return orig_value
+        if is_var(orig_value):
+            if _is_handle_var(orig_value) and isinstance(getattr(value, "ty", None), ir.PtrType):
+                value = tirx.reinterpret(value, ty="uint64")
+                tirx.tensor_store(orig_value, [IntImm("int32", 0)], value)
+                return orig_value
+            if isinstance(value, (int, float)) or ir.is_prim_expr(value):
+                tirx.tensor_store(orig_value, [IntImm("int32", 0)], value)
+                return orig_value
 
         # 2. Quick return for trivial types
         if isinstance(value, (tuple, list, tvm_ffi.Array, int, float, str)):

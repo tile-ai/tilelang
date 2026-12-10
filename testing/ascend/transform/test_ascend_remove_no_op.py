@@ -1,33 +1,35 @@
+import tvm_tirx as tvm
+from tvm_tirx import ir, tirx
+from tvm_tirx.script import tirx as T
+
 import tilelang
-from tilelang import tvm
 from tilelang.ascend import transform
-from tvm import tirx
-from tvm.script import tirx as T
 
 
 def test_ascend_remove_no_op_preserves_handle_store():
-    pointer_type = tvm.ir.PointerType(tvm.ir.PrimType("handle"), "local.var")
-    data = tirx.Var("pointer", pointer_type)
-    value = tirx.Var("value", "handle")
-    buffer = tirx.decl_buffer((1,), "handle", data=data, scope="local.var")
-    store = tirx.BufferStore(buffer, value, [0])
-    mod = tvm.IRModule.from_expr(tirx.PrimFunc([data, value], store))
+    pointer_type = ir.PtrType(ir.PrimType("void"))
+    buffer = tirx.Var("pointer", tirx.TensorType((1,), "uint64", "local.var"))
+    value = tirx.Var("value", pointer_type)
+    store = ir.TensorStore(buffer, [0], tirx.reinterpret(value, ty="uint64"))
+    func = tirx.Function([buffer, value], ir.SeqStmt([store]), None, ir.DictAttrs({"global_symbol": "main"}))
+    mod = tvm.IRModule({"main": func})
 
     after = transform.AscendRemoveNoOp()(mod)["main"]
 
-    assert isinstance(after.body, tirx.BufferStore)
-    tvm.ir.assert_structural_equal(after.body, store)
+    assert isinstance(after.body, ir.SeqStmt) and len(after.body.seq) == 1
+    assert isinstance(after.body.seq[0], ir.TensorStore)
+    ir.assert_structural_equal(after.body.seq[0], store)
 
 
 def test_ascend_remove_no_op_removes_numeric_self_store():
-    @T.prim_func(private=True)
-    def before(a: T.Buffer((1,), "float32")):
+    @T.function(private=True)
+    def before(a: T.Tensor((1,), "float32")):
         a[0] = a[0]
 
-    mod = tvm.IRModule.from_expr(before)
+    mod = tvm.IRModule({"main": before})
     after = transform.AscendRemoveNoOp()(mod)["main"]
 
-    assert isinstance(after.body, tirx.Evaluate)
+    assert isinstance(after.body, ir.SeqStmt) and len(after.body.seq) == 0
 
 
 if __name__ == "__main__":

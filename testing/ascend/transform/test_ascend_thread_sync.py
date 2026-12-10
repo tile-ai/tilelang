@@ -1,67 +1,69 @@
 import pytest
+import tvm_tirx as tvm
+from tvm_tirx import ir, prim, tirx
 
 import tilelang.testing
-from tilelang import tvm
 from tilelang.ascend import transform as ascend_transform
-from tvm import tirx
+from testing.ascend._ir import calls, nodes
 
 
 def _thread_body(make_body, thread_count=32):
     extents = (thread_count, 1, 1)
-    thread_axes = [
-        tirx.IterVar(
-            tvm.ir.Range(0, extent),
-            tirx.Var(f"thread_{dimension}", "int32"),
-            tirx.IterVar.ThreadIndex,
-            f"threadIdx.{dimension}",
+    thread_vars = [tirx.Var(f"thread_{dimension}", "int32") for dimension in "xyz"]
+    body = make_body(thread_vars[0])
+    for thread_var, dimension, extent in reversed(list(zip(thread_vars, "xyz", extents))):
+        body_seq = body if isinstance(body, ir.SeqStmt) else ir.SeqStmt([body])
+        body = ir.RegionStmt(
+            ir.Op.get("tirx.launch_thread"),
+            [ir.StringImm(f"threadIdx.{dimension}"), extent],
+            [thread_var],
+            ir.DictAttrs({}),
+            body_seq,
+            [],
         )
-        for dimension, extent in zip("xyz", extents)
-    ]
-    body = make_body(thread_axes[0].var)
-    for thread_axis, extent in reversed(list(zip(thread_axes, extents))):
-        body = tirx.AttrStmt(thread_axis, "thread_extent", extent, body)
     return body
 
 
 def _vf(body, name="SIMT_VF"):
-    return tirx.SBlock([], [], [], name, body)
+    body_seq = body if isinstance(body, ir.SeqStmt) else ir.SeqStmt([body])
+    return ir.RegionStmt(
+        ir.Op.get("tl.code_block"),
+        [],
+        [],
+        ir.DictAttrs({"tl.block_name": name}),
+        body_seq,
+        [],
+    )
 
 
 def _module(body, buffers=()):
-    func = tirx.PrimFunc(
-        [buffer.data for buffer in buffers],
-        body,
-        buffer_map={buffer.data: buffer for buffer in buffers},
+    body_seq = body if isinstance(body, ir.SeqStmt) else ir.SeqStmt([body])
+    func = tirx.Function(
+        list(buffers),
+        body_seq,
+        None,
+        ir.DictAttrs({"global_symbol": "main", "target": tvm.target.Target("ascend")}),
     )
-    func = func.with_attr("global_symbol", "main").with_attr("target", tvm.target.Target("ascend"))
-    return tvm.IRModule.from_expr(func)
+    return tvm.IRModule({"main": func})
 
 
 def _syncs(body):
-    syncs = []
-    sync_op = tvm.ir.Op.get("tirx.tvm_storage_sync")
-
-    def collect(node):
-        if isinstance(node, tirx.Call) and node.op.same_as(sync_op):
-            syncs.append(node)
-
-    tirx.stmt_functor.post_order_visit(body, collect)
-    return syncs
+    return calls(body, "tirx.gpu_storage_sync")
 
 
 def _buffers(storage_scope, thread_count=32):
-    shared = tirx.decl_buffer((thread_count,), "float32", name="shared", scope=storage_scope)
-    output = tirx.decl_buffer((thread_count,), "float32", name="output")
+    shared = tirx.Var("shared", tirx.TensorType((thread_count,), "float32", storage_scope))
+    output = tirx.Var("output", tirx.TensorType((thread_count,), "float32"))
     return shared, output
 
 
 def _read_after_write(shared, output, thread_count=32, cross_thread=True):
     def make_body(thread_id):
         read_index = (thread_id + 1) % thread_count if cross_thread else thread_id
-        return tirx.SeqStmt(
+        return ir.SeqStmt(
             [
-                tirx.BufferStore(shared, tirx.const(1, "float32"), [thread_id]),
-                tirx.BufferStore(output, tirx.BufferLoad(shared, [read_index]), [thread_id]),
+                ir.TensorStore(shared, [thread_id], ir.const(1, "float32")),
+                ir.TensorStore(output, [thread_id], ir.TensorLoad(shared, [read_index])),
             ]
         )
 
@@ -76,13 +78,14 @@ def test_ascend_thread_sync_inserts_barrier_inside_vf(storage_scope, thread_coun
 
     after = ascend_transform.AscendThreadSync(storage_scope)(before)["main"]
 
-    assert isinstance(after.body, tirx.SBlock)
-    assert after.body.name_hint == "SIMT_VF"
-    syncs = _syncs(after.body.body)
+    assert isinstance(after.body, ir.SeqStmt)
+    vf_block = after.body.seq[0]
+    assert isinstance(vf_block, ir.RegionStmt) and vf_block.attrs.get("tl.block_name") == "SIMT_VF"
+    syncs = _syncs(vf_block.body)
     assert len(syncs) == 1
     assert len(syncs[0].args) == 1
     assert syncs[0].args[0].value == storage_scope
-    tvm.ir.assert_structural_equal(after.buffer_map, before["main"].buffer_map)
+    ir.assert_structural_equal(after.params, before["main"].params)
 
 
 @pytest.mark.parametrize("storage_scope", ["shared", "shared.dyn"])
@@ -92,7 +95,7 @@ def test_ascend_thread_sync_keeps_thread_private_accesses_unsynchronized(storage
 
     after = ascend_transform.AscendThreadSync(storage_scope)(before)
 
-    tvm.ir.assert_structural_equal(after, before)
+    ir.assert_structural_equal(after, before)
 
 
 @pytest.mark.parametrize(
@@ -109,87 +112,98 @@ def test_ascend_thread_sync_keeps_thread_private_accesses_unsynchronized(storage
 )
 @pytest.mark.parametrize("canonicalize", [False, True])
 def test_ascend_thread_sync_loop_carry_respects_loop_step(start, stop, step, expected_syncs, canonicalize):
-    shared = tirx.decl_buffer((4, 32), "float32", name="shared", scope="shared")
-    output = tirx.decl_buffer((32,), "float32", name="output")
-    index = tirx.Var("i", "int32")
+    shared = tirx.Var("shared", tirx.TensorType((4, 32), "float32", "shared"))
+    output = tirx.Var("output", tirx.TensorType((32,), "float32"))
 
     def make_body(thread_id):
-        body = tirx.SeqStmt(
+        if canonicalize:
+            loop_var = tirx.Var("k", "int32")
+            step_val = 1 if step is None else step
+            trip_count = (stop - start + step_val - 1) // step_val
+            idx = start + loop_var * step_val
+            loop_begin, loop_end, loop_step = 0, trip_count, 1
+        else:
+            loop_var = tirx.Var("i", "int32")
+            idx = loop_var
+            loop_begin, loop_end, loop_step = start, stop, 1 if step is None else step
+        body = ir.SeqStmt(
             [
-                tirx.BufferStore(shared, tirx.Cast("float32", index), [index % 4, thread_id]),
-                tirx.BufferStore(output, tirx.BufferLoad(shared, [(index + 2) % 4, (thread_id + 1) % 32]), [thread_id]),
+                ir.TensorStore(shared, [idx % 4, thread_id], prim.Cast("float32", idx)),
+                ir.TensorStore(output, [thread_id], ir.TensorLoad(shared, [(idx + 2) % 4, (thread_id + 1) % 32])),
             ]
         )
-        return tirx.For(index, start, stop - start, tirx.ForKind.SERIAL, body, step=step)
+        return ir.For(loop_var, loop_begin, loop_end, loop_step, ir.ForKind.DEFAULT, body)
 
     before = _module(_vf(_thread_body(make_body)), [shared, output])
-    if canonicalize:
-        before = tvm.s_tir.transform.CanonicalizeLoop()(before)
 
     after = ascend_transform.AscendThreadSync("shared")(before)["main"]
 
-    loop = after.body.body.body.body.body
-    assert isinstance(loop, tirx.For)
+    (loop,) = nodes(after, ir.For)
     assert len(_syncs(loop.body)) == expected_syncs
     if expected_syncs:
-        assert isinstance(loop.body, tirx.SeqStmt)
+        assert isinstance(loop.body, ir.SeqStmt)
         assert len(_syncs(loop.body.seq[0])) == 1
 
 
 @pytest.mark.parametrize("canonicalize", [False, True])
 def test_ascend_thread_sync_loop_carry_non_unit_step_last_pair(canonicalize):
-    shared = tirx.decl_buffer((24, 32), "float32", name="shared", scope="shared")
-    output = tirx.decl_buffer((32,), "float32", name="output")
-    index = tirx.Var("i", "int32")
+    shared = tirx.Var("shared", tirx.TensorType((24, 32), "float32", "shared"))
+    output = tirx.Var("output", tirx.TensorType((32,), "float32"))
 
     def make_body(thread_id):
         # Only i=9 -> i=12 aliases across neighboring threads.
-        body = tirx.SeqStmt(
+        if canonicalize:
+            loop_var = tirx.Var("k", "int32")
+            trip_count = (13 - 3 + 3 - 1) // 3
+            idx = 3 + loop_var * 3
+            loop_begin, loop_end, loop_step = 0, trip_count, 1
+        else:
+            loop_var = tirx.Var("i", "int32")
+            idx = loop_var
+            loop_begin, loop_end, loop_step = 3, 13, 3
+        body = ir.SeqStmt(
             [
-                tirx.BufferStore(shared, tirx.Cast("float32", index), [index, thread_id]),
-                tirx.BufferStore(output, tirx.BufferLoad(shared, [21 - index, (thread_id + 1) % 32]), [thread_id]),
+                ir.TensorStore(shared, [idx, thread_id], prim.Cast("float32", idx)),
+                ir.TensorStore(output, [thread_id], ir.TensorLoad(shared, [21 - idx, (thread_id + 1) % 32])),
             ]
         )
-        return tirx.For(index, 3, 10, tirx.ForKind.SERIAL, body, step=3)
+        return ir.For(loop_var, loop_begin, loop_end, loop_step, ir.ForKind.DEFAULT, body)
 
     before = _module(_vf(_thread_body(make_body)), [shared, output])
-    if canonicalize:
-        before = tvm.s_tir.transform.CanonicalizeLoop()(before)
 
     after = ascend_transform.AscendThreadSync("shared")(before)["main"]
 
-    loop = after.body.body.body.body.body
-    assert isinstance(loop, tirx.For)
+    (loop,) = nodes(after, ir.For)
     assert len(_syncs(loop.body)) == 1
-    assert isinstance(loop.body, tirx.SeqStmt)
+    assert isinstance(loop.body, ir.SeqStmt)
     assert len(_syncs(loop.body.seq[0])) == 1
 
 
 @pytest.mark.parametrize("storage_scope", ["shared", "shared.dyn"])
 def test_ascend_thread_sync_does_not_synchronize_between_vfs(storage_scope):
     shared, output = _buffers(storage_scope)
-    writer = _vf(_thread_body(lambda thread_id: tirx.BufferStore(shared, tirx.const(1, "float32"), [thread_id])))
-    reader = _vf(_thread_body(lambda thread_id: tirx.BufferStore(output, tirx.BufferLoad(shared, [(thread_id + 1) % 32]), [thread_id])))
-    before = _module(tirx.SeqStmt([writer, reader]), [shared, output])
+    writer = _vf(_thread_body(lambda thread_id: ir.TensorStore(shared, [thread_id], ir.const(1, "float32"))))
+    reader = _vf(_thread_body(lambda thread_id: ir.TensorStore(output, [thread_id], ir.TensorLoad(shared, [(thread_id + 1) % 32]))))
+    before = _module(ir.SeqStmt([writer, reader]), [shared, output])
 
     after = ascend_transform.AscendThreadSync(storage_scope)(before)
 
-    tvm.ir.assert_structural_equal(after, before)
+    ir.assert_structural_equal(after, before)
 
 
 def test_ascend_thread_sync_plans_each_vf_independently():
     shared, output = _buffers("shared", 64)
     first_vf = _vf(_read_after_write(shared, output, thread_count=32))
     second_vf = _vf(_read_after_write(shared, output, thread_count=64))
-    before = _module(tirx.SeqStmt([first_vf, second_vf]), [shared, output])
+    before = _module(ir.SeqStmt([first_vf, second_vf]), [shared, output])
 
     after = ascend_transform.AscendThreadSync("shared")(before)["main"]
 
-    assert isinstance(after.body, tirx.SeqStmt)
+    assert isinstance(after.body, ir.SeqStmt)
     assert len(after.body.seq) == 2
     for block in after.body.seq:
-        assert isinstance(block, tirx.SBlock)
-        assert block.name_hint == "SIMT_VF"
+        assert isinstance(block, ir.RegionStmt)
+        assert block.attrs.get("tl.block_name") == "SIMT_VF"
         assert len(_syncs(block.body)) == 1
 
 
@@ -203,7 +217,7 @@ def test_ascend_thread_sync_leaves_non_simt_code_unchanged(block_name):
 
     after = ascend_transform.AscendThreadSync("shared")(before)
 
-    tvm.ir.assert_structural_equal(after, before)
+    ir.assert_structural_equal(after, before)
 
 
 @pytest.mark.parametrize("storage_scope", ["shared", "shared.dyn"])
@@ -211,12 +225,12 @@ def test_ascend_thread_sync_handles_captured_access_ptrs(storage_scope):
     shared, _output = _buffers(storage_scope)
 
     def make_body(thread_id):
-        write_ptr = shared.access_ptr("w", offset=thread_id, extent=1)
-        read_ptr = shared.access_ptr("r", offset=(thread_id + 1) % 32, extent=1)
-        return tirx.SeqStmt(
+        write_ptr = ir.Call(ir.Op.get("tl.access_ptr"), [ir.TensorLoad(shared, [thread_id]), 1, 2], ty="handle")
+        read_ptr = ir.Call(ir.Op.get("tl.access_ptr"), [ir.TensorLoad(shared, [(thread_id + 1) % 32]), 1, 1], ty="handle")
+        return ir.SeqStmt(
             [
-                tirx.Evaluate(tirx.call_extern("int32", "write_shared", write_ptr)),
-                tirx.Evaluate(tirx.call_extern("int32", "read_shared", read_ptr)),
+                ir.Evaluate(tirx.call_extern("write_shared", write_ptr, ty="int32")),
+                ir.Evaluate(tirx.call_extern("read_shared", read_ptr, ty="int32")),
             ]
         )
 
@@ -232,10 +246,10 @@ def test_ascend_thread_sync_respects_disable_config(storage_scope):
     shared, output = _buffers(storage_scope)
     before = _module(_vf(_read_after_write(shared, output)), [shared, output])
 
-    with tvm.transform.PassContext(config={"tl.disable_thread_storage_sync": True}):
+    with ir.transform.PassContext(config={"tl.disable_thread_storage_sync": True}):
         after = ascend_transform.AscendThreadSync(storage_scope)(before)
 
-    tvm.ir.assert_structural_equal(after, before)
+    ir.assert_structural_equal(after, before)
 
 
 @pytest.mark.parametrize("storage_scope", ["global", "shared.dyn"])
@@ -245,26 +259,26 @@ def test_ascend_thread_sync_leaves_other_scopes_unchanged(storage_scope):
 
     after = ascend_transform.AscendThreadSync(storage_scope)(before)
 
-    tvm.ir.assert_structural_equal(after, before)
+    ir.assert_structural_equal(after, before)
 
 
 def test_ascend_thread_sync_skips_wait_group_insertion():
-    wait_group = tirx.Evaluate(tirx.call_intrin("handle", "tirx.ptx_wait_group", 0))
+    wait_group = ir.Evaluate(ir.Call(ir.Op.get("tl.ptx_wait_group"), [0], ty="handle"))
     before = _module(_vf(_thread_body(lambda _thread_id: wait_group)))
 
     after = ascend_transform.AscendThreadSync("shared")(before)
 
-    tvm.ir.assert_structural_equal(after, before)
+    ir.assert_structural_equal(after, before)
 
 
 def test_ascend_thread_sync_skips_partial_barrier_rewriting():
-    sync = tirx.Evaluate(tirx.call_intrin("int32", "tirx.tvm_storage_sync", "shared"))
-    body = _thread_body(lambda thread_id: tirx.IfThenElse(thread_id < 32, sync, None), thread_count=64)
+    sync = ir.Evaluate(ir.Call(ir.Op.get("tirx.gpu_storage_sync"), [ir.StringImm("shared")], ty="void"))
+    body = _thread_body(lambda thread_id: ir.If(thread_id < 32, ir.SeqStmt([sync]), None), thread_count=64)
     before = _module(_vf(body))
 
     after = ascend_transform.AscendThreadSync("shared")(before)
 
-    tvm.ir.assert_structural_equal(after, before)
+    ir.assert_structural_equal(after, before)
 
 
 if __name__ == "__main__":

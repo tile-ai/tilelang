@@ -5,7 +5,7 @@ import tilelang
 import tilelang.ascend.language as T
 import tilelang.testing
 from tilelang.ascend import transform
-from tvm import tirx
+from tvm_tirx import ir, tirx
 from testing.ascend._ir import copy, kernel, nodes, seq
 from testing.ascend.auto_schedule._scheduled_ir import unit
 from testing.ascend.auto_schedule._reuse_utils import _insert_sync_alias_pairs
@@ -940,35 +940,35 @@ def test_buffer_lifetimes_alias_contract(make_program, may_alias):
 @pytest.mark.parametrize("sticky", [False, True], ids=["completed-groups", "sf-live-across-data-reload"])
 def test_l0_address_reuse_includes_the_bound_sf_lifetime(sticky):
     from tilelang.ascend import transform
-    from tvm import tirx
+    from tvm_tirx import ir, tirx
     from testing.ascend._ir import kernel, nodes, seq
     from testing.ascend.auto_schedule._scheduled_ir import unit
 
-    a, b = [tirx.decl_buffer((1,), "int32", name=name, scope="shared.l0a") for name in ("a", "b")]
-    sa, sb = [tirx.decl_buffer((1,), "int32", name=name, scope="shared.l0a.sf") for name in ("sa", "sb")]
-    out = tirx.decl_buffer((4,), "int32", name="out")
+    a, b = [tirx.Var(name, tirx.TensorType((1,), "int32", scope="shared.l0a")) for name in ("a", "b")]
+    sa, sb = [tirx.Var(name, tirx.TensorType((1,), "int32", scope="shared.l0a.sf")) for name in ("sa", "sb")]
+    out = tirx.Var("out", tirx.TensorType((4,), "int32"))
     tasks = [
-        tirx.BufferStore(sa, 1, [0]),
-        tirx.BufferStore(a, 2, [0]),
-        tirx.BufferStore(out, a[0] + sa[0], [0]),
-        tirx.BufferStore(sb, 3, [0]),
-        tirx.BufferStore(b, 4, [0]),
-        tirx.BufferStore(out, b[0] + sb[0], [1]),
+        ir.TensorStore(sa, [0], 1),
+        ir.TensorStore(a, [0], 2),
+        ir.TensorStore(out, [0], a[0] + sa[0]),
+        ir.TensorStore(sb, [0], 3),
+        ir.TensorStore(b, [0], 4),
+        ir.TensorStore(out, [1], b[0] + sb[0]),
     ]
     if sticky:
-        tasks += [tirx.BufferStore(a, 5, [0]), tirx.BufferStore(out, a[0] + sa[0], [2])]
+        tasks += [ir.TensorStore(a, [0], 5), ir.TensorStore(out, [2], a[0] + sa[0])]
     before = kernel(
         seq(*[unit(task, core=2) for task in tasks]),
         buffers=[a, b, sa, sb],
         params=[out],
-        annotations={"tl.l0_sf_bindings": {sa.data: a.data, sb.data: b.data}},
+        annotations={"tl.l0_sf_bindings": {sa: a, sb: b}},
     )
     after = transform.InsertSync()(before)
-    root = next(block for block in nodes(after, tirx.SBlock) if block.name_hint == "tilelang_root")
-    aliases = root.annotations.get("tl.buffer_alias_map", {})
-    compatible = any(other.same_as(b.data) for other in aliases.get(a.data, []))
+    root = next(block for block in nodes(after, ir.RegionStmt) if block.attrs.get("tl.block_name") == "tilelang_root")
+    aliases = root.attrs.get("tl.buffer_alias_map", {})
+    compatible = any(other.same_as(b) for other in aliases.get(a, []))
     assert compatible == (not sticky)
-    assert sa.data not in aliases and sb.data not in aliases
+    assert sa not in aliases and sb not in aliases
 
 
 @pytest.mark.parametrize("reader_depth", [1, 2])
@@ -1000,9 +1000,9 @@ def test_preloaded_nested_reader_stays_live_across_parent_iterations(reader_dept
 
 @pytest.mark.parametrize("complete", [False, True])
 def test_write_contract_is_not_a_must_write_proof_for_allocation_reuse(complete):
-    a = tirx.decl_buffer((32, 16), "float16", name="A")
-    out = tirx.decl_buffer((16, 16), "float16", name="out", scope="shared.l0a")
-    buffers = [tirx.decl_buffer((32, 16), "float16", name=name, scope="shared.l1") for name in ("x", "y")]
+    a = tirx.Var("A", tirx.TensorType((32, 16), "float16"))
+    out = tirx.Var("out", tirx.TensorType((16, 16), "float16", scope="shared.l0a"))
+    buffers = [tirx.Var(name, tirx.TensorType((32, 16), "float16", scope="shared.l1")) for name in ("x", "y")]
     loops = []
     for index, buffer in enumerate(buffers):
         i = tirx.Var(f"i{index}", "int32")
@@ -1013,21 +1013,25 @@ def test_write_contract_is_not_a_must_write_proof_for_allocation_reuse(complete)
             unit(copy(a, buffer, src_shape=[32 if complete else 16, 16]), core=2),
             unit(copy(buffer, out, src_shape=[16, 16]), core=2),
         )
-        loops.append(unit(tirx.For(i, 0, 2, tirx.ForKind.SERIAL, body, annotations={"multi_buffer_eligible": [buffer.data]}), core=None))
+        loops.append(unit(ir.For(i, 0, 2, 1, ir.ForKind.DEFAULT, body, annotations={"multi_buffer_eligible": [buffer]}), core=None))
     before = kernel(
         seq(*loops),
         buffers=[*buffers, out],
         params=[a],
         annotations={
-            "tl.buffer_versions_map": {b.data: 2 for b in buffers},
-            "tl.buffer_version_mode": {b.data: "write_counter" for b in buffers},
+            "tl.buffer_versions_map": {b: 2 for b in buffers},
+            "tl.buffer_version_mode": {b: "write_counter" for b in buffers},
         },
     )
     prepared = transform.PrepareMultiBuffer()(before)
     after = transform.InsertSync()(transform.ResolveCore()(prepared))
-    root = next(block for block in nodes(after, tirx.SBlock) if block.name_hint == "tilelang_root")
-    stored = {buffer.name: buffer.data for buffer in root.alloc_buffers}
-    aliases = root.annotations["tl.buffer_alias_map"]
+    root = next(block for block in nodes(after, ir.RegionStmt) if block.attrs.get("tl.block_name") == "tilelang_root")
+    stored = {
+        b.var.name: b.var
+        for b in nodes(root, ir.Bind)
+        if isinstance(b.value, ir.Call) and isinstance(b.value.op, ir.Op) and b.value.op.name == "tirx.alloc_tensor"
+    }
+    aliases = root.attrs["tl.buffer_alias_map"]
     assert any(member.same_as(stored["y"]) for member in aliases[stored["x"]]) == complete
 
 

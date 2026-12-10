@@ -1,9 +1,10 @@
 """One ND2NZ descriptor covers a complete leading batch axis."""
 
 import pytest
+import tvm_ffi
+import tvm_tirx as tvm
 import tilelang
 import tilelang.testing
-from tilelang import tvm
 from tilelang.ascend import language as T
 
 
@@ -29,7 +30,7 @@ def batch_copy(num_batches, rows, padded_rows, cols, dtype, interleaved=False, c
 def test_batched_nd2nz_descriptor(interleaved, dtype):
     with tvm.transform.PassContext(config={"tl.enable_auto_schedule": False}):
         source = tilelang.lower(batch_copy(4, 24, 32, 128, dtype, interleaved), target="ascend").kernel_source
-    elem_bytes = tvm.DataType(dtype).bits // 8
+    elem_bytes = tvm_ffi.dtype(dtype).bits // 8
     assert source.count("asc_copy_gm2l1_nd2nz(") == 1
     assert f"asc_set_gm2l1_nz_para(4, 1, static_cast<uint16_t>(32), {32 * 128 * elem_bytes // 32});" in source
     row_stride = (4 * 512 if interleaved else 512) * elem_bytes
@@ -137,7 +138,7 @@ def test_batched_nd2nz_rejects_smaller_destination(dst_batches):
             with T.Cube():
                 T.copy(source[:, :, :], target[:, :, :])
 
-    with pytest.raises(tvm.error.InternalError, match="source region.*destination"):
+    with pytest.raises(RuntimeError, match="source region.*destination"):
         tilelang.lower(main, target="ascend")
 
 

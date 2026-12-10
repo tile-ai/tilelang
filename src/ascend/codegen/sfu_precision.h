@@ -20,8 +20,13 @@
  * read-modify-write forms keep the annotation.
  */
 
+#include <tvm/ir/expr.h>
+#include <tvm/ir/type.h>
 #include <tvm/runtime/logging.h>
 #include <tvm/tirx/expr.h>
+
+#include "op/operator.h"
+#include "support/tirx_compat.h"
 
 namespace tvm {
 namespace codegen {
@@ -40,26 +45,31 @@ inline SfuPrecision PrecisionFromCode(int code) {
 }
 
 // MODE_MERGING calls are legalized to void calls, so use the explicit result
-// dtype supplied by the caller rather than reading op->dtype here.
-inline SfuPrecision ResolveSfuPrecision(const tirx::Call &op,
-                                        DataType result_dtype,
+// dtype supplied by the caller rather than reading op->ty here.
+inline SfuPrecision ResolveSfuPrecision(const Call &op,
+                                        const PrimType &result_dtype,
                                         SfuPrecision fallback) {
   // Precise paths (vdiv_0ulp_ftz_true, *_ftz_false wrappers) are
   // float32-only: non-fp32 keeps the hardware instruction regardless of
   // annotations (historical UsePreciseVdiv contract: "non-fp32 always uses
   // hardware").
-  if (!result_dtype.is_float() || result_dtype.bits() != 32) {
+  if (!result_dtype.MatchesCode(DLDataTypeCode::kDLFloat) ||
+      result_dtype.bits() != 32) {
     return fallback;
   }
   // Per-op "precision" annotation (int code from the Python side, normalized
   // from the string aliases in tilelang/ascend/language/simd.py -- no alias
   // table here, mirroring the l2_cache_ctrl pattern).
-  if (auto p = op->annotations.Get("precision")) {
-    const auto *code = p.value().as<tirx::IntImmNode>();
-    ICHECK(code != nullptr)
-        << "SFU precision annotation must be an integer code, got "
-        << p.value();
-    return PrecisionFromCode(static_cast<int>(code->value));
+  auto annos = tl::GetCallAnnotations(op.get());
+  if (auto p = annos.Get("precision")) {
+    if (const auto *code = p.value().as<IntImmObj>()) {
+      return PrecisionFromCode(static_cast<int>(tl::IntImmVal(code)));
+    }
+    if (auto code = p.value().try_cast<int64_t>()) {
+      return PrecisionFromCode(static_cast<int>(*code));
+    }
+    ICHECK(false) << "SFU precision annotation must be an integer code, got "
+                  << p.value();
   }
   return fallback;
 }

@@ -4,6 +4,7 @@ import pytest
 import torch
 
 import tilelang
+import tilelang.testing
 from tilelang.ascend import language as T
 
 
@@ -71,6 +72,7 @@ def _partial_copy_kernel(mode, dtype, versions):
     return main
 
 
+@tilelang.testing.requires_ascend
 @pytest.mark.parametrize(
     "mode,dtype,versions",
     [
@@ -86,8 +88,6 @@ def _partial_copy_kernel(mode, dtype, versions):
     ],
 )
 def test_partial_copies_feed_full_gemm_across_versions(mode, dtype, versions):
-    if not torch.npu.is_available():
-        pytest.skip("Ascend NPU unavailable")
     m, m_alloc = (40, 64) if mode == "m-tail" else (64, 64)
     k = 56 if mode == "k-tail" else 64
     generator = torch.Generator().manual_seed(23)
@@ -114,11 +114,9 @@ def test_partial_copies_feed_full_gemm_across_versions(mode, dtype, versions):
         torch.testing.assert_close(actual[e, :valid_m, :valid_n], expected[e, :valid_m, :valid_n], atol=1e-5, rtol=1e-5)
 
 
+@tilelang.testing.requires_ascend
 @pytest.mark.parametrize("v_layout", [False, True], ids=["ordinary", "v-transpose"])
 def test_manual_partial_copies_with_branch_specific_gemm_pitch(v_layout):
-    if not torch.npu.is_available():
-        pytest.skip("Ascend NPU unavailable")
-
     @T.prim_func
     def main(A: T.Tensor((3, 64, 64), "bfloat16"), B: T.Tensor((3, 64, 64), "bfloat16"), C: T.Tensor((3, 64, 64), "float32")):
         with T.Kernel(1):

@@ -1,6 +1,5 @@
 """Auto-schedule semantic hints, including buffer conflict declarations."""
 
-from tilelang.language.tir.op import call_intrin
 from tilelang.utils.language import to_tile_region
 from tvm_tirx import ir, tirx
 from tvm_tirx.ir import IntImm, StringImm
@@ -191,19 +190,21 @@ def _emit_conflict_hint(a, b, *, level, cross, group, is_conflict):
     # `tl.region` Call so Simplify rewrites its bounds in lockstep with the real
     # access rather than freezing symbolic vars inside a TensorRegion object.
     def operand(x):
-        return x.data if tirx.is_tensor_var(x) else to_tile_region(x, "rw")
+        return x if tirx.is_tensor_var(x) else to_tile_region(x, "rw")
 
     a_op = operand(a)
     b_op = operand(b) if b is not None else a_op
-    return call_intrin(
-        "handle",
+    return ir.Call(
         ir.Op.get("tl.conflict_hint"),
-        a_op,
-        b_op,
-        IntImm("int32", level if level is not None else _ALL_ENCLOSING_SCOPES),
-        IntImm("int32", cross_code),
-        StringImm(group or ""),
-        IntImm("bool", is_conflict),
+        [
+            a_op,
+            b_op,
+            IntImm("int32", level if level is not None else _ALL_ENCLOSING_SCOPES),
+            IntImm("int32", cross_code),
+            StringImm(group or ""),
+            IntImm("bool", is_conflict),
+        ],
+        ty=ir.PtrType(ir.PrimType("void")),
     )
 
 

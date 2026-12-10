@@ -26,12 +26,23 @@
 #include "buffer_addresses.h"
 #include "buffer_alias.h"
 #include "merge_ub_common.h"
+#include "support/tirx_compat.h"
+#include "transform/common/attr.h"
+#include "transform/common/stmt_attr_utils.h"
 
 #include <tvm/ffi/reflection/registry.h>
+#include <tvm/ir/expr.h>
+#include <tvm/ir/prim/op.h>
+#include <tvm/ir/stmt.h>
+#include <tvm/ir/type.h>
+#include <tvm/runtime/memory_scope.h>
+#include <tvm/tirx/expr.h>
 #include <tvm/tirx/function.h>
+#include <tvm/tirx/op/memory.h>
 #include <tvm/tirx/stmt.h>
 #include <tvm/tirx/stmt_functor.h>
 #include <tvm/tirx/transform.h>
+#include <tvm/tirx/type.h>
 
 #include <algorithm>
 #include <array>
@@ -274,7 +285,7 @@ MemoryPlan BuildAliasMemoryPlan(const AllocationMap &allocations,
 
   std::vector<Var> ordered_vars;
   std::unordered_set<Var, ObjectPtrHash, ObjectPtrEqual> seen;
-  for (const VarNode *var_node : allocation_order) {
+  for (const VarObj *var_node : allocation_order) {
     Var var = GetRef<Var>(var_node);
     if (allocations.count(var_node) && seen.insert(var).second)
       ordered_vars.push_back(std::move(var));
@@ -286,7 +297,8 @@ MemoryPlan BuildAliasMemoryPlan(const AllocationMap &allocations,
       tail.push_back(std::move(var));
   }
   std::sort(tail.begin(), tail.end(), [](const Var &lhs, const Var &rhs) {
-    return lhs->name_hint < rhs->name_hint;
+    return std::string_view(lhs->name.data(), lhs->name.size()) <
+           std::string_view(rhs->name.data(), rhs->name.size());
   });
   ordered_vars.insert(ordered_vars.end(), tail.begin(), tail.end());
 
@@ -297,19 +309,17 @@ MemoryPlan BuildAliasMemoryPlan(const AllocationMap &allocations,
   std::vector<Var> dynamic;
   for (size_t index = 0; index < ordered_vars.size(); ++index) {
     const Var &var = ordered_vars[index];
-    const AllocBufferNode *alloc = allocations.at(var.get());
-    std::optional<int64_t> elements =
-        GetRef<AllocBuffer>(alloc).ConstantAllocationSize();
+    const TensorVar &tv = allocations.at(var.get());
+    Optional<int64_t> elements = tv.ty()->ConstantAllocationSize();
     if (!elements.has_value()) {
       dynamic.push_back(var);
       continue;
     }
-    int elem_bits = alloc->buffer->dtype.bits() * alloc->buffer->dtype.lanes();
+    int elem_bits = tv.dtype().bits() * tv.dtype().lanes();
     size_t size =
         static_cast<size_t>(PackedBytesFromElems(elements.value(), elem_bits));
-    constant.push_back({var, size,
-                        std::max(align_bytes, AscendScopeAlignBytes(alloc)),
-                        index});
+    constant.push_back(
+        {var, size, std::max(align_bytes, AscendScopeAlignBytes(tv)), index});
   }
 
   MemoryPlan plan;
@@ -326,8 +336,8 @@ MemoryPlan BuildAliasMemoryPlan(const AllocationMap &allocations,
           ICHECK(can_alias(constant[clique.members[i]].storage,
                            constant[clique.members[j]].storage))
               << "Buffer-reuse clique contains incompatible storages "
-              << constant[clique.members[i]].storage->name_hint << " and "
-              << constant[clique.members[j]].storage->name_hint;
+              << constant[clique.members[i]].storage->name << " and "
+              << constant[clique.members[j]].storage->name;
         }
       }
     }
@@ -337,20 +347,25 @@ MemoryPlan BuildAliasMemoryPlan(const AllocationMap &allocations,
       ICHECK_LT(static_cast<size_t>(clique),
                 partition.layout.byte_offsets.size());
       size_t offset = partition.layout.byte_offsets[clique];
-      plan.byte_offsets[constant[vertex].storage.get()] =
-          make_const(DataType::Int(32), static_cast<int64_t>(offset));
+      plan.byte_offsets.insert_or_assign(
+          constant[vertex].storage.get(),
+          MakeConst(PrimType::Int(32), static_cast<int64_t>(offset)));
     }
     arena_top = partition.layout.total_size;
   }
 
-  DataType offset_dtype = DataType::Int(64);
-  PrimExpr cursor = make_const(offset_dtype, static_cast<int64_t>(arena_top));
+  PrimType offset_dtype =
+      (!dynamic.empty() ||
+       arena_top > static_cast<size_t>(std::numeric_limits<int32_t>::max()))
+          ? PrimType::Int(64)
+          : PrimType::Int(32);
+  PrimExpr cursor = MakeConst(offset_dtype, static_cast<int64_t>(arena_top));
   for (const Var &var : dynamic) {
-    const AllocBufferNode *alloc = allocations.at(var.get());
-    int alignment = std::max(align_bytes, AscendScopeAlignBytes(alloc));
+    const TensorVar &tv = allocations.at(var.get());
+    int alignment = std::max(align_bytes, AscendScopeAlignBytes(tv));
     cursor = AlignPrimExpr(cursor, alignment);
-    plan.byte_offsets[var.get()] = cursor;
-    cursor = cursor + GetBufferSizeBytes(alloc, offset_dtype);
+    plan.byte_offsets.insert_or_assign(var.get(), cursor);
+    cursor = cursor + GetBufferSizeBytes(tv, offset_dtype);
   }
   plan.total_size = AlignPrimExpr(cursor, align_bytes);
 
@@ -366,40 +381,51 @@ MemoryPlan BuildAliasMemoryPlan(const AllocationMap &allocations,
                  << " size=" << clique.size
                  << " alignment=" << clique.alignment;
       for (size_t member : clique.members)
-        LOG(DEBUG) << "      " << constant[member].storage->name_hint;
+        LOG(DEBUG) << "      " << constant[member].storage->name;
     }
     for (const auto &[var, offset] : plan.byte_offsets)
-      LOG(DEBUG) << "    " << var->name_hint << " offset=" << offset;
+      LOG(DEBUG) << "    " << var->name << " offset=" << offset;
   }
   return plan;
 }
 
-class BufferPlacementValidator : public StmtVisitor {
+class BufferPlacementValidator : public StmtExprVisitor {
 public:
   explicit BufferPlacementValidator(std::unordered_set<std::string> scopes)
       : scopes_(std::move(scopes)) {}
 
   bool HasSimtVF() const { return has_simt_vf_; }
 
-  void VisitStmt_(const SBlockNode *op) final {
-    has_simt_vf_ |= op->name_hint == "SIMT_VF";
-    StmtVisitor::VisitStmt_(op);
+  Optional<VisitInterrupt> Visit_(const RegionStmtObj *op) final {
+    if (op->attrs.defined()) {
+      if (auto bname = op->attrs->dict.Get(kBlockNameAttr)) {
+        has_simt_vf_ |= bname.value().cast<String>() == "SIMT_VF";
+      }
+    }
+    return StmtExprVisitor::Visit_(op);
   }
 
-  void VisitStmt_(const AllocBufferNode *op) final {
-    std::string scope = GetPtrStorageScope(op->buffer->data);
-    if (scope.size() > 4 && scope.substr(scope.size() - 4) == ".dyn" &&
-        scope != "shared.dyn") {
-      ICHECK(!scopes_.count(scope.substr(0, scope.size() - 4)))
-          << kBufferAddresses << " cannot coexist with an existing " << scope
-          << " arena: " << op->buffer;
+  Optional<VisitInterrupt> Visit_(const BindObj *op) final {
+    if (const auto *call = op->value.as<CallObj>();
+        call != nullptr && call->op.same_as(tirx::alloc_tensor_op())) {
+      if (auto tv_opt = op->var.as<TensorVar>()) {
+        const TensorVar &tv = tv_opt.value();
+        const String scope_str = tv.scope().name();
+        std::string scope(scope_str.data(), scope_str.size());
+        if (scope.size() > 4 && scope.substr(scope.size() - 4) == ".dyn" &&
+            scope != "shared.dyn") {
+          ICHECK(!scopes_.count(scope.substr(0, scope.size() - 4)))
+              << kBufferAddresses << " cannot coexist with an existing "
+              << scope << " arena: " << tv;
+        }
+        if (scopes_.count(scope)) {
+          ICHECK(storages_.insert(tv).second)
+              << kBufferAddresses
+              << " requires one allocation per storage: " << tv;
+        }
+      }
     }
-    if (scopes_.count(scope)) {
-      ICHECK(storages_.insert(op->buffer->data).second)
-          << kBufferAddresses
-          << " requires one allocation per storage: " << op->buffer;
-    }
-    StmtVisitor::VisitStmt_(op);
+    return StmtExprVisitor::Visit_(op);
   }
 
 private:
@@ -433,10 +459,10 @@ MemoryPlan BuildPlacedMemoryPlan(const AllocationMap &allocations,
   std::vector<Interval> intervals;
   MemoryPlan plan;
   int64_t peak = 0;
-  auto core_mask = [&](const Var &storage) {
+  auto core_mask = [&](const Var &storage) -> int {
     if (scope == "shared.dyn") {
       if (auto sid = aiv_storages.Get(storage))
-        return 1 << sid.value()->value;
+        return 1 << static_cast<int>(IntImmVal(sid.value()));
     }
     return 3;
   };
@@ -444,24 +470,26 @@ MemoryPlan BuildPlacedMemoryPlan(const AllocationMap &allocations,
     auto allocation = allocations.find(storage.get());
     ICHECK(allocation != allocations.end())
         << kBufferAddresses << " references unknown allocation " << storage;
-    const Buffer &buffer = allocation->second->buffer;
-    ICHECK(buffer->strides.empty() && is_zero(buffer->elem_offset))
+    const TensorVar &buffer = allocation->second;
+    auto pattern = tirx::MatchShapeStridePattern(buffer.ty());
+    ICHECK(!buffer.ty()->layout.has_value() && pattern.has_value() &&
+           IsConstInt(pattern.value().get<2>(), 0))
         << kBufferAddresses
         << " requires flattened dense allocations: " << buffer;
     int64_t elem_bits =
-        static_cast<int64_t>(buffer->dtype.bits()) * buffer->dtype.lanes();
+        static_cast<int64_t>(buffer.dtype().bits()) * buffer.dtype().lanes();
     ICHECK_GT(elem_bits, 0);
     int64_t max_elements = capacity * 8 / elem_bits;
     int64_t elements = 1;
-    for (const PrimExpr &extent : buffer->shape) {
-      const auto *constant = extent.as<IntImmNode>();
-      ICHECK(constant && constant->value > 0)
+    for (const PrimExpr &extent : buffer.shape()) {
+      auto constant = AsConstInt(extent);
+      ICHECK(constant.has_value() && *constant > 0)
           << kBufferAddresses << " requires positive constant allocation "
           << "sizes; storage " << storage << " has extent " << extent;
-      ICHECK_LE(constant->value, max_elements / elements)
+      ICHECK_LE(*constant, max_elements / elements)
           << "Allocation " << storage << " exceeds " << scope << " capacity of "
           << capacity << " bytes";
-      elements *= constant->value;
+      elements *= *constant;
     }
     return (elements * elem_bits + 7) / 8;
   };
@@ -483,13 +511,14 @@ MemoryPlan BuildPlacedMemoryPlan(const AllocationMap &allocations,
           << " [" << begin << ", " << end << ")";
     }
     intervals.push_back({storage, begin, end, mask});
-    plan.byte_offsets[storage.get()] = IntImm(DataType::Int(32), begin);
+    plan.byte_offsets.insert_or_assign(storage.get(),
+                                       IntImm(PrimType::Int(32), begin));
     peak = std::max(peak, end);
   };
   for (const auto &[storage, address] : addresses)
-    reserve(storage, address->value, size_bytes(storage));
+    reserve(storage, IntImmVal(address), size_bytes(storage));
 
-  for (const VarNode *node : allocation_order) {
+  for (const VarObj *node : allocation_order) {
     Var storage = GetRef<Var>(node);
     if (addresses.count(storage))
       continue;
@@ -513,43 +542,84 @@ MemoryPlan BuildPlacedMemoryPlan(const AllocationMap &allocations,
   ICHECK_LE(total, capacity)
       << "Buffer placements exceed " << scope << " capacity of " << capacity
       << " bytes after alignment";
-  plan.total_size = IntImm(DataType::Int(32), total);
+  plan.total_size = IntImm(PrimType::Int(32), total);
   return plan;
 }
 
-class BufferAliasContractExtractor : public StmtMutator {
+class BufferAliasContractExtractor : public StmtExprMutator {
 public:
-  Stmt Extract(const Stmt &stmt) { return VisitStmt(stmt); }
+  tirx::Function Extract(tirx::Function func) {
+    if (func->attrs.defined()) {
+      Map<String, Any> dict = func->attrs->dict;
+      bool changed = false;
+      if (auto val = dict.Get(kBufferAddresses)) {
+        ConsumeAddresses(val.value());
+        dict.erase(kBufferAddresses);
+        changed = true;
+      }
+      if (auto val = dict.Get(kAivStorageMap)) {
+        ConsumeAivStorageMap(val.value());
+        dict.erase(kAivStorageMap);
+        changed = true;
+      }
+      if (auto val = dict.Get(kBufferAliasMap)) {
+        ConsumeAliasMap(val.value());
+        dict.erase(kBufferAliasMap);
+        changed = true;
+      }
+      if (changed) {
+        func.CopyOnWrite()->attrs = DictAttrs(std::move(dict));
+      }
+    }
+    Stmt new_body = Mutate(func->body, InplaceMode::kDisallow)
+                        .ValueOrUnchanged(func->body);
+    if (!new_body.same_as(func->body)) {
+      func.CopyOnWrite()->body = std::move(new_body);
+    }
+    return func;
+  }
+
   bool FoundContract() const { return found_contract_; }
   const BufferAliasMap &Aliases() const { return aliases_; }
   const AivStorageMap &AivStorages() const { return aiv_storages_; }
   const Optional<BufferAddresses> &Addresses() const { return addresses_; }
 
 private:
-  Stmt VisitStmt_(const AttrStmtNode *op) final {
-    if (op->attr_key == kBufferAddresses) {
-      ICHECK(!addresses_.has_value())
-          << "A PrimFunc must contain one " << kBufferAddresses << " contract";
-      addresses_ = ParseBufferAddresses(op->node);
-      return VisitStmt(op->body);
+  void ConsumeAddresses(const Any &val) {
+    ICHECK(!addresses_.has_value())
+        << "A Function must contain one " << kBufferAddresses << " contract";
+    addresses_ = ParseBufferAddresses(val);
+  }
+
+  void ConsumeAivStorageMap(const Any &val) {
+    for (const auto &[storage, sid] : val.cast<AivStorageMap>()) {
+      int64_t v = IntImmVal(sid);
+      ICHECK(v == 0 || v == 1);
+      aiv_storages_.Set(storage, sid);
     }
-    if (op->attr_key == kAivStorageMap) {
-      for (const auto &[storage, sid] : op->node.cast<AivStorageMap>()) {
-        ICHECK(sid->value == 0 || sid->value == 1);
-        aiv_storages_.Set(storage, sid);
-      }
-      return VisitStmt(op->body);
-    }
-    if (op->attr_key != kBufferAliasMap)
-      return StmtMutator::VisitStmt_(op);
-    BufferAliasMap local = op->node.cast<BufferAliasMap>();
+  }
+
+  void ConsumeAliasMap(const Any &val) {
+    BufferAliasMap local = val.cast<BufferAliasMap>();
     ValidateBufferAliasMap(local);
-    for (const auto &[storage, _] : local) {
-      ICHECK(!aliases_.count(storage))
-          << "A PrimFunc contains multiple buffer-alias contracts for "
-             "storage "
-          << storage;
-      AddBufferAliasStorage(&aliases_, storage);
+    for (const auto &[storage, compatible] : local) {
+      if (auto existing = aliases_.Get(storage)) {
+        bool matches = existing.value().size() == compatible.size();
+        if (matches) {
+          for (const Var &other : compatible) {
+            if (!HasBufferAlias(aliases_, storage, other)) {
+              matches = false;
+              break;
+            }
+          }
+        }
+        ICHECK(matches)
+            << "A Function contains conflicting buffer-alias contracts for "
+               "storage "
+            << storage;
+      } else {
+        AddBufferAliasStorage(&aliases_, storage);
+      }
     }
     for (const auto &[storage, compatible] : local) {
       for (const Var &other : compatible) {
@@ -558,7 +628,40 @@ private:
       }
     }
     found_contract_ = true;
-    return VisitStmt(op->body);
+  }
+
+  UnchangedOr<Stmt> Mutate_(const RegionStmtObj *op, InplaceMode mode) final {
+    auto res = StmtExprMutator::Mutate_(op, mode);
+    const bool body_unchanged = res.IsUnchanged();
+    RegionStmt region =
+        std::move(res).ValueOrUnchanged(GetRef<Stmt>(op)).as_or_throw<RegionStmt>();
+    if (region->attrs.defined()) {
+      Map<String, Any> dict = region->attrs->dict;
+      bool changed = false;
+      if (auto val = dict.Get(kBufferAddresses)) {
+        ConsumeAddresses(val.value());
+        dict.erase(kBufferAddresses);
+        changed = true;
+      }
+      if (auto val = dict.Get(kAivStorageMap)) {
+        ConsumeAivStorageMap(val.value());
+        dict.erase(kAivStorageMap);
+        changed = true;
+      }
+      if (auto val = dict.Get(kBufferAliasMap)) {
+        ConsumeAliasMap(val.value());
+        dict.erase(kBufferAliasMap);
+        changed = true;
+      }
+      if (changed) {
+        region.CopyOnWrite()->attrs = DictAttrs(std::move(dict));
+        return Stmt(std::move(region));
+      }
+    }
+    if (body_unchanged) {
+      return Unchanged();
+    }
+    return Stmt(std::move(region));
   }
 
   BufferAliasMap aliases_;
@@ -567,43 +670,48 @@ private:
   bool found_contract_{false};
 };
 
-Stmt MergeUBAllocations(Stmt stmt, int align_bytes, bool verbose,
-                        bool disable_reuse) {
-  BufferAliasContractExtractor extractor;
-  stmt = extractor.Extract(stmt);
-  if (!extractor.FoundContract()) {
-    ICHECK(!extractor.Addresses().has_value())
+tirx::Function MergeUBAllocations(tirx::Function func, int align_bytes,
+                                    bool verbose, bool disable_reuse) {
+  auto extractor = make_object<BufferAliasContractExtractor>();
+  func = extractor->Extract(std::move(func));
+  if (!extractor->FoundContract()) {
+    ICHECK(!extractor->Addresses().has_value())
         << kBufferAddresses << " requires the Ascend scheduled allocation "
         << "pipeline and its buffer-alias contract";
-    return stmt;
+    return func;
   }
-  BufferAliasMap aliases = extractor.Aliases();
+  Stmt stmt = func->body;
+  BufferAliasMap aliases = extractor->Aliases();
   ValidateBufferAliasMap(aliases);
 
-  AivStorageMap aiv_storages = extractor.AivStorages();
+  AivStorageMap aiv_storages = extractor->AivStorages();
   std::unordered_map<std::string, MemoryPlan> placed_plans;
   std::unordered_set<std::string> placed_scopes;
-  if (extractor.Addresses().has_value()) {
+  if (extractor->Addresses().has_value()) {
     std::unordered_map<std::string, BufferAddresses> scope_addresses;
-    for (const auto &[storage, address] : extractor.Addresses().value()) {
-      std::string scope = GetPtrStorageScope(storage);
+    for (const auto &[storage, address] : extractor->Addresses().value()) {
+      auto scope_opt = GetVarScope(storage.get());
+      ICHECK(scope_opt.has_value())
+          << "Missing storage scope for " << storage;
+      const String scope_str = scope_opt.value();
+      std::string scope(scope_str.data(), scope_str.size());
       placed_scopes.insert(scope);
       scope_addresses[scope].Set(storage, address);
     }
-    BufferPlacementValidator validator(placed_scopes);
-    validator(stmt);
-    AllocateCollector collector;
-    collector(stmt);
+    auto validator = make_object<BufferPlacementValidator>(placed_scopes);
+    validator->Visit(stmt);
+    auto collector = make_object<AllocateCollector>();
+    collector->Visit(stmt);
     for (const auto &[scope, addresses] : scope_addresses) {
       const AllocationMap &allocations =
-          scope == "shared.dyn" ? collector.dyn_shmem_allocs
-                                : collector.ascend_scope_allocs[scope];
+          scope == "shared.dyn" ? collector->dyn_shmem_allocs
+                                : collector->ascend_scope_allocs[scope];
       const AllocationOrder &order = scope == "shared.dyn"
-                                         ? collector.dyn_shmem_order
-                                         : collector.ascend_scope_order[scope];
+                                         ? collector->dyn_shmem_order
+                                         : collector->ascend_scope_order[scope];
       placed_plans.emplace(
           scope, BuildPlacedMemoryPlan(allocations, order, addresses, scope,
-                                       align_bytes, validator.HasSimtVF(),
+                                       align_bytes, validator->HasSimtVF(),
                                        aiv_storages));
     }
   }
@@ -629,7 +737,7 @@ Stmt MergeUBAllocations(Stmt stmt, int align_bytes, bool verbose,
     std::array<AllocationOrder, 3> orders;
     for (const auto &[storage, allocation] : allocations) {
       auto sid = aiv_storages.Get(GetRef<Var>(storage));
-      int group = sid.has_value() ? static_cast<int>(sid.value()->value) : 2;
+      int group = sid.has_value() ? static_cast<int>(IntImmVal(sid.value())) : 2;
       groups[group].emplace(storage, allocation);
     }
     for (const auto *storage : allocation_order) {
@@ -638,19 +746,45 @@ Stmt MergeUBAllocations(Stmt stmt, int align_bytes, bool verbose,
           orders[group].push_back(storage);
     }
     MemoryPlan result = plan(groups[2], orders[2]);
-    PrimExpr prefix = AlignPrimExpr(result.total_size, alignment);
-    PrimExpr private_size = make_zero(prefix.dtype());
+    std::array<MemoryPlan, 2> locals = {
+        plan(groups[0], orders[0]),
+        plan(groups[1], orders[1]),
+    };
+    PrimType combined_dtype = result.total_size.ty();
     for (int sid = 0; sid < 2; ++sid) {
-      MemoryPlan local = plan(groups[sid], orders[sid]);
-      for (const auto &[storage, offset] : local.byte_offsets)
-        result.byte_offsets[storage] = prefix + cast(prefix.dtype(), offset);
-      private_size = max(private_size, cast(prefix.dtype(), local.total_size));
+      if (locals[sid].total_size.ty().bits() > combined_dtype.bits()) {
+        combined_dtype = locals[sid].total_size.ty();
+      }
+      for (const auto &[_, offset] : locals[sid].byte_offsets) {
+        if (offset.ty().bits() > combined_dtype.bits()) {
+          combined_dtype = offset.ty();
+        }
+      }
+    }
+    PrimExpr prefix = AlignPrimExpr(result.total_size, alignment);
+    if (prefix.ty() != combined_dtype) {
+      prefix = prim::cast(prefix, combined_dtype);
+    }
+    PrimExpr private_size = MakeZero(combined_dtype);
+    for (int sid = 0; sid < 2; ++sid) {
+      for (const auto &[storage, offset] : locals[sid].byte_offsets) {
+        PrimExpr cast_off = offset.ty() == combined_dtype
+                                ? offset
+                                : prim::cast(offset, combined_dtype);
+        result.byte_offsets.insert_or_assign(storage, prefix + cast_off);
+      }
+      PrimExpr local_size =
+          locals[sid].total_size.ty() == combined_dtype
+              ? locals[sid].total_size
+              : prim::cast(locals[sid].total_size, combined_dtype);
+      private_size = tvm::max(private_size, local_size);
     }
     result.total_size = prefix + private_size;
     return result;
   };
-  return merge_ub::MergeAllocations(std::move(stmt), align_bytes, verbose,
-                                    false, planner, placed_scopes);
+  func.CopyOnWrite()->body = merge_ub::MergeAllocations(
+      std::move(stmt), align_bytes, verbose, false, planner, placed_scopes);
+  return func;
 }
 
 } // namespace
@@ -660,18 +794,16 @@ using namespace tirx::transform;
 namespace transform {
 
 Pass MergeUBAllocations(int align_bytes = 16, bool disable_reuse = false) {
-  auto pass_func = [align_bytes, disable_reuse](PrimFunc func, const IRModule &,
+  auto pass_func = [align_bytes, disable_reuse](tirx::Function func,
+                                                const IRModule &,
                                                 PassContext context) {
     bool verbose =
-        context
-            ->GetConfig<Bool>(kDebugMergeSharedMemoryAllocations, Bool(false))
-            .value();
-    PrimFuncNode *writer = func.CopyOnWrite();
-    writer->body = tl::MergeUBAllocations(std::move(writer->body), align_bytes,
-                                          verbose, disable_reuse);
-    return func;
+        context->GetConfig<bool>(kDebugMergeSharedMemoryAllocations)
+            .value_or(false);
+    return tl::MergeUBAllocations(std::move(func), align_bytes, verbose,
+                                  disable_reuse);
   };
-  return CreatePrimFuncPass(pass_func, 0, "tl.MergeUBAllocations", {});
+  return CreateFunctionPass(pass_func, 0, "tl.MergeUBAllocations");
 }
 
 TVM_FFI_STATIC_INIT_BLOCK() {

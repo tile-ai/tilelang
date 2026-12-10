@@ -3,6 +3,7 @@
 import pytest
 import torch
 import tilelang
+import tilelang.testing
 from tilelang.ascend import language as T
 
 
@@ -34,10 +35,9 @@ def _l0_explicit_transpose_kernel(M, K, N, dtype="bfloat16", mn_region=None, k_r
     return main
 
 
+@tilelang.testing.requires_ascend
 @pytest.mark.parametrize("dtype,mn_region", [("bfloat16", 24), ("float32", 25)])
 def test_transpose_partial_fractal_correctness(dtype, mn_region):
-    if not torch.npu.is_available():
-        pytest.skip("Ascend NPU unavailable")
     kernel = tilelang.compile(_l0_explicit_transpose_kernel(32, 32, 64, dtype, mn_region=mn_region), out_idx=-1, target="ascend")
     generator = torch.Generator().manual_seed(0)
     a = torch.randint(-4, 5, (32, 32), generator=generator).to(getattr(torch, dtype)) / 8

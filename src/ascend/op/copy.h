@@ -15,6 +15,8 @@
 
 #include <tvm/ir/cow.h>
 
+#include <optional>
+
 namespace tvm {
 namespace tl {
 
@@ -35,27 +37,29 @@ public:
   int data_select{0};  // "data_select": GM->UB hardware right-padding
   // Canonical allocation buffer selected from alloc_l0*_sf's IR binding.
   // Leading indices already include any materialized physical versions.
-  Optional<Buffer> mx_sf_data;
-  PrimExpr unit_flag_ctl;          // "unit_flag_ctrl", defaults to 0
-  PrimExpr sub_blockid;            // "sub_blockid", defaults to 0
-  Optional<Integer> l2_cache_ctrl; // "l2_cache_ctrl"; defaults differ per path
-  Optional<PrimExpr> l0_pitch;  // "l0_pitch": L0 matrix pitch in fractal blocks
-  Optional<PrimExpr> pad_value; // "pad_value": GM->UB pad fill value
+  ffi::Optional<tirx::TensorVar> mx_sf_data;
+  // Backing storage element dtype for decl_tensor T.view aliases (e.g. FP4 view
+  // over int8 storage), set by AscendLowerTileOp when known.
+  ffi::Optional<PrimType> src_storage_dtype;
+  PrimExpr unit_flag_ctl{ffi::UnsafeInit{}}; // "unit_flag_ctrl", defaults to 0
+  PrimExpr sub_blockid{ffi::UnsafeInit{}};   // "sub_blockid", defaults to 0
+  std::optional<int64_t> l2_cache_ctrl;      // "l2_cache_ctrl"
+  ffi::Optional<PrimExpr> l0_pitch; // "l0_pitch": L0 matrix pitch in fractals
+  ffi::Optional<PrimExpr> pad_value; // "pad_value": GM->UB pad fill value
 
   /*!
    * \brief l2_cache_ctrl with a path-specific default (GM loads default to 0,
    *        UB->GM stores to NOTALLOC_KEEP).
    */
   int L2CacheCtrlOr(int default_value) const {
-    if (l2_cache_ctrl.defined()) {
-      return static_cast<int>(l2_cache_ctrl.value()->value);
-    }
-    return default_value;
+    return static_cast<int>(l2_cache_ctrl.value_or(default_value));
   }
 
   TVM_FFI_DECLARE_OBJECT_INFO_FINAL("tl.AscendCopy", AscendCopyNode, CopyNode);
 
-  static void RegisterReflection() { reflection::ObjectDef<AscendCopyNode>(); }
+  static void RegisterReflection() {
+    ffi::reflection::ObjectDef<AscendCopyNode>();
+  }
 
   AscendCopyNode() = default;
   /*! \brief Copy the base state verbatim; annotation decoding happens in
@@ -63,7 +67,7 @@ public:
   explicit AscendCopyNode(const CopyNode &base) : CopyNode(base) {}
 
   Stmt Lower(const LowerArgs &lower_args,
-             arith::Analyzer *analyzer) const override;
+             AnalyzerContext *analyzer) const override;
 
   LayoutMap InferLayout(const LayoutInferArgs &layout_args,
                         InferLevel level) const override;
@@ -82,9 +86,8 @@ public:
    * \param args args[0]/args[1] are the source/destination regions.
    * \param annotations Annotations map from the Call node.
    */
-  TVM_DLL
-  AscendCopy(Array<PrimExpr> args,
-             Map<String, ObjectRef> annotations = Map<String, ObjectRef>());
+  TL_DLL AscendCopy(Array<Expr> args,
+                    OpAnnotations annotations = OpAnnotations());
 
   /*!
    * \brief Upgrade a base copy into the typed Ascend node.
@@ -93,7 +96,7 @@ public:
    * ReducerPlanAndMaterialize) parse into the base CopyNode; this re-decodes
    * their annotations so both spellings converge on one implementation.
    */
-  TVM_DLL explicit AscendCopy(const CopyNode &base);
+  TL_DLL explicit AscendCopy(const CopyNode &base);
 
   /*!
    * \brief Get the TVM Op handle for tl.tileop.ascend_copy.
@@ -106,24 +109,24 @@ public:
  *        dialect's tl.tileop.ascend_copy plus plain tl.tileop.copy calls
  *        synthesized by shared passes.
  */
-bool IsAscendCopyCall(const tirx::CallNode *call);
+TL_DLL bool IsAscendCopyCall(const CallObj *call);
 
 namespace ascend {
 
 // The concrete regions transferred by a local data copy. Pitch is retained
 // separately because a destination region can be larger than the transfer.
 struct L0CopyRegions {
-  BufferRegion source;
-  BufferRegion destination;
-  PrimExpr pitch;
+  TensorRegion source{ffi::UnsafeInit{}};
+  TensorRegion destination{ffi::UnsafeInit{}};
+  PrimExpr pitch{ffi::UnsafeInit{}};
 };
 
-L0CopyRegions GetL1ToL0CopyRegions(const AscendCopyNode &op,
-                                   const LayoutMap &layouts,
-                                   arith::Analyzer *analyzer);
-BufferRegion GetL1ToL0SFSourceRegion(const AscendCopyNode &op,
-                                     const LayoutMap &layouts,
-                                     arith::Analyzer *analyzer);
+TL_DLL L0CopyRegions GetL1ToL0CopyRegions(const AscendCopyNode &op,
+                                          const LayoutMap &layouts,
+                                          AnalyzerContext *analyzer);
+TL_DLL TensorRegion GetL1ToL0SFSourceRegion(const AscendCopyNode &op,
+                                            const LayoutMap &layouts,
+                                            AnalyzerContext *analyzer);
 
 } // namespace ascend
 

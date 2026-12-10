@@ -7,6 +7,7 @@ import tilelang.testing
 from tilelang.ascend import language as T
 
 
+@tilelang.testing.requires_ascend
 @pytest.mark.parametrize("src_width,ub_width,cols", [(4, 64, 4), (8, 16, 4), (64, 1, 1)])
 def test_strided_dma_roundtrip(src_width, ub_width, cols):
     @T.prim_func
@@ -21,6 +22,7 @@ def test_strided_dma_roundtrip(src_width, ub_width, cols):
     torch.testing.assert_close(kernel(src), src[:, :cols])
 
 
+@tilelang.testing.requires_ascend
 @pytest.mark.parametrize("rows", [0, 1, 4])
 def test_dynamic_rows_with_fixed_middle_axis(rows):
     @T.prim_func
@@ -69,6 +71,7 @@ def l0c_to_strided_gm_copy():
     return kernel
 
 
+@tilelang.testing.requires_ascend
 def test_l0c_to_strided_gm_uses_runtime_row_stride():
     kernel = tilelang.compile(l0c_to_strided_gm_copy(), target="ascend")
     device = torch.device("npu")
@@ -98,6 +101,7 @@ def fp4_copy():
     return kernel
 
 
+@tilelang.testing.requires_ascend
 @pytest.mark.skipif(
     not hasattr(torch, "float4_e2m1fn_x2"),
     reason="PyTorch float4_e2m1fn_x2 dtype is unavailable",

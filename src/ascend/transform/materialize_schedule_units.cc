@@ -23,9 +23,20 @@
  */
 
 #include <tvm/ffi/container/array.h>
+#include <tvm/ffi/extra/structural_visit.h>
 #include <tvm/ffi/reflection/registry.h>
+#include <tvm/ir/analysis.h>
+#include <tvm/ir/attrs.h>
+#include <tvm/ir/expr.h>
+#include <tvm/ir/prim/expr.h>
+#include <tvm/ir/prim/op.h>
+#include <tvm/ir/stmt.h>
+#include <tvm/ir/transform.h>
 #include <tvm/runtime/logging.h>
-#include <tvm/tirx/op.h>
+#include <tvm/tirx/expr.h>
+#include <tvm/tirx/function.h>
+#include <tvm/tirx/op/memory.h>
+#include <tvm/tirx/op/region.h>
 #include <tvm/tirx/stmt.h>
 #include <tvm/tirx/stmt_functor.h>
 #include <tvm/tirx/transform.h>
@@ -33,6 +44,7 @@
 #include <algorithm>
 #include <limits>
 #include <string>
+#include <unordered_set>
 #include <utility>
 #include <vector>
 
@@ -42,6 +54,10 @@
 #include "ascend/transform/auto_schedule/scheduled_tir.h"
 #include "ascend/transform/auto_schedule/task_analysis.h"
 #include "ascend/transform/auto_schedule/task_annotations.h"
+#include "support/check.h"
+#include "support/tirx_compat.h"
+#include "transform/common/assume.h"
+#include "transform/common/attr.h"
 
 namespace tvm {
 namespace tl {
@@ -54,75 +70,136 @@ using ffi::GetRef;
 
 namespace {
 
-Stmt MakeSequence(const std::vector<Stmt> &statements) {
-  if (statements.empty())
-    return Evaluate(0);
-  if (statements.size() == 1)
-    return statements[0];
-  Array<Stmt> sequence;
-  sequence.reserve(statements.size());
-  for (const Stmt &stmt : statements)
-    sequence.push_back(stmt);
-  return SeqStmt::Flatten(sequence);
+bool IsAllocTensorBind(const Stmt &stmt) {
+  const auto *bind = stmt.as<BindObj>();
+  if (bind == nullptr)
+    return false;
+  const auto *call = bind->value.as<CallObj>();
+  return call != nullptr && call->op.same_as(tirx::alloc_tensor_op());
+}
+
+bool IsDeclTensorBind(const Stmt &stmt) {
+  const auto *bind = stmt.as<BindObj>();
+  if (bind == nullptr)
+    return false;
+  const auto *call = bind->value.as<CallObj>();
+  return call != nullptr && call->op.same_as(tirx::decl_tensor_op());
+}
+
+void CollectDefinedVars(const Stmt &stmt,
+                      std::unordered_set<const VarObj *> *defs) {
+  ffi::StructuralWalk<ffi::WalkOrder::kPreOrder>(
+      stmt, [&](const VarObj *var, TVMFFIDefRegionKind kind)
+                -> ffi::Expected<ffi::WalkResult> {
+        if (kind != kTVMFFIDefRegionKindNone) {
+          defs->insert(var);
+        }
+        return ffi::WalkResult::Advance();
+      });
+}
+
+bool CanHoistTensorBind(
+    const Stmt &stmt,
+    const std::unordered_set<const VarObj *> &non_hoisted_defs) {
+  bool is_alloc = IsAllocTensorBind(stmt);
+  bool is_decl = !is_alloc && IsDeclTensorBind(stmt);
+  if (!is_alloc && !is_decl)
+    return false;
+  if (is_decl && HasTaskBufferAccess(stmt))
+    return false;
+  if (!non_hoisted_defs.empty()) {
+    for (const Var &free_var : tvm::UndefinedVars(stmt)) {
+      if (non_hoisted_defs.count(free_var.get()))
+        return false;
+    }
+  }
+  return true;
+}
+
+Stmt UnwrapSingleSeq(Stmt stmt) {
+  while (const auto *seq = stmt.as<SeqStmtObj>()) {
+    if (seq->size() != 1U)
+      break;
+    stmt = seq->seq[0];
+  }
+  return stmt;
+}
+
+SeqStmt FlattenSeq(const std::vector<Stmt> &statements) {
+  Array<Stmt> flat;
+  flat.reserve(statements.size());
+  for (const Stmt &stmt : statements) {
+    if (const auto *seq = stmt.as<SeqStmtObj>()) {
+      for (const Stmt &sub : seq->seq) {
+        flat.push_back(sub);
+      }
+    } else {
+      flat.push_back(stmt);
+    }
+  }
+  return SeqStmt(std::move(flat));
+}
+
+bool IsTaskMarkerRegion(const RegionStmtObj *op) {
+  return op != nullptr && op->op.same_as(tl::region_op::code_block()) &&
+         (op->attrs->dict.Get(tl::attr::kAscendTask).has_value() ||
+          op->attrs->dict.Get(tl::attr::kAscendPerCoreTask).has_value() ||
+          op->attrs->dict.Get(tl::attr::kAscendStage).has_value() ||
+          op->attrs->dict.Get(tl::attr::kScheduleUnit).has_value());
 }
 
 bool IsTaskBoundary(const Stmt &stmt) {
-  if (const auto *loop = stmt.as<ForNode>())
-    return loop->kind != ForKind::kSerial && loop->kind != ForKind::kUnrolled;
-  return stmt.as<EvaluateNode>() || stmt.as<BufferStoreNode>() ||
-         stmt.as<BindNode>() || stmt.as<WhileNode>() || stmt.as<SBlockNode>();
+  if (const auto *loop = stmt.as<ForObj>())
+    return loop->kind != ForKind::kDefault && loop->kind != ForKind::kUnrolled;
+  if (stmt.as<EvaluateObj>()) {
+    return !tl::IsAssumeAlwaysStmt(stmt) && !tl::IsAssumeInEvaluateForm(stmt);
+  }
+  if (const auto *reg = stmt.as<RegionStmtObj>()) {
+    return !IsScheduleGuardRegion(reg) && !IsTaskMarkerRegion(reg);
+  }
+  return stmt.as<TensorStoreObj>() || stmt.as<BindObj>() ||
+         stmt.as<WhileObj>();
 }
 
-class TaskNormalizer : public StmtMutator {
-public:
-  static Stmt Rewrite(const Stmt &body) {
-    TaskNormalizer normalizer;
-    return normalizer(body);
-  }
+Stmt MakeWrappedTask(const Stmt &stmt) {
+  TaskMetadata metadata;
+  ffi::Map<ffi::String, ffi::Any> attrs;
+  attrs.Set(tl::attr::kAscendTask,
+            MergeTaskMetadata(metadata, IntImm::Int32(0)));
+  return RegionStmt(tl::region_op::code_block(), {}, {},
+                    DictAttrs(std::move(attrs)), SeqStmt(stmt), {}, stmt->loc);
+}
 
-private:
-  Stmt VisitStmt(const Stmt &stmt) final {
-    if (const auto *attribute = stmt.as<AttrStmtNode>()) {
-      if (attribute->attr_key == tl::attr::kAscendStage) {
-        ICHECK_EQ(task_marker_depth_, 0)
-            << "T.Stage must wrap a complete scheduler task; it cannot appear "
-               "inside T.Task";
-        ICHECK_EQ(per_core_task_depth_, 0)
-            << "T.Stage must wrap a complete scheduler task; it cannot appear "
-               "inside T.PerCoreTask";
-      }
-      if (attribute->attr_key == tl::attr::kAscendTask) {
-        ++task_marker_depth_;
-        Stmt result = StmtMutator::VisitStmt(stmt);
-        --task_marker_depth_;
-        const auto *normalized = result.as<AttrStmtNode>();
-        ICHECK(normalized && normalized->attr_key == tl::attr::kAscendTask);
-        TaskMetadata metadata;
-        return AttrStmt(MergeTaskMetadata(metadata, normalized->node),
-                        normalized->attr_key, normalized->value,
-                        normalized->body, normalized->span);
-      }
-      if (attribute->attr_key == tl::attr::kAscendPerCoreTask) {
-        ICHECK_EQ(task_marker_depth_, 0)
-            << "T.PerCoreTask cannot be nested inside T.Task. Place T.Task "
-               "candidate regions inside T.PerCoreTask instead.";
-        ++per_core_task_depth_;
-        Stmt body = VisitStmt(attribute->body);
-        --per_core_task_depth_;
-        TaskMetadata metadata;
-        return AttrStmt(MergeTaskMetadata(metadata, attribute->node),
-                        attribute->attr_key, attribute->value, std::move(body),
-                        attribute->span);
+class TaskNormalizer : public StmtExprMutator {
+public:
+  using StmtExprMutator::Mutate;
+  using StmtExprMutator::Mutate_;
+
+  static SeqStmt Rewrite(const SeqStmt &root_body) {
+    auto normalizer = ffi::make_object<TaskNormalizer>();
+    std::unordered_set<const VarObj *> non_hoisted_defs;
+    ffi::Array<Stmt> out;
+    out.reserve(root_body->seq.size());
+    for (const Stmt &child : root_body->seq) {
+      if (CanHoistTensorBind(child, non_hoisted_defs)) {
+        out.push_back(child);
+      } else {
+        CollectDefinedVars(child, &non_hoisted_defs);
+        out.push_back(normalizer->Mutate(child, ffi::InplaceMode::kDisallow)
+                          .ValueOrUnchanged(child));
       }
     }
+    return SeqStmt(std::move(out), root_body->loc);
+  }
 
-    if (task_marker_depth_ > 0)
-      return StmtMutator::VisitStmt(stmt);
+  TaskNormalizer() = default;
 
-    if (!IsTaskBoundary(stmt))
-      return StmtMutator::VisitStmt(stmt);
-
-    if (per_core_task_depth_ > 0 && stmt.as<BindNode>()) {
+private:
+  ffi::UnchangedOr<Stmt> WrapOrPassBoundary(const Stmt &stmt) const {
+    if (task_marker_depth_ > 0 || !IsTaskBoundary(stmt)) {
+      return ffi::Unchanged();
+    }
+    if (per_core_task_depth_ > 0 && stmt.as<BindObj>()) {
       ICHECK(!HasTaskBufferAccess(stmt))
           << "An unmarked scalar Bind inside T.PerCoreTask may not access "
              "buffers: synchronization with statements outside the "
@@ -132,11 +209,101 @@ private:
              "buffer access into a supported same-pipe T.Task candidate. Bind="
           << stmt;
     }
+    return MakeWrappedTask(stmt);
+  }
 
-    TaskMetadata metadata;
-    return AttrStmt(MergeTaskMetadata(metadata, IntImm(DataType::Int(32), 0)),
-                    tl::attr::kAscendTask, IntImm(DataType::Int(32), 1), stmt,
-                    stmt->span);
+  ffi::UnchangedOr<Stmt> Mutate_(const RegionStmtObj *op,
+                                 ffi::InplaceMode mode) final {
+    if (op->op.same_as(tl::region_op::code_block())) {
+      if (op->attrs->dict.Get(tl::attr::kAscendStage).has_value()) {
+        ICHECK_EQ(task_marker_depth_, 0)
+            << "T.Stage must wrap a complete scheduler task; it cannot appear "
+               "inside T.Task";
+        ICHECK_EQ(per_core_task_depth_, 0)
+            << "T.Stage must wrap a complete scheduler task; it cannot appear "
+               "inside T.PerCoreTask";
+        return StmtExprMutator::Mutate_(op, mode);
+      }
+      if (op->attrs->dict.Get(tl::attr::kAscendTask).has_value()) {
+        ++task_marker_depth_;
+        auto res = StmtExprMutator::Mutate_(op, mode);
+        --task_marker_depth_;
+        RegionStmt normalized = std::move(res)
+                                    .ValueOrUnchanged(GetRef<Stmt>(op))
+                                    .as_or_throw<RegionStmt>();
+        TaskMetadata metadata;
+        ffi::Map<ffi::String, ffi::Any> attrs = normalized->attrs->dict;
+        attrs.Set(tl::attr::kAscendTask,
+                  MergeTaskMetadata(
+                      metadata,
+                      attrs.Get(tl::attr::kAscendTask).value()));
+        return Stmt(RegionStmt(normalized->op, normalized->args,
+                               normalized->body_params,
+                               DictAttrs(std::move(attrs)), normalized->body,
+                               normalized->result_vars, normalized->loc));
+      }
+      if (op->attrs->dict.Get(tl::attr::kAscendPerCoreTask).has_value()) {
+        ICHECK_EQ(task_marker_depth_, 0)
+            << "T.PerCoreTask cannot be nested inside T.Task. Place T.Task "
+               "candidate regions inside T.PerCoreTask instead.";
+        ++per_core_task_depth_;
+        auto res = StmtExprMutator::Mutate_(op, mode);
+        --per_core_task_depth_;
+        RegionStmt normalized = std::move(res)
+                                    .ValueOrUnchanged(GetRef<Stmt>(op))
+                                    .as_or_throw<RegionStmt>();
+        TaskMetadata metadata;
+        ffi::Map<ffi::String, ffi::Any> attrs = normalized->attrs->dict;
+        attrs.Set(tl::attr::kAscendPerCoreTask,
+                  MergeTaskMetadata(
+                      metadata,
+                      attrs.Get(tl::attr::kAscendPerCoreTask).value()));
+        return Stmt(RegionStmt(normalized->op, normalized->args,
+                               normalized->body_params,
+                               DictAttrs(std::move(attrs)), normalized->body,
+                               normalized->result_vars, normalized->loc));
+      }
+    }
+    if (IsScheduleGuardRegion(op)) {
+      return StmtExprMutator::Mutate_(op, mode);
+    }
+    if (task_marker_depth_ > 0) {
+      return ffi::Unchanged();
+    }
+    return WrapOrPassBoundary(GetRef<Stmt>(op));
+  }
+
+  ffi::UnchangedOr<Stmt> Mutate_(const ForObj *op,
+                                 ffi::InplaceMode mode) final {
+    if (task_marker_depth_ == 0 &&
+        op->kind != ForKind::kDefault && op->kind != ForKind::kUnrolled) {
+      return WrapOrPassBoundary(GetRef<Stmt>(op));
+    }
+    return StmtExprMutator::Mutate_(op, mode);
+  }
+
+  ffi::UnchangedOr<Stmt> Mutate_(const EvaluateObj *op,
+                                 ffi::InplaceMode mode) final {
+    (void)mode;
+    return WrapOrPassBoundary(GetRef<Stmt>(op));
+  }
+
+  ffi::UnchangedOr<Stmt> Mutate_(const TensorStoreObj *op,
+                                 ffi::InplaceMode mode) final {
+    (void)mode;
+    return WrapOrPassBoundary(GetRef<Stmt>(op));
+  }
+
+  ffi::UnchangedOr<Stmt> Mutate_(const BindObj *op,
+                                 ffi::InplaceMode mode) final {
+    (void)mode;
+    return WrapOrPassBoundary(GetRef<Stmt>(op));
+  }
+
+  ffi::UnchangedOr<Stmt> Mutate_(const WhileObj *op,
+                                 ffi::InplaceMode mode) final {
+    (void)mode;
+    return WrapOrPassBoundary(GetRef<Stmt>(op));
   }
 
   int task_marker_depth_{0};
@@ -145,56 +312,91 @@ private:
 
 ScheduleUnitMetadata MakeInitialScheduleMetadata() {
   ScheduleUnitMetadata metadata;
-  metadata.Set(kScheduleUnitStage, Integer(kUnscheduledStage));
+  metadata.Set(kScheduleUnitStage, IntImm::Int64(kUnscheduledStage));
   return metadata;
 }
 
 Stmt MakeInitialScheduleUnit(Stmt body) {
-  Span span = body->span;
-  return AttrStmt(MakeInitialScheduleMetadata(), attr::kScheduleUnit,
-                  Integer(1), std::move(body), span);
+  Location loc = body->loc;
+  ffi::Map<ffi::String, ffi::Any> attrs;
+  attrs.Set(attr::kScheduleUnit, MakeInitialScheduleMetadata());
+  return RegionStmt(tl::region_op::code_block(), {}, {},
+                    DictAttrs(std::move(attrs)), SeqStmt(std::move(body)), {},
+                    loc);
 }
 
 Stmt MakeNoOpTask() {
   TaskMetadata metadata;
-  Stmt body = Evaluate(0);
-  return AttrStmt(MergeTaskMetadata(metadata, IntImm(DataType::Int(32), 0)),
-                  tl::attr::kAscendTask, IntImm(DataType::Int(32), 1),
-                  std::move(body));
+  Stmt body = Evaluate(IntImm::Int32(0));
+  ffi::Map<ffi::String, ffi::Any> attrs;
+  attrs.Set(tl::attr::kAscendTask,
+            MergeTaskMetadata(metadata, IntImm::Int32(0)));
+  return RegionStmt(tl::region_op::code_block(), {}, {},
+                    DictAttrs(std::move(attrs)), SeqStmt(std::move(body)));
 }
 
-AttrStmt RequireScheduleUnit(const Stmt &stmt) {
-  const auto *unit = stmt.as<AttrStmtNode>();
+RegionStmt RequireScheduleUnit(const Stmt &stmt) {
+  const auto *unit = stmt.as<RegionStmtObj>();
   ICHECK(unit != nullptr && IsScheduleUnit(unit))
       << "MaterializeScheduleUnits expected a schedule unit, got " << stmt;
-  return GetRef<AttrStmt>(unit);
+  return GetRef<RegionStmt>(unit);
 }
 
-Stmt RebuildWithPrependedGuard(const AttrStmt &unit, Stmt guarded_body) {
-  return AttrStmt(unit->node, unit->attr_key, unit->value,
-                  std::move(guarded_body), unit->span);
+Stmt RebuildWithPrependedGuard(const RegionStmt &unit, Stmt guarded_body) {
+  return RegionStmt(unit->op, unit->args, unit->body_params, unit->attrs,
+                    SeqStmt(std::move(guarded_body)), unit->result_vars,
+                    unit->loc);
 }
 
 Stmt AssignStage(const Stmt &stmt, int stage) {
-  AttrStmt unit = RequireScheduleUnit(stmt);
+  RegionStmt unit = RequireScheduleUnit(stmt);
   ICHECK_EQ(GetScheduleUnitStage(unit.get()), kUnscheduledStage)
       << "Nested T.Stage scopes are not supported";
-  ScheduleUnitMetadata metadata = unit->node.cast<ScheduleUnitMetadata>();
-  metadata.Set(kScheduleUnitStage, Integer(stage));
-  return AttrStmt(metadata, unit->attr_key, unit->value, unit->body,
-                  unit->span);
+  ScheduleUnitMetadata metadata =
+      unit->attrs->dict.Get(attr::kScheduleUnit)
+          .value()
+          .cast<ScheduleUnitMetadata>();
+  metadata.Set(kScheduleUnitStage, IntImm::Int64(stage));
+  ffi::Map<ffi::String, ffi::Any> attrs = unit->attrs->dict;
+  attrs.Set(attr::kScheduleUnit, std::move(metadata));
+  return RegionStmt(unit->op, unit->args, unit->body_params,
+                    DictAttrs(std::move(attrs)), unit->body, unit->result_vars,
+                    unit->loc);
 }
 
 Stmt PrependConditionGuard(const Stmt &stmt, const PrimExpr &condition) {
-  AttrStmt unit = RequireScheduleUnit(stmt);
-  return RebuildWithPrependedGuard(unit, IfThenElse(condition, unit->body));
+  RegionStmt unit = RequireScheduleUnit(stmt);
+  return RebuildWithPrependedGuard(
+      unit, If(condition, unit->body, std::nullopt));
 }
 
-Stmt PrependAttributeGuard(const Stmt &stmt, const AttrStmtNode *attribute) {
-  AttrStmt unit = RequireScheduleUnit(stmt);
+Stmt PrependRegionGuard(const Stmt &stmt, const RegionStmtObj *guard) {
+  RegionStmt unit = RequireScheduleUnit(stmt);
   return RebuildWithPrependedGuard(
-      unit, AttrStmt(attribute->node, attribute->attr_key, attribute->value,
-                     unit->body, attribute->span));
+      unit, RegionStmt(guard->op, guard->args, guard->body_params, guard->attrs,
+                       unit->body, guard->result_vars, guard->loc));
+}
+
+Stmt PrependAssumeGuard(const Stmt &stmt, const Stmt &assume_stmt) {
+  RegionStmt unit = RequireScheduleUnit(stmt);
+  Stmt fresh_assume = assume_stmt;
+  if (const auto *eval = assume_stmt.as<EvaluateObj>()) {
+    if (const auto *call = eval->value.as<CallObj>()) {
+      if (call->op.same_as(tirx::assume_always_op()) && !call->args.empty()) {
+        fresh_assume = tl::MakeAssumeAlwaysStmt(
+            call->args[0].as_or_throw<PrimExpr>(),
+            tl::AssumeRequiresRuntimeCheck(call), tl::GetAssumeMessage(call),
+            assume_stmt->loc);
+      } else {
+        fresh_assume = Evaluate(eval->value, eval->loc);
+      }
+    } else {
+      fresh_assume = Evaluate(eval->value, eval->loc);
+    }
+  }
+  SeqStmt seq = FlattenSeq({std::move(fresh_assume), unit->body});
+  return RegionStmt(unit->op, unit->args, unit->body_params, unit->attrs,
+                    std::move(seq), unit->result_vars, unit->loc);
 }
 
 class PerCoreTaskControlValidator : public StmtExprVisitor {
@@ -203,15 +405,15 @@ public:
       : expected_pipe_("PIPE_" + GetResourcePipeName(pipe_mask)) {}
 
 private:
-  void VisitExpr_(const CallNode *op) final {
+  ffi::Optional<ffi::VisitInterrupt> Visit_(const CallObj *op) final {
     if (op->op.same_as(tl::ascend_cross_core_set_flag()) ||
         op->op.same_as(tl::ascend_cross_core_wait_flag())) {
       ICHECK_EQ(op->args.size(), 3);
-      const auto *mode = op->args[0].as<IntImmNode>();
+      const auto *mode = op->args[0].as<IntImmObj>();
       ICHECK(mode) << "Cross-core synchronization mode must be a constant "
                       "integer, got "
                    << op->args[0];
-      const auto *pipe = op->args[1].as<StringImmNode>();
+      const auto *pipe = op->args[1].as<StringImmObj>();
       ICHECK(pipe) << "Inter-core synchronization pipe must be a constant "
                       "string, got "
                    << op->args[1];
@@ -220,7 +422,7 @@ private:
              "inferred pipe "
           << expected_pipe_ << ", got " << pipe->value;
     }
-    StmtExprVisitor::VisitExpr_(op);
+    return StmtExprVisitor::Visit_(op);
   }
 
   std::string expected_pipe_;
@@ -232,33 +434,36 @@ public:
       : allow_cross_core_sync_(allow_cross_core_sync) {}
 
 private:
-  void VisitStmt_(const AttrStmtNode *op) final {
-    ICHECK_NE(op->attr_key, tl::attr::kAscendTask)
-        << "Nested T.Task regions are not supported";
-    ICHECK_NE(op->attr_key, tl::attr::kAscendStage)
-        << "T.Stage must wrap a complete scheduler task. Place T.Stage outside "
-           "T.Task, T.SimtVF, T.SimdVF, SBlock, and parallel-loop task "
-           "boundaries.";
-    StmtExprVisitor::VisitStmt_(op);
+  ffi::Optional<ffi::VisitInterrupt> Visit_(const RegionStmtObj *op) final {
+    if (op->op.same_as(tl::region_op::code_block())) {
+      ICHECK(!op->attrs->dict.Get(tl::attr::kAscendTask).has_value())
+          << "Nested T.Task regions are not supported";
+      ICHECK(!op->attrs->dict.Get(tl::attr::kAscendStage).has_value())
+          << "T.Stage must wrap a complete scheduler task. Place T.Stage outside "
+             "T.Task, T.SimtVF, T.SimdVF, SBlock, and parallel-loop task "
+             "boundaries.";
+    }
+    return StmtExprVisitor::Visit_(op);
   }
 
-  void VisitExpr_(const CallNode *op) final {
+  ffi::Optional<ffi::VisitInterrupt> Visit_(const CallObj *op) final {
     ICHECK(allow_cross_core_sync_ ||
            (!op->op.same_as(tl::ascend_cross_core_set_flag()) &&
             !op->op.same_as(tl::ascend_cross_core_wait_flag())))
         << "Inter-core synchronization inside T.Task must be the task's only "
            "statement";
-    StmtExprVisitor::VisitExpr_(op);
+    return StmtExprVisitor::Visit_(op);
   }
 
   bool allow_cross_core_sync_;
 };
 
 bool IsStandaloneCrossCoreSync(const Stmt &stmt) {
-  const auto *evaluate = stmt.as<EvaluateNode>();
+  Stmt unwrapped = UnwrapSingleSeq(stmt);
+  const auto *evaluate = unwrapped.as<EvaluateObj>();
   if (!evaluate)
     return false;
-  const auto *call = evaluate->value.as<CallNode>();
+  const auto *call = evaluate->value.as<CallObj>();
   return call && (call->op.same_as(tl::ascend_cross_core_set_flag()) ||
                   call->op.same_as(tl::ascend_cross_core_wait_flag()));
 }
@@ -268,15 +473,16 @@ struct ValidatedTask {
   bool has_buffer_access{false};
 };
 
-ValidatedTask ValidateTask(const AttrStmt &task) {
-  ICHECK_EQ(task->attr_key, tl::attr::kAscendTask);
+ValidatedTask ValidateTask(const RegionStmt &task) {
+  ICHECK(task->op.same_as(tl::region_op::code_block()) &&
+         task->attrs->dict.Get(tl::attr::kAscendTask).has_value());
 
   // Internal conditions stay within the candidate's synchronization boundary.
   // All branches still contribute to the task's resource constraints below.
   Stmt task_body = task->body;
-  TaskMarkerControlValidator control_validator(
+  auto control_validator = ffi::make_object<TaskMarkerControlValidator>(
       IsStandaloneCrossCoreSync(task_body));
-  control_validator(task_body);
+  control_validator->Visit(task_body);
 
   TaskResourceUsage resource_usage = AnalyzeTaskResourceUsage(task);
   uint16_t issue_pipe_mask = resource_usage.pipe_mask;
@@ -296,104 +502,111 @@ ValidatedTask ValidateTask(const AttrStmt &task) {
   return {resource_usage.pipe_mask, HasTaskBufferAccess(task)};
 }
 
-bool IsPerCoreTaskScalarControl(const AttrStmtNode *task) {
-  ICHECK_EQ(task->attr_key, tl::attr::kAscendTask);
-  Stmt body = task->body;
-  if (body.as<BindNode>())
+bool IsPerCoreTaskScalarControl(const RegionStmtObj *task) {
+  ICHECK(task->op.same_as(tl::region_op::code_block()) &&
+         task->attrs->dict.Get(tl::attr::kAscendTask).has_value());
+  Stmt body = UnwrapSingleSeq(task->body);
+  if (body.as<BindObj>())
     return true;
-  const auto *evaluate = body.as<EvaluateNode>();
+  const auto *evaluate = body.as<EvaluateObj>();
   if (!evaluate)
     return false;
-  if (is_zero(evaluate->value))
-    return true;
-  const auto *call = evaluate->value.as<CallNode>();
+  if (const auto *imm = evaluate->value.as<IntImmObj>()) {
+    if (tl::IntImmVal(imm) == 0)
+      return true;
+  }
+  const auto *call = evaluate->value.as<CallObj>();
   return call && (call->op.same_as(tl::ascend_cross_core_set_flag()) ||
                   call->op.same_as(tl::ascend_cross_core_wait_flag()));
 }
 
-class PerCoreTaskBodyValidator : public StmtVisitor {
+class PerCoreTaskBodyValidator : public StmtExprVisitor {
 public:
   static void Validate(const Stmt &body, uint16_t expected_pipe_mask) {
-    PerCoreTaskBodyValidator validator(expected_pipe_mask);
-    validator(body);
-    ICHECK(validator.has_dependency_task_)
+    auto validator =
+        ffi::make_object<PerCoreTaskBodyValidator>(expected_pipe_mask);
+    validator->Visit(body);
+    ICHECK(validator->has_dependency_task_)
         << "T.PerCoreTask must contain at least one dependency-bearing task "
            "after task normalization";
   }
 
-private:
   explicit PerCoreTaskBodyValidator(uint16_t expected_pipe_mask)
       : expected_pipe_mask_(expected_pipe_mask) {}
 
-  void VisitStmt_(const AttrStmtNode *op) final {
-    if (op->attr_key == tl::attr::kAscendTask) {
-      ValidatedTask task = ValidateTask(GetRef<AttrStmt>(op));
-      if (!task.has_buffer_access) {
-        ICHECK(IsPerCoreTaskScalarControl(op))
-            << "T.PerCoreTask only permits scalar Bind/condition/loop control "
-               "and inter-core synchronization in addition to operations on "
-               "its inferred pipe; got "
+private:
+  ffi::Optional<ffi::VisitInterrupt> Visit_(const RegionStmtObj *op) final {
+    if (op->op.same_as(tl::region_op::code_block())) {
+      if (op->attrs->dict.Get(tl::attr::kAscendTask).has_value()) {
+        ValidatedTask task = ValidateTask(GetRef<RegionStmt>(op));
+        if (!task.has_buffer_access) {
+          ICHECK(IsPerCoreTaskScalarControl(op))
+              << "T.PerCoreTask only permits scalar Bind/condition/loop control "
+                 "and inter-core synchronization in addition to operations on "
+                 "its inferred pipe; got "
+              << GetRef<Stmt>(op);
+          return std::nullopt;
+        }
+        ICHECK_NE(task.pipe_mask, 0)
+            << "Cannot infer an Ascend pipe for T.PerCoreTask candidate "
             << GetRef<Stmt>(op);
-        return;
+        ICHECK_EQ(task.pipe_mask & (task.pipe_mask - 1), 0)
+            << "Each dependency-bearing statement in T.PerCoreTask must use "
+               "exactly one hardware pipe, but statement mask="
+            << task.pipe_mask << ", statement=" << GetRef<Stmt>(op);
+        ICHECK_EQ(task.pipe_mask, expected_pipe_mask_)
+            << "T.PerCoreTask candidate pipe does not match its inferred pipe. "
+               "Inferred mask="
+            << expected_pipe_mask_ << ", statement mask=" << task.pipe_mask
+            << ", statement=" << GetRef<Stmt>(op);
+        has_dependency_task_ = true;
+        return std::nullopt;
       }
-      ICHECK_NE(task.pipe_mask, 0)
-          << "Cannot infer an Ascend pipe for T.PerCoreTask candidate "
-          << GetRef<Stmt>(op);
-      ICHECK_EQ(task.pipe_mask & (task.pipe_mask - 1), 0)
-          << "Each dependency-bearing statement in T.PerCoreTask must use "
-             "exactly one hardware pipe, but statement mask="
-          << task.pipe_mask << ", statement=" << GetRef<Stmt>(op);
-      ICHECK_EQ(task.pipe_mask, expected_pipe_mask_)
-          << "T.PerCoreTask candidate pipe does not match its inferred pipe. "
-             "Inferred mask="
-          << expected_pipe_mask_ << ", statement mask=" << task.pipe_mask
-          << ", statement=" << GetRef<Stmt>(op);
-      has_dependency_task_ = true;
-      return;
+      ICHECK(!op->attrs->dict.Get(tl::attr::kAscendPerCoreTask).has_value())
+          << "Nested T.PerCoreTask regions are not supported";
+      ICHECK(!op->attrs->dict.Get(attr::kScheduleUnit).has_value())
+          << "T.PerCoreTask contains an already-materialized schedule unit";
+      FatalUnmarkedTask("MaterializeScheduleUnits", "block");
     }
-    ICHECK_NE(op->attr_key, tl::attr::kAscendPerCoreTask)
-        << "Nested T.PerCoreTask regions are not supported";
-    ICHECK_NE(op->attr_key, attr::kScheduleUnit)
-        << "T.PerCoreTask contains an already-materialized schedule unit";
-    ICHECK(IsScheduleGuardAttribute(op->attr_key))
-        << "MaterializeScheduleUnits only supports known scheduling AttrStmt "
-           "wrappers inside T.PerCoreTask. Unsupported attr_key: "
-        << op->attr_key;
-    StmtVisitor::VisitStmt_(op);
+    if (IsScheduleGuardRegion(op)) {
+      return StmtExprVisitor::Visit_(op);
+    }
+    FatalUnmarkedTask("MaterializeScheduleUnits", "region");
   }
 
-  void VisitStmt_(const ForNode *op) final {
-    if (op->kind != ForKind::kSerial && op->kind != ForKind::kUnrolled)
+  ffi::Optional<ffi::VisitInterrupt> Visit_(const ForObj *op) final {
+    if (op->kind != ForKind::kDefault && op->kind != ForKind::kUnrolled)
       FatalUnmarkedTask("MaterializeScheduleUnits", "parallel loop");
-    StmtVisitor::VisitStmt_(op);
+    return StmtExprVisitor::Visit_(op);
   }
 
-  void VisitStmt_(const EvaluateNode *) final {
+  ffi::Optional<ffi::VisitInterrupt> Visit_(const EvaluateObj *op) final {
+    Stmt stmt = GetRef<Stmt>(op);
+    if (tl::IsAssumeAlwaysStmt(stmt) || tl::IsAssumeInEvaluateForm(stmt)) {
+      return std::nullopt;
+    }
     FatalUnmarkedTask("MaterializeScheduleUnits", "Evaluate");
   }
 
-  void VisitStmt_(const BufferStoreNode *) final {
-    FatalUnmarkedTask("MaterializeScheduleUnits", "BufferStore");
+  ffi::Optional<ffi::VisitInterrupt> Visit_(const TensorStoreObj *) final {
+    FatalUnmarkedTask("MaterializeScheduleUnits", "TensorStore");
   }
 
-  void VisitStmt_(const BindNode *) final {
+  ffi::Optional<ffi::VisitInterrupt> Visit_(const BindObj *) final {
     FatalUnmarkedTask("MaterializeScheduleUnits", "Bind");
   }
 
-  void VisitStmt_(const WhileNode *) final {
+  ffi::Optional<ffi::VisitInterrupt> Visit_(const WhileObj *) final {
     FatalUnmarkedTask("MaterializeScheduleUnits", "While");
-  }
-
-  void VisitStmt_(const SBlockNode *) final {
-    FatalUnmarkedTask("MaterializeScheduleUnits", "block");
   }
 
   uint16_t expected_pipe_mask_{0};
   bool has_dependency_task_{false};
 };
 
-void ValidatePerCoreTask(const AttrStmtNode *op) {
-  ICHECK_EQ(op->attr_key, tl::attr::kAscendPerCoreTask);
+void ValidatePerCoreTask(const RegionStmtObj *op) {
+  ICHECK(op->op.same_as(tl::region_op::code_block()) &&
+         op->attrs->dict.Get(tl::attr::kAscendPerCoreTask).has_value());
   TaskResourceUsage resource_usage = AnalyzeTaskResourceUsage(op->body);
   uint16_t pipe_mask = resource_usage.pipe_mask;
   ICHECK_NE(pipe_mask, 0) << "Cannot infer an Ascend pipe for T.PerCoreTask";
@@ -402,8 +615,8 @@ void ValidatePerCoreTask(const AttrStmtNode *op) {
          "mask is "
       << pipe_mask;
   PerCoreTaskBodyValidator::Validate(op->body, pipe_mask);
-  PerCoreTaskControlValidator control_validator(pipe_mask);
-  control_validator(op->body);
+  auto control_validator = ffi::make_object<PerCoreTaskControlValidator>(pipe_mask);
+  control_validator->Visit(op->body);
 }
 
 // Lower normalized Task TIR into the canonical scheduled-TIR grammar without
@@ -413,10 +626,42 @@ void ValidatePerCoreTask(const AttrStmtNode *op) {
 // from a uniform per-list invariant.
 class ScheduleUnitMaterializer {
 public:
-  static Stmt Rewrite(const Stmt &body) {
+  static SeqStmt Rewrite(const SeqStmt &root_body) {
     ScheduleUnitMaterializer materializer;
-    std::vector<Stmt> units = materializer.MaterializeChildList(body);
-    return MakeSequence(units);
+    std::unordered_set<const VarObj *> non_hoisted_defs;
+    std::vector<Stmt> result;
+    std::vector<Stmt> units;
+    std::vector<Stmt> pending_assumes;
+    for (const Stmt &child : root_body->seq) {
+      if (CanHoistTensorBind(child, non_hoisted_defs)) {
+        result.push_back(child);
+        continue;
+      }
+      if (tl::IsAssumeAlwaysStmt(child)) {
+        pending_assumes.push_back(child);
+        continue;
+      }
+      if (auto eval_assume = tl::GetAssumeExprInEvaluateForm(child)) {
+        pending_assumes.push_back(tl::MakeAssumeAlwaysStmt(
+            eval_assume.value(), false, std::nullopt, child->loc));
+        continue;
+      }
+      CollectDefinedVars(child, &non_hoisted_defs);
+      std::vector<Stmt> child_units = materializer.MaterializeList(child);
+      for (Stmt &unit : child_units) {
+        for (auto it = pending_assumes.rbegin(); it != pending_assumes.rend();
+             ++it) {
+          unit = PrependAssumeGuard(unit, *it);
+        }
+        units.push_back(std::move(unit));
+      }
+    }
+    materializer.EnsureNonEmpty(&units);
+    materializer.NormalizeRequestedStages(&units);
+    for (Stmt &unit : units) {
+      result.push_back(std::move(unit));
+    }
+    return FlattenSeq(result);
   }
 
 private:
@@ -432,93 +677,111 @@ private:
   std::vector<Stmt> MaterializeList(const Stmt &stmt) {
     if (!stmt.defined())
       return {};
-    if (const auto *sequence = stmt.as<SeqStmtNode>()) {
+    if (tl::IsAssumeAlwaysStmt(stmt) || tl::IsAssumeInEvaluateForm(stmt)) {
+      return {};
+    }
+    if (const auto *sequence = stmt.as<SeqStmtObj>()) {
       std::vector<Stmt> result;
+      std::vector<Stmt> pending_assumes;
       for (const Stmt &child : sequence->seq) {
+        if (tl::IsAssumeAlwaysStmt(child)) {
+          pending_assumes.push_back(child);
+          continue;
+        }
+        if (auto eval_assume = tl::GetAssumeExprInEvaluateForm(child)) {
+          pending_assumes.push_back(tl::MakeAssumeAlwaysStmt(
+              eval_assume.value(), false, std::nullopt, child->loc));
+          continue;
+        }
         std::vector<Stmt> child_units = MaterializeList(child);
-        result.insert(result.end(), child_units.begin(), child_units.end());
+        for (Stmt &unit : child_units) {
+          for (auto it = pending_assumes.rbegin();
+               it != pending_assumes.rend(); ++it) {
+            unit = PrependAssumeGuard(unit, *it);
+          }
+          result.push_back(std::move(unit));
+        }
       }
       return result;
     }
-    if (const auto *loop = stmt.as<ForNode>())
+    if (const auto *loop = stmt.as<ForObj>())
       return MaterializeLoop(loop);
-    if (const auto *condition = stmt.as<IfThenElseNode>())
+    if (const auto *condition = stmt.as<IfObj>())
       return MaterializeCondition(condition);
-    if (const auto *attribute = stmt.as<AttrStmtNode>())
-      return MaterializeAttribute(attribute);
-    if (stmt.as<EvaluateNode>())
+    if (const auto *region = stmt.as<RegionStmtObj>())
+      return MaterializeRegion(region);
+    if (stmt.as<EvaluateObj>())
       FatalUnmarkedTask("MaterializeScheduleUnits", "Evaluate");
-    if (stmt.as<BufferStoreNode>())
-      FatalUnmarkedTask("MaterializeScheduleUnits", "BufferStore");
-    if (stmt.as<BindNode>())
+    if (stmt.as<TensorStoreObj>())
+      FatalUnmarkedTask("MaterializeScheduleUnits", "TensorStore");
+    if (stmt.as<BindObj>())
       FatalUnmarkedTask("MaterializeScheduleUnits", "Bind");
-    if (stmt.as<WhileNode>())
+    if (stmt.as<WhileObj>())
       FatalUnmarkedTask("MaterializeScheduleUnits", "While");
-    if (stmt.as<SBlockNode>())
-      FatalUnmarkedTask("MaterializeScheduleUnits", "block");
     LOG(FATAL) << "MaterializeScheduleUnits found an unsupported statement: "
                << stmt;
+    return {};
   }
 
-  std::vector<Stmt> MaterializeLoop(const ForNode *op) {
-    if (op->kind != ForKind::kSerial && op->kind != ForKind::kUnrolled)
+  std::vector<Stmt> MaterializeLoop(const ForObj *op) {
+    if (op->kind != ForKind::kDefault && op->kind != ForKind::kUnrolled)
       FatalUnmarkedTask("MaterializeScheduleUnits", "parallel loop");
     std::vector<Stmt> body = MaterializeChildList(op->body);
     For loop = GetRef<For>(op);
-    loop.CopyOnWrite()->body = MakeSequence(body);
+    loop.CopyOnWrite()->body = FlattenSeq(body);
     return {MakeInitialScheduleUnit(std::move(loop))};
   }
 
-  std::vector<Stmt> MaterializeCondition(const IfThenElseNode *op) {
+  std::vector<Stmt> MaterializeCondition(const IfObj *op) {
     std::vector<Stmt> result = MaterializeList(op->then_case);
     for (Stmt &unit : result)
       unit = PrependConditionGuard(unit, op->condition);
-    if (!op->else_case.defined())
+    if (!op->else_case.has_value())
       return result;
 
     std::vector<Stmt> else_units = MaterializeList(op->else_case.value());
-    PrimExpr else_condition = Not(op->condition);
+    PrimExpr else_condition = prim::Not(op->condition);
     for (Stmt &unit : else_units)
       unit = PrependConditionGuard(unit, else_condition);
     result.insert(result.end(), else_units.begin(), else_units.end());
     return result;
   }
 
-  std::vector<Stmt> MaterializeAttribute(const AttrStmtNode *op) {
-    ICHECK_NE(op->attr_key, attr::kScheduleUnit)
-        << "MaterializeScheduleUnits cannot run on an already-materialized "
-           "schedule";
-    if (op->attr_key == tl::attr::kAscendTask) {
-      ValidateTask(GetRef<AttrStmt>(op));
-      return {MakeInitialScheduleUnit(GetRef<Stmt>(op))};
+  std::vector<Stmt> MaterializeRegion(const RegionStmtObj *op) {
+    if (op->op.same_as(tl::region_op::code_block())) {
+      ICHECK(!op->attrs->dict.Get(attr::kScheduleUnit).has_value())
+          << "MaterializeScheduleUnits cannot run on an already-materialized "
+             "schedule";
+      if (op->attrs->dict.Get(tl::attr::kAscendTask).has_value()) {
+        ValidateTask(GetRef<RegionStmt>(op));
+        return {MakeInitialScheduleUnit(GetRef<Stmt>(op))};
+      }
+      if (op->attrs->dict.Get(tl::attr::kAscendPerCoreTask).has_value()) {
+        ValidatePerCoreTask(op);
+        return {MakeInitialScheduleUnit(GetRef<Stmt>(op))};
+      }
+      if (op->attrs->dict.Get(tl::attr::kAscendStage).has_value()) {
+        auto stage =
+            tl::TryGetIntAnnotation(op->attrs->dict, tl::attr::kAscendStage);
+        ICHECK(stage.has_value() && *stage >= 0 &&
+               *stage <= std::numeric_limits<int>::max())
+            << "T.Stage requires a non-negative constant integer";
+        std::vector<Stmt> body = MaterializeList(op->body);
+        EnsureNonEmpty(&body);
+        for (Stmt &unit : body)
+          unit = AssignStage(unit, static_cast<int>(*stage));
+        return body;
+      }
+      FatalUnmarkedTask("MaterializeScheduleUnits", "block");
     }
-    if (op->attr_key == tl::attr::kAscendPerCoreTask) {
-      ValidatePerCoreTask(op);
-      return {MakeInitialScheduleUnit(GetRef<Stmt>(op))};
-    }
-    if (op->attr_key == tl::attr::kAscendStage) {
-      PrimExpr stage_expr = op->node.cast<PrimExpr>();
-      const auto *stage = stage_expr.as<IntImmNode>();
-      ICHECK(stage != nullptr && stage->value >= 0 &&
-             stage->value <= std::numeric_limits<int>::max())
-          << "T.Stage requires a non-negative constant integer, got "
-          << stage_expr;
+    if (IsScheduleGuardRegion(op)) {
       std::vector<Stmt> body = MaterializeList(op->body);
       EnsureNonEmpty(&body);
       for (Stmt &unit : body)
-        unit = AssignStage(unit, static_cast<int>(stage->value));
+        unit = PrependRegionGuard(unit, op);
       return body;
     }
-    ICHECK(IsScheduleGuardAttribute(op->attr_key))
-        << "MaterializeScheduleUnits only supports known scheduling AttrStmt "
-           "wrappers inside the schedulable tilelang_root body. Unsupported "
-           "attr_key: "
-        << op->attr_key;
-    std::vector<Stmt> body = MaterializeList(op->body);
-    EnsureNonEmpty(&body);
-    for (Stmt &unit : body)
-      unit = PrependAttributeGuard(unit, op);
-    return body;
+    FatalUnmarkedTask("MaterializeScheduleUnits", "region");
   }
 
   void EnsureNonEmpty(std::vector<Stmt> *units) {
@@ -549,19 +812,20 @@ private:
 
 /*! \brief Normalize task boundaries and materialize unscheduled units. */
 tvm::transform::Pass MaterializeScheduleUnits() {
-  auto pass_func = [](PrimFunc func, const IRModule &, const PassContext &) {
+  auto pass_func = [](tirx::Function func, const IRModule &,
+                      const PassContext &) {
     return RewriteTilelangKernels(
         std::move(func), "MaterializeScheduleUnits",
         [](const TilelangKernelContext &context) {
-          SBlock root = context.root;
-          Stmt normalized = TaskNormalizer::Rewrite(root->body);
+          RegionStmt root = context.root;
+          SeqStmt normalized = TaskNormalizer::Rewrite(root->body);
           root.CopyOnWrite()->body =
               ScheduleUnitMaterializer::Rewrite(normalized);
           return root;
         },
         /*require_kernel=*/false);
   };
-  return CreatePrimFuncPass(pass_func, 0, "tl.MaterializeScheduleUnits", {});
+  return CreateFunctionPass(pass_func, 0, "tl.MaterializeScheduleUnits");
 }
 
 TVM_FFI_STATIC_INIT_BLOCK() {

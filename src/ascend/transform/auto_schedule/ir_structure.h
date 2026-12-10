@@ -1,15 +1,27 @@
 #pragma once
-#include <tvm/arith/analyzer.h>
+#include <tvm/ffi/extra/structural_visit.h>
+#include <tvm/ir/attrs.h>
+#include <tvm/ir/expr.h>
+#include <tvm/ir/prim/expr.h>
+#include <tvm/ir/prim/op.h>
+#include <tvm/ir/stmt.h>
 #include <tvm/runtime/logging.h>
-#include <tvm/tirx/analysis.h>
-#include <tvm/tirx/buffer.h>
+#include <tvm/sym/analyzer.h>
 #include <tvm/tirx/expr.h>
+#include <tvm/tirx/op/memory.h>
+#include <tvm/tirx/op/region.h>
 #include <tvm/tirx/stmt.h>
+#include <tvm/tirx/stmt_functor.h>
 
 #include "ascend/op/utils.h"
 #include "op/gemm.h"
+#include "op/utils.h"
+#include "support/analyzer_context.h"
+#include "support/tirx_compat.h"
+#include "transform/common/assume.h"
+#include "transform/common/attr.h"
 #include "transform/common/constr_visitor.h"
-#include <tvm/tirx/stmt_functor.h>
+#include "transform/common/stmt_attr_utils.h"
 
 #include <algorithm>
 #include <cstdint>
@@ -25,7 +37,6 @@
 #include "../ascend_pipe.h"
 #include "../buffer_version.h"
 #include "../core_mask.h"
-#include "op/utils.h"
 
 namespace tvm {
 namespace tl {
@@ -91,18 +102,80 @@ inline uint16_t PipeSpecialRegisterMask(uint16_t pipe_mask) {
   return mask;
 }
 
+// Resolve backing physical storage Var across T.view (decl_tensor_op) aliases.
+using TensorStorageRootMap =
+    std::unordered_map<Var, Var, ffi::ObjectPtrHash, ffi::ObjectPtrEqual>;
+
+inline Var ResolveTensorStorageRoot(const Var &tv,
+                                    const TensorStorageRootMap &roots) {
+  auto it = roots.find(tv);
+  return it != roots.end() ? it->second : tv;
+}
+
+inline ffi::Optional<Var> ResolveDeclTensorPointerRoot(
+    const Expr &ptr, const TensorStorageRootMap &roots) {
+  Expr cur = ptr;
+  while (true) {
+    if (auto tv = cur.as<tirx::TensorVar>()) {
+      return ResolveTensorStorageRoot(tv.value(), roots);
+    }
+    if (auto v = cur.as<Var>()) {
+      return ResolveTensorStorageRoot(v.value(), roots);
+    }
+    if (const auto *load = cur.as<TensorLoadObj>()) {
+      cur = load->source;
+      continue;
+    }
+    if (const auto *call = cur.as<CallObj>()) {
+      if (!call->args.empty() &&
+          (call->op.same_as(tirx::tensor_data_ptr_op()) ||
+           call->op.same_as(tirx::reinterpret_op()) ||
+           call->op.same_as(tirx::ptr_byte_offset_op()) ||
+           call->op.same_as(tirx::handle_add_byte_offset_op()) ||
+           call->op.same_as(tl::tvm_access_ptr()) ||
+           call->op.same_as(tl::access_ptr()))) {
+        cur = call->args[0];
+        continue;
+      }
+    }
+    return std::nullopt;
+  }
+}
+
+inline TensorStorageRootMap CollectTensorStorageRoots(const Stmt &stmt) {
+  TensorStorageRootMap roots;
+  ffi::StructuralWalk<ffi::WalkOrder::kPreOrder>(
+      stmt,
+      [&](const BindObj *bind) -> ffi::Expected<ffi::WalkResult> {
+        const auto *call = bind->value.as<CallObj>();
+        auto tv = bind->var.as<tirx::TensorVar>();
+        if (call != nullptr && tv.has_value()) {
+          if (call->op.same_as(tirx::alloc_tensor_op())) {
+            roots.insert_or_assign(tv.value(), tv.value());
+          } else if (call->op.same_as(tirx::decl_tensor_op()) &&
+                     !call->args.empty()) {
+            if (auto root =
+                    ResolveDeclTensorPointerRoot(call->args[0], roots)) {
+              roots.insert_or_assign(tv.value(), root.value());
+            }
+          }
+        }
+        return ffi::WalkResult::Advance();
+      });
+  return roots;
+}
+
 // Helper function to compare if two regions are equal
-inline bool RegionsEqual(const Region &a, const Region &b) {
+inline bool RegionsEqual(const ffi::Array<Range> &a,
+                         const ffi::Array<Range> &b) {
   if (a.size() != b.size())
     return false;
 
-  arith::Analyzer analyzer;
+  AnalyzerContext analyzer;
   for (size_t i = 0; i < a.size(); ++i) {
-    // Check if min values are equal
-    if (!analyzer.CanProveEqual(a[i]->min, b[i]->min)) {
+    if (!analyzer.CanProveEqual(a[i]->begin, b[i]->begin)) {
       return false;
     }
-    // Check if extent values are equal
     if (!analyzer.CanProveEqual(a[i]->extent, b[i]->extent)) {
       return false;
     }
@@ -113,15 +186,16 @@ inline bool RegionsEqual(const Region &a, const Region &b) {
 // Return true only when every point in `inner` is provably contained in
 // `outer`. This is stricter than overlap and is suitable for checking whether
 // one task's declared write footprint fully defines another task's read.
-inline bool RegionCovers(const Region &outer, const Region &inner) {
+inline bool RegionCovers(const ffi::Array<Range> &outer,
+                         const ffi::Array<Range> &inner) {
   if (outer.size() != inner.size())
     return false;
 
-  arith::Analyzer analyzer;
+  AnalyzerContext analyzer;
   for (size_t i = 0; i < outer.size(); ++i) {
-    PrimExpr outer_end = outer[i]->min + outer[i]->extent;
-    PrimExpr inner_end = inner[i]->min + inner[i]->extent;
-    if (!analyzer.CanProve(outer[i]->min <= inner[i]->min) ||
+    PrimExpr outer_end = outer[i]->begin + outer[i]->extent;
+    PrimExpr inner_end = inner[i]->begin + inner[i]->extent;
+    if (!analyzer.CanProve(outer[i]->begin <= inner[i]->begin) ||
         !analyzer.CanProve(inner_end <= outer_end)) {
       return false;
     }
@@ -132,34 +206,35 @@ inline bool RegionCovers(const Region &outer, const Region &inner) {
 constexpr int64_t kDynamicSerialTripCountFallback = 100;
 
 inline int64_t GetSerialTripCount(const For &loop,
-                                  arith::Analyzer *analyzer = nullptr) {
-  arith::Analyzer local_analyzer;
+                                  AnalyzerContext *analyzer = nullptr) {
+  AnalyzerContext local_analyzer;
   if (analyzer == nullptr)
     analyzer = &local_analyzer;
 
   auto upper_bound_or = [&](const PrimExpr &expr, int64_t fallback) {
-    if (const int64_t *value = as_const_int(expr))
+    if (auto value = tl::AsConstInt(expr))
       return *value;
 
-    arith::ConstIntBound bound = analyzer->const_int_bound(expr);
-    arith::Analyzer unconstrained_analyzer;
-    Var unconstrained("unconstrained_trip_count", expr.dtype());
+    sym::ConstIntBound bound = analyzer->ConstIntBound(expr);
+    AnalyzerContext unconstrained_analyzer;
+    PrimVar unconstrained("unconstrained_trip_count",
+                          expr.ty().as_or_throw<PrimType>());
     int64_t unconstrained_max =
-        unconstrained_analyzer.const_int_bound(unconstrained)->max_value;
+        unconstrained_analyzer.ConstIntBound(unconstrained)->max_value;
     bool has_useful_bound = bound->max_value >= 0 &&
-                            bound->max_value != arith::ConstIntBound::kPosInf &&
+                            bound->max_value != sym::ConstIntBound::kPosInf &&
                             bound->max_value < unconstrained_max;
     return has_useful_bound ? bound->max_value : fallback;
   };
 
-  PrimExpr step = loop->step.has_value() ? loop->step.value()
-                                         : IntImm(DataType::Int(32), 1);
+  PrimExpr step = loop->step;
+  PrimExpr extent_expr = Range::GetExtentFromBeginEnd(loop->begin, loop->end);
   int64_t extent =
-      upper_bound_or(loop->extent, kDynamicSerialTripCountFallback);
+      upper_bound_or(extent_expr, kDynamicSerialTripCountFallback);
   // A trip-count upper bound needs a lower bound for a symbolic positive
   // step.  Use one when the step is not constant; using its upper bound would
   // underestimate the number of serial iterations.
-  const int64_t *constant_step = as_const_int(step);
+  auto constant_step = tl::AsConstInt(step);
   int64_t step_value = constant_step ? *constant_step : 1;
   if (extent <= 0)
     return 0;
@@ -167,6 +242,269 @@ inline int64_t GetSerialTripCount(const For &loop,
     return extent;
   return extent / step_value + (extent % step_value != 0);
 }
+
+namespace ir_structure_detail {
+
+class VarExprSubstitutor : public StmtExprMutator {
+public:
+  using StmtExprMutator::Mutate;
+  using StmtExprMutator::Mutate_;
+
+  VarExprSubstitutor(const Var &old_var, const Var &new_var)
+      : old_var_(old_var), new_var_(new_var) {}
+
+  Stmt SubstituteStmt(const Stmt &stmt) {
+    if (!stmt.defined() || old_var_.same_as(new_var_)) {
+      return stmt;
+    }
+    return Mutate(stmt, ffi::InplaceMode::kDisallow).ValueOrUnchanged(stmt);
+  }
+
+  Expr SubstituteExpr(const Expr &expr) {
+    if (!expr.defined() || old_var_.same_as(new_var_)) {
+      return expr;
+    }
+    return Mutate(expr, ffi::InplaceMode::kDisallow).ValueOrUnchanged(expr);
+  }
+
+  PrimExpr SubstitutePrim(const PrimExpr &expr) {
+    if (!expr.defined() || old_var_.same_as(new_var_)) {
+      return expr;
+    }
+    return Mutate(expr, ffi::InplaceMode::kDisallow).ValueOrUnchanged(expr);
+  }
+
+  ffi::Any SubstituteAny(const ffi::Any &value) {
+    if (value.type_index() == ffi::TypeIndex::kTVMFFINone ||
+        old_var_.same_as(new_var_)) {
+      return value;
+    }
+    if (auto expr = value.as<Expr>()) {
+      return SubstituteExpr(expr.value());
+    }
+    if (const auto *dict = value.as<DictAttrsObj>()) {
+      bool changed = false;
+      ffi::Map<ffi::String, ffi::Any> new_dict =
+          SubstituteStringMap(dict->dict, &changed);
+      return changed ? ffi::Any(DictAttrs(std::move(new_dict))) : value;
+    }
+    if (auto tv_arr = value.as<ffi::Array<TensorVar>>()) {
+      if (auto new_tv = new_var_.as<TensorVar>()) {
+        bool changed = false;
+        ffi::Array<TensorVar> result;
+        result.reserve(tv_arr.value().size());
+        for (const TensorVar &elem : tv_arr.value()) {
+          if (elem.same_as(old_var_)) {
+            result.push_back(new_tv.value());
+            changed = true;
+          } else {
+            result.push_back(elem);
+          }
+        }
+        return changed ? ffi::Any(std::move(result)) : value;
+      }
+    }
+    if (auto var_arr = value.as<ffi::Array<Var>>()) {
+      bool changed = false;
+      ffi::Array<Var> result;
+      result.reserve(var_arr.value().size());
+      for (const Var &elem : var_arr.value()) {
+        if (elem.same_as(old_var_)) {
+          result.push_back(new_var_);
+          changed = true;
+        } else {
+          result.push_back(elem);
+        }
+      }
+      return changed ? ffi::Any(std::move(result)) : value;
+    }
+    if (auto arr = value.try_cast<ffi::Array<ffi::Any>>()) {
+      bool changed = false;
+      ffi::Array<ffi::Any> result;
+      result.reserve(arr.value().size());
+      for (const ffi::Any &entry : arr.value()) {
+        ffi::Any sub = SubstituteAny(entry);
+        changed = changed || !sub.same_as(entry);
+        result.push_back(std::move(sub));
+      }
+      return changed ? ffi::Any(std::move(result)) : value;
+    }
+    if (auto map = value.try_cast<ffi::Map<ffi::Any, ffi::Any>>()) {
+      bool changed = false;
+      ffi::Map<ffi::Any, ffi::Any> result;
+      for (const auto &[k, v] : map.value()) {
+        ffi::Any nk = SubstituteAny(k);
+        ffi::Any nv = SubstituteAny(v);
+        changed = changed || !nk.same_as(k) || !nv.same_as(v);
+        result.Set(std::move(nk), std::move(nv));
+      }
+      return changed ? ffi::Any(std::move(result)) : value;
+    }
+    return value;
+  }
+
+  ffi::Map<ffi::String, ffi::Any>
+  SubstituteStringMap(const ffi::Map<ffi::String, ffi::Any> &annos,
+                      bool *out_changed) {
+    if (annos.empty() || old_var_.same_as(new_var_)) {
+      *out_changed = false;
+      return annos;
+    }
+    bool changed = false;
+    ffi::Map<ffi::String, ffi::Any> pre_filtered;
+    ffi::Map<ffi::String, ffi::Any> var_arr_updates;
+    for (const auto &[k, v] : annos) {
+      if (v.as<ffi::Array<TensorVar>>() || v.as<ffi::Array<Var>>()) {
+        ffi::Any sub = SubstituteAny(v);
+        if (!sub.same_as(v)) {
+          changed = true;
+          var_arr_updates.Set(k, std::move(sub));
+        } else {
+          var_arr_updates.Set(k, v);
+        }
+      } else {
+        pre_filtered.Set(k, v);
+      }
+    }
+
+    bool typed_changed = false;
+    ffi::Map<ffi::String, ffi::Any> typed_mut = tl::MutateAnnotationsMapWith(
+        pre_filtered, [this](const Expr &e) { return SubstituteExpr(e); },
+        [this](const Var &v) -> ffi::Optional<Var> {
+          return v.same_as(old_var_) ? ffi::Optional<Var>(new_var_)
+                                     : std::nullopt;
+        },
+        &typed_changed);
+    changed = changed || typed_changed;
+
+    ffi::Map<ffi::String, ffi::Any> result;
+    for (const auto &[k, v] : var_arr_updates) {
+      result.Set(k, v);
+    }
+    for (const auto &[k, v] : typed_mut) {
+      if (v.as<DictAttrsObj>() ||
+          (!v.as<Expr>() && !v.as<ffi::Array<PrimExpr>>() &&
+           !v.as<ffi::Array<Expr>>() &&
+           !v.as<ffi::Map<Var, ffi::Array<PrimExpr>>>() &&
+           !v.as<ffi::Map<TensorVar, tl::Layout>>() &&
+           !v.as<ffi::Map<Var, tl::Layout>>() &&
+           !v.as<ffi::Map<Var, ffi::String>>() &&
+           !v.as<ffi::Map<Var, PrimExpr>>())) {
+        ffi::Any sub = SubstituteAny(v);
+        if (!sub.same_as(v)) {
+          changed = true;
+          result.Set(k, std::move(sub));
+          continue;
+        }
+      }
+      result.Set(k, v);
+    }
+    *out_changed = changed;
+    return changed ? result : annos;
+  }
+
+  ConstrSet SubstituteConstrSet(const ConstrSet &ctx) {
+    if (ctx.constrs_.empty() || old_var_.same_as(new_var_)) {
+      return ctx;
+    }
+    ConstrSet out;
+    out.constrs_.reserve(ctx.constrs_.size());
+    for (const Constr &c : ctx.constrs_) {
+      switch (c.kind) {
+      case Constr::kConstr:
+        out.constrs_.emplace_back(SubstitutePrim(c.value.value()), c.is_assume);
+        break;
+      case Constr::kBindValue:
+        out.constrs_.emplace_back(
+            c.var.value().same_as(old_var_) ? new_var_ : c.var.value(),
+            SubstitutePrim(c.value.value()));
+        break;
+      case Constr::kBindRange: {
+        const Range &r = c.range.value();
+        out.constrs_.emplace_back(
+            c.var.value().same_as(old_var_) ? new_var_ : c.var.value(),
+            Range::FromMinExtent(SubstitutePrim(r->begin),
+                                 SubstitutePrim(r->extent)));
+        break;
+      }
+      }
+    }
+    return out;
+  }
+
+  ffi::UnchangedOr<Expr> Mutate_(const VarObj *op,
+                                 ffi::InplaceMode inplace_mode) final {
+    if (def_region_kind() == kTVMFFIDefRegionKindNone &&
+        op == old_var_.get()) {
+      return Expr(new_var_);
+    }
+    return StmtExprMutator::Mutate_(op, inplace_mode);
+  }
+
+  ffi::UnchangedOr<Expr> Mutate_(const CallObj *op,
+                                 ffi::InplaceMode inplace_mode) final {
+    auto base = StmtExprMutator::Mutate_(op, inplace_mode);
+    const bool base_unchanged = base.IsUnchanged();
+    Call call = std::move(base)
+                    .ValueOrUnchanged(ffi::GetRef<Expr>(op))
+                    .as_or_throw<Call>();
+    if (const auto *dict = call->attrs.as<DictAttrsObj>()) {
+      bool ann_changed = false;
+      ffi::Map<ffi::String, ffi::Any> new_dict =
+          SubstituteStringMap(dict->dict, &ann_changed);
+      if (ann_changed) {
+        return Expr(Call(call->ty, call->op, call->args,
+                         DictAttrs(std::move(new_dict)), call->ty_args,
+                         call->loc));
+      }
+    }
+    return base_unchanged ? ffi::UnchangedOr<Expr>(ffi::Unchanged())
+                          : ffi::UnchangedOr<Expr>(std::move(call));
+  }
+
+  ffi::UnchangedOr<Stmt> Mutate_(const ForObj *op,
+                                 ffi::InplaceMode inplace_mode) final {
+    auto base = StmtExprMutator::Mutate_(op, inplace_mode);
+    const bool base_unchanged = base.IsUnchanged();
+    For loop = std::move(base)
+                   .ValueOrUnchanged(ffi::GetRef<Stmt>(op))
+                   .as_or_throw<For>();
+    bool ann_changed = false;
+    ffi::Map<ffi::String, ffi::Any> new_annos =
+        SubstituteStringMap(loop->annotations, &ann_changed);
+    if (!ann_changed) {
+      return base_unchanged ? ffi::UnchangedOr<Stmt>(ffi::Unchanged())
+                            : ffi::UnchangedOr<Stmt>(std::move(loop));
+    }
+    return Stmt(For(loop->var, loop->begin, loop->end, loop->step, loop->kind,
+                    loop->body, std::move(new_annos), loop->loc));
+  }
+
+  ffi::UnchangedOr<Stmt> Mutate_(const RegionStmtObj *op,
+                                 ffi::InplaceMode inplace_mode) final {
+    auto base = StmtExprMutator::Mutate_(op, inplace_mode);
+    const bool base_unchanged = base.IsUnchanged();
+    RegionStmt reg = std::move(base)
+                         .ValueOrUnchanged(ffi::GetRef<Stmt>(op))
+                         .as_or_throw<RegionStmt>();
+    bool ann_changed = false;
+    ffi::Map<ffi::String, ffi::Any> new_dict =
+        SubstituteStringMap(reg->attrs->dict, &ann_changed);
+    if (!ann_changed) {
+      return base_unchanged ? ffi::UnchangedOr<Stmt>(ffi::Unchanged())
+                            : ffi::UnchangedOr<Stmt>(std::move(reg));
+    }
+    return Stmt(RegionStmt(reg->op, reg->args, reg->body_params,
+                           DictAttrs(std::move(new_dict)), reg->body,
+                           reg->result_vars, reg->loc));
+  }
+
+private:
+  Var old_var_;
+  Var new_var_;
+};
+
+} // namespace ir_structure_detail
 
 // A wrapper introduced at a node relative to its nearest surviving structural
 // ancestor. Guards are scheduling metadata rather than schedulable tasks.
@@ -194,10 +532,20 @@ public:
     return std::make_unique<ConditionGuard>(condition);
   }
   void SubstituteVar(const Var &old_var, const Var &new_var) final {
-    condition = Substitute(condition, {{old_var, new_var}});
+    if (old_var.same_as(new_var))
+      return;
+    if (auto pv = new_var.as<PrimExpr>()) {
+      ffi::Map<Var, PrimExpr> subs;
+      subs.Set(old_var, pv.value());
+      condition = tl::SubstituteMap(condition, subs);
+    } else {
+      auto sub = ffi::make_object<ir_structure_detail::VarExprSubstitutor>(
+          old_var, new_var);
+      condition = sub->SubstitutePrim(condition);
+    }
   }
   Stmt Wrap(Stmt body) const final {
-    return IfThenElse(condition, std::move(body));
+    return If(condition, SeqStmt(std::move(body)), std::nullopt);
   }
 
   PrimExpr condition;
@@ -205,30 +553,143 @@ public:
 
 class AttributeGuard final : public Guard {
 public:
-  AttributeGuard(Any node, String key, PrimExpr value, Span span)
+  AttributeGuard(Any node, String key, PrimExpr value,
+                 Location loc = UnknownLoc(),
+                 ffi::Optional<Op> region_op = std::nullopt,
+                 ffi::Array<Expr> region_args = {},
+                 ffi::Optional<DictAttrs> region_attrs = std::nullopt)
       : node(std::move(node)), key(std::move(key)), value(std::move(value)),
-        span(std::move(span)) {}
+        loc(std::move(loc)), region_op(std::move(region_op)),
+        region_args(std::move(region_args)),
+        region_attrs(std::move(region_attrs)) {}
 
   Kind GetKind() const final { return Kind::kAttribute; }
   std::unique_ptr<Guard> Clone() const final {
-    return std::make_unique<AttributeGuard>(node, key, value, span);
+    return std::make_unique<AttributeGuard>(node, key, value, loc, region_op,
+                                            region_args, region_attrs);
   }
   void SubstituteVar(const Var &old_var, const Var &new_var) final {
-    if (node.as<PrimExprNode>()) {
-      node = Substitute(Downcast<PrimExpr>(node), {{old_var, new_var}});
-    }
-    if (value.defined()) {
-      value = Substitute(value, {{old_var, new_var}});
+    if (old_var.same_as(new_var))
+      return;
+    if (auto pv = new_var.as<PrimExpr>()) {
+      ffi::Map<Var, PrimExpr> subs;
+      subs.Set(old_var, pv.value());
+      if (auto pe = node.as<PrimExpr>()) {
+        node = tl::SubstituteMap(pe.value(), subs);
+      }
+      if (value.defined()) {
+        value = tl::SubstituteMap(value, subs);
+      }
+      if (!region_args.empty()) {
+        ffi::Array<Expr> new_args;
+        new_args.reserve(region_args.size());
+        for (const Expr &arg : region_args) {
+          if (auto pe = arg.as<PrimExpr>()) {
+            new_args.push_back(tl::SubstituteMap(pe.value(), subs));
+          } else if (arg.same_as(old_var)) {
+            new_args.push_back(new_var);
+          } else {
+            new_args.push_back(arg);
+          }
+        }
+        region_args = std::move(new_args);
+      }
+      if (region_attrs.has_value()) {
+        bool ann_changed = false;
+        auto sub = ffi::make_object<ir_structure_detail::VarExprSubstitutor>(
+            old_var, new_var);
+        ffi::Map<ffi::String, ffi::Any> new_dict = tl::MutateAnnotationsMapWith(
+            region_attrs.value()->dict,
+            [&](const Expr &e) -> Expr {
+              if (auto pe = e.as<PrimExpr>()) {
+                return tl::SubstituteMap(pe.value(), subs);
+              }
+              return sub->SubstituteExpr(e);
+            },
+            [&](const Var &v) -> ffi::Optional<Var> {
+              return v.same_as(old_var) ? ffi::Optional<Var>(new_var)
+                                        : std::nullopt;
+            },
+            &ann_changed);
+        ffi::Map<ffi::String, ffi::Any> final_dict;
+        for (const auto &[k, v] : new_dict) {
+          if (v.as<DictAttrsObj>() ||
+              (!v.as<Expr>() && !v.as<ffi::Array<PrimExpr>>() &&
+               !v.as<ffi::Array<Expr>>() &&
+               !v.as<ffi::Map<Var, ffi::Array<PrimExpr>>>() &&
+               !v.as<ffi::Map<TensorVar, tl::Layout>>() &&
+               !v.as<ffi::Map<Var, tl::Layout>>() &&
+               !v.as<ffi::Map<Var, ffi::String>>() &&
+               !v.as<ffi::Map<Var, PrimExpr>>())) {
+            ffi::Any mapped = sub->SubstituteAny(v);
+            if (!mapped.same_as(v)) {
+              ann_changed = true;
+              final_dict.Set(k, std::move(mapped));
+              continue;
+            }
+          }
+          final_dict.Set(k, v);
+        }
+        if (ann_changed) {
+          region_attrs = DictAttrs(std::move(final_dict));
+        }
+      }
+    } else {
+      auto sub = ffi::make_object<ir_structure_detail::VarExprSubstitutor>(
+          old_var, new_var);
+      node = sub->SubstituteAny(node);
+      if (value.defined()) {
+        value = sub->SubstitutePrim(value);
+      }
+      if (!region_args.empty()) {
+        ffi::Array<Expr> new_args;
+        new_args.reserve(region_args.size());
+        bool changed = false;
+        for (const Expr &arg : region_args) {
+          Expr mapped = sub->SubstituteExpr(arg);
+          changed = changed || !mapped.same_as(arg);
+          new_args.push_back(std::move(mapped));
+        }
+        if (changed)
+          region_args = std::move(new_args);
+      }
+      if (region_attrs.has_value()) {
+        bool ann_changed = false;
+        ffi::Map<ffi::String, ffi::Any> new_dict =
+            sub->SubstituteStringMap(region_attrs.value()->dict, &ann_changed);
+        if (ann_changed)
+          region_attrs = DictAttrs(std::move(new_dict));
+      }
     }
   }
   Stmt Wrap(Stmt body) const final {
-    return AttrStmt(node, key, value, std::move(body), span);
+    if (region_op.has_value()) {
+      return RegionStmt(region_op.value(), region_args, {},
+                        region_attrs.value_or(DictAttrs()),
+                        SeqStmt(std::move(body)), {}, loc);
+    }
+    bool req_check = (key == tl::attr::kAssumeRequiresRuntimeCheck);
+    Stmt assume = tl::MakeAssumeAlwaysStmt(node.as_or_throw<PrimExpr>(),
+                                           req_check, std::nullopt, loc);
+    if (const auto *seq = body.as<SeqStmtObj>()) {
+      ffi::Array<Stmt> stmts;
+      stmts.reserve(seq->size() + 1);
+      stmts.push_back(std::move(assume));
+      for (const Stmt &s : seq->seq) {
+        stmts.push_back(s);
+      }
+      return SeqStmt(std::move(stmts));
+    }
+    return SeqStmt({std::move(assume), std::move(body)});
   }
 
   Any node;
   String key;
   PrimExpr value;
-  Span span;
+  Location loc;
+  ffi::Optional<Op> region_op;
+  ffi::Array<Expr> region_args;
+  ffi::Optional<DictAttrs> region_attrs;
 };
 
 using GuardList = std::vector<std::unique_ptr<Guard>>;
@@ -312,11 +773,11 @@ public:
   void PrependCondition(const PrimExpr &cond) {
     guards_.insert(guards_.begin(), std::make_unique<ConditionGuard>(cond));
   }
-  // Prepend an AttrStmt wrapper supported by AutoSchedule.
+  // Prepend an attribute/region guard wrapper supported by AutoSchedule.
   void PrependAttribute(const Any &node, const String &key,
-                        const PrimExpr &value, const Span &span) {
+                        const PrimExpr &value, const Location &loc) {
     guards_.insert(guards_.begin(),
-                   std::make_unique<AttributeGuard>(node, key, value, span));
+                   std::make_unique<AttributeGuard>(node, key, value, loc));
   }
 
   // Pipeline stage assigned by the Z3 scheduler: producer = 0, consumers are
@@ -343,11 +804,46 @@ public:
 
   // Substitute a var inside this node's own guard deltas. Call from each
   // node's SubstituteVar override so core specialization reaches both If
-  // conditions and propagated AttrStmt fields.
+  // conditions and propagated attribute guards.
   void SubstituteVarInGuards(const Var &old_var, const Var &new_var) {
     for (auto &guard : guards_) {
       guard->SubstituteVar(old_var, new_var);
     }
+  }
+  void SubstituteVarInStorageRoots(const Var &old_var, const Var &new_var) {
+    if (!storage_roots_ || old_var.same_as(new_var))
+      return;
+    bool found = false;
+    for (const auto &[k, v] : *storage_roots_) {
+      if (k.same_as(old_var) || v.same_as(old_var)) {
+        found = true;
+        break;
+      }
+    }
+    if (!found)
+      return;
+    auto updated = std::make_shared<TensorStorageRootMap>();
+    updated->reserve(storage_roots_->size());
+    for (const auto &[k, v] : *storage_roots_) {
+      Var nk = k.same_as(old_var) ? new_var : k;
+      Var nv = v.same_as(old_var) ? new_var : v;
+      updated->insert_or_assign(std::move(nk), std::move(nv));
+    }
+    storage_roots_ = std::move(updated);
+  }
+
+  void SetStorageRoots(std::shared_ptr<const TensorStorageRootMap> roots) {
+    storage_roots_ = std::move(roots);
+  }
+  const std::shared_ptr<const TensorStorageRootMap> &GetStorageRoots() const {
+    return storage_roots_;
+  }
+  Var StorageRoot(const Expr &source) const {
+    Var v = source.as_or_throw<Var>();
+    if (storage_roots_) {
+      return ResolveTensorStorageRoot(v, *storage_roots_);
+    }
+    return v;
   }
 
   void CopyBaseMetadataFrom(const IRStructure &other) {
@@ -356,6 +852,7 @@ public:
     for (const auto &guard : other.guards_) {
       guards_.push_back(guard->Clone());
     }
+    storage_roots_ = other.storage_roots_;
     stage_ = other.stage_;
     index_ = other.index_;
     latency_ = other.latency_;
@@ -376,21 +873,22 @@ public:
   virtual uint16_t GetHbmMask() const = 0;
 
   // Logical access regions. Physical footprints are derived from current IR.
-  virtual std::vector<BufferRegion> GetReadRegions() const = 0;
-  virtual std::vector<BufferRegion> GetWriteRegions() const = 0;
+  virtual std::vector<TensorRegion> GetReadRegions() const = 0;
+  virtual std::vector<TensorRegion> GetWriteRegions() const = 0;
 
-  // Storage identity is the Buffer data Var, so aliases with different shapes
-  // and strides are treated as accesses to the same physical allocation.
+  // Storage identity is the root allocation Var (resolved across decl_tensor
+  // views), so aliases with different shapes and strides are treated as
+  // accesses to the same physical allocation.
   bool ReadsStorage(const Var &storage) const {
-    for (const BufferRegion &region : GetReadRegions()) {
-      if (region->buffer->data.same_as(storage))
+    for (const TensorRegion &region : GetReadRegions()) {
+      if (StorageRoot(region->source).same_as(storage))
         return true;
     }
     return false;
   }
   bool WritesStorage(const Var &storage) const {
-    for (const BufferRegion &region : GetWriteRegions()) {
-      if (region->buffer->data.same_as(storage))
+    for (const TensorRegion &region : GetWriteRegions()) {
+      if (StorageRoot(region->source).same_as(storage))
         return true;
     }
     return false;
@@ -407,13 +905,15 @@ public:
   // data tile after selection.
   std::vector<Var> GetOnChipStorages() const {
     std::vector<Var> storages;
-    std::unordered_set<Var, ObjectPtrHash, ObjectPtrEqual> seen;
-    auto collect = [&](const std::vector<BufferRegion> &regions) {
-      for (const BufferRegion &region : regions) {
-        if ((IsAscendOnChipBuffer(region->buffer) ||
-             IsL0SFBuffer(region->buffer)) &&
-            seen.insert(region->buffer->data).second) {
-          storages.push_back(region->buffer->data);
+    std::unordered_set<Var, ffi::ObjectPtrHash, ffi::ObjectPtrEqual> seen;
+    auto collect = [&](const std::vector<TensorRegion> &regions) {
+      for (const TensorRegion &region : regions) {
+        if (auto tv = region->source.as<tirx::TensorVar>()) {
+          Var root = StorageRoot(tv.value());
+          if ((IsAscendOnChipBuffer(tv.value()) || IsL0SFBuffer(tv.value())) &&
+              seen.insert(root).second) {
+            storages.push_back(root);
+          }
         }
       }
     };
@@ -481,6 +981,7 @@ protected:
 private:
   IRStructure *parent_{nullptr};
   std::unique_ptr<IRExtraInfo> extra_info_;
+  std::shared_ptr<const TensorStorageRootMap> storage_roots_;
   GuardList guards_;
   int stage_{0};
   size_t index_{0};
@@ -496,13 +997,12 @@ public:
   explicit TaskNode(std::unique_ptr<IRExtraInfo> extra_info = nullptr)
       : IRStructure(std::move(extra_info)) {}
 
-  Stmt stmt;
+  Stmt stmt{ffi::UnsafeInit{}};
 
   // Snapshot of the surrounding-scope ConstrSet at the moment this task was
-  // built or decoded. Captures ancestor For ranges, LetStmt bindings,
-  // kernel-block
-  // thread_extent / virtual_thread iter ranges, tilelang_assume, and
-  // IfThenElse / Select branch guards. Populated by the scheduled-TIR builder
+  // built or decoded. Captures ancestor For ranges, Bind definitions,
+  // kernel-block launch_thread iter ranges, assume_always, and
+  // If / Select branch guards. Populated by the scheduled-TIR builder
   // or decoder when the TaskNode is constructed; consumed by
   // RegionsMayConflict so the prover sees the symbol environment each region
   // was written under.
@@ -530,10 +1030,10 @@ public:
   bool ReadsAtomicRegister() const override { return reads_atomic_; }
 
   // Logical access regions. Physical footprints are derived from current IR.
-  std::vector<BufferRegion> GetReadRegions() const override {
+  std::vector<TensorRegion> GetReadRegions() const override {
     return read_regions_;
   }
-  std::vector<BufferRegion> GetWriteRegions() const override {
+  std::vector<TensorRegion> GetWriteRegions() const override {
     return write_regions_;
   }
   std::vector<Var> GetReadVars() const override { return read_vars_; }
@@ -550,64 +1050,84 @@ public:
   void AddSpecialWrite(SpecialRegister reg) {
     special_write_mask_ |= static_cast<uint16_t>(reg);
   }
-  void SetReadRegions(const std::vector<BufferRegion> &regions) {
+  void SetReadRegions(const std::vector<TensorRegion> &regions) {
     read_regions_ = regions;
   }
-  void SetWriteRegions(const std::vector<BufferRegion> &regions) {
+  void SetWriteRegions(const std::vector<TensorRegion> &regions) {
     write_regions_ = regions;
   }
-  const Map<Var, Optional<PrimExpr>> &GetL0Pitches() const {
+  const ffi::Map<Var, ffi::Optional<PrimExpr>> &GetL0Pitches() const {
     return l0_pitches_;
   }
-  Optional<PrimExpr> GetL0Pitch(const Var &storage) const {
+  ffi::Optional<PrimExpr> GetL0Pitch(const Var &storage) const {
     auto it = l0_pitches_.find(storage);
-    return it == l0_pitches_.end() ? Optional<PrimExpr>() : (*it).second;
+    return it == l0_pitches_.end() ? ffi::Optional<PrimExpr>() : (*it).second;
   }
-  void SetL0Pitches(const Map<Var, Optional<PrimExpr>> &pitches) {
+  void SetL0Pitches(const ffi::Map<Var, ffi::Optional<PrimExpr>> &pitches) {
     l0_pitches_ = pitches;
   }
   void SetReadVars(const std::vector<Var> &vars) { read_vars_ = vars; }
   void SetWriteVars(const std::vector<Var> &vars) { write_vars_ = vars; }
   void SubstituteVar(const Var &old_var, const Var &new_var) override {
-    Map<Var, PrimExpr> substitution{{old_var, new_var}};
+    if (old_var.same_as(new_var))
+      return;
+    ffi::Map<Var, PrimExpr> substitution;
+    ffi::ObjectPtr<ir_structure_detail::VarExprSubstitutor> expr_sub;
+    if (auto pv = new_var.as<PrimExpr>()) {
+      substitution.Set(old_var, pv.value());
+    } else {
+      expr_sub = ffi::make_object<ir_structure_detail::VarExprSubstitutor>(
+          old_var, new_var);
+    }
+    auto sub_prim = [&](const PrimExpr &e) {
+      return !substitution.empty() ? tl::SubstituteMap(e, substitution)
+                                   : expr_sub->SubstitutePrim(e);
+    };
     auto substitute_vars = [&](std::vector<Var> &vars) {
       for (auto &var : vars) {
         if (var.same_as(old_var))
           var = new_var;
       }
     };
-    std::unordered_map<Buffer, Buffer, ObjectPtrHash, ObjectPtrEqual>
-        buffer_remap;
-    auto substitute_regions = [&](std::vector<BufferRegion> &regions) {
+    auto substitute_regions = [&](std::vector<TensorRegion> &regions) {
       for (auto &region : regions) {
-        Buffer buffer = region->buffer;
-        auto buffer_it = buffer_remap.find(buffer);
-        if (buffer_it != buffer_remap.end()) {
-          buffer = buffer_it->second;
-        } else if (buffer->data.same_as(old_var)) {
-          Buffer remapped = buffer;
-          remapped.CopyOnWrite()->data = new_var;
-          buffer_remap.emplace(buffer, remapped);
-          buffer = std::move(remapped);
+        Expr source = region->source.same_as(old_var) ? Expr(new_var)
+                                                      : region->source;
+        ffi::Array<Range> new_ranges;
+        new_ranges.reserve(region->region.size());
+        for (const Range &r : region->region) {
+          PrimExpr begin = sub_prim(r->begin);
+          PrimExpr extent = sub_prim(r->extent);
+          new_ranges.push_back(Range::FromMinExtent(begin, extent));
         }
-        region = BufferRegion(std::move(buffer),
-                              Substitute(region->region, substitution));
+        region = TensorRegion(std::move(source), std::move(new_ranges),
+                              region->ty, region->loc);
       }
     };
     substitute_vars(read_vars_);
     substitute_vars(write_vars_);
     substitute_regions(read_regions_);
     substitute_regions(write_regions_);
-    Map<Var, Optional<PrimExpr>> pitches;
+    ffi::Map<Var, ffi::Optional<PrimExpr>> pitches;
     for (const auto &[storage, pitch] : l0_pitches_) {
       pitches.Set(storage.same_as(old_var) ? new_var : storage,
-                  pitch.defined() ? Optional<PrimExpr>(
-                                        Substitute(pitch.value(), substitution))
-                                  : std::nullopt);
+                  pitch.has_value()
+                      ? ffi::Optional<PrimExpr>(sub_prim(pitch.value()))
+                      : std::nullopt);
     }
     l0_pitches_ = std::move(pitches);
-    outer_ctx = outer_ctx.Substitute(substitution);
-    stmt = Substitute(stmt, substitution);
+    if (!substitution.empty()) {
+      outer_ctx = outer_ctx.Substitute(substitution);
+      if (stmt.defined()) {
+        stmt = tl::SubstituteStmtWithCallAttrs(stmt, substitution);
+      }
+    } else {
+      outer_ctx = expr_sub->SubstituteConstrSet(outer_ctx);
+      if (stmt.defined()) {
+        stmt = expr_sub->SubstituteStmt(stmt);
+      }
+    }
+    SubstituteVarInStorageRoots(old_var, new_var);
     SubstituteVarInGuards(old_var, new_var);
     SubstituteVarInExtraInfo(old_var, new_var);
   }
@@ -621,23 +1141,21 @@ public:
   std::shared_ptr<IRStructure> Clone() const override;
 
   // Helper methods to add regions (for incremental analysis)
-  void AddReadRegion(const BufferRegion &region) {
-    // Check for duplicate regions
+  void AddReadRegion(const TensorRegion &region) {
     for (const auto &existing : read_regions_) {
-      if (existing->buffer.same_as(region->buffer) &&
+      if (existing->source.same_as(region->source) &&
           RegionsEqual(existing->region, region->region)) {
-        return; // Region already exists
+        return;
       }
     }
     read_regions_.push_back(region);
   }
 
-  void AddWriteRegion(const BufferRegion &region) {
-    // Check for duplicate regions
+  void AddWriteRegion(const TensorRegion &region) {
     for (const auto &existing : write_regions_) {
-      if (existing->buffer.same_as(region->buffer) &&
+      if (existing->source.same_as(region->source) &&
           RegionsEqual(existing->region, region->region)) {
-        return; // Region already exists
+        return;
       }
     }
     write_regions_.push_back(region);
@@ -673,9 +1191,9 @@ private:
   bool is_per_core_task_{false};
 
   // Logical access regions. Physical footprints are derived from current IR.
-  std::vector<BufferRegion> read_regions_;
-  std::vector<BufferRegion> write_regions_;
-  Map<Var, Optional<PrimExpr>> l0_pitches_;
+  std::vector<TensorRegion> read_regions_;
+  std::vector<TensorRegion> write_regions_;
+  ffi::Map<Var, ffi::Optional<PrimExpr>> l0_pitches_;
   std::vector<Var> read_vars_;
   std::vector<Var> write_vars_;
 
@@ -690,7 +1208,7 @@ public:
   explicit ControlNode(std::unique_ptr<IRExtraInfo> extra_info = nullptr)
       : IRStructure(std::move(extra_info)) {}
 
-  For control; // The For operation
+  For control{ffi::UnsafeInit{}}; // The For operation
   std::shared_ptr<TaskNode> task;
   std::vector<std::shared_ptr<IRStructure>> children;
 
@@ -757,8 +1275,8 @@ public:
   }
 
   // Memory access regions (aggregate from children & task)
-  std::vector<BufferRegion> GetReadRegions() const override {
-    std::vector<BufferRegion> regions;
+  std::vector<TensorRegion> GetReadRegions() const override {
+    std::vector<TensorRegion> regions;
     for (const auto &child : children) {
       if (child) {
         auto child_regions = child->GetReadRegions();
@@ -772,8 +1290,8 @@ public:
     }
     return regions;
   }
-  std::vector<BufferRegion> GetWriteRegions() const override {
-    std::vector<BufferRegion> regions;
+  std::vector<TensorRegion> GetWriteRegions() const override {
+    std::vector<TensorRegion> regions;
     for (const auto &child : children) {
       if (child) {
         auto child_regions = child->GetWriteRegions();
@@ -819,23 +1337,69 @@ public:
   }
 
   void SubstituteVar(const Var &old_var, const Var &new_var) override {
-    Map<Var, PrimExpr> substitution{{old_var, new_var}};
+    if (old_var.same_as(new_var))
+      return;
+    ffi::Map<Var, PrimExpr> substitution;
+    if (auto pv = new_var.as<PrimExpr>()) {
+      substitution.Set(old_var, pv.value());
+    }
     for (auto &child : children) {
       if (child)
         child->SubstituteVar(old_var, new_var);
     }
     if (task)
       task->SubstituteVar(old_var, new_var);
-    // Also substitute in the For statement's min/extent/step
-    For new_for = control;
-    new_for.CopyOnWrite()->min = Substitute(control->min, substitution);
-    new_for.CopyOnWrite()->extent = Substitute(control->extent, substitution);
-    if (control->step.has_value()) {
-      new_for.CopyOnWrite()->step =
-          Substitute(control->step.value(), substitution);
+    if (!substitution.empty()) {
+      For new_for = control;
+      ForObj *for_node = new_for.CopyOnWrite();
+      for_node->begin = tl::SubstituteMap(control->begin, substitution);
+      for_node->end = tl::SubstituteMap(control->end, substitution);
+      for_node->step = tl::SubstituteMap(control->step, substitution);
+      bool ann_changed = false;
+      ffi::Map<ffi::String, ffi::Any> new_annos = tl::MutateAnnotationsMapWith(
+          control->annotations,
+          [&](const Expr &e) -> Expr {
+            if (auto pe = e.as<PrimExpr>()) {
+              return tl::SubstituteMap(pe.value(), substitution);
+            }
+            return e.same_as(old_var) ? Expr(new_var) : e;
+          },
+          [&](const Var &v) -> ffi::Optional<Var> {
+            return v.same_as(old_var) ? ffi::Optional<Var>(new_var)
+                                      : std::nullopt;
+          },
+          &ann_changed);
+      if (ann_changed) {
+        for_node->annotations = std::move(new_annos);
+      }
+      control = std::move(new_for);
+      loop_body_ctx_ = loop_body_ctx_.Substitute(substitution);
+    } else {
+      auto expr_sub =
+          ffi::make_object<ir_structure_detail::VarExprSubstitutor>(old_var,
+                                                                    new_var);
+      PrimExpr new_begin = expr_sub->SubstitutePrim(control->begin);
+      PrimExpr new_end = expr_sub->SubstitutePrim(control->end);
+      PrimExpr new_step = expr_sub->SubstitutePrim(control->step);
+      bool ann_changed = false;
+      ffi::Map<ffi::String, ffi::Any> new_annos =
+          expr_sub->SubstituteStringMap(control->annotations, &ann_changed);
+      if (!new_begin.same_as(control->begin) ||
+          !new_end.same_as(control->end) || !new_step.same_as(control->step) ||
+          ann_changed) {
+        For new_for = control;
+        ForObj *for_node = new_for.CopyOnWrite();
+        for_node->begin = std::move(new_begin);
+        for_node->end = std::move(new_end);
+        for_node->step = std::move(new_step);
+        if (ann_changed) {
+          for_node->annotations = std::move(new_annos);
+        }
+        control = std::move(new_for);
+      }
+      loop_body_ctx_ = expr_sub->SubstituteConstrSet(loop_body_ctx_);
     }
-    control = new_for;
-    loop_body_ctx_ = loop_body_ctx_.Substitute(substitution);
+    SubstituteVarInStorageRoots(old_var, new_var);
     SubstituteVarInGuards(old_var, new_var);
     SubstituteVarInExtraInfo(old_var, new_var);
   }
@@ -844,7 +1408,7 @@ public:
   std::shared_ptr<IRStructure> Clone() const override;
 
   int64_t GetTripCount() const {
-    arith::Analyzer analyzer;
+    AnalyzerContext analyzer;
     if (task)
       task->outer_ctx.Populate(analyzer);
     return GetSerialTripCount(control, &analyzer);
@@ -894,7 +1458,8 @@ public:
     auto annotation = control->annotations.Get(kMultiBufferEligible);
     if (!annotation.has_value())
       return false;
-    for (const Var &eligible : annotation.value().cast<Array<Var>>()) {
+    for (const Var &eligible :
+         annotation.value().cast<ffi::Array<Var>>()) {
       if (eligible.same_as(storage))
         return true;
     }
@@ -917,7 +1482,8 @@ private:
 // vector follows tree order at collection time and remains valid while the
 // decoded IRStructure tree is alive.
 using MultiBufferOwnerMap = std::unordered_map<Var, std::vector<ControlNode *>,
-                                               ObjectPtrHash, ObjectPtrEqual>;
+                                               ffi::ObjectPtrHash,
+                                               ffi::ObjectPtrEqual>;
 
 // Compare root-to-node (stage, index) paths. Returns -2 when lhs is an
 // ancestor of rhs, +2 when rhs is an ancestor of lhs, and -1/+1 for ordinary
@@ -936,14 +1502,17 @@ bool GuardImplies(const PrimExpr &premise, const PrimExpr &conclusion,
                   const ConstrSet &outer_ctx);
 Stmt WrapWithGuard(Stmt stmt, const PrimExpr &guard);
 
-inline bool IsRegisterRegion(const BufferRegion &region) {
-  String scope = region->buffer.scope();
+inline bool IsRegisterRegion(const TensorRegion &region) {
+  auto tv = region->source.as<tirx::TensorVar>();
+  if (!tv.has_value())
+    return false;
+  String scope = tv.value().scope().name();
   return scope == "local" || scope == "local.var" || scope == "local.fragment";
 }
 
 // Variables recomputed within a loop and its enclosing loops, for proving
 // stability across repeated entries of a nested owner.
-std::unordered_set<Var, ObjectPtrHash, ObjectPtrEqual>
+std::unordered_set<Var, ffi::ObjectPtrHash, ffi::ObjectPtrEqual>
 CollectIterationVariantVars(ControlNode *scope);
 
 void CollectAllTaskNodes(IRStructure *node, std::vector<TaskNode *> &all_tasks);

@@ -34,21 +34,28 @@ contract table; the codegen must diagnose its result as unknown.
 from __future__ import annotations
 
 import re
+import shutil
 
 import pytest
 import torch  # noqa: F401  (torch/torch_npu must import before tilelang/ptodsl)
-import torch_npu  # noqa: F401
+
+try:
+    import torch_npu  # noqa: F401
+except ImportError:
+    torch_npu = None
+
+import tvm_ffi
+import tvm_tirx as tvm
+from tvm_tirx import ir, prim, tirx
 
 import tilelang
 import tilelang.ascend.language as T
-from tilelang import tvm
 from tilelang.ascend.target import normalize_pto_target
 from tilelang.engine.lower import lower as _lower
 
-tirx = tvm.tirx
-_Op = tvm.ir.Op.get
-_BUILD = tvm.ffi.get_global_func("target.build.tilelang_pto_without_compile")
-_INTERNAL_ERROR = tvm.error.InternalError
+_Op = ir.Op.get
+_BUILD = tvm_ffi.get_global_func("target.build.tilelang_pto_without_compile")
+_INTERNAL_ERROR = RuntimeError
 
 VMI_DATA_OPS = [
     "vci",
@@ -108,9 +115,7 @@ def _target():
 
 
 def _lowered(func):
-    target = _target()
-    with target:
-        return _lower(func, target=target)
+    return _lower(func, target=_target())
 
 
 def _kernel_source(func):
@@ -118,29 +123,30 @@ def _kernel_source(func):
 
 
 def _compile(func):
+    if shutil.which("ptoas") is None or shutil.which("bisheng") is None:
+        pytest.skip("ptoas/bisheng toolchain is unavailable in the current environment")
     return tilelang.compile(func, target="pto", out_idx=-1)
 
 
 def _source_of(module):
     target = _target()
-    with target:
-        return _BUILD(module, target).inspect_source()
+    module = tirx.transform.BindTarget(target)(module)
+    return _BUILD(module, target).inspect_source()
 
 
 def _raw_source(body, params=()):
     """Codegen a raw PrimFunc without the TileLang lowering pipeline."""
-    func = tirx.PrimFunc(list(params), body).with_attr("global_symbol", "main")
+    func = tirx.Function(list(params), body, None, ir.DictAttrs({"global_symbol": "main"}))
     return _source_of(tvm.IRModule({"main": func}))
 
 
 def _codegen_device_fn(artifact, fn, global_symbol="main"):
-    gvar = tvm.ir.GlobalVar(global_symbol)
+    gvar = ir.GlobalVar(global_symbol)
     fn = fn.with_attr("global_symbol", global_symbol)
-    module = tvm.IRModule({gvar: fn})
     target = _target()
-    with target:
-        module = tilelang.transform.LowerIntrin()(module)
-        module = tilelang.transform.HoistBroadcastValues()(module)
+    module = tirx.transform.BindTarget(target)(tvm.IRModule({gvar: fn}))
+    module = tilelang.transform.LowerIntrin()(module)
+    module = tilelang.transform.HoistBroadcastValues()(module)
     return _source_of(module)
 
 
@@ -177,9 +183,10 @@ def _unknown_vmi_op():
     """
     global _UNKNOWN_VMI_OP
     if _UNKNOWN_VMI_OP is None:
-        register = tvm.ffi.get_global_func("ir.RegisterOp")
-        register(UNKNOWN_VMI_OP_NAME, "Test-only VMI op without a contract.")
-        op = tvm.ir.Op.get(UNKNOWN_VMI_OP_NAME)
+        if UNKNOWN_VMI_OP_NAME not in ir.Op.list_op_names():
+            register = tvm_ffi.get_global_func("ir.RegisterOp")
+            register(UNKNOWN_VMI_OP_NAME, "Test-only VMI op without a contract.")
+        op = ir.Op.get(UNKNOWN_VMI_OP_NAME)
         # Pure call effect, as required by the codegen's purity check.
         op.set_attr("TCallEffectKind", 0)
         _UNKNOWN_VMI_OP = op
@@ -325,20 +332,20 @@ def _vbrc(arg, group=1):
     annotations = {"size": 128}
     if group is not None:
         annotations["group"] = group
-    return tirx.call_intrin("int32x128", _Op("tl.vmi.vbrc"), arg, annotations=annotations)
+    return ir.Call(_Op("tl.vmi.vbrc"), [arg], attrs=annotations, ty="int32x128")
 
 
 def _vmi_data_producer(op_name):
     op = _Op(f"tl.vmi.{op_name}")
     if op_name in ("vci", "vbrc"):
-        return tirx.call_intrin("int32", op, tirx.IntImm("int32", 0)), ()
+        return ir.Call(op, [ir.IntImm("int32", 0)], ty="int32"), ()
     if op_name == "vgather":
-        ptr = tirx.Var("ptr", "handle")
-        offsets = tirx.Var("offsets", "int32x128")
-        mask = tirx.Var("mask", "boolx128")
-        call = tirx.call_intrin("int32", op, ptr, tirx.IntImm("int32", 0), offsets, mask)
+        ptr = ir.Var("ptr", "handle")
+        offsets = ir.Var("offsets", "int32x128")
+        mask = ir.Var("mask", "boolx128")
+        call = ir.Call(op, [ptr, ir.IntImm("int32", 0), offsets, mask], ty="int32")
         return call, (ptr, offsets, mask)
-    return tirx.call_intrin("int32", op), ()
+    return ir.Call(op, [], ty="int32"), ()
 
 
 def _device_fn(func):
@@ -352,10 +359,10 @@ def _find_vbrc_call(fn):
     found = []
 
     def visit(node):
-        if isinstance(node, tirx.Call) and getattr(node.op, "name", "") == "tl.vmi.vbrc":
+        if isinstance(node, ir.Call) and getattr(node.op, "name", "") == "tl.vmi.vbrc":
             found.append(node)
 
-    tirx.stmt_functor.post_order_visit(fn.body, visit)
+    tvm_ffi.structural_walk(fn.body, visit, order="post")
     assert len(found) == 1, f"expected one vbrc call, got {len(found)}"
     return found[0]
 
@@ -364,16 +371,16 @@ def _find_binding(fn, var):
     found = []
 
     def visit(node):
-        if isinstance(node, tirx.Bind) and node.var.same_as(var):
+        if isinstance(node, ir.Bind) and node.var.same_as(var):
             found.append(node)
 
-    tirx.stmt_functor.post_order_visit(fn.body, visit)
+    tvm_ffi.structural_walk(fn.body, visit, order="post")
     assert len(found) == 1, f"expected one binding for {var}, got {len(found)}"
     return found[0]
 
 
 def _transform(fn, preorder):
-    body = tirx.stmt_functor.ir_transform(fn.body, preorder, None)
+    body = tvm_ffi.structural_map(fn.body, (ir.Bind, preorder))
     return fn.with_body(body)
 
 
@@ -384,26 +391,26 @@ def _replace_vbrc_source(fn, make_source, drop_producer=False):
     producer_bind = _find_binding(fn, source_var)
 
     def preorder(node):
-        if isinstance(node, tirx.Bind):
-            if node.var.same_as(source_var):
-                if drop_producer:
-                    return tirx.Evaluate(tirx.IntImm("int32", 0))
-                return node
-            if (
-                isinstance(node.value, tirx.Call)
-                and getattr(node.value.op, "name", "") == "tl.vmi.vbrc"
-                and node.value.args[0].same_as(source_var)
-            ):
-                value = node.value
-                new_call = tirx.Call(
-                    value.dtype,
-                    value.op,
-                    [make_source(producer_bind, source_var)] + list(value.args[1:]),
-                    value.annotations,
-                    value.span,
-                )
-                return tirx.Bind(node.var, new_call)
-        return None
+        if node.var.same_as(source_var):
+            if drop_producer:
+                return ir.Evaluate(ir.IntImm("int32", 0))
+            return node
+        if (
+            isinstance(node.value, ir.Call)
+            and getattr(node.value.op, "name", "") == "tl.vmi.vbrc"
+            and node.value.args[0].same_as(source_var)
+        ):
+            value = node.value
+            new_call = ir.Call(
+                value.op,
+                [make_source(producer_bind, source_var), *value.args[1:]],
+                attrs=value.attrs,
+                ty_args=value.ty_args,
+                loc=value.loc,
+                ty=value.ty,
+            )
+            return ir.Bind(node.var, new_call)
+        return node
 
     return _transform(fn, preorder)
 
@@ -411,38 +418,38 @@ def _replace_vbrc_source(fn, make_source, drop_producer=False):
 def _alias_chain_source(fn):
     call = _find_vbrc_call(fn)
     source_var = call.args[0]
-    alias_a = tirx.Var("alias_a", source_var.dtype)
-    alias_b = tirx.Var("alias_b", source_var.dtype)
+    alias_a = ir.Var("alias_a", source_var.ty)
+    alias_b = ir.Var("alias_b", source_var.ty)
 
     def preorder(node):
-        if isinstance(node, tirx.Bind):
-            if node.var.same_as(source_var):
-                return tirx.SeqStmt([node, tirx.Bind(alias_a, node.var), tirx.Bind(alias_b, alias_a)])
-            if (
-                isinstance(node.value, tirx.Call)
-                and getattr(node.value.op, "name", "") == "tl.vmi.vbrc"
-                and node.value.args[0].same_as(source_var)
-            ):
-                value = node.value
-                new_call = tirx.Call(
-                    value.dtype,
-                    value.op,
-                    [alias_b] + list(value.args[1:]),
-                    value.annotations,
-                    value.span,
-                )
-                return tirx.Bind(node.var, new_call)
-        return None
+        if node.var.same_as(source_var):
+            return ir.SeqStmt([node, ir.Bind(alias_a, node.var), ir.Bind(alias_b, alias_a)])
+        if (
+            isinstance(node.value, ir.Call)
+            and getattr(node.value.op, "name", "") == "tl.vmi.vbrc"
+            and node.value.args[0].same_as(source_var)
+        ):
+            value = node.value
+            new_call = ir.Call(
+                value.op,
+                [alias_b, *value.args[1:]],
+                attrs=value.attrs,
+                ty_args=value.ty_args,
+                loc=value.loc,
+                ty=value.ty,
+            )
+            return ir.Bind(node.var, new_call)
+        return node
 
     return _transform(fn, preorder)
 
 
 def _let_source(fn, nested):
     def make_source(producer_bind, source_var):
-        let_var = tirx.Var("let_t", source_var.dtype)
+        let_var = ir.Var("let_t", source_var.ty)
         body = tirx.Let(let_var, producer_bind.value, let_var)
         if nested:
-            inner_var = tirx.Var("let_u", source_var.dtype)
+            inner_var = ir.Var("let_u", source_var.ty)
             body = tirx.Let(let_var, producer_bind.value, tirx.Let(inner_var, let_var, inner_var))
         return body
 
@@ -662,22 +669,30 @@ def _mutable_slot_in_explicit_loop(dtype):
 
 def _allocations(fn):
     found = []
-    tirx.stmt_functor.post_order_visit(
+    tvm_ffi.structural_walk(
         fn.body,
-        lambda node: found.append(node) if isinstance(node, tirx.AllocBuffer) else None,
+        lambda node: (
+            found.append(node)
+            if isinstance(node, ir.Bind)
+            and isinstance(node.value, ir.Call)
+            and getattr(node.value.op, "name", "") == "tirx.alloc_tensor"
+            else None
+        ),
+        order="post",
     )
     return found
 
 
 def _marked_allocations(fn):
-    return [node for node in _allocations(fn) if _MARKER in node.annotations]
+    return [node for node in _allocations(fn) if _MARKER in (node.value.attrs or {})]
 
 
 def _marker_carriers(fn):
     found = []
-    tirx.stmt_functor.post_order_visit(
+    tvm_ffi.structural_walk(
         fn.body,
-        lambda node: found.append(node) if isinstance(node, tirx.AttrStmt) and node.attr_key == _MARKER else None,
+        lambda node: found.append(node) if isinstance(node, ir.RegionStmt) and _MARKER in (node.attrs or {}) else None,
+        order="post",
     )
     return found
 
@@ -689,9 +704,9 @@ def test_single_lane_mutable_slot_annotation_reaches_device_ir(dtype, pto_type):
     marked = _marked_allocations(fn)
     assert len(marked) == 1, marked
     (allocation,) = marked
-    assert str(allocation.annotations[_MARKER]) == "data"
-    assert allocation.buffer.scope() == "local.var"
-    assert str(allocation.buffer.dtype) == dtype
+    assert str(allocation.value.attrs[_MARKER]) == "data"
+    assert str(allocation.var.scope()) == "local.var"
+    assert str(allocation.var.dtype) == dtype
     # Import consumed the temporary carrier: the kind survives only as the
     # final allocation annotation, and codegen still classifies the register.
     assert not _marker_carriers(fn)
@@ -704,8 +719,8 @@ def test_multi_lane_mutable_slot_annotation_reaches_device_ir():
     marked = _marked_allocations(fn)
     assert len(marked) == 1, marked
     (allocation,) = marked
-    assert str(allocation.annotations[_MARKER]) == "data"
-    assert str(allocation.buffer.dtype) == "float32x4"
+    assert str(allocation.value.attrs[_MARKER]) == "data"
+    assert str(allocation.var.dtype) == "float32x4"
     assert not _marker_carriers(fn)
     assert "slot = pto.vmi.vreg(4, pto.f32)" in artifact.kernel_source
 
@@ -715,8 +730,8 @@ def test_explicit_loop_slot_markers_reach_device_ir():
     artifact, _, fn = _device_fn(_mutable_slot_in_explicit_loop("int32"))
     marked = _marked_allocations(fn)
     assert len(marked) == 2, marked
-    assert all(str(node.annotations[_MARKER]) == "data" for node in marked)
-    assert not marked[0].buffer.data.same_as(marked[1].buffer.data)
+    assert all(str(node.value.attrs[_MARKER]) == "data" for node in marked)
+    assert not marked[0].var.same_as(marked[1].var)
     assert not _marker_carriers(fn)
     assert artifact.kernel_source.count("= pto.vmi.vreg(1, pto.si32)") == 2
     assert "pto.cast(slot" not in artifact.kernel_source
@@ -735,11 +750,11 @@ def test_marked_slot_runtime_loop_carry_compiles_through_backend(dtype):
 # VMI register arrays: allocation marker and value provenance
 # ---------------------------------------------------------------------------
 def _marked_array_buffer(shape=(2,), dtype="int32x64", name="regs"):
-    return tirx.decl_buffer(shape, dtype, name=name, scope="local")
+    return tirx.Var(name, tirx.TensorType(shape, dtype, scope="local"))
 
 
 def _marked_array_allocation(regs):
-    return tirx.AllocBuffer(regs, annotations={_MARKER: "data_array"})
+    return ir.Bind(regs, ir.Call(_Op("tirx.alloc_tensor"), [], attrs={_MARKER: "data_array"}, ty_args=[regs.ty], ty=regs.ty))
 
 
 def _vmi_array_alias_and_reinterpret():
@@ -779,11 +794,11 @@ def test_vmi_register_array_alias_and_reinterpret_stay_vmi_data():
 @pytest.mark.pto
 def test_marked_register_array_same_dtype_cast_is_a_transparent_alias():
     regs = _marked_array_buffer()
-    body = tirx.SeqStmt(
+    body = ir.SeqStmt(
         [
             _marked_array_allocation(regs),
-            tirx.BufferStore(regs, _vmi_producer("int32x64"), [0]),
-            tirx.BufferStore(regs, tirx.Cast("int32x64", tirx.BufferLoad(regs, [0])), [1]),
+            ir.TensorStore(regs, [0], _vmi_producer("int32x64")),
+            ir.TensorStore(regs, [1], prim.Cast("int32x64", ir.TensorLoad(regs, [0]))),
         ]
     )
     source = _raw_source(body)
@@ -794,10 +809,10 @@ def test_marked_register_array_same_dtype_cast_is_a_transparent_alias():
 @pytest.mark.pto
 def test_marked_register_array_generic_cast_is_rejected():
     regs = _marked_array_buffer()
-    body = tirx.SeqStmt(
+    body = ir.SeqStmt(
         [
             _marked_array_allocation(regs),
-            tirx.Evaluate(tirx.Cast("float32x64", tirx.BufferLoad(regs, [0]))),
+            ir.Evaluate(prim.Cast("float32x64", ir.TensorLoad(regs, [0]))),
         ]
     )
     _expect_error(
@@ -860,11 +875,11 @@ def test_vmi_register_array_multidim_unroll_and_runtime_update_compile(dtype, pt
 @pytest.mark.pto
 def test_vmi_register_array_markers_reach_device_ir_after_flatten():
     artifact, _, fn = _device_fn(_vmi_array_multidim_update("uint32"))
-    marked = [node for node in _marked_allocations(fn) if str(node.annotations[_MARKER]) == "data_array"]
+    marked = [node for node in _marked_allocations(fn) if str(node.value.attrs[_MARKER]) == "data_array"]
     assert len(marked) == 1, marked
     (allocation,) = marked
-    buffer = allocation.buffer
-    assert buffer.scope() == "local"
+    buffer = allocation.var
+    assert str(buffer.scope()) == "local"
     assert str(buffer.dtype) == "uint32x64"
     assert [int(dim) for dim in buffer.shape] == [4]
 
@@ -872,12 +887,12 @@ def test_vmi_register_array_markers_reach_device_ir_after_flatten():
     loads = []
 
     def visit(node):
-        if isinstance(node, tirx.BufferStore) and node.buffer.data.same_as(buffer.data):
+        if isinstance(node, ir.TensorStore) and node.dest.same_as(buffer):
             stores.append(node)
-        elif isinstance(node, tirx.BufferLoad) and node.buffer.data.same_as(buffer.data):
+        elif isinstance(node, ir.TensorLoad) and node.source.same_as(buffer):
             loads.append(node)
 
-    tirx.stmt_functor.post_order_visit(fn.body, visit)
+    tvm_ffi.structural_walk(fn.body, visit, order="post")
     assert sorted({int(node.indices[0]) for node in stores}) == [0, 1, 2, 3]
     assert sorted({int(node.indices[0]) for node in loads}) == [0, 1, 2, 3]
     assert not _marker_carriers(fn)
@@ -888,25 +903,25 @@ def test_vmi_register_array_markers_reach_device_ir_after_flatten():
 # Direct codegen contracts for the allocation marker
 # ---------------------------------------------------------------------------
 def _marked_slot_buffer(dtype="int32"):
-    return tirx.decl_buffer((1,), dtype, name="slot", scope="local.var")
+    return tirx.Var("slot", tirx.TensorType((1,), dtype, scope="local.var"))
 
 
 def _marked_slot_allocation(slot):
-    return tirx.AllocBuffer(slot, annotations={_MARKER: "data"})
+    return ir.Bind(slot, ir.Call(_Op("tirx.alloc_tensor"), [], attrs={_MARKER: "data"}, ty_args=[slot.ty], ty=slot.ty))
 
 
 def _vmi_producer(dtype="int32"):
-    return tirx.call_intrin(dtype, _Op("tl.vmi.vcmax"))
+    return ir.Call(_Op("tl.vmi.vcmax"), [], ty=dtype)
 
 
 @pytest.mark.pto
 def test_marked_slot_store_load_and_initialization():
     slot = _marked_slot_buffer()
-    body = tirx.SeqStmt(
+    body = ir.SeqStmt(
         [
             _marked_slot_allocation(slot),
-            tirx.BufferStore(slot, _vmi_producer(), [0]),
-            tirx.Evaluate(_vbrc(tirx.BufferLoad(slot, [0]))),
+            ir.TensorStore(slot, [0], _vmi_producer()),
+            ir.Evaluate(_vbrc(ir.TensorLoad(slot, [0]))),
         ]
     )
     source = _raw_source(body)
@@ -921,10 +936,10 @@ def test_marked_slot_store_load_and_initialization():
 @pytest.mark.pto
 def test_marked_slot_store_rejects_scalar_rhs():
     slot = _marked_slot_buffer()
-    body = tirx.SeqStmt(
+    body = ir.SeqStmt(
         [
             _marked_slot_allocation(slot),
-            tirx.BufferStore(slot, tirx.IntImm("int32", 1), [0]),
+            ir.TensorStore(slot, [0], ir.IntImm("int32", 1)),
         ]
     )
     _expect_error(
@@ -936,15 +951,16 @@ def test_marked_slot_store_rejects_scalar_rhs():
 @pytest.mark.pto
 def test_marked_slot_rejects_a_different_dtype_view():
     slot = _marked_slot_buffer()
-    view = tirx.decl_buffer((1,), "float32", name="slot_view", data=slot.data, scope="local.var")
-    body = tirx.SeqStmt(
+    view = tirx.Var("slot_view", tirx.TensorType((1,), "float32", scope="local.var"))
+    body = ir.SeqStmt(
         [
             _marked_slot_allocation(slot),
-            tirx.BufferStore(view, tirx.FloatImm("float32", 0.0), [0]),
+            ir.Bind(view, ir.Call(_Op("tirx.decl_tensor"), [slot.data], ty_args=[view.ty], ty=view.ty)),
+            ir.TensorStore(view, [0], ir.FloatImm("float32", 0.0)),
         ]
     )
     _expect_error(
-        "a shared data Var must keep the allocation dtype",
+        "marked VMI allocation has conflicting dtype views",
         lambda: _raw_source(body),
     )
 
@@ -952,18 +968,18 @@ def test_marked_slot_rejects_a_different_dtype_view():
 @pytest.mark.pto
 def test_marked_slot_rejects_nonzero_index():
     slot = _marked_slot_buffer()
-    body = tirx.SeqStmt(
+    body = ir.SeqStmt(
         [
             _marked_slot_allocation(slot),
-            tirx.BufferStore(slot, _vmi_producer(), [1]),
+            ir.TensorStore(slot, [1], _vmi_producer()),
         ]
     )
     _expect_error("PTO VMI data slot store expects index 0", lambda: _raw_source(body))
 
-    load_body = tirx.SeqStmt(
+    load_body = ir.SeqStmt(
         [
             _marked_slot_allocation(slot),
-            tirx.Evaluate(_vbrc(tirx.BufferLoad(slot, [1]))),
+            ir.Evaluate(_vbrc(ir.TensorLoad(slot, [1]))),
         ]
     )
     _expect_error("PTO VMI data slot load expects index 0", lambda: _raw_source(load_body))
@@ -971,11 +987,11 @@ def test_marked_slot_rejects_nonzero_index():
 
 @pytest.mark.pto
 def test_unmarked_scalar_slot_still_rejects_a_vmi_store():
-    slot = tirx.decl_buffer((1,), "int32", name="plain", scope="local.var")
-    body = tirx.SeqStmt(
+    slot = tirx.Var("plain", tirx.TensorType((1,), "int32", scope="local.var"))
+    body = ir.SeqStmt(
         [
-            tirx.AllocBuffer(slot),
-            tirx.BufferStore(slot, _vmi_producer(), [0]),
+            ir.Bind(slot, ir.Call(_Op("tirx.alloc_tensor"), [], ty_args=[slot.ty], ty=slot.ty)),
+            ir.TensorStore(slot, [0], _vmi_producer()),
         ]
     )
     _expect_error(
@@ -987,32 +1003,33 @@ def test_unmarked_scalar_slot_still_rejects_a_vmi_store():
 @pytest.mark.pto
 def test_marked_register_array_rejects_a_different_dtype_view():
     regs = _marked_array_buffer()
-    view = tirx.decl_buffer((2,), "float32x64", name="regs_view", data=regs.data, scope="local")
-    body = tirx.SeqStmt(
+    view = tirx.Var("regs_view", tirx.TensorType((2,), "float32x64", scope="local"))
+    body = ir.SeqStmt(
         [
             _marked_array_allocation(regs),
-            tirx.Evaluate(_vbrc(tirx.BufferLoad(view, [0]))),
+            ir.Bind(view, ir.Call(_Op("tirx.decl_tensor"), [regs.data], ty_args=[view.ty], ty=view.ty)),
+            ir.Evaluate(_vbrc(ir.TensorLoad(view, [0]))),
         ]
     )
     _expect_error(
-        "a shared data Var must keep the allocation dtype",
+        "marked VMI allocation has conflicting dtype views",
         lambda: _raw_source(body),
     )
 
 
 def _unknown_vmi_call(dtype="int32x64"):
-    return tirx.call_intrin(dtype, _unknown_vmi_op())
+    return ir.Call(_unknown_vmi_op(), [], ty=dtype)
 
 
 @pytest.mark.parametrize(
     ("make_rhs", "kind_name"),
     [
-        (lambda: tirx.call_intrin("int32x64", _Op("tl.vmi.vintlv")), "VMI pair"),
+        (lambda: ir.Call(_Op("tl.vmi.vintlv"), [], ty="int32x64"), "VMI pair"),
         (lambda: _unknown_vmi_call(), "unknown"),
         (
-            lambda: tirx.Add(
-                tirx.call_intrin("int32x64", _Op("tl.vmi.vcmax")),
-                tirx.call_intrin("int32x64", _Op("tl.vmi.vcmax")),
+            lambda: prim.Add(
+                ir.Call(_Op("tl.vmi.vcmax"), [], ty="int32x64"),
+                ir.Call(_Op("tl.vmi.vcmax"), [], ty="int32x64"),
             ),
             "unknown",
         ),
@@ -1021,10 +1038,10 @@ def _unknown_vmi_call(dtype="int32x64"):
 @pytest.mark.pto
 def test_marked_register_array_store_rejects_non_data_rhs(make_rhs, kind_name):
     regs = _marked_array_buffer()
-    body = tirx.SeqStmt(
+    body = ir.SeqStmt(
         [
             _marked_array_allocation(regs),
-            tirx.BufferStore(regs, make_rhs(), [0]),
+            ir.TensorStore(regs, [0], make_rhs()),
         ]
     )
     _expect_error(
@@ -1036,12 +1053,12 @@ def test_marked_register_array_store_rejects_non_data_rhs(make_rhs, kind_name):
 @pytest.mark.pto
 def test_marked_register_array_store_rejects_an_ordinary_vector_rhs():
     regs = _marked_array_buffer()
-    plain = tirx.decl_buffer((2,), "int32x64", name="plain_regs", scope="local")
-    body = tirx.SeqStmt(
+    plain = tirx.Var("plain_regs", tirx.TensorType((2,), "int32x64", scope="local"))
+    body = ir.SeqStmt(
         [
-            tirx.AllocBuffer(plain),
+            ir.Bind(plain, ir.Call(_Op("tirx.alloc_tensor"), [], ty_args=[plain.ty], ty=plain.ty)),
             _marked_array_allocation(regs),
-            tirx.BufferStore(regs, tirx.BufferLoad(plain, [0]), [0]),
+            ir.TensorStore(regs, [0], ir.TensorLoad(plain, [0])),
         ]
     )
     _expect_error(
@@ -1053,10 +1070,10 @@ def test_marked_register_array_store_rejects_an_ordinary_vector_rhs():
 @pytest.mark.pto
 def test_marked_register_array_cannot_be_used_as_an_address():
     regs = _marked_array_buffer()
-    body = tirx.SeqStmt(
+    body = ir.SeqStmt(
         [
             _marked_array_allocation(regs),
-            tirx.Evaluate(tirx.address_of(tirx.BufferLoad(regs, [0]))),
+            ir.Evaluate(tirx.address_of(ir.TensorLoad(regs, [0]))),
         ]
     )
     _expect_error(
@@ -1068,11 +1085,11 @@ def test_marked_register_array_cannot_be_used_as_an_address():
 @pytest.mark.pto
 def test_marked_register_array_requires_constant_indices():
     regs = _marked_array_buffer()
-    index = tirx.Var("i", "int32")
-    store_body = tirx.SeqStmt(
+    index = ir.Var("i", "int32")
+    store_body = ir.SeqStmt(
         [
             _marked_array_allocation(regs),
-            tirx.BufferStore(regs, _vmi_producer("int32x64"), [index]),
+            ir.TensorStore(regs, [index], _vmi_producer("int32x64")),
         ]
     )
     _expect_error(
@@ -1080,10 +1097,10 @@ def test_marked_register_array_requires_constant_indices():
         lambda: _raw_source(store_body),
     )
 
-    load_body = tirx.SeqStmt(
+    load_body = ir.SeqStmt(
         [
             _marked_array_allocation(regs),
-            tirx.Evaluate(_vbrc(tirx.BufferLoad(regs, [index]), group=64)),
+            ir.Evaluate(_vbrc(ir.TensorLoad(regs, [index]), group=64)),
         ]
     )
     _expect_error(
@@ -1095,13 +1112,13 @@ def test_marked_register_array_requires_constant_indices():
 @pytest.mark.pto
 def test_marked_register_array_cannot_use_simt_backing():
     regs = _marked_array_buffer()
-    simt_body = tirx.SeqStmt(
+    simt_body = ir.SeqStmt(
         [
             _marked_array_allocation(regs),
-            tirx.Evaluate(tirx.IntImm("int32", 0)),
+            ir.Evaluate(ir.IntImm("int32", 0)),
         ]
     )
-    body = tirx.SBlock([], [], [], "SIMT_VF", simt_body)
+    body = ir.RegionStmt(_Op("tl.code_block"), [], [], ir.DictAttrs({"tl.block_name": "SIMT_VF"}), simt_body, [])
     _expect_error(
         "PTO VMI register array `regs` cannot use SIMT local backing",
         lambda: _raw_source(body),
@@ -1111,52 +1128,52 @@ def test_marked_register_array_cannot_use_simt_backing():
 @pytest.mark.pto
 def test_vmi_allocation_table_resets_between_functions():
     regs = _marked_array_buffer()
-    plain_slot = tirx.decl_buffer((1,), "int32", name="plain_slot", data=regs.data, scope="local.var")
-    array_body = tirx.SeqStmt(
+    plain_other = tirx.Var("plain_other", tirx.TensorType((2,), "int32x64", scope="local"))
+    array_body = ir.SeqStmt(
         [
             _marked_array_allocation(regs),
-            tirx.BufferStore(regs, _vmi_producer("int32x64"), [0]),
+            ir.TensorStore(regs, [0], _vmi_producer("int32x64")),
         ]
     )
-    plain_body = tirx.SeqStmt(
+    plain_body = ir.SeqStmt(
         [
-            tirx.AllocBuffer(plain_slot),
-            tirx.BufferStore(plain_slot, tirx.IntImm("int32", 7), [0]),
+            ir.Bind(regs, ir.Call(_Op("tirx.alloc_tensor"), [], ty_args=[regs.ty], ty=regs.ty)),
+            ir.Bind(plain_other, ir.Call(_Op("tirx.alloc_tensor"), [], ty_args=[plain_other.ty], ty=plain_other.ty)),
+            ir.TensorStore(regs, [1], ir.TensorLoad(plain_other, [0])),
         ]
     )
     target = _target()
-    array_fn = tirx.PrimFunc([], array_body).with_attr("global_symbol", "a_array_fn").with_attr("target", target)
-    plain_fn = tirx.PrimFunc([], plain_body).with_attr("global_symbol", "b_plain_fn").with_attr("target", target)
+    array_fn = tirx.Function([], array_body, None, ir.DictAttrs({"global_symbol": "a_array_fn", "target": target}))
+    plain_fn = tirx.Function([], plain_body, None, ir.DictAttrs({"global_symbol": "b_plain_fn", "target": target}))
     module = tvm.IRModule(
         {
-            tvm.ir.GlobalVar("a_array_fn"): array_fn,
-            tvm.ir.GlobalVar("b_plain_fn"): plain_fn,
+            ir.GlobalVar("a_array_fn"): array_fn,
+            ir.GlobalVar("b_plain_fn"): plain_fn,
         }
     )
     source = _source_of(module)
     array_section = _function_section(source, "a_array_fn")
     plain_section = _function_section(source, "b_plain_fn")
     assert "regs_tl_slot_0 = pto.vmi.vcmax()" in array_section
-    # The unmarked local.var in the next function reuses the same data Var and
+    # The unmarked allocation in the next function reuses the same TensorVar and
     # must not inherit the register-array category from the first function.
-    assert "regs_tl_slot" not in plain_section
-    assert "= 7" in plain_section
+    assert "regs_tl_slot_1 = plain_other_tl_slot_0" in plain_section
 
 
 def _plain_array_buffer(shape=(2,), dtype="int32x64", name="plain_regs"):
-    return tirx.decl_buffer(shape, dtype, name=name, scope="local")
+    return tirx.Var(name, tirx.TensorType(shape, dtype, scope="local"))
 
 
 @pytest.mark.parametrize(
     ("make_rhs", "kind_name"),
     [
         (lambda: _vmi_producer("int32x64"), "VMI data"),
-        (lambda: tirx.call_intrin("int32x64", _Op("tl.vmi.vintlv")), "VMI pair"),
+        (lambda: ir.Call(_Op("tl.vmi.vintlv"), [], ty="int32x64"), "VMI pair"),
         (lambda: _unknown_vmi_call(), "unknown"),
         (
-            lambda: tirx.Add(
-                tirx.call_intrin("int32x64", _Op("tl.vmi.vcmax")),
-                tirx.call_intrin("int32x64", _Op("tl.vmi.vcmax")),
+            lambda: prim.Add(
+                ir.Call(_Op("tl.vmi.vcmax"), [], ty="int32x64"),
+                ir.Call(_Op("tl.vmi.vcmax"), [], ty="int32x64"),
             ),
             "unknown",
         ),
@@ -1165,10 +1182,10 @@ def _plain_array_buffer(shape=(2,), dtype="int32x64", name="plain_regs"):
 @pytest.mark.pto
 def test_ordinary_register_array_store_rejects_vmi_values(make_rhs, kind_name):
     array = _plain_array_buffer()
-    body = tirx.SeqStmt(
+    body = ir.SeqStmt(
         [
-            tirx.AllocBuffer(array),
-            tirx.BufferStore(array, make_rhs(), [0]),
+            ir.Bind(array, ir.Call(_Op("tirx.alloc_tensor"), [], ty_args=[array.ty], ty=array.ty)),
+            ir.TensorStore(array, [0], make_rhs()),
         ]
     )
     _expect_error(
@@ -1180,13 +1197,13 @@ def test_ordinary_register_array_store_rejects_vmi_values(make_rhs, kind_name):
 @pytest.mark.pto
 def test_ordinary_register_array_store_rejects_vmi_aliases():
     array = _plain_array_buffer()
-    producer = tirx.call_intrin("int32x64", _Op("tl.vmi.vcmax"))
-    alias = tirx.Var("vmi_alias", "int32x64")
-    bind_body = tirx.SeqStmt(
+    producer = ir.Call(_Op("tl.vmi.vcmax"), [], ty="int32x64")
+    alias = ir.Var("vmi_alias", "int32x64")
+    bind_body = ir.SeqStmt(
         [
-            tirx.AllocBuffer(array),
-            tirx.Bind(alias, producer),
-            tirx.BufferStore(array, alias, [0]),
+            ir.Bind(array, ir.Call(_Op("tirx.alloc_tensor"), [], ty_args=[array.ty], ty=array.ty)),
+            ir.Bind(alias, producer),
+            ir.TensorStore(array, [0], alias),
         ]
     )
     _expect_error(
@@ -1194,18 +1211,18 @@ def test_ordinary_register_array_store_rejects_vmi_aliases():
         lambda: _raw_source(bind_body),
     )
 
-    let_var = tirx.Var("vmi_let", "int32x64")
-    let_body = tirx.SeqStmt(
+    let_var = ir.Var("vmi_let", "int32x64")
+    let_body = ir.SeqStmt(
         [
-            tirx.AllocBuffer(array),
-            tirx.BufferStore(
+            ir.Bind(array, ir.Call(_Op("tirx.alloc_tensor"), [], ty_args=[array.ty], ty=array.ty)),
+            ir.TensorStore(
                 array,
+                [0],
                 tirx.Let(
                     let_var,
-                    tirx.call_intrin("int32x64", _Op("tl.vmi.vcmax")),
+                    ir.Call(_Op("tl.vmi.vcmax"), [], ty="int32x64"),
                     let_var,
                 ),
-                [0],
             ),
         ]
     )
@@ -1218,10 +1235,10 @@ def test_ordinary_register_array_store_rejects_vmi_aliases():
 @pytest.mark.pto
 def test_ordinary_register_array_store_keeps_its_ordinary_vector_route():
     array = _plain_array_buffer()
-    body = tirx.SeqStmt(
+    body = ir.SeqStmt(
         [
-            tirx.AllocBuffer(array),
-            tirx.BufferStore(array, tirx.BufferLoad(array, [0]), [1]),
+            ir.Bind(array, ir.Call(_Op("tirx.alloc_tensor"), [], ty_args=[array.ty], ty=array.ty)),
+            ir.TensorStore(array, [1], ir.TensorLoad(array, [0])),
         ]
     )
     source = _raw_source(body)
@@ -1231,20 +1248,20 @@ def test_ordinary_register_array_store_keeps_its_ordinary_vector_route():
 
 @pytest.mark.pto
 def test_plain_local_var_and_local_fragment_stores_keep_their_routes():
-    slot = tirx.decl_buffer((1,), "int32", name="plain", scope="local.var")
-    body = tirx.SeqStmt(
+    slot = tirx.Var("plain", tirx.TensorType((1,), "int32", scope="local.var"))
+    body = ir.SeqStmt(
         [
-            tirx.AllocBuffer(slot),
-            tirx.BufferStore(slot, tirx.IntImm("int32", 5), [0]),
+            ir.Bind(slot, ir.Call(_Op("tirx.alloc_tensor"), [], ty_args=[slot.ty], ty=slot.ty)),
+            ir.TensorStore(slot, [0], ir.IntImm("int32", 5)),
         ]
     )
     assert "plain = pto.const(5, dtype=pto.si32)" in _raw_source(body)
 
-    frag = tirx.decl_buffer((2,), "int32x64", name="frag", scope="local.fragment")
-    body = tirx.SeqStmt(
+    frag = tirx.Var("frag", tirx.TensorType((2,), "int32x64", scope="local.fragment"))
+    body = ir.SeqStmt(
         [
-            tirx.AllocBuffer(frag),
-            tirx.BufferStore(frag, tirx.BufferLoad(frag, [0]), [1]),
+            ir.Bind(frag, ir.Call(_Op("tirx.alloc_tensor"), [], ty_args=[frag.ty], ty=frag.ty)),
+            ir.TensorStore(frag, [1], ir.TensorLoad(frag, [0])),
         ]
     )
     source = _raw_source(body)
@@ -1294,24 +1311,24 @@ def test_same_named_different_vars_are_not_conflated():
     artifact, _, fn = _device_fn(_reduce_broadcast("int32", "vcmax"))
     call = _find_vbrc_call(fn)
     source_var = call.args[0]
-    same_name = tirx.Var(source_var.name, source_var.dtype)
+    same_name = ir.Var(source_var.name, source_var.ty)
 
     def preorder(node):
-        if isinstance(node, tirx.Bind) and isinstance(node.value, tirx.Call) and getattr(node.value.op, "name", "") == "tl.vmi.vbrc":
-            second = tirx.call_intrin(
-                "int32x128",
+        if isinstance(node.value, ir.Call) and getattr(node.value.op, "name", "") == "tl.vmi.vbrc":
+            second = ir.Call(
                 _Op("tl.vmi.vbrc"),
-                same_name,
-                annotations={"size": 128},
+                [same_name],
+                attrs={"size": 128},
+                ty="int32x128",
             )
-            return tirx.SeqStmt(
+            return ir.SeqStmt(
                 [
                     node,
-                    tirx.Bind(same_name, tirx.IntImm("int32", 5)),
-                    tirx.Evaluate(second),
+                    ir.Bind(same_name, ir.IntImm("int32", 5)),
+                    ir.Evaluate(second),
                 ]
             )
-        return None
+        return node
 
     source = _codegen_device_fn(artifact, _transform(fn, preorder))
     vbrc_lines = _lines(source, "pto.vmi.vbrc(")
@@ -1333,35 +1350,35 @@ def _two_function_reset_module(order):
     order (the module map is name-ordered), so both orders are covered without
     relying on insertion order."""
     artifact_a, _, fn_a = _device_fn(_reduce_broadcast("int32", "vcmax"))
-    shared = tirx.Var("shared_reset", "int32")
+    shared = ir.Var("shared_reset", "int32")
 
     call_a = _find_vbrc_call(fn_a)
     old_a = call_a.args[0]
 
     def preorder_a(node):
-        if isinstance(node, tirx.Bind) and node.var.same_as(old_a):
-            return tirx.Bind(shared, node.value)
-        if isinstance(node, tirx.Bind) and isinstance(node.value, tirx.Call):
+        if node.var.same_as(old_a):
+            return ir.Bind(shared, node.value)
+        if isinstance(node.value, ir.Call):
             value = node.value
             if getattr(value.op, "name", "") == "tl.vmi.vbrc" and value.args[0].same_as(old_a):
-                return tirx.Bind(
+                return ir.Bind(
                     node.var,
-                    tirx.Call(
-                        value.dtype,
+                    ir.Call(
                         value.op,
-                        [shared] + list(value.args[1:]),
-                        value.annotations,
-                        value.span,
+                        [shared, *value.args[1:]],
+                        attrs=value.attrs,
+                        ty_args=value.ty_args,
+                        loc=value.loc,
+                        ty=value.ty,
                     ),
                 )
-        return None
+        return node
 
-    fn_a = fn_a.with_body(tirx.stmt_functor.ir_transform(fn_a.body, preorder_a, None))
+    fn_a = fn_a.with_body(tvm_ffi.structural_map(fn_a.body, (ir.Bind, preorder_a)))
 
     # The SAME Var object is an ordinary scalar parameter here: no Bind, no VMI
     # producer.  A leaked definition table would misclassify it as VMI data.
-    scalar_vbrc = tirx.call_intrin("int32x128", _Op("tl.vmi.vbrc"), shared, annotations={"size": 128})
-    fn_b = tirx.PrimFunc([shared], tirx.Evaluate(scalar_vbrc))
+    scalar_vbrc = ir.Call(_Op("tl.vmi.vbrc"), [shared], attrs={"size": 128}, ty="int32x128")
 
     if order == "vmi-first":
         vmi_name, scalar_name = "a_vmi_fn", "b_scalar_fn"
@@ -1369,16 +1386,15 @@ def _two_function_reset_module(order):
         vmi_name, scalar_name = "b_vmi_fn", "a_scalar_fn"
     target = _target()
     fn_a = fn_a.with_attr("global_symbol", vmi_name).with_attr("target", target)
-    fn_b = fn_b.with_attr("global_symbol", scalar_name).with_attr("target", target)
-    vmi_entry = (tvm.ir.GlobalVar(vmi_name), fn_a)
-    scalar_entry = (tvm.ir.GlobalVar(scalar_name), fn_b)
+    fn_b = tirx.Function([shared], ir.Evaluate(scalar_vbrc), None, ir.DictAttrs({"global_symbol": scalar_name, "target": target}))
+    vmi_entry = (ir.GlobalVar(vmi_name), fn_a)
+    scalar_entry = (ir.GlobalVar(scalar_name), fn_b)
     entries = [vmi_entry, scalar_entry]
     if order == "scalar-first":
         entries.reverse()
-    module = tvm.IRModule(dict(entries))
-    with target:
-        module = tilelang.transform.LowerIntrin()(module)
-        module = tilelang.transform.HoistBroadcastValues()(module)
+    module = tirx.transform.BindTarget(target)(tvm.IRModule(dict(entries)))
+    module = tilelang.transform.LowerIntrin()(module)
+    module = tilelang.transform.HoistBroadcastValues()(module)
     return _source_of(module), vmi_name, scalar_name
 
 
@@ -1405,11 +1421,11 @@ def test_same_var_across_two_functions_resets_definition_table():
 
 @pytest.mark.pto
 def test_definition_cycle_is_detected():
-    x = tirx.Var("cycle_x", "int32")
-    body = tirx.SeqStmt(
+    x = ir.Var("cycle_x", "int32")
+    body = ir.SeqStmt(
         [
-            tirx.Bind(x, tirx.Add(x, tirx.IntImm("int32", 1))),
-            tirx.Evaluate(_vbrc(x, group=None)),
+            ir.Bind(x, prim.Add(x, ir.IntImm("int32", 1))),
+            ir.Evaluate(_vbrc(x, group=None)),
         ]
     )
     _expect_error("PTO SSA definition cycle detected", lambda: _raw_source(body))
@@ -1420,32 +1436,32 @@ def test_definition_cycle_is_detected():
 # ---------------------------------------------------------------------------
 @pytest.mark.pto
 def test_registered_unknown_vmi_op_through_alias_stays_unknown():
-    unknown = tirx.Var("unknown_x", "int32")
-    alias = tirx.Var("unknown_alias", "int32")
-    body = tirx.SeqStmt(
+    unknown = ir.Var("unknown_x", "int32")
+    alias = ir.Var("unknown_alias", "int32")
+    body = ir.SeqStmt(
         [
-            tirx.Bind(unknown, tirx.call_intrin("int32", _unknown_vmi_op())),
-            tirx.Bind(alias, unknown),
-            tirx.Evaluate(_vbrc(alias, group=None)),
+            ir.Bind(unknown, ir.Call(_unknown_vmi_op(), [], ty="int32")),
+            ir.Bind(alias, unknown),
+            ir.Evaluate(_vbrc(alias, group=None)),
         ]
     )
-    _expect_error("cannot broadcast unknown (int32, lanes=1)", lambda: _raw_source(body))
+    _expect_error("cannot broadcast unknown (T.int32, lanes=1)", lambda: _raw_source(body))
 
 
 @pytest.mark.pto
 def test_unknown_vmi_origin_diagnosed_at_vci():
-    x = tirx.Var("x", "int32")
-    alias = tirx.Var("alias", "int32")
-    body = tirx.SeqStmt(
+    x = ir.Var("x", "int32")
+    alias = ir.Var("alias", "int32")
+    body = ir.SeqStmt(
         [
-            tirx.Bind(x, tirx.call_intrin("int32", _Op("tl.vmi.vcmax"))),
-            tirx.Bind(alias, x),
-            tirx.Evaluate(
-                tirx.call_intrin(
-                    "int32x128",
+            ir.Bind(x, ir.Call(_Op("tl.vmi.vcmax"), [], ty="int32")),
+            ir.Bind(alias, x),
+            ir.Evaluate(
+                ir.Call(
                     _Op("tl.vmi.vci"),
-                    tirx.Cast("float32", alias),
-                    annotations={"size": 128},
+                    [prim.Cast("float32", alias)],
+                    attrs={"size": 128},
+                    ty="int32x128",
                 )
             ),
         ]
@@ -1467,13 +1483,13 @@ def test_registered_vmi_data_producer_never_enters_scalar_bridge(op_name):
         # which classifies the gather result before printing it (free variables
         # are only rendered by the TIR printer in the diagnostic): it must be
         # VMI data, not scalar/unknown.
-        get = tirx.call_intrin("int32", _Op("tl.vmi.pair_get"), producer, tirx.IntImm("int32", 0))
+        get = ir.Call(_Op("tl.vmi.pair_get"), [producer, ir.IntImm("int32", 0)], ty="int32")
         _expect_error(
             "tl.vmi.pair_get source must be a VMI pair; got VMI data",
-            lambda: _raw_source(tirx.Evaluate(get)),
+            lambda: _raw_source(ir.Evaluate(get)),
         )
         return
-    source = _raw_source(tirx.Evaluate(_vbrc(producer)), params)
+    source = _raw_source(ir.Evaluate(_vbrc(producer)), params)
     vbrc_line = _one(source, "pto.vmi.vbrc(")
     assert "pto.cast(" not in vbrc_line
     assert vbrc_line.endswith(", group=1, size=128)")
@@ -1481,46 +1497,46 @@ def test_registered_vmi_data_producer_never_enters_scalar_bridge(op_name):
 
 @pytest.mark.pto
 def test_vload_lane1_is_vmi_data():
-    producer = tirx.call_intrin("int32", _Op("tl.vmi.vload"))
-    source = _raw_source(tirx.Evaluate(_vbrc(producer)))
+    producer = ir.Call(_Op("tl.vmi.vload"), [], ty="int32")
+    source = _raw_source(ir.Evaluate(_vbrc(producer)))
     assert "pto.cast(" not in _one(source, "pto.vmi.vbrc(")
 
 
 @pytest.mark.parametrize("op_name", VMI_MASK_OPS)
 @pytest.mark.pto
 def test_vmi_mask_producer_is_not_broadcast_as_data(op_name):
-    producer = tirx.call_intrin("boolx128", _Op(f"tl.vmi.{op_name}"))
+    producer = ir.Call(_Op(f"tl.vmi.{op_name}"), [], ty="boolx128")
     _expect_error(
         "tl.vmi.vbrc with group=... requires a VMI vreg; got VMI mask",
-        lambda: _raw_source(tirx.Evaluate(_vbrc(producer))),
+        lambda: _raw_source(ir.Evaluate(_vbrc(producer))),
     )
 
 
 @pytest.mark.parametrize("op_name", VMI_PAIR_OPS)
 @pytest.mark.pto
 def test_vmi_pair_producer_is_not_broadcast_as_data(op_name):
-    producer = tirx.call_intrin("int32x128", _Op(f"tl.vmi.{op_name}"))
+    producer = ir.Call(_Op(f"tl.vmi.{op_name}"), [], ty="int32x128")
     _expect_error(
         "tl.vmi.vbrc with group=... requires a VMI vreg; got VMI pair",
-        lambda: _raw_source(tirx.Evaluate(_vbrc(producer))),
+        lambda: _raw_source(ir.Evaluate(_vbrc(producer))),
     )
 
 
 @pytest.mark.parametrize("op_name", VMI_VOID_OPS)
 @pytest.mark.pto
 def test_vmi_void_producer_is_not_broadcast_as_data(op_name):
-    producer = tirx.call_intrin("void", _Op(f"tl.vmi.{op_name}"))
+    producer = ir.Call(_Op(f"tl.vmi.{op_name}"), [], ty="void")
     _expect_error(
         "tl.vmi.vbrc with group=... requires a VMI vreg; got void",
-        lambda: _raw_source(tirx.Evaluate(_vbrc(producer))),
+        lambda: _raw_source(ir.Evaluate(_vbrc(producer))),
     )
 
 
 @pytest.mark.pto
 def test_pair_get_returns_data_from_pair():
-    pair = tirx.call_intrin("int32x128", _Op("tl.vmi.vintlv"))
-    get = tirx.call_intrin("int32", _Op("tl.vmi.pair_get"), pair, tirx.IntImm("int32", 0))
-    source = _raw_source(tirx.Evaluate(_vbrc(get)))
+    pair = ir.Call(_Op("tl.vmi.vintlv"), [], ty="int32x128")
+    get = ir.Call(_Op("tl.vmi.pair_get"), [pair, ir.IntImm("int32", 0)], ty="int32")
+    source = _raw_source(ir.Evaluate(_vbrc(get)))
     assert _expr(_one(source, "pto.vmi.vbrc(")) == "pto.vmi.vbrc((pto.vmi.vintlv())[0], group=1, size=128)"
 
 
@@ -1539,7 +1555,7 @@ def test_vci_rejects_vmi_data_source():
 def test_vbrc_group_rejects_true_scalar_source():
     _expect_error(
         "tl.vmi.vbrc with group=... requires a VMI vreg; got scalar",
-        lambda: _raw_source(tirx.Evaluate(_vbrc(tirx.IntImm("int32", 0), group=1))),
+        lambda: _raw_source(ir.Evaluate(_vbrc(ir.IntImm("int32", 0), group=1))),
     )
 
 
@@ -1569,12 +1585,12 @@ def test_local_var_store_keeps_scalar_value():
 
 @pytest.mark.pto
 def test_select_branch_rejects_vmi_data():
-    data = tirx.Var("data", "int32")
-    cond = tirx.Var("cond", "bool")
-    body = tirx.SeqStmt(
+    data = ir.Var("data", "int32")
+    cond = ir.Var("cond", "bool")
+    body = ir.SeqStmt(
         [
-            tirx.Bind(data, tirx.call_intrin("int32", _Op("tl.vmi.vcmax"))),
-            tirx.Evaluate(tirx.Select(cond, data, tirx.IntImm("int32", 0))),
+            ir.Bind(data, ir.Call(_Op("tl.vmi.vcmax"), [], ty="int32")),
+            ir.Evaluate(prim.Select(cond, data, ir.IntImm("int32", 0))),
         ]
     )
     _expect_error(
@@ -1588,10 +1604,10 @@ def test_select_branch_rejects_vmi_data():
 # ---------------------------------------------------------------------------
 @pytest.mark.pto
 def test_deep_scalar_expression_chain_is_classified_linearly():
-    x = tirx.Var("x", "int32")
+    x = ir.Var("x", "int32")
     expr = x
     for i in range(200):
-        expr = tirx.Add(expr, tirx.IntImm("int32", i + 1))
-    source = _raw_source(tirx.Evaluate(tirx.call_intrin("int32", _Op("tl.vmi.vci"), expr)), (x,))
+        expr = prim.Add(expr, ir.IntImm("int32", i + 1))
+    source = _raw_source(ir.Evaluate(ir.Call(_Op("tl.vmi.vci"), [expr], ty="int32")), (x,))
     # The scalar bridge proves one classification of the 200-deep chain.
     assert "pto.vmi.vinterpret_cast(pto.vmi.vci(pto.cast(" in source

@@ -40,6 +40,7 @@ def _rng_fill(groups, dtype, distribution, seed=42, seq=7, off=12):
     return main
 
 
+@tilelang.testing.requires_ascend
 @pytest.mark.parametrize("distribution", ["uniform", "normal"])
 @pytest.mark.parametrize("dtype", ["float32", "bfloat16"])
 def test_parallel_rng_is_implicitly_fused_and_bitwise_equal_up_to_layout(dtype, distribution):

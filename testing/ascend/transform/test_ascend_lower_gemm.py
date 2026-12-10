@@ -3,52 +3,47 @@
 import math
 
 import pytest
-from tilelang import tvm, transform as tl_transform
+import tvm_tirx as tvm
+from tvm_tirx import ir, tirx
+from tilelang import transform as tl_transform
 from tilelang.ascend import language as T, transform
 from tilelang.layout import make_ascend_major_k_layout, make_ascend_l0c_layout
-from tvm import tirx
 from testing.ascend._ir import calls, allocated_buffer, kernel
 
 
 def _lower(m, n, k, *, blockscaled=False):
     dtype = "float8_e4m3fn" if blockscaled else "float32"
-    a = tirx.decl_buffer((64, 128), dtype, name="a", scope="shared.l0a")
-    b = tirx.decl_buffer((64, 128), dtype, name="b", scope="shared.l0b")
-    c = tirx.decl_buffer((64, 64), "float32", name="c", scope="shared.l0c")
+    a = tirx.Var("a", tirx.TensorType((64, 128), dtype, "shared.l0a"))
+    b = tirx.Var("b", tirx.TensorType((64, 128), dtype, "shared.l0b"))
+    c = tirx.Var("c", tirx.TensorType((64, 64), "float32", "shared.l0c"))
 
     def region(buffer, rows, cols):
-        return tirx.BufferRegion(buffer, [tvm.ir.Range(0, rows), tvm.ir.Range(0, cols)])
+        return ir.TensorRegion(buffer, [ir.Range(0, rows), ir.Range(0, cols)], ir.TensorRegionType())
 
     bindings = {}
     alloc_buffers = [a, b, c]
     if blockscaled:
-        sfa = tirx.decl_buffer((64, 2), "int16", name="sfa", scope="shared.l0a.sf")
-        sfb = tirx.decl_buffer((64, 2), "int16", name="sfb", scope="shared.l0b.sf")
+        sfa = tirx.Var("sfa", tirx.TensorType((64, 2), "int16", "shared.l0a.sf"))
+        sfb = tirx.Var("sfb", tirx.TensorType((64, 2), "int16", "shared.l0b.sf"))
         alloc_buffers += [sfa, sfb]
-        bindings = {sfa.data: a.data, sfb.data: b.data}
+        bindings = {sfa: a, sfb: b}
         call = T.gemm_blockscaled(
             region(a, m, k), region(b, n, k), region(c, m, n), region(sfa, m, 2), region(sfb, n, 2), transpose_B=True, clear_accum=True
         )
     else:
         call = T.gemm(region(a, m, k), region(b, n, k), region(c, m, n), transpose_B=True, clear_accum=True)
-    body = tirx.Evaluate(call)
-    root = tirx.SBlock(
-        [],
-        [],
-        [],
-        "root",
+    body = ir.Evaluate(call)
+    params = [v for v in tirx.analysis.undefined_vars(body) if not any(v.same_as(buf) for buf in alloc_buffers)]
+    mod = kernel(
         body,
-        alloc_buffers=alloc_buffers,
+        buffers=alloc_buffers,
+        params=params,
         annotations={
             "tl.l0_sf_bindings": bindings,
             "layout_map": {a: make_ascend_major_k_layout(a), b: make_ascend_major_k_layout(b), c: make_ascend_l0c_layout(c)},
         },
     )
-    target = tvm.target.Target("ascend")
-    body = tirx.SBlockRealize([], True, root)
-    before = tirx.PrimFunc(tirx.analysis.undefined_vars(body), body).with_attr("target", target)
-    with target:
-        return transform.AscendLowerTileOp()(tvm.IRModule({"main": before}))
+    return transform.AscendLowerTileOp()(mod)
 
 
 @pytest.mark.parametrize("blockscaled", [False, True], ids=["mad", "blockscaled-mad"])
@@ -58,7 +53,7 @@ def test_mad_uses_region_geometry_without_shrinking_storage(blockscaled, symboli
     k = 128 if blockscaled else 24
     after = _lower(m, n, k, blockscaled=blockscaled)
     (mad,) = calls(after, "tl.ascend_mad_mx" if blockscaled else "tl.ascend_mad")
-    analyzer = tvm.arith.Analyzer()
+    analyzer = tvm.sym.Analyzer()
     for actual, expected in zip(mad.args[3:6], [m, k, n]):
         assert analyzer.can_prove_equal(actual, expected)
     for name in ("a", "b"):
@@ -66,20 +61,20 @@ def test_mad_uses_region_geometry_without_shrinking_storage(blockscaled, symboli
 
 
 def _sf_gemm(case):
-    a = tirx.decl_buffer((2, 3, 32, 128), "float8_e4m3fn", name="a", scope="shared.l0a")
-    a2 = tirx.decl_buffer(a.shape, a.dtype, name="a2", scope="shared.l0a")
-    b = tirx.decl_buffer((32, 128), a.dtype, name="b", scope="shared.l0b")
-    c = tirx.decl_buffer((32, 32), "float32", name="c", scope="shared.l0c")
-    sf = tirx.decl_buffer((2, 3, 32, 2), "uint16", name="sf", scope="shared.l0b.sf" if case == "scope" else "shared.l0a.sf")
-    sb = tirx.decl_buffer((32, 2), "uint16", name="sb", scope="shared.l0b.sf")
-    bindings = {sf.data: a2.data if case == "wrong-data" else a.data, sb.data: b.data}
+    a = tirx.Var("a", tirx.TensorType((2, 3, 32, 128), "float8_e4m3fn", "shared.l0a"))
+    a2 = tirx.Var("a2", tirx.TensorType(a.shape, a.dtype, "shared.l0a"))
+    b = tirx.Var("b", tirx.TensorType((32, 128), a.dtype, "shared.l0b"))
+    c = tirx.Var("c", tirx.TensorType((32, 32), "float32", "shared.l0c"))
+    sf = tirx.Var("sf", tirx.TensorType((2, 3, 32, 2), "uint16", "shared.l0b.sf" if case == "scope" else "shared.l0a.sf"))
+    sb = tirx.Var("sb", tirx.TensorType((32, 2), "uint16", "shared.l0b.sf"))
+    bindings = {sf: a2 if case == "wrong-data" else a, sb: b}
     if case == "missing":
-        del bindings[sf.data]
+        del bindings[sf]
     if case == "duplicate":
-        bindings[tirx.decl_buffer(sf.shape, sf.dtype, scope="shared.l0a.sf").data] = a.data
+        bindings[tirx.Var("sf2", tirx.TensorType(sf.shape, sf.dtype, "shared.l0a.sf"))] = a
 
     def region(buf, mins, extents):
-        return tirx.BufferRegion(buf, [tvm.ir.Range.from_min_extent(m, e) for m, e in zip(mins, extents)])
+        return ir.TensorRegion(buf, [ir.Range.from_min_extent(m, e) for m, e in zip(mins, extents)], ir.TensorRegionType())
 
     ar = region(a, [1, 2, 0, 0], [1, 1, 17, 64 if case == "compact" else 128])
     sr = region(sf, [0 if case == "leading" else 1, 2, 1 if case == "origin" else 0, 0], [1, 1, 17, 1 if case in ("k", "compact") else 2])
@@ -88,7 +83,7 @@ def _sf_gemm(case):
     sbr = region(sb, [0, 0], [32, 1 if case == "compact" else 2])
     call = T.gemm_blockscaled(ar, br, cr, sr, sbr, transpose_B=True, clear_accum=True)
     return kernel(
-        tirx.Evaluate(call),
+        ir.Evaluate(call),
         buffers=[a, a2, b, c, sf, sb],
         annotations={
             "tl.l0_sf_bindings": bindings,
@@ -110,7 +105,7 @@ def _sf_gemm(case):
     ],
 )
 def test_invalid_binding_and_slice_are_rejected(case, diagnostic):
-    with pytest.raises(tvm.error.InternalError, match=diagnostic):
+    with pytest.raises(RuntimeError, match=diagnostic):
         transform.AscendLowerTileOp()(_sf_gemm(case))
 
 
@@ -118,11 +113,11 @@ def test_invalid_binding_and_slice_are_rejected(case, diagnostic):
 def test_matching_leading_indices_and_compact_regions(case):
     after = tl_transform.LowerAccessPtr()(transform.AscendLowerTileOp()(_sf_gemm(case)))
     (mad,) = calls(after, "tl.ascend_mad_mx")
-    analyzer = tvm.arith.Analyzer()
+    analyzer = tvm.sym.Analyzer()
     assert analyzer.can_prove_equal(mad.args[1].args[2], 5 * 32 * 128)
     assert analyzer.can_prove_equal(mad.args[4], 64 if case == "compact" else 128)
 
 
 def test_mismatched_sf_binding_fails_before_layout_inference():
-    with pytest.raises(tvm.error.InternalError, match="is bound to"):
+    with pytest.raises(RuntimeError, match="is bound to"):
         transform.AscendLayoutInference()(_sf_gemm("wrong-data"))
