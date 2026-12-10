@@ -167,9 +167,12 @@ private:
   Stmt VisitStmt_(const SeqStmtNode *op) final {
     struct AssumeGroup {
       std::optional<PrimExpr> e;
+      StringImm message;
+      // Whether the runtime check was recorded with AddEntryCheck.
+      bool checked_at_entry{false};
       std::vector<Stmt> stmts;
     };
-    std::vector<AssumeGroup> groups = {AssumeGroup{std::nullopt, {}}};
+    std::vector<AssumeGroup> groups = {AssumeGroup{}};
     for (size_t i = 0; i < op->seq.size(); i++) {
       // Check before visiting: the EvaluateNode visitor below rewrites a
       // T.assume(...) to Evaluate(0).
@@ -180,66 +183,65 @@ private:
       //    Stmt1
       //    Stmt2
       //    T.assume(cond2)
-      // Each user-authored assume is converted into two nested attributes:
-      // the outer runtime-check marker is consumed by MakePackedAPI, while the
-      // inner tilelang_assume remains available to optimization passes. Buffer
-      // shape/stride assumptions created by AssumeCreator intentionally do not
-      // receive the runtime-check marker because nullable buffers bind missing
-      // symbolic shapes to zero.
+      // Each user-authored assume scopes a tilelang_assume attribute over the
+      // statements that follow it, as a fact for optimization passes. Its
+      // runtime check is recorded on the PrimFunc where MakePackedAPI can
+      // emit it at the kernel entry (see AddEntryCheck), and otherwise is an
+      // outer runtime-check marker, consumed by SplitHostDevice and
+      // MakePackedAPI. Buffer shape/stride assumptions created by
+      // AssumeCreator intentionally get no runtime check because nullable
+      // buffers bind missing symbolic shapes to zero.
       if (auto e = GetAssumeExprInEvaluateForm(stmt)) {
-        groups.push_back(AssumeGroup{*e, {}});
+        std::stringstream ss;
+        ss << "Assume: " << *e;
+        StringImm message(ss.str());
+        bool checked_at_entry = AddEntryCheck(*e, message);
+        groups.push_back(AssumeGroup{*e, message, checked_at_entry, {}});
       } else {
         groups.back().stmts.push_back(VisitStmt(stmt));
       }
     }
-    // Runtime checks of assumes that end the sequence (see below).
-    std::vector<std::pair<PrimExpr, StringImm>> trailing_checks;
+    // Markers of assumes that end the sequence (see below).
+    std::vector<std::pair<PrimExpr, StringImm>> trailing_markers;
     for (size_t i = groups.size(); i--;) {
       auto &g = groups[i];
       if (g.e) {
-        std::stringstream ss;
-        ss << "Assume: " << *(g.e);
-        StringImm message(ss.str());
         if (g.stmts.empty()) {
           // A T.assume(...) at the end of the sequence has no statements to
-          // scope, so it gives the optimizer no fact. Its runtime check still
-          // applies, but a marker on a no-op body would be removed by
-          // RemoveNoOp before SplitHostDevice and MakePackedAPI lift it to the
-          // kernel entry. Its position inside this sequence does not change
-          // where the check runs, so mark the whole sequence instead.
-          trailing_checks.emplace_back(*g.e, message);
+          // scope, so it gives the optimizer no fact. A marker on a no-op
+          // body would be removed by RemoveNoOp; its position inside this
+          // sequence does not change where the check runs, so mark the whole
+          // sequence instead.
+          if (!g.checked_at_entry) {
+            trailing_markers.emplace_back(*g.e, g.message);
+          }
           continue;
         }
         Stmt body = g.stmts.size() == 1 ? g.stmts[0] : SeqStmt(g.stmts);
-        body = AttrStmt(*g.e, tirx::attr::tilelang_assume, message,
+        body = AttrStmt(*g.e, tirx::attr::tilelang_assume, g.message,
                         std::move(body));
-        body = AttrStmt(*g.e, tl::attr::kAssumeRequiresRuntimeCheck, message,
-                        std::move(body));
+        if (!g.checked_at_entry) {
+          body = AttrStmt(*g.e, tl::attr::kAssumeRequiresRuntimeCheck,
+                          g.message, std::move(body));
+        }
         groups[i - 1].stmts.push_back(std::move(body));
       } else {
         ICHECK(i == 0) << "only the first group can have no assume";
       }
     }
     if (groups[0].stmts.empty()) {
-      // Every statement of the sequence is a T.assume(...), so there is no
-      // statement to mark: a marker on Evaluate(0) would be removed by
-      // RemoveNoOp, and the checks would be lost. Keep the checks on the
-      // PrimFunc instead; MakePackedAPI adds them at the kernel entry, which
-      // is also where it puts the checks of marked statements.
-      for (auto it = trailing_checks.rbegin(); it != trailing_checks.rend();
-           ++it) {
-        AddEntryCheck(it->first, it->second);
-      }
+      // Every statement of the sequence is a T.assume(...). Checks that could
+      // not be recorded for the entry are conditional or not host-evaluable,
+      // so their markers would not have been lifted either.
       return Evaluate(0);
     }
     Stmt result = groups[0].stmts.size() == 1 ? groups[0].stmts[0]
                                               : SeqStmt(groups[0].stmts);
-    for (auto &[cond, message] : trailing_checks) {
+    for (auto &[cond, message] : trailing_markers) {
       result = AttrStmt(cond, tl::attr::kAssumeRequiresRuntimeCheck, message,
                         std::move(result));
     }
     return result;
-    // return SeqStmt(groups[0].stmts);
   }
 
   Stmt VisitStmt_(const EvaluateNode *op) final {
@@ -256,14 +258,19 @@ private:
     return Base::VisitStmt_(op);
   }
 
-  // Records the runtime check of an assume that has no statement to mark, so
-  // that MakePackedAPI adds it at the kernel entry. Only does this where a
-  // marker would have been lifted: outside conditional scopes, and for
-  // conditions the host can evaluate at entry.
-  void AddEntryCheck(const PrimExpr &cond, const StringImm &message) {
+  // Records the runtime check of an assume on the PrimFunc, so that
+  // MakePackedAPI adds it at the kernel entry. A marker in the body would only
+  // survive while the statements it scopes do: RemoveNoOp drops it with them
+  // when they become no-ops, e.g. a kernel whose body is a lone T.assume(...).
+  // Only does this where a marker would have been lifted: outside conditional
+  // scopes, and for conditions the host can evaluate at entry. Returns whether
+  // the check was recorded.
+  bool AddEntryCheck(const PrimExpr &cond, const StringImm &message) {
     if (conditional_scope_depth_ == 0 && IsEntryEvaluable(cond)) {
       entry_checks_.push_back({cond, message});
+      return true;
     }
+    return false;
   }
 
   Stmt VisitStmt_(const IfThenElseNode *op) final {
@@ -359,8 +366,8 @@ private:
   }
 
   PrimFunc f;
-  // [condition, message] of runtime checks that have no statement to mark
-  // (see AddEntryCheck); stored on the PrimFunc as
+  // [condition, message] of runtime checks run at the kernel entry (see
+  // AddEntryCheck); stored on the PrimFunc as
   // kAssumeEntryRuntimeChecks.
   std::vector<ffi::Array<PrimExpr>> entry_checks_;
   int conditional_scope_depth_{0};

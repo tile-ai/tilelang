@@ -184,19 +184,22 @@ def test_trailing_assumes_lower_and_run():
 
 
 @tilelang.testing.requires_cuda(support_required="compile-only")
-@pytest.mark.parametrize("lone", [False, True])
-def test_assume_only_sequence_keeps_runtime_checks(lone):
+@pytest.mark.parametrize("case", ["sequence", "lone", "outer"])
+def test_assume_only_sequence_keeps_runtime_checks(case):
     # A sequence made only of assumes has no statement to carry the runtime
     # checks, and RemoveNoOp would drop markers on an empty body. The checks
     # must still reach the host entry. A lone assume is not in a sequence at
-    # all. Lowering without device compilation needs no GPU; the CUDA test
-    # above runs them.
+    # all. An assume before such a kernel scopes only the kernel, which
+    # RemoveNoOp removes. Lowering without device compilation needs no GPU;
+    # the CUDA test above runs them.
     N = T.dynamic("N")
 
     @T.prim_func
     def main(A: T.Tensor((N,), T.float32)):
+        if case == "outer":
+            T.assume(N > 0)
         with T.Kernel(1, threads=32):
-            if not lone:
+            if case == "sequence":
                 T.assume(N > 0)
             T.assume(N % 4 == 0)
 
@@ -207,7 +210,7 @@ def test_assume_only_sequence_keeps_runtime_checks(lone):
     target = Target({"kind": "cuda", "arch": "sm_80"})
     artifact = tilelang.lower(main, target=target, enable_device_compile=False)
     host = artifact.host_mod.script()
-    assert ('"Assume: N > 0"' in host) != lone
+    assert ('"Assume: N > 0"' in host) == (case != "lone")
     assert '"Assume: N % 4 == 0"' in host
 
 
