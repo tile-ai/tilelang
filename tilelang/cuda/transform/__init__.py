@@ -176,6 +176,18 @@ def PersistThreadblock():
     return _ffi_api.PersistThreadblock()  # type: ignore
 
 
+def ReconcileWSAsyncBarriers():
+    """Reconcile warp-specialized producer mbarrier arrivals and SM90+
+    cross-proxy fences against lowered cp.async and generic shared stores.
+
+    Returns
+    -------
+    fpass : tvm.transform.Pass
+        The result pass
+    """
+    return _ffi_api.ReconcileWSAsyncBarriers()  # type: ignore
+
+
 __all__ = [
     "AnnotateDeviceBoundTmaCopies",
     "AutoWarpSpecialization",
@@ -193,4 +205,5 @@ __all__ = [
     "MaterializeWSSchedule",
     "PersistThreadblock",
     "ProducerConsumerWarpSpecialized",
+    "ReconcileWSAsyncBarriers",
 ]
