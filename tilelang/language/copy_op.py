@@ -4,6 +4,7 @@ from __future__ import annotations
 from typing import Literal, Any
 
 from tilelang._typing import BufferLikeType
+from tilelang.utils import side_effect
 from tilelang.utils.language import to_buffer_region
 from tilelang.utils.deprecated import deprecated
 from tilelang.language.frame import get_let_value, has_let_value
@@ -52,6 +53,20 @@ def _normalize_copy_regions(
         axes = getattr(operand, "_slice_axes", range(len(extent)))
         return [extent[i] for i in axes]
 
+    def resolve_let_extent(expr):
+        if not isinstance(expr, tirx.PrimExpr):
+            return expr
+        vmap = {}
+
+        def collect(node):
+            if isinstance(node, tirx.Var) and node not in vmap and has_let_value(node):
+                val = get_let_value(node)
+                if isinstance(val, tirx.PrimExpr) and side_effect(val) <= tirx.CallEffectKind.Pure.value:
+                    vmap[node] = resolve_let_extent(val)
+
+        tirx.stmt_functor.post_order_visit(expr, collect)
+        return tirx.stmt_functor.substitute(expr, vmap) if vmap else expr
+
     src_shape = logical_shape(src, src_extent)
     dst_shape = logical_shape(dst, dst_extent)
     # Explicit + Start-only: Infer shape from another operand.
@@ -60,9 +75,13 @@ def _normalize_copy_regions(
     elif dst_shape is None:
         dst_extent = src_shape
     else:
+        resolved_src_shape = [resolve_let_extent(x) for x in src_shape]
+        resolved_dst_shape = [resolve_let_extent(y) for y in dst_shape]
         analyzer = tvm.arith.Analyzer()
-        if len(src_shape) != len(dst_shape) or not all(analyzer.can_prove_equal(x, y) for x, y in zip(src_shape, dst_shape)):
-            raise ValueError(f"T.copy requires equal logical shapes, got source {src_shape} and destination {dst_shape}")
+        if len(resolved_src_shape) != len(resolved_dst_shape) or not all(
+            analyzer.can_prove_equal(x, y) for x, y in zip(resolved_src_shape, resolved_dst_shape)
+        ):
+            raise ValueError(f"T.copy requires equal logical shapes, got source {resolved_src_shape} and destination {resolved_dst_shape}")
 
     for operand, extent in ((src, src_extent), (dst, dst_extent)):
         if isinstance(operand, tirx.BufferLoad) and len(extent) > len(operand.indices):

@@ -427,6 +427,20 @@ def test_copy_fixed_indices_and_singleton_slices():
             with T.Kernel(1):
                 copy_ref_macro(A[0:1, :8], B[:8])
 
+    @T.prim_func
+    def copy_symbolic_via_ref_macro(A: T.Tensor((2, 16), T.float16), B: T.Tensor((16,), T.float16), n: T.int32):
+        with T.Kernel(1):
+            copy_ref_macro(A[0, : 2 * n], B[: 2 * n])
+
+    assert isinstance(copy_symbolic_via_ref_macro, tvm.tirx.PrimFunc)
+
+    with pytest.raises(ValueError, match="equal logical shapes"):
+
+        @T.prim_func
+        def copy_mismatched_symbolic_via_ref_macro(A: T.Tensor((2, 16), T.float16), B: T.Tensor((16,), T.float16), n: T.int32):
+            with T.Kernel(1):
+                copy_ref_macro(A[0, : 2 * n], B[: 2 * n + 1])
+
 
 @pytest.mark.parametrize("scope", ["global", "shared", "local.fragment"])
 def test_copy_open_slice_and_start_address(scope):
