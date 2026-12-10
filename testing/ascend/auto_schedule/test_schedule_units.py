@@ -1,5 +1,7 @@
 """Schedule units contracts."""
 
+import sys
+
 import pytest
 import tilelang.ascend.transform as ascend_transform
 import tilelang.ascend.transform.z3_scheduler as z3_scheduler
@@ -279,3 +281,15 @@ def test_sf_hazard_uses_the_data_ring_variable_in_the_solver():
     root = next(block for block in nodes(after, tirx.SBlock) if block.name_hint == "tilelang_root")
     versions = root.annotations["tl.buffer_versions_map"]
     assert int(versions[data.data]) == int(versions[sf.data]) == 3
+
+
+def test_verbose_schedule_without_matplotlib(tmp_path, monkeypatch, capsys):
+    monkeypatch.chdir(tmp_path)
+    monkeypatch.setitem(sys.modules, "matplotlib", None)
+    task = dict(num_stages=1, latencies=[1], iis=[1], resource_flags=[1])
+    no_deps = dict(data_deps=[], resource_deps=[], owner_exclusion_deps=[], pipe_order_deps=[])
+    z3_scheduler.z3_schedule_loop_python(**task, **no_deps, buffer_sizes=[], memory_groups=[], verbose=True)
+
+    assert (tmp_path / "debug/schedule_000/schedule_info.json").is_file()
+    saved = [line for line in capsys.readouterr().out.splitlines() if "saved" in line.lower()]
+    assert len(saved) == 1 and saved[0].endswith("schedule_info.json")
