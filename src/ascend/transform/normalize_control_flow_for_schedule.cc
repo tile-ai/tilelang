@@ -216,6 +216,13 @@ private:
     return SeqStmt::Flatten(sequence);
   }
 
+  Stmt VisitStmt_(const AttrStmtNode *op) final {
+    if (op->attr_key == tl::attr::kAscendTask) {
+      return GetRef<AttrStmt>(op);
+    }
+    return StmtExprMutator::VisitStmt_(op);
+  }
+
   Stmt VisitStmt_(const SBlockNode *op) final { return GetRef<SBlock>(op); }
 };
 
