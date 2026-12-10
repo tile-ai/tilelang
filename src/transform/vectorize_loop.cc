@@ -1132,6 +1132,17 @@ class LoopVectorizer : public StmtMutator {
 public:
   Stmt VisitStmt_(const ForNode *op) final {
     if (op->kind == ForKind::kVectorized) {
+      if (CheckContains::StmtContains(op->body, [](const PrimExpr &expr) {
+            const auto *call = expr.as<CallNode>();
+            return call && call->op.same_as(builtin::atomic_add());
+          })) {
+        // Each iteration must perform its own scalar RMW.
+        Stmt body = VisitStmt(op->body);
+        auto loop = CopyOnWrite(op);
+        loop->kind = ForKind::kSerial;
+        loop->body = std::move(body);
+        return For(loop);
+      }
       auto *extent_as_int = op->extent.as<IntImmNode>();
 
       if (!extent_as_int || extent_as_int->value < 1) {

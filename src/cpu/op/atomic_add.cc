@@ -1,11 +1,6 @@
 /*!
  * \file tl/cpu/op/atomic_add.cc
- * \brief CPU implementation for tl.atomicadd lowering (serial RMW).
- *
- * CPU execution is serial, so atomic_add degenerates to a plain
- * read-modify-write (`dst = dst + value`) inside a kSerial loop nest built
- * by cpu::LowerAtomicRMW. See atomic_rmw.h for the full contract
- * (memory_order ignored, use_tma rejected).
+ * \brief CPU lowering for atomic_add over a destination region.
  */
 
 #include "op/atomic_add.h"
