@@ -2,6 +2,8 @@
 
 import re
 
+import pytest
+
 import tilelang
 import tilelang.language as T
 import tilelang.testing
@@ -1278,27 +1280,35 @@ def test_tiled_ws_kcpasync_producer_fallback_reconciles_to_regular_arrive():
 
 
 @tilelang.testing.requires_cuda
-def test_reconcile_ws_async_barriers_detects_value_returning_shared_write():
+@pytest.mark.parametrize("ws_scope", ["kWarpSpecializationScope", "kCustomWarpSpecialization"])
+@pytest.mark.parametrize("arrival", ["cp_async", "regular", "regular_fenced"])
+def test_reconcile_ws_async_barriers_detects_value_returning_shared_write(ws_scope, arrival):
     """Standalone ReconcileWSAsyncBarriers must treat value-returning extern
     calls writing shared memory (e.g. atomic/bind results) as generic writes."""
     from tvm.script import tirx as tir_script
 
     noinc_op = tvm.ir.Op.get("tl.ptx_cp_async_barrier_noinc")
     tma_store_op = tvm.ir.Op.get("tl.tma_store")
+    fence_op = tvm.ir.Op.get("tl.fence_proxy_async")
 
     @tir_script.prim_func
     def raw_ws_extern_write(out: tir_script.Buffer((1,), "int32")):
         tx = tir_script.launch_thread("threadIdx.x", 256)
         smem = tir_script.alloc_buffer((64,), "int32", scope="shared.dyn")
         mbar = tir_script.alloc_buffer((1,), "uint64", scope="shared.barrier")
-        with tir_script.attr(0, "kWarpSpecializationScope", 0):
+        with tir_script.attr(0, ws_scope, 0):
             if tx < 128:
                 prev: tir_script.int32 = tir_script.call_extern(
                     "int32", "custom_atomic_xchg", tir_script.address_of(smem[0]), tir_script.int32(1)
                 )
                 out[0] = prev
-                tir_script.ptx_commit_group()
-                tir_script.call_intrin("handle", noinc_op, mbar[0])
+                if arrival == "cp_async":
+                    tir_script.ptx_commit_group()
+                    tir_script.call_intrin("handle", noinc_op, mbar[0])
+                else:
+                    if arrival == "regular_fenced":
+                        tir_script.call_intrin("handle", fence_op)
+                    tir_script.ptx_arrive_barrier(mbar[0])
             else:
                 tir_script.call_intrin("handle", tma_store_op, tir_script.address_of(smem[0]))
 
@@ -1307,7 +1317,7 @@ def test_reconcile_ws_async_barriers_detects_value_returning_shared_write():
     assert "ptx_commit_group" not in producer_ir, script
     assert "ptx_cp_async_barrier_noinc" not in producer_ir, script
     assert "ptx_arrive_barrier" in producer_ir, script
-    assert "fence_proxy_async" in producer_ir, script
+    assert producer_ir.count("fence_proxy_async") == 1, script
     assert producer_ir.index("custom_atomic_xchg") < producer_ir.index("fence_proxy_async") < producer_ir.index("ptx_arrive_barrier"), (
         script
     )

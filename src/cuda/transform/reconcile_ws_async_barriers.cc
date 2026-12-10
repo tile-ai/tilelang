@@ -662,8 +662,8 @@ private:
     }
 
     if (IsArriveBarrierCall(call)) {
-      bool need_fence = in_auto_ws_ && consumer_uses_async_proxy_ &&
-                        state_.may_have_unfenced_sync_write;
+      bool need_fence =
+          consumer_uses_async_proxy_ && state_.may_have_unfenced_sync_write;
       if (!need_fence) {
         return orig_stmt;
       }
