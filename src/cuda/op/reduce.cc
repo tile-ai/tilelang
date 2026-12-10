@@ -113,6 +113,8 @@ bool RegisterCudaReduce() {
 }
 
 const bool cuda_reduce_registered = RegisterCudaReduce();
+const bool cuda_reduce_fragment_check_registered = RegisterReduceFragmentCheck(
+    MatchCudaReduceTarget, cuda::Reduce::CanLowerFragment);
 
 } // namespace
 
