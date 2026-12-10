@@ -1,5 +1,6 @@
 """Tests for T.transpose shared memory transpose primitive."""
 
+import pytest
 import tilelang
 import tilelang.testing
 import tilelang.language as T
@@ -166,6 +167,39 @@ def test_tilelang_transpose_square():
     run_tilelang_transpose_square(M=128, block_M=128)
     run_tilelang_transpose_square(M=256, block_M=128)
     run_tilelang_transpose_square(M=512, block_M=128)
+
+
+@tilelang.testing.requires_cuda
+def test_tilelang_transpose_in_place_is_rejected():
+    # The parallel lowering of an in-place transpose races and silently
+    # corrupts data, so it must be rejected at compile time.
+    @T.prim_func
+    def main(A: T.Tensor((32, 32), T.float32), B: T.Tensor((32, 32), T.float32)):
+        with T.Kernel(1, threads=128):
+            S = T.alloc_shared((32, 32), T.float32)
+            T.copy(A, S)
+            T.transpose(S, S)
+            T.copy(S, B)
+
+    with pytest.raises(ValueError, match="does not support in-place or overlapping"):
+        tilelang.compile(main, out_idx=[1])
+
+
+@tilelang.testing.requires_cuda
+def test_tilelang_transpose_disjoint_regions_of_one_buffer():
+    # Disjoint regions of the same shared buffer are not in-place and stay
+    # valid, including when the offset depends on a launch variable.
+    @T.prim_func
+    def main(A: T.Tensor((32, 32), T.float32), B: T.Tensor((2, 32, 32), T.float32)):
+        with T.Kernel(2, threads=128) as bx:
+            S = T.alloc_shared((96, 32), T.float32)
+            T.copy(A, S[0:32, 0:32])
+            T.transpose(S[0:32, 0:32], S[(bx + 1) * 32 : (bx + 2) * 32, 0:32])
+            T.copy(S[(bx + 1) * 32 : (bx + 2) * 32, 0:32], B[bx, 0:32, 0:32])
+
+    kernel = tilelang.compile(main, out_idx=[1])
+    a = torch.arange(32 * 32, device="cuda", dtype=torch.float32).reshape(32, 32)
+    torch.testing.assert_close(kernel(a), a.T.expand(2, 32, 32))
 
 
 if __name__ == "__main__":
