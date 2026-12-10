@@ -518,7 +518,8 @@ bool CanProveInverseRoundTrip(const Array<PrimExpr> &input_shape,
                               const Array<Var> &forward_vars,
                               const Array<PrimExpr> &forward_indices,
                               const Array<Var> &backward_vars,
-                              const Array<PrimExpr> &backward_indices) {
+                              const Array<PrimExpr> &backward_indices,
+                              bool allow_padding = false) {
   arith::Analyzer analyzer;
 
   Array<Var> logical_vars;
@@ -563,6 +564,16 @@ bool CanProveInverseRoundTrip(const Array<PrimExpr> &input_shape,
       forward_indices.Map([&](const PrimExpr &e) {
         return SubstituteWithDataTypeLegalization(e, forward_substitution);
       });
+  PrimExpr in_bounds = Bool(true);
+  if (allow_padding) {
+    for (size_t i = 0; i < input_shape.size(); ++i) {
+      in_bounds =
+          And(in_bounds, And(logical_from_physical[i] >=
+                                 make_zero(logical_from_physical[i].dtype()),
+                             logical_from_physical[i] < input_shape[i]));
+    }
+  }
+  With<arith::ConstraintContext> constraint(&analyzer, in_bounds);
   for (size_t i = 0; i < physical_vars.size(); ++i) {
     if (!analyzer.CanProveEqual(recovered_physical[i], physical_vars[i])) {
       return false;
@@ -574,10 +585,11 @@ bool CanProveInverseRoundTrip(const Array<PrimExpr> &input_shape,
 InverseRoundTripResult CheckStaticInverseRoundTrip(
     const Array<PrimExpr> &input_shape, const Array<PrimExpr> &output_shape,
     const Array<Var> &forward_vars, const Array<PrimExpr> &forward_indices,
-    const Array<Var> &backward_vars, const Array<PrimExpr> &backward_indices) {
+    const Array<Var> &backward_vars, const Array<PrimExpr> &backward_indices,
+    bool allow_padding = false) {
   if (CanProveInverseRoundTrip(input_shape, output_shape, forward_vars,
-                               forward_indices, backward_vars,
-                               backward_indices)) {
+                               forward_indices, backward_vars, backward_indices,
+                               allow_padding)) {
     return {InverseRoundTripStatus::kValid, ""};
   }
 
@@ -590,9 +602,10 @@ InverseRoundTripResult CheckStaticInverseRoundTrip(
     return {InverseRoundTripStatus::kUnknown,
             "the layout domain is symbolic or exceeds the exact-check limit"};
   }
-  if (input_domain_size != output_domain_size) {
+  if (allow_padding ? (input_domain_size > output_domain_size)
+                    : (input_domain_size != output_domain_size)) {
     return {InverseRoundTripStatus::kInvalid,
-            "the logical and physical domains have different sizes"};
+            "the logical and physical domains have incompatible sizes"};
   }
 
   for (int64_t linear = 0; linear < input_domain_size; ++linear) {
@@ -629,6 +642,18 @@ InverseRoundTripResult CheckStaticInverseRoundTrip(
               "the inverse map could not be evaluated exactly at physical "
               "coordinate " +
                   FormatIntTuple(physical)};
+    }
+    if (allow_padding) {
+      bool in_bounds = true;
+      for (size_t d = 0; d < input_extents.size(); ++d) {
+        if ((*logical)[d] < 0 || (*logical)[d] >= input_extents[d]) {
+          in_bounds = false;
+          break;
+        }
+      }
+      if (!in_bounds) {
+        continue;
+      }
     }
     auto recovered = EvaluateStaticMap(forward_indices, forward_vars, *logical);
     if (!recovered) {
@@ -1180,14 +1205,19 @@ LayoutNode::InverseWithLevel(bool require_padding_guard) const {
     }
   }
 
-  if (level == arith::IterMapLevel::Bijective) {
+  if (is_static_shape) {
     InverseRoundTripResult round_trip = CheckStaticInverseRoundTrip(
         input_size_, outputs_shape, forward_vars_, forward_index_, output_vars,
-        backward_index);
-    if (round_trip.status == InverseRoundTripStatus::kInvalid) {
+        backward_index, /*allow_padding=*/require_padding_guard);
+    if (round_trip.status == InverseRoundTripStatus::kInvalid ||
+        (require_padding_guard &&
+         round_trip.status != InverseRoundTripStatus::kValid)) {
       std::ostringstream msg;
       msg << "Layout " << DebugOutput()
-          << " has a non-round-tripping inverse: " << round_trip.detail
+          << (round_trip.status == InverseRoundTripStatus::kInvalid
+                  ? " has a non-round-tripping inverse: "
+                  : " could not verify guarded inverse round-trip: ")
+          << round_trip.detail
           << ". Refusing to use an inferred inverse that changes coordinates.";
       throw NormalizeIterException(msg.str());
     }
