@@ -1,5 +1,7 @@
 import pytest
 
+import tilelang
+import tilelang.ascend.language as T
 from tilelang import tvm
 from tilelang.ascend.codegen import PTO_CODEGEN
 from tilelang.backend import create_backend_context, get_backend
@@ -52,6 +54,20 @@ def test_target_kind_is_authoritative_for_ascend():
     assert not target_is_ascend(c_target)
     assert get_backend("cpu").get_pipeline(c_target).name == "c"
     assert get_backend("cpu").get_device_codegen(c_target).name == "c"
+
+
+def test_standalone_transpose_reports_unsupported_ascend_target():
+    @T.prim_func
+    def transpose(A: T.Tensor((64, 32), "float32"), O: T.Tensor((32, 64), "float32")):
+        with T.Kernel(1):
+            src = T.alloc_shared((64, 32), "float32")
+            dst = T.alloc_shared((32, 64), "float32")
+            T.copy(A, src)
+            T.transpose(src, dst)
+            T.copy(dst, O)
+
+    with Target("ascend"), pytest.raises(ValueError, match=r"T\.transpose is not supported on the Ascend backend"):
+        tilelang.lower(transpose)
 
 
 def test_ascend_backend_registries_use_native_kind():
