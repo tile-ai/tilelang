@@ -250,8 +250,8 @@ class WGSparseTensorCoreIntrinEmitter(SparseTensorCoreIntrinEmitter):
                     for i in T.unroll(num_inst_m):
                         e_local_offset = ki * e_stage_elems + i * local_size_e
                         scale_out = T.Select(ki != 0, 1, T.Select(clear_accum, 0, 1))
-                        warp_i = (warp_m // 4) * num_inst_m + i
-                        warp_j = warp_n * num_inst_n + j
+                        warp_i = T.make_warp_uniform(warp_m // 4) * num_inst_m + i
+                        warp_j = T.make_warp_uniform(warp_n) * num_inst_n + j
                         A_offset = (
                             (ki % ak_atom_size) * (micro_size_k // self.SPARSE_FACTOR)
                             + warp_i * 64 * a_swizzle_atom_elems
@@ -395,7 +395,7 @@ class WGSparseTensorCoreIntrinEmitter(SparseTensorCoreIntrinEmitter):
                     for i in T.unroll(num_inst_m):
                         e_local_offset = ki * e_stage_elems + i * local_size_e
                         scale_out = T.Select(ki != 0, 1, T.Select(clear_accum, 0, 1))
-                        warp_j = warp_n * num_inst_n + j
+                        warp_j = T.make_warp_uniform(warp_n) * num_inst_n + j
                         A_offset = ki * warp_rows * local_size_a + i * local_size_a
                         B_offset = (
                             (ki // bk_atom_size) * b_k_panel_elems
