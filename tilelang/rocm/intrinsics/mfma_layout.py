@@ -128,6 +128,69 @@ def shared_16x64_to_local_64x16_layout_B(i, j):
     return thread_id, local
 
 
+def thread_id_shared_access_64x32_to_16x128_layout_A(thread_id, local_id):
+    """FP8/BF8 operand-A layout for gfx950 scaled 16x16x128 MFMA.
+
+    CDNA4 stores the first 16 values from each lane in the lower K=64 half
+    and the next 16 values in the upper K=64 half.  Keeping that register
+    order is required for the instruction's four E8M0 K groups to line up
+    with the data carrier.
+    """
+
+    i = thread_id % 16
+    j = (thread_id // 16) * 16 + (local_id // 16) * 64 + local_id % 16
+    return i, j
+
+
+def shared_16x128_to_local_64x32_layout_A(i, j):
+    thread_id = i + 16 * ((j % 64) // 16)
+    local_id = (j // 64) * 16 + j % 16
+    return thread_id, local_id
+
+
+def thread_id_shared_access_64x32_to_128x16_layout_B(thread_id, local_id):
+    i = (thread_id // 16) * 16 + (local_id // 16) * 64 + local_id % 16
+    j = thread_id % 16
+    return i, j
+
+
+def shared_128x16_to_local_64x32_layout_B(i, j):
+    thread_id = j + 16 * ((i % 64) // 16)
+    local_id = (i // 64) * 16 + i % 16
+    return thread_id, local_id
+
+
+def thread_id_shared_access_64x32_to_16x128_layout_A_fp4(thread_id, local_id):
+    """Packed-FP4 operand-A layout for gfx950 scaled 16x16x128 MFMA.
+
+    Each lane contributes 32 logical FP4 values (16 packed bytes) from one
+    contiguous K slice.  HIP codegen zero-extends those 16 bytes to the
+    intrinsic's 256-bit carrier.
+    """
+
+    i = thread_id % 16
+    j = (thread_id // 16) * 32 + local_id
+    return i, j
+
+
+def shared_16x128_to_local_64x32_layout_A_fp4(i, j):
+    thread_id = i + 16 * (j // 32)
+    local_id = j % 32
+    return thread_id, local_id
+
+
+def thread_id_shared_access_64x32_to_128x16_layout_B_fp4(thread_id, local_id):
+    i = (thread_id // 16) * 32 + local_id
+    j = thread_id % 16
+    return i, j
+
+
+def shared_128x16_to_local_64x32_layout_B_fp4(i, j):
+    thread_id = j + 16 * (i // 32)
+    local_id = i % 32
+    return thread_id, local_id
+
+
 def shared_32x32_to_local_64x16_layout_C(i, j):
     # i=M_row, j=N_col. For v_mfma_i32_32x32x32_i8: tid%32=M_row, tid//32 selects N group.
     tid_high = (j // 4) % 2  # 0 for j in {0-3,8-11,...}, 1 for j in {4-7,12-15,...}

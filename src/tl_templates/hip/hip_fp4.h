@@ -146,6 +146,15 @@ struct __attribute__((aligned(16))) fp4_e2_32_t {
   fp4_e2_16_t y;
 };
 
+// The gfx950 scaled MFMA takes a 256-bit carrier even for 32 logical FP4
+// values, whose packed representation occupies only the low 128 bits.  Keep
+// the high half explicitly zero rather than reading past the packed fragment.
+TL_DEVICE int32x8 tl_mfma_fp4_operand(const void *src) {
+  int32x8 result = {0, 0, 0, 0, 0, 0, 0, 0};
+  __builtin_memcpy(&result, src, 16);
+  return result;
+}
+
 // ---------------------------------------------------------------------------
 // Pack helpers
 // ---------------------------------------------------------------------------
