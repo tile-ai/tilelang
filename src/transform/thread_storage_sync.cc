@@ -275,6 +275,7 @@ public:
   struct Result {
     SyncConstraintMap constraints;
     std::unordered_set<size_t> used_barrier_ids;
+    bool has_runtime_barrier_id = false;
   };
 
   static Result Collect(const Stmt &stmt) {
@@ -305,12 +306,25 @@ private:
   void VisitExpr_(const CallNode *op) final {
     // Reserve IDs from earlier ThreadSync runs and explicit partial syncs so
     // newly assigned barriers never alias them.
-    if (op->op.same_as(builtin::tvm_storage_sync()) && op->args.size() == 3) {
-      if (const auto *id = op->args[1].as<IntImmNode>()) {
-        result_.used_barrier_ids.insert(static_cast<size_t>(id->value));
+    if (op->op.same_as(builtin::tvm_storage_sync()) &&
+        (op->args.size() == 2 || op->args.size() == 3)) {
+      if (const auto *scope = op->args[0].as<StringImmNode>();
+          scope && (scope->value == "shared" || scope->value == "shared.dyn")) {
+        ReserveBarrierId_(op->args[1]);
       }
+    } else if (op->op.same_as(tl::named_barrier_arrive()) &&
+               op->args.size() == 2) {
+      ReserveBarrierId_(op->args[0]);
     }
     ConstrVisitor::VisitExpr_(op);
+  }
+
+  void ReserveBarrierId_(const PrimExpr &value) {
+    if (const auto *id = value.as<IntImmNode>()) {
+      result_.used_barrier_ids.insert(static_cast<size_t>(id->value));
+    } else {
+      result_.has_runtime_barrier_id = true;
+    }
   }
 
   void VisitStmt_(const SBlockNode *op) final {
@@ -1192,6 +1206,7 @@ public:
     auto collected = SyncConstraintCollector::Collect(stmt);
     rewriter.sync_constraints_ = std::move(collected.constraints);
     rewriter.used_barrier_ids_ = std::move(collected.used_barrier_ids);
+    rewriter.has_runtime_barrier_id_ = collected.has_runtime_barrier_id;
     return rewriter(std::move(stmt));
   }
 
@@ -1456,6 +1471,10 @@ private:
       return it->second;
     }
 
+    ICHECK(!has_runtime_barrier_id_)
+        << "[ThreadSync] Cannot allocate a partial sync without risking a "
+           "collision with an explicit runtime barrier ID.";
+
     size_t barrier_id =
         static_cast<size_t>(ReservedNamedBarriers::kFirstUsedBarrier);
     while (used_barrier_ids_.count(barrier_id)) {
@@ -1550,6 +1569,7 @@ private:
   // Named-barrier ids already taken in this function, including those assigned
   // by an earlier ThreadSync run for another storage scope.
   std::unordered_set<size_t> used_barrier_ids_;
+  bool has_runtime_barrier_id_ = false;
   Array<IterVar> env_threads_;
   int warp_size_;
   bool supports_partial_sync_;

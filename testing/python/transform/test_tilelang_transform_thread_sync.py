@@ -1935,6 +1935,76 @@ def test_partial_sync_respects_named_barrier_limit(reserved_count):
         assert {int(call.args[1]) for call in syncs} == set(range(3, 16))
 
 
+@pytest.mark.parametrize("primitive", ["sync2", "sync3", "arrive"])
+@pytest.mark.parametrize("generated", [False, True])
+def test_partial_sync_runtime_explicit_id_only_blocks_new_allocation(primitive, generated):
+    @T.prim_func(private=True)
+    def func(barrier_id: T.int32):
+        tx = T.launch_thread("threadIdx.x", 128)
+        ty = T.launch_thread("threadIdx.y", 1)
+        tz = T.launch_thread("threadIdx.z", 1)
+        if tx < 64:
+            T.evaluate(T.call_intrin("int32", "tirx.tvm_storage_sync", "shared", barrier_id, 64))
+        else:
+            T.tvm_storage_sync("shared")
+
+    def rewrite_call(node):
+        if node.op.same_as(tvm.ir.Op.get("tirx.tvm_storage_sync")) and len(node.args) == 3:
+            if primitive == "sync2":
+                return tirx.Call(node.dtype, node.op, node.args[:2])
+            if primitive == "arrive":
+                return tirx.call_intrin("handle", tvm.ir.Op.get("tl.named_barrier_arrive"), node.args[1], node.args[2])
+        return node
+
+    body = tirx.stmt_functor.ir_transform(func.body, None, rewrite_call, ["tirx.Call"])
+    if primitive == "sync2":
+        # A sync without an explicit count is reached by the whole CTA.
+        (explicit,) = _storage_syncs(func.with_body(body), arg_count=2)
+
+        def move_full_sync(node):
+            statements = [tirx.Evaluate(explicit)]
+            if generated:
+                statements.append(tirx.IfThenElse(node.condition, node.else_case, None))
+            return tirx.SeqStmt(statements) if generated else statements[0]
+
+        body = tirx.stmt_functor.ir_transform(body, None, move_full_sync, ["tirx.IfThenElse"])
+    elif not generated:
+        body = tirx.stmt_functor.ir_transform(
+            body, None, lambda node: tirx.IfThenElse(node.condition, node.then_case, None), ["tirx.IfThenElse"]
+        )
+    mod = tvm.IRModule({"main": func.with_body(body)})
+    if generated:
+        with pytest.raises(Exception, match="collision with an explicit runtime barrier ID"):
+            tilelang.transform.ThreadSync("shared")(mod)
+    else:
+        lowered = tilelang.transform.ThreadSync("shared")(mod)["main"]
+        op = "tl.named_barrier_arrive" if primitive == "arrive" else "tirx.tvm_storage_sync"
+        (call,) = collect_calls(lowered, op=op)
+        assert call.args[0 if primitive == "arrive" else 1].same_as(lowered.params[0])
+
+
+@pytest.mark.parametrize("primitive", ["sync2", "arrive"])
+def test_partial_sync_reserves_other_explicit_named_barrier_forms(primitive):
+    @T.prim_func(private=True)
+    def func():
+        tx = T.launch_thread("threadIdx.x", 64)
+        if tx < 32:
+            T.tvm_storage_sync("shared")
+
+    def add_explicit(node):
+        if primitive == "sync2":
+            explicit = tirx.call_intrin("int32", "tirx.tvm_storage_sync", "shared", 3)
+        else:
+            explicit = tirx.call_intrin("handle", tvm.ir.Op.get("tl.named_barrier_arrive"), 3, 64)
+        return tirx.SeqStmt([tirx.Evaluate(explicit), node])
+
+    body = tirx.stmt_functor.ir_transform(func.body, None, add_explicit, ["tirx.IfThenElse"])
+    lowered = tilelang.transform.ThreadSync("shared")(tvm.IRModule({"main": func.with_body(body)}))["main"]
+    (generated,) = _storage_syncs(lowered, arg_count=3)
+    assert int(generated.args[1]) == 4
+    assert int(generated.args[2]) == 32
+
+
 def test_partial_sync_combined_scopes_reserve_explicit_ids():
     """An explicit ID stays reserved even when it has the same participants."""
 
