@@ -6,6 +6,7 @@ from typing import Literal, Any
 from tilelang._typing import BufferLikeType
 from tilelang.utils.language import to_buffer_region
 from tilelang.utils.deprecated import deprecated
+from tilelang.language.frame import get_let_value, has_let_value
 from tilelang.language.utils import get_extent, buffer_region_to_tile_region, _normalize_annotations
 import tvm
 from tvm import ir, tirx
@@ -17,6 +18,14 @@ def _normalize_copy_regions(
     tirx.BufferRegion | tirx.BufferLoad | tirx.Buffer,
     tirx.BufferRegion | tirx.BufferLoad | tirx.Buffer,
 ]:
+    def resolve_let_operand(operand: BufferLikeType) -> BufferLikeType:
+        while isinstance(operand, tirx.Var) and has_let_value(operand):
+            operand = get_let_value(operand)
+        return operand
+
+    src = resolve_let_operand(src)
+    dst = resolve_let_operand(dst)
+
     # If both side are buffers, we should make sure their shapes are equal
     if isinstance(src, tirx.Buffer) and isinstance(dst, tirx.Buffer):
         ir.assert_structural_equal(src.shape, dst.shape)
