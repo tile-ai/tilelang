@@ -5,6 +5,7 @@ import torch
 from tilelang import DataType
 from quantize import (
     _tir_packed_int_to_int_convert,
+    _tir_packed_to_unsigned_convert,
 )
 
 
@@ -73,6 +74,9 @@ def dequantize_gemv(
         assert import_source is not None, "lop3_intrin_info is not found"
         assert func_name is not None, "lop3_intrin_info is not found"
         import_source = import_source
+    else:
+        converter = _tir_packed_to_unsigned_convert if source_format == "uint" else _tir_packed_int_to_int_convert
+        unpack_weight = converter(storage_type, storage_nbit)
 
     @T.prim_func
     def main(
@@ -119,7 +123,7 @@ def dequantize_gemv(
                     )
                 else:
                     for ki in T.serial(micro_size_k):
-                        B_dequantize_local[ki] = _tir_packed_int_to_int_convert(storage_type, storage_nbit)(
+                        B_dequantize_local[ki] = unpack_weight(
                             num_bits, B_quant_local[ki // num_elems_per_byte], ki % num_elems_per_byte, in_dtype
                         )
 
