@@ -404,6 +404,20 @@ static std::string GetAscendFP8Type(DataType type) {
   return stream.str();
 }
 
+static bool UsesPackedSimtVectorCarrier(DataType dtype) {
+  int lanes = dtype.lanes();
+  if (lanes <= 1) {
+    return false;
+  }
+  const bool is_packed_16 = (dtype.is_float16() || dtype.is_bfloat16()) &&
+                            lanes <= 8 && lanes % 2 == 0;
+  const bool is_packed_predicate =
+      dtype.is_bool() && lanes > 4 && lanes <= 8 && lanes % 2 == 0;
+  const bool is_packed_fp8 = tl::IsAscendVectorizableFP8(dtype) &&
+                             (lanes == 2 || lanes == 4 || lanes == 8);
+  return is_packed_16 || is_packed_predicate || is_packed_fp8;
+}
+
 static std::string GetAscendFP8ScalarValueType(DataType type) {
   if (type.is_float8_e4m3() || type.is_float8_e4m3fn()) {
     return "tl::float_e4m3_t";
@@ -1174,19 +1188,10 @@ void CodeGenTileLangAscend::VisitExpr_(const BroadcastNode *op,
     }
   }
 
-  // Legacy packed broadcast carriers do not denote addressable SIMT vectors,
-  // so materialize them lane by lane.
-  const bool is_packed_16 =
-      (op->dtype.is_float16() || op->dtype.is_bfloat16()) && lanes <= 8 &&
-      lanes % 2 == 0;
-  const bool is_packed_predicate =
-      op->dtype.is_bool() && lanes > 4 && lanes <= 8 && lanes % 2 == 0;
-  if (is_packed_16 || is_packed_predicate) {
-    // Small FP16/BF16 vectors and wide predicates use uint carriers in
-    // generated Ascend C. Materialize the carrier lane by lane instead of
-    // relying on constructors whose argument count follows the carrier rather
-    // than the logical lane count. Larger vectors are CCE SIMD registers and
-    // must be produced by SIMD intrinsics such as vdup.
+  // Packed SIMT vector carriers (FP16/BF16, wide predicates, FP8) use integer
+  // carrier types whose constructor arity or typedef name does not match
+  // `make_<type>(lane_0, ..., lane_{N-1})`, so materialize them lane by lane.
+  if (UsesPackedSimtVectorCarrier(op->dtype)) {
     TVM_FFI_ICHECK_LE(lanes, 8)
         << "Ascend packed Broadcast supports at most 8 lanes outside SIMD "
            "intrinsics, got "
@@ -1220,6 +1225,42 @@ void CodeGenTileLangAscend::VisitExpr_(const RampNode *op,
                                        std::ostream &os) { // NOLINT(*)
   int lanes = static_cast<int>(Downcast<IntImm>(op->lanes)->value);
   ValidateGenericVectorType("Ramp", op->dtype);
+  if (UsesPackedSimtVectorCarrier(op->dtype)) {
+    TVM_FFI_ICHECK_LE(lanes, 8)
+        << "Ascend packed Ramp supports at most 8 lanes outside SIMD "
+           "intrinsics, got "
+        << op->dtype;
+    std::string result = name_supply_->FreshName("_");
+    PrintIndent();
+    PrintType(op->dtype, stream);
+    stream << ' ' << result << ";\n";
+    SSAOperationScope ssa_scope(this);
+    std::string base = SSAGetID(PrintExpr(op->base), op->base.dtype());
+    std::string stride = SSAGetID(PrintExpr(op->stride), op->stride.dtype());
+    if (op->dtype.is_vector_bool()) {
+      for (int i = 0; i < lanes; ++i) {
+        std::string lane_str =
+            i == 0 ? base : "((" + base + ") || (" + stride + "))";
+        PrintVecElemStore(result, op->dtype, i, lane_str);
+      }
+    } else {
+      tirx::Var base_var("ramp_base", op->base.dtype());
+      tirx::Var stride_var("ramp_stride", op->stride.dtype());
+      var_idmap_[base_var.get()] = base;
+      var_idmap_[stride_var.get()] = stride;
+      for (int i = 0; i < lanes; ++i) {
+        PrimExpr lane_expr =
+            i == 0
+                ? PrimExpr(base_var)
+                : (base_var + stride_var * make_const(op->stride.dtype(), i));
+        PrintVecElemStore(result, op->dtype, i, PrintExpr(lane_expr));
+      }
+      var_idmap_.erase(base_var.get());
+      var_idmap_.erase(stride_var.get());
+    }
+    os << result;
+    return;
+  }
   os << "make_";
   PrintType(op->dtype, os);
   os << '(';
