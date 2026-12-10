@@ -38,5 +38,28 @@ def test_gqa_decode_varlen_logits_with_one_key_and_sink():
     torch.testing.assert_close(scores, weights.to(scores.dtype))
 
 
+@tilelang.testing.requires_cuda
+def test_gqa_decode_varlen_logits_with_descending_block_maxima():
+    heads, kv_heads, head_dim = 32, 8, 128
+    block_size = 128
+    key_count = 2 * block_size
+    q = torch.zeros((1, heads, head_dim), device="cuda", dtype=torch.float16)
+    k = torch.zeros((key_count, kv_heads, head_dim), device="cuda", dtype=torch.float16)
+    q[..., 0] = 8
+    k[:block_size, :, 0] = 128
+    v = torch.ones_like(k)
+    offsets = torch.tensor([0, key_count], device="cuda", dtype=torch.int32)
+    sink = torch.full((heads,), 100.0, device="cuda")
+
+    decode = example_gqa_decode_varlen_logits.flashattn(1, heads, kv_heads, key_count, key_count, head_dim, True, block_N=block_size)
+    output, scores = decode(q, k, v, offsets, sink)
+    expected, weights = example_gqa_decode_varlen_logits.ref_attention(
+        q.float(), k.transpose(0, 1).unsqueeze(0).float(), v.transpose(0, 1).unsqueeze(0).float(), offsets[1:], heads, sink
+    )
+    torch.testing.assert_close(output, expected.to(output.dtype))
+    pooled_weights = weights.reshape(1, heads, 2, block_size).amax(dim=-1)
+    torch.testing.assert_close(scores, pooled_weights.to(scores.dtype))
+
+
 if __name__ == "__main__":
     tilelang.testing.main()

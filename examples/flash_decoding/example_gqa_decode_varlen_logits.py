@@ -101,6 +101,7 @@ def flashattn(
                 T.reduce_max(acc_s, scores_max, dim=1, clear=False)
                 T.copy(scores_max, S_shared[:, k])
                 for i in T.Parallel(block_H):
+                    scores_max[i] = T.max(scores_max[i], scores_max_prev[i])
                     scores_scale[i] = T.exp2(scores_max_prev[i] * scale - scores_max[i] * scale)
                 for i, j in T.Parallel(block_H, block_N):
                     acc_s[i, j] = T.exp2(acc_s[i, j] * scale - scores_max[i] * scale)
