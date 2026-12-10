@@ -541,7 +541,7 @@ ConstrSet AlphaRenameConstrSetLets(const ConstrSet &cset,
   out.constrs_.reserve(cset.constrs_.size());
   for (const Constr &c : cset.constrs_) {
     if (c.kind == Constr::kConstr) {
-      out.constrs_.emplace_back(renamer(c.value), c.is_assume);
+      out.constrs_.emplace_back(renamer(c.value), c.is_assume, c.is_assertion);
     } else if (c.kind == Constr::kBindValue) {
       out.constrs_.emplace_back(c.var, renamer(c.value));
     } else {
@@ -637,7 +637,8 @@ ThreadGuards AnalyzeThreadGuards(const ConstrSet &context,
     // are no enclosing guard predicates or non-thread loop ranges.
     bool has_guard_or_loop = std::any_of(
         context.constrs_.begin(), context.constrs_.end(), [&](const Constr &c) {
-          return (c.kind == Constr::kConstr && !c.is_assume) ||
+          return (c.kind == Constr::kConstr && !c.is_assume &&
+                  !c.is_assertion) ||
                  (c.kind == Constr::kBindRange && !is_env_thread(c.var));
         });
     if (!has_guard_or_loop) {
@@ -652,12 +653,13 @@ ThreadGuards AnalyzeThreadGuards(const ConstrSet &context,
     auto condition_property = checker.Analyze(condition);
     bool reads_private = condition_property.reads_private_storage;
     if (reads_private) {
-      // Values at a constant private index may still vary by lane. Keep
-      // whole-guard classification so a combined private/thread guard stays
-      // runtime-divergent, while still collecting static thread predicates for
-      // split-warp validation in the rewriter.
+      // Preserve the existing uniform-fragment convention for private loads at
+      // uniform indices, and classify the other conjuncts independently.
       guards.reusable = false;
-      guards.runtime_divergent |= !condition_property.block_uniform;
+      // Keep the planner's conservative handling of combined private/thread
+      // guards; the rewriter also knows their static participant set.
+      guards.runtime_divergent |=
+          branch.defined() && !condition_property.block_uniform;
     }
 
     Array<PrimExpr> conjuncts;
@@ -672,6 +674,7 @@ ThreadGuards AnalyzeThreadGuards(const ConstrSet &context,
       if (!property.runtime && !property.block_uniform) {
         guards.predicates.push_back(conjunct);
       } else if (reads_private) {
+        guards.runtime_divergent |= !property.block_uniform;
         continue;
       } else if (property.block_uniform ||
                  (property.reusable &&
@@ -714,8 +717,8 @@ ThreadGuards AnalyzeThreadGuards(const ConstrSet &context,
         }
       }
       guards.uniform_premises.constrs_.push_back(fact);
-    } else if (fact.is_assume) {
-      // Assumptions state facts rather than branching control flow.
+    } else if (fact.is_assume || fact.is_assertion) {
+      // Assumptions and successful assertions are facts, not branches.
       auto assume_prop = checker.Analyze(fact.value);
       reads_private = assume_prop.reads_private_storage;
       if (assume_prop.block_uniform && assume_prop.reusable && !reads_private) {
@@ -1115,9 +1118,31 @@ EvaluateThreadGuards(const ThreadGuards &guards,
     int64_t active_lanes = 0;
     for (int64_t thread = start; thread < end; ++thread) {
       eval.BeginThread(x, y, z);
+      std::optional<arith::Analyzer> constant_folder;
       bool active = true;
       for (const PrimExpr &predicate : predicates) {
         auto val = eval(predicate);
+        if (!val) {
+          // Keep integer predicates allocation-free. For other scalar types,
+          // use the existing folder with exact coordinates and SSA bindings
+          // instead of duplicating floating-point semantics in the evaluator.
+          if (!constant_folder) {
+            constant_folder.emplace();
+            for (const auto &[var, value] : guards.binds) {
+              constant_folder->Bind(GetRef<Var>(var), value);
+            }
+            const std::array<int64_t, 3> coords{x, y, z};
+            for (size_t axis = 0; axis < axes.size(); ++axis) {
+              constant_folder->Bind(
+                  axes[axis]->var,
+                  make_const(axes[axis]->var.dtype(), coords[axis]));
+            }
+          }
+          PrimExpr folded = constant_folder->Simplify(predicate);
+          if (const int64_t *value = as_const_int(folded)) {
+            val = *value;
+          }
+        }
         ICHECK(val.has_value())
             << "[ThreadSync] Cannot determine partial sync participants for "
                "thread-dependent condition: "
@@ -1331,10 +1356,13 @@ private:
                  "not warp-uniform.";
         }
       }
-      if (static_group && (!guards.runtime_divergent || !static_group->full)) {
+      ICHECK(!guards.runtime_divergent) << "[ThreadSync] Cannot determine the "
+                                           "number of participating threads "
+                                           "under a runtime-divergent guard.";
+      if (static_group) {
         group = static_group;
-        reusable = guards.reusable && !guards.runtime_divergent;
-      } else if (!guards.runtime_divergent && guards.predicates.empty()) {
+        reusable = guards.reusable;
+      } else if (guards.predicates.empty()) {
         return Evaluate(call);
       }
     }
@@ -1358,10 +1386,7 @@ private:
         arith::Analyzer full_analyzer;
         analyzed_guards->uniform_premises.Populate(full_analyzer);
         if (full_analyzer.CanProve(unresolved_pred)) {
-          if (!analyzed_guards->runtime_divergent) {
-            return Evaluate(call);
-          }
-          unresolved_pred = PrimExpr();
+          return Evaluate(call);
         }
       }
       if (unresolved_pred.defined()) {

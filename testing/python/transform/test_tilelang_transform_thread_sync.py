@@ -1417,7 +1417,9 @@ def test_partial_sync_let_expression_guard(mode, capfd):
         assert len(syncs) == 1
 
 
-@pytest.mark.parametrize("case", ["bind_dynamic", "bind_symbolic_split", "outer_constr"])
+@pytest.mark.parametrize(
+    "case", ["bind_dynamic", "bind_symbolic_split", "outer_constr", "outer_runtime_constr", "outer_runtime_warp_constr"]
+)
 def test_partial_sync_let_in_enclosing_context(case, capfd):
     """Let bindings inside enclosing binds/constraints must be alpha-renamed across threads."""
 
@@ -1432,7 +1434,7 @@ def test_partial_sync_let_in_enclosing_context(case, capfd):
             if case == "bind_dynamic":
                 shared[tx] = tx
                 out[0] = shared[tx ^ 1]
-            elif case == "outer_constr":
+            elif case in ("outer_constr", "outer_runtime_constr", "outer_runtime_warp_constr"):
                 T.tvm_storage_sync("shared")
                 T.tvm_storage_sync("shared.dyn")
             else:
@@ -1449,15 +1451,25 @@ def test_partial_sync_let_in_enclosing_context(case, capfd):
         if case == "bind_symbolic_split":
             cond = tirx.And(tirx.And(tx < 64, k > 1), k <= 33)
             return tirx.SeqStmt([tirx.Bind(k, tirx.Let(w, tx + 1, w)), tirx.IfThenElse(cond, node.then_case, None)])
+        if case == "outer_runtime_constr":
+            gate = tx < n_param
+        elif case == "outer_runtime_warp_constr":
+            gate = tx // 32 < n_param
+        else:
+            gate = n_param > 0
         return tirx.IfThenElse(
             tirx.Let(w, tx + 1, tirx.EQ(w, tx + 1)),
-            tirx.IfThenElse(tirx.And(tx < 64, tx < n_param), node.then_case, None),
+            tirx.IfThenElse(tirx.And(tx < 64, gate), node.then_case, None),
             None,
         )
 
     func = func.with_body(tirx.stmt_functor.ir_transform(func.body, None, rewrite, ["tirx.IfThenElse"]))
     mod = tvm.IRModule({"main": func})
-    if case == "bind_symbolic_split":
+    if case in ("outer_runtime_constr", "outer_runtime_warp_constr"):
+        # n=32 or n=1 respectively admits only 32 lanes; a count of 64 is unsafe.
+        with pytest.raises(Exception, match="runtime-divergent guard"):
+            tilelang.transform.ThreadSync(["shared", "shared.dyn"])(mod)
+    elif case == "bind_symbolic_split":
         with pytest.raises(Exception, match="not warp-uniform"):
             tilelang.transform.ThreadSync("shared")(mod)
     elif case == "bind_dynamic":
@@ -1471,7 +1483,8 @@ def test_partial_sync_let_in_enclosing_context(case, capfd):
         dyn_syncs = _storage_syncs(lowered, "shared.dyn", arg_count=3)
         assert len(shared_syncs) == 1 and len(dyn_syncs) == 1
         _assert_partial_sync_params(shared_syncs + dyn_syncs, 64)
-        assert int(shared_syncs[0].args[1]) != int(dyn_syncs[0].args[1])
+        # Both barriers have the same fixed participants under the same uniform gate.
+        assert int(shared_syncs[0].args[1]) == int(dyn_syncs[0].args[1])
         assert not _storage_syncs(lowered, "shared") and not _storage_syncs(lowered, "shared.dyn")
 
 
@@ -1548,6 +1561,42 @@ def test_partial_sync_hoists_under_thread_dependent_loop_range(case, capfd):
     (guard,) = collect_nodes(lowered, tirx.IfThenElse)
     assert "Hoisting sync out of an if" in capfd.readouterr().err
     assert not _storage_syncs(guard.then_case)
+
+
+@pytest.mark.parametrize("bound", [64, 65, 128])
+@pytest.mark.parametrize("use_bind", [False, True])
+def test_partial_sync_float_thread_guard(bound, use_bind):
+    @T.prim_func(private=True)
+    def func():
+        tx = T.launch_thread("threadIdx.x", 128)
+        ty = T.launch_thread("threadIdx.y", 1)
+        tz = T.launch_thread("threadIdx.z", 1)
+        if tx < 64:
+            T.tvm_storage_sync("shared")
+
+    tx = _thread_var(func)
+    value = tirx.Cast("float32", tx)
+    var = tirx.Var("float_tx", "float32")
+    condition = (var if use_bind else value) < tirx.FloatImm("float32", float(bound))
+
+    def rewrite(node):
+        guarded = tirx.IfThenElse(condition, node.then_case, None)
+        return tirx.SeqStmt([tirx.Bind(var, value), guarded]) if use_bind else guarded
+
+    func = func.with_body(tirx.stmt_functor.ir_transform(func.body, None, rewrite, ["tirx.IfThenElse"]))
+    mod = tvm.IRModule({"main": func})
+    if bound == 65:
+        with pytest.raises(Exception, match="not warp-uniform"):
+            tilelang.transform.ThreadSync("shared")(mod)
+    else:
+        lowered = tilelang.transform.ThreadSync("shared")(mod)["main"]
+        if bound == 128:
+            assert len(_storage_syncs(lowered)) == 1
+            assert not _storage_syncs(lowered, arg_count=3)
+        else:
+            (sync,) = _storage_syncs(lowered, arg_count=3)
+            _assert_partial_sync_params([sync], 64)
+            assert not _storage_syncs(lowered)
 
 
 @pytest.mark.parametrize("case", ["bfloat16", "float32_cast"])
@@ -1667,9 +1716,9 @@ def test_partial_sync_runtime_divergent_with_statically_full_uint64_guard():
             if tirx.bitwise_not(tirx.Cast("uint64", tx)) > tirx.IntImm("uint64", 0):
                 T.tvm_storage_sync("shared")
 
-    lowered = tilelang.transform.ThreadSync("shared")(tvm.IRModule({"main": func}))["main"]
-    assert len(_storage_syncs(lowered)) == 1
-    assert not _storage_syncs(lowered, arg_count=3)
+    # The inner predicate is true for every thread, but only warp zero reaches it.
+    with pytest.raises(Exception, match="runtime-divergent guard"):
+        tilelang.transform.ThreadSync("shared")(tvm.IRModule({"main": func}))
 
 
 @pytest.mark.parametrize("form", ["full_and", "full_or", "partial_and", "or", "xor", "not"])
@@ -1705,8 +1754,7 @@ def test_boolean_bitwise_guard(form):
         assert len(syncs) == 1
 
 
-@pytest.mark.parametrize("case", ["float_cast", "overshift"])
-def test_partial_sync_rejects_unresolved_static_guard(case):
+def test_partial_sync_rejects_overshift():
     @T.prim_func(private=True)
     def func():
         tx = T.launch_thread("threadIdx.x", 128)
@@ -1716,20 +1764,17 @@ def test_partial_sync_rejects_unresolved_static_guard(case):
             T.tvm_storage_sync("shared")
 
     tx = _thread_var(func)
-    if case == "float_cast":
-        cond = tirx.LT(tirx.Cast("float32", tx), tirx.FloatImm("float32", 64.0))
-    else:
-        cond = tirx.EQ(
-            tirx.Call("int32", tvm.ir.Op.get("tirx.shift_left"), [tx, tirx.IntImm("int32", 32)]),
-            tirx.IntImm("int32", 0),
-        )
+    cond = tirx.EQ(
+        tirx.Call("int32", tvm.ir.Op.get("tirx.shift_left"), [tx, tirx.IntImm("int32", 32)]),
+        tirx.IntImm("int32", 0),
+    )
     func = func.with_body(
         tirx.stmt_functor.ir_transform(
             func.body, None, lambda node: tirx.IfThenElse(cond, node.then_case, node.else_case), ["tirx.IfThenElse"]
         )
     )
     mod = tvm.IRModule({"main": func})
-    with pytest.raises(Exception, match="Cannot determine partial sync participants"):
+    with pytest.raises(Exception, match="Shift amount must be non-negative and less than 32"):
         tilelang.transform.ThreadSync("shared")(mod)
 
 
@@ -1757,19 +1802,20 @@ def test_partial_sync_visits_each_use_of_a_shared_statement():
     assert not _storage_syncs(lowered)
 
 
-def test_partial_sync_leaves_implicit_warp_index_to_backend():
+def test_partial_sync_preserves_explicit_count_under_implicit_warp_index():
     @T.prim_func(private=True)
     def func():
         tx = T.launch_thread("threadIdx.x", 16)
         ty = T.launch_thread("threadIdx.y", 4)
         tz = T.launch_thread("threadIdx.z", 1)
         if T.call_intrin("int32", tirx.op.Op.get("tl.get_warp_idx")) == 0:
-            T.tvm_storage_sync("shared")
+            T.evaluate(T.call_intrin("int32", "tirx.tvm_storage_sync", "shared", 1, 32))
 
     target = tvm.target.Target({"kind": "cuda", "arch": "sm_90", "keys": ["cuda", "cutedsl"]})
     lowered = tilelang.transform.ThreadSync("shared")(tvm.IRModule({"main": func.with_attr("target", target)}))["main"]
-    assert len(_storage_syncs(lowered)) == 1
-    assert not _storage_syncs(lowered, arg_count=3)
+    (sync,) = _storage_syncs(lowered, arg_count=3)
+    assert int(sync.args[1]) == 1 and int(sync.args[2]) == 32
+    assert not _storage_syncs(lowered)
 
 
 @pytest.mark.parametrize("combined_scopes, same_threads", [(False, False), (True, False), (True, True)])
@@ -2032,6 +2078,10 @@ def test_partial_sync_dense_proof_requires_uniform_bind(condition_source):
                 T.tvm_storage_sync("shared")
                 T.tvm_storage_sync("shared.dyn")
 
+    if condition_source == "warp_idx":
+        with pytest.raises(Exception, match="runtime-divergent guard"):
+            tilelang.transform.ThreadSync(["shared", "shared.dyn"])(tvm.IRModule({"main": func}))
+        return
     mod = tilelang.transform.ThreadSync(["shared", "shared.dyn"])(tvm.IRModule({"main": func}))
     syncs = _storage_syncs(mod["main"], "shared", arg_count=3)
     syncs += _storage_syncs(mod["main"], "shared.dyn", arg_count=3)
