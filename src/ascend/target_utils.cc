@@ -16,6 +16,11 @@ bool TargetIsAscend(Target target) {
   return target.defined() && target->kind->name == "ascend";
 }
 
+bool TargetIsAscendDevice(Target target) {
+  return TargetIsAscend(target) ||
+         (target.defined() && target->kind->name == "ascend_aicpu");
+}
+
 bool TargetIsPTO(Target target) {
   // PTO shares the "ascend" target kind with AscendC; "pto" in target keys
   // selects the PTO codegen (see tilelang/ascend/target.py). Keep this the
@@ -42,8 +47,10 @@ bool IsAscendVectorizableFP8(DataType dtype) {
 
 TVM_FFI_STATIC_INIT_BLOCK() {
   namespace refl = tvm::ffi::reflection;
-  refl::GlobalDef().def("tl.TargetIsAscend",
-                        [](Target target) { return TargetIsAscend(target); });
+  refl::GlobalDef()
+      .def("tl.TargetIsAscend",
+           [](Target target) { return TargetIsAscend(target); })
+      .def("tl.TargetIsAscendDevice", TargetIsAscendDevice);
 }
 
 } // namespace tl

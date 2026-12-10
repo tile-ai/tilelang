@@ -51,4 +51,14 @@ TVM_REGISTER_TARGET_KIND("ascend", kDLExtDev)
     .add_attr_option<bool>("launch_grid_only", refl::DefaultValue(true))
     .set_default_keys({"ascend"});
 
+TVM_REGISTER_TARGET_KIND("ascend_aicpu", kDLExtDev)
+    .add_attr_option<ffi::String>("mcpu")
+    .add_attr_option<ffi::String>("arch")
+    .add_attr_option<bool>("supports_kernel_status_return",
+                           refl::DefaultValue(false))
+    .add_attr_option<bool>("supports_vector_predicate",
+                           refl::DefaultValue(false))
+    .add_attr_option<bool>("launch_grid_only", refl::DefaultValue(true))
+    .set_default_keys({"ascend_aicpu"});
+
 } // namespace tvm

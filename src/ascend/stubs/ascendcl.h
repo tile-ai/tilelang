@@ -66,6 +66,16 @@ struct TILELANG_ASCENDCL_STUB_API AscendCLAPI {
   int32_t (*aclrtGetFunctionAttribute_)(void *, int32_t, int64_t *);
   int32_t (*aclrtGetLogicDevIdByUserDevId_)(int32_t, int32_t *);
 
+  // AI CPU-only APIs are optional at initialization, so AI Core use does not
+  // acquire additional CANN requirements. Their wrappers diagnose missing APIs.
+  int32_t (*aclrtRegisterCpuFunc_)(void *, const char *, const char *, void **);
+  int32_t (*aclrtGetCurrentContext_)(void **);
+  int32_t (*aclrtSetCurrentContext_)(void *);
+  int32_t (*aclrtCreateEventExWithFlag_)(void **, uint32_t);
+  int32_t (*aclrtRecordEvent_)(void *, void *);
+  int32_t (*aclrtQueryEventStatus_)(void *, int32_t *);
+  int32_t (*aclrtDestroyEvent_)(void *);
+
   /// Throws std::runtime_error when libascendcl.so (or a required symbol
   /// within it) is unavailable.
   static AscendCLAPI *get();
@@ -114,5 +124,18 @@ TILELANG_ASCENDCL_STUB_API int32_t
 aclrtGetFunctionAttribute(void *func, int32_t attrType, int64_t *attrValue);
 TILELANG_ASCENDCL_STUB_API int32_t
 aclrtGetLogicDevIdByUserDevId(int32_t userDeviceId, int32_t *logicDeviceId);
+
+TILELANG_ASCENDCL_STUB_API int32_t aclrtRegisterCpuFunc(void *binary,
+                                                        const char *name,
+                                                        const char *kernel_name,
+                                                        void **function);
+TILELANG_ASCENDCL_STUB_API int32_t aclrtGetCurrentContext(void **context);
+TILELANG_ASCENDCL_STUB_API int32_t aclrtSetCurrentContext(void *context);
+TILELANG_ASCENDCL_STUB_API int32_t aclrtCreateEventExWithFlag(void **event,
+                                                              uint32_t flags);
+TILELANG_ASCENDCL_STUB_API int32_t aclrtRecordEvent(void *event, void *stream);
+TILELANG_ASCENDCL_STUB_API int32_t aclrtQueryEventStatus(void *event,
+                                                         int32_t *status);
+TILELANG_ASCENDCL_STUB_API int32_t aclrtDestroyEvent(void *event);
 
 } // extern "C"

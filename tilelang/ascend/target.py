@@ -39,6 +39,11 @@ def target_is_ascend(target: Target) -> bool:
     return _target_ffi_api().TargetIsAscend(target)
 
 
+def target_is_ascend_device(target: Target) -> bool:
+    """Return whether target belongs to the Ascend device family."""
+    return _target_ffi_api().TargetIsAscendDevice(target)
+
+
 def target_is_pto(target: Target) -> bool:
     """Return whether *target* selects PTO within the Ascend architecture."""
     return target_is_ascend(target) and "pto" in target.keys

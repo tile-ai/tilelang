@@ -145,6 +145,23 @@ AscendCLAPI CreateAscendCLAPI() {
   api.aclrtGetLogicDevIdByUserDevId_ =
       GetSymbol<decltype(api.aclrtGetLogicDevIdByUserDevId_)>(
           handle, "aclrtGetLogicDevIdByUserDevId");
+  api.aclrtRegisterCpuFunc_ = GetSymbol<decltype(api.aclrtRegisterCpuFunc_)>(
+      handle, "aclrtRegisterCpuFunc");
+  api.aclrtGetCurrentContext_ =
+      GetSymbol<decltype(api.aclrtGetCurrentContext_)>(
+          handle, "aclrtGetCurrentContext");
+  api.aclrtSetCurrentContext_ =
+      GetSymbol<decltype(api.aclrtSetCurrentContext_)>(
+          handle, "aclrtSetCurrentContext");
+  api.aclrtCreateEventExWithFlag_ =
+      GetSymbol<decltype(api.aclrtCreateEventExWithFlag_)>(
+          handle, "aclrtCreateEventExWithFlag");
+  api.aclrtRecordEvent_ =
+      GetSymbol<decltype(api.aclrtRecordEvent_)>(handle, "aclrtRecordEvent");
+  api.aclrtQueryEventStatus_ = GetSymbol<decltype(api.aclrtQueryEventStatus_)>(
+      handle, "aclrtQueryEventStatus");
+  api.aclrtDestroyEvent_ =
+      GetSymbol<decltype(api.aclrtDestroyEvent_)>(handle, "aclrtDestroyEvent");
   return api;
 }
 
@@ -266,6 +283,73 @@ int32_t aclrtGetLogicDevIdByUserDevId(int32_t userDeviceId,
     return 1;
   }
   return api->aclrtGetLogicDevIdByUserDevId_(userDeviceId, logicDeviceId);
+}
+
+int32_t aclrtRegisterCpuFunc(void *binary, const char *name,
+                             const char *kernel_name, void **function) {
+  auto *api = AscendCLAPI::get();
+  if (api->aclrtRegisterCpuFunc_ == nullptr) {
+    throw std::runtime_error("AI CPU requires CANN symbol "
+                             "aclrtRegisterCpuFunc; update the CANN runtime.");
+  }
+  return api->aclrtRegisterCpuFunc_(binary, name, kernel_name, function);
+}
+
+int32_t aclrtGetCurrentContext(void **context) {
+  auto *api = AscendCLAPI::get();
+  if (api->aclrtGetCurrentContext_ == nullptr) {
+    throw std::runtime_error(
+        "AI CPU requires CANN symbol aclrtGetCurrentContext; update the CANN "
+        "runtime.");
+  }
+  return api->aclrtGetCurrentContext_(context);
+}
+
+int32_t aclrtSetCurrentContext(void *context) {
+  auto *api = AscendCLAPI::get();
+  if (api->aclrtSetCurrentContext_ == nullptr) {
+    throw std::runtime_error(
+        "AI CPU requires CANN symbol aclrtSetCurrentContext; update the CANN "
+        "runtime.");
+  }
+  return api->aclrtSetCurrentContext_(context);
+}
+
+int32_t aclrtCreateEventExWithFlag(void **event, uint32_t flags) {
+  auto *api = AscendCLAPI::get();
+  if (api->aclrtCreateEventExWithFlag_ == nullptr) {
+    throw std::runtime_error(
+        "AI CPU requires CANN symbol aclrtCreateEventExWithFlag; update the "
+        "CANN runtime.");
+  }
+  return api->aclrtCreateEventExWithFlag_(event, flags);
+}
+
+int32_t aclrtRecordEvent(void *event, void *stream) {
+  auto *api = AscendCLAPI::get();
+  if (api->aclrtRecordEvent_ == nullptr) {
+    throw std::runtime_error("AI CPU requires CANN symbol aclrtRecordEvent; "
+                             "update the CANN runtime.");
+  }
+  return api->aclrtRecordEvent_(event, stream);
+}
+
+int32_t aclrtQueryEventStatus(void *event, int32_t *status) {
+  auto *api = AscendCLAPI::get();
+  if (api->aclrtQueryEventStatus_ == nullptr) {
+    throw std::runtime_error("AI CPU requires CANN symbol "
+                             "aclrtQueryEventStatus; update the CANN runtime.");
+  }
+  return api->aclrtQueryEventStatus_(event, status);
+}
+
+int32_t aclrtDestroyEvent(void *event) {
+  auto *api = AscendCLAPI::get();
+  if (api->aclrtDestroyEvent_ == nullptr) {
+    throw std::runtime_error("AI CPU requires CANN symbol aclrtDestroyEvent; "
+                             "update the CANN runtime.");
+  }
+  return api->aclrtDestroyEvent_(event);
 }
 
 } // extern "C"

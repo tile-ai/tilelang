@@ -159,7 +159,7 @@ Some useful CMake options you can toggle while configuring:
 
 - `-DUSE_CUDA=ON|OFF` builds against NVIDIA CUDA (default ON when a CUDA toolkit is found, except on macOS).
 - `-DUSE_ROCM=ON|OFF` enables ROCm support (default ON on Linux).
-- `-DUSE_ASCEND=ON|OFF` enables Ascend support (default ON on Linux).
+- `-DUSE_ASCEND=ON|OFF` enables Ascend AI Core and AI CPU support (default ON on Linux). AI CPU JIT additionally requires CANN Bisheng, the HCC AArch64 linker/sysroot and AI CPU device libraries; source CANN `set_env.sh` before compiling kernels. Native TileLang builds and source-only lowering do not require the SDK. See [AI CPU setup and runtime requirements](../ascend/aicpu.md).
 - `-DUSE_LLVM=ON` enables the LLVM backend for CPU codegen.
 
 (using-existing-tvm)=

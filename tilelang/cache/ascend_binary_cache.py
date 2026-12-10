@@ -1,4 +1,4 @@
-"""Cross-host caches for compiled Ascend and PTO device binaries."""
+"""Cross-host caches for Ascend AI Core, AI CPU and PTO device binaries."""
 
 from __future__ import annotations
 
@@ -40,6 +40,39 @@ class AscendBinaryCache(BinaryCache):
             "options": tuple(options or []),
             # Equivalent device source can produce different CCE ELFs across
             # Bisheng, ptoas, or CANN releases; upgrades must miss the cache.
+            "toolchain": dict(toolchain or {}),
+        }
+        return cls._finalize_key(key_data)
+
+
+class AicpuBinaryCache(BinaryCache):
+    """Cache AI CPU device ELFs independently from Host AOT artifacts."""
+
+    cache_root_dir = "aicpu-binaries"
+    cache_format = "tilelang.aicpu.device.acl_host_args"
+    binary_kind = "AI CPU device library"
+    binary_format = "aibin"
+
+    @classmethod
+    def make_key(
+        cls,
+        *,
+        code: str,
+        target_kind: str,
+        target_arch: str,
+        compile_format: str,
+        arg_bytes: int,
+        options: list[str] | None = None,
+        toolchain: dict[str, Any] | None = None,
+    ) -> str:
+        key_data: dict[str, Any] = {
+            "tilelang_version": __version__,
+            "code_hash": sha256(code.encode()).hexdigest(),
+            "target_kind": target_kind,
+            "target_arch": target_arch,
+            "compile_format": compile_format,
+            "arg_bytes": arg_bytes,
+            "options": tuple(options or []),
             "toolchain": dict(toolchain or {}),
         }
         return cls._finalize_key(key_data)
