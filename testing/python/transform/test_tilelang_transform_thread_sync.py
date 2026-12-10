@@ -2101,5 +2101,130 @@ def test_full_sync_after_possibly_empty_thread_loop():
     _assert_stmt_order(lowered, shared_write, _sync_stmt(lowered, syncs[0]), output_write)
 
 
+def test_warp_group_partial_sync_does_not_order_other_group():
+    """A warp group's partial barrier orders only that group's threads.
+
+    All 256 threads write ``s``; each 128-thread group then syncs on its own
+    named barrier (for its scratch buffer) and reads ``s`` entries the other
+    group wrote, the shape of a ``T.ws`` GEMM sharing one shared operand. Only a
+    full barrier after the shared write orders those reads.
+    """
+
+    @T.prim_func(private=True)
+    def func():
+        s = T.alloc_buffer((256,), dtype="float32", scope="shared")
+        t = T.alloc_buffer((256,), dtype="float32", scope="shared")
+        l = T.alloc_buffer((1,), dtype="float32", scope="local")
+        bx = T.launch_thread("blockIdx.x", 1)
+        tx = T.launch_thread("threadIdx.x", 256)
+        ty = T.launch_thread("threadIdx.y", 1)
+        tz = T.launch_thread("threadIdx.z", 1)
+        s[tx] = T.cast(tx, "float32")
+        if tx >= 128:
+            t[tx] = T.float32(1)
+            l[0] = t[128 + (tx + 1) % 128] + s[(tx + 128) % 256]
+        else:
+            t[tx] = T.float32(2)
+            l[0] = t[(tx + 1) % 128] + s[(tx + 128) % 256]
+
+    lowered = _device_func(run_passes(func))
+    syncs = _storage_syncs(lowered)
+    assert len(syncs) == 1, "expected one full barrier between the shared write and the guarded reads"
+    guard = _guard(lowered, _thread_var(lowered) >= 128)
+    shared_write = next(store for store in collect_nodes(lowered, tirx.BufferStore) if store.buffer.name == "s")
+    _assert_stmt_order(lowered, shared_write, _sync_stmt(lowered, syncs[0]), guard)
+    _assert_partial_sync_params(_storage_syncs(guard.then_case, arg_count=3), 128)
+    _assert_partial_sync_params(_storage_syncs(guard.else_case, arg_count=3), 128)
+
+
+def test_warp_group_partial_sync_in_loop_keeps_both_barriers():
+    """In a K loop, the shared write needs a barrier on both sides.
+
+    One after it, before either group reads it, and one before it, so the next
+    iteration's write waits for both groups' reads of the previous tile.
+    """
+
+    @T.prim_func(private=True)
+    def func(Out: T.Buffer((256,), "float32")):
+        s = T.alloc_buffer((256,), dtype="float32", scope="shared")
+        t = T.alloc_buffer((256,), dtype="float32", scope="shared")
+        l = T.alloc_buffer((1,), dtype="float32", scope="local")
+        bx = T.launch_thread("blockIdx.x", 1)
+        tx = T.launch_thread("threadIdx.x", 256)
+        ty = T.launch_thread("threadIdx.y", 1)
+        tz = T.launch_thread("threadIdx.z", 1)
+        l[0] = T.float32(0)
+        for k in T.serial(4):
+            s[tx] = T.cast(tx + k, "float32")
+            if tx >= 128:
+                t[tx] = T.cast(k, "float32")
+                l[0] = l[0] + t[128 + (tx + 1) % 128] + s[(tx + 128) % 256]
+            else:
+                t[tx] = T.cast(k, "float32")
+                l[0] = l[0] + t[(tx + 1) % 128] + s[(tx + 128) % 256]
+        Out[tx] = l[0]
+
+    lowered = _device_func(run_passes(func))
+    loop = next(node for node in collect_nodes(lowered, tirx.For))
+    shared_write = next(store for store in collect_nodes(loop.body, tirx.BufferStore) if store.buffer.name == "s")
+    guard = _guard(loop.body, _thread_var(lowered) >= 128)
+    full_syncs = [_sync_stmt(loop.body, call) for call in _storage_syncs(loop.body)]
+    assert any(_precedes(loop.body, sync, shared_write) for sync in full_syncs), "no loop-back barrier before the shared write"
+    assert any(_precedes(loop.body, shared_write, sync) and _precedes(loop.body, sync, guard) for sync in full_syncs), (
+        "no barrier between the shared write and the guarded reads"
+    )
+
+
+def test_warp_group_read_before_partial_sync_keeps_loop_back_barrier():
+    """A group's partial barrier does not order its earlier reads against other threads.
+
+    Each group reads ``s`` before the partial barrier for its scratch buffer,
+    as a Hopper ``T.ws`` GEMM sets up its WGMMA descriptors before syncing.
+    The next iteration's all-thread write of ``s`` still has to wait for both
+    groups' reads.
+    """
+
+    @T.prim_func(private=True)
+    def func(Out: T.Buffer((256,), "float32")):
+        s = T.alloc_buffer((256,), dtype="float32", scope="shared")
+        t = T.alloc_buffer((256,), dtype="float32", scope="shared")
+        l = T.alloc_buffer((1,), dtype="float32", scope="local")
+        bx = T.launch_thread("blockIdx.x", 1)
+        tx = T.launch_thread("threadIdx.x", 256)
+        ty = T.launch_thread("threadIdx.y", 1)
+        tz = T.launch_thread("threadIdx.z", 1)
+        l[0] = T.float32(0)
+        for k in T.serial(4):
+            s[tx] = T.cast(tx + k, "float32")
+            if tx >= 128:
+                l[0] = l[0] + s[(tx + 128) % 256]
+                t[tx] = T.cast(k, "float32")
+                l[0] = l[0] + t[128 + (tx + 1) % 128]
+            else:
+                l[0] = l[0] + s[(tx + 128) % 256]
+                t[tx] = T.cast(k, "float32")
+                l[0] = l[0] + t[(tx + 1) % 128]
+        Out[tx] = l[0]
+
+    lowered = _device_func(run_passes(func))
+    loop = next(node for node in collect_nodes(lowered, tirx.For))
+    shared_write = next(store for store in collect_nodes(loop.body, tirx.BufferStore) if store.buffer.name == "s")
+    guard = _guard(loop.body, _thread_var(lowered) >= 128)
+    _assert_partial_sync_params(_storage_syncs(guard.then_case, arg_count=3), 128)
+    full_syncs = [_sync_stmt(loop.body, call) for call in _storage_syncs(loop.body)]
+    assert any(_precedes(loop.body, sync, shared_write) for sync in full_syncs), "no loop-back barrier before the shared write"
+    assert any(_precedes(loop.body, shared_write, sync) and _precedes(loop.body, sync, guard) for sync in full_syncs), (
+        "no barrier between the shared write and the guarded reads"
+    )
+
+
+def _precedes(root, first, second):
+    try:
+        _assert_stmt_order(root, first, second)
+    except AssertionError:
+        return False
+    return True
+
+
 if __name__ == "__main__":
     tilelang.testing.main()
