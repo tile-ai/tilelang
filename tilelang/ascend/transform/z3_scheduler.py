@@ -7,9 +7,9 @@ called from C++ via TVM FFI.
 from __future__ import annotations
 
 import tvm_ffi
-import os
 import json
 import time
+from itertools import count
 from pathlib import Path
 
 # Try to import z3, but handle missing installation gracefully
@@ -22,30 +22,25 @@ except ImportError:
     print("[Python Z3] WARNING: z3-solver package not installed. Z3 scheduling will not work.")
 
 
-def _find_next_schedule_number(base_dir="debug"):
-    """Find the smallest available number for schedule_xxx directory."""
-    if not os.path.exists(base_dir):
-        return 0
+def _create_schedule_directory(base_dir: Path) -> Path:
+    """Reserve the first unused schedule number for this run."""
+    base_dir.mkdir(parents=True, exist_ok=True)
+    occupied = set()
+    for entry in base_dir.glob("schedule_*"):
+        try:
+            occupied.add(int(entry.name.removeprefix("schedule_")))
+        except ValueError:
+            continue
 
-    existing_numbers = []
-    for item in os.listdir(base_dir):
-        if item.startswith("schedule_") and os.path.isdir(os.path.join(base_dir, item)):
-            try:
-                num = int(item[9:])  # Extract number from "schedule_xxx"
-                existing_numbers.append(num)
-            except ValueError:
-                continue
-
-    if not existing_numbers:
-        return 0
-
-    existing_numbers.sort()
-    # Find the first gap in the sequence
-    for i, num in enumerate(existing_numbers):
-        if i != num:
-            return i
-
-    return len(existing_numbers)
+    for number in count():
+        if number in occupied:
+            continue
+        directory = base_dir / f"schedule_{number:03d}"
+        try:
+            directory.mkdir()
+        except FileExistsError:
+            continue  # Another run claimed this directory after the scan.
+        return directory
 
 
 def _convert_int_tuples(values, arity: int) -> list[tuple[int, ...]]:
@@ -637,10 +632,7 @@ def z3_schedule_loop_python(
     # Save schedule visualization when verbose is True
     if verbose:
         try:
-            # Find the next available schedule number
-            schedule_num = _find_next_schedule_number()
-            schedule_dir = Path(f"debug/schedule_{schedule_num:03d}")
-            schedule_dir.mkdir(parents=True, exist_ok=True)
+            schedule_dir = _create_schedule_directory(Path("debug"))
 
             # Save schedule information
             schedule_info = {
