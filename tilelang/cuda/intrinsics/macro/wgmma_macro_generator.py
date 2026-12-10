@@ -130,6 +130,8 @@ class WGMMADescriptorParams:
     read off the decoded layout by :func:`decode_k_panel_elems`. ``None`` only
     when no panel step is needed -- see :meth:`k_panel_stride`, which is how
     callers should read it."""
+    mn_layout: object = None
+    """Physical element layout of the MN mode for an MN-major operand."""
 
     def k_panel_stride(self, mn_extent: int) -> int:
         """K-panel step for the atom offset formulas.
@@ -269,6 +271,7 @@ def compute_gmma_descriptor(tl_layout, buffer, transposed: bool, micro_size_k: i
         is_k_major=k_major,
         slice_byte_offset=slice_byte_offset,
         k_panel_elems=k_panel_elems,
+        mn_layout=tile[mn_idx] if not k_major else None,
     )
 
 
@@ -826,7 +829,7 @@ class TensorCoreIntrinEmitter(MMAIntrinEmitter):
             A_offset = (
                 (ki % ak_atom_size) * micro_size_k + warp_i * 64 * a_swizzle_atom_elems + (ki // ak_atom_size) * a_k_panel_elems
                 if a_is_k_major
-                else warp_i * 64 * k_dim + ki * a_swizzle_atom_elems * micro_size_k
+                else a_params.mn_layout(warp_i * 64) + ki * a_swizzle_atom_elems * micro_size_k
             )
             B_offset = (
                 (ki // bk_atom_size) * b_k_panel_elems + (ki % bk_atom_size) * micro_size_k + warp_j * wgmma_inst_n * b_swizzle_atom_elems
