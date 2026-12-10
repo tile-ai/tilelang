@@ -690,7 +690,7 @@ def test_fp4_unpacksmem_tma_descriptor_uses_align16b():
     device_ir = str(artifact.device_mod)
     assert 'T.Tensor((128, 256), T.float4_e2m1fn' in host_ir
     assert 'T.Ptr(T.float4_e2m1fn)' in host_ir
-    assert 'A_shared = T.Var("A_shared", T.Tensor((64, 128), T.uint8, scope="shared.dyn"))' in device_ir
+    assert 'A_shared = T.Var("A_shared", T.Tensor((8192,), T.uint8, scope="shared.dyn"))' in device_ir
     assert '"tl.dtype_tags": {A_shared: "float4_e2m1_unpacked"}' in device_ir
     assert 'A_shared = T.alloc_tensor(ty_args=[T.Tensor((8192,), T.uint8, scope="shared.dyn")])' in device_ir
     assert '[T.StringImm("__tvm_tensormap_create_tiled"), A_desc, T.int32(14),' in host_ir

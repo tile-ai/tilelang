@@ -497,10 +497,15 @@ def warpgroup_fence_operand(
         data_ptr = buffer_or_ptr
         if dtype is None:
             inferred = None
-            if isinstance(data_ptr, Call) and isinstance(data_ptr.op, ir.Op) and data_ptr.op.name in (
-                "tl.access_ptr",
-                "tirx.address_of",
-                "tirx.tvm_access_ptr",
+            if (
+                isinstance(data_ptr, Call)
+                and isinstance(data_ptr.op, ir.Op)
+                and data_ptr.op.name
+                in (
+                    "tl.access_ptr",
+                    "tirx.address_of",
+                    "tirx.tvm_access_ptr",
+                )
             ):
                 if len(data_ptr.args) > 0:
                     try:

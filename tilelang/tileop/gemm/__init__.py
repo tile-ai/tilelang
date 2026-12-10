@@ -1,6 +1,4 @@
 import tvm_ffi
-import tvm_tirx as tvm
-from tvm_tirx import ir, tirx
 from tvm_tirx.target import Target
 from tvm_tirx.ir import Expr, Node, Range, Scriptable
 from .registry import resolve_gemm_impl

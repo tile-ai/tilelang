@@ -56,9 +56,7 @@ def NestedLoopChecker():
                     return visitor.visit(child)
 
                 if in_parallel_context:
-                    raise ValueError(
-                        "[Tilelang Semantic Check] Nested parallel loops are not allowed. Please check your loop structure."
-                    )
+                    raise ValueError("[Tilelang Semantic Check] Nested parallel loops are not allowed. Please check your loop structure.")
                 in_parallel_context = True
                 try:
                     return visitor.default_visit(op)

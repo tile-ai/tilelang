@@ -31,8 +31,7 @@ def _lower_cutedsl_scan(op_name):
     else:
         raise ValueError(f"Unsupported scan op: {op_name}")
 
-    with target:
-        return lower(prog.with_attr("global_symbol", "main"), target=target)
+    return lower(prog.with_attr("global_symbol", "main"), target=target)
 
 
 @tilelang.testing.requires_cutedsl(support_required="compile-only")

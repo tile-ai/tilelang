@@ -12,8 +12,7 @@ def _lower_cutedsl(program):
     target = normalize_cutedsl_target({"kind": "cutedsl", "arch": "sm_90"})
     assert target is not None
 
-    with target:
-        return lower(program.with_attr("global_symbol", "main"), target=target)
+    return lower(program.with_attr("global_symbol", "main"), target=target)
 
 
 def _calls(source, name):

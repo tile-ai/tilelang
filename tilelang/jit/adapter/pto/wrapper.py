@@ -7,7 +7,6 @@ from dataclasses import dataclass
 from typing import Any
 
 import tvm_ffi
-import tvm_tirx as tvm
 from tvm_tirx import IRModule, ir, prim, tirx
 from tvm_tirx.target import Target
 
@@ -90,9 +89,7 @@ class _PTOHostCallCollector:
                 kernel_name = self._kernel_from_call(value)
                 if kernel_name is not None:
                     if self.control_flow_depth:
-                        raise RuntimeError(
-                            "PTO JIT multi-kernel host launcher does not yet support kernel calls under host control flow."
-                        )
+                        raise RuntimeError("PTO JIT multi-kernel host launcher does not yet support kernel calls under host control flow.")
                     self.kernel_calls.append(_PTOHostKernelCall(kernel_name, tuple(value.args[1:])))
                     return
             self._check_expr_for_nested_kernel_call(value)

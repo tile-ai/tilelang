@@ -1,5 +1,4 @@
 import tvm_ffi
-import tvm_tirx as tvm
 from tvm_tirx import ir, tirx
 from tvm_tirx.ir import CallSiteLoc, Location, Node, Scriptable, SourceLoc, SourceName
 from tvm_tirx.target import Target

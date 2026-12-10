@@ -185,9 +185,7 @@ class KernelLaunchFrame(ib_frame.StmtFrame):
         _get_current_stack().push(self)
 
         last_block_frame = self.frames[-1]
-        assert isinstance(last_block_frame, ib_frame.RegionFrame), (
-            f"Last frame must be a RegionFrame, got {last_block_frame}"
-        )
+        assert isinstance(last_block_frame, ib_frame.RegionFrame), f"Last frame must be a RegionFrame, got {last_block_frame}"
 
         from tilelang.language.eager.builder import Builder
 

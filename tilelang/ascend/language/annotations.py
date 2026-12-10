@@ -67,12 +67,7 @@ def _collect_ir_builder_storage_roots() -> dict[Var, Var]:
             while True:
                 if isinstance(cur, ir.TensorLoad):
                     cur = cur.source
-                elif (
-                    isinstance(cur, ir.Call)
-                    and isinstance(cur.op, ir.Op)
-                    and cur.args
-                    and cur.op.name in _DECL_TENSOR_UNWRAP_OPS
-                ):
+                elif isinstance(cur, ir.Call) and isinstance(cur.op, ir.Op) and cur.args and cur.op.name in _DECL_TENSOR_UNWRAP_OPS:
                     cur = cur.args[0]
                 else:
                     break

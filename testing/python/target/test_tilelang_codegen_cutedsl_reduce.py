@@ -25,8 +25,7 @@ def _lower_cutedsl_partial_reduce():
             for i in T.Parallel(1):
                 B[i] = sum_frag[i]
 
-    with target:
-        return lower(prog.with_attr("global_symbol", "main"), target=target)
+    return lower(prog.with_attr("global_symbol", "main"), target=target)
 
 
 @tilelang.testing.requires_cutedsl(support_required="compile-only")

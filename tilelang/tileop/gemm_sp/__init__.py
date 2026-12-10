@@ -1,5 +1,4 @@
 import tvm_ffi
-import tvm_tirx as tvm
 from tilelang.tileop.gemm_sp.registry import resolve_gemm_sp_impl
 from tvm_tirx.target import Target
 from tvm_tirx.ir import Expr, Node, Range, Scriptable, TensorRegion, Var

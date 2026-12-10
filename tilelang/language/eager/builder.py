@@ -13,7 +13,6 @@ from typing import TYPE_CHECKING, Any, ForwardRef, Generic, Literal, ParamSpec, 
 from typing_extensions import Self
 
 import tvm_ffi
-import tvm_tirx as tvm
 from tvm_tirx import ir, prim, sym
 from tvm_tirx.ir import (
     CallEffectKind,
@@ -338,8 +337,7 @@ def is_var(v: Any) -> bool:
 
 def _is_handle_var(v: Any) -> bool:
     return is_var(v) and (
-        getattr(v, "_tl_dtype_tag", None) == "handle"
-        or ((b := Builder.current()) is not None and b.lookup_dtype_tag(v) == "handle")
+        getattr(v, "_tl_dtype_tag", None) == "handle" or ((b := Builder.current()) is not None and b.lookup_dtype_tag(v) == "handle")
     )
 
 
@@ -941,16 +939,13 @@ class Builder(BaseBuilder):
             if value.source.dtype.lanes == 1:
                 analyzer = sym.Analyzer()
                 extents = [analyzer.simplify(r.extent) for r in value.region]
-                non_unit_axes = [
-                    i for i, ext in enumerate(extents) if not (isinstance(ext, IntImm) and int(ext.value) == 1)
-                ]
+                non_unit_axes = [i for i, ext in enumerate(extents) if not (isinstance(ext, IntImm) and int(ext.value) == 1)]
                 if len(non_unit_axes) <= 1 and all(isinstance(ext, IntImm) and int(ext.value) >= 1 for ext in extents):
                     if len(non_unit_axes) == 1:
                         axis = non_unit_axes[0]
                         lanes = int(extents[axis].value)
                         indices = [
-                            prim.Ramp(r.begin, ir.const(1, r.begin.ty), lanes) if i == axis else r.begin
-                            for i, r in enumerate(value.region)
+                            prim.Ramp(r.begin, ir.const(1, r.begin.ty), lanes) if i == axis else r.begin for i, r in enumerate(value.region)
                         ]
                     else:
                         indices = [r.begin for r in value.region]
@@ -1412,9 +1407,7 @@ class TirTemplate(Generic[_P, _T]):
         )
 
     @classmethod
-    def create(
-        cls, name: str, func: Function, constexpr: set[Var], ir_gen: IRGenerator[_P, _T] | None = None
-    ) -> TirTemplate[_P, _T]:
+    def create(cls, name: str, func: Function, constexpr: set[Var], ir_gen: IRGenerator[_P, _T] | None = None) -> TirTemplate[_P, _T]:
         matcher = {}
         for param in func.params:
             if not is_tensor_var(param):

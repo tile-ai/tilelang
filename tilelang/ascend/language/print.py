@@ -55,9 +55,7 @@ def print(obj: Any = None, msg: str = "") -> None:  # noqa: A001
         elif scope == "global":
             print_global_buffer_with_condition(True, buffer, elems, msg)
         else:
-            raise ValueError(
-                f"T.print: unsupported buffer scope on Ascend: {scope}. Copy the buffer to UB (shared) or GM (global) first."
-            )
+            raise ValueError(f"T.print: unsupported buffer scope on Ascend: {scope}. Copy the buffer to UB (shared) or GM (global) first.")
 
     elif isinstance(obj, ir.Expr):
         if not msg:

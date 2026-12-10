@@ -195,8 +195,6 @@ def import_source(source: str | None = None):
     compiler flags for macros that configure those headers. Imports preserve
     visitation order; a trailing newline is optional.
     """
-    from .annotations import annotate_region
-
     return annotate_region({"pragma_import_c": source}) if source is not None else None
 
 

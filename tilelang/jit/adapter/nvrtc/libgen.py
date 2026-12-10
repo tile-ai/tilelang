@@ -20,7 +20,6 @@ import logging
 import tempfile
 from types import ModuleType
 
-import tvm_tirx as tvm
 from tvm_tirx.target import Target
 from tilelang.jit.adapter.libgen import LibraryGenerator
 from tilelang.jit.adapter.utils import is_cuda_target

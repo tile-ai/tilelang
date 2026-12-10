@@ -1,5 +1,4 @@
 from dataclasses import dataclass
-import tvm_tirx as tvm
 from tvm_tirx.target import Target
 from tvm_tirx.ir import Expr, Node, Range, Var
 from tilelang.utils.language import is_shared, is_fragment

@@ -35,9 +35,7 @@ def collect_fragment_accesses(statement) -> list[TensorLoad | TensorStore]:
     accesses: list[TensorLoad | TensorStore] = []
 
     def visit_access(node):
-        if isinstance(node, TensorLoad) and is_fragment(node.source):
-            accesses.append(node)
-        elif isinstance(node, TensorStore) and is_fragment(node.dest):
+        if (isinstance(node, TensorLoad) and is_fragment(node.source)) or (isinstance(node, TensorStore) and is_fragment(node.dest)):
             accesses.append(node)
 
     tvm_ffi.structural_walk(statement, visit_access)

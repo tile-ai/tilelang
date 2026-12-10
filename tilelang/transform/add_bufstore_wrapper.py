@@ -1,7 +1,7 @@
 from __future__ import annotations
 
 import tvm_ffi
-from tvm_tirx import ir, tirx
+from tvm_tirx import tirx
 from tvm_tirx.ir import For, ForKind, IntImm, Op, RegionStmt, TensorLoad, TensorStore, Var
 from tvm_tirx.tirx import Function
 from tvm_tirx.tirx.transform import function_pass

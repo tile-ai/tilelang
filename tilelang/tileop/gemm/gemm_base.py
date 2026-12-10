@@ -4,7 +4,6 @@ from dataclasses import dataclass
 import tvm_tirx as tvm
 from tvm_tirx.target import Target
 from tvm_tirx.ir import Expr, Node, Range, TensorLoad, Var
-from tvm_tirx import tirx
 from tilelang import language as T
 from tilelang.utils.language import is_shared, is_fragment, is_tensor_memory
 from tilelang.tileop.base import GemmWarpPolicy

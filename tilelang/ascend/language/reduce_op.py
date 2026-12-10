@@ -95,25 +95,19 @@ def reduce(
     )
 
 
-def reduce_max(
-    buffer: Var, out: Var, dim: int = -1, clear: bool = True, batch: int = 1, annotations: dict | None = None
-) -> None:
+def reduce_max(buffer: Var, out: Var, dim: int = -1, clear: bool = True, batch: int = 1, annotations: dict | None = None) -> None:
     """See :func:`tilelang.language.reduce_op.reduce_max`."""
     dim = _legalize_dim(buffer, dim)
     reduce(buffer, out, "max", dim, clear, batch=batch, annotations=annotations)
 
 
-def reduce_min(
-    buffer: Var, out: Var, dim: int = -1, clear: bool = True, batch: int = 1, annotations: dict | None = None
-) -> None:
+def reduce_min(buffer: Var, out: Var, dim: int = -1, clear: bool = True, batch: int = 1, annotations: dict | None = None) -> None:
     """See :func:`tilelang.language.reduce_op.reduce_min`."""
     dim = _legalize_dim(buffer, dim)
     reduce(buffer, out, "min", dim, clear, batch=batch, annotations=annotations)
 
 
-def reduce_sum(
-    buffer: Var, out: Var, dim: int = -1, clear: bool = True, batch: int = 1, annotations: dict | None = None
-) -> None:
+def reduce_sum(buffer: Var, out: Var, dim: int = -1, clear: bool = True, batch: int = 1, annotations: dict | None = None) -> None:
     """See :func:`tilelang.language.reduce_op.reduce_sum`."""
     dim = _legalize_dim(buffer, dim)
     reduce(buffer, out, "sum", dim, clear, batch=batch, annotations=annotations)
@@ -125,33 +119,25 @@ def reduce_abssum(buffer: Var, out: Var, dim: int = -1, batch: int = 1, annotati
     reduce(buffer, out, "abssum", dim, True, batch=batch, annotations=annotations)
 
 
-def reduce_absmax(
-    buffer: Var, out: Var, dim: int = -1, clear: bool = True, batch: int = 1, annotations: dict | None = None
-) -> None:
+def reduce_absmax(buffer: Var, out: Var, dim: int = -1, clear: bool = True, batch: int = 1, annotations: dict | None = None) -> None:
     """See :func:`tilelang.language.reduce_op.reduce_absmax`."""
     dim = _legalize_dim(buffer, dim)
     reduce(buffer, out, "absmax", dim, clear, batch=batch, annotations=annotations)
 
 
-def reduce_bitand(
-    buffer: Var, out: Var, dim: int = -1, clear: bool = True, batch: int = 1, annotations: dict | None = None
-) -> None:
+def reduce_bitand(buffer: Var, out: Var, dim: int = -1, clear: bool = True, batch: int = 1, annotations: dict | None = None) -> None:
     """See :func:`tilelang.language.reduce_op.reduce_bitand`."""
     dim = _legalize_dim(buffer, dim)
     reduce(buffer, out, "bitand", dim, clear, batch=batch, annotations=annotations)
 
 
-def reduce_bitor(
-    buffer: Var, out: Var, dim: int = -1, clear: bool = True, batch: int = 1, annotations: dict | None = None
-) -> None:
+def reduce_bitor(buffer: Var, out: Var, dim: int = -1, clear: bool = True, batch: int = 1, annotations: dict | None = None) -> None:
     """See :func:`tilelang.language.reduce_op.reduce_bitor`."""
     dim = _legalize_dim(buffer, dim)
     reduce(buffer, out, "bitor", dim, clear, batch=batch, annotations=annotations)
 
 
-def reduce_bitxor(
-    buffer: Var, out: Var, dim: int = -1, clear: bool = True, batch: int = 1, annotations: dict | None = None
-) -> None:
+def reduce_bitxor(buffer: Var, out: Var, dim: int = -1, clear: bool = True, batch: int = 1, annotations: dict | None = None) -> None:
     """See :func:`tilelang.language.reduce_op.reduce_bitxor`."""
     dim = _legalize_dim(buffer, dim)
     reduce(buffer, out, "bitxor", dim, clear, batch=batch, annotations=annotations)

@@ -25,13 +25,7 @@ _DIALECT_SUBMODULES = frozenset(
 
 _EXCLUDED_EXPORTS = BACKEND_ONLY_TIR_EXPORTS | _DIALECT_SUBMODULES
 
-__all__ = tuple(
-    dict.fromkeys(
-        name
-        for name in _tir_ib.__all__
-        if name not in _EXCLUDED_EXPORTS and not keyword.iskeyword(name)
-    )
-)
+__all__ = tuple(dict.fromkeys(name for name in _tir_ib.__all__ if name not in _EXCLUDED_EXPORTS and not keyword.iskeyword(name)))
 
 
 def __getattr__(name: str):

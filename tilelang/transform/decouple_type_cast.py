@@ -236,9 +236,7 @@ def _substitute_bind_env(node, env: BindEnv):
 def _is_tensor_bind(stmt: Bind) -> bool:
     if tirx.is_tensor_var(stmt.var):
         return True
-    if isinstance(stmt.value, Call) and isinstance(stmt.value.op, Op) and stmt.value.op.same_as(_ALLOC_TENSOR_OP):
-        return True
-    return False
+    return isinstance(stmt.value, Call) and isinstance(stmt.value.op, Op) and stmt.value.op.same_as(_ALLOC_TENSOR_OP)
 
 
 def _normalize_flat_binds(stmt: Stmt, env: BindEnv) -> Stmt | None:
@@ -524,9 +522,7 @@ def DecoupleTypeCast():
             load_entries = create_cast_entries(uncovered_loads, extent)
 
             rmw_entries = [
-                entry
-                for entry in store_entries
-                if any(_buf_indices_match(entry[0], entry[1], ld.source, list(ld.indices)) for ld in loads)
+                entry for entry in store_entries if any(_buf_indices_match(entry[0], entry[1], ld.source, list(ld.indices)) for ld in loads)
             ]
             copy_from_loops = create_copy_loops(op, load_entries + rmw_entries, direction="from_memory", condition=condition)
 

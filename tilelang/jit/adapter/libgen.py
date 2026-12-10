@@ -7,7 +7,6 @@ import sys
 import tempfile
 from typing import Any
 
-import tvm_tirx as tvm
 from tvm_tirx.target import Target
 from tilelang.transform import PassConfigKey
 from tilelang.contrib.nvcc import (

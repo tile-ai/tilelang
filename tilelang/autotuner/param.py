@@ -4,7 +4,6 @@ from __future__ import annotations
 
 import contextlib
 import tilelang
-import tvm_tirx as tvm
 from tvm_tirx.tirx import Function
 from tvm_tirx.target import Target
 from typing import TYPE_CHECKING, Literal, Any

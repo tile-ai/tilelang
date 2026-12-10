@@ -8,8 +8,7 @@ def _lower_cutedsl(program):
     target = normalize_cutedsl_target({"kind": "cutedsl", "arch": "sm_80"})
     assert target is not None
 
-    with target:
-        return lower(program.with_attr("global_symbol", "main"), target=target)
+    return lower(program.with_attr("global_symbol", "main"), target=target)
 
 
 @tilelang.testing.requires_cutedsl(support_required="compile-only")

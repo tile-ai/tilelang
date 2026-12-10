@@ -24,7 +24,6 @@ from typing import (
 from collections.abc import Callable
 from collections.abc import Iterable
 
-import tvm_tirx as tvm
 from tvm_tirx.tirx import Function
 from tilelang.language.eager import prim_func, JITFunc
 from tilelang.language.eager.builder import _make_jit_key
@@ -40,7 +39,6 @@ from tilelang.jit.param import Kernel
 import concurrent.futures
 
 from tqdm.auto import tqdm
-from tilelang.backend.target import determine_target
 
 logger = getLogger(__name__)
 

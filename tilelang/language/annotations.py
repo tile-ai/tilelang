@@ -130,9 +130,7 @@ def annotate_l2_hit_ratio(l2_hit_ratio_map: dict):
     """Annotate the L2 hit ratio of global tensor variables."""
     _l2_hit_ratio_map = {}
     for buffer, hit_ratio in l2_hit_ratio_map.items():
-        assert tirx.is_tensor_var(buffer) and str(buffer.scope()) == "global", (
-            "persistent L2 can only be applied to global buffers"
-        )
+        assert tirx.is_tensor_var(buffer) and str(buffer.scope()) == "global", "persistent L2 can only be applied to global buffers"
         _l2_hit_ratio_map[buffer] = FloatImm("float32", float(hit_ratio))
     return annotate_region({"l2_hit_ratio_map": _l2_hit_ratio_map})
 

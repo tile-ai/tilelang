@@ -2,7 +2,7 @@ from __future__ import annotations
 import tilelang.language.common as T
 import tilelang.language.dtypes as _dtypes
 from tvm_ffi import convert
-from tvm_tirx import ir, tirx
+from tvm_tirx import tirx
 from tvm_tirx.ir import Expr as PrimExpr, IntImm, Range, TensorLoad, TensorRegion, TensorRegionType, Var
 from tvm_tirx.target import Target
 from tvm_tirx.tirx import IndexMap

@@ -200,9 +200,7 @@ def reduce_min(
     reduce(buffer, out, "min", dim, clear, batch=batch, annotations=annotations)
 
 
-def reduce_sum(
-    buffer: Var, out: Var, dim: int = -1, clear: bool = True, batch: int = 1, annotations: dict | None = None
-) -> None:
+def reduce_sum(buffer: Var, out: Var, dim: int = -1, clear: bool = True, batch: int = 1, annotations: dict | None = None) -> None:
     """Perform reduce sum on input buffer, store the result to output buffer."""
     dim = _legalize_dim(buffer, dim)
     reduce(buffer, out, "sum", dim, clear, batch=batch, annotations=annotations)
@@ -227,25 +225,19 @@ def reduce_absmax(
     reduce(buffer, out, "absmax", dim, clear, batch=batch, annotations=annotations)
 
 
-def reduce_bitand(
-    buffer: Var, out: Var, dim: int = -1, clear: bool = True, batch: int = 1, annotations: dict | None = None
-) -> None:
+def reduce_bitand(buffer: Var, out: Var, dim: int = -1, clear: bool = True, batch: int = 1, annotations: dict | None = None) -> None:
     """Perform reduce bitwise-and on input buffer, store the result to output buffer."""
     dim = _legalize_dim(buffer, dim)
     reduce(buffer, out, "bitand", dim, clear, batch=batch, annotations=annotations)
 
 
-def reduce_bitor(
-    buffer: Var, out: Var, dim: int = -1, clear: bool = True, batch: int = 1, annotations: dict | None = None
-) -> None:
+def reduce_bitor(buffer: Var, out: Var, dim: int = -1, clear: bool = True, batch: int = 1, annotations: dict | None = None) -> None:
     """Perform reduce bitwise-or on input buffer, store the result to output buffer."""
     dim = _legalize_dim(buffer, dim)
     reduce(buffer, out, "bitor", dim, clear, batch=batch, annotations=annotations)
 
 
-def reduce_bitxor(
-    buffer: Var, out: Var, dim: int = -1, clear: bool = True, batch: int = 1, annotations: dict | None = None
-) -> None:
+def reduce_bitxor(buffer: Var, out: Var, dim: int = -1, clear: bool = True, batch: int = 1, annotations: dict | None = None) -> None:
     """Perform reduce bitwise-xor on input buffer, store the result to output buffer."""
     dim = _legalize_dim(buffer, dim)
     reduce(buffer, out, "bitxor", dim, clear, batch=batch, annotations=annotations)
@@ -284,9 +276,7 @@ def reducer_update(target: TensorLoad, value) -> Expr:
     )
 
 
-def finalize_reducer(
-    reducer: Var, dst: Var | None = None, batch: int = 1, annotations: dict | None = None
-) -> Expr:
+def finalize_reducer(reducer: Var, dst: Var | None = None, batch: int = 1, annotations: dict | None = None) -> Expr:
     """Close a reducer epoch."""
     if batch < 1:
         raise ValueError(f"finalize_reducer: batch must be >= 1, got {batch}")

@@ -181,9 +181,7 @@ class BufferProxy:
             return self(keys)
         return self(*keys)  # type: ignore[attr-defined] # pylint: disable=no-member
 
-    def from_ptr(
-        self, pointer_var: Var, shape: ShapeType, dtype: DType = "float32", strides: tuple[Expr, ...] | None = None
-    ) -> Var:
+    def from_ptr(self, pointer_var: Var, shape: ShapeType, dtype: DType = "float32", strides: tuple[Expr, ...] | None = None) -> Var:
         """Create a tensor view from a pointer, shape, and data type."""
         return match_buffer(pointer_var, shape, dtype=dtype, strides=strides)
 
@@ -248,9 +246,7 @@ class BaseTensorProxy:
             keys = (keys,)
         return self(*keys)
 
-    def from_ptr(
-        self, pointer_var: Var, shape: ShapeType, dtype: DType = "float32", strides: tuple[Expr, ...] | None = None
-    ) -> Var:
+    def from_ptr(self, pointer_var: Var, shape: ShapeType, dtype: DType = "float32", strides: tuple[Expr, ...] | None = None) -> Var:
         """Create a tensor view from a pointer, shape, and data type."""
         dtype = _normalize_tensor_dtype(dtype)
         inferred_scope = _infer_scope_from_data(pointer_var) or self.default_scope
@@ -418,9 +414,7 @@ def make_tensor_from_addr(
     return _make_buffer_var(shape, dtype=dtype, data=pointer_var, strides=strides, scope=storage_scope)
 
 
-def make_tensor(
-    ptr: Var | Expr, shape: ShapeType, dtype: DType = "float32", strides: tuple[Expr, ...] | None = None
-) -> Var:
+def make_tensor(ptr: Var | Expr, shape: ShapeType, dtype: DType = "float32", strides: tuple[Expr, ...] | None = None) -> Var:
     from tilelang.language.eager.builder import Builder
 
     if Builder.current() is None:

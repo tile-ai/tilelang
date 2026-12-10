@@ -48,9 +48,7 @@ def is_shared(buffer: BufferLikeType, allow_dynamic: bool = True) -> bool:
     scope = str(buffer.scope())
     if scope == "shared":
         return True
-    if allow_dynamic and scope == "shared.dyn":
-        return True
-    return False
+    return bool(allow_dynamic and scope == "shared.dyn")
 
 
 def is_shared_dynamic(buffer: BufferLikeType) -> bool:

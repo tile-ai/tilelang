@@ -3,7 +3,6 @@ from __future__ import annotations
 from numbers import Integral
 from typing import Any
 
-import tvm_tirx as tvm
 from tvm_tirx import ir, prim, tirx
 from tvm_tirx.ir import Expr, IntImm, Location, UNKNOWN_LOC
 from tvm_tirx.ir.prim import Shuffle as Shuffle
