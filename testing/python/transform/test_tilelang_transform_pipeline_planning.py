@@ -403,6 +403,8 @@ def test_pipeline_planning_before_after_wgmma_gemm_plan():
 
 
 def test_pipeline_planning_before_after_tcgen05_gemm_plan():
+    """A copy read by an mbar tcgen05 gemm stays live until the matching wait."""
+
     @T.prim_func
     def before(
         A: T.Tensor((128, 128), T.bfloat16),
@@ -464,17 +466,21 @@ def test_pipeline_planning_before_after_tcgen05_gemm_plan():
                         T.int32(0),
                     ],
                     "software_pipeline_async_stages": [T.int32(0)],
+                    # The tcgen05 MMA reads A_shared/B_shared until its
+                    # mbarrier wait, so the next tile's copies are scheduled
+                    # after that wait (one stage ahead), not between the gemm
+                    # and the wait.
                     "software_pipeline_order": [
+                        T.int32(0),
                         T.int32(1),
                         T.int32(2),
-                        T.int32(0),
                         T.int32(3),
                     ],
                     "software_pipeline_stage": [
                         T.int32(0),
                         T.int32(0),
-                        T.int32(2),
-                        T.int32(2),
+                        T.int32(1),
+                        T.int32(1),
                     ],
                     "tl_pipelined_num_stages": T.int32(2),
                 },
@@ -496,6 +502,107 @@ def test_pipeline_planning_before_after_tcgen05_gemm_plan():
             T.copy(C_shared, D[0:128, 0:128])
 
     _check(before, after, target=sm100_target)
+
+
+def test_pipeline_planning_tcgen05_gemm_waits_on_its_own_barrier_element():
+    """Only a wait on the gemm's own barrier element ends its operand reads.
+
+    The gemm arrives on ``mbar[1]``; a wait on ``mbar[0]`` comes first. The
+    copies must be anchored at the wait on ``mbar[1]``, not at the earlier wait
+    on another element of the same barrier buffer.
+    """
+
+    @T.prim_func
+    def before(
+        A: T.Tensor((128, 128), T.bfloat16),
+        B: T.Tensor((128, 128), T.bfloat16),
+        D: T.Tensor((128, 128), T.bfloat16),
+    ):
+        with T.Kernel(1, threads=128):
+            A_shared = T.alloc_shared((128, 128), T.bfloat16)
+            B_shared = T.alloc_shared((128, 128), T.bfloat16)
+            C_tmem = T.alloc_tmem((128, 128), T.float32)
+            C_local = T.alloc_fragment((128, 128), T.float32)
+            C_shared = T.alloc_shared((128, 128), T.bfloat16)
+            mbar = T.alloc_barrier([1, 1])
+
+            for i in T.Pipelined(2, num_stages=2):
+                T.copy(A[0:128, 0:128], A_shared)
+                T.copy(B[0:128, 0:128], B_shared)
+                T.tcgen05_gemm(
+                    A_shared,
+                    B_shared,
+                    C_tmem,
+                    transpose_B=True,
+                    mbar=mbar[1],
+                    clear_accum=i == 0,
+                )
+                T.mbarrier_wait_parity(mbar[0], i % 2)
+                T.mbarrier_wait_parity(mbar[1], i % 2)
+
+            T.copy(C_tmem, C_local)
+            T.copy(C_local, C_shared)
+            T.copy(C_shared, D[0:128, 0:128])
+
+    mod = _run_pipeline_planning(before, sm100_target)
+    annos = _collect_pipeline_loop_annotations(mod["main"])
+    assert len(annos) == 1
+    order = [int(v) for v in annos[0]["software_pipeline_order"]]
+    stage = [int(v) for v in annos[0]["software_pipeline_stage"]]
+    # Same plan as with a single barrier: the next tile's copies come after
+    # both waits of the previous iteration, one stage ahead.
+    assert order == [0, 1, 2, 3, 4]
+    assert stage == [0, 0, 1, 1, 1]
+
+
+def test_pipeline_planning_tcgen05_gemm_ignores_conditional_wait():
+    """A wait under a condition is not taken as the gemm's completion.
+
+    The only later wait on the gemm's barrier runs only when ``flag == 0``, so
+    it may not execute. The copies must not be anchored after it; planning
+    keeps the gemm as their last use, as without a wait.
+    """
+
+    @T.prim_func
+    def before(
+        A: T.Tensor((128, 128), T.bfloat16),
+        B: T.Tensor((128, 128), T.bfloat16),
+        D: T.Tensor((128, 128), T.bfloat16),
+    ):
+        with T.Kernel(1, threads=128):
+            A_shared = T.alloc_shared((128, 128), T.bfloat16)
+            B_shared = T.alloc_shared((128, 128), T.bfloat16)
+            C_tmem = T.alloc_tmem((128, 128), T.float32)
+            C_local = T.alloc_fragment((128, 128), T.float32)
+            C_shared = T.alloc_shared((128, 128), T.bfloat16)
+            mbar = T.alloc_barrier(1)
+            flag = T.alloc_var(T.int32, init=0)
+
+            for i in T.Pipelined(2, num_stages=2):
+                T.copy(A[0:128, 0:128], A_shared)
+                T.copy(B[0:128, 0:128], B_shared)
+                T.tcgen05_gemm(
+                    A_shared,
+                    B_shared,
+                    C_tmem,
+                    transpose_B=True,
+                    mbar=mbar,
+                    clear_accum=i == 0,
+                )
+                if flag == 0:
+                    T.mbarrier_wait_parity(mbar, i % 2)
+
+            T.copy(C_tmem, C_local)
+            T.copy(C_local, C_shared)
+            T.copy(C_shared, D[0:128, 0:128])
+
+    mod = _run_pipeline_planning(before, sm100_target)
+    annos = _collect_pipeline_loop_annotations(mod["main"])
+    assert len(annos) == 1
+    order = [int(v) for v in annos[0]["software_pipeline_order"]]
+    stage = [int(v) for v in annos[0]["software_pipeline_stage"]]
+    assert order == [1, 2, 0, 3]
+    assert stage == [0, 0, 2, 2]
 
 
 def test_pipeline_planning_before_after_explicit_plan_drops_replayable_bind_slot():
