@@ -909,8 +909,11 @@ class Builder(BaseBuilder):
                 # indices = self.bind(f'_', value.indices)
                 return Ref(BufferLoad(value.buffer, indices=idx))
             if isinstance(value, BufferRegion):
-                region = [Range(self.bind("_", x.begin), end=self.bind("_", x.end) if x.end is not None else None) for x in value.region]
-                return BufferRegion(value.buffer, region=region)
+                region = [Range.from_min_extent(self.bind("_", x.min), self.bind("_", x.extent)) for x in value.region]
+                rebuilt = BufferRegion(value.buffer, region=region)
+                if hasattr(value, "_slice_axes"):
+                    rebuilt._slice_axes = value._slice_axes
+                return rebuilt
             raise ValueError(
                 f"To pass as reference, argument `{name}` is expected to be a variable or a buffer region, but got {value}({type(value)})"
             )

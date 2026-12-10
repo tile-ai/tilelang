@@ -408,6 +408,25 @@ def test_copy_fixed_indices_and_singleton_slices():
                 tile = A[0:1, :8]
                 T.copy(tile, B[:8])
 
+    # T.Ref macro arguments rebuild BufferRegion and must preserve slice-axis metadata.
+    @T.macro
+    def copy_ref_macro(src: T.Ref, dst: T.Ref):
+        T.copy(src, dst)
+
+    @T.prim_func
+    def copy_via_ref_macro(A: T.Tensor((2, 8), T.float16), B: T.Tensor((8,), T.float16)):
+        with T.Kernel(1):
+            copy_ref_macro(A[0, :8], B[:8])
+
+    assert isinstance(copy_via_ref_macro, tvm.tirx.PrimFunc)
+
+    with pytest.raises(ValueError, match="equal logical shapes"):
+
+        @T.prim_func
+        def copy_mismatched_via_ref_macro(A: T.Tensor((2, 8), T.float16), B: T.Tensor((8,), T.float16)):
+            with T.Kernel(1):
+                copy_ref_macro(A[0:1, :8], B[:8])
+
 
 @pytest.mark.parametrize("scope", ["global", "shared", "local.fragment"])
 def test_copy_open_slice_and_start_address(scope):
