@@ -111,6 +111,22 @@ jobs:
           echo "UV_CACHE_DIR=${XDG_CACHE_HOME}/uv" | tee -a "${GITHUB_ENV}"
           echo "PRE_COMMIT_HOME=${XDG_CACHE_HOME}/pip/.pre-commit" | tee -a "${GITHUB_ENV}"
 
+          # Isolate JIT temporary artifacts and per-job kernel caches under RUNNER_TEMP
+          # so jobs never collide or fill the runner's root filesystem (~/.tilelang/cache,
+          # ~/.triton/cache, /tmp/torchinductor_*), and GitHub Actions cleans them up
+          # automatically when the job finishes.
+          export TMPDIR="${RUNNER_TEMP}/tmp"
+          export TILELANG_CACHE_DIR="${RUNNER_TEMP}/tilelang-cache"
+          export TRITON_CACHE_DIR="${RUNNER_TEMP}/triton-cache"
+          export TORCHINDUCTOR_CACHE_DIR="${RUNNER_TEMP}/torchinductor-cache"
+          mkdir -p "${TMPDIR}" "${TILELANG_CACHE_DIR}" "${TRITON_CACHE_DIR}" "${TORCHINDUCTOR_CACHE_DIR}"
+          {
+            echo "TMPDIR=${TMPDIR}"
+            echo "TILELANG_CACHE_DIR=${TILELANG_CACHE_DIR}"
+            echo "TRITON_CACHE_DIR=${TRITON_CACHE_DIR}"
+            echo "TORCHINDUCTOR_CACHE_DIR=${TORCHINDUCTOR_CACHE_DIR}"
+          } | tee -a "${GITHUB_ENV}"
+
       # Use the ccache action only on GitHub-hosted runners, where it manages
       # remote cache restore/save. Self-hosted runners use a local cache below.
       - name: Setup ccache (GitHub-hosted runners)

@@ -494,6 +494,22 @@ jobs:
             done
           fi
 
+          # Isolate JIT temporary artifacts and per-job kernel caches under RUNNER_TEMP
+          # so jobs never collide or fill the runner's root filesystem (~/.tilelang/cache,
+          # ~/.triton/cache, /tmp/torchinductor_*), and GitHub Actions cleans them up
+          # automatically when the job finishes.
+          export TMPDIR="${RUNNER_TEMP}/tmp"
+          export TILELANG_CACHE_DIR="${RUNNER_TEMP}/tilelang-cache"
+          export TRITON_CACHE_DIR="${RUNNER_TEMP}/triton-cache"
+          export TORCHINDUCTOR_CACHE_DIR="${RUNNER_TEMP}/torchinductor-cache"
+          mkdir -p "${TMPDIR}" "${TILELANG_CACHE_DIR}" "${TRITON_CACHE_DIR}" "${TORCHINDUCTOR_CACHE_DIR}"
+          {
+            echo "TMPDIR=${TMPDIR}"
+            echo "TILELANG_CACHE_DIR=${TILELANG_CACHE_DIR}"
+            echo "TRITON_CACHE_DIR=${TRITON_CACHE_DIR}"
+            echo "TORCHINDUCTOR_CACHE_DIR=${TORCHINDUCTOR_CACHE_DIR}"
+          } | tee -a "${GITHUB_ENV}"
+
       - name: Set environment (CUDA)
         if: contains(matrix.target.toolkit, 'CUDA')
         run: |

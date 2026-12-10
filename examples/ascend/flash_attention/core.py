@@ -31,6 +31,15 @@ class FwdTiling:
     num_stages: int = 3
 
 
+def max_relative_error(actual, expected):
+    """Normalize the maximum absolute error by the peak reference magnitude."""
+    max_error = (actual - expected).abs().max().item()
+    max_expected = expected.abs().max().item()
+    if max_expected == 0:
+        return 0.0 if max_error == 0 else math.inf
+    return max_error / max_expected
+
+
 def flash_attention_fwd(
     q_len,
     kv_len,

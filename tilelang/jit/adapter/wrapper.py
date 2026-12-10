@@ -430,7 +430,7 @@ class TLCUDASourceWrapper:
         init_l2_persistent_map = ""
         for buffer_name, (hit_ratio, size_in_bytes) in self.l2_persistent_map[function_name].items():
             # get persisting_l2_cache_max_size
-            from tilelang.carver.arch.driver import get_persisting_l2_cache_max_size
+            from tilelang.cuda.driver import get_persisting_l2_cache_max_size
 
             persisting_l2_cache_max_size = get_persisting_l2_cache_max_size()
             try:
@@ -776,6 +776,10 @@ class TLHIPSourceWrapper(TLCUDASourceWrapper):
 
 
 class TLCPUSourceWrapper:
+    _COMMON_HEADER = "#include <tl_templates/cpu/common.h>"
+    _FP16_DEFINE = "#define TL_ENABLE_FP16 1"
+    _FP16_DEFINE_PREFIX = "#define TL_ENABLE_FP16"
+
     _TYPE_MAP = {
         "float32": "float",
         "float16": "half",
@@ -836,7 +840,7 @@ class TLCPUSourceWrapper:
         assert result is not None, f"Unsupported dtype {dtype}"
         return result
 
-    def create_call_func(self, code, function_informations):
+    def _collect_call_args(self) -> list[dict[str, str]]:
         # Extract the set of dynamic symbolic names used in the primary function
         dynamic_symbolic_set = self.get_dynamic_symbolic_set(self.prim_func)
 
@@ -858,6 +862,23 @@ class TLCPUSourceWrapper:
         # Add dynamic symbols as integer arguments
         for dyn_sym, dyn_sym_dtype in dynamic_symbolic_set:
             function_args.append({"name": dyn_sym, "type": self._lookup_type(dyn_sym_dtype)})
+        return function_args
+
+    @classmethod
+    def _ensure_fp16_enabled(cls, source: str) -> str:
+        # Unused float16 params may be pruned from device IR while still appearing in call(...).
+        include_pos = source.find(cls._COMMON_HEADER)
+        if include_pos != -1:
+            if cls._FP16_DEFINE_PREFIX not in source[:include_pos]:
+                return source[:include_pos] + cls._FP16_DEFINE + "\n" + source[include_pos:]
+            return source
+        if cls._FP16_DEFINE_PREFIX not in source:
+            return cls._FP16_DEFINE + "\n" + source
+        return source
+
+    def create_call_func(self, code, function_informations, function_args=None):
+        if function_args is None:
+            function_args = self._collect_call_args()
         # Format the function arguments for declaration
         def_args = ", ".join([f"{arg['type']} {arg['name']}" for arg in function_args])
 
@@ -932,10 +953,14 @@ class TLCPUSourceWrapper:
                 "function_name": function_name,
             }
 
+        function_args = self._collect_call_args()
         # Create the call function wrapper for the CPU kernel
-        call_func = self.create_call_func(code, function_informations)
+        call_func = self.create_call_func(code, function_informations, function_args=function_args)
+        source = self.source
+        if any(arg["type"] in ("half", "half*") for arg in function_args):
+            source = self._ensure_fp16_enabled(source)
         # Combine the source, initialization function, and call function to form the complete library code
-        lib_code = self.source + init_func + call_func
+        lib_code = source + init_func + call_func
         return lib_code
 
     @property

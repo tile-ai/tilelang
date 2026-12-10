@@ -11,9 +11,10 @@ The analyzer and its NumPy dependency are included in the standard TileLang
 installation. No optional package is required.
 
 The device model passed to the analyzer supplies architecture and bandwidth
-information. For example, constructing `CUDA("cuda")` queries CUDA device 0, so
-that workflow requires a working CUDA runtime and a visible GPU even though the
-analyzer does not execute the kernel.
+information. If omitted, `Analyzer.analysis(tir)` calls
+`DeviceInfo.from_current_device()`, which queries the active CUDA or HIP
+device. You can also pass an explicit `DeviceInfo(compute_capability="80")`
+to run analysis without a visible GPU.
 
 ## Quick Start
 
@@ -22,7 +23,6 @@ Create specialized TIR with `get_tir()`, then analyze the resulting `PrimFunc`:
 ```python
 import tilelang
 import tilelang.language as T
-from tilelang.carver.arch import CUDA
 from tilelang.tools import Analyzer
 
 M = N = K = 1024
@@ -54,8 +54,7 @@ def matmul(A, B, block_M, block_N, block_K):
 
 
 tir = matmul.get_tir(block_M=128, block_N=128, block_K=32)
-device = CUDA("cuda")
-result = Analyzer.analysis(tir, device)
+result = Analyzer.analysis(tir)
 
 print(f"FLOPs: {result.total_flops}")
 print(f"Global bytes: {result.total_global_bytes}")
@@ -72,12 +71,13 @@ is derived from the `T.copy` regions that cross the global-buffer boundary.
 The main entry point is:
 
 ```python
-result = Analyzer.analysis(fn, device)
+result = Analyzer.analysis(fn, device=None)
 ```
 
 - `fn` is a `tvm.IRModule` or `tvm.tirx.PrimFunc` containing TileLang TIR.
-- `device` is a TileLang device description such as
-  `tilelang.carver.arch.CUDA("cuda")`.
+- `device` is an optional `tilelang.tools.DeviceInfo` (or any object exposing
+  `compute_capability` and `bandwidth`); defaults to
+  `DeviceInfo.from_current_device()`.
 - The method returns an immutable `AnalysisResult`.
 
 `AnalysisResult` exposes these fields:

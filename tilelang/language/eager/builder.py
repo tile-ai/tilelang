@@ -83,33 +83,16 @@ def _dtype_total_bits(dtype: dt.dtype) -> int:
     return dtype.bits * dtype.lanes
 
 
-def _packed_storage_factor(buffer: Buffer, value) -> int:
-    if isinstance(value, Buffer):
-        return 1
-
-    logical_bits = _dtype_total_bits(buffer.dtype)
-    if logical_bits >= 8:
-        return 1
-
-    storage_dtype = dt.dtype(value.dtype)
-    return _dtype_total_bits(storage_dtype) // logical_bits
-
-
-def _logical_shape_value(value, buffer: Buffer, dim: int):
-    shape = value.shape[dim]
-    if dim == len(buffer.shape) - 1:
-        shape *= _packed_storage_factor(buffer, value)
-    return shape
-
-
-def _logical_stride_value(value, buffer: Buffer, dim: int):
-    if isinstance(value, Buffer):
+def _read_buffer_axis(value, is_stride: bool, dim: int, packed_bits: int):
+    if not is_stride:
+        extent = value.shape[dim]
+    elif isinstance(value, Buffer):
         return value.strides[dim]
-
-    stride = value.stride()[dim]
-    if dim != len(buffer.strides) - 1:
-        stride *= _packed_storage_factor(buffer, value)
-    return stride
+    else:
+        extent = value.stride()[dim]
+    if packed_bits and not isinstance(value, Buffer):
+        extent *= _dtype_total_bits(dt.dtype(value.dtype)) // packed_bits
+    return extent
 
 
 def unwrap_cond(expr):
@@ -1300,10 +1283,18 @@ class TirTemplate(Generic[_P, _T]):
 
     name: str
     prim_func: PrimFunc[_P, _T]
-    matcher: dict[Var, tuple[tvm.tirx.Var, str, int, str]] | None = None
+    matcher: dict[Var, tuple[str, str, int, str, int]] | None = None
     constexprs: set[Var] = None
     is_lazy_style: bool = False  # True if from lazy-style (returns PrimFunc directly)
     ir_gen: IRGenerator[_P, _T] | None = None
+
+    @staticmethod
+    def _missing_constexpr_error(const_name: str, param_name: str) -> ValueError:
+        return ValueError(
+            f"Cannot find value for constexpr variable `{const_name}`\n"
+            f"Please provide it as a keyword argument, e.g. `{const_name}=<value>`\n"
+            f"Or provide the corresponding tensor argument `{param_name}`."
+        )
 
     @classmethod
     def create(
@@ -1311,12 +1302,15 @@ class TirTemplate(Generic[_P, _T]):
     ) -> TirTemplate[_P, _T]:
         matcher = {}
         for k, v in prim_func.buffer_map.items():
+            logical_bits = _dtype_total_bits(v.dtype)
             for i, s in enumerate(v.shape):
                 if s in constexpr and s not in matcher:
-                    matcher[s] = (k.name, "shape", i, s.name)
+                    packed_bits = logical_bits if (logical_bits < 8 and i == len(v.shape) - 1) else 0
+                    matcher[s] = (k.name, "shape", i, s.name, packed_bits)
             for i, s in enumerate(v.strides):
                 if s in constexpr and s not in matcher:
-                    matcher[s] = (k.name, "stride", i, s.name)
+                    packed_bits = logical_bits if (logical_bits < 8 and i != len(v.strides) - 1) else 0
+                    matcher[s] = (k.name, "stride", i, s.name, packed_bits)
         for s in constexpr:
             if s not in matcher:
                 shapes = {k: v.shape for k, v in prim_func.buffer_map.items()}
@@ -1338,26 +1332,16 @@ class TirTemplate(Generic[_P, _T]):
         return cls(name=name, prim_func=prim_func, is_lazy_style=True)
 
     def _parse_phase2_key(self, **kwargs):
-        if self.matcher is None:
+        if not self.matcher:
             return ()
         result = []
-        buffers = {param.name: buffer for param, buffer in self.prim_func.buffer_map.items()}
-        for k, ty, i, name in self.matcher.values():
+        for k, ty, i, name, packed_bits in self.matcher.values():
             if name in kwargs:
-                result.append(kwargs.get(name))
+                result.append(kwargs[name])
             elif k in kwargs:
-                value = kwargs[k]
-                buffer = buffers[k]
-                if ty == "shape":
-                    result.append(_logical_shape_value(value, buffer, i))
-                elif ty == "stride":
-                    result.append(_logical_stride_value(value, buffer, i))
+                result.append(_read_buffer_axis(kwargs[k], ty == "stride", i, packed_bits))
             else:
-                raise ValueError(
-                    f"Cannot find value for constexpr variable `{name}`\n"
-                    f"Please provide it as a keyword argument, e.g. `{name}=<value>`\n"
-                    f"Or provide the corresponding tensor argument `{k}`."
-                )
+                raise self._missing_constexpr_error(name, k)
         return tuple(result)
 
     def get_tir(self, tensor_args, given_tensor_args, kwargs):
@@ -1426,6 +1410,7 @@ class _JITArgumentBinder:
             if param.name not in tensor_arg_names and param.default is not inspect.Parameter.empty:
                 _make_jit_key((param.default,), context=f"Default value for JIT compile-time parameter {param.name!r}")
         self.param_names = tuple(param.name for param in self.params)
+        self.arity = len(self.param_names)
         self.param_index = {name: i for i, name in enumerate(self.param_names)}
         self.defaults = tuple(param.default if param.default is not inspect.Parameter.empty else _MISSING_ARG for param in self.params)
         self.required_indices = tuple(i for i, value in enumerate(self.defaults) if value is _MISSING_ARG)
@@ -1435,11 +1420,25 @@ class _JITArgumentBinder:
         self.use_signature_bind = any(
             param.kind in (inspect.Parameter.VAR_POSITIONAL, inspect.Parameter.VAR_KEYWORD) for param in self.params
         )
+        self.tensor_indices = tuple(i for i, name in enumerate(self.param_names) if name in tensor_arg_names)
+        self.num_tensors = len(self.tensor_indices)
+        self.tensor_is_prefix = self.tensor_indices == tuple(range(self.num_tensors))
+        self.compile_indices = tuple(i for i, name in enumerate(self.param_names) if name not in tensor_arg_names)
+        self.compile_param_index = {self.param_names[i]: i for i in self.compile_indices}
+        self.required_compile_indices = tuple(i for i in self.required_indices if self.param_names[i] not in tensor_arg_names)
+        self.min_positional_compile_args = max(self.required_compile_indices, default=-1) + 1
+        required_tensor_indices = tuple(i for i in self.tensor_indices if self.defaults[i] is _MISSING_ARG)
+        self.min_positional_tensor_args = max(required_tensor_indices, default=-1) + 1
+        self.all_default_p1_key: tuple[Any, ...] | None = (
+            tuple(self.defaults[i] for i in self.compile_indices) if not self.required_compile_indices else None
+        )
 
     def bind(self, args: tuple[Any, ...], kwargs: dict[str, Any]) -> _BoundJITArgs:
         if self.use_signature_bind:
             return self._bind_with_signature(args, kwargs)
-        return self._bind_fast(args, kwargs)
+        p1_key, slots, extra_kwargs = self.bind_slots(args, kwargs)
+        tensor_args, compile_kwargs = self.materialize_dicts(slots, extra_kwargs)
+        return _BoundJITArgs(p1_key, tensor_args, compile_kwargs)
 
     def bind_no_tensor_key(self, args: tuple[Any, ...], kwargs: dict[str, Any]) -> tuple[Any, ...]:
         if self.tensor_arg_names:
@@ -1448,7 +1447,8 @@ class _JITArgumentBinder:
             bound = self.signature.bind(*args, **kwargs)
             bound.apply_defaults()
             return self._pack_no_tensor_key(bound.arguments)
-        return self._bind_fast_no_tensor_key(args, kwargs)
+        p1_key, _, _ = self.bind_slots(args, kwargs)
+        return p1_key
 
     @staticmethod
     def _extra_key(extra_kwargs: dict[str, Any]) -> _ExtraJITKwargsKey:
@@ -1510,88 +1510,122 @@ class _JITArgumentBinder:
         bound.apply_defaults()
         return self._pack_bound_arguments(bound.arguments)
 
-    def _bind_fast(self, args: tuple[Any, ...], kwargs: dict[str, Any]) -> _BoundJITArgs:
-        """Fast binder for normal positional/keyword-only JIT signatures."""
+    def bind_slots(self, args: tuple[Any, ...], kwargs: dict[str, Any]) -> tuple[tuple[Any, ...], Sequence[Any], dict[str, Any] | None]:
+        """Bind positional/keyword calls into signature-order slots without allocating dicts."""
 
-        if len(args) > self.positional_param_count:
-            raise TypeError(
-                f"too many positional arguments for JIT function: expected at most {self.positional_param_count}, got {len(args)}"
-            )
-
-        values = list(self.defaults)
-        extra_kwargs: dict[str, Any] = {}
-        for i, value in enumerate(args):
-            values[i] = value
-
-        for name, value in kwargs.items():
-            index = self.param_index.get(name)
-            if index is None:
-                # TileLang allows extra compile-time kwargs for explicit T.const bindings.
-                extra_kwargs[name] = value
-                continue
-            if index < len(args):
-                raise TypeError(f"got multiple values for argument '{name}'")
-            values[index] = value
-
-        for index in self.required_indices:
-            if values[index] is _MISSING_ARG and self.param_names[index] not in self.tensor_arg_names:
-                raise TypeError(f"missing a required argument: '{self.param_names[index]}'")
-
-        p1_values: list[Any] = []
-        tensor_args: dict[str, Any] = {}
-        compile_kwargs: dict[str, Any] = {}
-        for name, value in zip(self.param_names, values):
-            if name in self.tensor_arg_names:
-                if value is not _MISSING_ARG:
-                    tensor_args[name] = value
-            else:
-                p1_values.append(value)
-                compile_kwargs[name] = value
-        if extra_kwargs:
-            p1_values.append(self._extra_key(extra_kwargs))
-            compile_kwargs.update(extra_kwargs)
-        return _BoundJITArgs(_make_jit_key(tuple(p1_values)), tensor_args, compile_kwargs)
-
-    def _bind_fast_no_tensor_key(self, args: tuple[Any, ...], kwargs: dict[str, Any]) -> tuple[Any, ...]:
-        """Fastest path for lazy factories where every argument is compile-time."""
-
-        if len(args) > self.positional_param_count:
-            raise TypeError(
-                f"too many positional arguments for JIT function: expected at most {self.positional_param_count}, got {len(args)}"
-            )
+        n_args = len(args)
+        if n_args > self.positional_param_count:
+            raise TypeError(f"too many positional arguments for JIT function: expected at most {self.positional_param_count}, got {n_args}")
 
         if not kwargs:
-            # Common lazy cache-hit form: positional values, no tensor args, no
-            # kwargs. Fill omitted defaults without allocating _BoundJITArgs.
-            if len(args) == len(self.param_names):
-                return _make_jit_key(args)
-            for index in self.required_indices:
-                if index >= len(args):
-                    raise TypeError(f"missing a required argument: '{self.param_names[index]}'")
-            return _make_jit_key(args + self.defaults[len(args) :])
+            if n_args < self.min_positional_compile_args:
+                for index in self.required_compile_indices:
+                    if index >= n_args:
+                        raise TypeError(f"missing a required argument: '{self.param_names[index]}'")
+            slots: tuple[Any, ...] = args if n_args == self.arity else args + self.defaults[n_args:]
+            if not self.tensor_indices:
+                return _make_jit_key(slots), slots, None
+            if not self.compile_indices:
+                return (), slots, None
+            if n_args <= self.compile_indices[0] and self.all_default_p1_key is not None:
+                return self.all_default_p1_key, slots, None
+            return _make_jit_key(tuple([slots[i] for i in self.compile_indices])), slots, None
 
         values = list(self.defaults)
-        extra_kwargs: dict[str, Any] = {}
-        for i, value in enumerate(args):
-            values[i] = value
-
+        if n_args:
+            values[:n_args] = args
+        extra_kwargs: dict[str, Any] | None = None
         for name, value in kwargs.items():
             index = self.param_index.get(name)
             if index is None:
                 # TileLang allows extra compile-time kwargs for explicit T.const bindings.
-                extra_kwargs[name] = value
+                if extra_kwargs is None:
+                    extra_kwargs = {name: value}
+                else:
+                    extra_kwargs[name] = value
                 continue
-            if index < len(args):
+            if index < n_args:
                 raise TypeError(f"got multiple values for argument '{name}'")
             values[index] = value
 
-        for index in self.required_indices:
+        for index in self.required_compile_indices:
             if values[index] is _MISSING_ARG:
                 raise TypeError(f"missing a required argument: '{self.param_names[index]}'")
 
-        if extra_kwargs:
-            values.append(self._extra_key(extra_kwargs))
-        return _make_jit_key(tuple(values))
+        if not self.tensor_indices:
+            p1_raw = (*values, self._extra_key(extra_kwargs)) if extra_kwargs is not None else tuple(values)
+        elif extra_kwargs is None:
+            p1_raw = tuple([values[i] for i in self.compile_indices]) if self.compile_indices else ()
+        else:
+            p1_raw = (*[values[i] for i in self.compile_indices], self._extra_key(extra_kwargs))
+        return _make_jit_key(p1_raw), values, extra_kwargs
+
+    def extract_runtime_args(self, slots: Sequence[Any], n_positional: int, has_kwargs: bool) -> Sequence[Any]:
+        if not self.tensor_indices:
+            return ()
+        if not has_kwargs and self.tensor_is_prefix and n_positional >= self.min_positional_tensor_args:
+            return slots if len(slots) == self.num_tensors else slots[: self.num_tensors]
+        return tuple([v for i in self.tensor_indices if (v := slots[i]) is not _MISSING_ARG])
+
+    def materialize_dicts(
+        self,
+        slots: Sequence[Any],
+        extra_kwargs: dict[str, Any] | None,
+    ) -> tuple[dict[str, Any], dict[str, Any]]:
+        names = self.param_names
+        tensor_args = {names[i]: v for i in self.tensor_indices if (v := slots[i]) is not _MISSING_ARG}
+        compile_kwargs = {names[i]: slots[i] for i in self.compile_indices}
+        if extra_kwargs is not None:
+            compile_kwargs.update(extra_kwargs)
+        return tensor_args, compile_kwargs
+
+    def make_phase2_matcher(
+        self,
+        matcher: dict[Var, tuple[str, str, int, str, int]] | None,
+    ) -> Callable[[Sequence[Any], dict[str, Any] | None], tuple[Any, ...]]:
+        """Bind a TirTemplate's parameter-name matcher onto signature slot indices."""
+        if not matcher:
+            return lambda slots, extra_kwargs: ()
+
+        entries = tuple(
+            (name, k, self.param_index.get(k, -1), self.compile_param_index.get(name, -1), ty == "stride", i, packed_bits)
+            for k, ty, i, name, packed_bits in matcher.values()
+        )
+        plain_shape_slots = (
+            tuple((param_slot, dim) for _, _, param_slot, _, _, dim, _ in entries)
+            if all(
+                param_slot >= 0 and const_slot < 0 and not is_stride and not packed_bits
+                for _, _, param_slot, const_slot, is_stride, _, packed_bits in entries
+            )
+            else None
+        )
+
+        def match_general(slots: Sequence[Any], extra_kwargs: dict[str, Any] | None) -> tuple[Any, ...]:
+            result = []
+            for const_name, param_name, param_slot, const_slot, is_stride, dim, packed_bits in entries:
+                if extra_kwargs is not None and const_name in extra_kwargs:
+                    result.append(extra_kwargs[const_name])
+                elif const_slot >= 0:
+                    result.append(slots[const_slot])
+                elif param_slot >= 0 and slots[param_slot] is not _MISSING_ARG:
+                    result.append(_read_buffer_axis(slots[param_slot], is_stride, dim, packed_bits))
+                else:
+                    raise TirTemplate._missing_constexpr_error(const_name, param_name)
+            return tuple(result)
+
+        if plain_shape_slots is None:
+            return match_general
+
+        def match_plain_shapes(slots: Sequence[Any], extra_kwargs: dict[str, Any] | None) -> tuple[Any, ...]:
+            if extra_kwargs is None:
+                try:
+                    return tuple([slots[s].shape[d] for s, d in plain_shape_slots])
+                except AttributeError:
+                    if all(slots[s] is not _MISSING_ARG for s, _ in plain_shape_slots):
+                        raise
+            return match_general(slots, extra_kwargs)
+
+        return match_plain_shapes
 
 
 @dataclass
@@ -1623,6 +1657,7 @@ class JITFunc(Generic[_P, _T]):
     def __post_init__(self):
         # we don't want it to show up in the constructor
         self.p1_cache: dict[Any, TirTemplate[_P, _T]] = {}
+        self._p2_matchers: dict[Any, Callable[[Sequence[Any], dict[str, Any] | None], tuple[Any, ...]]] = {}
         self._argument_binder = _JITArgumentBinder(self.signature, set(self.tensor_args))
 
     def _parse_phase1_key(self, *args, **kwargs):
@@ -1686,20 +1721,56 @@ class JITFunc(Generic[_P, _T]):
         else:
             raise ValueError(f"Invalid jit mode: {self.mode}, expected 'lazy' or 'eager'")
 
+    def _resolve_phase2_key(
+        self,
+        p1_key: tuple[Any, ...],
+        slots: Sequence[Any],
+        extra_kwargs: dict[str, Any] | None,
+    ) -> tuple[Any, ...]:
+        p2_matcher = self._p2_matchers.get(p1_key)
+        if p2_matcher is None:
+            tir_temp = self.p1_cache.get(p1_key)
+            if tir_temp is None:
+                # mode should be set by JITImpl before calling parse_args / resolve_call
+                _, compile_kwargs = self._argument_binder.materialize_dicts(slots, extra_kwargs)
+                tir_temp = self._build_tir_template(**compile_kwargs)
+                self.p1_cache[p1_key] = tir_temp
+            p2_matcher = self._argument_binder.make_phase2_matcher(tir_temp.matcher)
+            self._p2_matchers[p1_key] = p2_matcher
+        return p2_matcher(slots, extra_kwargs)
+
+    def resolve_call(self, args: tuple[Any, ...], kwargs: dict[str, Any]) -> tuple[tuple[Any, Any], Sequence[Any]]:
+        """Parse a JIT call into (cache_key, positional_runtime_args) without allocating dicts."""
+        binder = self._argument_binder
+        if binder.use_signature_bind:
+            key, kernel_args = self.parse_args(*args, **kwargs)
+            return key, tuple(kernel_args.values())
+
+        p1_key, slots, extra_kwargs = binder.bind_slots(args, kwargs)
+        if not self.tensor_args:
+            return (p1_key, None), ()
+        p2_key = self._resolve_phase2_key(p1_key, slots, extra_kwargs)
+        return (p1_key, p2_key), binder.extract_runtime_args(slots, len(args), bool(kwargs))
+
     def parse_args(self, *args, **kwargs):
         """Parse arguments and return cache key and tensor args."""
+        binder = self._argument_binder
         if not self.tensor_args:
-            p1_key = self._argument_binder.bind_no_tensor_key(args, kwargs)
+            p1_key = binder.bind_no_tensor_key(args, kwargs)
             return (p1_key, None), {}
+        if binder.use_signature_bind:
+            bound = binder.bind(args, kwargs)
+            tir_temp = self.p1_cache.get(bound.p1_key)
+            if tir_temp is None:
+                tir_temp = self._build_tir_template(**bound.compile_kwargs)
+                self.p1_cache[bound.p1_key] = tir_temp
+            p2_key = tir_temp._parse_phase2_key(**bound.tensor_args, **bound.compile_kwargs)
+            return (bound.p1_key, p2_key), bound.tensor_args
 
-        bound = self._argument_binder.bind(args, kwargs)
-        tir_temp = self.p1_cache.get(bound.p1_key, None)
-        if tir_temp is None:
-            # mode should be set by JITImpl before calling parse_args
-            tir_temp = self._build_tir_template(**bound.compile_kwargs)
-            self.p1_cache[bound.p1_key] = tir_temp
-        p2_key = tir_temp._parse_phase2_key(**bound.tensor_args, **bound.compile_kwargs)
-        return (bound.p1_key, p2_key), bound.tensor_args
+        p1_key, slots, extra_kwargs = binder.bind_slots(args, kwargs)
+        p2_key = self._resolve_phase2_key(p1_key, slots, extra_kwargs)
+        tensor_args, _ = binder.materialize_dicts(slots, extra_kwargs)
+        return (p1_key, p2_key), tensor_args
 
     def get_tir(self, *args, **kwargs):
         bound = self._argument_binder.bind(args, kwargs)
