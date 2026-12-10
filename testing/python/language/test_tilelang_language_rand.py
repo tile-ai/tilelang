@@ -123,5 +123,55 @@ def test_rand_init_in_split_guard(generator):
     assert (A[n:] == sentinel).all(), "rows outside the guard must stay untouched"
 
 
+@tilelang.testing.requires_cuda
+def test_rand_default_seq_is_distinct_per_thread():
+    # The default seq must cover every thread and block axis, not only x.
+    @T.prim_func
+    def rand_kernel(A: T.Tensor((2, 2, 2, 4), "uint32")):
+        with T.Kernel(2, 2, threads=(4, 2)) as (bx, by):
+            tx, ty, _ = T.get_thread_bindings()
+            T.rng_init(42)
+            A[by, bx, ty, tx] = T.rng_rand()
+
+    A = torch.empty((2, 2, 2, 4), dtype=torch.uint32, device="cuda")
+    tilelang.compile(rand_kernel)(A)
+    assert A.unique().numel() == A.numel(), "threads that differ in y/z must get distinct streams"
+
+
+@tilelang.testing.requires_cuda
+@pytest.mark.parametrize("rebind_var", [False, True])
+def test_rand_init_result_can_be_bound(rebind_var):
+    # Binding the result of the void rng_init must not emit `void state = ;`,
+    # also when the name already holds a T.alloc_var.
+    @T.prim_func
+    def rand_kernel(B: T.Tensor((128,), "float32")):
+        with T.Kernel(1, threads=128):
+            tx = T.get_thread_binding()
+            if rebind_var:
+                state = T.alloc_var("uint32")
+            state = T.rng_init(42)  # noqa: F841
+            B[tx] = T.rng_rand_float()
+
+    B = torch.empty(128, dtype=torch.float32, device="cuda")
+    tilelang.compile(rand_kernel)(B)
+    assert ((B >= 0) & (B <= 1)).all()
+
+
+@tilelang.testing.requires_cuda
+@pytest.mark.parametrize("draw_in_init_args", [False, True])
+def test_rand_without_init_is_rejected(draw_in_init_args):
+    # A draw nested in the arguments of the first rng_init has no state either.
+    @T.prim_func
+    def rand_kernel(A: T.Tensor((128,), "uint32")):
+        with T.Kernel(1, threads=128):
+            tx = T.get_thread_binding()
+            if draw_in_init_args:
+                T.rng_init(T.rng_rand())
+            A[tx] = T.rng_rand()
+
+    with pytest.raises(ValueError, match="requires a preceding T.rng_init"):
+        tilelang.compile(rand_kernel)
+
+
 if __name__ == "__main__":
     tilelang.testing.main()
