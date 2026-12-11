@@ -29,7 +29,6 @@
 namespace tvm {
 namespace tl {
 
-using AddWorkspaceCallback = std::function<PrimExpr(int, DataType)>;
 /// Allocate a typed workspace owned by the enclosing SBlock. Its storage
 /// scope is "shared" on WebGPU and "shared.dyn" on other targets.
 using AllocSharedWorkspaceCallback = std::function<tirx::Buffer(
@@ -142,7 +141,6 @@ struct LowerArgs {
 
   // Callbacks used by op lowerings to request pass-owned resources or report
   // metadata that later passes need.
-  AddWorkspaceCallback add_workspace = nullptr;
   AllocSharedWorkspaceCallback alloc_shared_workspace = nullptr;
   AllocMBarrierCallback alloc_mbarrier = nullptr;
   UpdateBarrierArriveCallback update_barrier_arrive = nullptr;

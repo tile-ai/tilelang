@@ -35,6 +35,7 @@
 #include "common/constr_visitor.h"
 #include "common/mbarrier.h"
 #include "common/pipeline_utils.h"
+#include "common/workspace.h"
 #include "loop_partition.h"
 
 namespace tvm {
@@ -1253,42 +1254,6 @@ private:
       bind_var_to_expr.Set(var, expr);
     }
 
-    AllocSharedWorkspaceCallback alloc_shared_workspace_callback =
-        [this](Array<PrimExpr> shape, DataType dtype, std::string name) {
-          String shared_scope = "shared.dyn";
-          if (target_->GetTargetDeviceType() == kDLWebGPU) {
-            // WebGPU workgroup memory cannot vary in size per dispatch.
-            // Its codegen emits workgroupBarrier() for the "shared" scope.
-            shared_scope = "shared";
-            for (size_t i = 0; i < shape.size(); ++i) {
-              PrimExpr extent = analyzer_->Simplify(shape[i]);
-              ICHECK(extent.as<IntImmNode>())
-                  << "WebGPU shared workspace requires a constant shape, got "
-                  << shape;
-              shape.Set(i, extent);
-            }
-          }
-          auto workspace = decl_buffer(std::move(shape), dtype, std::move(name),
-                                       shared_scope);
-          // Record workspace under the innermost block scope so its lifetime
-          // covers the statements that requested it and does not sink into
-          // subsequently created inner blocks (e.g., GEMM macro blocks).
-          if (!workspace_stack_.empty()) {
-            workspace_stack_.back().push_back(workspace);
-          } else {
-            // Fallback: create a temporary frame (should be rare)
-            workspace_stack_.emplace_back(Array<Buffer>{workspace});
-          }
-          return workspace;
-        };
-
-    AddWorkspaceCallback add_workspace_callback =
-        [alloc_shared_workspace_callback](int num_elem, DataType dtype) {
-          return alloc_shared_workspace_callback({PrimExpr(num_elem)}, dtype,
-                                                 "workspace")
-              .access_ptr(kAccessReadWrite);
-        };
-
     AllocMBarrierCallback mbarrier_callback =
         [this](int arrive_count, std::optional<std::string> name) -> int {
       if (!mbarrier_buffer_.defined()) {
@@ -1333,8 +1298,8 @@ private:
     };
     lower_args.in_divergent_branch = in_divergent_branch_;
     lower_args.has_multi_dim_thread_block = has_multi_dim_thread_block_;
-    lower_args.add_workspace = add_workspace_callback;
-    lower_args.alloc_shared_workspace = alloc_shared_workspace_callback;
+    lower_args.alloc_shared_workspace =
+        MakeSharedWorkspaceAllocator(workspace_stack_, target_, analyzer_);
     lower_args.alloc_mbarrier = mbarrier_callback;
     lower_args.update_barrier_arrive = barrier_arrive_callback;
     lower_args.require_smem_alignment = require_smem_alignment_callback;
