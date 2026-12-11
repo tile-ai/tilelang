@@ -69,7 +69,7 @@ def mla_decode_tilelang(batch, h_q, h_kv, max_seqlen_pad, dv, dpe, block_N, bloc
             start = (blocks_per_split * bz + T.min(bz, remaining_blocks)) * block_N
 
             for k in T.Pipelined(loop_range, num_stages=2):
-                kv_start = block_table[bx, (start + k * block_N) // block_size] * block_size + (k * block_N) % block_size
+                kv_start = block_table[bx, (start + k * block_N) // block_size] * block_size + (start + k * block_N) % block_size
                 T.copy(KV[kv_start : kv_start + block_N, cur_kv_head, :], KV_shared)
                 T.copy(K_pe[kv_start : kv_start + block_N, cur_kv_head, :], K_pe_shared)
                 T.clear(acc_s)
@@ -95,9 +95,9 @@ def mla_decode_tilelang(batch, h_q, h_kv, max_seqlen_pad, dv, dpe, block_N, bloc
                     acc_o[i, j] *= scores_scale[i]
                 T.gemm(acc_s_cast, KV_shared, acc_o, policy=T.GemmWarpPolicy.FullCol)
             for i, j in T.Parallel(block_H, dv):
-                acc_o[i, j] /= logsum[i]
+                acc_o[i, j] = T.if_then_else(logsum[i] > 0, acc_o[i, j] / logsum[i], 0)
             for i in T.Parallel(block_H):
-                logsum[i] = T.log2(logsum[i]) + scores_max[i] * scale
+                logsum[i] = T.if_then_else(logsum[i] > 0, T.log2(logsum[i]) + scores_max[i] * scale, -T.infinity(accum_dtype))
             T.copy(logsum, glse[bx, by * VALID_BLOCK_H : (by + 1) * VALID_BLOCK_H, bz])
             T.copy(acc_o, O_shared)
             T.copy(O_shared, Output_partial[bx, by * VALID_BLOCK_H : (by + 1) * VALID_BLOCK_H, bz, :])
@@ -118,13 +118,25 @@ def mla_decode_tilelang(batch, h_q, h_kv, max_seqlen_pad, dv, dpe, block_N, bloc
                 lse_max_local = T.max(lse_max_local, glse[bz, by, k])
             for k in T.Pipelined(num_split, num_stages=1):
                 lse_local_split = glse[bz, by, k]
-                lse_logsum_local += T.exp2(lse_local_split - lse_max_local)
-            lse_logsum_local = T.log2(lse_logsum_local) + lse_max_local
+                lse_logsum_local += T.if_then_else(
+                    lse_max_local > -T.infinity(accum_dtype),
+                    T.exp2(lse_local_split - lse_max_local),
+                    0,
+                )
+            lse_logsum_local = T.if_then_else(
+                lse_max_local > -T.infinity(accum_dtype),
+                T.log2(lse_logsum_local) + lse_max_local,
+                -T.infinity(accum_dtype),
+            )
             for k in T.serial(num_split):
                 for i in T.Parallel(dv):
                     po_local[i] = Output_partial[bz, by, k, i]
                 lse_local_split = glse[bz, by, k]
-                scale_local = T.exp2(lse_local_split - lse_logsum_local)
+                scale_local = T.if_then_else(
+                    lse_logsum_local > -T.infinity(accum_dtype),
+                    T.exp2(lse_local_split - lse_logsum_local),
+                    0,
+                )
                 for i in T.Parallel(dv):
                     o_accum_local[i] += po_local[i] * scale_local
             for i in T.Parallel(dv):
@@ -195,7 +207,7 @@ def mla_decode_tilelang(batch, h_q, h_kv, max_seqlen_pad, dv, dpe, block_N, bloc
                     acc_o[i, j] *= scores_scale[i]
                 T.gemm(S_shared, KV_shared, acc_o, policy=T.GemmWarpPolicy.FullCol)
             for i, j in T.Parallel(block_H, dv):
-                acc_o[i, j] /= logsum[i]
+                acc_o[i, j] = T.if_then_else(logsum[i] > 0, acc_o[i, j] / logsum[i], 0)
             T.copy(acc_o, O_shared)
             T.copy(O_shared, Output[bx, by * VALID_BLOCK_H : (by + 1) * VALID_BLOCK_H, :])
 
@@ -237,12 +249,19 @@ def run_torch_mla(q, block_table, blocked_k, max_seqlen_pad, block_size, b, s_q,
         out = torch.empty(b, s_q, h_q, dv, dtype=torch.float32, device=q.device)
         lse = torch.empty(b, h_q, s_q, dtype=torch.float32, device=q.device)
         for i in range(b):
-            begin = i * max_seqlen_pad
-            end = begin + cache_seqlens[i]
+            seqlen = cache_seqlens[i].item()
+            if seqlen == 0:
+                out[i].zero_()
+                lse[i].fill_(float("-inf"))
+                continue
+            num_blocks = math.ceil(seqlen / block_size)
+            block_ids = block_table[i, :num_blocks]
+            k = blocked_k[block_ids].reshape(-1, h_kv, d)[:seqlen]
+            v = blocked_v[block_ids].reshape(-1, h_kv, dv)[:seqlen]
             O, LSE = scaled_dot_product_attention(
                 q[i].transpose(0, 1),
-                blocked_k.view(-1, h_kv, d)[begin:end].transpose(0, 1),
-                blocked_v.view(-1, h_kv, dv)[begin:end].transpose(0, 1),
+                k.transpose(0, 1),
+                v.transpose(0, 1),
                 h_q,
                 h_kv,
                 is_causal=causal,
