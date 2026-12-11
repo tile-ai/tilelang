@@ -32,6 +32,7 @@
 
 #include "../op/reducer.h"
 #include "arith/ir_mutator_with_analyzer.h"
+#include "common/constr_visitor.h"
 #include "common/mbarrier.h"
 #include "common/pipeline_utils.h"
 #include "loop_partition.h"
@@ -1034,21 +1035,43 @@ private:
   }
 
   bool IsBlockUniform(const PrimExpr &expr) const {
-    bool uniform = true;
-    PostOrderVisit(expr, [&](const ObjectRef &node) {
-      if (const auto *var = node.as<VarNode>()) {
-        uniform &= uniform_vars_.count(GetRef<Var>(var)) != 0;
-      } else if (node.as<BufferLoadNode>() || node.as<CallNode>()) {
-        uniform = false;
-      }
-    });
-    return uniform;
-  }
-
-  void RecordUniformBind(const BindNode *op) {
-    if (IsBlockUniform(op->value)) {
-      uniform_vars_.insert(op->var);
+    ConstrSet constraints;
+    bool supported = true;
+    bool uses_thread = false;
+    std::unordered_set<Var, ObjectPtrHash, ObjectPtrEqual> visited;
+    std::function<void(const PrimExpr &)> collect = [&](const PrimExpr &value) {
+      PostOrderVisit(value, [&](const ObjectRef &node) {
+        if (auto var = node.as<Var>()) {
+          if (!visited.insert(var.value()).second ||
+              uniform_vars_.count(var.value())) {
+            return;
+          }
+          if (thread_binding_.defined() &&
+              var.value().same_as(thread_binding_->var)) {
+            uses_thread = true;
+          } else if (auto bind = uniformity_bindings_.Get(var.value())) {
+            collect(bind.value());
+            constraints.AddConstr(var.value(), bind.value());
+          } else {
+            supported = false;
+          }
+        } else if (node.as<BufferLoadNode>() || node.as<CallNode>() ||
+                   node.as<ProducerLoadNode>() || node.as<ReduceNode>()) {
+          supported = false;
+        }
+      });
+    };
+    collect(expr);
+    if (!supported || !uses_thread) {
+      return supported;
     }
+    if (!expr.dtype().is_scalar() ||
+        !(expr.dtype().is_bool() || expr.dtype().is_int() ||
+          expr.dtype().is_uint())) {
+      return false;
+    }
+    constraints.AddConstr(thread_binding_->var, thread_binding_->dom);
+    return constraints.CanProveBlockUniform(expr, {thread_binding_->var});
   }
 
   // A divergent break affects the rest of this iteration and the start of
@@ -1069,7 +1092,7 @@ private:
     void VisitStmt_(const WhileNode *) final {}
 
     void VisitStmt_(const BindNode *op) final {
-      lowering_.RecordUniformBind(op);
+      lowering_.uniformity_bindings_.Set(op->var, op->value);
     }
 
     void VisitStmt_(const EvaluateNode *op) final {
@@ -1137,7 +1160,7 @@ private:
   }
 
   Stmt VisitStmt_(const BindNode *op) final {
-    RecordUniformBind(op);
+    uniformity_bindings_.Set(op->var, op->value);
     PrimExpr value = this->VisitExpr(op->value);
     bool recorded = false;
     if (value->IsInstance<BufferLoadNode>()) {
@@ -1232,11 +1255,19 @@ private:
 
     AllocSharedWorkspaceCallback alloc_shared_workspace_callback =
         [this](Array<PrimExpr> shape, DataType dtype, std::string name) {
-          // WebGPU codegen only emits workgroupBarrier() for "shared" (not
-          // "shared.dyn"), whereas CUDA/ROCm/Metal use "shared.dyn".
-          String shared_scope = target_->GetTargetDeviceType() == kDLWebGPU
-                                    ? "shared"
-                                    : "shared.dyn";
+          String shared_scope = "shared.dyn";
+          if (target_->GetTargetDeviceType() == kDLWebGPU) {
+            // WebGPU workgroup memory cannot vary in size per dispatch.
+            // Its codegen emits workgroupBarrier() for the "shared" scope.
+            shared_scope = "shared";
+            for (size_t i = 0; i < shape.size(); ++i) {
+              PrimExpr extent = analyzer_->Simplify(shape[i]);
+              ICHECK(extent.as<IntImmNode>())
+                  << "WebGPU shared workspace requires a constant shape, got "
+                  << shape;
+              shape.Set(i, extent);
+            }
+          }
           auto workspace = decl_buffer(std::move(shape), dtype, std::move(name),
                                        shared_scope);
           // Record workspace under the innermost block scope so its lifetime
@@ -1619,6 +1650,7 @@ private:
   Map<Buffer, Buffer> buffer_remap_;
   // Real threadIdx.x binding of the enclosing thread_extent scope, when one
   // exists. Stays undefined for targets without thread bindings (e.g. CPU).
+  Map<Var, PrimExpr> uniformity_bindings_;
   IterVar thread_binding_;
   std::unordered_set<Var, ObjectPtrHash, ObjectPtrEqual> uniform_vars_;
   IfThenElse ws_partition_branch_{nullptr};
