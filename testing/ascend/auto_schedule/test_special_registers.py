@@ -430,6 +430,7 @@ def test_manual_scalar_buffers_keep_logical_dependencies():
     with pytest.raises(RuntimeError, match="Manual schedule constraints are infeasible"):
         transform.AutoSchedule()(before)
 
+
 def test_schedulers_report_missing_z3(monkeypatch):
     monkeypatch.setattr(z3_scheduler, "Z3_AVAILABLE", False)
     with pytest.raises(ImportError, match="z3-solver package is required"):
