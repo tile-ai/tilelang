@@ -15,7 +15,7 @@ level, how they map to hardware concepts, and how to use them correctly.
 
 Use `T.copy(src, dst, *, coalesced_width=None, loop_layout=None)`
 to move tiles between memory scopes. It accepts `tir.Buffer`, `BufferLoad`, or
-`BufferRegion`; extents are inferred or broadcast when possible. Backend
+`BufferRegion`; the operands define the logical transfer shape. Backend
 dialects add their lowering hints as extra keywords: the CUDA dialect (the
 default `tilelang.language` facade) accepts `disable_tma`, `eviction_policy`
 and `prefer_instruction`. Hints are recorded on the op and ignored by targets
@@ -31,7 +31,24 @@ T.copy(C_f, C[by * BM, bx * BN])
 ```
 
 Semantics
-- Extents are deduced from arguments; missing sides broadcast to the other’s rank.
+
+Each operand of `T.copy(src, dst)` is one of two kinds:
+
+- **Explicit-shape operand**: a bare buffer (`A`, `B`) defines its full
+  shape; a sliced buffer (`A[0:6]`, `A[by * BM, ko * BK : ko * BK + BK]`)
+  defines the extent of each slice.
+- **Start-only operand (point address)**: a single element address such as
+  `A[0, 0]`, which doesn't carry its own shape.
+
+These combine in three ways:
+
+- **Explicit + Explicit**: the two logical shapes must match — same rank and a
+  provably equal extent on every axis — otherwise `T.copy` raises an error.
+- **Explicit + Start-only**: the explicit operand defines the copy shape, and
+  the start-only operand receives that same shape starting from its index.
+  For example, `T.copy(A[:16], B[0])` writes 16 elements from A[0:16] to B[0:16].
+- **Start-only + Start-only**: a scalar copy of a single element.
+
 - Access patterns are legalized and coalesced during lowering. Explicit
   vectorization is not required in HL mode.
 - Safety: the LegalizeSafeMemoryAccess pass inserts boundary guards when an

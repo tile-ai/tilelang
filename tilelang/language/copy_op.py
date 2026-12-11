@@ -4,14 +4,13 @@ from __future__ import annotations
 from typing import Literal, Any
 
 from tilelang._typing import BufferLikeType
-from tilelang.utils.language import (
-    to_buffer_region,
-    legalize_pairwise_extents,
-)
+from tilelang.utils import side_effect
+from tilelang.utils.language import to_buffer_region
 from tilelang.utils.deprecated import deprecated
+from tilelang.language.frame import get_let_value, has_let_value
 from tilelang.language.utils import get_extent, buffer_region_to_tile_region, _normalize_annotations
 import tvm
-from tvm import ir, tirx
+from tvm import tirx
 
 
 def _normalize_copy_regions(
@@ -20,9 +19,13 @@ def _normalize_copy_regions(
     tirx.BufferRegion | tirx.BufferLoad | tirx.Buffer,
     tirx.BufferRegion | tirx.BufferLoad | tirx.Buffer,
 ]:
-    # If both side are buffers, we should make sure their shapes are equal
-    if isinstance(src, tirx.Buffer) and isinstance(dst, tirx.Buffer):
-        ir.assert_structural_equal(src.shape, dst.shape)
+    def resolve_let_operand(operand: BufferLikeType) -> BufferLikeType:
+        while isinstance(operand, tirx.Var) and has_let_value(operand):
+            operand = get_let_value(operand)
+        return operand
+
+    src = resolve_let_operand(src)
+    dst = resolve_let_operand(dst)
 
     src_extent = get_extent(src)
     dst_extent = get_extent(dst)
@@ -36,16 +39,74 @@ def _normalize_copy_regions(
         return src, dst
 
     assert src_extent or dst_extent, "Can't deduce copy extents from args. Both src and dst miss extents info."
-    # Treat missing extent as length-matched ones for convenience. This provides limited
-    # broadcasting-like syntactic sugar, but does not implement general broadcasting support.
-    src_extent = list(src_extent) if src_extent else [1] * len(dst_extent)
-    dst_extent = list(dst_extent) if dst_extent else [1] * len(src_extent)
 
-    # Align and broadcast extents from the right (tail) side.
-    # This is majorly for supporting some syntactic sugar, not the whole broadcasting ability of copy op.
-    src_extent, dst_extent = legalize_pairwise_extents(src_extent, dst_extent)
+    def logical_shape(operand: BufferLikeType, extent):
+        if extent is None:
+            return None
+        if isinstance(operand, tirx.BufferLoad):
+            return [size for index, size in zip(operand.indices, extent) if isinstance(index, tirx.Ramp)]
+        # Get the slice axes
+        axes = getattr(operand, "_slice_axes", range(len(extent)))
+        return [extent[i] for i in axes]
 
-    # Use legalized extents for src and dst respectively.
+    src_shape = logical_shape(src, src_extent)
+    dst_shape = logical_shape(dst, dst_extent)
+    # Explicit + Start-only: Infer shape from another operand.
+    if src_shape is None:
+        src_extent = dst_shape
+    elif dst_shape is None:
+        dst_extent = src_shape
+    else:
+        analyzer = tvm.arith.Analyzer()
+        resolved_let_cache: dict[tirx.Var, tirx.PrimExpr] = {}
+
+        def resolve_let_extent(expr):
+            if not isinstance(expr, tirx.PrimExpr):
+                return expr
+            if isinstance(expr, tirx.Var) and expr in resolved_let_cache:
+                return resolved_let_cache[expr]
+            vmap = {}
+
+            def collect(node):
+                if isinstance(node, tirx.Var) and node not in vmap:
+                    if node in resolved_let_cache:
+                        resolved = resolved_let_cache[node]
+                    elif has_let_value(node):
+                        val = get_let_value(node)
+                        if isinstance(val, tirx.PrimExpr) and side_effect(val) <= tirx.CallEffectKind.Pure.value:
+                            resolved = analyzer.simplify(resolve_let_extent(val))
+                        else:
+                            resolved = node
+                        resolved_let_cache[node] = resolved
+                    else:
+                        return
+                    if not resolved.same_as(node):
+                        vmap[node] = resolved
+
+            tirx.stmt_functor.post_order_visit(expr, collect)
+            return analyzer.simplify(tirx.stmt_functor.substitute(expr, vmap)) if vmap else expr
+
+        if len(src_shape) != len(dst_shape):
+            resolved_src_shape = [resolve_let_extent(s) for s in src_shape]
+            resolved_dst_shape = [resolve_let_extent(d) for d in dst_shape]
+            raise ValueError(f"T.copy requires equal logical shapes, got source {resolved_src_shape} and destination {resolved_dst_shape}")
+
+        for x, y in zip(src_shape, dst_shape):
+            if analyzer.can_prove_equal(x, y):
+                continue
+            rx = resolve_let_extent(x)
+            ry = resolve_let_extent(y)
+            if not analyzer.can_prove_equal(rx, ry):
+                resolved_src_shape = [resolve_let_extent(s) for s in src_shape]
+                resolved_dst_shape = [resolve_let_extent(d) for d in dst_shape]
+                raise ValueError(
+                    f"T.copy requires equal logical shapes, got source {resolved_src_shape} and destination {resolved_dst_shape}"
+                )
+
+    for operand, extent in ((src, src_extent), (dst, dst_extent)):
+        if isinstance(operand, tirx.BufferLoad) and len(extent) > len(operand.indices):
+            raise ValueError(f"T.copy cannot infer a rank-{len(extent)} tile at a rank-{len(operand.indices)} start address")
+
     src = to_buffer_region(src, access_type="r", extents=src_extent)
     dst = to_buffer_region(dst, access_type="w", extents=dst_extent)
     return src, dst
@@ -81,31 +142,22 @@ def copy(
             it is attached to the outermost parallel loop generated by this copy.
 
     Raises:
-        TypeError: If copy extents cannot be deduced from arguments
+        ValueError: If the logical shapes differ or the tile cannot be inferred
 
     Returns:
         tirx.Call: A handle to the copy operation
 
-    Range handling notes:
-    - Accepts `Buffer`/`BufferRegion`/`BufferLoad` on either side. Extents are
-      derived as follows: `Buffer -> shape`, `BufferRegion -> [r.extent]`,
-      `BufferLoad -> extents from its inferred/encoded region`.
-    - Normally, we require the extents of both sides to be the same. If they
-      differ, the copy instruction follows an internal rule to select one side
-      as the base range and create iteration space. This may generate unexpected
-      code. And if some dimensions are 1, unexpected errors may happen.
-    - Small Optimization: If both `src` and `dst` are scalar `BufferLoad` without
-      region extents, lowers to a direct store: `dst[...] = src[...]`.
-    - Syntactic Sugar: TileLang supports passing the head address of a buffer to represent
-      the whole buffer if there are no ambiguity. For example, T.copy(A, A_shared[i, j]).
-      To support this, we need some special shape checking. But remember currently we don't
-      support something like "broadcast".
-    - The finalized extents are encoded with `tl.region` via `to_buffer_region`
-      and passed through to the backend; low-level loop construction and any
-      scope-specific decisions happen during lowering.
+    Bare buffers supply their full shape. Explicit slices, including length-one
+    slices, must have provably equal logical extents after fixed indices are
+    removed. A point address infers trailing tile extents from the other operand.
+    Two point addresses copy one element. Logical tiles can cross allocation
+    boundaries and retain the backend's boundary handling.
     """
     src, dst = _normalize_copy_regions(src, dst)
+    return _emit_copy_op(src, dst, coalesced_width, annotations, loop_layout)
 
+
+def _emit_copy_op(src, dst, coalesced_width, annotations, loop_layout):
     # Build annotations dict before selecting the scalar fast path: a scalar
     # copy with metadata must remain a tile op so the metadata is preserved.
     ann = _normalize_annotations(annotations)
@@ -281,21 +333,7 @@ def tma_copy(
     Returns:
         tirx.Call: A handle to the tma_copy operation
     """
-    # If both side are buffers, we should make sure their shapes are equal
-    if isinstance(src, tirx.Buffer) and isinstance(dst, tirx.Buffer):
-        ir.assert_structural_equal(src.shape, dst.shape)
-
-    src_extent = get_extent(src)
-    dst_extent = get_extent(dst)
-
-    assert src_extent or dst_extent, "Can't deduce copy extents from args. Both src and dst miss extents info."
-    src_extent = list(src_extent) if src_extent else [1] * len(dst_extent)
-    dst_extent = list(dst_extent) if dst_extent else [1] * len(src_extent)
-
-    src_extent, dst_extent = legalize_pairwise_extents(src_extent, dst_extent)
-
-    src = to_buffer_region(src, access_type="r", extents=src_extent)
-    dst = to_buffer_region(dst, access_type="w", extents=dst_extent)
+    src, dst = _normalize_copy_regions(src, dst)
 
     ann = _normalize_annotations(annotations)
 

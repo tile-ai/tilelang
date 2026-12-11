@@ -14,6 +14,7 @@
 #include "layout/layout.h"
 #include "oob_padding.h"
 #include "op/utils.h"
+#include "span_utils.h"
 #include "support/check.h"
 #include "transform/common/loop_fusion_utils.h"
 #include "transform/loop_partition.h"
@@ -23,6 +24,7 @@
 #include <tvm/tirx/op_attr_types.h>
 #include <tvm/tirx/stmt_functor.h>
 
+#include <sstream>
 #include <string>
 #include <utility>
 #include <vector>
@@ -1373,6 +1375,87 @@ LayoutMap AscendCopyNode::InferLayout(const LayoutInferArgs &layout_args,
 Stmt AscendCopyNode::Lower(const LowerArgs &lower_args,
                            arith::Analyzer *analyzer) const {
   return ascend::AscendCopyImpl::Lower(*this, lower_args, analyzer);
+}
+
+// Ascend T.copy has not yet been migrated to the equal-shape contract and still
+// allows unequal source/destination extents through legacy legalization. Keep
+// the previous scope-based iteration-domain selection for Ascend SIMT copies.
+Array<IterVar> AscendCopyNode::MakeIterVars() const {
+  auto scope_level = [](const Buffer &b) -> int {
+    String s = b.scope();
+    if (s == "local.fragment" || s == "local")
+      return 2;
+    if (s == "shared" || s == "shared.dyn" || s == "shared.tmem")
+      return 1;
+    // default to global level for unknown scopes
+    return 0;
+  };
+
+  int src_level = scope_level(src);
+  int dst_level = scope_level(dst);
+  bool base_is_src = (src_level >= dst_level);
+  const Array<Range> &base_ranges = base_is_src ? src_range : dst_range;
+
+  arith::Analyzer analyzer;
+  size_t base_dim = 0, src_dim = 0;
+  while (base_dim < base_ranges.size() && src_dim < src_range.size()) {
+    while (base_dim < base_ranges.size() &&
+           is_one(base_ranges[base_dim]->extent)) {
+      ++base_dim;
+    }
+    while (src_dim < src_range.size() && is_one(src_range[src_dim]->extent)) {
+      ++src_dim;
+    }
+    if (base_dim < base_ranges.size() && src_dim < src_range.size()) {
+      PrimExpr base_ext = base_ranges[base_dim]->extent;
+      PrimExpr src_ext = src_range[src_dim]->extent;
+      if (analyzer.CanProve(base_ext < src_ext)) {
+        std::ostringstream oss;
+        oss << "Selected loop range is smaller than original src range at "
+               "matched non-1 dimension: "
+            << "base(extent=" << base_ext
+            << ", scope=" << (base_is_src ? src.scope() : dst.scope())
+            << ", min=" << base_ranges[base_dim]->min
+            << ", base_dim=" << base_dim << ") < src(extent=" << src_ext
+            << ", min=" << src_range[src_dim]->min << ", src_dim=" << src_dim
+            << ", scope=" << src.scope() << ") for src=" << src->name
+            << ", dst=" << dst->name << "\n";
+        oss << "src buffer: " << src->name << ", scope=" << src.scope() << "\n";
+        oss << "dst buffer: " << dst->name << ", scope=" << dst.scope() << "\n";
+        oss << "base_ranges[" << base_dim
+            << "]: min=" << base_ranges[base_dim]->min
+            << ", extent=" << base_ext << "\n";
+        oss << "src_ranges[" << src_dim << "]: min=" << src_range[src_dim]->min
+            << ", extent=" << src_ext << "\n";
+        LOG(FATAL) << oss.str() << SpanHintSuffix({dst->span, src->span});
+      }
+      ++base_dim;
+      ++src_dim;
+    }
+  }
+
+  while (base_dim < base_ranges.size()) {
+    ICHECK(is_one(base_ranges[base_dim]->extent))
+        << "base_ranges has extra non-1 extent at dim " << base_dim;
+    ++base_dim;
+  }
+  while (src_dim < src_range.size()) {
+    ICHECK(is_one(src_range[src_dim]->extent))
+        << "src_range has extra non-1 extent at dim " << src_dim;
+    ++src_dim;
+  }
+
+  Array<IterVar> loop_vars;
+  size_t idx = 0;
+  for (size_t i = 0; i < base_ranges.size(); i++) {
+    if (is_one(base_ranges[i]->extent))
+      continue;
+    Var var = Var(std::string{char('i' + idx)}, base_ranges[i]->extent->dtype);
+    idx++;
+    loop_vars.push_back(
+        {Range(0, base_ranges[i]->extent), var, IterVarType::kDataPar});
+  }
+  return loop_vars;
 }
 
 L0SFBindings CollectL0SFBindings(const Stmt &body) {
