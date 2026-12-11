@@ -96,4 +96,6 @@ def ROCMPassPipelineBody(mod: IRModule, target: Target) -> IRModule:
     mod = tilelang.transform.MakePackedAPI()(mod)
     mod = tilelang.transform.Simplify()(mod)
     mod = tilelang.transform.LowerDeviceKernelLaunch()(mod)
+    # Grid-wide synchronization requires a cooperative kernel launch.
+    mod = tilelang.transform.AnnotateCooperativeLaunch()(mod)
     return mod
