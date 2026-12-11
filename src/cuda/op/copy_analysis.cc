@@ -192,8 +192,12 @@ bool CheckGlobalStrides(const Buffer &buffer, arith::Analyzer *analyzer,
   return true;
 }
 
+// `requires_tensor_map` is true for the descriptor-based TMA copies and false
+// for the 1D bulk copies, which pass raw addresses and byte counts and never
+// build a tensor-map descriptor.
 bool CheckBulkLoad(const CopyNode &op, Target target, arith::Analyzer *analyzer,
-                   bool check_last_dim, bool emit_diagnostics) {
+                   bool check_last_dim, bool emit_diagnostics,
+                   bool requires_tensor_map = true) {
   if (!TargetHasBulkCopy(target)) {
     return false;
   }
@@ -227,12 +231,21 @@ bool CheckBulkLoad(const CopyNode &op, Target target, arith::Analyzer *analyzer,
     }
     return false;
   }
+  if (requires_tensor_map && !TryGetCUtensorMapDataType(op.src->dtype)) {
+    if (emit_diagnostics) {
+      DLOG(WARNING) << "tma load of " << op.src->name
+                    << " needs a tensor map, but dtype " << op.src->dtype
+                    << " has no CUtensorMap data type; will fall back to "
+                       "normal copy";
+    }
+    return false;
+  }
   return CheckGlobalStrides(op.src, analyzer, emit_diagnostics);
 }
 
 bool CheckBulkStore(const CopyNode &op, Target target,
                     arith::Analyzer *analyzer, bool check_last_dim,
-                    bool emit_diagnostics) {
+                    bool emit_diagnostics, bool requires_tensor_map = true) {
   if (!TargetHasBulkCopy(target)) {
     return false;
   }
@@ -262,6 +275,15 @@ bool CheckBulkStore(const CopyNode &op, Target target,
                     << op.src->name << " vs. " << op.dst->name << " dtype "
                     << op.src->dtype << " vs. " << op.dst->dtype
                     << " will be fallback to normal copy";
+    }
+    return false;
+  }
+  if (requires_tensor_map && !TryGetCUtensorMapDataType(op.dst->dtype)) {
+    if (emit_diagnostics) {
+      DLOG(WARNING) << "tma store to " << op.dst->name
+                    << " needs a tensor map, but dtype " << op.dst->dtype
+                    << " has no CUtensorMap data type; will fall back to "
+                       "normal copy";
     }
     return false;
   }
@@ -392,7 +414,8 @@ bool CanProveCopyInBounds(const CopyNode &op, arith::Analyzer *analyzer) {
 bool CheckBulkLoad1D(const CopyNode &op, Target target,
                      const LayoutMap &layout_map, arith::Analyzer *analyzer,
                      bool emit_diagnostics) {
-  if (!CheckBulkLoad(op, target, analyzer, false, emit_diagnostics)) {
+  if (!CheckBulkLoad(op, target, analyzer, /*check_last_dim=*/false,
+                     emit_diagnostics, /*requires_tensor_map=*/false)) {
     return false;
   }
   return CheckBulkCopy1D(op.src, op.dst, op.src_range, op.dst_range, layout_map,
@@ -402,7 +425,8 @@ bool CheckBulkLoad1D(const CopyNode &op, Target target,
 bool CheckBulkStore1D(const CopyNode &op, Target target,
                       const LayoutMap &layout_map, arith::Analyzer *analyzer,
                       bool emit_diagnostics) {
-  if (!CheckBulkStore(op, target, analyzer, false, emit_diagnostics)) {
+  if (!CheckBulkStore(op, target, analyzer, /*check_last_dim=*/false,
+                      emit_diagnostics, /*requires_tensor_map=*/false)) {
     return false;
   }
   return CheckBulkCopy1D(op.dst, op.src, op.dst_range, op.src_range, layout_map,

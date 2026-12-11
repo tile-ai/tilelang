@@ -759,6 +759,62 @@ def test_device_bound_descriptor_tma_is_rejected_when_ws_disabled():
         )
 
 
+@tilelang.testing.requires_cuda
+@pytest.mark.parametrize(
+    ("dtype", "expect_tma"),
+    [("int8", True), ("int4", False), ("uint4", False)],
+)
+def test_tma_copy_falls_back_for_dtype_without_tensor_map_encoding(dtype, expect_tma):
+    # 4-bit integers have no CUtensorMapDataType, so their global<->shared
+    # copies must use the normal lowering instead of aborting while building a
+    # tensor map. The int8 case checks that the same kernel does use TMA.
+    M, K, BM, BK = 256, 512, 64, 128
+
+    @T.prim_func
+    def main(A: T.Tensor((M, K), dtype), B: T.Tensor((M, K), dtype)):
+        with T.Kernel(M // BM, threads=128) as bx:
+            A_shared = T.alloc_shared((BM, BK), dtype)
+            for k in T.Pipelined(K // BK, num_stages=2):
+                T.copy(A[bx * BM, k * BK], A_shared)
+                T.copy(A_shared, B[bx * BM, k * BK])
+
+    target = tvm.target.Target({"kind": "cuda", "arch": "sm_90"})
+    with target:
+        artifact = tilelang.lower(main, target=target, enable_device_compile=False)
+    device_source = str(artifact.kernel_source)
+    assert ("tl::tma_load" in device_source) == expect_tma
+    assert ("tl::tma_store" in device_source) == expect_tma
+
+
+@tilelang.testing.requires_cuda
+def test_int4_gemm_lowers_on_tma_capable_target():
+    # The pipelined int4 GEMM of examples/gemm_int4 aborted lowering on sm_90+.
+    M = N = K = 128
+    block_M = block_N = block_K = 64
+
+    @T.prim_func
+    def main(
+        A: T.Tensor((M, K), T.int4),
+        B: T.Tensor((N, K), T.int4),
+        C: T.Tensor((M, N), T.int32),
+    ):
+        with T.Kernel(T.ceildiv(N, block_N), T.ceildiv(M, block_M), threads=128) as (bx, by):
+            A_shared = T.alloc_shared((block_M, block_K), T.int4)
+            B_shared = T.alloc_shared((block_N, block_K), T.int4)
+            C_local = T.alloc_fragment((block_M, block_N), T.int32)
+            T.clear(C_local)
+            for ko in T.Pipelined(T.ceildiv(K, block_K), num_stages=3):
+                T.copy(A[by * block_M, ko * block_K], A_shared)
+                T.copy(B[bx * block_N, ko * block_K], B_shared)
+                T.gemm(A_shared, B_shared, C_local, transpose_B=True)
+            T.copy(C_local, C[by * block_M, bx * block_N])
+
+    target = tvm.target.Target({"kind": "cuda", "arch": "sm_90"})
+    with target:
+        artifact = tilelang.lower(main, target=target, enable_device_compile=False)
+    assert "CUtensorMap" not in str(artifact.kernel_source)
+
+
 def run_fp4_tma_copy_unpacked_smem_load():
     program = fp4_tma_copy_unpacked_smem_load()
     kernel = tilelang.compile(

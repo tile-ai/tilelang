@@ -13,6 +13,8 @@
 #include <tvm/tirx/buffer.h>
 #include <tvm/tirx/op.h>
 
+#include <optional>
+
 namespace tvm {
 namespace tl {
 
@@ -21,8 +23,14 @@ using namespace tirx;
 /*! \brief Whether a constant has an all-zero bit pattern, excluding -0.0. */
 TVM_DLL bool IsZeroBitPattern(const PrimExpr &expr);
 
-// Maps TVM DataType to CUDA's CUtensorMapDataType enum value.
+// Maps TVM DataType to CUDA's CUtensorMapDataType enum value. Fails (ICHECK)
+// for dtypes without an encoding, e.g. int4/uint4.
 TVM_DLL int to_CUtensorMapDataType(DataType dtype);
+
+// Same mapping as to_CUtensorMapDataType, but returns std::nullopt instead of
+// failing when the tensor-map format has no encoding for `dtype`. Use it to
+// decide whether a TMA copy that needs a tensor-map descriptor is possible.
+TVM_DLL std::optional<int> TryGetCUtensorMapDataType(DataType dtype);
 
 // Reverses an array (used for row-major/column-major layout conversion).
 template <typename T> ffi::Array<T> ReverseArray(ffi::Array<T> array) {
