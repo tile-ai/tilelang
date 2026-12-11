@@ -34,6 +34,6 @@ inline AllocSharedWorkspaceCallback MakeSharedWorkspaceAllocator(
   };
 }
 
-}
+} // namespace tvm::tl
 
 #endif
