@@ -13,6 +13,55 @@ import tvm
 from tvm import tirx
 
 
+def _bind_let_vars(expr, analyzer, bound: set) -> None:
+    """Register the let bindings referenced by ``expr`` with ``analyzer``.
+
+    Symbolic extents may reference Vars introduced by ``name = expr`` bindings.
+    Two textually distinct but equal-valued Vars would otherwise fail
+    ``can_prove_equal``; ``tvm.arith.Analyzer.bind`` resolves them (chains
+    included), so no manual substitution is needed.
+    """
+    if not isinstance(expr, tirx.PrimExpr):
+        return
+    vars_ = []
+
+    def collect(node):
+        if isinstance(node, tirx.Var):
+            vars_.append(node)
+
+    tirx.stmt_functor.post_order_visit(expr, collect)
+    for var in vars_:
+        if var in bound or not has_let_value(var):
+            continue
+        bound.add(var)
+        value = get_let_value(var)
+        if isinstance(value, tirx.PrimExpr) and side_effect(value) <= tirx.CallEffectKind.Pure.value:
+            analyzer.bind(var, value)
+            # The bound value may itself reference other let-bound Vars.
+            _bind_let_vars(value, analyzer, bound)
+
+
+def _resolved_extents(extents: list, analyzer) -> list:
+    """Extents with all known let bindings substituted, for diagnostics."""
+    return [analyzer.simplify(extent) if isinstance(extent, tirx.PrimExpr) else extent for extent in extents]
+
+
+def _copy_logical_shapes_equal(lhs: list, rhs: list):
+    """Provable per-axis equality of two logical-shape extent lists."""
+    if len(lhs) != len(rhs):
+        return False
+    analyzer = tvm.arith.Analyzer()
+    bound: set = set()
+    for x, y in zip(lhs, rhs):
+        if analyzer.can_prove_equal(x, y):
+            continue
+        _bind_let_vars(x, analyzer, bound)
+        _bind_let_vars(y, analyzer, bound)
+        if not analyzer.can_prove_equal(x, y):
+            return False
+    return True
+
+
 def _normalize_copy_regions(
     src: BufferLikeType, dst: BufferLikeType
 ) -> tuple[
@@ -26,6 +75,11 @@ def _normalize_copy_regions(
 
     src = resolve_let_operand(src)
     dst = resolve_let_operand(dst)
+
+    if isinstance(src, tirx.Var) and has_let_value(src):
+        src = get_let_value(src)
+    if isinstance(dst, tirx.Var) and has_let_value(dst):
+        dst = get_let_value(dst)
 
     src_extent = get_extent(src)
     dst_extent = get_extent(dst)
@@ -51,57 +105,19 @@ def _normalize_copy_regions(
 
     src_shape = logical_shape(src, src_extent)
     dst_shape = logical_shape(dst, dst_extent)
-    # Explicit + Start-only: Infer shape from another operand.
+
     if src_shape is None:
-        src_extent = dst_shape
+        src_extent = list(dst_shape)
     elif dst_shape is None:
-        dst_extent = src_shape
-    else:
+        dst_extent = list(src_shape)
+    elif not _copy_logical_shapes_equal(src_shape, dst_shape):
         analyzer = tvm.arith.Analyzer()
-        resolved_let_cache: dict[tirx.Var, tirx.PrimExpr] = {}
-
-        def resolve_let_extent(expr):
-            if not isinstance(expr, tirx.PrimExpr):
-                return expr
-            if isinstance(expr, tirx.Var) and expr in resolved_let_cache:
-                return resolved_let_cache[expr]
-            vmap = {}
-
-            def collect(node):
-                if isinstance(node, tirx.Var) and node not in vmap:
-                    if node in resolved_let_cache:
-                        resolved = resolved_let_cache[node]
-                    elif has_let_value(node):
-                        val = get_let_value(node)
-                        if isinstance(val, tirx.PrimExpr) and side_effect(val) <= tirx.CallEffectKind.Pure.value:
-                            resolved = analyzer.simplify(resolve_let_extent(val))
-                        else:
-                            resolved = node
-                        resolved_let_cache[node] = resolved
-                    else:
-                        return
-                    if not resolved.same_as(node):
-                        vmap[node] = resolved
-
-            tirx.stmt_functor.post_order_visit(expr, collect)
-            return analyzer.simplify(tirx.stmt_functor.substitute(expr, vmap)) if vmap else expr
-
-        if len(src_shape) != len(dst_shape):
-            resolved_src_shape = [resolve_let_extent(s) for s in src_shape]
-            resolved_dst_shape = [resolve_let_extent(d) for d in dst_shape]
-            raise ValueError(f"T.copy requires equal logical shapes, got source {resolved_src_shape} and destination {resolved_dst_shape}")
-
-        for x, y in zip(src_shape, dst_shape):
-            if analyzer.can_prove_equal(x, y):
-                continue
-            rx = resolve_let_extent(x)
-            ry = resolve_let_extent(y)
-            if not analyzer.can_prove_equal(rx, ry):
-                resolved_src_shape = [resolve_let_extent(s) for s in src_shape]
-                resolved_dst_shape = [resolve_let_extent(d) for d in dst_shape]
-                raise ValueError(
-                    f"T.copy requires equal logical shapes, got source {resolved_src_shape} and destination {resolved_dst_shape}"
-                )
+        bound: set = set()
+        for extent in [*src_shape, *dst_shape]:
+            _bind_let_vars(extent, analyzer, bound)
+        resolved_src_shape = _resolved_extents(src_shape, analyzer)
+        resolved_dst_shape = _resolved_extents(dst_shape, analyzer)
+        raise ValueError(f"T.copy requires equal logical shapes, got source {resolved_src_shape} and destination {resolved_dst_shape}")
 
     for operand, extent in ((src, src_extent), (dst, dst_extent)):
         if isinstance(operand, tirx.BufferLoad) and len(extent) > len(operand.indices):
