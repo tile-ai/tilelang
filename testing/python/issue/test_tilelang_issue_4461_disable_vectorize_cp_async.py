@@ -81,7 +81,7 @@ def test_vectorized_pipelined_copy_still_uses_cp_async(dtype):
     """Control: with vectorization enabled the same copies still take the
     cp.async path."""
     artifact = _lower(dtype, disable_vectorize=False)
-    assert "cp_async" in artifact.kernel_source
+    assert "tl::cp_async_gs" in artifact.kernel_source
 
 
 @tilelang.testing.requires_cuda
@@ -89,7 +89,7 @@ def test_disable_vectorize_wide_copy_still_uses_cp_async():
     """Control: 4-byte elements stay on the cp.async path even with
     vectorization disabled, since one element is already a legal width."""
     artifact = _lower("float32", disable_vectorize=True)
-    assert "cp_async" in artifact.kernel_source
+    assert "tl::cp_async_gs" in artifact.kernel_source
 
 
 # --------------------------------------------------------------------------
