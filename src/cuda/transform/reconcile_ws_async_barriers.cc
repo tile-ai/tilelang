@@ -98,31 +98,24 @@ bool IsForwardArrivalCall(const CallNode *call) {
   return IsCpAsyncArrivalCall(call) || IsArriveBarrierCall(call);
 }
 
-bool IsThreadIdxVar(const PrimExpr &expr) {
-  if (const auto *var = expr.as<VarNode>()) {
-    const std::string &name = var->name_hint;
-    return name == "threadIdx.x" || name == "threadIdx.y" ||
-           name == "threadIdx.z" || name == "tx" || name == "ty" ||
-           name == "tz";
-  }
-  return false;
-}
-
-// Elected-lane-only TMA guards (`tl_shuffle_elect<N>()` or `threadIdx.* == 0`).
+// TMA guards select an elected lane or the bound x lane at zero in 1D WS.
 // Only descends through conjunctions (`&&`) so disjunctive guards (e.g.
 // `threadIdx.x == 0 || enable`), negations, and modulo predicates (e.g.
 // `threadIdx.x % 2 == 0`) are treated conservatively as all-lane predicates.
 // Does NOT match whole-warp/role predicates such as `threadIdx.x < 32`.
-bool IsLeaderOnlyCondition(const PrimExpr &cond) {
+bool IsLeaderOnlyCondition(const PrimExpr &cond,
+                           const Optional<Var> &thread_idx) {
   if (const auto *and_op = cond.as<AndNode>()) {
-    return IsLeaderOnlyCondition(and_op->a) || IsLeaderOnlyCondition(and_op->b);
+    return IsLeaderOnlyCondition(and_op->a, thread_idx) ||
+           IsLeaderOnlyCondition(and_op->b, thread_idx);
   }
   if (const auto *call = cond.as<CallNode>()) {
     return call->op.same_as(tl_shuffle_elect());
   }
-  if (const auto *eq = cond.as<EQNode>()) {
-    return (IsThreadIdxVar(eq->a) && is_zero(eq->b)) ||
-           (is_zero(eq->a) && IsThreadIdxVar(eq->b));
+  if (const auto *eq = cond.as<EQNode>();
+      eq != nullptr && thread_idx.defined()) {
+    return (eq->a.same_as(thread_idx.value()) && is_zero(eq->b)) ||
+           (is_zero(eq->a) && eq->b.same_as(thread_idx.value()));
   }
   return false;
 }
@@ -178,11 +171,13 @@ struct GuardedEvalCall {
 // Unwrap nested else-less non-leader IfThenElse wrappers around a single
 // Evaluate(Call(...)) leaf (e.g. produced by IfStmtBinding on guarded
 // T.Pipelined loops or dynamic stage-shifted WSSchedule prologues).
-GuardedEvalCall UnwrapGuardedEvalCall(const Stmt &stmt) {
+GuardedEvalCall UnwrapGuardedEvalCall(const Stmt &stmt,
+                                      const Optional<Var> &thread_idx) {
   GuardedEvalCall res;
   Stmt cur = stmt;
   while (const auto *ite = cur.as<IfThenElseNode>()) {
-    if (ite->else_case.defined() || IsLeaderOnlyCondition(ite->condition)) {
+    if (ite->else_case.defined() ||
+        IsLeaderOnlyCondition(ite->condition, thread_idx)) {
       return {};
     }
     res.guards.push_back(ite->condition);
@@ -240,15 +235,17 @@ bool ExprMayWriteGenericShared(const PrimExpr &expr) {
 // condition may write shared memory, keep `tail` outside that guard so the
 // fall-through path is fenced too.
 Stmt AppendInsideGuards(const Stmt &stmt, const Stmt &tail,
+                        const Optional<Var> &thread_idx,
                         bool *was_guarded = nullptr) {
   if (const auto *ite = stmt.as<IfThenElseNode>()) {
-    if (!ite->else_case.defined() && !IsLeaderOnlyCondition(ite->condition) &&
+    if (!ite->else_case.defined() &&
+        !IsLeaderOnlyCondition(ite->condition, thread_idx) &&
         !ExprMayWriteGenericShared(ite->condition)) {
       if (was_guarded != nullptr) {
         *was_guarded = true;
       }
       return IfThenElse(ite->condition,
-                        AppendInsideGuards(ite->then_case, tail),
+                        AppendInsideGuards(ite->then_case, tail, thread_idx),
                         Optional<Stmt>(), ite->span);
     }
   }
@@ -282,7 +279,8 @@ void FlattenDirectSeq(const Stmt &stmt, std::vector<Stmt> *out) {
   out->push_back(stmt);
 }
 
-bool CanRegisterBeforeLeaderTma(const Stmt &stmt, const PrimExpr &barrier) {
+bool CanRegisterBeforeLeaderTma(const Stmt &stmt, const PrimExpr &barrier,
+                                const Optional<Var> &thread_idx) {
   const auto *ref = barrier.as<BufferLoadNode>();
   if (ref == nullptr) {
     return false;
@@ -298,7 +296,8 @@ bool CanRegisterBeforeLeaderTma(const Stmt &stmt, const PrimExpr &barrier) {
   }
   const auto *ite = stmt.as<IfThenElseNode>();
   if (ite == nullptr || ite->else_case.defined() ||
-      !IsLeaderOnlyCondition(ite->condition) || ite->condition.as<AndNode>()) {
+      !IsLeaderOnlyCondition(ite->condition, thread_idx) ||
+      ite->condition.as<AndNode>()) {
     return false;
   }
   std::vector<Stmt> body;
@@ -365,11 +364,12 @@ bool StmtMayWriteGenericShared(const Stmt &stmt) {
   return found;
 }
 
-bool ContainsNonLeaderArrival(const Stmt &stmt, bool cp_async_only) {
+bool ContainsNonLeaderArrival(const Stmt &stmt, bool cp_async_only,
+                              const Optional<Var> &thread_idx) {
   class ArrivalFinder : public StmtExprVisitor {
   public:
-    explicit ArrivalFinder(bool cp_async_only)
-        : cp_async_only_(cp_async_only) {}
+    ArrivalFinder(bool cp_async_only, Optional<Var> thread_idx)
+        : cp_async_only_(cp_async_only), thread_idx_(std::move(thread_idx)) {}
 
     bool Find(const Stmt &s) {
       found_ = false;
@@ -382,7 +382,7 @@ bool ContainsNonLeaderArrival(const Stmt &stmt, bool cp_async_only) {
       if (found_) {
         return;
       }
-      if (!IsLeaderOnlyCondition(op->condition)) {
+      if (!IsLeaderOnlyCondition(op->condition, thread_idx_)) {
         VisitStmt(op->then_case);
       }
       if (op->else_case.defined()) {
@@ -402,10 +402,11 @@ bool ContainsNonLeaderArrival(const Stmt &stmt, bool cp_async_only) {
     }
 
     bool cp_async_only_;
+    Optional<Var> thread_idx_;
     bool found_{false};
   };
 
-  return ArrivalFinder(cp_async_only).Find(stmt);
+  return ArrivalFinder(cp_async_only, thread_idx).Find(stmt);
 }
 
 bool HasWarpSpecializationAttr(const Stmt &stmt) {
@@ -527,7 +528,8 @@ private:
       if (StmtMayWriteGenericShared(flat[j])) {
         return false;
       }
-      if (ContainsNonLeaderArrival(flat[j], /*cp_async_only=*/!in_auto_ws_)) {
+      if (ContainsNonLeaderArrival(flat[j], /*cp_async_only=*/!in_auto_ws_,
+                                   thread_idx_)) {
         return true;
       }
     }
@@ -535,6 +537,16 @@ private:
   }
 
   Stmt VisitStmt_(const AttrStmtNode *op) final {
+    if (op->attr_key == tirx::attr::thread_extent) {
+      const auto *iv = op->node.as<IterVarNode>();
+      if (iv != nullptr && iv->thread_tag == "threadIdx.x") {
+        Optional<Var> saved = thread_idx_;
+        thread_idx_ = iv->var;
+        Stmt stmt = StmtMutator::VisitStmt_(op);
+        thread_idx_ = saved;
+        return stmt;
+      }
+    }
     if (op->attr_key == attr::kWarpSpecializationScope) {
       if (const auto *ite = op->body.as<IfThenElseNode>();
           ite != nullptr && ite->else_case.defined()) {
@@ -752,7 +764,7 @@ private:
     bool changed = (flat.size() != op->seq.size());
 
     for (size_t i = 0; i < flat.size(); ++i) {
-      GuardedEvalCall cur = UnwrapGuardedEvalCall(flat[i]);
+      GuardedEvalCall cur = UnwrapGuardedEvalCall(flat[i], thread_idx_);
       if (IsReconciledControlCall(cur.call)) {
         for (const PrimExpr &g : cur.guards) {
           RecordExprEffects(g);
@@ -760,7 +772,7 @@ private:
         GuardedEvalCall next;
         const GuardedEvalCall *next_ptr = nullptr;
         if (i + 1 < flat.size()) {
-          next = UnwrapGuardedEvalCall(flat[i + 1]);
+          next = UnwrapGuardedEvalCall(flat[i + 1], thread_idx_);
           if (next.call != nullptr) {
             next_ptr = &next;
           }
@@ -783,10 +795,11 @@ private:
               SameBarrierArg(AsEvaluateCall(control),
                              AsEvaluateCall(out.back())) &&
               CanRegisterBeforeLeaderTma(out[out.size() - 2],
-                                         AsEvaluateCall(out.back())->args[0])) {
-            // Register issued copies before leader divergence. The paired
-            // regular arrival still holds the phase open through TMA issue
-            // and publishes generic writes; a noinc arrival cannot move here.
+                                         AsEvaluateCall(out.back())->args[0],
+                                         thread_idx_)) {
+            // Avoid predicate-sensitive racecheck reports after TMA divergence.
+            // The paired regular arrival holds the phase open through TMA issue
+            // and publishes generic writes; an unpaired noinc cannot move here.
             Stmt tma = out[out.size() - 2];
             Stmt cp_async = out.back();
             out.Set(out.size() - 2, cp_async);
@@ -813,7 +826,7 @@ private:
           ShouldEagerlyFenceAfterStmt(flat, i)) {
         bool was_guarded = false;
         visited = AppendInsideGuards(visited, MakeFenceProxyAsyncStmt(),
-                                     &was_guarded);
+                                     thread_idx_, &was_guarded);
         changed = true;
         // If `visited` was unguarded, the fence clears all prior unfenced
         // writes too; if guarded, it fences the taken path while preserving
@@ -883,7 +896,7 @@ private:
     }
     RecordExprEffects(op->condition);
 
-    if (IsLeaderOnlyCondition(op->condition)) {
+    if (IsLeaderOnlyCondition(op->condition, thread_idx_)) {
       ProducerTransferState entry = state_;
       bool saved_unfenced = entry.may_have_unfenced_sync_write;
       CollectLeaderSubtreeEffects(op->then_case);
@@ -931,8 +944,15 @@ private:
   }
 
   Stmt VisitStmt_(const ForNode *op) final {
+    Optional<Var> saved = thread_idx_;
+    if (op->thread_binding.defined() &&
+        op->thread_binding.value()->thread_tag == "threadIdx.x") {
+      thread_idx_ = op->loop_var;
+    }
     if (!in_ws_producer_) {
-      return StmtMutator::VisitStmt_(op);
+      Stmt stmt = StmtMutator::VisitStmt_(op);
+      thread_idx_ = saved;
+      return stmt;
     }
     RecordExprEffects(op->min);
     RecordExprEffects(op->extent);
@@ -943,6 +963,7 @@ private:
       may_be_zero = imm->value <= 0;
     }
     RewriteResult body_res = RewriteLoopBodyFixpoint(op->body, entry);
+    thread_idx_ = saved;
     state_ = may_be_zero ? entry.Union(body_res.out_state) : body_res.out_state;
 
     if (body_res.stmt.same_as(op->body)) {
@@ -1005,6 +1026,7 @@ private:
   }
 
   Target target_;
+  Optional<Var> thread_idx_;
   bool in_ws_producer_{false};
   bool in_auto_ws_{false};
   bool consumer_uses_async_proxy_{false};

@@ -982,18 +982,19 @@ def _run_reconcile(func, arch="sm_90"):
 
 @tilelang.testing.requires_cuda
 @pytest.mark.parametrize(
-    "arrival, extra, ws_scope, move",
+    "arrival, extra, ws_scope, move, binding",
     [
-        ("noinc", "none", "kWarpSpecializationScope", True),
-        ("paired", "none", "kWarpSpecializationScope", True),
-        ("noinc", "cp_async", "kWarpSpecializationScope", False),
-        ("paired", "opaque", "kWarpSpecializationScope", False),
-        ("paired", "effectful_address", "kWarpSpecializationScope", False),
-        ("paired", "mutable_slot", "kWarpSpecializationScope", False),
-        ("paired", "none", "kCustomWarpSpecialization", False),
+        ("noinc", "none", "kWarpSpecializationScope", True, "attr"),
+        ("paired", "none", "kWarpSpecializationScope", True, "attr"),
+        ("noinc", "cp_async", "kWarpSpecializationScope", False, "attr"),
+        ("paired", "opaque", "kWarpSpecializationScope", False, "attr"),
+        ("paired", "effectful_address", "kWarpSpecializationScope", False, "attr"),
+        ("paired", "mutable_slot", "kWarpSpecializationScope", False, "attr"),
+        ("paired", "none", "kCustomWarpSpecialization", False, "attr"),
+        ("paired", "none", "kWarpSpecializationScope", True, "for"),
     ],
 )
-def test_reconcile_ws_async_registration_preserves_leader_effects(arrival, extra, ws_scope, move):
+def test_reconcile_ws_async_registration_preserves_leader_effects(arrival, extra, ws_scope, move, binding):
     from tvm.script import tirx as S
 
     cp_op = tvm.ir.Op.get("tl.ptx_cp_async")
@@ -1009,18 +1010,18 @@ def test_reconcile_ws_async_registration_preserves_leader_effects(arrival, extra
         selector: S.Buffer((1,), "int32"),
         descriptor: S.handle,
     ):
-        tx = S.launch_thread("threadIdx.x", 256)
+        lane = S.launch_thread("threadIdx.x", 256)
         copies = S.alloc_buffer((512,), "int32", scope="shared.dyn")
         generic = S.alloc_buffer((128,), "int32", scope="shared.dyn")
         tma = S.alloc_buffer((128, 32), "int32", scope="shared.dyn")
         extra_copy = S.alloc_buffer((4,), "int32", scope="shared.dyn")
         barrier = S.alloc_buffer((2,), "uint64", scope="shared.barrier")
         with S.attr(0, ws_scope, 0):
-            if tx < 128:
-                S.call_intrin("handle", cp_op, S.address_of(copies[tx * 4]), S.address_of(A[tx * 4]), 16)
-                generic[tx] = A[tx] * 3
+            if lane < 128:
+                S.call_intrin("handle", cp_op, S.address_of(copies[lane * 4]), S.address_of(A[lane * 4]), 16)
+                generic[lane] = A[lane] * 3
                 S.ptx_commit_group()
-                if tx == 0:
+                if lane == 0:
                     S.call_intrin("handle", expect_op, barrier[selector[0] if extra == "mutable_slot" else 0], 16384)
                     if extra == "effectful_address":
                         S.call_intrin(
@@ -1055,11 +1056,19 @@ def test_reconcile_ws_async_registration_preserves_leader_effects(arrival, extra
                     S.ptx_arrive_barrier(barrier[selector[0] if extra == "mutable_slot" else 0])
             else:
                 S.call_intrin("handle", wait_op, barrier[selector[0] if extra == "mutable_slot" else 0], 0)
-                out[tx - 128] = copies[(tx - 128) * 4] + generic[tx - 128] + tma[tx - 128, 0]
+                out[lane - 128] = copies[(lane - 128) * 4] + generic[lane - 128] + tma[lane - 128, 0]
 
+    if binding == "for":
+
+        def lift_binding(stmt):
+            if isinstance(stmt, tvm.tirx.AttrStmt) and stmt.attr_key == "thread_extent":
+                return tvm.tirx.For(stmt.node.var, 0, stmt.value, tvm.tirx.ForKind.THREAD_BINDING, stmt.body, thread_binding=stmt.node)
+            return None
+
+        mixed = mixed.with_body(tvm.tirx.stmt_functor.ir_transform(mixed.body, lift_binding, None))
     script = _run_reconcile(mixed)["main"].script()
     registration = script.index("T.ptx_cp_async_barrier(")
-    leader = script.index("if tx == 0:")
+    leader = script.index("if lane == 0:")
     release = script.index("T.ptx_arrive_barrier(")
     assert (registration < leader) == move, script
     assert leader < release, script
@@ -1284,6 +1293,7 @@ def test_tiled_ws_guarded_loop_reconciles_simt_fallback_and_proxy_fence():
         W: T.Tensor((C_in * KS, C_out), T.float16),
         Y: T.Tensor((1, L, C_out), T.float16),
         limit: T.int32,
+        tx: T.int32,
     ):
         with T.Kernel(T.ceildiv(C_out, BN), T.ceildiv(L, BM), threads=128) as (bx, by):
             X_shared = T.alloc_shared((BM, BK), T.float16)
@@ -1291,7 +1301,7 @@ def test_tiled_ws_guarded_loop_reconciles_simt_fallback_and_proxy_fence():
             Y_local = T.alloc_fragment((BM, BN), T.float32)
             T.clear(Y_local)
             for k in T.Pipelined(T.ceildiv(C_in * KS, BK), num_stages=2):
-                if k < limit:
+                if (k < limit) and (tx == 0):
                     for i, j in T.Parallel(BM, BK):
                         col = k * BK + j
                         X_shared[i, j] = X[0, by * BM + i + col % KS, col // KS]
@@ -1331,6 +1341,54 @@ def test_tiled_ws_guarded_loop_reconciles_simt_fallback_and_proxy_fence():
     prod_mask = _extract_producer_branch(src_mask, 128)
     assert re.search(r"tl::wgmma_ss\s*[<(]", src_mask), src_mask
     _assert_reconciled_regular_arrive(prod_mask, "W_shared", check_no_cp_async=False)
+
+
+@tilelang.testing.requires_cuda
+@pytest.mark.parametrize("guard", ["scalar", "unit_y"])
+@pytest.mark.parametrize("binding", ["attr", "for"])
+def test_reconcile_ws_async_barriers_uses_thread_binding_identity(guard, binding):
+    """Uniform guards must publish stores, regardless of scalar/axis names."""
+    from tvm.script import tirx as S
+
+    noinc = tvm.ir.Op.get("tl.ptx_cp_async_barrier_noinc")
+    tma_store = tvm.ir.Op.get("tl.tma_store")
+
+    @S.prim_func
+    def raw(tx: S.int32):
+        ty = S.launch_thread("threadIdx.y", 1)
+        for lane in S.thread_binding(0, 256, thread="threadIdx.x"):
+            smem = S.alloc_buffer((128,), "int32", scope="shared.dyn")
+            barrier = S.alloc_buffer((1,), "uint64", scope="shared.barrier")
+            with S.attr(0, "kWarpSpecializationScope", 0):
+                if lane < 128:
+                    if tx == 0 if guard == "scalar" else ty == 0:
+                        smem[lane] = 1
+                        S.ptx_commit_group()
+                        S.call_intrin("handle", noinc, barrier[0])
+                else:
+                    S.call_intrin("handle", tma_store, S.address_of(smem[0]))
+
+    if binding == "attr":
+
+        def lower_binding(stmt):
+            if isinstance(stmt, tvm.tirx.For) and stmt.thread_binding is not None:
+                axis = tvm.tirx.IterVar(
+                    tvm.ir.Range.from_min_extent(stmt.min, stmt.extent),
+                    stmt.loop_var,
+                    tvm.tirx.IterVar.ThreadIndex,
+                    stmt.thread_binding.thread_tag,
+                )
+                return tvm.tirx.AttrStmt(axis, "thread_extent", stmt.extent, stmt.body)
+            return None
+
+        raw = raw.with_body(tvm.tirx.stmt_functor.ir_transform(raw.body, lower_binding, None))
+    script = _run_reconcile(raw)["main"].script()
+    producer = script.split("else:", 1)[0]
+    assert "ptx_commit_group" not in producer, script
+    assert "ptx_cp_async_barrier_noinc" not in producer, script
+    assert producer.count("ptx_arrive_barrier") == 1, script
+    assert producer.count("fence_proxy_async") == 1, script
+    assert producer.index("smem[lane] = 1") < producer.index("fence_proxy_async") < producer.index("ptx_arrive_barrier"), script
 
 
 @tilelang.testing.requires_cuda
