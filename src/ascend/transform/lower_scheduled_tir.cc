@@ -451,9 +451,9 @@ private:
     if (min_stage != max_stage) {
       arith::Analyzer analyzer;
       if (!analyzer.CanProve(loop_step > 0)) {
-        TVM_FFI_THROW(ValueError)
-            << "LowerScheduledTIR requires a provably positive pipeline step, got "
-            << loop_step;
+        TVM_FFI_THROW(ValueError) << "LowerScheduledTIR requires a provably "
+                                     "positive pipeline step, got "
+                                  << loop_step;
       }
       // Extending an empty loop would execute speculative Bind expressions.
       if (analyzer.CanProve(op->extent <= 0))
@@ -495,10 +495,10 @@ private:
     PrimExpr extent = op->extent;
     if (min_stage != max_stage)
       extent = extent + loop_step * (max_stage - min_stage);
-    Stmt loop = For(op->loop_var, op->min, extent, op->kind, MakeSequence(body),
-                    op->thread_binding,
-                    FilterSchedulingAnnotations(op->annotations), op->step,
-                    op->span);
+    Stmt loop =
+        For(op->loop_var, op->min, extent, op->kind, MakeSequence(body),
+            op->thread_binding, FilterSchedulingAnnotations(op->annotations),
+            op->step, op->span);
     if (guard_extent)
       return IfThenElse(op->extent > 0, std::move(loop));
     return loop;
