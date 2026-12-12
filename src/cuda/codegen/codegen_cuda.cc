@@ -1683,19 +1683,23 @@ void CodeGenTileLangCUDA::PrintStorageSync(const CallNode *op) {
   if (sync == "warp") {
     // DO nothing.
   } else if (sync == "shared" || sync == "shared.dyn") {
+    if (args.size() == 2 || args.size() == 3) {
+      ICHECK(args[1].dtype().is_int())
+          << "storage_sync barrier_id must be integer type, got "
+          << args[1].dtype();
+      if (const auto *id = args[1].as<IntImmNode>()) {
+        ICHECK_GE(id->value, 0) << "storage_sync barrier_id must be in [0, 15]";
+        ICHECK_LT(id->value, 16)
+            << "storage_sync barrier_id must be in [0, 15]";
+      }
+    }
     this->PrintIndent();
     if (args.size() == 1) {
       this->stream << "__syncthreads();\n";
     } else if (args.size() == 2) {
-      ICHECK(args[1].dtype().is_int())
-          << "storage_sync barrier_id must be integer type, got "
-          << args[1].dtype();
       this->stream << "tl::__sync_thread_partial(" << PrintExpr(args[1])
                    << ");\n";
     } else if (args.size() == 3) {
-      ICHECK(args[1].dtype().is_int())
-          << "storage_sync barrier_id must be integer type, got "
-          << args[1].dtype();
       ICHECK(args[2].dtype().is_int())
           << "storage_sync thread_count must be integer type, got "
           << args[2].dtype();
