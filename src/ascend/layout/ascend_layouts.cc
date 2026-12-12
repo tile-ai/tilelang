@@ -460,7 +460,8 @@ tirx::Buffer MakeStridedSlice(const tirx::Buffer &phys_buf,
   if (!analyzer.CanProveEqual(volume(logical_region), volume(phys_region))) {
     TVM_FFI_THROW(ValueError)
         << "MakeStridedSlice: cannot prove equal volume for logical axis "
-           "ranges " << logical_region << " and physical bounds " << phys_region
+           "ranges "
+        << logical_region << " and physical bounds " << phys_region
         << "; split the slice at fractal boundaries";
   }
   auto origin = layout->Forward(mins);

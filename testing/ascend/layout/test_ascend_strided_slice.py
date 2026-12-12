@@ -3,7 +3,7 @@
 import pytest
 
 from tilelang import tvm
-from tilelang.layout import Layout, make_strided_slice
+from tilelang.layout import Layout, make_ascend_major_k_layout, make_strided_slice
 from tvm import tirx
 
 
@@ -32,3 +32,12 @@ def test_strided_slice_accumulates_base_offsets(strides, symbolic, first_offset,
         assert list(result.shape) == list(shape)
         assert list(result.strides) == list(strides or (8, 1))
         assert analyzer.can_prove_equal(result.elem_offset, base + relative_offset)
+
+
+def test_strided_slice_rejects_major_k_cross_fractal():
+    physical = tirx.decl_buffer((2, 2, 16, 16), "float16", scope="shared.dyn")
+    layout = make_ascend_major_k_layout(tirx.decl_buffer((32, 32), "float16"))
+    region = [tvm.ir.Range.from_min_extent(0, 16), tvm.ir.Range.from_min_extent(8, 16)]
+
+    with pytest.raises(ValueError, match="equal volume"):
+        make_strided_slice(physical, layout, region)
