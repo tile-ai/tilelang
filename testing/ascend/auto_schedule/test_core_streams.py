@@ -1,4 +1,4 @@
-"""Lowering preserves each AIV's program with a single subcore selection."""
+"""Lowering preserves AIV bindings through pipelining and subcore selection."""
 
 import pytest
 import tilelang
@@ -9,6 +9,33 @@ from tvm import tirx
 
 from testing.ascend._ir import calls, kernel, nodes, seq
 from testing.ascend.auto_schedule._scheduled_ir import unit
+
+
+def _lower_stepped_pipeline(extent, step):
+    i = tirx.Var("i", "int32")
+    x = tirx.Var("x", "int32")
+    body = seq(unit(tirx.Bind(x, i)), unit(tirx.Evaluate(x + i)), unit(tirx.Evaluate(i), stage=1))
+    loop = tirx.For(i, 0, extent, tirx.ForKind.SERIAL, body, step=step)
+    return transform.LowerScheduledTIR()(kernel(unit(loop, core=None)))
+
+
+def test_stepped_pipeline_bind_at_off_grid_tail():
+    (loop,) = nodes(_lower_stepped_pipeline(5, 2), tirx.For)
+    (bind,) = nodes(loop, tirx.Bind)
+    value = tirx.stmt_functor.substitute(bind.value, {loop.loop_var: tirx.IntImm("int32", 4)})
+    assert int(tvm.arith.Analyzer().simplify(value)) == 4
+
+
+def test_empty_stepped_pipeline_skips_bind():
+    after = _lower_stepped_pipeline(0, 2)
+    assert not nodes(after, tirx.For)
+    assert not nodes(after, tirx.Bind)
+
+
+@pytest.mark.parametrize("step", [0, -1])
+def test_stepped_pipeline_rejects_nonpositive_step(step):
+    with pytest.raises(ValueError, match="provably positive pipeline step"):
+        _lower_stepped_pipeline(5, step)
 
 
 @pytest.mark.parametrize("active", [(0, 1), (0,), (1,)])
