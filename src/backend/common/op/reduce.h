@@ -44,6 +44,11 @@ using namespace tirx;
 using namespace ffi;
 
 namespace reduce {
+inline PrimExpr AllocAllReduceWorkspace(const LowerArgs &args,
+                                        const PrimExpr &size, DataType dtype) {
+  Buffer buffer = args.alloc_shared_workspace({size}, dtype, "workspace");
+  return buffer.access_ptr(kAccessReadWrite);
+}
 
 /*!
  * \brief Resolve the participating thread range of a scalar AllReduce.
@@ -1052,7 +1057,8 @@ template <typename Impl> struct ReduceLowerer {
               reducing_threads, thread_step.scale, lower_args.target);
           if (need_workspace) {
             int ws_size = block_threads * eff_batch;
-            workspace = lower_args.add_workspace(ws_size, ws_dtype);
+            workspace = reduce::AllocAllReduceWorkspace(
+                lower_args, PrimExpr(ws_size), ws_dtype);
           }
 
           int64_t N_total = 1;
@@ -1235,10 +1241,9 @@ template <typename Impl> struct ReduceLowerer {
             StringImm(allreduce), BufferLoad(clear_buffer, red_indices)};
         if (Impl::AllReduceNeedsWorkspace(reducing_threads, thread_step.scale,
                                           lower_args.target)) {
-          int workspace_size =
-              static_cast<int>(*as_const_int(lower_args.thread_bounds->extent));
-          PrimExpr workspace =
-              lower_args.add_workspace(workspace_size, clear_buffer->dtype);
+          PrimExpr workspace = reduce::AllocAllReduceWorkspace(
+              lower_args, lower_args.thread_bounds->extent,
+              clear_buffer->dtype);
           thread_reduce_args.push_back(workspace);
         }
         auto call = Call(clear_buffer->dtype, builtin::call_extern(),

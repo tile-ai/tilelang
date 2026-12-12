@@ -15,10 +15,12 @@
 #include <tvm/tirx/stmt_functor.h>
 #include <tvm/tirx/transform.h>
 #include <unordered_map>
+#include <unordered_set>
 #include <vector>
 
 #include "../layout/layout.h"
 #include "../layout/utils.h"
+#include "../op/builtin.h"
 #include "../op/gemm.h"
 #include "../op/gemm_sp.h"
 #include "../op/operator.h"
@@ -30,8 +32,10 @@
 
 #include "../op/reducer.h"
 #include "arith/ir_mutator_with_analyzer.h"
+#include "common/constr_visitor.h"
 #include "common/mbarrier.h"
 #include "common/pipeline_utils.h"
+#include "common/workspace.h"
 #include "loop_partition.h"
 
 namespace tvm {
@@ -216,8 +220,6 @@ public:
           {param_var, buffer}); // handle key (e.g., dQ_handle)
       substituter.buffer_map_.insert(
           {buffer->data, buffer}); // data key (e.g., dQ)
-    }
-    for (const auto &[_, buffer] : f->buffer_map) {
       substituter.buffer_data_to_buffer_.Set(buffer->data, buffer);
     }
     auto target = f->GetAttr<Target>(tvm::attr::kTarget);
@@ -353,10 +355,24 @@ private:
         cluster_size_ = sz;
       }
     }
+    // Detect 2D/3D thread blocks from block-level launch metadata so
+    // single-slice shared staging does not alias across threadIdx.y / z.
+    bool saved_multi_dim_thread_block = has_multi_dim_thread_block_;
+    if (op->annotations.count("tl.launch_threads")) {
+      if (auto arr =
+              op->annotations.Get("tl.launch_threads")->as<Array<IntImm>>()) {
+        for (size_t i = 1; i < arr.value().size(); ++i) {
+          if (arr.value()[i]->value > 1) {
+            has_multi_dim_thread_block_ = true;
+          }
+        }
+      }
+    }
     // Begin a new workspace collection frame for this block scope
     workspace_stack_.emplace_back();
 
     auto block = Downcast<SBlock>(arith::IRMutatorWithAnalyzer::VisitStmt_(op));
+    has_multi_dim_thread_block_ = saved_multi_dim_thread_block;
     auto block_ptr = block.CopyOnWrite();
     for (size_t i = 0; i < block->alloc_buffers.size(); i++) {
       auto buffer = block->alloc_buffers[i];
@@ -1010,7 +1026,136 @@ private:
     return var;
   }
 
+  bool IsBlockUniform(const PrimExpr &expr) const {
+    ConstrSet constraints;
+    bool supported = true;
+    bool uses_thread = false;
+    std::unordered_set<Var, ObjectPtrHash, ObjectPtrEqual> visited;
+    std::function<void(const PrimExpr &)> collect = [&](const PrimExpr &value) {
+      PostOrderVisit(value, [&](const ObjectRef &node) {
+        if (auto var = node.as<Var>()) {
+          if (!visited.insert(var.value()).second) {
+            return;
+          }
+          if (thread_binding_.defined() &&
+              var.value().same_as(thread_binding_->var)) {
+            uses_thread = true;
+          } else if (auto bind = uniformity_bindings_.Get(var.value())) {
+            collect(bind.value());
+            constraints.AddConstr(var.value(), bind.value());
+          }
+        } else if (node.as<BufferLoadNode>() || node.as<CallNode>() ||
+                   node.as<ProducerLoadNode>() || node.as<ReduceNode>()) {
+          supported = false;
+        }
+      });
+    };
+    collect(expr);
+    if (!supported || !uses_thread) {
+      return supported;
+    }
+    if (!expr.dtype().is_scalar() ||
+        !(expr.dtype().is_bool() || expr.dtype().is_int() ||
+          expr.dtype().is_uint())) {
+      return false;
+    }
+    for (const Constr &loop : uniform_loop_ranges_.constrs_) {
+      collect(loop.range->min);
+      collect(loop.range->extent);
+      constraints.AddConstr(loop.var, loop.range);
+    }
+    constraints.AddConstr(thread_binding_->var, thread_binding_->dom);
+    return supported &&
+           constraints.CanProveBlockUniform(expr, {thread_binding_->var});
+  }
+
+  // A divergent break affects the rest of this iteration and the start of
+  // later iterations. Inspect the whole body before lowering its first copy.
+  class LoopExitDetector : public StmtVisitor {
+  public:
+    explicit LoopExitDetector(LowerTileOpPass &lowering)
+        : lowering_(lowering) {}
+
+    bool MayDiverge(const Stmt &body) {
+      VisitStmt(body);
+      return divergent_;
+    }
+
+  private:
+    // Exits in nested loops target the nested loop.
+    void VisitStmt_(const ForNode *) final {}
+    void VisitStmt_(const WhileNode *) final {}
+
+    void VisitStmt_(const BindNode *op) final {
+      lowering_.uniformity_bindings_.Set(op->var, op->value);
+    }
+
+    void VisitStmt_(const EvaluateNode *op) final {
+      if (const auto *call = op->value.as<CallNode>()) {
+        if (call->op.same_as(tl::loop_break()) ||
+            call->op.same_as(builtin::break_loop()) ||
+            call->op.same_as(builtin::continue_loop())) {
+          ++exits_;
+        }
+      }
+    }
+
+    template <typename Node>
+    void VisitGuard(const Node *op, const PrimExpr &predicate) {
+      int previous = exits_;
+      StmtVisitor::VisitStmt_(op);
+      if (exits_ != previous && !lowering_.IsBlockUniform(predicate)) {
+        divergent_ = true;
+      }
+    }
+
+    void VisitStmt_(const IfThenElseNode *op) final {
+      VisitGuard(op, op->condition);
+    }
+
+    void VisitStmt_(const SBlockRealizeNode *op) final {
+      VisitGuard(op, op->predicate);
+    }
+
+    LowerTileOpPass &lowering_;
+    int exits_{0};
+    bool divergent_{false};
+  };
+
+  template <typename Node>
+  Stmt VisitGuardedStmt(const Node *op, const PrimExpr &predicate) {
+    bool saved = in_divergent_branch_;
+    in_divergent_branch_ = saved || !IsBlockUniform(predicate);
+    Stmt stmt = IRMutatorWithAnalyzer::VisitStmt_(op);
+    in_divergent_branch_ = saved;
+    return stmt;
+  }
+
+  Stmt VisitStmt_(const IfThenElseNode *op) final {
+    if (ws_partition_branch_.same_as(GetRef<IfThenElse>(op))) {
+      // Each side is a contiguous group of whole warps. The base visitor
+      // narrows thread_bounds per side; staging checks both fragment owners
+      // against those bounds and ThreadSync emits the group's partial barrier.
+      return IRMutatorWithAnalyzer::VisitStmt_(op);
+    }
+    return VisitGuardedStmt(op, op->condition);
+  }
+
+  Stmt VisitStmt_(const WhileNode *op) final {
+    bool saved = in_divergent_branch_;
+    in_divergent_branch_ =
+        saved || LoopExitDetector(*this).MayDiverge(op->body);
+    Stmt result = VisitGuardedStmt(op, op->condition);
+    in_divergent_branch_ = saved;
+    return result;
+  }
+
+  Stmt VisitStmt_(const SBlockRealizeNode *op) final {
+    return VisitGuardedStmt(op, op->predicate);
+  }
+
   Stmt VisitStmt_(const BindNode *op) final {
+    uniformity_bindings_.Set(op->var, op->value);
     PrimExpr value = this->VisitExpr(op->value);
     bool recorded = false;
     if (value->IsInstance<BufferLoadNode>()) {
@@ -1103,22 +1248,6 @@ private:
       bind_var_to_expr.Set(var, expr);
     }
 
-    AddWorkspaceCallback add_workspace_callback = [this](int num_elem,
-                                                         DataType dtype) {
-      auto workspace =
-          decl_buffer({PrimExpr(num_elem)}, dtype, "workspace", "shared.dyn");
-      // Record workspace under the innermost block scope so its lifetime
-      // covers the statements that requested it and does not sink into
-      // subsequently created inner blocks (e.g., GEMM macro blocks).
-      if (!workspace_stack_.empty()) {
-        workspace_stack_.back().push_back(workspace);
-      } else {
-        // Fallback: create a temporary frame (should be rare)
-        workspace_stack_.emplace_back(Array<Buffer>{workspace});
-      }
-      return workspace.access_ptr(kAccessReadWrite);
-    };
-
     AllocMBarrierCallback mbarrier_callback =
         [this](int arrive_count, std::optional<std::string> name) -> int {
       if (!mbarrier_buffer_.defined()) {
@@ -1158,7 +1287,13 @@ private:
                                      : loop_mbar_phase_stack_.back();
     lower_args.mbarrier_buffer = &mbarrier_buffer_;
     lower_args.cluster_size = cluster_size_;
-    lower_args.add_workspace = add_workspace_callback;
+    lower_args.is_block_uniform = [this](const PrimExpr &expr) {
+      return IsBlockUniform(expr);
+    };
+    lower_args.in_divergent_branch = in_divergent_branch_;
+    lower_args.has_multi_dim_thread_block = has_multi_dim_thread_block_;
+    lower_args.alloc_shared_workspace =
+        MakeSharedWorkspaceAllocator(workspace_stack_, target_, analyzer_);
     lower_args.alloc_mbarrier = mbarrier_callback;
     lower_args.update_barrier_arrive = barrier_arrive_callback;
     lower_args.require_smem_alignment = require_smem_alignment_callback;
@@ -1172,6 +1307,23 @@ private:
   }
 
   Stmt VisitStmt_(const AttrStmtNode *op) final {
+    IfThenElse saved_partition = ws_partition_branch_;
+    if (op->attr_key == attr::kWarpSpecializationScope &&
+        thread_binding_.defined() && TargetIsCuda(target_)) {
+      if (auto branch = op->body.as<IfThenElse>()) {
+        const auto *split = branch.value()->condition.as<LTNode>();
+        if (split && split->a.same_as(thread_binding_->var)) {
+          const auto *cut = split->b.as<IntImmNode>();
+          int warp_size = TargetCudaGetWarpSize(target_);
+          if (cut && cut->value > 0 && cut->value < thread_block_size_ &&
+              cut->value % warp_size == 0 &&
+              thread_block_size_ % warp_size == 0) {
+            ws_partition_branch_ = branch.value();
+          }
+        }
+      }
+    }
+    bool saved_multi_dim_thread_block = has_multi_dim_thread_block_;
     if (op->attr_key == tirx::attr::thread_extent) {
       IterVar iv = Downcast<IterVar>(op->node);
       ICHECK_NE(iv->thread_tag.length(), 0U);
@@ -1179,9 +1331,17 @@ private:
         thread_binding_ = iv;
         ICHECK(iv->dom->extent.as<IntImmNode>());
         thread_block_size_ = iv->dom->extent.as<IntImmNode>()->value;
+      } else if (iv->thread_tag == "threadIdx.y" ||
+                 iv->thread_tag == "threadIdx.z") {
+        if (!is_one(op->value)) {
+          has_multi_dim_thread_block_ = true;
+        }
       }
     }
-    return arith::IRMutatorWithAnalyzer::VisitStmt_(op);
+    Stmt res = arith::IRMutatorWithAnalyzer::VisitStmt_(op);
+    has_multi_dim_thread_block_ = saved_multi_dim_thread_block;
+    ws_partition_branch_ = saved_partition;
+    return res;
   }
 
   /**
@@ -1206,6 +1366,10 @@ private:
    * @return Stmt The lowered statement.
    */
   Stmt VisitStmt_(const ForNode *op) final {
+    bool uniform_loop =
+        op->kind != ForKind::kParallel && op->kind != ForKind::kThreadBinding &&
+        IsBlockUniform(op->min) && IsBlockUniform(op->extent) &&
+        (!op->step.defined() || IsBlockUniform(op->step.value()));
     bool pushed_loop_mbar_phase = false;
     if (op->kind == ForKind::kSerial) {
       // Compiler-generated barriers are allocated per lowered tile-op site, so
@@ -1225,7 +1389,18 @@ private:
     // substitutes logical indices in nested loop ranges without changing their
     // Var identities, so lowering must not reuse the original body's bindings.
     auto lowering_analyzer = analyzer_->Clone();
+    if (uniform_loop) {
+      uniform_loop_ranges_.AddConstr(op->loop_var,
+                                     Range::FromMinExtent(op->min, op->extent));
+    }
+    bool saved = in_divergent_branch_;
+    in_divergent_branch_ =
+        saved || !uniform_loop || LoopExitDetector(*this).MayDiverge(op->body);
     For for_node = Downcast<For>(arith::IRMutatorWithAnalyzer::VisitStmt_(op));
+    in_divergent_branch_ = saved;
+    if (uniform_loop) {
+      uniform_loop_ranges_.constrs_.pop_back();
+    }
     if (pushed_loop_mbar_phase) {
       loop_mbar_phase_stack_.pop_back();
     }
@@ -1433,9 +1608,14 @@ private:
   Map<Buffer, Layout> layout_map_;
   Map<Buffer, Layout> layout_remap_;
   Map<Buffer, Buffer> buffer_remap_;
+  Map<Var, PrimExpr> uniformity_bindings_;
+  ConstrSet uniform_loop_ranges_;
   // Real threadIdx.x binding of the enclosing thread_extent scope, when one
   // exists. Stays undefined for targets without thread bindings (e.g. CPU).
   IterVar thread_binding_;
+  IfThenElse ws_partition_branch_{nullptr};
+  bool in_divergent_branch_{false};
+  bool has_multi_dim_thread_block_{false};
   size_t thread_block_size_ = 0;
   // Product of cluster_dims from block annotation (default 1).
   int cluster_size_ = 1;

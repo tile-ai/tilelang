@@ -29,7 +29,10 @@
 namespace tvm {
 namespace tl {
 
-using AddWorkspaceCallback = std::function<PrimExpr(int, DataType)>;
+/// Allocate a typed workspace owned by the enclosing SBlock. Its storage
+/// scope is "shared" on WebGPU and "shared.dyn" on other targets.
+using AllocSharedWorkspaceCallback = std::function<tirx::Buffer(
+    ffi::Array<PrimExpr> shape, DataType dtype, std::string name)>;
 // Allocate a compiler-generated shared mbarrier slot. The optional hint names
 // the backing barrier buffer when the first slot is created; later slots share
 // the same buffer and may ignore the hint.
@@ -127,10 +130,18 @@ struct LowerArgs {
   // cluster). Used by TMA copy lowering to scale expect_tx bytes for cluster
   // barriers.
   int cluster_size = 1;
+  // True when threadIdx.y or threadIdx.z has extent > 1. Cross-thread staging
+  // buffers that are not indexed by (ty, tz) would alias across y/z slices.
+  bool has_multi_dim_thread_block = false;
+  /// An enclosing branch may execute on only a subset of the block.
+  bool in_divergent_branch = false;
+
+  /// Whether an expression is known to have the same value across the block.
+  std::function<bool(const PrimExpr &)> is_block_uniform;
 
   // Callbacks used by op lowerings to request pass-owned resources or report
   // metadata that later passes need.
-  AddWorkspaceCallback add_workspace = nullptr;
+  AllocSharedWorkspaceCallback alloc_shared_workspace = nullptr;
   AllocMBarrierCallback alloc_mbarrier = nullptr;
   UpdateBarrierArriveCallback update_barrier_arrive = nullptr;
   // Optional callback to record a minimum shared-memory base alignment for a
