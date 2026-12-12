@@ -153,12 +153,35 @@ jobs:
           python-version: ${{ matrix.target.python_version }}
           activate-environment: true
 
+      # The windows-11-arm image has no `unzip` in Git Bash, which
+      # hendrikmuhs/ccache-action@v1 uses to extract its Windows zip
+      # (the action downloaded ccache-4.13.6-windows-aarch64.zip and then
+      # failed with "unzip: command not found", exit 127). Pre-install
+      # ccache with PowerShell's Expand-Archive instead; the action's
+      # default `install: detect` then skips its own download.
+      - name: Install ccache (Windows ARM64)
+        if: runner.os == 'Windows' && runner.arch == 'ARM64'
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          # Keep in sync with the version pinned by hendrikmuhs/ccache-action.
+          $zip = Join-Path $env:RUNNER_TEMP 'ccache-windows-aarch64.zip'
+          curl.exe --fail --location --retry 5 'https://github.com/ccache/ccache/releases/download/v4.13.6/ccache-4.13.6-windows-aarch64.zip' -o $zip
+          $dest = Join-Path $env:RUNNER_TEMP 'ccache'
+          Expand-Archive -LiteralPath $zip -DestinationPath $dest -Force
+          $ccache = Get-ChildItem $dest -Recurse -Filter ccache.exe | Select-Object -First 1
+          Add-Content -Path $env:GITHUB_PATH -Value $ccache.DirectoryName
+          & $ccache.FullName --version
+
       - name: Setup ccache
         uses: hendrikmuhs/ccache-action@v1
         with:
           # One full Windows build writes >200MB of compressed objects; a
           # smaller cap makes ccache evict entries mid-build (522 cleanups
           # observed at 200MB) so the cache never converges.
+          # `detect` (the default): skip install when ccache is already on
+          # PATH, as the step above arranges for the ARM64 leg.
+          install: detect
           max-size: "2GB"
           create-symlink: ${{ runner.os != 'Windows' }}
           evict-old-files: "7d"
