@@ -415,12 +415,62 @@ Layout makeAscendNDLayout(const Buffer &buffer) {
 tirx::Buffer MakeStridedSlice(const tirx::Buffer &phys_buf,
                               const Layout &layout,
                               const Array<Range> &logical_region) {
+  if (logical_region.size() != layout->InputDim() ||
+      phys_buf->shape.size() != layout->OutputDim() ||
+      (!phys_buf->strides.empty() &&
+       phys_buf->strides.size() != phys_buf->shape.size())) {
+    TVM_FFI_THROW(ValueError)
+        << "MakeStridedSlice: rank mismatch (logical region, layout input, "
+           "layout output, physical buffer, explicit strides): "
+        << logical_region.size() << ", " << layout->InputDim() << ", "
+        << layout->OutputDim() << ", " << phys_buf->shape.size() << ", "
+        << phys_buf->strides.size();
+  }
+
+  arith::Analyzer analyzer;
+  Array<PrimExpr> mins;
+  auto input_shape = layout->InputShape();
+  for (size_t i = 0; i < logical_region.size(); ++i) {
+    const Range &range = logical_region[i];
+    if (!analyzer.CanProve(range->extent > 0) ||
+        !analyzer.CanProve(range->min >= 0) ||
+        !analyzer.CanProve(range->min <= input_shape[i] - range->extent)) {
+      TVM_FFI_THROW(ValueError)
+          << "MakeStridedSlice: expected a provably nonempty in-bounds range "
+          << "on logical axis " << i << ", got " << range;
+    }
+    mins.push_back(range->min);
+  }
+
   Array<Range> phys_region = layout->MapRegionBounds(logical_region);
   int n = static_cast<int>(phys_region.size());
-
-  ICHECK_EQ(n, static_cast<int>(phys_buf->shape.size()))
-      << "MakeStridedSlice: physical region rank (" << n
-      << ") != physical buffer rank (" << phys_buf->shape.size() << ")";
+  // MapRegionBounds only encloses the image. Equal cardinalities prove
+  // coverage for injective maps, but a reversed axis can still shift the base.
+  if (!IsAscendFractalLayout(layout) &&
+      !layout->DetectInjective()->errors.empty()) {
+    TVM_FFI_THROW(ValueError)
+        << "MakeStridedSlice: cannot prove layout is injective";
+  }
+  auto volume = [](const Array<Range> &region) {
+    PrimExpr result = make_const(DataType::Int(64), 1);
+    for (const Range &range : region)
+      result = result * cast(DataType::Int(64), range->extent);
+    return result;
+  };
+  if (!analyzer.CanProveEqual(volume(logical_region), volume(phys_region))) {
+    TVM_FFI_THROW(ValueError)
+        << "MakeStridedSlice: cannot prove equal volume for logical axis "
+           "ranges " << logical_region << " and physical bounds " << phys_region
+        << "; split the slice at fractal boundaries";
+  }
+  auto origin = layout->Forward(mins);
+  for (int i = 0; i < n; ++i) {
+    if (!analyzer.CanProveEqual(origin[i], phys_region[i]->min)) {
+      TVM_FFI_THROW(ValueError)
+          << "MakeStridedSlice: origin mismatch on physical axis " << i
+          << " for " << logical_region << "; split at fractal boundaries";
+    }
+  }
 
   // Use phys_buf's explicit strides if present, otherwise compute row-major.
   Array<PrimExpr> strides;
