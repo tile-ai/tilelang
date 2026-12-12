@@ -282,6 +282,60 @@ void FlattenDirectSeq(const Stmt &stmt, std::vector<Stmt> *out) {
   out->push_back(stmt);
 }
 
+bool CanRegisterBeforeLeaderTma(const Stmt &stmt, const PrimExpr &barrier) {
+  const auto *ref = barrier.as<BufferLoadNode>();
+  if (ref == nullptr) {
+    return false;
+  }
+  for (const PrimExpr &index : ref->indices) {
+    if (SideEffect(index) > CallEffectKind::kPure) {
+      return false;
+    }
+  }
+  if (ref->predicate.defined() &&
+      SideEffect(ref->predicate.value()) > CallEffectKind::kPure) {
+    return false;
+  }
+  const auto *ite = stmt.as<IfThenElseNode>();
+  if (ite == nullptr || ite->else_case.defined() ||
+      !IsLeaderOnlyCondition(ite->condition) || ite->condition.as<AndNode>()) {
+    return false;
+  }
+  std::vector<Stmt> body;
+  FlattenDirectSeq(ite->then_case, &body);
+  bool has_tma_load = false;
+  for (const Stmt &s : body) {
+    const auto *call = AsEvaluateCall(s);
+    if (call == nullptr) {
+      return false;
+    }
+    if (call->op.same_as(tma_load()) || call->op.same_as(tma_load_im2col()) ||
+        call->op.same_as(tma_load_multicast()) ||
+        call->op.same_as(tma_load_gather4())) {
+      has_tma_load = true;
+    } else if (!call->op.same_as(mbarrier_expect_tx()) &&
+               !IsFenceProxyAsyncCall(call)) {
+      return false;
+    }
+    for (const PrimExpr &arg : call->args) {
+      const auto *ptr = arg.as<CallNode>();
+      if (ptr != nullptr && (ptr->op.same_as(builtin::tvm_access_ptr()) ||
+                             ptr->op.same_as(tl::access_ptr()) ||
+                             ptr->op.same_as(builtin::address_of()))) {
+        // Access pointers construct addresses; their operands must be safe.
+        for (const PrimExpr &operand : ptr->args) {
+          if (HasSideEffect(operand)) {
+            return false;
+          }
+        }
+      } else if (HasSideEffect(arg)) {
+        return false;
+      }
+    }
+  }
+  return has_tma_load;
+}
+
 bool ContainsAsyncProxySharedReader(const Stmt &stmt) {
   bool found = false;
   PostOrderVisit(stmt, [&](const ObjectRef &node) {
@@ -720,7 +774,27 @@ private:
         if (!rewritten.same_as(flat[i])) {
           changed = true;
         }
-        out.push_back(std::move(rewritten));
+        std::vector<Stmt> controls;
+        FlattenDirectSeq(rewritten, &controls);
+        for (const Stmt &control : controls) {
+          if (in_auto_ws_ && out.size() >= 2 &&
+              IsArriveBarrierCall(AsEvaluateCall(control)) &&
+              IsCpAsyncBarrierCall(AsEvaluateCall(out.back())) &&
+              SameBarrierArg(AsEvaluateCall(control),
+                             AsEvaluateCall(out.back())) &&
+              CanRegisterBeforeLeaderTma(out[out.size() - 2],
+                                         AsEvaluateCall(out.back())->args[0])) {
+            // Register issued copies before leader divergence. The paired
+            // regular arrival still holds the phase open through TMA issue
+            // and publishes generic writes; a noinc arrival cannot move here.
+            Stmt tma = out[out.size() - 2];
+            Stmt cp_async = out.back();
+            out.Set(out.size() - 2, cp_async);
+            out.Set(out.size() - 1, tma);
+            changed = true;
+          }
+          out.push_back(control);
+        }
         continue;
       }
 

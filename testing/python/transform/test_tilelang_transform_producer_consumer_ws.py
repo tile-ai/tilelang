@@ -980,6 +980,91 @@ def _run_reconcile(func, arch="sm_90"):
     return tilelang.cuda.transform.ReconcileWSAsyncBarriers()(mod)
 
 
+@tilelang.testing.requires_cuda
+@pytest.mark.parametrize(
+    "arrival, extra, ws_scope, move",
+    [
+        ("noinc", "none", "kWarpSpecializationScope", True),
+        ("paired", "none", "kWarpSpecializationScope", True),
+        ("noinc", "cp_async", "kWarpSpecializationScope", False),
+        ("paired", "opaque", "kWarpSpecializationScope", False),
+        ("paired", "effectful_address", "kWarpSpecializationScope", False),
+        ("paired", "mutable_slot", "kWarpSpecializationScope", False),
+        ("paired", "none", "kCustomWarpSpecialization", False),
+    ],
+)
+def test_reconcile_ws_async_registration_preserves_leader_effects(arrival, extra, ws_scope, move):
+    from tvm.script import tirx as S
+
+    cp_op = tvm.ir.Op.get("tl.ptx_cp_async")
+    noinc_op = tvm.ir.Op.get("tl.ptx_cp_async_barrier_noinc")
+    load_op = tvm.ir.Op.get("tl.tma_load")
+    expect_op = tvm.ir.Op.get("tl.mbarrier_expect_tx")
+    wait_op = tvm.ir.Op.get("tl.mbarrier_wait_parity")
+
+    @S.prim_func
+    def mixed(
+        A: S.Buffer((512,), "int32"),
+        out: S.Buffer((128,), "int32"),
+        selector: S.Buffer((1,), "int32"),
+        descriptor: S.handle,
+    ):
+        tx = S.launch_thread("threadIdx.x", 256)
+        copies = S.alloc_buffer((512,), "int32", scope="shared.dyn")
+        generic = S.alloc_buffer((128,), "int32", scope="shared.dyn")
+        tma = S.alloc_buffer((128, 32), "int32", scope="shared.dyn")
+        extra_copy = S.alloc_buffer((4,), "int32", scope="shared.dyn")
+        barrier = S.alloc_buffer((2,), "uint64", scope="shared.barrier")
+        with S.attr(0, ws_scope, 0):
+            if tx < 128:
+                S.call_intrin("handle", cp_op, S.address_of(copies[tx * 4]), S.address_of(A[tx * 4]), 16)
+                generic[tx] = A[tx] * 3
+                S.ptx_commit_group()
+                if tx == 0:
+                    S.call_intrin("handle", expect_op, barrier[selector[0] if extra == "mutable_slot" else 0], 16384)
+                    if extra == "effectful_address":
+                        S.call_intrin(
+                            "handle",
+                            load_op,
+                            descriptor,
+                            barrier[0],
+                            S.call_extern("handle", "tma_destination", S.address_of(tma[0, 0])),
+                            0,
+                            0,
+                            0,
+                        )
+                    else:
+                        S.call_intrin(
+                            "handle",
+                            load_op,
+                            descriptor,
+                            barrier[selector[0] if extra == "mutable_slot" else 0],
+                            S.address_of(tma[0, 0]),
+                            0,
+                            0,
+                            0,
+                        )
+                    if extra == "cp_async":
+                        S.call_intrin("handle", cp_op, S.address_of(extra_copy[0]), S.address_of(A[0]), 16)
+                    elif extra == "opaque":
+                        S.call_extern("int32", "producer_effect", S.address_of(generic[0]))
+                if arrival == "noinc":
+                    S.call_intrin("handle", noinc_op, barrier[0])
+                else:
+                    S.ptx_cp_async_barrier(barrier[selector[0] if extra == "mutable_slot" else 0])
+                    S.ptx_arrive_barrier(barrier[selector[0] if extra == "mutable_slot" else 0])
+            else:
+                S.call_intrin("handle", wait_op, barrier[selector[0] if extra == "mutable_slot" else 0], 0)
+                out[tx - 128] = copies[(tx - 128) * 4] + generic[tx - 128] + tma[tx - 128, 0]
+
+    script = _run_reconcile(mixed)["main"].script()
+    registration = script.index("T.ptx_cp_async_barrier(")
+    leader = script.index("if tx == 0:")
+    release = script.index("T.ptx_arrive_barrier(")
+    assert (registration < leader) == move, script
+    assert leader < release, script
+
+
 def _fp8_to_bf16_simt_gemm(M=128, N=64, K=128, block_M=64, block_N=64, block_K=64, num_stages=2):
     @T.prim_func
     def main(
@@ -1131,15 +1216,14 @@ def test_tiled_ws_mixed_cp_async_and_sync_simt_producer_uses_paired_arrive():
     assert "cp_async_gs" in producer
     assert "cp_async_commit" in producer
     assert "mbarrier_cp_async_arrive_noinc" not in producer
-    pair = re.search(
-        r"tl::mbarrier_cp_async_arrive\(mbarrier\[([^;]+?)\]\);\s*mbarrier\[([^;]+?)\]\.arrive\(\);",
-        producer,
-    )
-    assert pair is not None, producer
-    assert pair.group(1) == pair.group(2), f"Mismatched mixed arrival slots: {pair.groups()}"
+    cp_arrive = re.search(r"tl::mbarrier_cp_async_arrive\(mbarrier\[([^;]+?)\]\);", producer)
+    release = re.search(r"mbarrier\[([^;]+?)\]\.arrive\(\);", producer)
+    assert cp_arrive is not None and release is not None, producer
+    assert cp_arrive.group(1) == release.group(1), producer
+    assert cp_arrive.start() < producer.index("tl::tma_load(") < release.start(), producer
     # Full barrier slot is `(k & 1)` (not the empty barrier `((k & 1) + 2)`),
     # matching the consumer's `mbarrier[(k_1 & 1)].wait(...)`.
-    assert "+ 2" not in pair.group(1), pair.group(1)
+    assert "+ 2" not in cp_arrive.group(1), cp_arrive.group(1)
     assert re.search(r"mbarrier\[\(\w+ & 1\)\]\.wait\(", src), src
     assert producer.count(".arrive();") == 1, producer
     _assert_proxy_fence_between_store_and_release(producer, "S_shared")
@@ -1489,9 +1573,34 @@ def test_tiled_ws_zero_fill_simt_store_and_reconcile_guard_edge_cases():
 
 @tilelang.testing.requires_cuda
 @tilelang.testing.requires_cuda_compute_version(9, 0)
+@pytest.mark.parametrize("num_stages, K", [(1, 32), (2, 96), (2, 256), (3, 416)])
+def test_tiled_ws_mixed_producer_runtime(num_stages, K):
+    """Replay mixed-transfer GEMMs across shared-buffer reuse and phase wraps."""
+    import torch
+
+    M, N = 256, 128
+    kernel = _compile_tvm_ffi(_mixed_cp_async_and_gather_gemm(M=M, N=N, K=K, num_stages=num_stages), {})
+    torch.manual_seed(0)
+    c = torch.empty(M, N, device="cuda", dtype=torch.float16)
+    for replay in range(4):
+        a = torch.randn(M, K, device="cuda", dtype=torch.float16)
+        b = torch.randn(K, N, device="cuda", dtype=torch.float16)
+        s = torch.randn(N, K, device="cuda", dtype=torch.float16)
+        if replay == 1:
+            b.zero_()
+        elif replay == 2:
+            s.zero_()
+        expected = (a.float() @ b.float() + a.float() @ s.float().T).half()
+        c.fill_(float("nan"))
+        kernel(a, b, s, c)
+        torch.testing.assert_close(c, expected, rtol=1e-2, atol=1e-2)
+
+
+@tilelang.testing.requires_cuda
+@tilelang.testing.requires_cuda_compute_version(9, 0)
 def test_tiled_ws_simt_fallback_runtime():
     """End-to-end GPU replay verification for FP8->BF16 cast, Conv1d SIMT
-    gather fallback, mixed cp.async + generic SIMT, and a TMA-store consumer
+    gather fallback, and a TMA-store consumer
     exercising the all-thread fence.proxy.async path on hardware."""
     import torch
 
@@ -1532,31 +1641,7 @@ def test_tiled_ws_simt_fallback_runtime():
         conv_kernel(x, w, y)
         torch.testing.assert_close(y, ref_conv, rtol=1e-2, atol=1e-2)
 
-    # 3. Mixed cp.async + generic SIMT gather
-    mixed_kernel = _compile_tvm_ffi(_mixed_cp_async_and_gather_gemm(M=256, N=128, K=256), {})
-    mixed_src = mixed_kernel.get_kernel_source()
-    mixed_producer = _extract_producer_branch(mixed_src, 128)
-    assert "cp_async_gs" in mixed_producer
-    assert "mbarrier_cp_async_arrive_noinc" not in mixed_producer
-    mixed_pair = re.search(
-        r"tl::mbarrier_cp_async_arrive\(mbarrier\[([^;]+?)\]\);\s*mbarrier\[([^;]+?)\]\.arrive\(\);",
-        mixed_producer,
-    )
-    assert mixed_pair is not None and mixed_pair.group(1) == mixed_pair.group(2), mixed_producer
-    assert "+ 2" not in mixed_pair.group(1), mixed_pair.group(1)
-    assert re.search(r"mbarrier\[\(\w+ & 1\)\]\.wait\(", mixed_src), mixed_src
-
-    a = torch.randn(256, 256, device="cuda", dtype=torch.float16)
-    b = torch.randn(256, 128, device="cuda", dtype=torch.float16)
-    s = torch.randn(128, 256, device="cuda", dtype=torch.float16)
-    c = torch.empty(256, 128, device="cuda", dtype=torch.float16)
-    ref_mixed = (a.float() @ b.float() + a.float() @ s.float().T).to(torch.float16)
-    for _ in range(16):
-        c.zero_()
-        mixed_kernel(a, b, s, c)
-        torch.testing.assert_close(c, ref_mixed, rtol=1e-2, atol=1e-2)
-
-    # 4. Generic SIMT cast producer + TMA-store consumer (exercises all-thread
+    # 3. Generic SIMT cast producer + TMA-store consumer (exercises all-thread
     #    fence.proxy.async on hardware across SM90 / SM100 / SM120)
     @T.prim_func
     def simt_cast_to_tma_store(
