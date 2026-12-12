@@ -127,6 +127,11 @@ def make_strided_slice(phys_buf, layout, logical_region):
 
     Returns:
         Buffer: A strided buffer view into ``phys_buf``.
+
+    Raises:
+        ValueError: If ranks disagree or a nonempty, in-bounds logical
+            region cannot be proven to map injectively onto a single physical
+            box starting at the mapped origin. Split partial fractals first.
     """
     return _ffi_api.make_strided_slice(phys_buf, layout, logical_region)
 
