@@ -12,7 +12,10 @@ import tilelang
 import tilelang.testing
 import tilelang.language as T
 
+# The generated source only includes barrier.h when a lowered op needs it.
 _PRELUDE = """
+#include <tl_templates/cuda/barrier.h>
+
 TL_DEVICE int tl_5051_test_wait_bits() {
   __shared__ uint64_t done, pending;
   if (threadIdx.x == 0) {
