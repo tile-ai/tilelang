@@ -20,7 +20,7 @@ import tilelang.testing
 ACCUM = T.float32
 
 
-def _matmul_sliced(M, N, K, block_M, block_N, block_K, dtype, split, operand, transposed, sliced):
+def _matmul_sliced(M, N, K, block_M, block_N, block_K, dtype, split, operand, transposed):
     """Split one GEMM into two half-width ones over a shared operand.
 
     ``operand`` selects which operand is split ("A" splits M, "B" splits N),
@@ -42,11 +42,12 @@ def _matmul_sliced(M, N, K, block_M, block_N, block_K, dtype, split, operand, tr
     def b_tile(extent):
         return (extent, block_K) if trans_b else (block_K, extent)
 
-    @T.prim_func
-    def main(
+    @T.macro
+    def matmul(
         A: T.Tensor(a_shape, dtype),
         B: T.Tensor(b_shape, dtype),
         C: T.Tensor((M, N), dtype),
+        sliced,
     ):
         with T.Kernel(T.ceildiv(N, block_N), T.ceildiv(M, block_M), threads=128) as (bx, by):
             C0 = T.alloc_fragment((split, block_N) if operand == "A" else (block_M, split), ACCUM)
@@ -124,6 +125,16 @@ def _matmul_sliced(M, N, K, block_M, block_N, block_K, dtype, split, operand, tr
                 T.copy(C0, C[by * block_M, bx * block_N])
                 T.copy(C1, C[by * block_M + split, bx * block_N])
 
+    @T.prim_func
+    def main(
+        A: T.Tensor(a_shape, dtype),
+        B: T.Tensor(b_shape, dtype),
+        C_ref: T.Tensor((M, N), dtype),
+        C_sliced: T.Tensor((M, N), dtype),
+    ):
+        matmul(A, B, C_ref, False)
+        matmul(A, B, C_sliced, True)
+
     return main
 
 
@@ -137,15 +148,14 @@ def run_sliced_operand(M, N, K, block_M, block_N, block_K, dtype, split, operand
     b = torch.randn((N, K) if trans_b else (K, N), device="cuda", dtype=torch_dtype)
     ref = (a.T if trans_a else a).float() @ (b.T if trans_b else b).float()
 
-    outputs = {}
-    for sliced in (False, True):
-        kernel = tilelang.compile(
-            _matmul_sliced(M, N, K, block_M, block_N, block_K, dtype, split, operand, transposed, sliced),
-            out_idx=[2],
-            target="cuda",
-            pass_configs={tilelang.PassConfigKey.TL_DISABLE_WARP_SPECIALIZED: True},
-        )
-        outputs[sliced] = kernel(a, b).float()
+    kernel = tilelang.compile(
+        _matmul_sliced(M, N, K, block_M, block_N, block_K, dtype, split, operand, transposed),
+        out_idx=[2, 3],
+        target="cuda",
+        pass_configs={tilelang.PassConfigKey.TL_DISABLE_WARP_SPECIALIZED: True},
+    )
+    reference, sliced = kernel(a, b)
+    outputs = {False: reference.float(), True: sliced.float()}
 
     # The two shapes issue the same instructions over the same values, so they
     # agree bit-for-bit; the fp32 reference only bounds the accumulation error.

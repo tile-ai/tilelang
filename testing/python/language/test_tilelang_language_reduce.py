@@ -661,54 +661,92 @@ def test_reduce_clear(op, dtype, M, N, src_scope, dst_scope):
 # ---------------------------------------------------------------------------
 
 
-@tilelang.testing.requires_cuda_or_cdna
-@pytest.mark.parametrize(
-    "op,dtype,shape,dim,clear",
-    [
-        ("sum", T.float32, (64, 64), 1, True),
-        ("sum", T.float32, (64, 64), 0, True),
-        ("sum", T.float32, (8, 16, 32), 1, True),
-        ("sum", T.float32, (8, 1, 32), 2, True),
-        ("sum", T.float32, (8, 1, 32), 1, True),
-        ("sum", T.float32, (64,), 0, True),
-        ("sum", T.float16, (8, 16, 32), 2, True),
-        ("sum", T.float32, (64, 64), 1, False),
-        ("max", T.float16, (64, 64), 1, False),
-        ("min", T.bfloat16, (64, 64), 0, False),
-    ],
-)
-def test_reduce_keepdim(op, dtype, shape, dim, clear):
-    out_shape = tuple(1 if axis == dim else extent for axis, extent in enumerate(shape))
-    initial = 1 if op == "sum" else 0
+_KEEPDIM_CASES = [
+    ("sum", T.float32, (64, 64), 1, True),
+    ("sum", T.float32, (64, 64), 0, True),
+    ("sum", T.float32, (8, 16, 32), 1, True),
+    ("sum", T.float32, (8, 1, 32), 2, True),
+    ("sum", T.float32, (8, 1, 32), 1, True),
+    ("sum", T.float32, (64,), 0, True),
+    ("sum", T.float16, (8, 16, 32), 2, True),
+    ("sum", T.float32, (64, 64), 1, False),
+    ("max", T.float16, (64, 64), 1, False),
+    ("min", T.bfloat16, (64, 64), 0, False),
+]
 
+
+def _keepdim_all_cases_kernel(group_dtype):
     @T.prim_func
-    def kernel(A: T.Tensor(shape, dtype), B: T.Tensor(out_shape, dtype)):
-        with T.Kernel(1, threads=128):
-            src = T.alloc_fragment(shape, dtype)
-            dst = T.alloc_fragment(out_shape, dtype)
-            T.copy(A, src)
-            if not clear:
-                T.fill(dst, initial)
-            T.reduce(src, dst, op, dim=dim, clear=clear)
-            T.copy(dst, B)
+    def main(
+        A0: T.Tensor((64, 64), T.float32),
+        B0: T.Tensor((64, 1), T.float32),
+        A1: T.Tensor((64, 64), T.float32),
+        B1: T.Tensor((1, 64), T.float32),
+        A2: T.Tensor((8, 16, 32), T.float32),
+        B2: T.Tensor((8, 1, 32), T.float32),
+        A3: T.Tensor((8, 1, 32), T.float32),
+        B3: T.Tensor((8, 1, 1), T.float32),
+        A4: T.Tensor((8, 1, 32), T.float32),
+        B4: T.Tensor((8, 1, 32), T.float32),
+        A5: T.Tensor((64,), T.float32),
+        B5: T.Tensor((1,), T.float32),
+        A6: T.Tensor((8, 16, 32), T.float16),
+        B6: T.Tensor((8, 16, 1), T.float16),
+        A7: T.Tensor((64, 64), T.float32),
+        B7: T.Tensor((64, 1), T.float32),
+        A8: T.Tensor((64, 64), T.float16),
+        B8: T.Tensor((64, 1), T.float16),
+        A9: T.Tensor((64, 64), T.bfloat16),
+        B9: T.Tensor((1, 64), T.bfloat16),
+    ):
+        buffers = [(A0, B0), (A1, B1), (A2, B2), (A3, B3), (A4, B4), (A5, B5), (A6, B6), (A7, B7), (A8, B8), (A9, B9)]
+        for index, (op, dtype, shape, dim, clear) in enumerate(_KEEPDIM_CASES):
+            if dtype != group_dtype:
+                continue
+            with T.Kernel(1, threads=128):
+                src = T.alloc_fragment(shape, dtype)
+                dst = T.alloc_fragment(buffers[index][1].shape, dtype)
+                T.copy(buffers[index][0], src)
+                if not clear:
+                    T.fill(dst, 1 if op == "sum" else 0)
+                T.reduce(src, dst, op, dim=dim, clear=clear)
+                T.copy(dst, buffers[index][1])
 
-    # Small integers give exact references even for the fp16 sum. Alternating
-    # positive/negative slices exercise both preserving and updating min/max.
-    A = torch.randint(-2, 3, shape, device="cuda", dtype=getattr(torch, dtype))
-    if not clear:
-        offsets = torch.arange(A.numel() // shape[dim], device="cuda").reshape(out_shape) % 2 * 8 - 4
-        A += offsets.to(A.dtype)
-    B = tilelang.compile(kernel, out_idx=-1)(A)
-    ref = {"sum": torch.sum, "max": torch.amax, "min": torch.amin}[op](A, dim=dim, keepdim=True)
-    if not clear:
-        if op == "sum":
-            ref += initial
-        elif op == "max":
-            ref = ref.clamp_min(initial)
-        else:
-            ref = ref.clamp_max(initial)
-    assert tuple(B.shape) == out_shape
-    torch.testing.assert_close(B, ref, rtol=0, atol=0)
+    return main
+
+
+@tilelang.testing.requires_cuda_or_cdna
+def test_reduce_keepdim():
+    results = []
+    expected = []
+    for op, dtype, shape, dim, clear in _KEEPDIM_CASES:
+        out_shape = tuple(1 if axis == dim else extent for axis, extent in enumerate(shape))
+        initial = 1 if op == "sum" else 0
+        A = torch.randint(-2, 3, shape, device="cuda", dtype=getattr(torch, dtype))
+        if not clear:
+            offsets = torch.arange(A.numel() // shape[dim], device="cuda").reshape(out_shape) % 2 * 8 - 4
+            A += offsets.to(A.dtype)
+        results.append(A)
+        ref = {"sum": torch.sum, "max": torch.amax, "min": torch.amin}[op](A, dim=dim, keepdim=True)
+        if not clear:
+            if op == "sum":
+                ref += initial
+            elif op == "max":
+                ref = ref.clamp_min(initial)
+            else:
+                ref = ref.clamp_max(initial)
+        expected.append(ref)
+
+    outputs = [torch.zeros_like(ref) for ref in expected]
+    args = []
+    for input_tensor, output_tensor in zip(results, outputs):
+        args.extend([input_tensor, output_tensor])
+    for group_dtype in dict.fromkeys(dtype for _, dtype, _, _, _ in _KEEPDIM_CASES):
+        kernel = tilelang.compile(_keepdim_all_cases_kernel(group_dtype))
+        kernel(*args)
+    for output, ref, (_, _, shape, dim, _) in zip(outputs, expected, _KEEPDIM_CASES):
+        assert tuple(output.shape) == tuple(1 if axis == dim else extent for axis, extent in enumerate(shape))
+        torch.testing.assert_close(output, ref, rtol=0, atol=0)
 
 
 @tilelang.testing.requires_cuda
@@ -792,11 +830,12 @@ def test_finalize_reducer_codegen(op, dtype, block_M, block_N, batch):
     and run_batch is legitimately absent.
     """
 
-    src = tl.compile(
-        _make_finalize_reducer_kernel(block_M, block_N, dtype, op, batch),
-        out_idx=-1,
-        pass_configs={**_COMPILE_FLAGS, "tl.reducer_force_baseline": True},
-    ).get_kernel_source()
+    target = tl.backend.target.determine_target("auto", return_object=True)
+    with tvm.transform.PassContext(config={**_COMPILE_FLAGS, "tl.reducer_force_baseline": True}), target:
+        src = tl.lower(
+            _make_finalize_reducer_kernel(block_M, block_N, dtype, op, batch),
+            target=target,
+        ).kernel_source
 
     if batch == 1:
         assert "run_batch" not in src, f"batch=1 must not emit run_batch.\n{src}"
