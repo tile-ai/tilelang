@@ -27,6 +27,7 @@
 #include "buffer_addresses.h"
 #include "buffer_alias.h"
 
+#include <tvm/arith/analyzer.h>
 #include <tvm/ffi/container/array.h>
 #include <tvm/ffi/container/map.h>
 #include <tvm/ffi/optional.h>
@@ -445,6 +446,22 @@ private:
 
     PrimExpr loop_step =
         op->step.has_value() ? op->step.value() : IntImm(DataType::Int(32), 1);
+    PrimExpr last;
+    bool guard_extent = false;
+    if (min_stage != max_stage) {
+      arith::Analyzer analyzer;
+      if (!analyzer.CanProve(loop_step > 0)) {
+        TVM_FFI_THROW(ValueError)
+            << "LowerScheduledTIR requires a provably positive pipeline step, got "
+            << loop_step;
+      }
+      // Extending an empty loop would execute speculative Bind expressions.
+      if (analyzer.CanProve(op->extent <= 0))
+        return Evaluate(0);
+      guard_extent = !analyzer.CanProve(op->extent > 0);
+      // The exclusive end need not lie on the iteration grid.
+      last = op->min + floordiv(op->extent - 1, loop_step) * loop_step;
+    }
     Array<Stmt> body;
     for (const Stmt &child : children) {
       int stage = GetUnitStage(child);
@@ -456,22 +473,15 @@ private:
         continue;
       }
 
+      PrimExpr shifted = op->loop_var - loop_step * (stage - min_stage);
       Map<Var, PrimExpr> substitution;
-      substitution.Set(op->loop_var,
-                       op->loop_var -
-                           loop_step * (static_cast<int>(stage) - min_stage));
       if (is_let) {
-        Map<Var, PrimExpr> clamped_substitution;
-        clamped_substitution.Set(
-            op->loop_var,
-            Max(op->min,
-                Min(op->min + op->extent - loop_step,
-                    op->loop_var -
-                        loop_step * (static_cast<int>(stage) - min_stage))));
-        body.push_back(Substitute(std::move(lowered), clamped_substitution));
+        substitution.Set(op->loop_var, Max(op->min, Min(last, shifted)));
+        body.push_back(Substitute(std::move(lowered), substitution));
         continue;
       }
 
+      substitution.Set(op->loop_var, shifted);
       PrimExpr condition =
           And(op->loop_var < op->min + op->extent, op->loop_var >= op->min);
       if (stage == min_stage)
@@ -485,9 +495,13 @@ private:
     PrimExpr extent = op->extent;
     if (min_stage != max_stage)
       extent = extent + loop_step * (max_stage - min_stage);
-    return For(op->loop_var, op->min, extent, op->kind, MakeSequence(body),
-               op->thread_binding, FilterSchedulingAnnotations(op->annotations),
-               op->step, op->span);
+    Stmt loop = For(op->loop_var, op->min, extent, op->kind, MakeSequence(body),
+                    op->thread_binding,
+                    FilterSchedulingAnnotations(op->annotations), op->step,
+                    op->span);
+    if (guard_extent)
+      return IfThenElse(op->extent > 0, std::move(loop));
+    return loop;
   }
 
   Stmt LowerCoreOwnedUnit(const AttrStmtNode *op) {
