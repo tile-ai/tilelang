@@ -220,20 +220,11 @@ public:
           {param_var, buffer}); // handle key (e.g., dQ_handle)
       substituter.buffer_map_.insert(
           {buffer->data, buffer}); // data key (e.g., dQ)
-    }
-    for (const auto &[_, buffer] : f->buffer_map) {
       substituter.buffer_data_to_buffer_.Set(buffer->data, buffer);
-      // Symbolic dimensions in the function signature are kernel arguments.
-      for (const PrimExpr &dim : buffer->shape) {
-        if (auto var = dim.as<Var>()) {
-          substituter.uniform_vars_.insert(var.value());
-        }
-      }
     }
     auto target = f->GetAttr<Target>(tvm::attr::kTarget);
     ICHECK(target.defined()) << "LowerTileOpPass: Require the target attribute";
     substituter.target_ = target.value();
-    substituter.uniform_vars_.insert(f->params.begin(), f->params.end());
     PrimFuncNode *fptr = f.CopyOnWrite();
     fptr->body = substituter.VisitStmt(f->body);
     fptr->body =
@@ -1043,8 +1034,7 @@ private:
     std::function<void(const PrimExpr &)> collect = [&](const PrimExpr &value) {
       PostOrderVisit(value, [&](const ObjectRef &node) {
         if (auto var = node.as<Var>()) {
-          if (!visited.insert(var.value()).second ||
-              uniform_vars_.count(var.value())) {
+          if (!visited.insert(var.value()).second) {
             return;
           }
           if (thread_binding_.defined() &&
@@ -1053,8 +1043,6 @@ private:
           } else if (auto bind = uniformity_bindings_.Get(var.value())) {
             collect(bind.value());
             constraints.AddConstr(var.value(), bind.value());
-          } else {
-            supported = false;
           }
         } else if (node.as<BufferLoadNode>() || node.as<CallNode>() ||
                    node.as<ProducerLoadNode>() || node.as<ReduceNode>()) {
@@ -1071,8 +1059,14 @@ private:
           expr.dtype().is_uint())) {
       return false;
     }
+    for (const Constr &loop : uniform_loop_ranges_.constrs_) {
+      collect(loop.range->min);
+      collect(loop.range->extent);
+      constraints.AddConstr(loop.var, loop.range);
+    }
     constraints.AddConstr(thread_binding_->var, thread_binding_->dom);
-    return constraints.CanProveBlockUniform(expr, {thread_binding_->var});
+    return supported &&
+           constraints.CanProveBlockUniform(expr, {thread_binding_->var});
   }
 
   // A divergent break affects the rest of this iteration and the start of
@@ -1333,10 +1327,7 @@ private:
     if (op->attr_key == tirx::attr::thread_extent) {
       IterVar iv = Downcast<IterVar>(op->node);
       ICHECK_NE(iv->thread_tag.length(), 0U);
-      if (iv->thread_tag == "blockIdx.x" || iv->thread_tag == "blockIdx.y" ||
-          iv->thread_tag == "blockIdx.z") {
-        uniform_vars_.insert(iv->var);
-      } else if (iv->thread_tag == "threadIdx.x") {
+      if (iv->thread_tag == "threadIdx.x") {
         thread_binding_ = iv;
         ICHECK(iv->dom->extent.as<IntImmNode>());
         thread_block_size_ = iv->dom->extent.as<IntImmNode>()->value;
@@ -1379,9 +1370,6 @@ private:
         op->kind != ForKind::kParallel && op->kind != ForKind::kThreadBinding &&
         IsBlockUniform(op->min) && IsBlockUniform(op->extent) &&
         (!op->step.defined() || IsBlockUniform(op->step.value()));
-    if (uniform_loop) {
-      uniform_vars_.insert(op->loop_var);
-    }
     bool pushed_loop_mbar_phase = false;
     if (op->kind == ForKind::kSerial) {
       // Compiler-generated barriers are allocated per lowered tile-op site, so
@@ -1401,11 +1389,18 @@ private:
     // substitutes logical indices in nested loop ranges without changing their
     // Var identities, so lowering must not reuse the original body's bindings.
     auto lowering_analyzer = analyzer_->Clone();
+    if (uniform_loop) {
+      uniform_loop_ranges_.AddConstr(op->loop_var,
+                                     Range::FromMinExtent(op->min, op->extent));
+    }
     bool saved = in_divergent_branch_;
     in_divergent_branch_ =
         saved || !uniform_loop || LoopExitDetector(*this).MayDiverge(op->body);
     For for_node = Downcast<For>(arith::IRMutatorWithAnalyzer::VisitStmt_(op));
     in_divergent_branch_ = saved;
+    if (uniform_loop) {
+      uniform_loop_ranges_.constrs_.pop_back();
+    }
     if (pushed_loop_mbar_phase) {
       loop_mbar_phase_stack_.pop_back();
     }
@@ -1613,11 +1608,11 @@ private:
   Map<Buffer, Layout> layout_map_;
   Map<Buffer, Layout> layout_remap_;
   Map<Buffer, Buffer> buffer_remap_;
+  Map<Var, PrimExpr> uniformity_bindings_;
+  ConstrSet uniform_loop_ranges_;
   // Real threadIdx.x binding of the enclosing thread_extent scope, when one
   // exists. Stays undefined for targets without thread bindings (e.g. CPU).
-  Map<Var, PrimExpr> uniformity_bindings_;
   IterVar thread_binding_;
-  std::unordered_set<Var, ObjectPtrHash, ObjectPtrEqual> uniform_vars_;
   IfThenElse ws_partition_branch_{nullptr};
   bool in_divergent_branch_{false};
   bool has_multi_dim_thread_block_{false};

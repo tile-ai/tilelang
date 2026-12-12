@@ -71,9 +71,11 @@ def test_fragment_relayout_workspace(region):
             )
             T.copy(x, src)
             tx = T.get_thread_binding()
-            offset = tx % 2 if region == "varying_offset" else (tx + (n % 2) * 64) // 64
+            shifted = tx + (n % 2) * 128
             size = n % 32 + 1 if region == "dynamic_extent" else 32
-            T.copy(src[offset : offset + size], dst[:size])
+            for k in T.serial(4):
+                offset = (shifted + k) // (64 if region == "varying_offset" else 128)
+                T.copy(src[offset : offset + size], dst[:size])
             T.copy(dst, y)
 
     config = {tilelang.PassConfigKey.TL_SIMPLIFY: {tilelang.PassConfigKey.TL_SIMPLIFY_ENABLE_LET_INLINE: False}}
