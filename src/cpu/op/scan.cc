@@ -7,6 +7,7 @@
 
 #include <tvm/ffi/extra/structural_equal.h>
 #include <tvm/runtime/logging.h>
+#include <tvm/tirx/builtin.h>
 
 #include "backend/common/target_utils.h"
 #include "op/utils.h"
@@ -19,11 +20,32 @@ using namespace tirx;
 
 namespace cpu {
 
+namespace {
+
 enum class ScanKind { kSum, kMax };
 
 bool IsSupportedScanBuffer(const Buffer &buffer) {
   return IsLocalBuffer(buffer, /*allow_var=*/true) || IsSharedBuffer(buffer) ||
          IsGlobalBuffer(buffer);
+}
+
+PrimExpr Combine(ScanKind kind, const PrimExpr &previous,
+                 const PrimExpr &value) {
+  DataType dtype = previous.dtype();
+  if (dtype.is_bool()) {
+    // Both sum and max of boolean values, stored as bool, are logical OR.
+    return Or(previous, value);
+  }
+  if (kind == ScanKind::kSum) {
+    return previous + value;
+  }
+  if (dtype.is_float() || dtype.is_bfloat16()) {
+    // Match fmax: keep the numeric operand when just one operand is NaN.
+    PrimExpr value_nan =
+        Call(DataType::Bool(dtype.lanes()), builtin::isnan(), {value});
+    return Select(Or(value_nan, previous > value), previous, value);
+  }
+  return Max(previous, value);
 }
 
 template <typename ScanOpNode>
@@ -59,6 +81,13 @@ Stmt LowerSerialScan(const ScanOpNode &op, const LowerArgs &lower_args,
         identical_region &&
         StructuralEqual()(src_region[i]->min, dst_region[i]->min) &&
         StructuralEqual()(src_region[i]->extent, dst_region[i]->extent);
+  }
+  // Distinct global buffers can be overlapping slices of the same storage.
+  if (!identical_region && IsGlobalBuffer(op.src) && IsGlobalBuffer(op.dst)) {
+    TVM_FFI_THROW(ValueError)
+        << "CPU " << op_name
+        << " between global buffers requires an identical in-place region. "
+           "Copy the input to a local or shared buffer before scanning.";
   }
   ICHECK(!op.src->data.same_as(op.dst->data) || identical_region)
       << "CPU " << op_name
@@ -111,8 +140,7 @@ Stmt LowerSerialScan(const ScanOpNode &op, const LowerArgs &lower_args,
   PrimExpr current = op.reverse ? extent - two - offset : offset + one;
   PrimExpr value = make_src_value(op.srcRegion_, current);
   PrimExpr previous = BufferLoad(accumulator, {0});
-  PrimExpr updated = kind == ScanKind::kSum ? PrimExpr(previous + value)
-                                            : PrimExpr(Max(previous, value));
+  PrimExpr updated = Combine(kind, previous, value);
   Stmt body = SeqStmt({BufferStore(accumulator, updated, {0}),
                        BufferStore(dst_buffer, BufferLoad(accumulator, {0}),
                                    make_indices(op.dstRegion_, current))});
@@ -130,6 +158,8 @@ Stmt LowerSerialScan(const ScanOpNode &op, const LowerArgs &lower_args,
   scan = IfThenElse(extent > make_zero(extent->dtype), scan);
   return SeqStmt({AllocBuffer(accumulator), scan});
 }
+
+} // namespace
 
 struct CumSum {
   static Stmt Lower(const CumSumOpNode &op, const LowerArgs &lower_args,

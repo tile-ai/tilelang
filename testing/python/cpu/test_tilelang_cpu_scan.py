@@ -5,21 +5,23 @@ import torch
 
 import tilelang
 import tilelang.cpu.language as T
+from tilelang import tvm
 
 
 _TARGETS = [
     ("c", "cython"),
+    pytest.param("llvm", "tvm_ffi", marks=pytest.mark.skipif(not tvm.runtime.enabled("llvm"), reason="LLVM support is not built")),
 ]
 _INPUT = torch.tensor([3.0, -1.0, 2.0, -5.0, 4.0, 0.0, -2.0, 7.0, -6.0, 1.0, 5.0, -3.0, 2.0, -4.0, 6.0, -7.0, 0.5])
 
 
-def _compile(func, target, execution_backend):
+def _compile(func, target, execution_backend, out_idx=-1):
     return tilelang.compile(
         func,
         target=target,
         target_host="c" if target == "c" else None,
         execution_backend=execution_backend,
-        out_idx=-1,
+        out_idx=out_idx,
     )
 
 
@@ -170,6 +172,75 @@ def test_cpu_cumsum_casts_to_destination_dtype():
     a = torch.tensor([1, -2, 3, 4], dtype=torch.int32)
     kernel = _compile(main, "c", "cython")
     torch.testing.assert_close(kernel(a), a.cumsum(dim=0).to(torch.float32))
+
+
+@pytest.mark.parametrize("target,execution_backend", _TARGETS)
+@pytest.mark.parametrize("reverse", [False, True])
+def test_cpu_cummax_nan(target, execution_backend, reverse):
+    @T.prim_func
+    def main(A: T.Tensor((7,), T.float32), B: T.Tensor((7,), T.float32)):
+        with T.Kernel(1):
+            T.copy(A, B)
+            T.cummax(B, reverse=reverse)
+
+    # Only an all-NaN prefix remains NaN. A later NaN must not reset the maximum.
+    nan = float("nan")
+    a = torch.tensor([nan, nan, 5.0, nan, 1.0, 2.0, 7.0], dtype=torch.float32)
+    expected = torch.tensor([nan, nan, 5.0, 5.0, 5.0, 5.0, 7.0], dtype=torch.float32)
+    if reverse:
+        a, expected = a.flip(0), expected.flip(0)
+    kernel = _compile(main, target, execution_backend)
+    torch.testing.assert_close(kernel(a), expected, equal_nan=True)
+
+
+@pytest.mark.parametrize("target,execution_backend", _TARGETS)
+@pytest.mark.parametrize("op", ["cumsum", "cummax"])
+def test_cpu_scan_bool_output(target, execution_backend, op):
+    @T.prim_func
+    def main(A: T.Tensor((5,), "bool"), B: T.Tensor((5,), "bool")):
+        with T.Kernel(1):
+            T.copy(A, B)
+            if op == "cumsum":
+                T.cumsum(B)
+            else:
+                T.cummax(B)
+
+    a = torch.tensor([False, False, True, True, False])
+    kernel = _compile(main, target, execution_backend)
+    torch.testing.assert_close(kernel(a), _scan_reference(a, op, 0, False).bool())
+
+
+@pytest.mark.parametrize("target,execution_backend", _TARGETS)
+@pytest.mark.parametrize("op", ["cumsum", "cummax"])
+def test_cpu_scan_rejects_out_of_place_global(target, execution_backend, op):
+    @T.prim_func
+    def main(A: T.Tensor((4,), T.int32), B: T.Tensor((4,), T.int32)):
+        with T.Kernel(1):
+            if op == "cumsum":
+                T.cumsum(A, B)
+            else:
+                T.cummax(A, B)
+
+    with pytest.raises(ValueError, match=rf"CPU {op}.*global buffers.*identical in-place region"):
+        _compile(main, target, execution_backend, out_idx=None)
+
+
+@pytest.mark.parametrize("target,execution_backend", _TARGETS)
+@pytest.mark.parametrize("scope", ["local", "shared"])
+def test_cpu_scan_staged_overlap(target, execution_backend, scope):
+    @T.prim_func
+    def main(A: T.Tensor((4,), T.int32), B: T.Tensor((4,), T.int32)):
+        with T.Kernel(1):
+            T.annotate_restrict_buffers(A, B)
+            buf = T.alloc_buffer((4,), T.int32, scope=scope)
+            for i in T.serial(4):
+                buf[i] = A[i]
+            T.cumsum(buf, B)
+
+    kernel = _compile(main, target, execution_backend, out_idx=None)
+    storage = torch.tensor([1, 3, 2, 7, -1], dtype=torch.int32)
+    kernel(storage[:-1], storage[1:])
+    torch.testing.assert_close(storage[1:], torch.tensor([1, 4, 6, 13], dtype=torch.int32))
 
 
 def test_cpu_scan_rejects_non_identical_regions_on_same_buffer():
