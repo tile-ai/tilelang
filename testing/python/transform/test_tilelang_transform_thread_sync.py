@@ -1564,8 +1564,8 @@ def test_partial_sync_hoists_under_thread_dependent_loop_range(case, capfd):
 
 
 @pytest.mark.parametrize("bound", [64, 65, 128])
-@pytest.mark.parametrize("use_bind", [False, True])
-def test_partial_sync_float_thread_guard(bound, use_bind):
+@pytest.mark.parametrize("bind_count", [0, 1, 64])
+def test_partial_sync_float_thread_guard(bound, bind_count):
     @T.prim_func(private=True)
     def func():
         tx = T.launch_thread("threadIdx.x", 128)
@@ -1576,12 +1576,16 @@ def test_partial_sync_float_thread_guard(bound, use_bind):
 
     tx = _thread_var(func)
     value = tirx.Cast("float32", tx)
-    var = tirx.Var("float_tx", "float32")
-    condition = (var if use_bind else value) < tirx.FloatImm("float32", float(bound))
+    binds = []
+    for i in range(bind_count):
+        var = tirx.Var(f"float_tx_{i}", "float32")
+        binds.append(tirx.Bind(var, value))
+        value = var
+    condition = value < tirx.FloatImm("float32", float(bound))
 
     def rewrite(node):
         guarded = tirx.IfThenElse(condition, node.then_case, None)
-        return tirx.SeqStmt([tirx.Bind(var, value), guarded]) if use_bind else guarded
+        return tirx.SeqStmt([*binds, guarded]) if binds else guarded
 
     func = func.with_body(tirx.stmt_functor.ir_transform(func.body, None, rewrite, ["tirx.IfThenElse"]))
     mod = tvm.IRModule({"main": func})

@@ -1142,14 +1142,21 @@ EvaluateThreadGuards(const ThreadGuards &guards,
           // instead of duplicating floating-point semantics in the evaluator.
           if (!constant_folder) {
             constant_folder.emplace();
-            for (const auto &[var, value] : guards.binds) {
-              constant_folder->Bind(GetRef<Var>(var), value);
-            }
             const std::array<int64_t, 3> coords{x, y, z};
             for (size_t axis = 0; axis < axes.size(); ++axis) {
               constant_folder->Bind(
                   axes[axis]->var,
                   make_const(axes[axis]->var.dtype(), coords[axis]));
+            }
+            // Bind in definition order so aliases see their dependencies.
+            for (const Constr &fact : guards.uniform_premises.constrs_) {
+              if (fact.kind != Constr::kBindValue) {
+                continue;
+              }
+              auto it = guards.binds.find(fact.var.get());
+              if (it != guards.binds.end()) {
+                constant_folder->Bind(fact.var, it->second);
+              }
             }
           }
           PrimExpr folded = constant_folder->Simplify(predicate);
