@@ -71,7 +71,8 @@ TL_DEVICE bool mbarrier_test_wait(uint64_t &smem_barrier, int phase_bit,
       "{\n\t"
       ".reg .pred P1; \n\t"
       ".reg .pred P2; \n\t"
-      "setp.eq.u32 P2, %3, 1;\n\t"
+      "mov.pred P1, 0; \n\t"
+      "setp.ne.u32 P2, %3, 0;\n\t"
       "@P2 mbarrier.test_wait.parity.shared::cta.b64 P1, [%1], %2; \n\t"
       "selp.b32 %0, 1, 0, P1; \n\t"
       "}"
@@ -124,7 +125,7 @@ TL_DEVICE void mbarrier_arrive_expect_tx(uint64_t &smem_barrier,
   asm volatile("{\n\t"
                ".reg .pred p;\n\t"
                ".reg .b32 remAddr32;\n\t"
-               "setp.eq.u32 p, %2, 1;\n\t"
+               "setp.ne.u32 p, %2, 0;\n\t"
                "@p mapa.shared::cluster.u32  remAddr32, %0, %1;\n\t"
                "@p mbarrier.arrive.expect_tx.shared::cluster.b64  _, "
                "[remAddr32], %3;\n\t"
@@ -205,16 +206,16 @@ TL_DEVICE void tma_store_wait() {
 
 TL_DEVICE void syncthreads_partial(uint64_t &smem_barrier) {
   uint32_t smem_int_ptr = smem_ptr_to_uint(&smem_barrier);
-  uint64_t state = 0;
   asm volatile("{\n"
                ".reg .pred                P1;\n"
-               "mbarrier.arrive.shared::cta.b64 %1, [%0];\n"
+               ".reg .b64                 state;\n"
+               "mbarrier.arrive.shared::cta.b64 state, [%0];\n"
                "LAB_WAIT:\n"
-               "mbarrier.try_wait.shared::cta.b64 P1, [%0], %1;\n"
+               "mbarrier.try_wait.shared::cta.b64 P1, [%0], state;\n"
                "@!P1                      bra.uni LAB_WAIT;\n"
                "}\n"
                :
-               : "r"(smem_int_ptr), "l"(state));
+               : "r"(smem_int_ptr));
 }
 } // namespace tl
 
