@@ -1,3 +1,5 @@
+import re
+
 import pytest
 import tilelang
 from tilelang import tvm as tvm
@@ -88,8 +90,15 @@ def test_fragment_relayout_workspace(region):
                 tilelang.lower(kernel, target="webgpu")
         else:
             source = tilelang.lower(kernel, target="webgpu").kernel_source
-            assert "var<workgroup>" in source
-            assert "workgroupBarrier();" in source
+            workspace = re.search(r"var<workgroup>\s+(\w+)", source)
+            assert workspace
+            loop = re.search(r"^([ \t]*)for \([^\n]+\) \{(.*?)^\1\}", source, re.MULTILINE | re.DOTALL)
+            assert loop
+            before_write, after_write = re.split(rf"\b{workspace[1]}\[.*?\]\s*=", loop[2])
+            read = f"{workspace[1]}["
+            barrier = "workgroupBarrier();"
+            assert barrier in after_write[: after_write.index(read)]
+            assert barrier in before_write or barrier in after_write[after_write.rindex(read) :]
 
 
 if __name__ == "__main__":
