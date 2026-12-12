@@ -360,104 +360,211 @@ def test_tilelang_copy_buffer_load_with_parallel():
     run_tilelang_copy_buffer_load_with_parallel(M=1024, N=1024, block_M=128, block_N=128)
 
 
-def tilelang_copy_shape_mismatched(M, N, src_dtype=T.float16, dst_dtype=T.float16):
+@T.macro
+def copy_ref_macro(src: T.Ref, dst: T.Ref):
+    """Copy through ``T.Ref`` arguments so a macro round-trips BufferRegions."""
+    T.copy(src, dst)
+
+
+def tilelang_copy_fixed_indices(dtype=T.float16):
     @T.prim_func
-    def main(
-        A: T.Tensor((M, N), src_dtype),
-        B: T.Tensor((M, N), dst_dtype),
-    ):
-        # Initialize Kernel Context
+    def main(A: T.Tensor((2, 8, 2, 16), dtype), B: T.Tensor((8, 16), dtype)):
         with T.Kernel(1, threads=128):
-            T.copy(A[:, :2], B[:, :3])
+            # Bare buffer destination: its full shape is the logical tile.
+            T.copy(A[0, :, 1, :], B)
+            # Start-only destination: the trailing extents come from the source.
+            T.copy(A[0, :, 1, :], B[0, 0])
+            # Two point addresses copy a single element.
+            T.copy(A[0, 1, 2, 3], B[0, 0])
 
     return main
 
 
-def test_tilelang_copy_shape_mismatched():
-    with pytest.raises(ValueError, match="equal logical shapes"):
-        tilelang_copy_shape_mismatched(128, 128)
+def tilelang_copy_singleton_slice_mismatch(dtype=T.float16):
+    @T.prim_func
+    def main(A: T.Tensor((2, 8, 2, 16), dtype), B: T.Tensor((8, 16), dtype)):
+        with T.Kernel(1, threads=128):
+            # A rank-1 singleton slice cannot be copied into a rank-2 buffer.
+            T.copy(A[0:1, :, 1, :], B)
+
+    return main
+
+
+def run_tilelang_copy_fixed_indices(dtype=T.float16):
+    program = tilelang_copy_fixed_indices(dtype)
+    tilelang.compile(program, out_idx=[1])
 
 
 def test_copy_fixed_indices_and_singleton_slices():
-    a = tvm.tirx.decl_buffer((2, 8, 2, 16))
-    b = tvm.tirx.decl_buffer((8, 16))
-    # Explicit + Explicit shape
-    # A bare buffer has its full shape
-    T.copy(a[0, :, 1, :], b)
-    # Explicit + Start-only
-    T.copy(a[0, :, 1, :], b[0, 0])
-    T.copy(a[0, 1, 2, 3], b[0, 0])
-    with pytest.raises(ValueError, match="equal logical shapes"):
-        T.copy(a[0:1, :, 1, :], b)
+    run_tilelang_copy_fixed_indices()
+    with pytest.raises(ValueError, match=r"equal logical shapes, got source \[1, 8, 16\] and destination \[8, 16\]"):
+        tilelang_copy_singleton_slice_mismatch()
 
-    # Let-bound region aliases in the eager frontend must retain slice-axis metadata.
+
+def tilelang_copy_let_bound_region_alias(dtype=T.float16):
     @T.prim_func
-    def copy_region_alias(A: T.Tensor((2, 8), T.float16), B: T.Tensor((8,), T.float16)):
-        with T.Kernel(1):
+    def main(A: T.Tensor((2, 8), dtype), B: T.Tensor((8,), dtype)):
+        with T.Kernel(1, threads=128):
+            # Eager-frontend let binding: the alias must keep its slice axes.
             tile = A[0, :8]
             T.copy(tile, B[:8])
 
-    # must build without raising: exercises the let-bound alias path
-    assert isinstance(copy_region_alias, tvm.tirx.PrimFunc)
+    return main
 
-    with pytest.raises(ValueError, match="equal logical shapes"):
 
-        @T.prim_func
-        def copy_mismatched_region_alias(A: T.Tensor((2, 8), T.float16), B: T.Tensor((8,), T.float16)):
-            with T.Kernel(1):
-                tile = A[0:1, :8]
-                T.copy(tile, B[:8])
-
-    # T.Ref macro arguments rebuild BufferRegion and must preserve slice-axis metadata.
-    @T.macro
-    def copy_ref_macro(src: T.Ref, dst: T.Ref):
-        T.copy(src, dst)
-
+def tilelang_copy_singleton_region_alias(dtype=T.float16):
     @T.prim_func
-    def copy_via_ref_macro(A: T.Tensor((2, 8), T.float16), B: T.Tensor((8,), T.float16)):
-        with T.Kernel(1):
+    def main(A: T.Tensor((2, 8), dtype), B: T.Tensor((8,), dtype)):
+        with T.Kernel(1, threads=128):
+            tile = A[0:1, :8]
+            T.copy(tile, B[:8])
+
+    return main
+
+
+def run_tilelang_copy_let_bound_region_alias(dtype=T.float16):
+    program = tilelang_copy_let_bound_region_alias(dtype)
+    tilelang.compile(program, out_idx=[1])
+
+
+def test_copy_let_bound_region_alias():
+    run_tilelang_copy_let_bound_region_alias()
+    with pytest.raises(ValueError, match=r"equal logical shapes, got source \[1, 8\] and destination \[8\]"):
+        tilelang_copy_singleton_region_alias()
+
+
+def tilelang_copy_via_ref_macro(dtype=T.float16):
+    @T.prim_func
+    def main(A: T.Tensor((2, 8), dtype), B: T.Tensor((8,), dtype)):
+        with T.Kernel(1, threads=128):
             copy_ref_macro(A[0, :8], B[:8])
 
-    assert isinstance(copy_via_ref_macro, tvm.tirx.PrimFunc)
+    return main
 
-    with pytest.raises(ValueError, match="equal logical shapes"):
 
-        @T.prim_func
-        def copy_mismatched_via_ref_macro(A: T.Tensor((2, 8), T.float16), B: T.Tensor((8,), T.float16)):
-            with T.Kernel(1):
-                copy_ref_macro(A[0:1, :8], B[:8])
-
+def tilelang_copy_singleton_via_ref_macro(dtype=T.float16):
     @T.prim_func
-    def copy_symbolic_via_ref_macro(A: T.Tensor((2, 16), T.float16), B: T.Tensor((16,), T.float16), n: T.int32):
-        with T.Kernel(1):
+    def main(A: T.Tensor((2, 8), dtype), B: T.Tensor((8,), dtype)):
+        with T.Kernel(1, threads=128):
+            copy_ref_macro(A[0:1, :8], B[:8])
+
+    return main
+
+
+def run_tilelang_copy_via_ref_macro(dtype=T.float16):
+    program = tilelang_copy_via_ref_macro(dtype)
+    tilelang.compile(program, out_idx=[1])
+
+
+def test_copy_region_via_ref_macro():
+    run_tilelang_copy_via_ref_macro()
+    with pytest.raises(ValueError, match=r"equal logical shapes, got source \[1, 8\] and destination \[8\]"):
+        tilelang_copy_singleton_via_ref_macro()
+
+
+def tilelang_copy_symbolic_via_ref_macro(dtype=T.float16):
+    @T.prim_func
+    def main(A: T.Tensor((2, 16), dtype), B: T.Tensor((16,), dtype), n: T.int32):
+        with T.Kernel(1, threads=128):
             copy_ref_macro(A[0, : 2 * n], B[: 2 * n])
 
-    assert isinstance(copy_symbolic_via_ref_macro, tvm.tirx.PrimFunc)
+    return main
 
-    with pytest.raises(ValueError, match="equal logical shapes"):
 
-        @T.prim_func
-        def copy_mismatched_symbolic_via_ref_macro(A: T.Tensor((2, 16), T.float16), B: T.Tensor((16,), T.float16), n: T.int32):
-            with T.Kernel(1):
-                copy_ref_macro(A[0, : 2 * n], B[: 2 * n + 1])
+def tilelang_copy_mismatched_symbolic_via_ref_macro(dtype=T.float16):
+    @T.prim_func
+    def main(A: T.Tensor((2, 16), dtype), B: T.Tensor((16,), dtype), n: T.int32):
+        with T.Kernel(1, threads=128):
+            copy_ref_macro(A[0, : 2 * n], B[: 2 * n + 1])
+
+    return main
+
+
+def run_tilelang_copy_symbolic_via_ref_macro(dtype=T.float16):
+    program = tilelang_copy_symbolic_via_ref_macro(dtype)
+    tilelang.compile(program, out_idx=[1])
+
+
+def test_copy_symbolic_region_via_ref_macro():
+    run_tilelang_copy_symbolic_via_ref_macro()
+    with pytest.raises(ValueError, match=r"equal logical shapes, got source \[n \* 2\] and destination \[n \* 2 \+ 1\]"):
+        tilelang_copy_mismatched_symbolic_via_ref_macro()
+
+
+def tilelang_copy_open_slice_to_start_address(scope, dtype=T.float16):
+    @T.prim_func
+    def main(A: T.Tensor((64,), dtype), B: T.Tensor((64,), dtype)):
+        with T.Kernel(1, threads=128):
+            if scope == "global":
+                # Start-only destination: copy the 16-element source slice.
+                T.copy(A[:16], B[0])
+            elif scope == "shared":
+                B_shared = T.alloc_shared((64,), dtype)
+                T.copy(A[:16], B_shared[0])
+                T.copy(B_shared, B)
+            else:
+                B_frag = T.alloc_fragment((64,), dtype)
+                T.copy(A[:16], B_frag[0])
+                T.copy(B_frag, B)
+
+    return main
+
+
+def tilelang_copy_full_slice_mismatch(scope, dtype=T.float16):
+    @T.prim_func
+    def main(A: T.Tensor((64,), dtype), B: T.Tensor((64,), dtype)):
+        with T.Kernel(1, threads=128):
+            if scope == "global":
+                # A full-slice destination keeps its 64-element extent.
+                T.copy(A[:16], B[0:])
+            elif scope == "shared":
+                B_shared = T.alloc_shared((64,), dtype)
+                T.copy(A[:16], B_shared[0:])
+                T.copy(B_shared, B)
+            else:
+                B_frag = T.alloc_fragment((64,), dtype)
+                T.copy(A[:16], B_frag[0:])
+                T.copy(B_frag, B)
+
+    return main
 
 
 @pytest.mark.parametrize("scope", ["global", "shared", "local.fragment"])
 def test_copy_open_slice_and_start_address(scope):
-    a = tvm.tirx.decl_buffer((64,))
-    b = tvm.tirx.decl_buffer((64,), scope=scope)
-    call = T.copy(a[:16], b[0])
-    assert int(call.args[1].args[-1]) == 16
-    with pytest.raises(ValueError, match="equal logical shapes"):
-        T.copy(a[:16], b[0:])
+    program = tilelang_copy_open_slice_to_start_address(scope)
+    tilelang.compile(program, out_idx=[1])
+    with pytest.raises(ValueError, match=r"equal logical shapes, got source \[16\] and destination \[64\]"):
+        tilelang_copy_full_slice_mismatch(scope)
+
+
+def tilelang_copy_tma_with_reshape(dtype=T.float16):
+    @T.prim_func
+    def main(A: T.Tensor((8, 16), dtype), B: T.Tensor((16, 8), dtype)):
+        with T.Kernel(1, threads=128):
+            B_shared = T.alloc_shared((16, 8), dtype)
+            # The reshaped view makes the logical tile match the shared buffer.
+            T.copy(T.reshape(A, (16, 8)), B_shared, prefer_instruction="tma")
+            T.copy(B_shared, B)
+
+    return main
+
+
+def tilelang_copy_tma_without_reshape(dtype=T.float16):
+    @T.prim_func
+    def main(A: T.Tensor((8, 16), dtype), B: T.Tensor((16, 8), dtype)):
+        with T.Kernel(1, threads=128):
+            B_shared = T.alloc_shared((16, 8), dtype)
+            T.copy(A[:, :], B_shared, prefer_instruction="tma")
+            T.copy(B_shared, B)
+
+    return main
 
 
 def test_tma_hint_requires_explicit_reshape():
-    a = tvm.tirx.decl_buffer((8, 16))
-    b = tvm.tirx.decl_buffer((16, 8), scope="shared")
-    with pytest.raises(ValueError, match="equal logical shapes"):
-        T.copy(a[:, :], b, prefer_instruction="tma")
-    T.copy(T.reshape(a, (16, 8)), b, prefer_instruction="tma")
+    program = tilelang_copy_tma_with_reshape()
+    tilelang.compile(program, out_idx=[1])
+    with pytest.raises(ValueError, match=r"equal logical shapes, got source \[8, 16\] and destination \[16, 8\]"):
+        tilelang_copy_tma_without_reshape()
 
 
 def run_tilelang_copy_fp8_e8m0(M=1024, N=1024, block_M=128, block_N=128, src_dtype=T.float8_e8m0fnu, dst_dtype=T.float8_e8m0fnu):
