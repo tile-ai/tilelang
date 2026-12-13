@@ -714,8 +714,12 @@ CopyFacts AnalyzeCopyFacts(const CopyNode &op, const CopyAnalysisContext &ctx) {
   // CUtensorMap data type (e.g. int4/uint4), but the 1D copies need no
   // descriptor. Lowering therefore never takes the descriptor path for such a
   // type. Layout inference and warp-specialization classification run before
-  // the loop ranges needed to prove a 1D copy in bounds are known, so there the
-  // path is only rejected when the region or shared layout rules out 1D.
+  // the loop ranges needed to prove a 1D copy in bounds are known. There the
+  // path stays open only if the user asked for TMA and neither the region nor
+  // the shared layout rules out 1D: warp specialization rewrites a plain T.copy
+  // classified as TMA into a T.tma_copy, which can no longer fall back.
+  bool requests_tma = facts.explicit_tma || facts.prefer_instruction ==
+                                                PreferredCopyInstruction::kTMA;
   bool global_to_shared = IsGlobalBuffer(op.src) && IsSharedBuffer(op.dst);
   bool shared_to_global = IsSharedBuffer(op.src) && IsGlobalBuffer(op.dst);
   bool may_use_1d =
@@ -728,7 +732,7 @@ CopyFacts AnalyzeCopyFacts(const CopyNode &op, const CopyAnalysisContext &ctx) {
   bool lacks_tensor_map =
       (global_to_shared && !TryGetCUtensorMapDataType(op.src->dtype)) ||
       (shared_to_global && !TryGetCUtensorMapDataType(op.dst->dtype));
-  if (lacks_tensor_map && (ctx.is_lowering || !may_use_1d)) {
+  if (lacks_tensor_map && (ctx.is_lowering || !requests_tma || !may_use_1d)) {
     facts.can_bulk_load = false;
     facts.can_bulk_store = false;
     facts.can_bulk_load_ignore_last_dim = false;

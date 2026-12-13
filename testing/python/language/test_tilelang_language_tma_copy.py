@@ -817,14 +817,15 @@ def test_int4_gemm_lowers_on_tma_capable_target():
 
 @tilelang.testing.requires_cuda
 @pytest.mark.parametrize("dtype", ["int4", "uint4"])
-def test_tma_copy_keeps_1d_tma_for_contiguous_tile_in_serial_loop(dtype):
+@pytest.mark.parametrize("width", [32, 64])
+def test_tma_copy_keeps_1d_tma_for_contiguous_tile_in_serial_loop(dtype, width):
     # A contiguous tile needs no tensor map. Its offset comes from a serial
     # loop, whose range layout inference does not bind, and it must still be
     # accepted as a 1D TMA copy rather than rejected for its dtype.
     @T.prim_func
-    def main(A: T.Tensor((256, 32), dtype), B: T.Tensor((256, 32), dtype)):
+    def main(A: T.Tensor((256, width), dtype), B: T.Tensor((256, width), dtype)):
         with T.Kernel(1, threads=128):
-            A_shared = T.alloc_shared((64, 32), dtype)
+            A_shared = T.alloc_shared((64, width), dtype)
             mbar = T.alloc_barrier(128)
             for k in T.serial(4):
                 T.tma_copy(A[k * 64, 0], A_shared, barrier=mbar)
@@ -840,6 +841,27 @@ def test_tma_copy_keeps_1d_tma_for_contiguous_tile_in_serial_loop(dtype):
     assert "tl::tma_load" in device_source
     assert "tl::tma_store" in device_source
     assert "CUtensorMap" not in device_source
+
+
+@tilelang.testing.requires_cuda
+@pytest.mark.parametrize("dtype", ["int4", "uint4"])
+@pytest.mark.parametrize("rows", [512, 500])
+def test_int4_plain_copy_in_pipelined_loop_compiles(dtype, rows):
+    # Warp specialization classifies these copies before the loop range is bound.
+    # It must not turn them into T.tma_copy, which cannot fall back when the last
+    # tile is partial (rows=500).
+    @T.prim_func
+    def main(A: T.Tensor((rows, 64), dtype), B: T.Tensor((512, 64), dtype)):
+        with T.Kernel(4, threads=128) as bx:
+            A_shared = T.alloc_shared((32, 64), dtype)
+            for i in T.Pipelined(4, num_stages=3):
+                T.copy(A[(bx * 4 + i) * 32, 0], A_shared)
+                T.copy(A_shared, B[(bx * 4 + i) * 32, 0])
+
+    target = tvm.target.Target({"kind": "cuda", "arch": "sm_90"})
+    with target:
+        artifact = tilelang.lower(main, target=target, enable_device_compile=False)
+    assert "CUtensorMap" not in str(artifact.kernel_source)
 
 
 @tilelang.testing.requires_cuda

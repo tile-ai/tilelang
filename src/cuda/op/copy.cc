@@ -743,8 +743,11 @@ LayoutMap Copy::InferBulkLayout(const CopyNode &op,
 
   if (level == InferLevel::kFree &&
       !layout_args.layout_map.count(shared_tensor)) {
-    if (is_store && shared_tensor->shape.size() >= 2) {
+    if (is_store && shared_tensor->shape.size() >= 2 &&
+        TryGetCUtensorMapDataType(shared_tensor->dtype)) {
       // For BulkStore, infer a swizzled shared-memory layout when possible.
+      // Only descriptor-based TMA can copy out of a swizzled layout, so a type
+      // without a CUtensorMap data type keeps the linear layout 1D TMA needs.
       // Rank-1 shared buffers cannot be swizzled (there is no stride dim to
       // index), so they take the linear-layout branch below. A rank-1 store
       // can reach this multi-dim arm when its region is not provably in bounds,
