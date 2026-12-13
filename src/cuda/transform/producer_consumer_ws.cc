@@ -873,6 +873,51 @@ static Optional<Var> ExtractProducerWriteBufferData(const Stmt &stmt) {
   return Optional<Var>();
 }
 
+// Shared buffers that a SIMT or cp.async producer statement fills.
+static std::vector<Var>
+CollectProducerWriteBuffers(const Stmt &producer_stmt,
+                            const BufferDataToBufferMap &buffer_map) {
+  std::vector<Var> buffers;
+  if (Optional<Var> write_buffer_data =
+          ExtractProducerWriteBufferData(producer_stmt)) {
+    buffers.push_back(write_buffer_data.value());
+  }
+  PostOrderVisit(producer_stmt, [&](const ObjectRef &obj) {
+    if (const auto *store = obj.as<BufferStoreNode>()) {
+      if (IsSharedBuffer(store->buffer)) {
+        buffers.push_back(store->buffer->data);
+      }
+      return;
+    }
+    const auto *call = obj.as<CallNode>();
+    if (!call || !(call->op.same_as(builtin::ptx_cp_async()) ||
+                   call->op.same_as(tl::ptx_cp_async()))) {
+      return;
+    }
+    PostOrderVisit(call->args[0], [&](const ObjectRef &ptr_obj) {
+      if (const auto *load = ptr_obj.as<BufferLoadNode>()) {
+        if (IsSharedBuffer(load->buffer)) {
+          buffers.push_back(load->buffer->data);
+        }
+        return;
+      }
+      const auto *ptr_call = ptr_obj.as<CallNode>();
+      if (!ptr_call || !ptr_call->op.same_as(builtin::tvm_access_ptr())) {
+        return;
+      }
+      const auto *var = ptr_call->args[1].as<VarNode>();
+      if (!var) {
+        return;
+      }
+      auto it = buffer_map.find(ffi::GetRef<Var>(var));
+      if (it != buffer_map.end() && IsSharedBuffer(it->second)) {
+        buffers.push_back(it->second->data);
+      }
+    });
+  });
+  return buffers;
+}
+
 static int
 FindFirstAsyncProducerConsumerRead(const Stmt &producer_stmt,
                                    const Array<Stmt> &consumer_compute_stmts,
@@ -888,49 +933,10 @@ FindFirstAsyncProducerConsumerRead(const Stmt &producer_stmt,
       }
     }
   };
-  if (Optional<Var> write_buffer_data =
-          ExtractProducerWriteBufferData(producer_stmt)) {
-    update_earliest_read(write_buffer_data.value());
+  for (const Var &buffer_data :
+       CollectProducerWriteBuffers(producer_stmt, buffer_map)) {
+    update_earliest_read(buffer_data);
   }
-  PostOrderVisit(producer_stmt, [&](const ObjectRef &obj) {
-    if (earliest_read == 0) {
-      return;
-    }
-    if (const auto *store = obj.as<BufferStoreNode>()) {
-      if (IsSharedBuffer(store->buffer)) {
-        update_earliest_read(store->buffer->data);
-      }
-      return;
-    }
-    const auto *call = obj.as<CallNode>();
-    if (!call || !(call->op.same_as(builtin::ptx_cp_async()) ||
-                   call->op.same_as(tl::ptx_cp_async()))) {
-      return;
-    }
-    PostOrderVisit(call->args[0], [&](const ObjectRef &ptr_obj) {
-      if (earliest_read == 0) {
-        return;
-      }
-      if (const auto *load = ptr_obj.as<BufferLoadNode>()) {
-        if (IsSharedBuffer(load->buffer)) {
-          update_earliest_read(load->buffer->data);
-        }
-        return;
-      }
-      const auto *ptr_call = ptr_obj.as<CallNode>();
-      if (!ptr_call || !ptr_call->op.same_as(builtin::tvm_access_ptr())) {
-        return;
-      }
-      const auto *var = ptr_call->args[1].as<VarNode>();
-      if (!var) {
-        return;
-      }
-      auto it = buffer_map.find(ffi::GetRef<Var>(var));
-      if (it != buffer_map.end() && IsSharedBuffer(it->second)) {
-        update_earliest_read(it->second->data);
-      }
-    });
-  });
   return earliest_read;
 }
 
@@ -1419,6 +1425,38 @@ private:
         }
       }
       compute_cursor = wait_pos;
+    }
+
+    // --- Adjust the release position for SIMT/cp.async/prefix producers ---
+    // Every producer-side write of a stage follows the back-pressure wait of
+    // group 0, so group 0 can only release the stage after the consumer's last
+    // access to any of those buffers. Otherwise the producer overwrites data
+    // that the consumer still uses, e.g. a tile it stores after the last use of
+    // the TMA-loaded tiles.
+    Array<Stmt> non_tma_producer_stmts;
+    for (size_t i = 0; i < flat_stmts.size(); ++i) {
+      if (IsProducer(kinds[i]) && kinds[i] != TileStmtKind::kTmaProducer) {
+        non_tma_producer_stmts.push_back(flat_stmts[i]);
+      }
+    }
+    for (const auto &prefix_stmts : producer_loop_prefix_stmts) {
+      for (const auto &stmt : prefix_stmts) {
+        non_tma_producer_stmts.push_back(stmt);
+      }
+    }
+    for (const auto &stmt : non_tma_producer_stmts) {
+      for (const Var &buffer_data :
+           CollectProducerWriteBuffers(stmt, buffer_data_to_buffer_)) {
+        for (int ci = arrive_insert_pos[0];
+             ci < static_cast<int>(consumer_compute_stmts.size()); ++ci) {
+          if (!moved_compute_stmts[ci] &&
+              AnalyzeBufferDataAccess(consumer_compute_stmts[ci], buffer_data,
+                                      buffer_data_to_buffer_)
+                  .HasAnyAccess()) {
+            arrive_insert_pos[0] = ci + 1;
+          }
+        }
+      }
     }
 
     bool producer_needs_full_thread_extent = false;

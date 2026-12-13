@@ -2,6 +2,8 @@
 
 import re
 
+import pytest
+
 import tilelang
 import tilelang.language as T
 import tilelang.testing
@@ -930,3 +932,63 @@ if __name__ == "__main__":
     test_tiled_ws_multi_versioned_wide_linear_smem_keeps_tma()
     test_tiled_ws_wide_linear_smem_multi_way_box_split()
     test_tiled_ws_wide_linear_smem_three_stages()
+
+
+def consumer_store_after_gemm(dtype, prefer_instruction, N=32, block_M=128, block_K=256):
+    """A SIMT-loaded tile that the consumer stores after its last use of the TMA-loaded tile."""
+
+    @T.prim_func
+    def main(
+        A: T.Tensor((block_M * N, block_K), "int8"),
+        C: T.Tensor((64 * N, 32), dtype),
+        D: T.Tensor((64 * N, 32), dtype),
+        E: T.Tensor((block_M, block_M), "int32"),
+    ):
+        with T.Kernel(1, threads=128):
+            S = T.alloc_shared((block_M, block_K), "int8")
+            U = T.alloc_shared((64, 32), dtype)
+            acc = T.alloc_fragment((block_M, block_M), "int32")
+            T.clear(acc)
+            for i in T.Pipelined(N, num_stages=2):
+                T.copy(A[i * block_M, 0], S)
+                T.copy(C[i * 64, 0], U, prefer_instruction=prefer_instruction)
+                T.gemm(S, S, acc, transpose_B=True)
+                T.copy(U, D[i * 64, 0])
+            T.copy(acc, E)
+
+    return main
+
+
+@tilelang.testing.requires_cuda
+@tilelang.testing.requires_cuda_compute_version(9, 0)
+@pytest.mark.parametrize("dtype, prefer_instruction", [("int4", None), ("int32", "sync")])
+def test_tiled_ws_releases_stage_after_last_use_of_simt_tile(dtype, prefer_instruction):
+    import torch
+
+    N, block_M, block_K = 32, 128, 256
+    kernel = tilelang.compile(consumer_store_after_gemm(dtype, prefer_instruction, N, block_M, block_K))
+    cols = {"int4": 16, "int32": 32}[dtype]  # int4 elements are packed two per byte
+    torch_dtype = {"int4": torch.int8, "int32": torch.int32}[dtype]
+    a = torch.randint(-128, 127, (block_M * N, block_K), dtype=torch.int8, device="cuda")
+    e = torch.zeros((block_M, block_M), dtype=torch.int32, device="cuda")
+    for _ in range(10):
+        c = torch.randint(0, 127, (64 * N, cols), dtype=torch_dtype, device="cuda")
+        d = torch.zeros_like(c)
+        kernel(a, c, d, e)
+        torch.testing.assert_close(d, c, rtol=0, atol=0)
+
+
+@tilelang.testing.requires_cuda
+def test_tiled_ws_consumer_release_follows_store_of_simt_tile():
+    func = consumer_store_after_gemm("int32", "sync").with_attr("global_symbol", "main")
+    mod = tvm.IRModule.from_expr(func)
+    target = determine_target({"kind": "cuda", "arch": "sm_90"}, return_object=True)
+    mod = tvm.tirx.transform.BindTarget(target)(mod)
+    mod = tilelang.transform.MaterializeKernelLaunch()(mod)
+    mod = tilelang.cuda.transform.ProducerConsumerWarpSpecialized()(mod)
+    script = mod["main"].script()
+
+    assert "tl_tiled_ws_applied" in script
+    consumer_branch = _find_after(script, "else:")
+    store = _find_after(script, "T.copy(T.region(U", consumer_branch)
+    _find_after(script, "T.ptx_arrive_barrier", store)
