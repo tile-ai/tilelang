@@ -192,12 +192,8 @@ bool CheckGlobalStrides(const Buffer &buffer, arith::Analyzer *analyzer,
   return true;
 }
 
-// `requires_tensor_map` is true for the descriptor-based TMA copies and false
-// for the 1D bulk copies, which pass raw addresses and byte counts and never
-// build a tensor-map descriptor.
 bool CheckBulkLoad(const CopyNode &op, Target target, arith::Analyzer *analyzer,
-                   bool check_last_dim, bool emit_diagnostics,
-                   bool requires_tensor_map = true) {
+                   bool check_last_dim, bool emit_diagnostics) {
   if (!TargetHasBulkCopy(target)) {
     return false;
   }
@@ -231,21 +227,12 @@ bool CheckBulkLoad(const CopyNode &op, Target target, arith::Analyzer *analyzer,
     }
     return false;
   }
-  if (requires_tensor_map && !TryGetCUtensorMapDataType(op.src->dtype)) {
-    if (emit_diagnostics) {
-      DLOG(WARNING) << "tma load of " << op.src->name
-                    << " needs a tensor map, but dtype " << op.src->dtype
-                    << " has no CUtensorMap data type; will fall back to "
-                       "normal copy";
-    }
-    return false;
-  }
   return CheckGlobalStrides(op.src, analyzer, emit_diagnostics);
 }
 
 bool CheckBulkStore(const CopyNode &op, Target target,
                     arith::Analyzer *analyzer, bool check_last_dim,
-                    bool emit_diagnostics, bool requires_tensor_map = true) {
+                    bool emit_diagnostics) {
   if (!TargetHasBulkCopy(target)) {
     return false;
   }
@@ -275,15 +262,6 @@ bool CheckBulkStore(const CopyNode &op, Target target,
                     << op.src->name << " vs. " << op.dst->name << " dtype "
                     << op.src->dtype << " vs. " << op.dst->dtype
                     << " will be fallback to normal copy";
-    }
-    return false;
-  }
-  if (requires_tensor_map && !TryGetCUtensorMapDataType(op.dst->dtype)) {
-    if (emit_diagnostics) {
-      DLOG(WARNING) << "tma store to " << op.dst->name
-                    << " needs a tensor map, but dtype " << op.dst->dtype
-                    << " has no CUtensorMap data type; will fall back to "
-                       "normal copy";
     }
     return false;
   }
@@ -414,8 +392,7 @@ bool CanProveCopyInBounds(const CopyNode &op, arith::Analyzer *analyzer) {
 bool CheckBulkLoad1D(const CopyNode &op, Target target,
                      const LayoutMap &layout_map, arith::Analyzer *analyzer,
                      bool emit_diagnostics) {
-  if (!CheckBulkLoad(op, target, analyzer, /*check_last_dim=*/false,
-                     emit_diagnostics, /*requires_tensor_map=*/false)) {
+  if (!CheckBulkLoad(op, target, analyzer, false, emit_diagnostics)) {
     return false;
   }
   return CheckBulkCopy1D(op.src, op.dst, op.src_range, op.dst_range, layout_map,
@@ -425,8 +402,7 @@ bool CheckBulkLoad1D(const CopyNode &op, Target target,
 bool CheckBulkStore1D(const CopyNode &op, Target target,
                       const LayoutMap &layout_map, arith::Analyzer *analyzer,
                       bool emit_diagnostics) {
-  if (!CheckBulkStore(op, target, analyzer, /*check_last_dim=*/false,
-                      emit_diagnostics, /*requires_tensor_map=*/false)) {
+  if (!CheckBulkStore(op, target, analyzer, false, emit_diagnostics)) {
     return false;
   }
   return CheckBulkCopy1D(op.dst, op.src, op.dst_range, op.src_range, layout_map,
@@ -582,6 +558,11 @@ std::string MakeTmaUnavailableReason(const CopyNode &op) {
   oss << "T.tma_copy() requires TMA-capable target and global<->shared copy "
          "pattern, but TMA is not available for src="
       << op.src->name << ", dst=" << op.dst->name;
+  if (!TryGetCUtensorMapDataType(op.src->dtype)) {
+    oss << ". Dtype " << op.src->dtype
+        << " has no CUtensorMap data type, so it needs a contiguous global "
+           "region and a linear shared layout";
+  }
   return oss.str();
 }
 
@@ -729,6 +710,30 @@ CopyFacts AnalyzeCopyFacts(const CopyNode &op, const CopyAnalysisContext &ctx) {
   facts.can_stsm = CheckSTSMCopy(op, ctx.target);
   facts.can_tmem_load = CheckTMemLoad(op, ctx.target);
   facts.can_tmem_store = CheckTMemStore(op, ctx.target);
+  // A descriptor-based copy cannot encode an element type that has no
+  // CUtensorMap data type (e.g. int4/uint4), but the 1D copies need no
+  // descriptor. Layout inference and warp-specialization classification run
+  // before the loop ranges needed to prove a 1D copy in bounds are known, so
+  // only reject the descriptor path when the region or the shared layout rules
+  // out a 1D copy.
+  bool global_to_shared = IsGlobalBuffer(op.src) && IsSharedBuffer(op.dst);
+  bool shared_to_global = IsSharedBuffer(op.src) && IsGlobalBuffer(op.dst);
+  bool may_use_1d =
+      !is_cutedsl && ((global_to_shared &&
+                       CheckBulkCopy1D(op.src, op.dst, op.src_range,
+                                       op.dst_range, layout_map, analyzer)) ||
+                      (shared_to_global &&
+                       CheckBulkCopy1D(op.dst, op.src, op.dst_range,
+                                       op.src_range, layout_map, analyzer)));
+  bool lacks_tensor_map =
+      (global_to_shared && !TryGetCUtensorMapDataType(op.src->dtype)) ||
+      (shared_to_global && !TryGetCUtensorMapDataType(op.dst->dtype));
+  if (lacks_tensor_map && !may_use_1d) {
+    facts.can_bulk_load = false;
+    facts.can_bulk_store = false;
+    facts.can_bulk_load_ignore_last_dim = false;
+    facts.can_bulk_store_ignore_last_dim = false;
+  }
   if (facts.tma_descriptor_base_is_device_bound) {
     // BulkLoad1D/BulkStore1D pass the device-computed address directly and do
     // not create a host-side TensorMap descriptor, so keep those facts intact.

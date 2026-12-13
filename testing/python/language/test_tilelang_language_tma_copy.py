@@ -815,6 +815,33 @@ def test_int4_gemm_lowers_on_tma_capable_target():
     assert "CUtensorMap" not in str(artifact.kernel_source)
 
 
+@tilelang.testing.requires_cuda
+@pytest.mark.parametrize("dtype", ["int4", "uint4"])
+def test_tma_copy_keeps_1d_tma_for_contiguous_tile_in_serial_loop(dtype):
+    # A contiguous tile needs no tensor map. Its offset comes from a serial
+    # loop, whose range layout inference does not bind, and it must still be
+    # accepted as a 1D TMA copy rather than rejected for its dtype.
+    @T.prim_func
+    def main(A: T.Tensor((256, 32), dtype), B: T.Tensor((256, 32), dtype)):
+        with T.Kernel(1, threads=128):
+            A_shared = T.alloc_shared((64, 32), dtype)
+            mbar = T.alloc_barrier(128)
+            for k in T.serial(4):
+                T.tma_copy(A[k * 64, 0], A_shared, barrier=mbar)
+                T.barrier_arrive(mbar)
+                T.barrier_wait(mbar, k % 2)
+                T.tma_copy(A_shared, B[k * 64, 0])
+                T.tma_store_wait(0)
+
+    target = tvm.target.Target({"kind": "cuda", "arch": "sm_90"})
+    with target:
+        artifact = tilelang.lower(main, target=target, enable_device_compile=False)
+    device_source = str(artifact.kernel_source)
+    assert "tl::tma_load" in device_source
+    assert "tl::tma_store" in device_source
+    assert "CUtensorMap" not in device_source
+
+
 def run_fp4_tma_copy_unpacked_smem_load():
     program = fp4_tma_copy_unpacked_smem_load()
     kernel = tilelang.compile(
