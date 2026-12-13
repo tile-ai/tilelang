@@ -460,7 +460,8 @@ private:
 
   static CopyInst SelectInst(const CopyNode &op, Target target,
                              const LayoutMap &layout_map,
-                             arith::Analyzer *analyzer);
+                             arith::Analyzer *analyzer,
+                             bool is_lowering = false);
 
   static void CheckParallelLoopLayout(const CopyNode &op, CopyInst copy_inst);
 
@@ -777,12 +778,13 @@ LayoutMap Copy::InferBulkLayout(const CopyNode &op,
 
 CopyInst Copy::SelectInst(const CopyNode &op, Target target,
                           const LayoutMap &layout_map,
-                          arith::Analyzer *analyzer) {
+                          arith::Analyzer *analyzer, bool is_lowering) {
   CopyAnalysisContext ctx;
   ctx.target = target;
   ctx.layout_map = &layout_map;
   ctx.analyzer = analyzer;
   ctx.emit_diagnostics = true;
+  ctx.is_lowering = is_lowering;
   auto result = SelectCopyInstForLowering(op, ctx);
   ICHECK(result.supported) << result.reason
                            << SpanHintSuffix({op.dst->span, op.src->span});
@@ -791,8 +793,8 @@ CopyInst Copy::SelectInst(const CopyNode &op, Target target,
 
 Stmt Copy::Lower(const CopyNode &op, const LowerArgs &lower_args,
                  arith::Analyzer *analyzer) {
-  auto copy_inst =
-      SelectInst(op, lower_args.target, lower_args.layout_map, analyzer);
+  auto copy_inst = SelectInst(op, lower_args.target, lower_args.layout_map,
+                              analyzer, /*is_lowering=*/true);
   if (op.dst_block.defined()) {
     ICHECK(TargetHasBulkCopy(lower_args.target))
         << "T.copy with dst_block requires cluster-copy support (CUDA SM90+). "

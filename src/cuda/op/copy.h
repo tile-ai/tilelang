@@ -129,6 +129,8 @@ struct CopyAnalysisContext {
   const LayoutMap *layout_map = nullptr;
   arith::Analyzer *analyzer = nullptr;
   bool emit_diagnostics = false;
+  // Set only when the copy is being lowered, i.e. with all loop ranges bound.
+  bool is_lowering = false;
 };
 
 struct CopyInstSelection {

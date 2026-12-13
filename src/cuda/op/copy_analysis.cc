@@ -559,9 +559,9 @@ std::string MakeTmaUnavailableReason(const CopyNode &op) {
          "pattern, but TMA is not available for src="
       << op.src->name << ", dst=" << op.dst->name;
   if (!TryGetCUtensorMapDataType(op.src->dtype)) {
-    oss << ". Dtype " << op.src->dtype
-        << " has no CUtensorMap data type, so it needs a contiguous global "
-           "region and a linear shared layout";
+    oss << ". Note: dtype " << op.src->dtype
+        << " has no CUtensorMap data type, so TMA can only copy it in 1D "
+           "(contiguous in-bounds global region, linear shared layout)";
   }
   return oss.str();
 }
@@ -712,10 +712,10 @@ CopyFacts AnalyzeCopyFacts(const CopyNode &op, const CopyAnalysisContext &ctx) {
   facts.can_tmem_store = CheckTMemStore(op, ctx.target);
   // A descriptor-based copy cannot encode an element type that has no
   // CUtensorMap data type (e.g. int4/uint4), but the 1D copies need no
-  // descriptor. Layout inference and warp-specialization classification run
-  // before the loop ranges needed to prove a 1D copy in bounds are known, so
-  // only reject the descriptor path when the region or the shared layout rules
-  // out a 1D copy.
+  // descriptor. Lowering therefore never takes the descriptor path for such a
+  // type. Layout inference and warp-specialization classification run before
+  // the loop ranges needed to prove a 1D copy in bounds are known, so there the
+  // path is only rejected when the region or shared layout rules out 1D.
   bool global_to_shared = IsGlobalBuffer(op.src) && IsSharedBuffer(op.dst);
   bool shared_to_global = IsSharedBuffer(op.src) && IsGlobalBuffer(op.dst);
   bool may_use_1d =
@@ -728,7 +728,7 @@ CopyFacts AnalyzeCopyFacts(const CopyNode &op, const CopyAnalysisContext &ctx) {
   bool lacks_tensor_map =
       (global_to_shared && !TryGetCUtensorMapDataType(op.src->dtype)) ||
       (shared_to_global && !TryGetCUtensorMapDataType(op.dst->dtype));
-  if (lacks_tensor_map && !may_use_1d) {
+  if (lacks_tensor_map && (ctx.is_lowering || !may_use_1d)) {
     facts.can_bulk_load = false;
     facts.can_bulk_store = false;
     facts.can_bulk_load_ignore_last_dim = false;
