@@ -90,7 +90,7 @@ public:
   /*!
    * \brief Create iterator variables for multi-dimensional copy loops.
    */
-  virtual Array<IterVar> MakeIterVars() const;
+  Array<IterVar> MakeIterVars() const;
 
   /*!
    * \brief Calculate source or destination indices from iteration vars.

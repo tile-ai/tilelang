@@ -68,8 +68,6 @@ public:
   LayoutMap InferLayout(const LayoutInferArgs &layout_args,
                         InferLevel level) const override;
 
-  Array<IterVar> MakeIterVars() const override;
-
 protected:
   TileOperator Clone() const override;
 };
