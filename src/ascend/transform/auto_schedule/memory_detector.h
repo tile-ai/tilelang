@@ -816,6 +816,31 @@ private:
           // source itself as an opaque access when it is a structured view.
           Visit(call->args[0]);
         }
+        if (auto tv = op->var.as<tirx::TensorVar>()) {
+          bool saved_context = opaque_pointer_context_;
+          opaque_pointer_context_ = previous_context;
+          for (const PrimExpr &extent : tv.value().shape()) {
+            Visit(extent);
+          }
+          if (tv.value().ty()->layout.has_value()) {
+            if (const auto *tile =
+                    tv.value().ty()->layout.as<TileLayoutObj>()) {
+              for (const Iter &it : tile->shard) {
+                Visit(it->extent);
+                Visit(it->stride);
+              }
+              for (const Iter &it : tile->replica) {
+                Visit(it->extent);
+                Visit(it->stride);
+              }
+              for (const auto &[_, off] : tile->offset) {
+                (void)_;
+                Visit(off);
+              }
+            }
+          }
+          opaque_pointer_context_ = saved_context;
+        }
       } else {
         Visit(op->value);
       }

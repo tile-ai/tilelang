@@ -929,6 +929,10 @@ bool HasUnitFlagCtrl(const Stmt &stmt) {
       if (auto ann = annotations.Get("unit_flag_ctrl")) {
         if (const auto *imm = ann->as<IntImmObj>()) {
           found = tl::IntImmVal(imm) != 0;
+        } else if (auto raw = ann->try_cast<int64_t>()) {
+          found = *raw != 0;
+        } else if (auto flag = ann->try_cast<bool>()) {
+          found = *flag;
         } else {
           found = true;
         }

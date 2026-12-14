@@ -207,6 +207,7 @@ from .math_intrinsics import COMMON_MATH_INTRINSICS as _MATH_ALL  # noqa: E402
 
 _LOCAL_EXPORTS = (
     "BaseTileScheduler",
+    "Buffer",
     "Fragment",
     "FragmentBuffer",
     "PartialFragment",

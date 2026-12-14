@@ -114,7 +114,6 @@ class _PTOHostCallCollector:
             self._check_expr_for_nested_kernel_call(stmt.value)
         elif isinstance(stmt, ir.AssertStmt):
             self._check_expr_for_nested_kernel_call(stmt.condition)
-            self.visit_stmt(stmt.body)
         else:
             self._check_expr_for_nested_kernel_call(stmt)
 

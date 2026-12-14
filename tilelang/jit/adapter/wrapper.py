@@ -746,9 +746,8 @@ class TLHIPSourceWrapper(TLCUDASourceWrapper):
         super().__init__(scheduled_ir_module, source, target, device_mod, host_mod, pass_configs)
 
     def get_declaration(self, declare_kernel_code: str) -> str:
-        # HIP code dont have function declaration, so we use '{\n' to split
-        # __global__ void __launch_bounds__(128) kernel_kernel(float* __restrict__ A) {\n
-        return declare_kernel_code.split("{")[0]
+        # Stop at the first ';' (forward declaration) or '{' (definition).
+        return re.split(r"[;{]", declare_kernel_code, maxsplit=1)[0]
 
     def get_kernel_launch_code(self, function_name, grid_str, block_str, smem_str, call_args, cluster_dims):
         # HIP does not support cudaLaunchKernelEx; use <<<>>> syntax (same as pre-cluster-launch behavior)
@@ -1015,8 +1014,8 @@ class TLAscendSourceWrapper(TLCUDASourceWrapper):
         super().__init__(scheduled_ir_module, source, target, device_mod, host_mod, pass_configs)
 
     def get_declaration(self, declare_kernel_code: str) -> str:
-        # Ascend kernel declarations end with ')' before '{', no forward decl ';'
-        return declare_kernel_code.split("{")[0]
+        # Stop at the first ';' (forward declaration) or '{' (definition).
+        return re.split(r"[;{]", declare_kernel_code, maxsplit=1)[0]
 
     def create_dispatch_func(self, code, function_informations):
         """Generate the host ``call()`` function with Ascend launch semantics.

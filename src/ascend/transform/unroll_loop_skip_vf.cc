@@ -45,6 +45,7 @@
 #include <unordered_map>
 #include <unordered_set>
 #include <utility>
+#include <vector>
 
 #include "ascend/transform/attr.h"
 #include "ascend/transform/vf_regions.h"
@@ -100,11 +101,16 @@ class UnrolledBodyDefFreshener : public StmtExprMutator {
   using StmtExprMutator::Mutate;
   using StmtExprMutator::Mutate_;
 
-  static Stmt Apply(const Stmt &stmt) {
-    auto freshener = ffi::make_object<UnrolledBodyDefFreshener>();
+  static Stmt Apply(const Stmt &stmt,
+                    std::vector<std::pair<Var, Var>> *out_var_remaps = nullptr) {
+    auto freshener = ffi::make_object<UnrolledBodyDefFreshener>(out_var_remaps);
     return freshener->Mutate(stmt, InplaceMode::kDisallow)
         .ValueOrUnchanged(stmt);
   }
+
+  explicit UnrolledBodyDefFreshener(
+      std::vector<std::pair<Var, Var>> *out_var_remaps)
+      : out_var_remaps_(out_var_remaps) {}
 
   UnchangedOr<Expr> Mutate_(const VarObj *op, InplaceMode inplace_mode) final {
     (void)inplace_mode;
@@ -115,6 +121,9 @@ class UnrolledBodyDefFreshener : public StmtExprMutator {
               .ValueOrUnchanged(op->ty);
       Var fresh(op->name, std::move(new_ty), op->loc);
       scope_.Current().insert_or_assign(op, fresh);
+      if (out_var_remaps_ != nullptr) {
+        out_var_remaps_->emplace_back(ffi::GetRef<Var>(op), fresh);
+      }
       return fresh;
     }
     if (auto repl = Lookup(op)) {
@@ -265,12 +274,17 @@ class UnrolledBodyDefFreshener : public StmtExprMutator {
   }
 
   ScopeStack<std::unordered_map<const VarObj *, Var>> scope_;
+  std::vector<std::pair<Var, Var>> *out_var_remaps_{nullptr};
 };
 
 class ExplicitLoopUnroller : public StmtExprMutator {
  public:
   using StmtExprMutator::Mutate;
   using StmtExprMutator::Mutate_;
+
+  explicit ExplicitLoopUnroller(
+      std::vector<std::pair<Var, Var>> *out_var_remaps = nullptr)
+      : out_var_remaps_(out_var_remaps) {}
 
   UnchangedOr<Stmt> Mutate_(const RegionStmtObj *op,
                             InplaceMode inplace_mode) final {
@@ -279,7 +293,28 @@ class ExplicitLoopUnroller : public StmtExprMutator {
     if (ascend::IsVFRegion(op) || ascend::IsVFScopeMarker(op)) {
       return ffi::Unchanged();
     }
-    return StmtExprMutator::Mutate_(op, inplace_mode);
+    size_t remap_mark = var_remaps_.size();
+    auto base = StmtExprMutator::Mutate_(op, inplace_mode);
+    if (var_remaps_.size() > remap_mark) {
+      RegionStmt reg = std::move(base)
+                           .ValueOrUnchanged(ffi::GetRef<Stmt>(op))
+                           .as_or_throw<RegionStmt>();
+      if (reg->attrs.defined() && !reg->attrs->dict.empty()) {
+        std::vector<std::pair<Var, Var>> scope_remaps(
+            var_remaps_.begin() + static_cast<ptrdiff_t>(remap_mark),
+            var_remaps_.end());
+        Map<String, Any> updated_attrs = reg->attrs->dict;
+        if (PropagateRenewedVarAnnotations(scope_remaps, &updated_attrs)) {
+          return RegionStmt(reg->op, reg->args, reg->body_params,
+                            DictAttrs(std::move(updated_attrs)), reg->body,
+                            reg->result_vars, reg->loc);
+        }
+      }
+      return reg.same_as(ffi::GetRef<Stmt>(op))
+                 ? UnchangedOr<Stmt>(ffi::Unchanged())
+                 : UnchangedOr<Stmt>(std::move(reg));
+    }
+    return base;
   }
 
   UnchangedOr<Stmt> Mutate_(const SeqStmtObj *op,
@@ -388,17 +423,27 @@ class ExplicitLoopUnroller : public StmtExprMutator {
           op->begin + MakeConst(op->var.ty(), i * step, op->loc);
       substitutions.Set(op->var, std::move(iteration));
       Stmt body = SubstituteStmtWithCallAttrs(op->body, substitutions);
-      body = UnrolledBodyDefFreshener::Apply(body);
+      size_t mark = var_remaps_.size();
+      body = UnrolledBodyDefFreshener::Apply(body, &var_remaps_);
+      if (out_var_remaps_ != nullptr && var_remaps_.size() > mark) {
+        out_var_remaps_->insert(out_var_remaps_->end(),
+                                var_remaps_.begin() +
+                                    static_cast<ptrdiff_t>(mark),
+                                var_remaps_.end());
+      }
       FlattenSeqAppend(body, &unrolled);
     }
     return SeqStmt(std::move(unrolled), op->loc);
   }
 
   sym::Analyzer analyzer_;
+  std::vector<std::pair<Var, Var>> var_remaps_;
+  std::vector<std::pair<Var, Var>> *out_var_remaps_{nullptr};
 };
 
-Stmt UnrollLoopSkipVF(Stmt stmt) {
-  auto unroller = ffi::make_object<ExplicitLoopUnroller>();
+Stmt UnrollLoopSkipVF(
+    Stmt stmt, std::vector<std::pair<Var, Var>> *out_var_remaps = nullptr) {
+  auto unroller = ffi::make_object<ExplicitLoopUnroller>(out_var_remaps);
   auto result = unroller->Mutate(stmt, InplaceMode::kDisallow);
   if (!result.UnchangedOrSameAs(stmt)) {
     return MakeStmtUniqueLocal(std::move(result).ValueUnchecked());
@@ -417,9 +462,16 @@ Pass UnrollLoopSkipVF() {
     if (f->GetAttr(tvm::attr::kDeclaration).value_or(false)) {
       return f;
     }
-    Stmt new_body = tl::UnrollLoopSkipVF(f->body);
+    std::vector<std::pair<Var, Var>> var_remaps;
+    Stmt new_body = tl::UnrollLoopSkipVF(f->body, &var_remaps);
     if (!new_body.same_as(f->body)) {
       f.CopyOnWrite()->body = SeqStmt(std::move(new_body));
+    }
+    if (!var_remaps.empty() && f->attrs.defined() && !f->attrs->dict.empty()) {
+      Map<String, Any> func_attrs = f->attrs->dict;
+      if (PropagateRenewedVarAnnotations(var_remaps, &func_attrs)) {
+        f.CopyOnWrite()->attrs = DictAttrs(std::move(func_attrs));
+      }
     }
     return f;
   };

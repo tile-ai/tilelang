@@ -7674,7 +7674,8 @@ void CodeGenTileLangPTO::EmitCast_(const PrimExpr &cast_value,
     ICHECK(inside_simtvf_body_)
         << "PTO FP8 cast is currently supported only inside SIMT, got " << from
         << " -> " << to;
-    if (IsFloat32(from) && from.lanes() == 2 && to_fp8) {
+    if (tl::IsFloatType(from) && from.bits() == 32 && from.lanes() == 2 &&
+        to_fp8) {
       os << "pto.cast(";
       PrintExpr_(cast_value, os);
       os << ", " << FP8TypeName(to) << ", rounding=\"r\", saturation=\"sat\")";
@@ -8992,6 +8993,9 @@ void CodeGenTileLangPTO::Dispatch_(const WhileObj *op) {
   std::vector<Var> initialized_conditions;
   ffi::StructuralWalk<ffi::WalkOrder::kPostOrder>(
       op->body, [&](const BindObj *bind) -> ffi::Expected<ffi::WalkResult> {
+        if (bind->var->ty.as<PrimTypeObj>() == nullptr) {
+          return ffi::WalkResult::Advance();
+        }
         std::string name_hint = std::string(bind->var->name);
         if (name_hint.rfind("__cond_", 0) != 0 ||
             SideEffect(bind->value) == CallEffectKind::kPure ||

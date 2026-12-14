@@ -678,7 +678,10 @@ def test_plan_value_cast_context_matrix_directly(tmp_path):
     ]
     build = subprocess.run(command, cwd=REPO_ROOT, capture_output=True, text=True, timeout=600)
     assert build.returncode == 0, build.stdout + build.stderr
-    env = dict(os.environ, LD_LIBRARY_PATH=os.pathsep.join([tl_lib_dir, tvm_lib_dir, ffi_lib_dir]))
+    ld_paths = [tl_lib_dir, tvm_lib_dir, ffi_lib_dir]
+    if existing_ld := os.environ.get("LD_LIBRARY_PATH"):
+        ld_paths.append(existing_ld)
+    env = dict(os.environ, LD_LIBRARY_PATH=os.pathsep.join(ld_paths))
     run = subprocess.run([str(binary)], env=env, capture_output=True, text=True, timeout=120)
     assert run.returncode == 0, run.stdout + run.stderr
     assert "FAIL" not in run.stdout, run.stdout

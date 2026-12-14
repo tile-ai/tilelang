@@ -42,6 +42,7 @@
 #include "../op/reducer.h"
 #include "../op/utils.h"
 #include "../span_utils.h"
+#include "common/assume.h"
 #include "common/attr.h"
 #include "common/mbarrier.h"
 #include "common/pipeline_utils.h"
@@ -1317,8 +1318,37 @@ private:
     return StmtExprMutator::Mutate_(op, inplace_mode);
   }
 
+  UnchangedOr<Stmt> Mutate_(const AssertStmtObj *op,
+                            InplaceMode inplace_mode) final {
+    PrimExpr cond = this->Mutate(op->condition, inplace_mode)
+                        .ValueOrUnchanged(op->condition);
+    if (cond.ty().IsScalar() && IsBoolType(cond.ty()) &&
+        SideEffect(cond) <= CallEffectKind::kPure && !prim::IsOne(cond)) {
+      analyzer_->EnterConstraint(cond, /*assume_always=*/false);
+    }
+    return StmtExprMutator::Mutate_(op, inplace_mode);
+  }
+
   UnchangedOr<Stmt> Mutate_(const EvaluateObj *op,
                             InplaceMode inplace_mode) final {
+    Stmt stmt = GetRef<Stmt>(op);
+    if (auto assume = GetAssumeAlwaysExpr(stmt)) {
+      PrimExpr cond = this->Mutate(assume.value(), inplace_mode)
+                          .ValueOrUnchanged(assume.value());
+      if (cond.ty().IsScalar() && IsBoolType(cond.ty()) && !prim::IsOne(cond)) {
+        analyzer_->EnterConstraint(cond, /*assume_always=*/true);
+      }
+      return StmtExprMutator::Mutate_(op, inplace_mode);
+    }
+    if (auto assume = GetAssumeExprInEvaluateForm(stmt)) {
+      PrimExpr cond = this->Mutate(assume.value(), inplace_mode)
+                          .ValueOrUnchanged(assume.value());
+      if (cond.ty().IsScalar() && IsBoolType(cond.ty()) && !prim::IsOne(cond)) {
+        analyzer_->EnterConstraint(cond, /*assume_always=*/true);
+      }
+      return StmtExprMutator::Mutate_(op, inplace_mode);
+    }
+
     const CallObj *call = op->value.as<CallObj>();
     // Do not analyze call nodes to a global function.
     if (call != nullptr && call->op.as<GlobalVarObj>() != nullptr) {

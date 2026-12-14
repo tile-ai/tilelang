@@ -25,6 +25,7 @@
 #include <tvm/tirx/stmt.h>
 
 #include <utility>
+#include <vector>
 
 #include "layout/layout.h"
 #include "support/tl_export.h"
@@ -358,10 +359,30 @@ inline ffi::UnchangedOr<Stmt> MutateForWithAnnotations(
 /*!
  * \brief Clone every locally-defined Var (Bind, For, RegionStmt::body_params,
  *        RegionStmt::result_vars, prim::Let, LambdaExpr) inside \p stmt and
- *        remap all uses (including CallObj::attrs, ForObj::annotations, and
- *        RegionStmtObj::attrs) while keeping free variables untouched.
+ *        remap all uses (including CallObj::attrs, ForObj::annotations,
+ *        RegionStmtObj::attrs, and TensorType shapes/layouts) while keeping
+ *        free variables untouched.
+ *
+ * When \p out_var_remaps is non-null, every (old_var, new_var) renewal pair is
+ * appended in traversal order so enclosing scopes can propagate Var-keyed
+ * annotations (such as tl.dtype_tags, tl.local_var_init, safe_value_map).
  */
-TL_DLL Stmt RenewStmtDefs(const Stmt &stmt);
+TL_DLL Stmt RenewStmtDefs(
+    const Stmt &stmt,
+    std::vector<std::pair<Var, Var>> *out_var_remaps = nullptr);
+
+/*!
+ * \brief Propagate entries in Var-keyed annotation maps (e.g., tl.dtype_tags,
+ *        tl.local_var_init, safe_value_map, layout_map, barrier_init) across
+ *        one-to-one or one-to-many Var renewals recorded in \p remaps.
+ *
+ * Existing keys are preserved so fan-out renewals (where one original Var is
+ * cloned into multiple branches or streams) each inherit the original entry.
+ * Returns true if \p annos was modified.
+ */
+TL_DLL bool PropagateRenewedVarAnnotations(
+    const std::vector<std::pair<Var, Var>> &remaps,
+    ffi::Map<ffi::String, ffi::Any> *annos);
 
 /*!
  * \brief Substitute variables across \p stmt AND any expressions/maps inside

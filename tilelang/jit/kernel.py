@@ -825,7 +825,14 @@ class JITKernel(Generic[_P, _T]):
             os.makedirs(dir_path, exist_ok=True)
 
         if runtime_module is not None:
-            runtime_module.export_library(kernel_file)
+            executable = (
+                self.adapter.get_exportable_executable()
+                if hasattr(self.adapter, "get_exportable_executable")
+                else tvm.codegen.Executable(runtime_module)
+            )
+            if not hasattr(executable, "export_library"):
+                executable = tvm.codegen.Executable(runtime_module)
+            executable.export_library(kernel_file)
         elif not (os.path.exists(kernel_file) and os.path.samefile(cached_library, kernel_file)):
             shutil.copyfile(cached_library, kernel_file)
         logger.info(f"Kernel library exported to {os.path.abspath(kernel_file)}")

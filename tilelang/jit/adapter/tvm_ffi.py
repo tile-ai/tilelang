@@ -372,7 +372,7 @@ class TVMFFIKernelAdapter(BaseKernelAdapter):
                     device = current_device_functor()
                     self._prepare_torch_device(device)
                     stream = self.get_current_stream_functor(device)()
-                    stream_context = use_raw_stream(runtime.device(self.target.get_target_device_type(), device.index), stream)
+                    stream_context = use_raw_stream(tvm_ffi.device(self.target.get_target_device_type(), device.index), stream)
                 elif self.target.kind.name == "cuda":
                     stream_context = use_torch_stream()
                 else:

@@ -833,8 +833,15 @@ void TVMFFIABIBuilder::BindDLTensors(
         const char* host_mapped_pointer_func =
             (*dev_type_opt == kDLCUDA) ? "tl.cuda.get_host_mapped_pointer"
                                        : "tl.ascend.get_host_mapped_pointer";
-        raw_data = Call(PtrType::VoidPtrType(), tirx::call_packed_op(),
-                        {StringImm(host_mapped_pointer_func), raw_data});
+        Var raw_data_var(std::string(tensor->name) + ".raw_data", PtrType::VoidPtrType());
+        init_nest_.emplace_back(tvm::Bind(raw_data_var, raw_data));
+        Var mapped_data_var(std::string(tensor->name) + ".host_mapped_data",
+                            PtrType::VoidPtrType());
+        init_nest_.emplace_back(
+            tvm::Bind(mapped_data_var,
+                      Call(PtrType::VoidPtrType(), tirx::call_packed_op(),
+                           {StringImm(host_mapped_pointer_func), raw_data_var})));
+        raw_data = mapped_data_var;
       }
 
       PtrType data_ptr_ty = tensor_ty->DataPtrType();

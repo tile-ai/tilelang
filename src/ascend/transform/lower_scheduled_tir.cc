@@ -309,10 +309,21 @@ Stmt StripTaskMarker(const Stmt &stmt) {
 Optional<Bind> FindTaskBind(const Stmt &task_body) {
   Stmt current = task_body;
   while (true) {
-    if (const auto *seq = current.as<SeqStmtObj>();
-        seq != nullptr && seq->size() == 1U) {
-      current = seq->seq[0];
-      continue;
+    if (const auto *seq = current.as<SeqStmtObj>()) {
+      if (seq->size() == 1U) {
+        current = seq->seq[0];
+        continue;
+      }
+      if (seq->size() >= 2U &&
+          (tl::IsAssumeAlwaysStmt(seq->seq[0]) ||
+           tl::IsAssumeInEvaluateForm(seq->seq[0]))) {
+        Array<Stmt> rest;
+        rest.reserve(seq->size() - 1);
+        for (size_t i = 1; i < seq->size(); ++i)
+          rest.push_back(seq->seq[i]);
+        current = rest.size() == 1U ? rest[0] : SeqStmt(std::move(rest), seq->loc);
+        continue;
+      }
     }
     if (const auto *bind = current.as<BindObj>())
       return GetRef<Bind>(bind);
@@ -336,9 +347,21 @@ Optional<Bind> FindTaskBind(const Stmt &task_body) {
 }
 
 Stmt ReplaceTaskBind(const Stmt &task_body, const Stmt &replacement) {
-  if (const auto *seq = task_body.as<SeqStmtObj>();
-      seq != nullptr && seq->size() == 1U) {
-    return SeqStmt({ReplaceTaskBind(seq->seq[0], replacement)}, seq->loc);
+  if (const auto *seq = task_body.as<SeqStmtObj>()) {
+    if (seq->size() == 1U) {
+      return SeqStmt({ReplaceTaskBind(seq->seq[0], replacement)}, seq->loc);
+    }
+    if (seq->size() >= 2U &&
+        (tl::IsAssumeAlwaysStmt(seq->seq[0]) ||
+         tl::IsAssumeInEvaluateForm(seq->seq[0]))) {
+      Array<Stmt> rest;
+      rest.reserve(seq->size() - 1);
+      for (size_t i = 1; i < seq->size(); ++i)
+        rest.push_back(seq->seq[i]);
+      Stmt tail = rest.size() == 1U ? rest[0] : SeqStmt(std::move(rest), seq->loc);
+      Stmt replaced_tail = ReplaceTaskBind(tail, replacement);
+      return FlattenSeq({seq->seq[0], std::move(replaced_tail)});
+    }
   }
   if (task_body.as<BindObj>())
     return replacement;
@@ -367,12 +390,15 @@ public:
   using StmtExprMutator::Mutate;
   using StmtExprMutator::Mutate_;
 
-  static Optional<Stmt> Extract(const Stmt &stmt, CoreMask target_core,
-                                bool allow_shared_scalar_stream = false,
-                                Optional<Var> sid = std::nullopt) {
+  static Optional<Stmt>
+  Extract(const Stmt &stmt, CoreMask target_core,
+          bool allow_shared_scalar_stream = false,
+          Optional<Var> sid = std::nullopt,
+          std::vector<std::pair<Var, Var>> *out_var_remaps = nullptr) {
     ICHECK(IsCoreLocalMask(target_core));
     auto extractor = ffi::make_object<CoreExtractor>(
-        target_core, allow_shared_scalar_stream, std::move(sid));
+        target_core, allow_shared_scalar_stream, std::move(sid),
+        out_var_remaps);
     Stmt result = extractor->Mutate(stmt, ffi::InplaceMode::kDisallow)
                       .ValueOrUnchanged(stmt);
     if (!extractor->found_core_ || extractor->IsDropped(result))
@@ -381,10 +407,12 @@ public:
   }
 
   CoreExtractor(CoreMask target_core, bool allow_shared_scalar_stream,
-                Optional<Var> sid)
+                Optional<Var> sid,
+                std::vector<std::pair<Var, Var>> *out_var_remaps)
       : target_core_(target_core),
         allow_shared_scalar_stream_(allow_shared_scalar_stream),
-        sid_(std::move(sid)) {}
+        sid_(std::move(sid)),
+        out_var_remaps_(out_var_remaps) {}
 
 private:
   CoreMask VectorMask(const Stmt &stmt) const {
@@ -417,16 +445,27 @@ private:
                                  ffi::InplaceMode mode) final {
     Array<Stmt> statements;
     statements.reserve(op->seq.size());
+    bool has_non_assume = false;
     for (const Stmt &stmt : op->seq) {
       Stmt rewritten = Mutate(stmt, mode).ValueOrUnchanged(stmt);
       if (!IsDropped(rewritten)) {
+        if (!tl::IsAssumeAlwaysStmt(rewritten) &&
+            !tl::IsAssumeInEvaluateForm(rewritten)) {
+          has_non_assume = true;
+        }
         statements.push_back(std::move(rewritten));
       }
     }
-    if (statements.empty()) {
+    if (statements.empty() || !has_non_assume) {
       return MakeDropped();
     }
     return Stmt(FlattenSeq(statements));
+  }
+
+  ffi::UnchangedOr<Stmt> Mutate_(const EvaluateObj *op,
+                                 ffi::InplaceMode mode) final {
+    (void)mode;
+    return SubstituteLetVars(GetRef<Stmt>(op), var_remap_);
   }
 
   // Track empty/dropped statements explicitly instead of null Stmt handles,
@@ -536,14 +575,27 @@ private:
     found_core_ |=
         IsCoreLocalMask(task_core_mask) || allow_shared_scalar_stream_;
 
+    Optional<Bind> orig_bind = FindTaskBind(op->body);
     Stmt body = SubstituteLetVars(op->body, var_remap_);
     Optional<Bind> bind = FindTaskBind(body);
-    if (!IsCoreLocalMask(task_core_mask) && bind.has_value()) {
-      Var source_var = bind.value()->var;
-      Var output_var = source_var.CopyWithSuffix("");
-      body = ReplaceTaskBind(
-          body, Bind(output_var, bind.value()->value, bind.value()->loc));
-      var_remap_.Set(source_var, output_var);
+    if (bind.has_value()) {
+      Var orig_var =
+          orig_bind.has_value() ? orig_bind.value()->var : bind.value()->var;
+      Var current_var = bind.value()->var;
+      if (!IsCoreLocalMask(task_core_mask)) {
+        Var output_var = current_var.CopyWithSuffix("");
+        body = ReplaceTaskBind(
+            body, Bind(output_var, bind.value()->value, bind.value()->loc));
+        var_remap_.Set(orig_var, output_var);
+        if (out_var_remaps_ != nullptr) {
+          out_var_remaps_->emplace_back(orig_var, output_var);
+        }
+      } else if (!current_var.same_as(orig_var)) {
+        var_remap_.Set(orig_var, current_var);
+        if (out_var_remaps_ != nullptr) {
+          out_var_remaps_->emplace_back(orig_var, current_var);
+        }
+      }
     }
     body = GuardSubcore(std::move(body), selected);
     return RegionStmt(op->op, op->args, op->body_params, op->attrs,
@@ -555,6 +607,7 @@ private:
   bool found_core_{false};
   Optional<Var> sid_;
   Map<Var, Expr> var_remap_;
+  std::vector<std::pair<Var, Var>> *out_var_remaps_{nullptr};
   Stmt dropped_sentinel_{Evaluate(IntImm::Int32(0))};
 };
 
@@ -791,11 +844,14 @@ private:
   }
 };
 
-Optional<Stmt> LowerCore(const Stmt &scheduled_body, CoreMask target_core,
-                         bool allow_shared_scalar_stream = false,
-                         Optional<Var> sid = std::nullopt) {
-  Optional<Stmt> extracted = CoreExtractor::Extract(
-      scheduled_body, target_core, allow_shared_scalar_stream, sid);
+Optional<Stmt>
+LowerCore(const Stmt &scheduled_body, CoreMask target_core,
+          bool allow_shared_scalar_stream = false,
+          Optional<Var> sid = std::nullopt,
+          std::vector<std::pair<Var, Var>> *out_var_remaps = nullptr) {
+  Optional<Stmt> extracted =
+      CoreExtractor::Extract(scheduled_body, target_core,
+                             allow_shared_scalar_stream, sid, out_var_remaps);
   if (!extracted.has_value())
     return std::nullopt;
   Stmt lowered = PipelineLowerer::Lower(extracted.value());
@@ -843,10 +899,18 @@ public:
   using StmtExprMutator::Mutate;
   using StmtExprMutator::Mutate_;
 
-  static Stmt Relocate(const Stmt &stmt) {
+  static Stmt Relocate(
+      const Stmt &stmt,
+      std::vector<std::pair<Var, Var>> *out_var_remaps = nullptr) {
     auto relocator = ffi::make_object<MixedKernelSidRelocator>();
-    return relocator->Mutate(stmt, ffi::InplaceMode::kDisallow)
-        .ValueOrUnchanged(stmt);
+    Stmt result = relocator->Mutate(stmt, ffi::InplaceMode::kDisallow)
+                      .ValueOrUnchanged(stmt);
+    if (out_var_remaps != nullptr && !relocator->var_remaps_.empty()) {
+      out_var_remaps->insert(out_var_remaps->end(),
+                             relocator->var_remaps_.begin(),
+                             relocator->var_remaps_.end());
+    }
+    return result;
   }
 
 private:
@@ -872,13 +936,36 @@ private:
         }
       }
     }
+    size_t remap_mark = var_remaps_.size();
     if (is_vector)
       ++inside_vector_;
     auto base = StmtExprMutator::Mutate_(op, mode);
     if (is_vector)
       --inside_vector_;
-    if (!is_vector || cthread_stack_.empty())
+    if (!is_vector || cthread_stack_.empty()) {
+      if (var_remaps_.size() > remap_mark) {
+        RegionStmt block = std::move(base)
+                               .ValueOrUnchanged(GetRef<Stmt>(op))
+                               .as_or_throw<RegionStmt>();
+        if (block->attrs.defined() && !block->attrs->dict.empty()) {
+          std::vector<std::pair<Var, Var>> scope_remaps(
+              var_remaps_.begin() + static_cast<ptrdiff_t>(remap_mark),
+              var_remaps_.end());
+          Map<String, ffi::Any> updated_attrs = block->attrs->dict;
+          if (tl::PropagateRenewedVarAnnotations(scope_remaps,
+                                                 &updated_attrs)) {
+            return Stmt(RegionStmt(block->op, block->args, block->body_params,
+                                   DictAttrs(std::move(updated_attrs)),
+                                   block->body, block->result_vars,
+                                   block->loc));
+          }
+        }
+        return block.same_as(GetRef<Stmt>(op))
+                   ? ffi::UnchangedOr<Stmt>(ffi::Unchanged())
+                   : ffi::UnchangedOr<Stmt>(Stmt(std::move(block)));
+      }
       return base;
+    }
 
     RegionStmt block = std::move(base)
                            .ValueOrUnchanged(GetRef<Stmt>(op))
@@ -891,7 +978,7 @@ private:
         outer_cthread->attrs, block->body, outer_cthread->result_vars,
         outer_cthread->loc));
     if (already_relocated) {
-      inner_cthread = tl::RenewStmtDefs(std::move(inner_cthread));
+      inner_cthread = tl::RenewStmtDefs(std::move(inner_cthread), &var_remaps_);
     }
     return Stmt(RegionStmt(block->op, block->args, block->body_params,
                            block->attrs, AsSeqStmt(std::move(inner_cthread)),
@@ -901,6 +988,7 @@ private:
   int inside_vector_{0};
   std::vector<RegionStmt> cthread_stack_;
   std::vector<bool> cthread_relocated_;
+  std::vector<std::pair<Var, Var>> var_remaps_;
 };
 
 Stmt CloneFreshStmts(const Stmt &stmt) {
@@ -972,20 +1060,23 @@ Stmt MakeCodeBlock(const char *name, Map<String, ffi::Any> annotations,
                     {});
 }
 
-Stmt LowerScheduledKernel(const Stmt &scheduled_body,
-                          Optional<Var> external_sid, int vector_count) {
+Stmt LowerScheduledKernel(
+    const Stmt &scheduled_body, Optional<Var> external_sid, int vector_count,
+    std::vector<std::pair<Var, Var>> *out_var_remaps = nullptr) {
   CoreMask vector_mask = VectorCoreMask(vector_count);
   Var sid = external_sid.has_value()
                 ? external_sid.value()
                 : Var(PrimVar("sid", PrimType::Int(32)));
   Optional<Stmt> vector_body =
-      LowerCore(scheduled_body, vector_mask, false, sid);
-  Optional<Stmt> cube_body = LowerCore(scheduled_body, kCoreCube);
+      LowerCore(scheduled_body, vector_mask, false, sid, out_var_remaps);
+  Optional<Stmt> cube_body =
+      LowerCore(scheduled_body, kCoreCube, false, std::nullopt, out_var_remaps);
   bool allow_shared_scalar_stream = false;
   if (!vector_body.has_value() && !cube_body.has_value()) {
     allow_shared_scalar_stream = true;
     vector_body = LowerCore(scheduled_body, vector_mask,
-                            /*allow_shared_scalar_stream=*/true, sid);
+                            /*allow_shared_scalar_stream=*/true, sid,
+                            out_var_remaps);
   }
   bool needs_sid = vector_body.has_value() &&
                    StmtUsesVar(vector_body.value(), sid);
@@ -997,8 +1088,9 @@ Stmt LowerScheduledKernel(const Stmt &scheduled_body,
     PrimExpr sid_expr = sid.as_or_throw<PrimExpr>();
     PrimType sid_ty = sid_expr.ty().as_or_throw<PrimType>();
     auto project = [&](CoreMask core) -> Optional<Stmt> {
-      Optional<Stmt> body =
-          LowerCore(scheduled_body, core, allow_shared_scalar_stream, sid);
+      Optional<Stmt> body = LowerCore(scheduled_body, core,
+                                      allow_shared_scalar_stream, sid,
+                                      out_var_remaps);
       if (body.has_value()) {
         return tl::SubstituteStmtWithCallAttrs(
             body.value(), {{sid, tl::MakeConst(sid_ty, VectorSid(core))}});
@@ -1020,7 +1112,7 @@ Stmt LowerScheduledKernel(const Stmt &scheduled_body,
                        AsSeqStmt(aiv1.value()), std::nullopt);
     }
     // Shared tasks can contain nested Bind/For/alloc_tensor definitions too.
-    vector_body = tl::RenewStmtDefs(vector_body.value());
+    vector_body = tl::RenewStmtDefs(vector_body.value(), out_var_remaps);
   }
   if (vector_body.has_value() && !external_sid.has_value() &&
       (cube_body.has_value() || needs_sid)) {
@@ -1033,7 +1125,8 @@ Stmt LowerScheduledKernel(const Stmt &scheduled_body,
     // Renew local defs and clone all Stmt nodes on the Cube stream so CUBE
     // and VECTOR never share local Var defs or identical StmtObj* pointers
     // (including leaf Evaluate/TensorStore/If nodes referencing only free Vars).
-    cube_body = CloneFreshStmts(tl::RenewStmtDefs(cube_body.value()));
+    cube_body =
+        CloneFreshStmts(tl::RenewStmtDefs(cube_body.value(), out_var_remaps));
     Array<Stmt> blocks;
     blocks.push_back(MakeCodeBlock("CUBE", {}, cube_body.value()));
     Map<String, ffi::Any> vector_annotations;
@@ -1060,9 +1153,10 @@ tvm::transform::Pass LowerScheduledTIR() {
   using namespace tirx::transform;
   auto pass_func = [](tirx::Function func, const IRModule &,
                       const tvm::transform::PassContext &) -> tirx::Function {
+    std::vector<std::pair<Var, Var>> all_func_remaps;
     func = RewriteTilelangKernels(
         std::move(func), "LowerScheduledTIR",
-        [](const TilelangKernelContext &context) {
+        [&all_func_remaps](const TilelangKernelContext &context) {
           RegionStmt root = context.root;
           ScheduledTIR scheduled_tir =
               DecodeScheduledTIR(root, context.outer_ctx);
@@ -1086,9 +1180,13 @@ tvm::transform::Pass LowerScheduledTIR() {
             }
           }
           Stmt scheduled_body = SeqStmt(std::move(scheduled_stmts));
+          std::vector<std::pair<Var, Var>> kernel_remaps;
           Stmt body = LowerScheduledKernel(scheduled_body, context.outer_sid,
-                                           vector_count);
+                                           vector_count, &kernel_remaps);
           Map<String, ffi::Any> root_attrs = root->attrs->dict;
+          tl::PropagateRenewedVarAnnotations(kernel_remaps, &root_attrs);
+          all_func_remaps.insert(all_func_remaps.end(), kernel_remaps.begin(),
+                                 kernel_remaps.end());
           Map<String, ffi::Any> scope_attrs;
           if (aliases.has_value()) {
             root_attrs.erase(kBufferAliasMap);
@@ -1117,8 +1215,15 @@ tvm::transform::Pass LowerScheduledTIR() {
           return root;
         });
     Stmt body = ReNestAttrStmts(func->body);
-    Stmt relocated = MixedKernelSidRelocator::Relocate(body);
+    Stmt relocated = MixedKernelSidRelocator::Relocate(body, &all_func_remaps);
     func.CopyOnWrite()->body = AsSeqStmt(std::move(relocated));
+    if (!all_func_remaps.empty() && func->attrs.defined() &&
+        !func->attrs->dict.empty()) {
+      Map<String, ffi::Any> func_attrs = func->attrs->dict;
+      if (tl::PropagateRenewedVarAnnotations(all_func_remaps, &func_attrs)) {
+        func.CopyOnWrite()->attrs = DictAttrs(std::move(func_attrs));
+      }
+    }
     return func;
   };
   return CreateFunctionPass(pass_func, 0, "tl.LowerScheduledTIR");

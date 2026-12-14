@@ -77,7 +77,7 @@ def collect_host_var_aliases(host_func: tirx.Function | None, prim_func: tirx.Fu
                 expr.op == call_packed_op
                 and len(expr.args) >= 2
                 and isinstance(expr.args[0], ir.StringImm)
-                and expr.args[0].value == "tl.cuda.get_host_mapped_pointer"
+                and expr.args[0].value in ("tl.cuda.get_host_mapped_pointer", "tl.ascend.get_host_mapped_pointer")
             ):
                 expr = expr.args[1]
             else:

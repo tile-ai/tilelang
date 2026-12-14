@@ -18,6 +18,28 @@ from tilelang.language import dtypes as _dtypes
 from tilelang.utils import deprecated
 
 
+def _tensor_strides_property(ty: tirx.TensorType, expr: Expr) -> list[Any]:
+    del expr
+    layout = getattr(ty, "layout", None)
+    if isinstance(layout, TileLayout) and len(layout.shard) == len(ty.shape):
+        return [it.stride for it in layout.shard]
+    return []
+
+
+def _tensor_elem_offset_property(ty: tirx.TensorType, expr: Expr) -> Any:
+    del expr
+    layout = getattr(ty, "layout", None)
+    if isinstance(layout, TileLayout) and layout.offset and Axis.m in layout.offset:
+        return layout.offset[Axis.m]
+    return ir.IntImm("int32", 0)
+
+
+if "strides" not in tirx.TensorType.__expr_properties__:
+    tirx.TensorType.__expr_properties__["strides"] = _tensor_strides_property
+if "elem_offset" not in tirx.TensorType.__expr_properties__:
+    tirx.TensorType.__expr_properties__["elem_offset"] = _tensor_elem_offset_property
+
+
 def _is_dtype_arg(obj: Any) -> bool:
     return isinstance(obj, (str, _dtypes.dtype, _dtypes.TaggedDType)) or obj is ptr
 

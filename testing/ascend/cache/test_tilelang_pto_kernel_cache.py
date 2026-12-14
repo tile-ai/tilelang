@@ -14,6 +14,7 @@ from pathlib import Path
 
 import pytest
 import torch
+import tvm_tirx as tvm
 
 import tilelang
 import tilelang.testing
@@ -103,7 +104,10 @@ def test_pto_kernel_cache_layout(monkeypatch, tmp_path):
     assert "@pto.jit" in device_source
 
     host_source = (entry / "host_kernel.c").read_text()
-    assert host_source.startswith("// tilelang target:")
+    if tvm.runtime.enabled("llvm"):
+        assert "; ModuleID =" in host_source
+    else:
+        assert host_source.startswith("// tilelang target:")
 
     manifest = json.loads((entry / "manifest.json").read_text())
     assert set(manifest["files"]) == set(EXPECTED_FILES) - {"manifest.json"}

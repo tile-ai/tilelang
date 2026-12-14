@@ -320,12 +320,18 @@ private:
   }
 
   bool Varies(const TaskNode *task) const {
-    for (const Var &var : task->GetReadVars())
+    for (const Var &var : task->GetReadVars()) {
       if (varying_.count(var))
         return true;
-    for (const Var &var : task->GetWriteVars())
+      if (auto tv = var.as<TensorVar>(); tv && Varies(*tv))
+        return true;
+    }
+    for (const Var &var : task->GetWriteVars()) {
       if (varying_.count(var))
         return true;
+      if (auto tv = var.as<TensorVar>(); tv && Varies(*tv))
+        return true;
+    }
     for (const auto &regions :
          {task->GetReadRegions(), task->GetWriteRegions()})
       for (const TensorRegion &region : regions) {

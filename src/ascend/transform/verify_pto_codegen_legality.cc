@@ -364,7 +364,9 @@ private:
         return false;
       }
       if (auto sat = annos.Get("sat")) {
-        if (!sat.value().as<IntImmObj>()) {
+        if (!sat.value().as<IntImmObj>() &&
+            !sat.value().try_cast<int64_t>() &&
+            !sat.value().try_cast<bool>()) {
           return false;
         }
       }
