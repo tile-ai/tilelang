@@ -69,11 +69,10 @@ def device_library(abi=b"acl_host_args", arg_bytes=8):
 def test_compact_module_loads_supported_layouts(arg_types, arg_bytes):
     binary = device_library(arg_bytes=arg_bytes)
     validate_artifact(binary, arg_bytes)
+    # Constructing the module and looking up its entry require no ACL context.
     module = _load(_payload(binary, arg_types))
     assert module.kind == "ascend_aicpu"
     assert module.get_function("kernel") is not None
-    # Inspection does not load a device binary or require an ACL context.
-    assert module.get_function("__aicpu_collect__")() == 0
 
 
 @pytest.mark.parametrize("fmt", [b"so", b"aibix", b"native_wrapper.raw_args_v1", b"native_wrapper.raw_args_v1.v2"])

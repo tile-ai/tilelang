@@ -32,6 +32,37 @@ starts = kernel(lengths)  # lengths is an NPU tensor
 
 The executable example is [sequence_metadata.py](../../examples/ascend/aicpu/sequence_metadata.py). It also demonstrates a status tensor and an AI Core consumer. These kernels are new validation examples, with no ops-transformer migration.
 
+## FlashAttention forward metadata example
+
+[flash_attn_metadata.py](../../examples/ascend/aicpu/flash_attn_metadata.py) follows the forward metadata layout in `ops-transformer/attention/flash_attn_metadata/op_kernel_aicpu/flash_attn_metadata.h` and the header, FA-record and output-initialization logic in `flash_attn_metadata_aicpu.cpp`. It demonstrates scheduling metadata on AI CPU and direct consumption on AI Core, rather than implementing attention arithmetic.
+
+```bash
+python examples/ascend/aicpu/flash_attn_metadata.py
+# Also display both generated device sources:
+python examples/ascend/aicpu/flash_attn_metadata.py --print-source
+python -m pytest -q testing/ascend/aicpu/test_flash_attn_metadata.py
+```
+
+Inputs are equally shaped, one-dimensional `int32` cumulative Q/KV lengths on the NPU. They include the initial zero, for example `cu_q=[0,3,3,8]` and `cu_kv=[0,5,12,13]`. Static attributes specify Q/KV head counts, AI Core count and M/S2 tile sizes. The AI CPU producer and AI Core consumer are built independently with `make_flash_attn_metadata(**config)` and `make_consume_flash_attn_metadata(**config)` using the same configuration. Q heads must be divisible by KV heads. The example supports dense, unmasked TND forward inputs with GQA: `BN=batch*num_heads_kv+kv_head`, `G=num_heads_q/num_heads_kv`, and the fused M row is `query_position*G+group_head`.
+
+The output is a flat `uint32` tensor containing a 16-word header, one 16-word FA record per AI Core, and one 16-word FD record per AIV; `aiv_num=2*aic_num`. Total capacity is `16*(1+aic_num+aiv_num)` words. The header stores one section, no FlashDecode, fixed M/S2 tiles, AIC/AIV counts and layout `BN2_S1G_S2=0`. FA records hold half-open start/end cursors `(BN,M,S2)`; S2 cursors and FD workspace indices are zero. The terminal cursor is `(batch_count*num_heads_kv,0,0)`. Reserved words, unused FA records and all FD records are zero. Empty workloads retain a terminal cursor in the first FA record.
+
+The scheduler partitions complete M tiles in BN/M order. It uses at most `min(total_tiles,aic_num)` workers and gives the first remainder workers one extra tile. Empty Q or KV sequences produce no tiles. A positive Q length with zero KV length clears `skipInitOutput`, recording the need to initialize that sequence's attention output; the example does not allocate that attention output. This deterministic partitioner does not reproduce the original SectionStreamK cost model or hardware tile tuning. FlashDecode, multiple sections, masks, padded layouts and backward metadata are outside this example.
+
+The AI Core consumer reads the device-generated boundaries and returns three `int64` counts per core: M tiles, M-by-S2 tile pairs, and valid fused query/head rows. It is a coverage check, not a FlashAttention kernel. The producer and consumer run on the same caller stream without an intermediate Host readback or synchronization.
+
+The producer also returns a one-element `int32` status tensor:
+
+| Status | Meaning |
+| --- | --- |
+| 0 | Valid metadata |
+| 1 | Batch count outside 1–65535 |
+| 2 | A cumulative-length array does not start at zero |
+| 3 | A cumulative-length array decreases |
+| 4 | BN indices or task counts exceed uint32 |
+
+Invalid inputs leave metadata zero and the consumer returns zero counts. GQA multiplication and task counting use 64-bit arithmetic before checking the uint32 metadata limits. Regression tests cover a literal wire-layout example, variable/empty sequences, output-initialization flags, invalid prefixes, arithmetic wider than int32, overflow rejection, and device input updates on default/nondefault streams. A separate NumPy reference enumerates tiles and compares the entire metadata tensor and consumer results.
+
 ## Supported surface
 
 Use `tilelang.ascend.aicpu.language` explicitly. `T.Kernel(1)` describes one logical task, not ownership of a physical CPU. Serial/unrolled loops, finite `while` loops, branches, scalar GM reads/writes, and `int32/uint32/int64/uint64/float32/bool` are supported. Indices retain their declared width. Local arrays must be static and total at most 32768 bytes per kernel. `T.copy` and `T.fill` become scalar loops. Scalar min/max follow the CPU C codegen pattern: materialize operands and select with a ternary expression. Every operand receives an independent temporary at each occurrence, including pure expressions, GM reads and impure calls. This preserves single evaluation without expression-text reuse; subsequent C++ compilation handles pure-expression optimization.
@@ -64,7 +95,9 @@ Workspace tensors stay retained until no submission is in progress and all tasks
 
 As with other Torch kernels, callers establish dependencies for tensors produced on another Stream and follow allocator lifetime rules. Avoid device/context reset with outstanding or cached work. Asynchronous device failures surface at explicit synchronization; invalid device data uses a status tensor checked by consumers.
 
-The module's `__aicpu_collect__` diagnostic returns remaining tasks or `-1` on unsafe reclamation. An unused module returns zero without loading a binary. `--cce-aicpu-launch-with-interface` remains incompatible and is rejected before cache lookup.
+Completed submissions are retired automatically during subsequent submissions and by the existing background worker. Callers use Stream synchronization or Event dependencies; no explicit collection call is required. Stream synchronization completes device work, while event destruction and resource retirement may finish later.
+
+`--cce-aicpu-launch-with-interface` remains incompatible and is rejected before cache lookup.
 
 ## Caches and AOT
 

@@ -289,10 +289,10 @@ def test_aot_relocation_lifetime_and_compiler_free_process(tmp_path):
     result = torch.empty((3, 2), dtype=torch.int64, device="npu")
     status = torch.empty((1,), dtype=torch.int32, device="npu")
     entry(data, result, status)
-    collect = native.get_function("__aicpu_collect__")
     torch.npu.synchronize()
-    assert collect() == 0
-    del collect, entry, native, module
+    np.testing.assert_array_equal(result.cpu().numpy(), reference([1, 2, 3]))
+    assert status.item() == 0
+    del entry, native, module
     # A distinct host-library inode owns an independent deserialized device module.
     transient = tmp_path / "transient.so"
     shutil.copyfile(moved, transient)

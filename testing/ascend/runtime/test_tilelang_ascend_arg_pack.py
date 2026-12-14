@@ -160,7 +160,9 @@ gc.collect()
 assert api.fake_stat(0) == 2 and api.fake_stat(2) == 2
 
 cpu = _load(_payload(device_library(arg_bytes=32), types))
+assert api.fake_stat(1) == 0 and api.fake_stat(5) == 0
 entry = cpu.get_function("kernel")
+assert api.fake_stat(1) == 0 and api.fake_stat(5) == 0
 for device, context in [(0,0x101),(0,0x102),(1,0x201),(0,0x103)]:
     api.fake_select(device, c.c_size_t(context))
     entry(*values)
@@ -174,6 +176,7 @@ gc.collect()
 assert api.fake_stat(3) == 0  # Incomplete work still owns the device binary.
 assert api.fake_stat(4) == 0
 api.fake_complete()
+# Retirement is automatic; observe ACL counters without an explicit collect call.
 deadline = time.monotonic() + 5
 while api.fake_stat(3) != 2 and time.monotonic() < deadline:
     time.sleep(0.01)

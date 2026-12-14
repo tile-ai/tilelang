@@ -592,10 +592,6 @@ public:
     return ffi::String();
   }
   ffi::Optional<ffi::Function> GetFunction(const ffi::String &name) final {
-    if (name == "__aicpu_collect__") {
-      auto self = ffi::GetObjectPtr<AicpuModuleNode>(this);
-      return ffi::Function::FromTyped([self]() { return self->Collect_(); });
-    }
     auto found = functions_.Get(name);
     if (!found.has_value())
       return ffi::Function();
@@ -649,17 +645,6 @@ private:
       device_module = std::make_shared<AicpuDeviceModule>(bytes_, context);
     }
     return device_module;
-  }
-  int Collect_() {
-    std::lock_guard<std::mutex> lock(mutex_);
-    int pending = 0;
-    for (const auto &entry : device_modules_) {
-      int count = entry.second->Poll();
-      if (count < 0)
-        return count;
-      pending += count;
-    }
-    return pending;
   }
   ffi::Bytes bytes_;
   ffi::String fmt_;

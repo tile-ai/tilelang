@@ -270,7 +270,7 @@ Runtime 按 Device ID 管理 `AicpuDeviceModule`，显式设置 `cpuKernelMode=2
 
 每个已加载设备最多保留 256 个在途任务。达到上限时报告背压，调用方同步相关 Stream 后重试；正常提交不插入 Host 同步。提交中途失败或完成状态不明时标记 `poisoned`，隔离保留资源。进程退出先停止后台轮询，后续析构跳过迟到卸载，避免重入已开始清理的 CANN。
 
-`__aicpu_collect__` 返回剩余任务数；`-1` 表示无法安全回收。未执行的 Module 返回 `0` 且不加载设备产物。该诊断入口不是设备 ABI。设备库不导出 Host submit/collect/close 接口。
+已完成任务由提交路径和 `AicpuRetainer` 后台轮询自动回收。调用方通过 Stream 同步或 Event 依赖管理设备执行，无需调用显式回收接口。Stream 同步保证设备任务完成，事件销毁和资源退役由既有异步机制完成，不要求在同步返回前完成。设备库不导出 Host submit/collect/close 接口。
 
 ## 10. AI CPU / AI Core 衔接与错误处理
 
