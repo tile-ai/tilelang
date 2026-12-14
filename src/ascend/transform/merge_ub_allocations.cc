@@ -55,17 +55,9 @@ namespace {
 
 using namespace merge_ub;
 
-size_t AlignUp(size_t value, int alignment) {
-  if (alignment <= 1)
-    return value;
-  size_t align = static_cast<size_t>(alignment);
-  size_t remainder = value % align;
-  return remainder == 0 ? value : value + align - remainder;
-}
-
 struct CliqueVertex {
   Var storage;
-  size_t size;
+  int64_t size;
   int alignment;
   size_t stable_index;
   int conflict_degree{0};
@@ -73,14 +65,14 @@ struct CliqueVertex {
 
 struct AliasClique {
   std::vector<size_t> members;
-  size_t size{0};
+  int64_t size{0};
   int alignment{1};
   size_t stable_index{std::numeric_limits<size_t>::max()};
 };
 
 struct CliqueLayout {
-  std::vector<size_t> byte_offsets;
-  size_t total_size{0};
+  std::vector<int64_t> byte_offsets;
+  int64_t total_size{0};
 };
 
 CliqueLayout LayoutCliques(const std::vector<AliasClique> &cliques,
@@ -101,14 +93,14 @@ CliqueLayout LayoutCliques(const std::vector<AliasClique> &cliques,
 
   CliqueLayout result;
   result.byte_offsets.resize(cliques.size());
-  size_t cursor = 0;
+  int64_t cursor = 0;
   for (size_t clique_index : order) {
     const AliasClique &clique = cliques[clique_index];
-    cursor = AlignUp(cursor, clique.alignment);
+    cursor = AlignUpBytes(cursor, clique.alignment);
     result.byte_offsets[clique_index] = cursor;
-    cursor += clique.size;
+    cursor = SaturatingAddBytes(cursor, clique.size);
   }
-  result.total_size = AlignUp(cursor, final_alignment);
+  result.total_size = AlignUpBytes(cursor, final_alignment);
   return result;
 }
 
@@ -150,7 +142,7 @@ private:
     size_t selected = vertices_.size();
     int best_saturation = -1;
     int best_degree = -1;
-    size_t best_size = 0;
+    int64_t best_size = 0;
     int best_alignment = 0;
     for (size_t vertex = 0; vertex < vertices_.size(); ++vertex) {
       if (assignment[vertex] >= 0)
@@ -200,7 +192,7 @@ private:
       struct Candidate {
         size_t clique;
         bool is_new;
-        size_t total_size;
+        int64_t total_size;
       };
       std::vector<Candidate> candidates;
       for (size_t index = 0; index < result.cliques.size(); ++index) {
@@ -299,22 +291,18 @@ MemoryPlan BuildAliasMemoryPlan(const AllocationMap &allocations,
   for (size_t index = 0; index < ordered_vars.size(); ++index) {
     const Var &var = ordered_vars[index];
     const AllocBufferNode *alloc = allocations.at(var.get());
-    std::optional<int64_t> elements =
-        GetRef<AllocBuffer>(alloc).ConstantAllocationSize();
-    if (!elements.has_value()) {
+    std::optional<int64_t> bytes = GetStaticBufferSizeBytes(alloc);
+    if (!bytes.has_value()) {
       dynamic.push_back(var);
       continue;
     }
-    int elem_bits = alloc->buffer->dtype.bits() * alloc->buffer->dtype.lanes();
-    size_t size =
-        static_cast<size_t>(PackedBytesFromElems(elements.value(), elem_bits));
-    constant.push_back({var, size,
+    constant.push_back({var, bytes.value(),
                         std::max(align_bytes, AscendScopeAlignBytes(alloc)),
                         index});
   }
 
   MemoryPlan plan;
-  size_t arena_top = 0;
+  int64_t arena_top = 0;
   CliquePartition partition;
   if (!constant.empty()) {
     partition = BuildAliasCliquePartition(constant, align_bytes, aliases);
@@ -332,21 +320,24 @@ MemoryPlan BuildAliasMemoryPlan(const AllocationMap &allocations,
         }
       }
     }
+    constexpr int64_t kMaxI32 = std::numeric_limits<int32_t>::max();
     for (size_t vertex = 0; vertex < constant.size(); ++vertex) {
       int clique = partition.assignment[vertex];
       ICHECK_GE(clique, 0);
       ICHECK_LT(static_cast<size_t>(clique),
                 partition.layout.byte_offsets.size());
-      size_t offset = partition.layout.byte_offsets[clique];
+      int64_t offset = partition.layout.byte_offsets[clique];
+      DataType off_dtype =
+          offset <= kMaxI32 ? DataType::Int(32) : DataType::Int(64);
       plan.byte_offsets[constant[vertex].storage.get()] =
-          make_const(DataType::Int(32), static_cast<int64_t>(offset));
+          make_const(off_dtype, offset);
     }
     arena_top = partition.layout.total_size;
   }
-  plan.constant_arena_bytes = static_cast<int64_t>(arena_top);
+  plan.constant_arena_bytes = arena_top;
 
   DataType offset_dtype = DataType::Int(64);
-  PrimExpr cursor = make_const(offset_dtype, static_cast<int64_t>(arena_top));
+  PrimExpr cursor = make_const(offset_dtype, arena_top);
   for (const Var &var : dynamic) {
     const AllocBufferNode *alloc = allocations.at(var.get());
     int alignment = std::max(align_bytes, AscendScopeAlignBytes(alloc));
@@ -381,13 +372,6 @@ public:
   explicit BufferPlacementValidator(std::unordered_set<std::string> scopes)
       : scopes_(std::move(scopes)) {}
 
-  bool HasSimtVF() const { return has_simt_vf_; }
-
-  void VisitStmt_(const SBlockNode *op) final {
-    has_simt_vf_ |= op->name_hint == "SIMT_VF";
-    StmtVisitor::VisitStmt_(op);
-  }
-
   void VisitStmt_(const AllocBufferNode *op) final {
     std::string scope = GetPtrStorageScope(op->buffer->data);
     if (scope.size() > 4 && scope.substr(scope.size() - 4) == ".dyn" &&
@@ -407,7 +391,6 @@ public:
 private:
   std::unordered_set<std::string> scopes_;
   std::unordered_set<Var, ObjectPtrHash, ObjectPtrEqual> storages_;
-  bool has_simt_vf_{false};
 };
 
 // Allocations are flattened and include every physical version and padding
@@ -418,13 +401,11 @@ MemoryPlan BuildPlacedMemoryPlan(const AllocationMap &allocations,
                                  const AllocationOrder &allocation_order,
                                  const BufferAddresses &addresses,
                                  const std::string &scope, int align_bytes,
-                                 bool has_simt_vf,
+                                 const Target &target, bool has_simt_vf,
                                  const AivStorageMap &aiv_storages) {
-  auto info = GetBufferPlacementInfo(scope);
+  auto info = GetBufferPlacementInfo(scope, target, has_simt_vf);
   int alignment = std::max(align_bytes, info.alignment);
   int64_t capacity = info.capacity;
-  if (scope == "shared.dyn" && has_simt_vf)
-    capacity -= kAscendSimtContextBytes;
 
   struct Interval {
     Var storage;
@@ -506,21 +487,25 @@ MemoryPlan BuildPlacedMemoryPlan(const AllocationMap &allocations,
         continue;
       if (bytes <= other.begin - begin)
         break;
-      begin = AlignUp(other.end, alignment);
+      begin = AlignUpBytes(other.end, alignment);
     }
     reserve(storage, begin, bytes);
   }
   ICHECK_EQ(plan.byte_offsets.size(), allocations.size());
-  int64_t total = AlignUp(peak, alignment);
+  int64_t total = AlignUpBytes(peak, alignment);
   ICHECK_LE(total, capacity)
       << "Buffer placements exceed " << scope << " capacity of " << capacity
       << " bytes after alignment";
+  plan.constant_arena_bytes = total;
   plan.total_size = IntImm(DataType::Int(32), total);
   return plan;
 }
 
 class BufferAliasContractExtractor : public StmtMutator {
 public:
+  explicit BufferAliasContractExtractor(Target target)
+      : target_(std::move(target)) {}
+
   Stmt Extract(const Stmt &stmt) { return VisitStmt(stmt); }
   bool FoundContract() const { return found_contract_; }
   const BufferAliasMap &Aliases() const { return aliases_; }
@@ -532,7 +517,7 @@ private:
     if (op->attr_key == kBufferAddresses) {
       ICHECK(!addresses_.has_value())
           << "A PrimFunc must contain one " << kBufferAddresses << " contract";
-      addresses_ = ParseBufferAddresses(op->node);
+      addresses_ = ParseBufferAddresses(op->node, target_);
       return VisitStmt(op->body);
     }
     if (op->attr_key == kAivStorageMap) {
@@ -563,47 +548,30 @@ private:
     return VisitStmt(op->body);
   }
 
+  Target target_;
   BufferAliasMap aliases_;
   AivStorageMap aiv_storages_;
   Optional<BufferAddresses> addresses_;
   bool found_contract_{false};
 };
 
-/*!
- * \brief Capacity check for a body that carries no buffer-alias contract.
- */
-void CheckScopesWithoutContract(const Stmt &stmt, int align_bytes,
-                                Target target) {
-  merge_ub::AllocateCollector collector;
-  collector(stmt);
-  auto check = [&](const std::string &scope,
-                   const merge_ub::AllocationMap &allocations) {
-    if (allocations.empty())
-      return;
-    merge_ub::MemoryPlan plan =
-        merge_ub::BuildSequentialPlan(allocations, align_bytes);
-    merge_ub::CheckOnChipCapacity(scope, plan.total_size,
-                                  plan.constant_arena_bytes, target, stmt);
-  };
-  check("shared.dyn", collector.dyn_shmem_allocs);
-  for (const auto &[scope, allocations] : collector.ascend_scope_allocs)
-    check(scope, allocations);
-}
-
 Stmt MergeUBAllocations(Stmt stmt, int align_bytes, bool verbose,
                         bool disable_reuse, Target target) {
-  BufferAliasContractExtractor extractor;
+  BufferAliasContractExtractor extractor(target);
   stmt = extractor.Extract(stmt);
-  if (!extractor.FoundContract()) {
+  const bool found_contract = extractor.FoundContract();
+  if (!found_contract) {
     ICHECK(!extractor.Addresses().has_value())
         << kBufferAddresses << " requires the Ascend scheduled allocation "
         << "pipeline and its buffer-alias contract";
-    CheckScopesWithoutContract(stmt, align_bytes, target);
-    return stmt;
   }
-  BufferAliasMap aliases = extractor.Aliases();
-  ValidateBufferAliasMap(aliases);
 
+  BufferAliasMap aliases = extractor.Aliases();
+  if (found_contract) {
+    ValidateBufferAliasMap(aliases);
+  }
+
+  const bool has_simt_vf = ascend::HasSimtVF(stmt);
   AivStorageMap aiv_storages = extractor.AivStorages();
   std::unordered_map<std::string, MemoryPlan> placed_plans;
   std::unordered_set<std::string> placed_scopes;
@@ -625,24 +593,27 @@ Stmt MergeUBAllocations(Stmt stmt, int align_bytes, bool verbose,
       const AllocationOrder &order = scope == "shared.dyn"
                                          ? collector.dyn_shmem_order
                                          : collector.ascend_scope_order[scope];
-      placed_plans.emplace(
-          scope, BuildPlacedMemoryPlan(allocations, order, addresses, scope,
-                                       align_bytes, validator.HasSimtVF(),
-                                       aiv_storages));
+      placed_plans.emplace(scope,
+                           BuildPlacedMemoryPlan(allocations, order, addresses,
+                                                 scope, align_bytes, target,
+                                                 has_simt_vf, aiv_storages));
     }
   }
-  auto planner = [aliases = std::move(aliases), aiv_storages, disable_reuse,
+  const bool allow_reuse = found_contract && !disable_reuse;
+  auto planner = [aliases = std::move(aliases), aiv_storages, allow_reuse,
                   placed_plans](const Stmt &, const AllocationMap &allocations,
                                 const AllocationOrder &allocation_order,
                                 const std::string &scope, int alignment,
                                 bool debug) {
-    auto placed = placed_plans.find(scope.empty() ? "shared.dyn" : scope);
+    const std::string scope_key = scope.empty() ? "shared.dyn" : scope;
+    auto placed = placed_plans.find(scope_key);
     if (placed != placed_plans.end())
       return placed->second;
+    const bool use_alias = allow_reuse && scope_key != "shared.ss";
     auto plan = [&](const AllocationMap &group, const AllocationOrder &order) {
-      return disable_reuse ? BuildSequentialPlan(group, alignment)
-                           : BuildAliasMemoryPlan(group, order, alignment,
-                                                  debug, aliases);
+      return use_alias
+                 ? BuildAliasMemoryPlan(group, order, alignment, debug, aliases)
+                 : BuildSequentialPlan(group, alignment);
     };
     if (!scope.empty() || aiv_storages.empty())
       return plan(allocations, allocation_order);
@@ -672,12 +643,14 @@ Stmt MergeUBAllocations(Stmt stmt, int align_bytes, bool verbose,
       private_size = max(private_size, cast(prefix.dtype(), local.total_size));
       private_arena = std::max(private_arena, local.constant_arena_bytes);
     }
-    result.constant_arena_bytes += private_arena;
+    result.constant_arena_bytes = SaturatingAddBytes(
+        AlignUpBytes(result.constant_arena_bytes, alignment), private_arena);
     result.total_size = prefix + private_size;
     return result;
   };
   return merge_ub::MergeAllocations(std::move(stmt), align_bytes, verbose,
-                                    false, planner, target, placed_scopes);
+                                    found_contract, planner, target,
+                                    has_simt_vf, placed_scopes);
 }
 
 } // namespace

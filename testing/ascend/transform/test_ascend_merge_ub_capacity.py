@@ -199,3 +199,62 @@ def test_asc_reserved_ub_flag_releases_two_kib():
     assert_overflow(mod, "UB", 249 * 1024, UB_CAPACITY)
     with tvm.transform.PassContext(config={PassConfigKey.TL_DEVICE_COMPILE_FLAGS: ["--cce-disable-asc-reserved-ubuf"]}):
         run(mod)
+
+
+def test_sequential_floor_includes_alignment_padding():
+    """Aligned static prefix catches L0A overflow even when a dynamic buffer sorts first."""
+    n = tirx.Var("n", "int32")
+    buffers = [("a_dyn", (n,), "int32", "shared.l0a"), ("b0", (1,), "int32", "shared.l0a"), ("b1", (16383,), "int32", "shared.l0a")]
+    # b0 occupies [0, 4), b1 aligns to 512 and ends at 66044 -> 66048 > 65536.
+    assert_overflow(module(buffers), "L0A", 66048, 64 * 1024, align_bytes=32, disable_reuse=True)
+
+
+def test_large_static_allocation_does_not_wrap_int32():
+    """A 2 GiB static shape must not wrap int32 byte arithmetic below capacity."""
+    buffers = [("huge", (536870912,), "int32", "shared.dyn")]
+    assert_overflow(module(buffers), "UB", 2147483648, UB_CAPACITY)
+
+
+def test_pto_target_ignores_bisheng_ub_reserve_flags():
+    """PTO does not forward tl.device_compile_flags, so Bisheng flags cannot widen UB."""
+    from tilelang.transform import PassConfigKey
+
+    buffers = [("ub0", (64000,), "int32", "shared.dyn")]  # 250 KiB
+    pto_mod = module(buffers, target={"kind": "ascend", "keys": ["pto", "ascend"]})
+    with tvm.transform.PassContext(config={PassConfigKey.TL_DEVICE_COMPILE_FLAGS: ["--cce-disable-vf-stack-reserved-ubuf"]}):
+        assert_overflow(pto_mod, "UB", 250 * 1024, UB_CAPACITY)
+
+
+def test_no_contract_respects_aiv_private_ub():
+    """Private AIV0/AIV1 UBs remain independent even without a buffer-alias contract."""
+    buffers = [("v0", (51200,), "int32", "shared.dyn"), ("v1", (51200,), "int32", "shared.dyn")]
+    run(module(buffers, aiv={"v0": 0, "v1": 1}))
+
+
+def test_autoschedule_handles_missing_and_non_ascend_targets():
+    """Target-less AutoSchedule keeps Ascend pool limits; non-Ascend targets fail cleanly."""
+    from testing.ascend._ir import copy, seq
+    from testing.ascend.auto_schedule._scheduled_ir import unit
+
+    a = tirx.decl_buffer((4, 64), "float32", name="A")
+    c = tirx.decl_buffer((4, 64), "float32", name="C")
+    ub = tirx.decl_buffer((64,), "float32", name="ub", scope="shared.dyn")
+    i = tirx.Var("i", "int32")
+    loop = tirx.For(
+        i,
+        0,
+        4,
+        tirx.ForKind.SERIAL,
+        seq(
+            unit(copy(a, ub, src_indices=[i, 0], src_shape=[1, 64]), core=0, cost=(1, 1)),
+            unit(copy(ub, c, dst_indices=[i, 0], dst_shape=[1, 64]), core=0, cost=(1, 1)),
+        ),
+        annotations={"num_stages": 2, "multi_buffer_eligible": [ub.data]},
+    )
+    root = tirx.SBlock([], [], [], "tilelang_root", unit(loop, core=None), alloc_buffers=[ub])
+    func = tirx.PrimFunc([a.data, c.data], tirx.SBlockRealize([], True, root), buffer_map={a.data: a, c.data: c}).with_attr(
+        "global_symbol", "main"
+    )
+    transform.AutoSchedule()(tvm.IRModule({"main": func}))
+    with pytest.raises(tvm.error.InternalError, match="requires an Ascend target"):
+        transform.AutoSchedule()(tvm.IRModule({"main": func.with_attr("target", tvm.target.Target("llvm"))}))

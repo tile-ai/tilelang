@@ -35,6 +35,8 @@
 
 #include <algorithm>
 #include <cstdint>
+#include <limits>
+#include <optional>
 #include <string>
 #include <unordered_map>
 #include <unordered_set>
@@ -60,10 +62,11 @@ struct MemoryPlan {
   BufferByteOffsetMap byte_offsets;
   PrimExpr total_size;
   /*!
-   * \brief Constant-sized bytes after planning. Dynamic extents contribute
-   * nothing. An alias plan stores the packed clique arena; a sequential plan
-   * stores the sum of its constant allocations. A merged UB plan is the common
-   * arena plus the larger AIV arena.
+   * \brief Aligned byte size of all constant-sized allocations in this plan.
+   * Dynamic extents are placed after this prefix. Both alias and sequential
+   * plans keep this equal to the planned constant arena (including alignment
+   * padding); a merged UB plan is the aligned common arena plus the larger
+   * private AIV arena.
    */
   int64_t constant_arena_bytes{0};
 };
@@ -85,14 +88,9 @@ inline bool IsScopeMemory(tirx::Var buffer_var,
 }
 
 inline int AscendScopeAlignBytes(const std::string &scope) {
-  if (scope == "shared.ss" || scope == "shared.ss.dyn")
-    return 32;
-  if (scope == "shared.l0c" || scope == "shared.l0c.dyn")
-    return 1024;
-  if (scope == "shared.l1" || scope == "shared.l1.dyn" ||
-      scope == "shared.l0a" || scope == "shared.l0a.dyn" ||
-      scope == "shared.l0b" || scope == "shared.l0b.dyn")
-    return 512;
+  if (auto spec = ascend::GetOnChipMemoryPoolSpec(scope)) {
+    return spec->alignment;
+  }
   return 0;
 }
 
@@ -100,6 +98,23 @@ inline int AscendScopeAlignBytes(const tirx::AllocBufferNode *alloc) {
   if (alloc == nullptr)
     return 0;
   return AscendScopeAlignBytes(GetPtrStorageScope(alloc->buffer->data));
+}
+
+inline int64_t SaturatingAddBytes(int64_t lhs, int64_t rhs) {
+  constexpr int64_t kMaxI64 = std::numeric_limits<int64_t>::max();
+  if (lhs > kMaxI64 - rhs)
+    return kMaxI64;
+  return lhs + rhs;
+}
+
+inline int64_t AlignUpBytes(int64_t value, int alignment) {
+  if (alignment <= 1)
+    return value;
+  int64_t align = static_cast<int64_t>(alignment);
+  int64_t remainder = value % align;
+  if (remainder == 0)
+    return value;
+  return SaturatingAddBytes(value, align - remainder);
 }
 
 inline int64_t PackedBytesFromElems(int64_t elements, int elem_bits) {
@@ -132,13 +147,55 @@ inline PrimExpr AlignPrimExpr(const PrimExpr &value, int alignment) {
   return indexdiv(value + adjust, align_expr) * align_expr;
 }
 
+/*!
+ * \brief Exact packed byte size for a statically shaped allocation.
+ *
+ * Returns `std::nullopt` if any extent is symbolic. Saturates at `INT64_MAX`
+ * on 64-bit overflow so oversized allocations never wrap below capacity.
+ */
+inline std::optional<int64_t>
+GetStaticBufferSizeBytes(const tirx::AllocBufferNode *alloc) {
+  int64_t elem_bits = static_cast<int64_t>(alloc->buffer->dtype.bits()) *
+                      alloc->buffer->dtype.lanes();
+  if (elem_bits <= 0)
+    return std::nullopt;
+  constexpr int64_t kMaxI64 = std::numeric_limits<int64_t>::max();
+  int64_t elements = 1;
+  for (const PrimExpr &extent : alloc->buffer->shape) {
+    const auto *imm = extent.as<tirx::IntImmNode>();
+    if (imm == nullptr)
+      return std::nullopt;
+    if (imm->value <= 0)
+      return int64_t{0};
+    if (elements > kMaxI64 / imm->value)
+      return kMaxI64;
+    elements *= imm->value;
+  }
+  if (elem_bits % 8 == 0) {
+    int64_t elem_bytes = elem_bits / 8;
+    if (elements > kMaxI64 / elem_bytes)
+      return kMaxI64;
+    return elements * elem_bytes;
+  }
+  if (elements > (kMaxI64 - 7) / elem_bits)
+    return kMaxI64;
+  return (elements * elem_bits + 7) / 8;
+}
+
 inline PrimExpr GetBufferSizeBytes(const tirx::AllocBufferNode *alloc,
                                    DataType result_dtype) {
+  if (std::optional<int64_t> static_bytes = GetStaticBufferSizeBytes(alloc)) {
+    return tirx::make_const(result_dtype, static_bytes.value());
+  }
   DataType size_dtype = DataType::Int(32);
   if (!alloc->buffer->shape.empty())
     size_dtype = alloc->buffer->shape[0].dtype();
   if (!size_dtype.is_int() && !size_dtype.is_uint())
     size_dtype = DataType::Int(32);
+  if ((result_dtype.is_int() || result_dtype.is_uint()) &&
+      result_dtype.bits() > size_dtype.bits()) {
+    size_dtype = result_dtype;
+  }
 
   PrimExpr total_elems = tirx::make_const(size_dtype, 1);
   for (const PrimExpr &extent : alloc->buffer->shape) {
@@ -155,40 +212,27 @@ inline PrimExpr GetBufferSizeBytes(const tirx::AllocBufferNode *alloc,
 }
 
 /*!
- * \brief Fail when one scope's planned footprint exceeds its capacity.
+ * \brief Fail when one Ascend scope's planned footprint exceeds its capacity.
  *
  * A constant footprint is compared directly. A symbolic one fails when the
  * analyzer proves the overflow, or when `constant_arena_bytes` already exceeds
- * the capacity. That value is the planned constant arena: reused buffers share
- * a slot, and AIV0/AIV1 contribute only the larger private arena. A zero
- * capacity (unknown scope, non-Ascend target) disables the check.
+ * the capacity. Non-Ascend or missing targets skip the check.
  */
 inline void CheckOnChipCapacity(const std::string &scope,
                                 const PrimExpr &footprint,
-                                int64_t constant_arena_bytes, Target target,
-                                const tirx::Stmt &kernel_body) {
-  const char *name = nullptr;
-  int64_t capacity = 0;
-  if (scope == "shared" || scope == "shared.dyn") {
-    name = "UB";
-    capacity = ascend::GetSharedMemoryLimit(target, kernel_body);
-  } else if (scope == "shared.l1") {
-    name = "L1";
-    capacity = ascend::GetL1MemoryLimit(target);
-  } else if (scope == "shared.l0a") {
-    name = "L0A";
-    capacity = ascend::GetL0AMemoryLimit(target);
-  } else if (scope == "shared.l0b") {
-    name = "L0B";
-    capacity = ascend::GetL0BMemoryLimit(target);
-  } else if (scope == "shared.l0c") {
-    name = "L0C";
-    capacity = ascend::GetL0CMemoryLimit(target);
-  } else {
+                                int64_t constant_arena_bytes,
+                                const Target &target, bool has_simt_vf) {
+  if (!TargetIsAscend(target) || !footprint.defined())
     return;
-  }
-  if (capacity <= 0 || !footprint.defined())
+  // SS static total size (3072 B) and MIX 1:2 kernel mode are validated in
+  // CodeGenTileLangAscend with a dedicated SS diagnostic.
+  if (scope == "shared.ss" || scope == "shared.ss.dyn")
     return;
+  auto spec = ascend::GetOnChipMemoryPoolSpec(scope, target, has_simt_vf);
+  if (!spec.has_value() || spec->capacity <= 0)
+    return;
+  const char *name = spec->name;
+  const int64_t capacity = spec->capacity;
 
   arith::Analyzer analyzer;
   PrimExpr required = analyzer.Simplify(footprint);
@@ -259,29 +303,39 @@ inline MemoryPlan BuildSequentialPlan(const AllocationMap &allocations,
               return lhs->name_hint < rhs->name_hint;
             });
 
-  DataType offset_dtype = DataType::Int(32);
-  PrimExpr cursor = tirx::make_const(offset_dtype, 0);
-  PrimExpr total_size = tirx::make_const(offset_dtype, 0);
-  PrimExpr constant_bytes = tirx::make_const(DataType::Int(64), 0);
+  // Lay out constant-sized allocations first in int64 with full alignment so
+  // `constant_arena_bytes` is the exact aligned static prefix, matching
+  // BuildAliasMemoryPlan's layout invariant.
+  std::vector<const tirx::VarNode *> dynamic_vars;
+  int64_t arena_top = 0;
+  constexpr int64_t kMaxI32 = std::numeric_limits<int32_t>::max();
   for (const tirx::VarNode *var : sorted_vars) {
+    const tirx::AllocBufferNode *alloc = allocations.at(var);
+    std::optional<int64_t> bytes = GetStaticBufferSizeBytes(alloc);
+    if (!bytes.has_value()) {
+      dynamic_vars.push_back(var);
+      continue;
+    }
+    int alignment = std::max(align_bytes, AscendScopeAlignBytes(alloc));
+    arena_top = AlignUpBytes(arena_top, alignment);
+    DataType offset_dtype =
+        arena_top <= kMaxI32 ? DataType::Int(32) : DataType::Int(64);
+    plan.byte_offsets[var] = tirx::make_const(offset_dtype, arena_top);
+    arena_top = SaturatingAddBytes(arena_top, bytes.value());
+  }
+  arena_top = AlignUpBytes(arena_top, align_bytes);
+  plan.constant_arena_bytes = arena_top;
+
+  DataType offset_dtype = DataType::Int(64);
+  PrimExpr cursor = tirx::make_const(offset_dtype, arena_top);
+  for (const tirx::VarNode *var : dynamic_vars) {
     const tirx::AllocBufferNode *alloc = allocations.at(var);
     int alignment = std::max(align_bytes, AscendScopeAlignBytes(alloc));
     cursor = AlignPrimExpr(cursor, alignment);
     plan.byte_offsets[var] = cursor;
-    PrimExpr buffer_end = cursor + GetBufferSizeBytes(alloc, offset_dtype);
-    total_size = max(total_size, buffer_end);
-    cursor = buffer_end;
-    if (ffi::GetRef<tirx::AllocBuffer>(alloc)
-            .ConstantAllocationSize()
-            .has_value())
-      constant_bytes =
-          constant_bytes + GetBufferSizeBytes(alloc, DataType::Int(64));
+    cursor = cursor + GetBufferSizeBytes(alloc, offset_dtype);
   }
-  plan.total_size = AlignPrimExpr(total_size, align_bytes);
-  arith::Analyzer analyzer;
-  PrimExpr simplified = analyzer.Simplify(constant_bytes);
-  if (const auto *imm = simplified.as<IntImmNode>())
-    plan.constant_arena_bytes = imm->value;
+  plan.total_size = AlignPrimExpr(cursor, align_bytes);
   return plan;
 }
 
@@ -300,27 +354,9 @@ public:
   }
 
   void SetPlan(MemoryPlan plan) {
-    constant_arena_bytes_ = plan.constant_arena_bytes;
     buffer_byte_offsets_ = std::move(plan.byte_offsets);
     merged_alloc_size_ = std::move(plan.total_size);
   }
-
-  void PlanNoReuse() {
-    SetPlan(BuildSequentialPlan(allocations_, align_bytes_));
-    if (!verbose_)
-      return;
-    LOG(DEBUG) << "No-Reuse Memory Allocation Plan for Ascend UB:";
-    LOG(DEBUG) << "  Total Merged Size: " << merged_alloc_size_ << " bytes";
-    for (const auto &[var, offset] : buffer_byte_offsets_)
-      LOG(DEBUG) << "    Buffer " << var->name_hint << " offset=" << offset;
-  }
-
-  /*! \brief Planned byte size of the merged arena, i.e. what codegen allocates.
-   */
-  const PrimExpr &MergedSize() const { return merged_alloc_size_; }
-
-  /*! \brief Constant arena of the plan, excluding dynamic extents. */
-  int64_t ConstantArenaBytes() const { return constant_arena_bytes_; }
 
 private:
   tirx::Stmt VisitStmt_(const tirx::AttrStmtNode *op) final {
@@ -498,7 +534,6 @@ private:
       "buf_dyn_shmem", PointerType(PrimType(DataType::UInt(8)), "shared.dyn")};
   std::string target_scope_;
   PrimExpr merged_alloc_size_{0};
-  int64_t constant_arena_bytes_{0};
   BufferByteOffsetMap buffer_byte_offsets_;
   std::unordered_map<tirx::Buffer, tirx::Buffer, ffi::ObjectPtrHash,
                      ffi::ObjectPtrEqual>
@@ -509,70 +544,56 @@ private:
 template <typename Planner>
 tirx::Stmt
 MergeAllocations(tirx::Stmt stmt, int align_bytes, bool verbose,
-                 bool disable_reuse, const Planner &planner, Target target,
+                 bool rewrite_allocations, const Planner &planner,
+                 const Target &target, bool has_simt_vf,
                  const std::unordered_set<std::string> &required_scopes = {}) {
   AllocateCollector collector;
   collector(stmt);
-  auto run = [&](SharedMemoryRewriter &rewriter,
-                 const AllocationMap &allocations,
-                 const AllocationOrder &allocation_order,
-                 const std::string &target_scope,
-                 const std::string &scope_key) {
-    if (disable_reuse ||
-        (target_scope == "shared.ss" && !required_scopes.count(target_scope))) {
-      rewriter.PlanNoReuse();
-    } else {
-      rewriter.SetPlan(planner(stmt, allocations, allocation_order,
-                               target_scope, align_bytes, verbose));
-    }
-    // Check the planned footprint against the physical capacity of the
-    // scope. The constant floor comes from the plan's arena, which already
-    // accounts for reuse and for taking the larger AIV.
-    CheckOnChipCapacity(scope_key, rewriter.MergedSize(),
-                        rewriter.ConstantArenaBytes(), target, stmt);
-    stmt = rewriter(std::move(stmt));
-  };
+  const bool check_capacity = TargetIsAscend(target);
+  auto process_scope =
+      [&](const std::string &scope_key, const AllocationMap &allocations,
+          const AllocationOrder &allocation_order,
+          const std::string &target_scope, const std::string &merged_name,
+          const std::string &merged_scope) {
+        if (allocations.empty())
+          return;
+        const bool should_rewrite =
+            rewrite_allocations &&
+            (allocations.size() > 1 || required_scopes.count(scope_key));
+        if (!should_rewrite && !check_capacity)
+          return;
+        MemoryPlan plan = planner(stmt, allocations, allocation_order,
+                                  target_scope, align_bytes, verbose);
+        if (check_capacity) {
+          CheckOnChipCapacity(scope_key, plan.total_size,
+                              plan.constant_arena_bytes, target, has_simt_vf);
+        }
+        if (!should_rewrite)
+          return;
+        SharedMemoryRewriter rewriter(allocations, verbose, align_bytes,
+                                      merged_name, merged_scope, target_scope);
+        rewriter.SetPlan(std::move(plan));
+        stmt = rewriter(std::move(stmt));
+      };
 
-  if (collector.dyn_shmem_allocs.size() > 1 ||
-      required_scopes.count("shared.dyn")) {
-    SharedMemoryRewriter rewriter(collector.dyn_shmem_allocs, verbose,
-                                  align_bytes);
-    run(rewriter, collector.dyn_shmem_allocs, collector.dyn_shmem_order, "",
-        "shared.dyn");
-  } else if (collector.dyn_shmem_allocs.size() == 1) {
-    // A lone UB allocation builds no arena, so it never reaches `run` above.
-    const tirx::AllocBufferNode *alloc =
-        collector.dyn_shmem_allocs.begin()->second;
-    CheckOnChipCapacity("shared.dyn",
-                        GetBufferSizeBytes(alloc, DataType::Int(64)), 0, target,
-                        stmt);
-  }
+  process_scope("shared.dyn", collector.dyn_shmem_allocs,
+                collector.dyn_shmem_order, "", "", "");
 
   std::vector<std::string> scopes;
   scopes.reserve(collector.ascend_scope_allocs.size());
   for (const auto &[scope, _] : collector.ascend_scope_allocs)
     scopes.push_back(scope);
   std::sort(scopes.begin(), scopes.end());
+  const AllocationOrder empty_order;
   for (const std::string &scope : scopes) {
     const AllocationMap &allocations = collector.ascend_scope_allocs.at(scope);
-    if (allocations.size() <= 1 && !required_scopes.count(scope)) {
-      // A lone L0/L1 allocation builds no arena either: check it directly.
-      if (allocations.size() == 1) {
-        const tirx::AllocBufferNode *alloc = allocations.begin()->second;
-        CheckOnChipCapacity(scope, GetBufferSizeBytes(alloc, DataType::Int(64)),
-                            0, target, stmt);
-      }
-      continue;
-    }
     auto order = collector.ascend_scope_order.find(scope);
-    const AllocationOrder empty_order;
     const AllocationOrder &allocation_order =
         order == collector.ascend_scope_order.end() ? empty_order
                                                     : order->second;
     std::string suffix = scope.substr(7);
-    SharedMemoryRewriter rewriter(allocations, verbose, align_bytes,
-                                  "buf_dyn_" + suffix, scope + ".dyn", scope);
-    run(rewriter, allocations, allocation_order, scope, scope);
+    process_scope(scope, allocations, allocation_order, scope,
+                  "buf_dyn_" + suffix, scope + ".dyn");
   }
   return stmt;
 }
