@@ -38,6 +38,8 @@ class BackendModule:
     host_codegens: Mapping[str, HostCodegen] = field(default_factory=dict)
     host_codegen_hooks: Mapping[str, tuple[HostCodegenHook, ...]] = field(default_factory=dict)
     callbacks: Mapping[str, BackendCallback] = field(default_factory=dict)
+    # Optional backend-owned compiler/ABI identity for the outer JIT cache.
+    cache_fingerprint: Callable[[Target, Mapping | None, list[str] | str | None], str] | None = None
 
     def __post_init__(self) -> None:
         target_kinds = tuple(self.target_kinds)

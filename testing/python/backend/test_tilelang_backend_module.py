@@ -17,6 +17,7 @@ def test_builtin_backend_modules_are_explicit():
         "metal": (("metal",), ["torch", "tvm_ffi"]),
         "webgpu": (("webgpu",), ["tvm_ffi"]),
         "ascend": (("ascend",), ["tvm_ffi", "cython"]),
+        "ascend_aicpu": (("ascend_aicpu",), ["tvm_ffi"]),
         "pto": (("ascend",), ["tvm_ffi", "pto"]),
     }
 
@@ -67,6 +68,7 @@ def test_backend_variants_require_target_predicates():
         ("llvm", "cpu", "llvm"),
         ("cuda", "cuda", "cuda"),
         ("hip", "rocm", "hip"),
+        ("ascend_aicpu", "ascend_aicpu", "ascend_aicpu"),
         ("metal", "metal", "metal"),
         ("webgpu", "webgpu", "webgpu"),
     ],

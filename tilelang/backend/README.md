@@ -125,7 +125,8 @@ The manifest currently declares:
 - one pass pipeline and one device-codegen entry for every owned target kind;
 - optional host-codegen entries and pre-codegen hooks;
 - the compatible shared execution backends in `auto` preference order;
-- FFI callbacks used by backend validation or target-toolchain integration.
+- FFI callbacks used by backend validation or target-toolchain integration;
+- an optional `cache_fingerprint` hook for backend-owned toolchain/ABI identity before outer JIT cache lookup.
 
 `register_backend()` validates the complete declaration and publishes it once.
 Backend packages are initialized during TileLang import, so the registry does
@@ -436,3 +437,7 @@ Shared native helpers with no target-runtime dependency belong in
   directory name: `tilelang/rocm`, for example, owns the TVM `hip` target kind.
 - Register manifests during normal package initialization, without maintaining
   a second lazy-loading registry.
+
+### Ascend AI CPU
+
+The `ascend_aicpu` manifest under `tilelang/ascend/aicpu/` owns a serial metadata dialect, pipeline and AI CPU device codegen. It reuses standard C/LLVM host codegen and `tvm_ffi`. The source emitter lives in `src/ascend/codegen/codegen_ascend_aicpu.h/.cc`; `src/ascend/codegen/rt_mod_ascend_aicpu.cc` extracts standard `FunctionInfo`, invokes compilation and constructs runtime modules. The native runtime `src/ascend/runtime/ascend_aicpu_module.cc` loads AArch64 device libraries through ACL, caches per-device function handles and launches on the caller stream. It does not add target dispatch to the shared engine or a dedicated JIT adapter. Its binary cache class and key construction live with the Ascend/PTO caches in `tilelang/cache/ascend_binary_cache.py`. See [AI CPU metadata kernels](../../docs/ascend/aicpu_readme.md).
