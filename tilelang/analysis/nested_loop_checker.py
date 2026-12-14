@@ -47,11 +47,10 @@ class _NestedLoopCheckVisitor(PyStmtExprVisitor):
             super().visit_for_(op)
             self.in_parallel_context = False
             return
-        elif is_pipelined_for(op):
-            if self.in_parallel_context:
-                raise ValueError(
-                    "[Tilelang Semantic Check] Pipelined loop cannot be nested inside a parallel loop. Please check your loop structure."
-                )
+        elif self.in_parallel_context and is_pipelined_for(op):
+            raise ValueError(
+                "[Tilelang Semantic Check] Pipelined loop cannot be nested inside a parallel loop. Please check your loop structure."
+            )
 
         super().visit_for_(op)
 
