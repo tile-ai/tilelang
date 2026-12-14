@@ -16,7 +16,9 @@
 #include "op/utils.h"
 #include "support/analyzer_context.h"
 #include "support/check.h"
-#include "support/tirx_compat.h"
+#include "op/tl_ops.h"
+#include "support/prim_expr_utils.h"
+#include "support/printer_utils.h"
 #include "transform/common/loop_fusion_utils.h"
 #include "transform/loop_partition.h"
 

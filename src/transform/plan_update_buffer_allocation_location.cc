@@ -22,7 +22,7 @@
 #include <vector>
 
 #include "support/check.h"
-#include "support/tirx_compat.h"
+#include "transform/common/tensor_access_lca.h"
 
 namespace tvm {
 namespace tl {

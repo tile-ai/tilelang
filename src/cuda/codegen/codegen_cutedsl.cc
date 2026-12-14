@@ -42,7 +42,8 @@
 #include "op/builtin.h"
 #include "op/operator.h"
 #include "support/check.h"
-#include "support/tirx_compat.h"
+#include "op/tl_ops.h"
+#include "support/prim_expr_utils.h"
 #include "transform/common/attr.h"
 
 namespace tvm {
@@ -3096,7 +3097,7 @@ void CodeGenTileLangCuTeDSL::Dispatch_(const TensorStoreObj *op) {
       (IsInt(value_elem) || IsUInt(value_elem)) ==
           (IsInt(buf_elem) || IsUInt(buf_elem))) {
     value_str = CastFromTo_(value_str, value_elem, buf_elem);
-    value_dtype = tl::WithLanes(buf_elem, value_dtype.lanes());
+    value_dtype = buf_elem.WithLanes(value_dtype.lanes());
   }
 
   int value_lanes = value_dtype.lanes();

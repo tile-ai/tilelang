@@ -10,7 +10,7 @@
 #include "op/builtin.h"
 #include "op/fill.h"
 #include "op/utils.h"
-#include "support/tirx_compat.h"
+#include "support/prim_expr_utils.h"
 
 #include <tvm/ir/prim/op.h>
 

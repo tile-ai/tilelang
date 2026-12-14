@@ -29,7 +29,7 @@
 #include <vector>
 
 #include "backend/common/codegen/codegen_source_base.h"
-#include "support/tirx_compat.h"
+#include "op/tl_ops.h"
 #include "support/tl_export.h"
 
 namespace tvm {

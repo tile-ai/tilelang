@@ -54,7 +54,8 @@
 #include "ascend/transform/vf_regions.h"
 #include "parallel_to_pto_utils.h"
 #include "support/analyzer_context.h"
-#include "support/tirx_compat.h"
+#include "op/tl_ops.h"
+#include "support/prim_expr_utils.h"
 
 namespace tvm {
 namespace tl {

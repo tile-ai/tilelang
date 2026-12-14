@@ -29,7 +29,8 @@
 #include "ascend/transform/vf_regions.h"
 #include "op/utils.h"
 #include "support/analyzer_context.h"
-#include "support/tirx_compat.h"
+#include "op/tl_ops.h"
+#include "support/prim_expr_utils.h"
 
 #include <functional>
 #include <tuple>
@@ -223,7 +224,7 @@ class AscendSimdVFLowerParallel : public StmtExprMutator {
   PrimVar MakeReg(PrimType dtype) {
     std::string name = "vreg_" + std::to_string(frag_counter_++);
     int vl = ComputeVRegSize(dtype);
-    return PrimVar(name, WithLanes(dtype, vl));
+    return PrimVar(name, dtype.WithLanes(vl));
   }
 
   static Stmt MakeSeq(Array<Stmt> seq) {

@@ -17,7 +17,8 @@
 #include "span_utils.h"
 #include "support/analyzer_context.h"
 #include "support/check.h"
-#include "support/tirx_compat.h"
+#include "op/tl_ops.h"
+#include "support/prim_expr_utils.h"
 #include "transform/common/attr.h"
 
 #include <tvm/ffi/extra/structural_equal.h>
@@ -2544,7 +2545,7 @@ bool CodeGenTileLangPTO::NeedsCastptr_(const VarObj *buffer_var,
     return false;
   }
   if (IsFloat4E2M1FN(storage_dtype) && storage_dtype.lanes() == 1 &&
-      HandleTypeMatch_(buffer_var, tl::WithLanes(storage_dtype, 2))) {
+      HandleTypeMatch_(buffer_var, storage_dtype.WithLanes(2))) {
     return false;
   }
   // Signedness is part of the authored PTO pointer type. Do not treat

@@ -4,7 +4,7 @@
  */
 
 #include "swizzle_mode.h"
-#include "support/tirx_compat.h"
+#include "support/printer_utils.h"
 
 #include <tvm/ffi/reflection/accessor.h>
 #include <tvm/ffi/reflection/creator.h>

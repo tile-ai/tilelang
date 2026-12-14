@@ -50,7 +50,8 @@
 
 #include "buffer_addresses.h"
 #include "op/builtin.h"
-#include "support/tirx_compat.h"
+#include "op/tl_ops.h"
+#include "support/prim_expr_utils.h"
 #include "transform/common/attr.h"
 #include "transform/common/stmt_attr_utils.h"
 

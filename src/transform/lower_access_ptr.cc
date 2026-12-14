@@ -19,7 +19,6 @@
 #include "../op/builtin.h"
 #include "common/access_ptr_utils.h"
 #include "support/check.h"
-#include "support/tirx_compat.h"
 
 namespace tvm {
 namespace tl {

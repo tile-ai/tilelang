@@ -11,7 +11,7 @@
 #include "../layout/layout.h"
 #include "builtin.h"
 #include "support/check.h"
-#include "support/tirx_compat.h"
+#include "support/printer_utils.h"
 #include "utils.h"
 
 namespace tvm {

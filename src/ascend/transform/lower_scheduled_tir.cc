@@ -61,7 +61,8 @@
 #include "op/builtin.h"
 #include "op/utils.h"
 #include "support/check.h"
-#include "support/tirx_compat.h"
+#include "op/tl_ops.h"
+#include "support/prim_expr_utils.h"
 #include "transform/common/attr.h"
 #include "transform/common/stmt_attr_utils.h"
 
@@ -79,13 +80,6 @@ using ffi::Optional;
 using ffi::String;
 
 namespace {
-
-SeqStmt AsSeqStmt(Stmt stmt) {
-  if (auto seq = stmt.as<SeqStmt>()) {
-    return seq.value();
-  }
-  return SeqStmt({std::move(stmt)});
-}
 
 SeqStmt FlattenSeq(const Array<Stmt> &statements) {
   Array<Stmt> flat;
@@ -614,7 +608,6 @@ private:
 class ConditionalLetCollector : public StmtExprVisitor {
 public:
   static Map<Var, TensorVar> Collect(const Stmt &stmt) {
-    tl::RegisterTileLangMemoryScopes();
     auto collector = ffi::make_object<ConditionalLetCollector>();
     collector->Visit(stmt);
     return std::move(collector->buffers_);

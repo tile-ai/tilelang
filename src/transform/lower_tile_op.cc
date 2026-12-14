@@ -51,7 +51,8 @@
 #include "loop_partition.h"
 #include "support/analyzer_context.h"
 #include "support/check.h"
-#include "support/tirx_compat.h"
+#include "op/tl_ops.h"
+#include "support/prim_expr_utils.h"
 
 #include "cuda/transform/ptx_async_copy_injector.h"
 
@@ -1369,7 +1370,6 @@ private:
 
     AddWorkspaceCallback add_workspace_callback = [this](int num_elem,
                                                          PrimType dtype) -> Expr {
-      RegisterTileLangMemoryScopes();
       TensorType ws_ty({IntImm::Int32(num_elem)}, dtype,
                        runtime::MemoryScope::Get("shared.dyn"));
       TensorVar workspace("workspace", std::move(ws_ty));

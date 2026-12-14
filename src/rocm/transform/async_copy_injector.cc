@@ -24,7 +24,7 @@
 #include "rocm/op/builtin.h"
 #include "support/analyzer_context.h"
 #include "support/check.h"
-#include "support/tirx_compat.h"
+#include "support/prim_expr_utils.h"
 
 namespace tvm {
 namespace tl {

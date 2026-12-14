@@ -42,7 +42,8 @@
 #include "./multi_buffer.h"
 #include "ascend/transform/attr.h"
 #include "support/check.h"
-#include "support/tirx_compat.h"
+#include "op/tl_ops.h"
+#include "support/prim_expr_utils.h"
 #include "transform/common/assume.h"
 #include "transform/common/attr.h"
 
@@ -72,7 +73,6 @@ inline bool IsScheduleGuardAttribute(const ffi::String &key) {
 inline bool IsScheduleGuardRegion(const RegionStmtObj *op) {
   return op != nullptr &&
          (op->op.same_as(tl::region_op::volatile_scope()) ||
-          op->op.same_as(tl::region_op::coproc_scope()) ||
           op->op.same_as(tl::region_op::pipeline_exec_scope()));
 }
 

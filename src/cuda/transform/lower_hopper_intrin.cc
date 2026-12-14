@@ -26,7 +26,7 @@
 #include "cuda/op/builtin.h"
 #include "cuda/runtime.h"
 #include "support/check.h"
-#include "support/tirx_compat.h"
+#include "support/prim_expr_utils.h"
 
 namespace tvm {
 namespace tl {
@@ -45,7 +45,6 @@ public:
 
   static tirx::Function Substitute(tirx::Function f,
                                    bool disable_shuffle_elect) {
-    RegisterTileLangMemoryScopes();
     auto substituter =
         ffi::make_object<LowerHopperIntrin>(disable_shuffle_elect);
     auto new_body_res = substituter->Mutate(

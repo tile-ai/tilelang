@@ -30,7 +30,6 @@
 
 #include "backend/common/codegen/codegen_source_base.h"
 #include "support/check.h"
-#include "support/tirx_compat.h"
 #include "support/tl_export.h"
 
 namespace tvm {

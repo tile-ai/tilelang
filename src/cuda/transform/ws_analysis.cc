@@ -18,7 +18,7 @@
 #include "op/gemm_sp.h"
 #include "op/operator.h"
 #include "op/utils.h"
-#include "support/tirx_compat.h"
+#include "op/tl_ops.h"
 #include "transform/common/stmt_attr_utils.h"
 #include "transform/common/warp_specialize.h"
 

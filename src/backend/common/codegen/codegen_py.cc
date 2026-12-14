@@ -15,7 +15,8 @@
 
 #include "backend/common/codegen/codegen_utils.h"
 #include "support/check.h"
-#include "support/tirx_compat.h"
+#include "op/tl_ops.h"
+#include "support/prim_expr_utils.h"
 
 namespace tvm {
 namespace codegen {

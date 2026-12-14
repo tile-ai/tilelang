@@ -8,7 +8,7 @@
 #include "backend/common/target_utils.h"
 #include "op/reducer.h"
 #include "support/check.h"
-#include "support/tirx_compat.h"
+#include "support/prim_expr_utils.h"
 
 #include <tvm/tirx/op/abi.h>
 #include <tvm/tirx/op/memory.h>

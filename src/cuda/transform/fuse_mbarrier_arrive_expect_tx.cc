@@ -16,7 +16,6 @@
 
 #include "cuda/op/builtin.h"
 #include "support/check.h"
-#include "support/tirx_compat.h"
 #include "transform/merge_if_stmt.h"
 
 namespace tvm {

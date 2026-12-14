@@ -20,7 +20,7 @@
 #include "../op/utils.h"
 #include "common/attr.h"
 #include "support/check.h"
-#include "support/tirx_compat.h"
+#include "op/tl_ops.h"
 
 namespace tvm {
 namespace tl {

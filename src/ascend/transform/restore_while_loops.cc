@@ -40,7 +40,7 @@
 
 #include "op/utils.h"
 #include "support/analyzer_context.h"
-#include "support/tirx_compat.h"
+#include "support/prim_expr_utils.h"
 #include "transform/common/stmt_attr_utils.h"
 
 namespace tvm {
@@ -281,7 +281,6 @@ private:
           While(IntImm::Bool(true), FlattenSeq({simplified_body}), for_node->loc));
     }
 
-    tl::RegisterTileLangMemoryScopes();
     PrimType loop_ty = loop_var->ty.as_or_throw<PrimType>();
     PrimExpr zero_index = IntImm::Int32(0);
     TensorType counter_ty({IntImm::Int32(1)}, loop_ty,

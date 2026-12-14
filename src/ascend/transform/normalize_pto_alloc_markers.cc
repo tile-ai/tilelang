@@ -50,7 +50,8 @@
 #include "ascend/transform/vf_regions.h"
 #include "ascend/transform/vmi_alloc.h"
 #include "support/check.h"
-#include "support/tirx_compat.h"
+#include "op/tl_ops.h"
+#include "support/prim_expr_utils.h"
 
 namespace tvm {
 namespace tl {
@@ -112,16 +113,6 @@ Stmt InsertCarriers(Stmt body,
     body = vmi::MakeAllocKindCarrier(it->first, it->second, std::move(body));
   }
   return body;
-}
-
-void FlattenSeqAppend(const Stmt &stmt, Array<Stmt> *out) {
-  if (const auto *seq = stmt.as<SeqStmtObj>()) {
-    for (const Stmt &s : seq->seq) {
-      FlattenSeqAppend(s, out);
-    }
-  } else {
-    out->push_back(stmt);
-  }
 }
 
 // Validate carriers that exist before normalization. Collection proves that

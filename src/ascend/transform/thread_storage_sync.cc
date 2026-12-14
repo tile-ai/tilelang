@@ -76,7 +76,7 @@
 #include "op/builtin.h"
 #include "support/analyzer_context.h"
 #include "support/check.h"
-#include "support/tirx_compat.h"
+#include "support/prim_expr_utils.h"
 
 namespace tvm {
 namespace tl {
@@ -1194,28 +1194,6 @@ struct TileLangThreadSyncPlanner : public ConstrVisitor {
   }
 
   ffi::Optional<VisitInterrupt> Visit_(const RegionStmtObj *op) final {
-    if (op->op.same_as(tl::region_op::coproc_scope())) {
-      bool pushed = false;
-      if (op->args.size() >= 2U && !op->body_params.empty()) {
-        std::string tag = "coproc";
-        if (const auto *s = op->args[0].as<StringImmObj>()) {
-          tag = std::string(s->value);
-        }
-        if (auto ext = op->args[1].as<PrimExpr>()) {
-          env_threads_.push_back(ThreadAxis{
-              op->body_params[0],
-              Range::FromMinExtent(MakeZero(ext.value().ty()), ext.value()),
-              std::move(tag)});
-          pushed = true;
-        }
-      }
-      auto intr = ConstrVisitor::Visit_(op);
-      if (pushed) {
-        env_threads_.pop_back();
-      }
-      return intr;
-    }
-
     if (op->op.same_as(tirx::launch_thread_op()) && op->args.size() >= 2U &&
         !op->body_params.empty()) {
       std::string tag(op->args[0].as_or_throw<StringImm>()->value);
@@ -2285,7 +2263,6 @@ tirx::Function AscendThreadSync(tirx::Function func,
 namespace transform {
 
 tvm::transform::Pass AscendThreadSync(const ffi::String &storage_scope) {
-  RegisterTileLangMemoryScopes();
   auto pass_func = [storage_scope = std::string(storage_scope.data(),
                                                 storage_scope.size())](
                        tirx::Function f, IRModule m,

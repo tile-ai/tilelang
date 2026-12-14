@@ -8,6 +8,7 @@
 #include <cstdint>
 #include <functional>
 #include <limits>
+#include <numeric>
 #include <optional>
 #include <sstream>
 #include <string>
@@ -26,7 +27,8 @@
 
 #include "support/analyzer_context.h"
 #include "support/check.h"
-#include "support/tirx_compat.h"
+#include "support/prim_expr_utils.h"
+#include "support/printer_utils.h"
 #include "utils.h"
 
 namespace tvm {
@@ -1119,7 +1121,7 @@ Fragment FragmentNode::DeReplicate() const {
   auto rep_size = AsConstInt(ReplicateExtent());
   auto idx_size = AsConstInt(OutputShape()[0]);
   if (rep_size && idx_size) {
-    factor = static_cast<int>(ZeroAwareGCD(*rep_size, *idx_size));
+    factor = static_cast<int>(std::gcd(*rep_size, *idx_size));
   }
   if (factor == 1)
     return GetRef<Fragment>(this);

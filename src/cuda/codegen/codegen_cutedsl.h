@@ -28,7 +28,6 @@
 
 #include "backend/common/codegen/codegen_py.h"
 #include "support/check.h"
-#include "support/tirx_compat.h"
 
 namespace tvm {
 namespace codegen {

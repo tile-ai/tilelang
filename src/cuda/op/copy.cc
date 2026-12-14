@@ -6,7 +6,8 @@
 #include "op/copy.h"
 #include "support/analyzer_context.h"
 #include "support/check.h"
-#include "support/tirx_compat.h"
+#include "op/tl_ops.h"
+#include "support/prim_expr_utils.h"
 #include <tvm/ffi/extra/structural_equal.h>
 #include <tvm/ir/prim/op.h>
 #include <tvm/ir/transform.h>
@@ -59,7 +60,6 @@ Expr MakeTvmAccessPtr(const TensorVar &tensor, int rw_mask, PrimExpr offset,
 }
 
 PtrType MakeTmaDescType() {
-  RegisterTileLangMemoryScopes();
   return PtrType(CuTensorMapType(), runtime::MemoryScope::Get("grid_constant"));
 }
 

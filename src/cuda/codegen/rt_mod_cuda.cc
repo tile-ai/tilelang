@@ -32,7 +32,6 @@
 #include "cuda/runtime_module.h"
 #include "op/builtin.h"
 #include "support/check.h"
-#include "support/tirx_compat.h"
 #include "transform/common/attr.h"
 
 namespace tvm {

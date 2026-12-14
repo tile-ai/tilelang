@@ -46,6 +46,7 @@
 #include <algorithm>
 #include <cstdint>
 #include <iostream>
+#include <numeric>
 #include <optional>
 #include <unordered_map>
 #include <utility>
@@ -60,7 +61,8 @@
 #include "common/loop_vectorization_utils.h"
 #include "support/analyzer_context.h"
 #include "support/check.h"
-#include "support/tirx_compat.h"
+#include "op/tl_ops.h"
+#include "support/prim_expr_utils.h"
 
 namespace tvm {
 namespace tl {
@@ -329,12 +331,12 @@ public:
     vector_size_ = SelectVectorSize(constraints, has_seq_stmt, verbose);
     if (!defer_cast_constraints) {
       vector_size_ =
-          static_cast<int>(ZeroAwareGCD(vector_size_, constraints.call_min));
+          static_cast<int>(std::gcd(vector_size_, constraints.call_min));
     }
 
     // The vector width must divide the innermost loop's trip count.
     vector_size_ =
-        static_cast<int>(ZeroAwareGCD(loop_extent_vector_size_, vector_size_));
+        static_cast<int>(std::gcd(loop_extent_vector_size_, vector_size_));
 
     if (verbose) {
       std::cerr << "=== Final vector_size: " << vector_size_ << " ===" << "\n";
@@ -427,34 +429,34 @@ private:
         break;
       case VectorConstraintKind::kCall:
         summary.call_min =
-            static_cast<int>(ZeroAwareGCD(summary.call_min, info.vector_size));
+            static_cast<int>(std::gcd(summary.call_min, info.vector_size));
         summary.non_cast_call_min = static_cast<int>(
-            ZeroAwareGCD(summary.non_cast_call_min, info.vector_size));
+            std::gcd(summary.non_cast_call_min, info.vector_size));
         break;
       case VectorConstraintKind::kCast:
         summary.call_min =
-            static_cast<int>(ZeroAwareGCD(summary.call_min, info.vector_size));
+            static_cast<int>(std::gcd(summary.call_min, info.vector_size));
         break;
       case VectorConstraintKind::kLocal:
         summary.local_min =
-            static_cast<int>(ZeroAwareGCD(summary.local_min, info.vector_size));
+            static_cast<int>(std::gcd(summary.local_min, info.vector_size));
         summary.deferred_accesses.push_back(info);
         break;
       case VectorConstraintKind::kMemory:
         summary.memory_min = static_cast<int>(
-            ZeroAwareGCD(summary.memory_min, info.vector_size));
+            std::gcd(summary.memory_min, info.vector_size));
         summary.has_memory_access = true;
         break;
       case VectorConstraintKind::kBroadcastLoad:
         summary.broadcast_load_min = static_cast<int>(
-            ZeroAwareGCD(summary.broadcast_load_min, info.vector_size));
+            std::gcd(summary.broadcast_load_min, info.vector_size));
         summary.deferred_accesses.push_back(info);
         break;
       }
     }
     if (verbose) {
       int legacy_local_fragment_min = static_cast<int>(
-          ZeroAwareGCD(summary.local_min, summary.broadcast_load_min));
+          std::gcd(summary.local_min, summary.broadcast_load_min));
       std::cerr << "  Computed mins: local_fragment_min="
                 << legacy_local_fragment_min
                 << ", memory_min=" << summary.memory_min
@@ -490,7 +492,7 @@ private:
                                inner_for_.value()->begin)) {
         int old_vector_size = vector_size;
         vector_size =
-            static_cast<int>(ZeroAwareGCD(vector_size, info.vector_size));
+            static_cast<int>(std::gcd(vector_size, info.vector_size));
         if (verbose) {
           std::cerr << "  [Re-validate] Local buffer '" << buffer->name
                     << "' not invariant at vector_size=" << old_vector_size
@@ -512,18 +514,18 @@ private:
       return 1;
     }
     int deferred_min = static_cast<int>(
-        ZeroAwareGCD(summary.local_min, summary.broadcast_load_min));
+        std::gcd(summary.local_min, summary.broadcast_load_min));
     int selected;
     if (has_seq_stmt) {
-      selected = static_cast<int>(ZeroAwareGCD(
-          ZeroAwareGCD(deferred_min, summary.memory_min), summary.call_min));
+      selected = static_cast<int>(std::gcd(
+          std::gcd(deferred_min, summary.memory_min), summary.call_min));
       if (verbose) {
         std::cerr << "  [Strategy] Has SeqStmt, using conservative GCD of all"
                   << " -> vector_size=" << selected << "\n";
       }
     } else if (summary.has_memory_access) {
       selected = static_cast<int>(
-          ZeroAwareGCD(summary.memory_min, summary.non_cast_call_min));
+          std::gcd(summary.memory_min, summary.non_cast_call_min));
       if (verbose) {
         std::cerr << "  [Strategy] Has memory buffers (simple case), using "
                   << "memory_min=" << summary.memory_min
@@ -535,7 +537,7 @@ private:
                                             verbose);
     } else {
       selected =
-          static_cast<int>(ZeroAwareGCD(deferred_min, summary.call_min));
+          static_cast<int>(std::gcd(deferred_min, summary.call_min));
       if (verbose) {
         std::cerr << "  [Strategy] Only local/fragment buffers, using "
                      "GCD(local_fragment_min, call_node_min)="
@@ -560,7 +562,7 @@ private:
         return std::nullopt;
       }
       loop_extent_vector_size_ =
-          static_cast<int>(ZeroAwareGCD(initial_vector_size_, *extent_opt));
+          static_cast<int>(std::gcd(initial_vector_size_, *extent_opt));
     }
 
     auto scope = analyzer_->WithScope();
@@ -810,7 +812,7 @@ private:
         max_lanes = std::min(target_lanes, source_lanes);
       }
       cast_vector_size =
-          static_cast<int>(ZeroAwareGCD(max_lanes, initial_vector_size_));
+          static_cast<int>(std::gcd(max_lanes, initial_vector_size_));
     }
     if (inner_for_.has_value() && inner_for_extent_.has_value() &&
         rbits_opt.has_value()) {
@@ -1026,7 +1028,7 @@ private:
                                                   target_.value())
                          : GetDefaultMaxAtomicVectorSize(dtype);
     int vector_size =
-        static_cast<int>(ZeroAwareGCD(loop_extent_vector_size_, max_atomic));
+        static_cast<int>(std::gcd(loop_extent_vector_size_, max_atomic));
     while (vector_size > 1 &&
            !IndicesCanVectorize(offset, Var(inner_for_.value()->var),
                                 inner_for_extent_.value(), vector_size,
@@ -1096,7 +1098,7 @@ private:
         dtype_lane_bound = 1;
       }
       access_vec_size =
-          static_cast<int>(ZeroAwareGCD(access_vec_size, dtype_lane_bound));
+          static_cast<int>(std::gcd(access_vec_size, dtype_lane_bound));
     }
 
     if (layout_opt.has_value()) {
@@ -1106,7 +1108,7 @@ private:
         if (auto contig_int = AsConstInt(contig);
             contig_int.has_value() && *contig_int > 1) {
           access_vec_size =
-              static_cast<int>(ZeroAwareGCD(access_vec_size, *contig_int));
+              static_cast<int>(std::gcd(access_vec_size, *contig_int));
         }
       }
     }
@@ -1182,7 +1184,7 @@ private:
     }
 
     int elem_bits = buffer.dtype().bits() * buffer.dtype().lanes();
-    int min_vec_size = static_cast<int>(ZeroAwareGCD(
+    int min_vec_size = static_cast<int>(std::gcd(
         buffer_vec_size, elem_bits > 0 ? (vector_load_bits_max_ / elem_bits) : 1));
     if (min_vec_size <= 0) {
       min_vec_size = 1;

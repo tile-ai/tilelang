@@ -29,7 +29,7 @@
 #include "op/copy.h"
 #include "op/operator.h"
 #include "op/utils.h"
-#include "support/tirx_compat.h"
+#include "support/prim_expr_utils.h"
 #include "transform/common/constr_visitor.h"
 #include "transform/common/pipeline_utils.h"
 #include "transform/common/warp_specialize.h"

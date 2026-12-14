@@ -16,7 +16,7 @@
 #include <tvm/tirx/stmt_functor.h>
 
 #include "support/check.h"
-#include "support/tirx_compat.h"
+#include "support/prim_expr_utils.h"
 
 #if defined(_MSC_VER)
 #define TILELANG_COMPILER_UNREACHABLE() __assume(0)

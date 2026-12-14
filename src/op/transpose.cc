@@ -12,7 +12,8 @@
 #include <tvm/ir/prim/op.h>
 
 #include "support/check.h"
-#include "support/tirx_compat.h"
+#include "support/prim_expr_utils.h"
+#include "support/printer_utils.h"
 #include "utils.h"
 
 namespace tvm {

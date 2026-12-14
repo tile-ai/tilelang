@@ -64,7 +64,8 @@
 #include "op/utils.h"
 #include "support/analyzer_context.h"
 #include "support/check.h"
-#include "support/tirx_compat.h"
+#include "op/tl_ops.h"
+#include "support/prim_expr_utils.h"
 
 namespace tvm {
 namespace tl {
@@ -76,13 +77,6 @@ namespace {
 
 using VarSet =
     std::unordered_set<Var, ffi::ObjectPtrHash, ffi::ObjectPtrEqual>;
-
-inline SeqStmt AsSeqStmt(Stmt stmt) {
-  if (auto seq = stmt.as<SeqStmt>()) {
-    return seq.value();
-  }
-  return SeqStmt({std::move(stmt)});
-}
 
 inline SeqStmt FlattenSeq(const ffi::Array<Stmt> &statements) {
   ffi::Array<Stmt> flat;
@@ -816,7 +810,6 @@ private:
       return true;
     };
 
-    tl::RegisterTileLangMemoryScopes();
     std::vector<CounterGroup> groups;
     int next_counter_group_id = 1;
     for (PreparedStorage &storage : *storages) {
@@ -1380,7 +1373,6 @@ PlanCounterProtocols(const ScheduledTIR &scheduled, const MultiBufferPlan &plan,
     protocol.storages.push_back(info.storage);
   }
 
-  tl::RegisterTileLangMemoryScopes();
   for (auto &[_, protocol] : protocols) {
     (void)_;
     const MultiBufferInfo &info = *protocol.info;

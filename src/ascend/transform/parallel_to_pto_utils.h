@@ -39,7 +39,7 @@
 #include "ascend/layout/pto_parallel_layout.h"
 #include "support/analyzer_context.h"
 #include "support/check.h"
-#include "support/tirx_compat.h"
+#include "op/tl_ops.h"
 
 namespace tvm {
 namespace tl {

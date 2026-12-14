@@ -16,7 +16,7 @@
 #include "metal/op/utils.h"
 #include "metal/target_utils.h"
 #include "op/utils.h"
-#include "support/tirx_compat.h"
+#include "support/prim_expr_utils.h"
 
 namespace tvm {
 namespace tl {

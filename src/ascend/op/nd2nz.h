@@ -9,7 +9,7 @@
 #include <string>
 #include <tvm/tirx/expr.h>
 
-#include "support/tirx_compat.h"
+#include "support/prim_expr_utils.h"
 
 namespace tvm::tl {
 

@@ -25,7 +25,6 @@
 
 #include "backend/common/codegen/codegen_c_base.h"
 #include "support/check.h"
-#include "support/tirx_compat.h"
 
 namespace tvm {
 namespace codegen {

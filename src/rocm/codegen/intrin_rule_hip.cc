@@ -12,7 +12,7 @@
 #include <string>
 
 #include "support/check.h"
-#include "support/tirx_compat.h"
+#include "support/prim_expr_utils.h"
 
 namespace tvm {
 namespace codegen {

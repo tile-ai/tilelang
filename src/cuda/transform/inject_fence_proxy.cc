@@ -24,7 +24,7 @@
 #include "cuda/op/builtin.h"
 #include "cuda/target_utils.h"
 #include "support/check.h"
-#include "support/tirx_compat.h"
+#include "support/prim_expr_utils.h"
 
 namespace tvm {
 namespace tl {

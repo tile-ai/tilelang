@@ -6,7 +6,8 @@
 #include "op/atomic_add.h"
 #include "support/analyzer_context.h"
 #include "support/check.h"
-#include "support/tirx_compat.h"
+#include "op/tl_ops.h"
+#include "support/prim_expr_utils.h"
 #include <tvm/ffi/extra/structural_equal.h>
 #include <tvm/ir/prim/op.h>
 #include <tvm/runtime/logging.h>
@@ -345,7 +346,6 @@ struct AtomicAdd {
     desc.interleave = static_cast<int>(CU_TENSOR_MAP_INTERLEAVE_NONE);
     shared_tensor = plan.shared_tensor;
 
-    RegisterTileLangMemoryScopes();
     Call create_descriptor(
         PtrType(CuTensorMapType(), runtime::MemoryScope::Get("grid_constant")),
         create_tma_descriptor(), desc.EncodeCallArgs());

@@ -10,7 +10,7 @@
 
 #include "support/analyzer_context.h"
 #include "support/check.h"
-#include "support/tirx_compat.h"
+#include "support/printer_utils.h"
 #include <algorithm>
 #include <tvm/ffi/reflection/registry.h>
 #include <tvm/ir/prim/op.h>

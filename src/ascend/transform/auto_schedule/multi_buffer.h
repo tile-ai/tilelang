@@ -54,7 +54,7 @@
 #include "ascend/transform/attr.h"
 #include "op/builtin.h"
 #include "op/utils.h"
-#include "support/tirx_compat.h"
+#include "op/tl_ops.h"
 #include "transform/common/assume.h"
 #include "transform/common/attr.h"
 #include "transform/common/stmt_attr_utils.h"

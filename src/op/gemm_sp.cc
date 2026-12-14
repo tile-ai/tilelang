@@ -18,7 +18,9 @@
 #include "backend/common/target_utils.h"
 #include "builtin.h"
 #include "support/check.h"
-#include "support/tirx_compat.h"
+#include "op/tl_ops.h"
+#include "support/prim_expr_utils.h"
+#include "support/printer_utils.h"
 #include "utils.h"
 
 namespace tvm {

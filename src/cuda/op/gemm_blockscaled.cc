@@ -18,7 +18,7 @@
 #include "op/tcgen5_meta.h"
 #include "op/utils.h"
 #include "span_utils.h"
-#include "support/tirx_compat.h"
+#include "op/tl_ops.h"
 
 namespace tvm {
 namespace tl {

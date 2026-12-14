@@ -12,10 +12,12 @@
 #include <tvm/ir/stmt.h>
 #include <tvm/runtime/device_api.h>
 #include <tvm/runtime/logging.h>
+#include <tvm/tirx/analysis.h>
 #include <tvm/tirx/op/abi.h>
 #include <tvm/tirx/op/memory.h>
 #include <tvm/tirx/type.h>
 
+#include <optional>
 #include <sstream>
 #include <string>
 #include <unordered_map>
@@ -24,7 +26,7 @@
 #include <vector>
 
 #include "support/check.h"
-#include "support/tirx_compat.h"
+#include "support/prim_expr_utils.h"
 
 namespace tvm {
 namespace tl {
@@ -136,6 +138,65 @@ bool IsFloat8E5M2Family(const PrimType& ty) {
   return code == DLDataTypeCode::kDLFloat8_e5m2 || code == DLDataTypeCode::kDLFloat8_e5m2fnuz;
 }
 
+std::optional<std::pair<Var, PrimExpr>> TryBindLinearIntExpr(
+    const PrimExpr& lhs, const PrimExpr& rhs, const ffi::Array<Var>& target_vars,
+    sym::AnalyzerObj* analyzer) {
+  if (target_vars.empty()) return std::nullopt;
+  ffi::Array<PrimVar> prim_vars;
+  prim_vars.reserve(target_vars.size());
+  for (const Var& v : target_vars) {
+    if (auto pv = v.as<PrimVar>()) {
+      prim_vars.push_back(pv.value());
+    }
+  }
+  if (prim_vars.empty()) return std::nullopt;
+
+  PrimExpr diff = lhs - rhs;
+  if (analyzer != nullptr) {
+    diff = analyzer->Simplify(diff);
+  }
+  ffi::Array<PrimExpr> coeffs = tirx::DetectLinearEquation(diff, prim_vars);
+  if (coeffs.size() != prim_vars.size() + 1) {
+    return std::nullopt;
+  }
+
+  // Look for an equation involving exactly one target variable with constant non-zero coeff.
+  int active_idx = -1;
+  int64_t active_coeff = 0;
+  for (size_t i = 0; i < prim_vars.size(); ++i) {
+    PrimExpr c = analyzer != nullptr ? analyzer->Simplify(coeffs[i]) : coeffs[i];
+    auto c_int = AsConstInt(c);
+    if (c_int.has_value() && *c_int == 0) {
+      continue;
+    }
+    if (active_idx != -1 || !c_int.has_value()) {
+      return std::nullopt;
+    }
+    active_idx = static_cast<int>(i);
+    active_coeff = *c_int;
+  }
+  if (active_idx < 0 || active_coeff == 0) {
+    return std::nullopt;
+  }
+
+  PrimExpr constant = coeffs[prim_vars.size()];
+  PrimExpr numer = -constant;
+  if (active_coeff < 0) {
+    numer = constant;
+    active_coeff = -active_coeff;
+  }
+  PrimExpr solved =
+      active_coeff == 1 ? numer : prim::FloorDiv(numer, MakeConst(numer.ty(), active_coeff));
+  if (analyzer != nullptr) {
+    solved = analyzer->Simplify(solved);
+  }
+  Var target = prim_vars[active_idx];
+  if (solved.ty() != target.as_or_throw<PrimExpr>().ty()) {
+    solved = prim::Cast(target.as_or_throw<PrimExpr>().ty(), solved);
+  }
+  return std::make_pair(target, solved);
+}
+
 }  // namespace
 
 std::vector<Var> TVMFFIABIBuilder::GetUndefVars(const std::vector<PrimExpr>& args) {
@@ -212,7 +273,7 @@ bool TVMFFIABIBuilder::BindNullable(const Expr& arg, const Expr& value,
                  << val_p << "`";
     }
     ffi::Array<Var> undefs(undef_vec.begin(), undef_vec.end());
-    auto sol = tl::TryBindLinearIntExpr(arg_p, val_p, undefs, analyzer_.get());
+    auto sol = TryBindLinearIntExpr(arg_p, val_p, undefs, analyzer_.get());
     ICHECK(sol.has_value()) << "Unable to solve variables " << undefs << " from equation `"
                             << arg_p << " == " << val_p << "`";
     BindVar(sol->first.get(), sol->second);

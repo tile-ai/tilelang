@@ -56,7 +56,8 @@
 #include "span_utils.h"
 #include "support/analyzer_context.h"
 #include "support/check.h"
-#include "support/tirx_compat.h"
+#include "op/tl_ops.h"
+#include "support/prim_expr_utils.h"
 #include "transform/common/attr.h"
 #include "transform/common/loop_fusion_utils.h"
 #include "transform/common/pipeline_utils.h"
@@ -72,13 +73,6 @@ using namespace tirx;
 using namespace ffi;
 
 namespace {
-
-static SeqStmt AsSeqStmt(const Stmt &stmt) {
-  if (const auto *seq = stmt.as<SeqStmtObj>()) {
-    return GetRef<SeqStmt>(seq);
-  }
-  return SeqStmt({stmt});
-}
 
 int64_t GetElementStorageBits(PrimType dtype) {
   // Layout aliasing must be reasoned about in logical storage bits per element,

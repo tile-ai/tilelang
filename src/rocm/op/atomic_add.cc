@@ -6,7 +6,7 @@
 #include "op/atomic_add.h"
 #include "support/analyzer_context.h"
 #include "support/check.h"
-#include "support/tirx_compat.h"
+#include "support/prim_expr_utils.h"
 #include <tvm/ffi/extra/structural_equal.h>
 #include <tvm/ir/prim/op.h>
 #include <tvm/tirx/stmt.h>

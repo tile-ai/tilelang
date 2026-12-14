@@ -12,7 +12,8 @@
 #include <tvm/runtime/logging.h>
 
 #include "span_utils.h"
-#include "support/tirx_compat.h"
+#include "op/tl_ops.h"
+#include "support/printer_utils.h"
 #include "utils.h"
 
 namespace tvm {

@@ -48,7 +48,6 @@
 #include "./auto_schedule/scheduled_tir.h"
 #include "./auto_schedule/task_analysis.h"
 #include "support/check.h"
-#include "support/tirx_compat.h"
 
 namespace tvm {
 namespace tl {

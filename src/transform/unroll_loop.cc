@@ -33,7 +33,7 @@
 #include "../op/utils.h"
 #include "common/stmt_attr_utils.h"
 #include "support/check.h"
-#include "support/tirx_compat.h"
+#include "support/prim_expr_utils.h"
 
 namespace tvm {
 namespace tl {
@@ -149,16 +149,6 @@ class TargetedLoopBreakDetector : public StmtExprVisitor {
 bool IsLocalOrWarpScope(const runtime::MemoryScope &scope) {
   const std::string name = scope.name();
   return name == "local" || name.rfind("local.", 0) == 0 || name == "warp";
-}
-
-void FlattenSeqAppend(const Stmt &stmt, Array<Stmt> *out) {
-  if (const auto *seq = stmt.as<SeqStmtObj>()) {
-    for (const Stmt &s : seq->seq) {
-      FlattenSeqAppend(s, out);
-    }
-  } else {
-    out->push_back(stmt);
-  }
 }
 
 class LoopUnroller : public StmtExprMutator {

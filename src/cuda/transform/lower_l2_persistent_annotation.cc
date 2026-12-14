@@ -18,7 +18,6 @@
 
 #include "cuda/op/builtin.h"
 #include "support/check.h"
-#include "support/tirx_compat.h"
 #include "transform/common/attr.h"
 #include "transform/common/storage_size.h"
 

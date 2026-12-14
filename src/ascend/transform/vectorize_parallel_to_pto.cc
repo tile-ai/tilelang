@@ -70,7 +70,8 @@
 #include "ascend/transform/vf_regions.h"
 #include "parallel_to_pto_utils.h"
 #include "support/analyzer_context.h"
-#include "support/tirx_compat.h"
+#include "op/tl_ops.h"
+#include "support/prim_expr_utils.h"
 
 namespace tvm {
 namespace tl {
@@ -82,20 +83,10 @@ namespace pto_analysis = ::tvm::tl::pto;
 namespace {
 
 PrimType VectorDType(PrimType elem, int64_t lanes) {
-  return tl::WithLanes(elem, static_cast<int>(lanes));
+  return elem.WithLanes(static_cast<int>(lanes));
 }
 
 Op VmiOp(const std::string &tail) { return Op::Get("tl.vmi." + tail); }
-
-void FlattenSeqAppend(const Stmt &stmt, Array<Stmt> *out) {
-  if (const auto *seq = stmt.as<SeqStmtObj>()) {
-    for (const Stmt &s : seq->seq) {
-      FlattenSeqAppend(s, out);
-    }
-  } else {
-    out->push_back(stmt);
-  }
-}
 
 Stmt FlattenSeq(const Array<Stmt> &stmts) {
   Array<Stmt> flat;

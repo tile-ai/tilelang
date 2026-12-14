@@ -13,7 +13,6 @@
 
 #include "cuda/op/builtin.h"
 #include "support/check.h"
-#include "support/tirx_compat.h"
 
 namespace tvm {
 namespace tl {

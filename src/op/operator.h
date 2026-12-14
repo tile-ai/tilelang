@@ -37,7 +37,7 @@
 #include "../layout/layout.h"
 #include "support/analyzer_context.h"
 #include "support/check.h"
-#include "support/tirx_compat.h"
+#include "support/prim_expr_utils.h"
 #include "support/tl_export.h"
 
 namespace tvm {

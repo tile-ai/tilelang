@@ -27,7 +27,6 @@
 #include "ascend/runtime/ascend_module.h"
 #include "backend/common/codegen/codegen_c_base.h"
 #include "support/analyzer_context.h"
-#include "support/tirx_compat.h"
 
 namespace tvm {
 namespace codegen {

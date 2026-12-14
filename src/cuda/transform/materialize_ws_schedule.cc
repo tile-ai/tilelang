@@ -95,7 +95,8 @@
 #include "op/utils.h"
 #include "support/analyzer_context.h"
 #include "support/check.h"
-#include "support/tirx_compat.h"
+#include "op/tl_ops.h"
+#include "support/prim_expr_utils.h"
 #include "transform/common/attr.h"
 #include "transform/common/mbarrier.h"
 #include "transform/common/pipeline_utils.h"
@@ -3637,7 +3638,6 @@ private:
 
 // A function without a schedule annotation is returned untouched.
 tirx::Function MaterializeWSScheduleImpl(tirx::Function f) {
-  RegisterTileLangMemoryScopes();
   auto rewriter = ffi::make_object<WSScheduleRewriter>(
       f->GetAttr<Target>(tvm::attr::kTarget));
   auto body = rewriter->Mutate(

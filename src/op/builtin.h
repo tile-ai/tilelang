@@ -6,6 +6,7 @@
 #ifndef TVM_TL_OP_BUILTIN_H_
 #define TVM_TL_OP_BUILTIN_H_
 
+#include "op/tl_ops.h"
 #include "operator.h"
 
 #include <tvm/runtime/logging.h>

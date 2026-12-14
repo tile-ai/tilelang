@@ -44,7 +44,7 @@
 #include "../op/gemm_sp.h"
 #include "../op/operator.h"
 #include "span_utils.h"
-#include "support/tirx_compat.h"
+#include "support/prim_expr_utils.h"
 
 namespace tvm::tl {
 

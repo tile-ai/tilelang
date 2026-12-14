@@ -38,7 +38,8 @@
 #include "op/operator.h"
 #include "op/utils.h"
 #include "support/analyzer_context.h"
-#include "support/tirx_compat.h"
+#include "op/tl_ops.h"
+#include "support/prim_expr_utils.h"
 #include "transform/common/attr.h"
 #include "transform/common/stmt_attr_utils.h"
 

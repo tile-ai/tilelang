@@ -32,7 +32,7 @@
 #include "op/utils.h"
 #include "support/analyzer_context.h"
 #include "support/check.h"
-#include "support/tirx_compat.h"
+#include "support/prim_expr_utils.h"
 
 namespace tvm {
 namespace tl {
@@ -677,7 +677,7 @@ template <typename Impl> struct ReduceLowerer {
     if (can_pack) {
       tirx::TensorVar pb(
           std::string(dst_buffer->name) + "_pack",
-          TensorType(dst_buffer.shape(), WithLanes(dst_buffer.dtype(), vsize),
+          TensorType(dst_buffer.shape(), dst_buffer.dtype().WithLanes(vsize),
                      src_buffer.scope()));
       packed_buffer = pb;
       stmts.push_back(
@@ -685,7 +685,7 @@ template <typename Impl> struct ReduceLowerer {
 
       PrimVar rv("rv", PrimType::Int(32));
       PrimExpr base = rv * IntImm::Int32(vsize);
-      PrimExpr src_value = MakeZero(WithLanes(src_buffer.dtype(), vsize));
+      PrimExpr src_value = MakeZero(src_buffer.dtype().WithLanes(vsize));
       if (op.dim == src_dim - 1) {
         Array<PrimExpr> src_indices = make_src_indices(
             prim::Ramp(base, IntImm::Int32(1), IntImm::Int32(vsize)));
@@ -874,7 +874,7 @@ template <typename Impl> struct ReduceLowerer {
                                        src_var_compressed.back().first, vsize,
                                        analyzer)) {
             can_pack = true;
-            PrimType vec_dtype = WithLanes(clear_buffer.dtype(), vsize);
+            PrimType vec_dtype = clear_buffer.dtype().WithLanes(vsize);
             tirx::TensorVar packed_buf(
                 std::string(clear_buffer->name) + "_pack",
                 TensorType(red_layout->OutputShape(), vec_dtype,
@@ -1059,7 +1059,7 @@ template <typename Impl> struct ReduceLowerer {
               all_threads, eff_batch, block_threads, lower_args.target);
 
           PrimType ws_dtype = can_batch_pack
-                                  ? WithLanes(clear_buffer.dtype(), vsize)
+                                  ? clear_buffer.dtype().WithLanes(vsize)
                                   : clear_buffer.dtype();
           Optional<Expr> workspace;
           bool need_workspace = Impl::AllReduceNeedsWorkspace(
@@ -1091,7 +1091,7 @@ template <typename Impl> struct ReduceLowerer {
             tirx::TensorVar pack_buf(
                 std::string(clear_buffer->name) + "_pack",
                 TensorType({IntImm::Int32(packed_batch)},
-                           WithLanes(clear_buffer.dtype(), vsize),
+                           clear_buffer.dtype().WithLanes(vsize),
                            clear_buffer.scope()));
 
             clear_batch_pack_buffer = pack_buf;

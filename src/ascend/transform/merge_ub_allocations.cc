@@ -26,7 +26,7 @@
 #include "buffer_addresses.h"
 #include "buffer_alias.h"
 #include "merge_ub_common.h"
-#include "support/tirx_compat.h"
+#include "support/prim_expr_utils.h"
 #include "transform/common/attr.h"
 #include "transform/common/stmt_attr_utils.h"
 

@@ -73,7 +73,8 @@
 #include "op/utils.h"
 #include "support/analyzer_context.h"
 #include "support/check.h"
-#include "support/tirx_compat.h"
+#include "op/tl_ops.h"
+#include "support/prim_expr_utils.h"
 #include "transform/common/assume.h"
 #include "transform/common/attr.h"
 #include "transform/common/stmt_attr_utils.h"
@@ -2193,7 +2194,6 @@ private:
         protocols_.push_back(std::move(protocol));
       }
     }
-    tl::RegisterTileLangMemoryScopes();
     for (Protocol &protocol : protocols_) {
       for (Consumer &consumer : protocol.consumers) {
         if (consumer.lane == protocol.producer &&

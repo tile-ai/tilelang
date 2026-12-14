@@ -48,7 +48,7 @@
 #include "common/attr.h"
 #include "merge_if_stmt.h"
 #include "support/check.h"
-#include "support/tirx_compat.h"
+#include "support/prim_expr_utils.h"
 #include "tvm_ffi_binder.h"
 
 namespace tvm {

@@ -25,7 +25,7 @@
 #include "../op/builtin.h"
 #include "common/int64_promoter.h"
 #include "support/check.h"
-#include "support/tirx_compat.h"
+#include "support/prim_expr_utils.h"
 
 namespace tvm {
 namespace tl {
@@ -35,14 +35,14 @@ using namespace ffi;
 
 namespace {
 
-class ConfigIndexBitwidthRewriter : public IndexDataTypeRewriter {
+class ConfigIndexBitwidthRewriter : public StmtExprMutatorWithConstraintContext {
  public:
-  using Parent = IndexDataTypeRewriter;
+  using Parent = StmtExprMutatorWithConstraintContext;
   using Parent::Mutate;
   using Parent::Mutate_;
 
   explicit ConfigIndexBitwidthRewriter(int index_bitwidth)
-      : Parent(PrimType::Int(index_bitwidth)), index_bitwidth_(index_bitwidth) {}
+      : target_dtype_(PrimType::Int(index_bitwidth)), index_bitwidth_(index_bitwidth) {}
 
   static SeqStmt Rewrite(const tirx::Function& func, int index_bitwidth) {
     auto rewriter = ffi::make_object<ConfigIndexBitwidthRewriter>(index_bitwidth);
@@ -51,6 +51,47 @@ class ConfigIndexBitwidthRewriter : public IndexDataTypeRewriter {
   }
 
  protected:
+  PrimExpr RewriteIndexExpr(const PrimExpr& expr) {
+    bool prev = is_enabled_;
+    is_enabled_ = true;
+    PrimExpr res = Mutate(expr).ValueOrUnchanged(expr);
+    is_enabled_ = prev;
+    if (IsIntType(res.ty()) && res.ty().IsScalar() && res.ty().bits() < 64 &&
+        res.ty() != target_dtype_) {
+      res = prim::cast(std::move(res), target_dtype_, res->loc);
+    }
+    return res;
+  }
+
+  ffi::UnchangedOr<PrimExpr> Mutate_(const TensorLoadObj* op, ffi::InplaceMode mode) final {
+    ffi::Array<PrimExpr> new_indices;
+    bool changed = false;
+    for (const PrimExpr& idx : op->indices) {
+      PrimExpr rewritten = RewriteIndexExpr(idx);
+      if (!rewritten.same_as(idx)) changed = true;
+      new_indices.push_back(std::move(rewritten));
+    }
+    if (!changed) {
+      return Parent::Mutate_(op, mode);
+    }
+    return TensorLoad(op->source, std::move(new_indices), op->loc);
+  }
+
+  ffi::UnchangedOr<Stmt> Mutate_(const TensorStoreObj* op, ffi::InplaceMode mode) final {
+    ffi::Array<PrimExpr> new_indices;
+    bool changed = false;
+    for (const PrimExpr& idx : op->indices) {
+      PrimExpr rewritten = RewriteIndexExpr(idx);
+      if (!rewritten.same_as(idx)) changed = true;
+      new_indices.push_back(std::move(rewritten));
+    }
+    PrimExpr new_val = Mutate(op->value, mode).ValueOrUnchanged(op->value);
+    if (!changed && new_val.same_as(op->value)) {
+      return ffi::Unchanged();
+    }
+    return TensorStore(op->dest, std::move(new_indices), std::move(new_val), op->loc);
+  }
+
   ffi::UnchangedOr<Expr> Mutate_(const VarObj* op, ffi::InplaceMode mode) final {
     if (is_enabled_ && def_region_kind() == kTVMFFIDefRegionKindNone) {
       if (auto ty = op->ty.as<PrimType>()) {
@@ -165,7 +206,9 @@ class ConfigIndexBitwidthRewriter : public IndexDataTypeRewriter {
 
 #undef TL_INDEX_BITWIDTH_BINARY
 
+  PrimType target_dtype_;
   int index_bitwidth_;
+  bool is_enabled_{false};
 };
 
 class IndexLegalizer : public StmtExprMutatorWithConstraintContext {

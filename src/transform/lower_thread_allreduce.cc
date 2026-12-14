@@ -35,7 +35,7 @@
 
 #include "op/builtin.h"
 #include "support/check.h"
-#include "support/tirx_compat.h"
+#include "support/prim_expr_utils.h"
 
 namespace tvm {
 namespace tl {
@@ -109,7 +109,6 @@ public:
             target->GetAttr<int64_t>("thread_warp_size", 1).value())),
         max_num_threads_(static_cast<int>(
             target->GetAttr<int64_t>("max_num_threads", -1).value())) {
-    RegisterTileLangMemoryScopes();
     shared_scope_ =
         runtime::MemoryScope::Get(is_dynamic ? "shared.dyn" : "shared");
     shared_scope_name_ = shared_scope_.name();

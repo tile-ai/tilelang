@@ -68,7 +68,8 @@
 #include "op/builtin.h"
 #include "op/operator.h"
 #include "support/analyzer_context.h"
-#include "support/tirx_compat.h"
+#include "op/tl_ops.h"
+#include "support/prim_expr_utils.h"
 #include "transform/common/stmt_attr_utils.h"
 
 namespace tvm {

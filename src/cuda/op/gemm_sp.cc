@@ -5,7 +5,6 @@
 #include "op/gemm_sp.h"
 #include "op/gemm.h"
 #include "support/check.h"
-#include "support/tirx_compat.h"
 
 #include "cuda/op/builtin.h"
 #include "cuda/target_utils.h"

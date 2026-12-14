@@ -6,7 +6,7 @@
 #include "op/builtin.h"
 #include "op/utils.h"
 #include "support/check.h"
-#include "support/tirx_compat.h"
+#include "support/prim_expr_utils.h"
 #include "transform/common/access_ptr_utils.h"
 
 #include <tvm/ffi/reflection/registry.h>

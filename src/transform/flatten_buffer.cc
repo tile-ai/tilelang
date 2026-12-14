@@ -55,7 +55,8 @@
 #include "common/attr.h"
 #include "common/int64_promoter.h"
 #include "support/check.h"
-#include "support/tirx_compat.h"
+#include "op/tl_ops.h"
+#include "support/prim_expr_utils.h"
 
 namespace tvm {
 namespace tl {
@@ -582,7 +583,7 @@ class BufferFlattener : public StmtExprMutatorWithConstraintContext {
     Array<PrimExpr> flattened_indices = GetSimplifiedElemOffset(info, indices);
 
     if (info.orig_is_bool || (!IsBoolType(info.flattened.dtype()) && IsBoolType(value.ty()))) {
-      PrimType target_ty = WithLanes(PrimType::Int(8), value.ty().lanes());
+      PrimType target_ty = PrimType::Int(8).WithLanes(value.ty().lanes());
       if (value.ty() != target_ty) {
         value = prim::cast(std::move(value), target_ty, op->loc);
       }
@@ -606,7 +607,7 @@ class BufferFlattener : public StmtExprMutatorWithConstraintContext {
 
     TensorLoad load(info.flattened, std::move(flattened_indices), op->loc);
     if (load_returns_bool && !under_address_of_) {
-      PrimType target_bool_ty = WithLanes(PrimType::Bool(), load.ty().lanes());
+      PrimType target_bool_ty = PrimType::Bool().WithLanes(load.ty().lanes());
       return prim::cast(std::move(load), target_bool_ty, op->loc);
     }
     return load;
@@ -673,7 +674,7 @@ class BufferFlattener : public StmtExprMutatorWithConstraintContext {
                            .ValueOrUnchanged(op->args[1])
                            .as_or_throw<PrimExpr>();
         if (info.orig_is_bool || (!IsBoolType(info.flattened.dtype()) && IsBoolType(val.ty()))) {
-          val = prim::cast(std::move(val), WithLanes(PrimType::Int(8), val.ty().lanes()), op->loc);
+          val = prim::cast(std::move(val), PrimType::Int(8).WithLanes(val.ty().lanes()), op->loc);
         }
         args.push_back(std::move(val));
       }
@@ -689,7 +690,7 @@ class BufferFlattener : public StmtExprMutatorWithConstraintContext {
         if (auto pty = op->ty.as<PrimType>();
             pty.has_value() && IsBoolType(pty.value()) && !IsBoolType(info.flattened.dtype())) {
           load_returns_bool = true;
-          call_ty = WithLanes(PrimType::Int(8), pty.value().lanes());
+          call_ty = PrimType::Int(8).WithLanes(pty.value().lanes());
         }
       }
       Call new_call(call_ty, op->op, std::move(args), op->attrs, op->ty_args, op->loc);

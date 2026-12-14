@@ -1335,7 +1335,6 @@ void CodeGenC::Dispatch_(const RegionStmtObj* op) {
              op->op.same_as(tirx::parallel_launch_op()) ||
              op->op.same_as(tl::region_op::kernel_root()) ||
              op->op.same_as(tl::region_op::warp_specialize()) ||
-             op->op.same_as(tl::region_op::coproc_scope()) ||
              op->op.same_as(tl::region_op::pipeline_exec_scope()) ||
              op->op.same_as(tl::region_op::kernel_name()) ||
              op->op.same_as(tl::region_op::lexical_alloc_scope()) ||

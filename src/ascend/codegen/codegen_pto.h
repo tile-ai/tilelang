@@ -34,7 +34,6 @@
 #include <tvm/tirx/type.h>
 
 #include "backend/common/codegen/codegen_py.h"
-#include "support/tirx_compat.h"
 
 namespace tvm {
 namespace codegen {

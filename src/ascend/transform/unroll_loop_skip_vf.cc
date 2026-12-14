@@ -50,7 +50,7 @@
 #include "ascend/transform/attr.h"
 #include "ascend/transform/vf_regions.h"
 #include "ascend/transform/vmi_alloc.h"
-#include "support/tirx_compat.h"
+#include "support/prim_expr_utils.h"
 #include "transform/common/stmt_attr_utils.h"
 
 namespace tvm {
@@ -63,16 +63,6 @@ namespace {
 
 /*! \brief Context label used in every diagnostic of this pass. */
 constexpr const char *kContext = "UnrollLoopSkipVF";
-
-void FlattenSeqAppend(const Stmt &stmt, Array<Stmt> *out) {
-  if (const auto *seq = stmt.as<SeqStmtObj>()) {
-    for (const Stmt &s : seq->seq) {
-      FlattenSeqAppend(s, out);
-    }
-  } else {
-    out->push_back(stmt);
-  }
-}
 
 // Update VMI alloc-kind carrier regions whose args[0] references a TensorVar
 // defined inside the carrier's own body (and therefore renewed after args[0]

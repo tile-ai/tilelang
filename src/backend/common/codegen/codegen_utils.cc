@@ -187,7 +187,12 @@ std::string StrEscape(const std::string& val) {
         os << "\\t";
         break;
       default:
-        os << static_cast<char>(c);
+        if (c >= 0x20 && c < 0x7f) {
+          os << static_cast<char>(c);
+        } else {
+          static const char kHex[] = "0123456789abcdef";
+          os << "\\x" << kHex[(c >> 4) & 0xf] << kHex[c & 0xf];
+        }
         break;
     }
   }

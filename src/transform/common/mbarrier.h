@@ -11,7 +11,6 @@
 #include <utility>
 
 #include "op/builtin.h"
-#include "support/tirx_compat.h"
 
 namespace tvm {
 namespace tl {
@@ -27,7 +26,6 @@ using namespace tirx;
  */
 inline tirx::TensorVar CreateMBarrierBuffer(const ffi::String &name,
                                             int num_barriers) {
-  RegisterTileLangMemoryScopes();
   tirx::TensorType tensor_ty({IntImm::Int32(num_barriers)}, PrimType::UInt(64),
                              runtime::MemoryScope::Get("shared.barrier"));
   return tirx::TensorVar(name, std::move(tensor_ty));

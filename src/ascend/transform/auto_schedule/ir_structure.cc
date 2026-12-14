@@ -55,7 +55,7 @@
 #include "./task_analysis.h"
 #include "op/builtin.h"
 #include "support/analyzer_context.h"
-#include "support/tirx_compat.h"
+#include "support/prim_expr_utils.h"
 #include "transform/common/attr.h"
 #include "transform/common/collector.h"
 

@@ -9,7 +9,7 @@
 
 #include <string>
 
-#include "support/tirx_compat.h"
+#include "op/tl_ops.h"
 
 namespace tvm {
 namespace tl {
@@ -45,7 +45,6 @@ constexpr const char* kHasTriggerLaunch = "has_cuda_pdl_trigger";
 constexpr const char* kHasGridSync = "has_cuda_pdl_sync";
 
 constexpr const char* volatile_scope = "volatile_scope";
-constexpr const char* coproc_scope = "coproc_scope";
 constexpr const char* pipeline_exec_scope = "pipeline_exec_scope";
 constexpr const char* kAssumeRequiresRuntimeCheck = "tl.assume_requires_runtime_check";
 constexpr const char* kBufferVersion = "tl.buffer_version";
