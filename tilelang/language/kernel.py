@@ -8,7 +8,7 @@ import threading
 from typing import Any
 
 from tvm_ffi import register_object
-from tvm_tirx import prim, tirx
+from tvm_tirx import prim
 from tvm_tirx.ir import Expr, IntImm, Var
 from tvm_tirx.script.ir_builder import frame as ib_frame, tirx as T_ib
 
@@ -16,27 +16,6 @@ from tilelang import _ffi_api
 from tilelang.jit.exceptions import JITNoBuilderError
 from .dtypes import expr_dtype
 from .tir.op import call_extern
-
-# Ensure single-dimension kernel bindings (scalar PrimVars) can be unpacked like
-# iterables, e.g. `with T.Kernel(N) as (bx,):` (issue #830), while keeping
-# TensorVars non-iterable since both share the `tvm_tirx.ir.Var` Python class.
-if not hasattr(Var, "__iter__"):
-
-    def _var_iter(self):
-        if tirx.is_tensor_var(self):
-            raise TypeError("TensorVar object is not iterable")
-        yield self
-
-    Var.__iter__ = _var_iter  # type: ignore[attr-defined]
-
-if not hasattr(Var, "__len__"):
-
-    def _var_len(self):
-        if tirx.is_tensor_var(self):
-            raise TypeError("object of type 'TensorVar' has no len()")
-        return 1
-
-    Var.__len__ = _var_len  # type: ignore[attr-defined]
 
 
 class FrameStack:

@@ -713,12 +713,13 @@ class TestHookLifecycle:
         monkeypatch.setenv("TILELANG_PASS_DIFF", "0")
 
         pass_diff_hook.install_pass_diff_hook()
-        assert pass_diff_hook._original_call is None
+        assert not pass_diff_hook.is_pass_diff_hook_installed()
 
         # Cleanup
         pass_diff_hook.uninstall_pass_diff_hook()
 
-    def test_hook_install_and_uninstall(self, monkeypatch):
+    def test_hook_install_and_uninstall(self, monkeypatch, capsys):
+        from tilelang.instrumentation import compile_pass_instrumentation, create_pass_instruments
         from tilelang.utils import pass_diff_hook
 
         # Ensure clean state
@@ -726,16 +727,24 @@ class TestHookLifecycle:
         monkeypatch.setenv("TILELANG_PASS_DIFF", "terminal")
 
         pass_diff_hook.install_pass_diff_hook()
-        assert pass_diff_hook._original_call is not None
+        assert pass_diff_hook.is_pass_diff_hook_installed()
 
         # Install again should be idempotent
-        original_call_ref = pass_diff_hook._original_call
         pass_diff_hook.install_pass_diff_hook()
-        assert pass_diff_hook._original_call is original_call_ref
+        assert pass_diff_hook.is_pass_diff_hook_installed()
+
+        # Verify the PassInstrument actually observes passes inside PassContext
+        mod = tvm.IRModule({"main": _simple_program()})
+        with compile_pass_instrumentation(name="test-pass-diff"):
+            instruments = create_pass_instruments()
+            with tvm.transform.PassContext(instruments=instruments):
+                tvm.tirx.transform.StmtSimplify()(mod)
+        captured = capsys.readouterr()
+        assert "StmtSimplify" in captured.out
 
         # Uninstall
         pass_diff_hook.uninstall_pass_diff_hook()
-        assert pass_diff_hook._original_call is None
+        assert not pass_diff_hook.is_pass_diff_hook_installed()
 
     def test_hook_html_creates_output_dir(self, monkeypatch, tmp_path):
         from tilelang.utils import pass_diff_hook
@@ -765,7 +774,7 @@ class TestHookLifecycle:
 
         # Should not raise
         pass_diff_hook.uninstall_pass_diff_hook()
-        assert pass_diff_hook._original_call is None
+        assert not pass_diff_hook.is_pass_diff_hook_installed()
 
 
 # ---------------------------------------------------------------------------

@@ -593,10 +593,13 @@ class Builder(BaseBuilder):
             logger.warning("Statements after continue/break have no effect and will be ignored.", stacklevel=3)
 
     @contextmanager
-    def with_frame(self, frame: AbstractContextManager[Any] | None):
+    def with_frame(self, frame: AbstractContextManager[Any] | None, *, unpack: bool = False):
         pop_idx = len(self.frames)
         try:
-            yield self.enter_frame(frame)
+            res = self.enter_frame(frame)
+            if unpack and isinstance(frame, KernelLaunchFrame) and isinstance(res, Var):
+                res = (res,)
+            yield res
         except BaseException as exc:
             # Unwind Python frame state without finalizing incomplete TIRx.
             while len(self.frames) > pop_idx:
@@ -670,9 +673,8 @@ class Builder(BaseBuilder):
         is_thread_region = isinstance(it, ib_frame.RegionFrame) and len(it.body_params) > 0
         if not isinstance(it, (SerialForWithStep, UnrollForWithStep, ThreadBindingWithOffset, ib_frame.ForFrame)) and not is_thread_region:
             # Python iterables expand the body at IR construction time. TIRx
-            # values must be excluded explicitly: Var carries an __iter__ shim
-            # for single-binding unpacking and TensorVar.__getitem__ never raises
-            # IndexError, so both would iterate instead of failing.
+            # values must be excluded explicitly: TensorVar.__getitem__ never
+            # raises IndexError, so it would iterate instead of failing.
             self.python_iterable(it, "Invalid for loop")
             try:
                 iterator = iter(it)
@@ -1072,12 +1074,12 @@ class Builder(BaseBuilder):
                 raise RuntimeError(f"Not all tensor from `T.empty` are returned, only got {value}")
             return NotImplemented
 
-    def ctx_with(self, ctx):
+    def ctx_with(self, ctx, *, unpack: bool = False):
         self.check_continue_break()
         if isinstance(ctx, IRBuilderFrame):
-            return self.with_frame(ctx)
+            return self.with_frame(ctx, unpack=unpack)
         else:
-            return super().ctx_with(ctx)
+            return super().ctx_with(ctx, unpack=unpack)
 
     def assert_expr(self, cond, msg=None):
         self.check_continue_break()
