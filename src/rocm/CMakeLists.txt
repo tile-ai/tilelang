@@ -17,14 +17,37 @@ endif()
 message(STATUS "ROCM Backend is enabled")
 
 set(CMAKE_HIP_STANDARD 17)
-include(${CMAKE_SOURCE_DIR}/cmake/FindROCM.cmake)
-find_rocm(${USE_ROCM})
 add_compile_definitions(__HIP_PLATFORM_AMD__ __HIP_PLATFORM_HCC__=1)
 
+set(_TL_ROCM_SDK "")
+if(IS_DIRECTORY "${USE_ROCM}")
+  set(_TL_ROCM_SDK "${USE_ROCM}")
+  message(STATUS "Custom ROCM SDK PATH=${USE_ROCM}")
+elseif(DEFINED ENV{ROCM_PATH} AND IS_DIRECTORY "$ENV{ROCM_PATH}")
+  set(_TL_ROCM_SDK "$ENV{ROCM_PATH}")
+elseif(IS_DIRECTORY "/opt/rocm")
+  set(_TL_ROCM_SDK "/opt/rocm")
+endif()
+
+set(ROCM_FOUND FALSE)
+if(_TL_ROCM_SDK)
+  set(ROCM_INCLUDE_DIRS "${_TL_ROCM_SDK}/include")
+  find_library(ROCM_HIPHCC_LIBRARY
+    NAMES amdhip64 hip_hcc
+    PATHS "${_TL_ROCM_SDK}/lib"
+    NO_DEFAULT_PATH
+  )
+  if(ROCM_HIPHCC_LIBRARY)
+    set(ROCM_FOUND TRUE)
+    message(STATUS "Found ROCM_INCLUDE_DIRS=${ROCM_INCLUDE_DIRS}")
+    message(STATUS "Found ROCM_HIPHCC_LIBRARY=${ROCM_HIPHCC_LIBRARY}")
+  endif()
+endif()
+unset(_TL_ROCM_SDK)
+
 # Fallback for build hosts without a ROCm runtime install (e.g. an NV-only
-# machine producing a cross-target wheel). TVM's find_rocm() only succeeds
-# when libamdhip64 is present, but with TILELANG_USE_HIP_STUBS=ON we don't
-# need the runtime library at build time -- only the public HIP headers.
+# machine producing a cross-target wheel). With TILELANG_USE_HIP_STUBS=ON we
+# don't need libamdhip64 at build time -- only the public HIP headers.
 #
 # Resolution order (first match wins):
 #   1. -DTILELANG_HIP_INCLUDE_DIR=<dir> (explicit override)
@@ -51,8 +74,6 @@ if(NOT ROCM_FOUND AND TILELANG_USE_HIP_STUBS)
       "requires a real ROCm runtime to be present at execution time.")
     set(ROCM_FOUND TRUE)
     set(ROCM_INCLUDE_DIRS "${_TL_HIP_INC}")
-    set(ROCM_HIPHCC_LIBRARY hip_stub CACHE STRING
-        "HIP runtime library to link against" FORCE)
   else()
     message(STATUS
       "ROCm runtime library not found on host and no HIP headers could be "
@@ -105,13 +126,6 @@ if(TILELANG_USE_HIP_STUBS)
     ARCHIVE_OUTPUT_DIRECTORY "${CMAKE_BINARY_DIR}/lib"
     OUTPUT_NAME "stub_hiprtc"
   )
-
-  # Make TVM link against our HIP stub instead of the real libamdhip64.so.
-  #
-  # NOTE: TVM's `find_rocm()` calls `find_library(ROCM_HIPHCC_LIBRARY amdhip64 ...)`.
-  # `find_library()` will not override an already-cached variable, so setting it
-  # here ensures TVM doesn't record a DT_NEEDED on libamdhip64.
-  set(ROCM_HIPHCC_LIBRARY hip_stub CACHE STRING "HIP runtime library to link against" FORCE)
 endif()
 
 file(GLOB TILE_LANG_ROCM_ACTIVE_SRCS
@@ -126,8 +140,14 @@ list(REMOVE_ITEM TILE_LANG_ROCM_ACTIVE_SRCS
 list(APPEND TILE_LANG_SRCS ${TILE_LANG_ROCM_ACTIVE_SRCS})
 list(APPEND TILE_LANG_INCLUDES ${ROCM_INCLUDE_DIRS})
 
-# Register stubs for linking and install
+# Register runtime library (stub or real libamdhip64) for linking and install
 if(TILELANG_USE_HIP_STUBS)
   list(APPEND TILELANG_ACTIVE_BACKEND_STUB_LINK hip_stub)
   list(APPEND TILELANG_ACTIVE_BACKEND_STUB_TARGETS hip_stub hiprtc_stub)
+elseif(ROCM_HIPHCC_LIBRARY)
+  list(APPEND TILELANG_ACTIVE_BACKEND_STUB_LINK "${ROCM_HIPHCC_LIBRARY}")
+else()
+  message(FATAL_ERROR
+    "USE_ROCM is enabled with TILELANG_USE_HIP_STUBS=OFF, but libamdhip64 "
+    "was not found. Pass -DUSE_ROCM=<rocm_sdk_path> or set ROCM_PATH.")
 endif()
