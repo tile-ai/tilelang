@@ -25,7 +25,7 @@ template <> struct normalize_atomic_type<half_t> {
   using type = half;
 };
 
-#if (defined(__CUDA_ARCH_LIST__) && (__CUDA_ARCH_LIST__ > 750))
+#if (defined(__CUDA_ARCH_LIST__) && (__CUDA_ARCH_LIST__ >= 750))
 template <> struct normalize_atomic_type<bfloat16_t> {
   using type = __nv_bfloat16;
 };
@@ -43,7 +43,7 @@ template <> TL_DEVICE half cuda_cast<half, float>(float val) {
   return __float2half(val);
 }
 
-#if (defined(__CUDA_ARCH_LIST__) && (__CUDA_ARCH_LIST__ > 750))
+#if (defined(__CUDA_ARCH_LIST__) && (__CUDA_ARCH_LIST__ >= 750))
 template <> TL_DEVICE __nv_bfloat16 cuda_cast<__nv_bfloat16, float>(float val) {
   return __float2bfloat16(val);
 }
