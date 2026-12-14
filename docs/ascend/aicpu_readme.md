@@ -65,7 +65,7 @@ Invalid inputs leave metadata zero and the consumer returns zero counts. GQA mul
 
 ## Supported surface
 
-Use `tilelang.ascend.aicpu.language` explicitly. `T.Kernel(1)` describes one logical task, not ownership of a physical CPU. Serial/unrolled loops, finite `while` loops, branches, scalar GM reads/writes, and `int32/uint32/int64/uint64/float32/bool` are supported. Indices retain their declared width. Local arrays must be static and total at most 32768 bytes per kernel. `T.copy` and `T.fill` become scalar loops. Scalar min/max follow the CPU C codegen pattern: materialize operands and select with a ternary expression. Every operand receives an independent temporary at each occurrence, including pure expressions, GM reads and impure calls. This preserves single evaluation without expression-text reuse; subsequent C++ compilation handles pure-expression optimization.
+Use `tilelang.ascend.aicpu.language` explicitly. `T.Kernel(1)` describes one logical task, not ownership of a physical CPU. Serial/unrolled loops, finite `while` loops, branches, scalar GM reads/writes, and `int32/uint32/int64/uint64/float32/bool` are supported. Indices retain their declared width. Rank-zero tensors and sliced regions are supported by fill. Local arrays must be static and total at most 32768 bytes per kernel. `T.copy` and `T.fill` become scalar loops. Scalar min/max follow the CPU C codegen pattern: materialize operands and select with a ternary expression. Every operand receives an independent temporary at each occurrence, including pure expressions, GM reads and impure calls. This preserves single evaluation without expression-text reuse; subsequent C++ compilation handles pure-expression optimization.
 
 Scalar kernel arguments use the same six supported types; Tensor and Workspace addresses are opaque handles. The scalar argument ABI rejects int8, uint8, int16, uint16 and float64. Byte-addressed Workspace storage is passed by pointer and does not require uint8 scalar arguments.
 
@@ -85,19 +85,19 @@ The AI CPU layout planner supplies offsets to both device codegen and Host packi
 
 Small Host parameter buffers use stack storage and large buffers use dynamic storage, following the existing Ascend submit-call lifetime. They are released after `aclrtLaunchKernelWithHostArgs` returns; there is no per-task Host argument snapshot. Queued-call regression coverage exercises buffer reuse and mixed scalar widths on the qualified SDK.
 
-The runtime loads through `aclrtBinaryLoadFromData` with `cpuKernelMode=2`, registers through `aclrtRegisterCpuFunc`, and caches binary/function handles by Device ID. Multiple contexts on the same device reuse the handle. The loading context is recorded for unloading, and each completion event records its submission context for polling/destruction. Keep those contexts alive while cached modules or outstanding work refer to them.
+The runtime loads through `aclrtBinaryLoadFromData` with `cpuKernelMode=2`, registers through `aclrtRegisterCpuFunc`, and caches binary/function handles by Device ID. Multiple contexts on the same device reuse the handle. The loading context is recorded for unloading, and each completion event records its submission context for polling/destruction. Saving the caller context must succeed before switching; a failed restore stops submission before another launch. Destructors remain nonthrowing. The dedicated retirement thread first selects the loading context because a new ACL thread has no initial current context. Keep those contexts alive while cached modules or outstanding work refer to them.
 
 The current caller Stream orders production, AI CPU metadata, completion event and AI Core consumption. No internal CPU Stream or cross-Stream bridge is created. Default and nondefault caller Streams are covered on the qualified SDK/device. The `<<<>>>` native launch path described in the Ascend C guide is a different integration path.
 
 `AscendC::DataStoreBarrier()` publishes GM writes. Success means asynchronous enqueue completion. Each task records one completion event; it retains the device binary and automatic Workspace, not the Host parameter buffer. A background retainer remains necessary for early Python callable/Module destruction and Host cleanup of automatic Workspace. Safe retirement permits `aclrtBinaryUnLoad` in the loading context; normal calls add no Host synchronization.
 
-Workspace tensors stay retained until no submission is in progress and all tasks in the loaded device module have retired. At 256 outstanding tasks per loaded device, synchronize relevant caller Streams before retrying. Partial submissions or uncertain completion quarantine resources. Process exit stops polling and skips late unloads.
+Each ticket independently retains its workspace tensors until its event completes and is destroyed, even while unrelated tasks remain pending. Tickets sharing a workspace retain separate references. A private `ascend_aicpu_workspace` runtime module wraps the complete standard Host invocation when automatic workspace is used. It releases Host ownership on both normal and exceptional returns, preserves nested invocation scopes, and survives standard JIT/AOT serialization; device leases remain independent. At 256 outstanding tasks per loaded device, synchronize relevant caller Streams before retrying. The lazy stub checks all AI CPU completion/context APIs before event creation without extending AI Core requirements. Event-creation failure rolls back that attempt's ticket and leases and permits retry. Failures after launch starts, or uncertain completion, quarantine resources. Process exit stops polling and skips late unloads.
 
 As with other Torch kernels, callers establish dependencies for tensors produced on another Stream and follow allocator lifetime rules. Avoid device/context reset with outstanding or cached work. Asynchronous device failures surface at explicit synchronization; invalid device data uses a status tensor checked by consumers.
 
 Completed submissions are retired automatically during subsequent submissions and by the existing background worker. Callers use Stream synchronization or Event dependencies; no explicit collection call is required. Stream synchronization completes device work, while event destruction and resource retirement may finish later.
 
-`--cce-aicpu-launch-with-interface` remains incompatible and is rejected before cache lookup.
+`--cce-aicpu-launch-with-interface` and its `=value` forms remain incompatible and are rejected before cache lookup, including separate `-Xclang` arguments. Unrelated tokens containing the option name, such as macro definitions, are accepted by this check.
 
 ## Caches and AOT
 
@@ -115,6 +115,8 @@ Native `InspectSource("aibin")` returns the complete device byte string, includi
 
 Previous `so` format artifacts require recompilation, including device binaries with a valid `acl_host_args` ABI. Format and ABI are checked independently. Legacy ABI/manifest/custom development formats also require recompilation. The binary cache stores `kernel.aibin`; format identity participates in both binary and outer JIT keys, so old entries are bypassed without modifying existing cache directories. Re-export old AOT libraries from source. AOT loading does not probe the compiler or installed build toolchain.
 
+Previously exported workspace AOT libraries retain their tail-cleanup callback compatibility. Re-export them to receive invocation-wide Host exception cleanup.
+
 The native TileLang build and source-only lowering do not require an installed CANN SDK. SDK discovery is lazy at compilation; device execution requires CANN.
 
 ## Validation
@@ -123,7 +125,7 @@ When validating a rebuilt native codegen, set `TILELANG_KERNEL_CACHE_USE_LIB_STA
 
 ```bash
 python -m pytest -q testing/ascend/aicpu/test_compiler.py testing/ascend/aicpu/test_module.py
-python -m pytest -q testing/ascend/runtime/test_tilelang_ascend_arg_pack.py
+python -m pytest -q testing/ascend/runtime/test_tilelang_ascend_arg_pack.py testing/ascend/runtime/test_tilelang_ascend_aicpu_lifetime.py
 python -m pytest -q testing/ascend/aicpu/test_runtime.py
 python examples/ascend/aicpu/sequence_metadata.py
 ```
@@ -133,6 +135,8 @@ Argument ABI regressions cover rejection of all five unsupported scalar types, t
 Compiler and module compatibility tests run without NPU hardware. Module tests use synthetic device ELF metadata without invoking a compiler, and cover legacy/unsupported formats, truncated data, argument types, device ELF compatibility, missing ABI metadata and ABI/argument-size mismatches. Runtime tests compare against NumPy references and cover empty/irregular inputs, invalid-data status, dynamic allocation, mixed scalar ABI, signed division/remainder, strides, storage offsets, local arrays/copy/fill, GM workspace, nondefault/concurrent streams, AI Core consumption, module lifetime and relocated AOT loading in a separate process with compilation disabled. Queued scalar calls check mixed-width buffer reuse and zero-argument entry execution. The multi-device case requires two NPUs. The fake-CANN regression in `testing/ascend/runtime/test_tilelang_ascend_arg_pack.py` checks matching AI Core/AI CPU byte layouts, Device-ID cache reuse across contexts, and event/binary retirement without hardware.
 
 DSL regression coverage includes float32 casts, all six comparisons with NaN/infinity/signed zero, explicit AI CPU `if/else`, and both boolean scalar values. Fill tests check local and GM results independently for all six supported dtypes, preinitialize outputs with different values, and verify that a partial copy preserves the filled tail. Compiler tests cover the exact 32768-byte local limit, one-element overflow, cumulative allocations, dynamic-local rejection, and 64-bit dynamic indices/strides and large index constants without allocating large tensors. Negative tests exercise Cube, Vector(1/2), SimdVF, SimtVF(1/128), GEMM, every UB/L1/L0 scope, DMA and SetFlag/WaitFlag; operation diagnostics also assert the user source line when spans are enabled.
+
+Fault-injection regressions cover missing completion APIs before launch, event-creation rollback and retry, context save/restore errors, uncertain-submission quarantine, per-ticket and shared workspace retirement, allocation failures, nested Host calls, and Host errors after launch through JIT and relocated AOT entry points.
 
 CANN references:
 

@@ -31,6 +31,9 @@ def test_target_and_execution(name):
     assert ctx.execution_backend.supports_callee_allocated_outputs
     assert not target_is_ascend(ctx.target)
     assert ctx.module.get_pipeline(ctx.target).name == "ascend_aicpu"
+    assert ctx.module.matches(ctx.target)
+    assert ctx.module.get_device_codegen(ctx.target).name == "ascend_aicpu"
+    assert ctx.module.get_host_codegen(tvm.target.Target("c")).name == "c"
 
 
 @pytest.mark.parametrize("name", ["ascend", "pto", "c", "cuda"])
@@ -515,3 +518,47 @@ def test_aicpu_binary_cache_key_tracks_build_inputs(field, value):
     original = AicpuBinaryCache.make_key(**inputs)
     inputs[field] = value
     assert AicpuBinaryCache.make_key(**inputs) != original
+
+
+def test_scalar_fill_source():
+    @T.prim_func
+    def scalar_fill(a: T.Tensor((), T.int64)):
+        with T.Kernel(1):
+            T.fill(a, T.int64(7))
+
+    source = tilelang.lower(scalar_fill, target="aicpu").kernel_source
+    assert "tl_aicpu_kernel_entry" in source
+
+
+@pytest.mark.parametrize(
+    "flags",
+    [
+        ["-DNOTE=cce-aicpu-launch-with-interface"],
+        ["-DNOTE=--cce-aicpu-launch-with-interface"],
+        ["--cce-aicpu-launch-with-interface-extra"],
+    ],
+)
+def test_interface_option_matches_complete_token(flags):
+    assert validate_options(flags) == flags
+
+
+def test_workspace_host_codegen_without_sdk(monkeypatch):
+    import tilelang.ascend.aicpu.toolchain as toolchain
+
+    def unavailable():
+        raise AssertionError("source-only host codegen must not probe CANN")
+
+    monkeypatch.setattr(toolchain, "_cann_root", unavailable)
+
+    @T.prim_func
+    def workspace(a: T.Tensor((4,), T.int64), b: T.Tensor((4,), T.int64)):
+        with T.Kernel(1):
+            temporary = T.alloc_global((4,), T.int64)
+            for i in T.serial(4):
+                temporary[i] = a[i] + 1
+                b[i] = temporary[i]
+
+    artifact = tilelang.lower(workspace, target="aicpu", target_host="c", enable_host_codegen=True)
+    assert artifact.host_mod.kind == "ascend_aicpu_workspace"
+    assert "tl_aicpu_kernel_entry" in artifact.kernel_source
+    assert "tl_aicpu_alloc_workspace" in artifact.host_mod.inspect_source()

@@ -196,10 +196,9 @@ def _lower_host_workspace(mod):
 
         body = tirx.stmt_functor.ir_transform(func.body, None, lower)
         if allocations:
-            body = tirx.SeqStmt(
-                [body, *[tirx.Evaluate(tirx.call_packed("tl.aicpu.free_workspace", pointer)) for pointer in reversed(allocations)]]
-            )
-            func = func.with_body(body)
+            # The native host-module wrapper releases owners on every return,
+            # including packed-call failures; device tickets own separate leases.
+            func = func.with_body(body).with_attr("tl.aicpu.workspace_scope", 1)
         updated[global_var] = func
     return IRModule(updated, attrs=mod.attrs)
 

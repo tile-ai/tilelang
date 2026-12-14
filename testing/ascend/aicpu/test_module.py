@@ -206,3 +206,10 @@ def test_rejects_invalid_launch_arguments_before_acl(arg_types, tags, args, mess
     module = _load(_payload(device_library(), arg_types, launch_tags=tags))
     with pytest.raises(Exception, match=message):
         module.get_function("kernel")(*args)
+
+
+@pytest.mark.parametrize("data", [b"", b"bad", struct.pack("<Q", 1)])
+def test_workspace_host_rejects_invalid_import_slot(data):
+    loader = tvm.ffi.get_global_func("ffi.Module.load_from_bytes.ascend_aicpu_workspace")
+    with pytest.raises(Exception, match="Invalid AI CPU workspace host module"):
+        loader(bytearray(data))

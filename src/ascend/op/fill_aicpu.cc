@@ -13,6 +13,10 @@ const bool fill_registered = [] {
   RegisterFillImpl(FillImpl{"ascend_aicpu.Fill", aicpu::MatchTarget,
                             [](const FillNode &op, const LowerArgs &,
                                arith::Analyzer *analyzer) -> Stmt {
+                              // A scalar buffer has one element and needs no
+                              // SIMT loop construction.
+                              if (op.dst->shape.empty())
+                                return BufferStore(op.dst, op.value, {});
                               return aicpu::LowerSerialTileLoops(
                                   op.MakeSIMTLoop(analyzer));
                             }});

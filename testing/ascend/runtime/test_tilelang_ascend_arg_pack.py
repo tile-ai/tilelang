@@ -198,6 +198,7 @@ def test_matching_packing_device_cache_and_async_retirement(tmp_path):
     check.write_text(_CHECK)
     root = Path(__file__).resolve().parents[3]
     environment = dict(os.environ, LD_LIBRARY_PATH=str(tmp_path) + ":" + os.environ.get("LD_LIBRARY_PATH", ""))
+    environment["PYTHONPATH"] = str(root) + os.pathsep + environment.get("PYTHONPATH", "")
     subprocess.run(
         [sys.executable, str(check), str(library)],
         cwd=root,

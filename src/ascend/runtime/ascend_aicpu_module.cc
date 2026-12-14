@@ -325,11 +325,21 @@ void ValidateAicpuDeviceLibrary(const ffi::Bytes &bytes, size_t arg_bytes) {
 
 // Host workspace references span the packed invocation; submitted kernels also
 // acquire leases, independent of host cleanup and caller object destruction.
-thread_local std::unordered_map<void *, ffi::Tensor> workspace_owners;
+using WorkspaceOwners = std::unordered_map<void *, ffi::Tensor>;
+thread_local WorkspaceOwners workspace_owners;
 
 class AicpuContextGuard {
 public:
-  AicpuContextGuard() { aclrtGetCurrentContext(&saved_); }
+  AicpuContextGuard() {
+    CheckAcl(aclrtGetCurrentContext(&saved_), "aclrtGetCurrentContext");
+  }
+  void Restore() {
+    if (saved_) {
+      CheckAcl(aclrtSetCurrentContext(saved_),
+               "aclrtSetCurrentContext(restore)");
+      saved_ = nullptr;
+    }
+  }
   ~AicpuContextGuard() {
     try {
       if (saved_)
@@ -403,15 +413,22 @@ public:
     TVM_FFI_CHECK(pending_.size() < 256, RuntimeError)
         << "AI CPU has 256 in-flight tasks; synchronize the caller stream "
            "before retrying";
-    for (const auto &entry : workspace_owners)
-      workspaces_.insert_or_assign(entry.second.GetDLTensorPtr(), entry.second);
     void *context = nullptr;
     CheckAcl(aclrtGetCurrentContext(&context), "aclrtGetCurrentContext");
-    pending_.push_back({context, nullptr});
+    Ticket ticket{context, nullptr, {}};
+    for (const auto &entry : workspace_owners)
+      ticket.workspaces.push_back(entry.second);
+    pending_.push_back(std::move(ticket));
     Ticket *current = &pending_.back();
     try {
       CheckAcl(aclrtCreateEventExWithFlag(&current->done, 1), // ACL_EVENT_SYNC
                "aclrtCreateEventExWithFlag");
+    } catch (...) {
+      // No launch was attempted. Roll back only this ticket and its leases.
+      pending_.pop_back();
+      throw;
+    }
+    try {
       CheckAcl(aclrtLaunchKernelWithHostArgs(function_, 1, stream, nullptr,
                                              args, args_size, nullptr, 0),
                "aclrtLaunchKernelWithHostArgs(AI CPU)");
@@ -429,6 +446,10 @@ public:
     if (submitting_.load() != 0)
       return 1;
     try {
+      // The retainer owns this thread; it has no caller context to preserve.
+      // A fresh ACL thread must select a context before querying/saving one.
+      CheckAcl(aclrtSetCurrentContext(load_context_),
+               "aclrtSetCurrentContext(poll)");
       CollectCompleted_();
       return static_cast<int>(pending_.size());
     } catch (...) {
@@ -441,8 +462,11 @@ private:
   struct Ticket {
     void *context{nullptr};
     void *done{nullptr};
+    std::vector<ffi::Tensor> workspaces;
   };
   void CollectCompleted_() {
+    if (pending_.empty())
+      return;
     AicpuContextGuard restore;
     for (auto it = pending_.begin(); it != pending_.end();) {
       int32_t status = 0;
@@ -461,8 +485,8 @@ private:
         throw;
       }
     }
-    if (pending_.empty())
-      workspaces_.clear();
+    // A failed restore must stop the caller before another launch.
+    restore.Restore();
   }
 
   ffi::Bytes bytes_;
@@ -473,7 +497,6 @@ private:
   std::mutex mutex_;
   bool poisoned_{false};
   std::deque<Ticket> pending_;
-  std::unordered_map<const DLTensor *, ffi::Tensor> workspaces_;
 };
 
 // The worker is intentionally process-lived: CANN and Torch may finalize in
@@ -599,6 +622,7 @@ public:
     runtime::FunctionInfo info = found.value();
     auto launch = [self, info](ffi::PackedArgs args, ffi::Any *,
                                void *packed_args, size_t packed_args_size) {
+      // Legacy AOT hosts lack the enclosing invocation scope.
       struct CleanupOnError {
         int exceptions = std::uncaught_exceptions();
         ~CleanupOnError() {
@@ -664,6 +688,60 @@ AicpuModuleCreate(ffi::Bytes binary, ffi::String fmt,
       std::move(source)));
 }
 
+// Wrap the complete packed host invocation, not just the device launch.
+// The standard module import graph carries this scope through JIT and AOT.
+class AicpuWorkspaceModuleNode : public ffi::ModuleObj {
+public:
+  const char *kind() const final { return "ascend_aicpu_workspace"; }
+  int GetPropertyMask() const final {
+    return ffi::Module::kBinarySerializable | ffi::Module::kRunnable;
+  }
+  ffi::Bytes SaveToBytes() const final {
+    std::string data;
+    support::BytesOutStream stream(&data);
+    stream.Write(uint64_t{0}); // The host module occupies import slot zero.
+    return ffi::Bytes(std::move(data));
+  }
+  ffi::String InspectSource(const ffi::String &format) const final {
+    return HostModule()->InspectSource(format);
+  }
+  void ImportModule(const ffi::Module &other) final {
+    if (imports_.empty()) {
+      ffi::ModuleObj::ImportModule(other);
+      return;
+    }
+    // Imports must remain host -> device for standard AOT packing. Generated
+    // host calls look up their device functions through this host's imports.
+    HostModule()->ImportModule(other);
+  }
+  ffi::Optional<ffi::Function> GetFunction(const ffi::String &name) final {
+    auto function = HostModule()->GetFunction(name, true);
+    if (!function.has_value())
+      return std::nullopt;
+    auto self = ffi::GetObjectPtr<AicpuWorkspaceModuleNode>(this);
+    return ffi::Function::FromPacked([self, function = function.value()](
+                                         ffi::PackedArgs args, ffi::Any *rv) {
+      struct Scope {
+        // Nested submissions may consume an outer invocation's workspace.
+        WorkspaceOwners previous = workspace_owners;
+        ~Scope() { workspace_owners = std::move(previous); }
+      } scope;
+      function.CallPacked(args, rv);
+    });
+  }
+  ffi::Optional<ffi::String>
+  GetFunctionMetadata(const ffi::String &name) final {
+    return HostModule()->GetFunctionMetadata(name, true);
+  }
+
+private:
+  ffi::Module HostModule() const {
+    TVM_FFI_CHECK(!imports_.empty(), RuntimeError)
+        << "AI CPU workspace host module is missing";
+    return imports_[0].cast<ffi::Module>();
+  }
+};
+
 TVM_FFI_STATIC_INIT_BLOCK() {
   namespace refl = tvm::ffi::reflection;
 
@@ -691,6 +769,23 @@ TVM_FFI_STATIC_INIT_BLOCK() {
            })
       .def("tl.aicpu.free_workspace",
            [](void *pointer) { workspace_owners.erase(pointer); });
+  // Keep the tail-cleanup callback above for previously exported Host code.
+  refl::GlobalDef()
+      .def("tl.aicpu.wrap_workspace_host",
+           [](ffi::Module host) {
+             auto scope = ffi::make_object<AicpuWorkspaceModuleNode>();
+             scope->ImportModule(host);
+             return ffi::Module(scope);
+           })
+      .def("ffi.Module.load_from_bytes.ascend_aicpu_workspace",
+           [](const ffi::Bytes &bytes) {
+             support::BytesInStream stream(bytes);
+             uint64_t host_slot = 0;
+             TVM_FFI_CHECK(stream.Read(&host_slot) && host_slot == 0,
+                           RuntimeError)
+                 << "Invalid AI CPU workspace host module";
+             return ffi::Module(ffi::make_object<AicpuWorkspaceModuleNode>());
+           });
   refl::GlobalDef().def(
       "ffi.Module.load_from_bytes.ascend_aicpu", [](const ffi::Bytes &data) {
         support::BytesInStream stream(data);

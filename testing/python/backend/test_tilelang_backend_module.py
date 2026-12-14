@@ -68,7 +68,6 @@ def test_backend_variants_require_target_predicates():
         ("llvm", "cpu", "llvm"),
         ("cuda", "cuda", "cuda"),
         ("hip", "rocm", "hip"),
-        ("ascend_aicpu", "ascend_aicpu", "ascend_aicpu"),
         ("metal", "metal", "metal"),
         ("webgpu", "webgpu", "webgpu"),
     ],

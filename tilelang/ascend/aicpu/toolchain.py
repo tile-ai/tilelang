@@ -24,7 +24,7 @@ MODULE_FORMAT = AicpuBinaryCache.binary_format
 def validate_options(options):
     options = normalize_options(options)
     for flag in options:
-        if "cce-aicpu-launch-with-interface" in flag:
+        if flag == "--cce-aicpu-launch-with-interface" or flag.startswith("--cce-aicpu-launch-with-interface="):
             raise ValueError("ascend_aicpu acl_host_args is incompatible with --cce-aicpu-launch-with-interface; remove this option")
         if flag.startswith(("--npu-arch", "--cce-aicpu-sysroot", "--cce-aicpu-toolkit-path")):
             raise ValueError(f"ascend_aicpu owns the target/toolchain option {flag!r}; use Target attributes")

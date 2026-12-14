@@ -116,7 +116,7 @@ metadata_kernel(offsets, metadata)
 attention_kernel(q, k, v, metadata, output)
 ```
 
-这里的 `T.Kernel(1)` 表示一次逻辑 AI CPU 任务，不承诺独占某个物理 CPU 核。标量 min/max 沿用 CPU C codegen 的“操作数物化后进行三元比较”方式：左右操作数均在每处生成独立临时变量，纯表达式、GM 读取和有副作用的调用使用同一条输出路径，防止重复求值或复用过期状态。纯表达式优化交由后续 C++ 编译器处理。AI CPU Metadata 内核与后续 AI Core 内核使用独立 Stream，由 Runtime 通过 Event 建立先后依赖；调用方无需插入 Host 同步。
+这里的 `T.Kernel(1)` 表示一次逻辑 AI CPU 任务，不承诺独占某个物理 CPU 核。标量 min/max 沿用 CPU C codegen 的“操作数物化后进行三元比较”方式：左右操作数均在每处生成独立临时变量，纯表达式、GM 读取和有副作用的调用使用同一条输出路径，防止重复求值或复用过期状态。纯表达式优化交由后续 C++ 编译器处理。AI CPU Metadata 内核与后续 AI Core 内核使用同一调用方 Stream 时，依赖 Stream 内顺序；使用不同 Stream 时，由调用方通过 Event 或框架 Stream 依赖建立执行顺序。Runtime 的完成 Event 用于资源回收，不自动建立跨 Stream 数据依赖，正常调用不插入 Host 同步。
 
 Metadata 调用支持显式输出参数及 `out_idx` 自动分配输出。自动输出分配同时处理 `MakePackedAPI`、输出形状计算和 Adapter 的能力声明。
 
@@ -131,7 +131,7 @@ Metadata 调用支持显式输出参数及 `out_idx` 自动分配输出。自动
 | 数据访问 | GM 标量读写、形状和步长参数 | `test_supported_gm_types`、`test_strides_and_nonzero_tensor_offset` |
 | 局部存储 | 有界、静态大小的局部数组，累计不超过 32768 字节 | `test_copy_fill_and_explicit_output`、`test_local_storage_byte_limit`、`test_reject_dynamic_local_array` |
 | 工作区 | 调用方或 Runtime 分配的 GM Workspace | `test_task_partition_and_gm_workspace`、`test_runtime_allocated_gm_workspace` |
-| `T.copy`、`T.fill` | 在支持范围内降低为普通循环 | `test_copy_fill_and_explicit_output` 验证部分 copy 保留填充尾部；`test_fill_local_and_gm_storage` 验证六种类型的局部数组和 GM 填充 |
+| `T.copy`、`T.fill` | 在支持范围内降低为普通循环 | `test_copy_fill_and_explicit_output` 验证部分 copy 保留填充尾部；`test_fill_local_and_gm_storage` 验证六种类型的局部数组和 GM 填充；`test_scalar_and_sliced_fill` 验证六种类型的零维 Tensor 及切片起点 |
 | `T.Parallel`、原子操作 | 本次编译时报不支持 | `test_reject_parallel`、`test_reject_atomic` |
 | Cube、Vector、SIMD/SIMT VF | 在合法性检查时明确拒绝硬件专用作用域及操作 | `test_reject_ai_core_frames`、`test_reject_ai_core_operations` |
 | UB/L1/L0、DMA、AI Core Flag | 编译时报不支持 | `test_reject_shared_memory` 覆盖全部存储域；`test_reject_ai_core_operations` 覆盖 DMA 和 SetFlag/WaitFlag |
@@ -260,15 +260,17 @@ Host 参数缓冲与现有 Ascend 后端采用相同的提交调用生命周期�
 
 Runtime 按 Device ID 管理 `AicpuDeviceModule`，显式设置 `cpuKernelMode=2` 调用 `aclrtBinaryLoadFromData`，通过 `aclrtRegisterCpuFunc` 注册 `tl_aicpu_kernel_entry`。该缓存维度与现有 Ascend 后端一致。真机验证已覆盖在两个 Context 中交替使用同一 Device 的函数句柄；不同 Device 使用独立句柄。
 
-缓存维度与资源所属 Context 分开处理：设备模块记录首次加载 Context，卸载时切回该 Context；每个完成事件记录自己的提交 Context，轮询和销毁在对应 Context 中进行，并恢复调用前的有效 Context。调用方保持相关 Context 有效，不能在缓存模块或在途任务仍使用它时重置设备或销毁 Context。
+缓存维度与资源所属 Context 分开处理：设备模块记录首次加载 Context，卸载时切回该 Context；每个完成事件记录自己的提交 Context，轮询和销毁在对应 Context 中进行，并恢复调用前的有效 Context。保存 Context 失败时不切换 Context；恢复失败时报告错误，禁止继续下发新任务。析构清理保持不抛异常。后台回收线程先绑定模块加载 Context，再轮询各 Ticket，避免将尚未初始化线程 Context 当作调用方保存失败。调用方保持相关 Context 有效，不能在缓存模块或在途任务仍使用它时重置设备或销毁 Context。
 
-调用使用现有 Torch-NPU Stream 交换，经 `aclrtLaunchKernelWithHostArgs` 在当前 Stream 下发一个逻辑任务。无 Host 启动包装、内部 CPU Stream 或跨 Stream 桥接。ACL 符号继续使用现有惰性 stub，AI CPU 专用接口仅在使用时要求存在。
+调用使用现有 Torch-NPU Stream 交换，经 `aclrtLaunchKernelWithHostArgs` 在当前 Stream 下发一个逻辑任务。不生成专用 Host 启动动态库，不创建内部 CPU Stream 或跨 Stream 桥接。ACL 符号继续使用现有惰性 stub；AI CPU 专用完成事件及 Context 接口在事件创建前统一检查，不增加 AI Core 的符号要求。
 
-每次提交只记录一个完成事件。Host 参数缓冲在提交调用期间有效；完成事件保留至内核结束，用于安全回收事件及确认设备代码和自动 Workspace 可以释放。自动 GM Workspace 由环境 Tensor 分配器创建，设备模块保留 Tensor 引用，在没有提交进行且该设备全部待回收任务完成后释放。
+每次提交只记录一个完成事件。Host 参数缓冲在提交调用期间有效；完成事件保留至内核结束，用于安全回收事件及确认设备代码和自动 Workspace 可以释放。自动 GM Workspace 由环境 Tensor 分配器创建。每个 Ticket 独立持有本次提交引用的 Tensor，确认对应事件完成并销毁后释放；共享 Workspace 的多个 Ticket 分别持有引用，不等待其他任务全部完成。
 
 `AicpuRetainer` 保留在途设备模块并轮询完成事件。它仍然必要：可调用对象持有 Module 只能覆盖可调用对象本身的生命周期，无法单独覆盖“下发后立即删除可调用对象/Module”及 Host 提前释放自动 Workspace 的情况。CANN 要求相关任务全部完成后卸载二进制，因此本方案不依赖析构触发的隐式 Host 同步，也不照搬现有 AI Core 的析构行为。
 
-每个已加载设备最多保留 256 个在途任务。达到上限时报告背压，调用方同步相关 Stream 后重试；正常提交不插入 Host 同步。提交中途失败或完成状态不明时标记 `poisoned`，隔离保留资源。进程退出先停止后台轮询，后续析构跳过迟到卸载，避免重入已开始清理的 CANN。
+包含自动 Workspace 的标准 Host 模块由私有 `ascend_aicpu_workspace` Runtime Module 包装整个 Packed 调用。Host Tensor 所有权在成功和异常退出时均释放，设备 Ticket 的引用独立保留到对应任务完成。嵌套调用继承外层 Workspace 引用，并在退出时恢复外层 Host 所有权，使内层提交也能安全引用外层工作区。包装模块随标准导入图序列化，JIT 与 AOT 直接加载共用清理逻辑；没有自动 Workspace 的内核不增加该包装。旧 AOT 产物使用的尾部释放回调继续保留；要获得整次 Host 调用的异常清理能力，需要重新导出旧 Workspace AOT 产物。
+
+每个已加载设备最多保留 256 个在途任务。达到上限时报告背压，调用方同步相关 Stream 后重试；正常提交不插入 Host 同步。事件创建失败发生在启动调用之前，回滚当前 Ticket 及引用并允许重试；启动调用开始后发生失败或完成状态不明时标记 `poisoned`，隔离保留资源。进程退出先停止后台轮询，后续析构跳过迟到卸载，避免重入已开始清理的 CANN。
 
 已完成任务由提交路径和 `AicpuRetainer` 后台轮询自动回收。调用方通过 Stream 同步或 Event 依赖管理设备执行，无需调用显式回收接口。Stream 同步保证设备任务完成，事件销毁和资源退役由既有异步机制完成，不要求在同步返回前完成。设备库不导出 Host submit/collect/close 接口。
 

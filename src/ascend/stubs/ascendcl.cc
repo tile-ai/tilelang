@@ -284,11 +284,20 @@ int32_t aclrtSetCurrentContext(void *context) {
 
 int32_t aclrtCreateEventExWithFlag(void **event, uint32_t flags) {
   auto *api = AscendCLAPI::get();
-  if (api->aclrtCreateEventExWithFlag_ == nullptr) {
-    throw std::runtime_error(
-        "AI CPU requires CANN symbol aclrtCreateEventExWithFlag; update the "
-        "CANN runtime.");
+  // This wrapper is AI CPU-only. Resolve every completion/context API before
+  // creating the first ticket, so missing symbols cannot follow a launch.
+#define REQUIRE_AICPU_API(symbol)                                              \
+  if (api->symbol##_ == nullptr) {                                             \
+    throw std::runtime_error("AI CPU requires CANN symbol " #symbol            \
+                             "; update the CANN runtime.");                    \
   }
+  REQUIRE_AICPU_API(aclrtGetCurrentContext)
+  REQUIRE_AICPU_API(aclrtSetCurrentContext)
+  REQUIRE_AICPU_API(aclrtCreateEventExWithFlag)
+  REQUIRE_AICPU_API(aclrtRecordEvent)
+  REQUIRE_AICPU_API(aclrtQueryEventStatus)
+  REQUIRE_AICPU_API(aclrtDestroyEvent)
+#undef REQUIRE_AICPU_API
   return api->aclrtCreateEventExWithFlag_(event, flags);
 }
 

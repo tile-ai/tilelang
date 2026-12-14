@@ -298,11 +298,14 @@ def test_aot_relocation_lifetime_and_compiler_free_process(tmp_path):
     shutil.copyfile(moved, transient)
     module = tvm.runtime.load_module(str(transient))
     entry = module.get_function("sequence", query_imports=True)
+    result.fill_(-777)
+    status.fill_(-777)
     entry(data, result, status)
     del entry, module
     gc.collect()
     torch.npu.synchronize()
     np.testing.assert_array_equal(result.cpu().numpy(), reference([1, 2, 3]))
+    assert status.item() == 0
     workspace_library = tmp_path / "workspace.so"
     compile_cpu(automatic_workspace).export_library(str(workspace_library))
     child = tmp_path / "load.py"
@@ -355,6 +358,8 @@ def automatic_workspace(a: T.Tensor((N,), T.int64), b: T.Tensor((N,), T.int64)):
 @pytest.mark.parametrize("automatic_output", [True, False])
 def test_runtime_allocated_gm_workspace(automatic_output):
     kernel = compile_cpu(automatic_workspace, out_idx=1 if automatic_output else None)
+    assert "tl_aicpu_kernel_entry" in kernel.get_kernel_source(kernel_only=True)
+    assert "tl_aicpu_alloc_workspace" in kernel.get_host_source()
     source = torch.arange(13, dtype=torch.int64, device="npu")
     if automatic_output:
         result = kernel(source)
@@ -488,3 +493,24 @@ def test_fill_local_and_gm_storage(dtype, local_value, gm_value):
     torch.npu.synchronize()
     np.testing.assert_array_equal(local_output.cpu().numpy(), np.full(7, local_value, dtype=dtype))
     np.testing.assert_array_equal(gm_output.cpu().numpy(), np.full(7, gm_value, dtype=dtype))
+
+
+@pytest.mark.parametrize("dtype", ["int32", "uint32", "int64", "uint64", "float32", "bool"])
+def test_scalar_and_sliced_fill(dtype):
+    value = 1 if dtype == "bool" else 7
+
+    @T.prim_func
+    def fill(a: T.Tensor((), dtype), b: T.Tensor((4, 6), dtype)):
+        with T.Kernel(1):
+            T.fill(a, T.cast(value, dtype))
+            T.fill(b[1:3, 2:5], T.cast(value, dtype))
+
+    kernel = compile_cpu(fill)
+    scalar = torch.from_numpy(np.zeros((), dtype=dtype)).to("npu")
+    matrix = torch.from_numpy(np.zeros((4, 6), dtype=dtype)).to("npu")
+    kernel(scalar, matrix)
+    torch.npu.synchronize()
+    expected = np.zeros((4, 6), dtype=dtype)
+    expected[1:3, 2:5] = value
+    assert scalar.item() == value
+    np.testing.assert_array_equal(matrix.cpu().numpy(), expected)
