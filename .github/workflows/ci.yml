@@ -276,7 +276,7 @@ jobs:
           echo "CIBW_BEFORE_BUILD_LINUX=dnf install -y ccache && ccache -o cache_dir=/host${HOST_CCACHE_DIR}" >> "${GITHUB_ENV}"
 
       - name: Build wheel
-        uses: pypa/cibuildwheel@v4.3
+        uses: pypa/cibuildwheel@v4.4
         env:
           # Use the same multi-backend Linux wheel configuration as Dist.
           CIBW_BUILD: cp310-manylinux_${{ matrix.arch }}
