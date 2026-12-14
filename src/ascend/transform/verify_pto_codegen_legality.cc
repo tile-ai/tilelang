@@ -70,6 +70,7 @@
 #include "support/analyzer_context.h"
 #include "op/tl_ops.h"
 #include "support/prim_expr_utils.h"
+#include "transform/common/access_ptr_utils.h"
 #include "transform/common/stmt_attr_utils.h"
 
 namespace tvm {
@@ -730,62 +731,6 @@ private:
     return info;
   }
 
-  std::optional<PrimType> DecodeAccessDType(const Expr &annotation) const {
-    const auto *call = annotation.as<CallObj>();
-    if (call == nullptr) {
-      return std::nullopt;
-    }
-    std::string n;
-    if (!call->args.empty()) {
-      if (const auto *name = call->args[0].as<StringImmObj>()) {
-        n = name->value;
-      }
-    }
-    if (n.empty()) {
-      if (!call->op.same_as(tl::type_annotation())) {
-        return std::nullopt;
-      }
-      auto prim_opt = call->ty.as<PrimType>();
-      if (!prim_opt.has_value()) {
-        return std::nullopt;
-      }
-      const PrimType &annotated = prim_opt.value();
-      if (IsHandleType(annotated) || annotated.IsVoid() ||
-          !annotated.IsScalar()) {
-        return std::nullopt;
-      }
-      return annotated;
-    }
-    if (n == "float" || n == "float32")
-      return PrimType::Float(32);
-    if (n == "half" || n == "float16")
-      return PrimType::Float(16);
-    if (n == "bfloat16" || n == "bfloat16_t")
-      return PrimType::BFloat(16);
-    if (n == "float8_e4m3" || n == "float8_e4m3fn") {
-      return PrimType(DLDataTypeCode::kDLFloat8_e4m3fn, 8, 1);
-    }
-    if (n == "float8_e5m2")
-      return PrimType(DLDataTypeCode::kDLFloat8_e5m2, 8, 1);
-    if (n == "int8")
-      return PrimType::Int(8);
-    if (n == "uint8")
-      return PrimType::UInt(8);
-    if (n == "int16")
-      return PrimType::Int(16);
-    if (n == "uint16")
-      return PrimType::UInt(16);
-    if (n == "int32")
-      return PrimType::Int(32);
-    if (n == "uint32")
-      return PrimType::UInt(32);
-    if (n == "int64")
-      return PrimType::Int(64);
-    if (n == "uint64")
-      return PrimType::UInt(64);
-    return std::nullopt;
-  }
-
   std::optional<PrimType>
   PointerAnnotationElementType(const VarObj *var) const {
     if (const auto *tt = var->ty.as<TensorTypeObj>()) {
@@ -832,12 +777,6 @@ private:
       current = def_it->second;
     }
     if (const auto *call = current.as<CallObj>()) {
-      if (call->op.same_as(tl::tvm_access_ptr())) {
-        if (!call->args.empty()) {
-          return DecodeAccessDType(call->args[0]);
-        }
-        return std::nullopt;
-      }
       if (call->op.same_as(tl::access_ptr())) {
         if (!call->args.empty()) {
           if (const auto *load = call->args[0].as<TensorLoadObj>()) {
@@ -847,6 +786,12 @@ private:
                 return dtype;
               }
             }
+          }
+        }
+        if (auto elem_ty = GetPtrElementPrimType(call->ty)) {
+          PrimType dtype = elem_ty.value();
+          if (!dtype.IsVoid() && !IsHandleType(dtype) && dtype.IsScalar()) {
+            return dtype;
           }
         }
         return std::nullopt;
@@ -866,6 +811,12 @@ private:
       }
       if (call->op.same_as(tirx::tensor_data_ptr_op()) &&
           call->args.size() == 1U) {
+        if (auto elem_ty = GetPtrElementPrimType(call->ty)) {
+          PrimType dtype = elem_ty.value();
+          if (!dtype.IsVoid() && !IsHandleType(dtype) && dtype.IsScalar()) {
+            return dtype;
+          }
+        }
         return ResolvePointerElementType(call->args[0], visiting, nesting + 1);
       }
       if (call->op.same_as(tirx::ptr_byte_offset_op()) &&
@@ -937,13 +888,23 @@ private:
     match.value_dtype = value_dtype;
     match.elem_bytes = bits / 8;
     if (const auto *ptr_call = op->args[1].as<CallObj>()) {
-      if (ptr_call->op.same_as(tl::tvm_access_ptr()) &&
-          ptr_call->args.size() == 5U) {
-        match.has_descriptor = true;
-        match.descriptor_offset = ptr_call->args[2].as_or_throw<PrimExpr>();
-        if (auto dtype = DecodeAccessDType(ptr_call->args[0])) {
-          match.descriptor_dtype = dtype.value();
+      if (ptr_call->op.same_as(tirx::address_of_op()) &&
+          ptr_call->args.size() == 1U) {
+        if (const auto *load = ptr_call->args[0].as<TensorLoadObj>();
+            load != nullptr && load->indices.size() == 1U) {
+          match.has_descriptor = true;
+          match.descriptor_offset = load->indices[0];
+          if (auto prim = load->ty.as<PrimType>()) {
+            match.descriptor_dtype = ElementOf(prim.value());
+          }
         }
+      } else if ((ptr_call->op.same_as(tirx::ptr_byte_offset_op()) ||
+                  ptr_call->op.same_as(tirx::handle_add_byte_offset_op())) &&
+                 ptr_call->args.size() == 2U) {
+        match.has_descriptor = true;
+        match.descriptor_offset = ptr_call->args[1].as_or_throw<PrimExpr>();
+        match.descriptor_dtype =
+            GetPtrElementPrimType(ptr_call->ty).value_or(PrimType::Int(8));
       }
     }
     match.instruction_offset = instr_off.value();
@@ -1004,25 +965,6 @@ private:
                             std::string(var->name) + "`");
     }
     if (const auto *call = current.as<CallObj>()) {
-      if (call->op.same_as(tl::tvm_access_ptr())) {
-        TVM_FFI_ICHECK_EQ(call->args.size(), 5U)
-            << "tvm_access_ptr expects 5 arguments";
-        auto dtype = DecodeAccessDType(call->args[0]);
-        if (!dtype.has_value()) {
-          return UnknownAddress("access pointer element type is unavailable");
-        }
-        ByteAddress base = ResolveAddress(call->args[1], visiting, nesting + 1);
-        if (base.kind == ByteAddress::Kind::kUnknown) {
-          return base;
-        }
-        PrimExpr offset = call->args[2].as_or_throw<PrimExpr>();
-        base.offset_bytes = analyzer_.Simplify(
-            base.offset_bytes +
-            prim::cast(offset * IntImm(PrimType::Int(64),
-                                      dtype.value().bits() / 8),
-                      PrimType::Int(64)));
-        return base;
-      }
       if (call->op.same_as(tirx::tensor_data_ptr_op()) &&
           call->args.size() == 1U) {
         return ResolveAddress(call->args[0], visiting, nesting + 1);
@@ -1055,11 +997,12 @@ private:
         if (base.kind == ByteAddress::Kind::kUnknown) {
           return base;
         }
-        PrimExpr load_ty_bits =
-            IntImm(PrimType::Int(64), load->ty.as_or_throw<PrimType>().bits() / 8);
+        PrimType load_ty = load->ty.as_or_throw<PrimType>();
+        PrimExpr elem_bytes =
+            IntImm(PrimType::Int(64), (load_ty.bits() * load_ty.lanes()) / 8);
         base.offset_bytes = analyzer_.Simplify(
             base.offset_bytes +
-            prim::cast(load->indices[0] * load_ty_bits, PrimType::Int(64)));
+            prim::cast(load->indices[0], PrimType::Int(64)) * elem_bytes);
         return base;
       }
       if (call->op.same_as(tirx::reinterpret_op()) &&

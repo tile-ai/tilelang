@@ -42,6 +42,7 @@
 #include <utility>
 #include <vector>
 
+#include "common/access_ptr_utils.h"
 #include "common/storage_size.h"
 #include "cuda/op/builtin.h"
 #include "op/builtin.h"
@@ -107,21 +108,7 @@ bool IsWarpSpecializationRegion(const RegionStmtObj *op) {
 }
 
 ffi::Optional<Var> GetBufferDataVar(const Expr &data) {
-  if (auto var = data.as<Var>()) {
-    return var;
-  }
-  if (const auto *call = data.as<CallObj>()) {
-    if (call->op.same_as(tirx::tensor_data_ptr_op()) && call->args.size() == 1U) {
-      return call->args[0].as<Var>();
-    }
-    if ((call->op.same_as(tirx::ptr_byte_offset_op()) ||
-         call->op.same_as(tirx::handle_add_byte_offset_op()) ||
-         call->op.same_as(tirx::reinterpret_op())) &&
-        !call->args.empty()) {
-      return GetBufferDataVar(call->args[0]);
-    }
-  }
-  return std::nullopt;
+  return ExtractPointerRootVar(data);
 }
 
 // Scalar packed NVFP4 stores two logical elements per byte, and its buffer
@@ -980,77 +967,52 @@ class SharedMemoryRewriter : public StmtExprMutator {
       return StmtExprMutator::Mutate_(op, inplace_mode);
     }
 
-    if (op->op.same_as(tl::tvm_access_ptr())) {
-      ICHECK_EQ(op->args.size(), 5U);
-      PrimType dtype = op->args[0].as_or_throw<PrimExpr>().ty();
-      auto data_var = GetBufferDataVar(op->args[1]);
-      if (!data_var.has_value()) {
-        return StmtExprMutator::Mutate_(op, inplace_mode);
-      }
-      Var root = ResolveRoot(data_var.value());
-      if (!IsAppropriateSharedMemory(root.get()) ||
-          !IsManagedAllocation(root.get())) {
-        return StmtExprMutator::Mutate_(op, inplace_mode);
-      }
-      ICHECK(HasBufferOffset(root.get()))
-          << "Shared memory allocation " << root->name
-          << " was collected for merging but was not assigned an offset.";
-      PrimExpr extra_offset = GetBufferOffset(root, dtype);
-      PrimExpr offset = Mutate(op->args[2], inplace_mode)
-                            .ValueOrUnchanged(op->args[2])
-                            .as_or_throw<PrimExpr>();
-      PrimExpr extent = Mutate(op->args[3], inplace_mode)
-                            .ValueOrUnchanged(op->args[3])
-                            .as_or_throw<PrimExpr>();
-      Expr rw_mask =
-          Mutate(op->args[4], inplace_mode).ValueOrUnchanged(op->args[4]);
-      return Call(op->ty, op->op,
-                  {op->args[0], merged_buf_var_.value().data(),
-                   extra_offset + offset, extent, rw_mask},
-                  op->attrs, op->ty_args, op->loc);
-    }
-
-    if (op->op.same_as(tl::ptx_cp_async())) {
-      ICHECK(op->args.size() == 3U || op->args.size() == 4U)
-          << "ptx_cp_async expects 3 or 4 arguments (dst_access_ptr, "
-             "src_access_ptr, count[, predicate])";
-      if (auto dst_access_ptr = op->args[0].as<Call>();
-          dst_access_ptr.has_value() &&
-          dst_access_ptr.value()->op.same_as(tl::tvm_access_ptr())) {
-        const Call &dst_call = dst_access_ptr.value();
-        auto data_var = GetBufferDataVar(dst_call->args[1]);
-        if (data_var.has_value()) {
-          Var root = ResolveRoot(data_var.value());
-          if (IsAppropriateSharedMemory(root.get()) &&
-              IsManagedAllocation(root.get())) {
-            ICHECK(HasBufferOffset(root.get()))
-                << "Shared memory allocation " << root->name
-                << " was collected for merging but was not assigned an offset.";
-            PrimType ptr_dtype = dst_call->args[0].as_or_throw<PrimExpr>().ty();
-            PrimExpr extra_offset = GetBufferOffset(root, ptr_dtype);
-            PrimExpr offset = Mutate(dst_call->args[2], inplace_mode)
-                                  .ValueOrUnchanged(dst_call->args[2])
-                                  .as_or_throw<PrimExpr>();
-            Expr new_dst_access_ptr =
-                Call(dst_call->ty, dst_call->op,
-                     {dst_call->args[0], merged_buf_var_.value().data(),
-                      extra_offset + offset, dst_call->args[3],
-                      dst_call->args[4]},
-                     dst_call->attrs, dst_call->ty_args, dst_call->loc);
-            ffi::Array<Expr> cp_async_args = {
-                std::move(new_dst_access_ptr),
-                Mutate(op->args[1], inplace_mode).ValueOrUnchanged(op->args[1]),
-                Mutate(op->args[2], inplace_mode).ValueOrUnchanged(op->args[2])};
-            if (op->args.size() == 4U) {
-              cp_async_args.push_back(Mutate(op->args[3], inplace_mode)
-                                          .ValueOrUnchanged(op->args[3]));
-            }
-            return Call(op->ty, op->op, std::move(cp_async_args), op->attrs,
-                        op->ty_args, op->loc);
+    if (op->op.same_as(tirx::ptr_byte_offset_op()) && op->args.size() == 2U) {
+      Expr new_base =
+          Mutate(op->args[0], inplace_mode).ValueOrUnchanged(op->args[0]);
+      PrimExpr new_off = Mutate(op->args[1], inplace_mode)
+                             .ValueOrUnchanged(op->args[1])
+                             .as_or_throw<PrimExpr>();
+      Type new_ty = op->ty;
+      if (const auto *old_ptr = op->ty.as<PtrTypeObj>()) {
+        if (const auto *base_ptr = new_base->ty.as<PtrTypeObj>()) {
+          if (old_ptr->scope != base_ptr->scope) {
+            new_ty = PtrType(old_ptr->element_type, base_ptr->scope);
           }
         }
       }
-      return StmtExprMutator::Mutate_(op, inplace_mode);
+      if (new_base.same_as(op->args[0]) && new_off.same_as(op->args[1]) &&
+          new_ty.same_as(op->ty)) {
+        return ffi::Unchanged();
+      }
+      return MakePtrByteOffset(std::move(new_ty), std::move(new_base),
+                               std::move(new_off), op->loc);
+    }
+
+    if (op->op.same_as(tl::access_ptr()) && op->args.size() == 3U) {
+      auto res = StmtExprMutator::Mutate_(op, inplace_mode);
+      Call call = std::move(res)
+                      .ValueOrUnchanged(ffi::GetRef<Expr>(op))
+                      .as_or_throw<Call>();
+      Type new_ty = call->ty;
+      if (const auto *ptr_ty = call->ty.as<PtrTypeObj>()) {
+        if (const auto *new_load = call->args[0].as<TensorLoadObj>()) {
+          if (auto new_tv = new_load->source.as<TensorVar>();
+              new_tv.has_value() && ptr_ty->scope != new_tv.value().scope()) {
+            new_ty = PtrType(ptr_ty->element_type, new_tv.value().scope());
+          }
+        } else if (const auto *base_ptr = call->args[0]->ty.as<PtrTypeObj>();
+                   base_ptr != nullptr && ptr_ty->scope != base_ptr->scope) {
+          new_ty = PtrType(ptr_ty->element_type, base_ptr->scope);
+        }
+      }
+      if (!new_ty.same_as(call->ty)) {
+        call.CopyOnWrite()->ty = std::move(new_ty);
+      }
+      if (call.get() == op) {
+        return ffi::Unchanged();
+      }
+      return call;
     }
 
     if (op->op.same_as(tirx::tensor_data_ptr_op()) && op->args.size() == 1U) {
@@ -1066,9 +1028,16 @@ class SharedMemoryRewriter : public StmtExprMutator {
             }
             return merged_buf_var_.value().data();
           }
-          return Call(op->ty, tirx::ptr_byte_offset_op(),
-                      {merged_buf_var_.value().data(), byte_offset},
-                      std::nullopt, {}, op->loc);
+          Type ptr_ty = op->ty;
+          if (const auto *old_ptr = op->ty.as<PtrTypeObj>()) {
+            if (old_ptr->scope != merged_buf_var_.value().scope()) {
+              ptr_ty =
+                  PtrType(old_ptr->element_type, merged_buf_var_.value().scope());
+            }
+          }
+          return MakePtrByteOffset(std::move(ptr_ty),
+                                   merged_buf_var_.value().data(), byte_offset,
+                                   op->loc);
         }
       }
     }

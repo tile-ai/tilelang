@@ -128,7 +128,6 @@ private:
   std::string ScalarPointerBase_(const VarObj *buffer_var,
                                  const PrimType &elem_dtype,
                                  const std::string &scope);
-  std::string GetAccessPtrExpr_(const CallObj *op);
   std::string GetPointerExpr(const VarObj *buffer_var,
                              const PrimType &elem_dtype,
                              const PrimExpr &index);

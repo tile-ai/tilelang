@@ -120,6 +120,17 @@ def test_nd2nz_matmul_reuses_mixed_kernel_sid(split_dim):
     assert isinstance(selection.condition, tirx.EQ)
     assert selection.condition.a.same_as(thread.body_params[0]) and int(selection.condition.b) == 0
 
+    def _ptr_elem_offset(ptr):
+        assert isinstance(ptr, ir.Call) and isinstance(ptr.op, ir.Op), ptr
+        if ptr.op.name == "tirx.address_of":
+            return int(ptr.args[0].indices[0])
+        if ptr.op.name == "tirx.tensor_data_ptr":
+            return 0
+        if ptr.op.name == "tirx.ptr_byte_offset":
+            elem_bytes = ptr.ty.element_type.dtype.bits // 8
+            return int(ptr.args[1]) // elem_bytes
+        raise AssertionError(f"Expected native pointer op, got {ptr}")
+
     tile_shape = (32, 128) if split_dim == 0 else (64, 64)
     gm_stride = 4096 if split_dim == 0 else 64
     l1_offsets = []
@@ -128,10 +139,10 @@ def test_nd2nz_matmul_reuses_mixed_kernel_sid(split_dim):
         (load,) = calls(branch, "tl.ascend_copy_gm_to_ubuf")
         (scatter,) = calls(branch, "tl.ascend_nd2nz_scatter")
         (store,) = calls(branch, "tl.ascend_nd2nz_post_copy")
-        assert int(load.args[1].args[2]) == sid * gm_stride
+        assert _ptr_elem_offset(load.args[1]) == sid * gm_stride
         assert tuple(int(arg) for arg in scatter.args[2:4]) == tile_shape
         assert tuple(int(arg) for arg in store.args[2:4]) == tile_shape
-        l1_offsets.append(int(store.args[0].args[2]))
+        l1_offsets.append(_ptr_elem_offset(store.args[0]))
     # FP32 NZ uses eight-column groups, with the full 64-row destination pitch.
     assert l1_offsets[1] - l1_offsets[0] == (32 * 8 if split_dim == 0 else 64 * 64)
 

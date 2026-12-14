@@ -70,11 +70,11 @@ def _assert_global_access(func, direction, bits, buffer_index, predicate=None):
     packed_dtype = "uint32" if bits == 32 else f"uint32x{bits // 32}"
     assert str(call.ty if is_load else call.args[1].ty) == packed_dtype
     ptr = call.args[0]
-    assert isinstance(ptr, ir.Call) and ptr.op.same_as(ir.Op.get("tl.tvm_access_ptr"))
-    data_ptr = ptr.args[1]
-    assert isinstance(data_ptr, ir.Call) and data_ptr.op.same_as(ir.Op.get("tirx.tensor_data_ptr"))
-    assert _trace_tensor_root(func, data_ptr.args[0]).same_as(func.params[buffer_index])
-    assert ptr.args[4].value == (1 if is_load else 2)
+    assert isinstance(ptr, ir.Call) and ptr.op.same_as(ir.Op.get("tl.access_ptr"))
+    base_load = ptr.args[0]
+    assert isinstance(base_load, ir.TensorLoad)
+    assert _trace_tensor_root(func, base_load.source).same_as(func.params[buffer_index])
+    assert ptr.args[2].value == (1 if is_load else 2)
     if predicate is not None:
         tvm.ir.assert_structural_equal(call.args[-1], predicate)
     return call

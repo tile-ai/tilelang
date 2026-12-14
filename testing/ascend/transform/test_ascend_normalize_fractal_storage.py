@@ -8,8 +8,17 @@ import tilelang
 from tilelang.ascend import language as T, transform
 from tilelang.language import proxy
 from tilelang.layout import make_ascend_l0c_layout, make_ascend_nz_layout, make_ascend_major_mn_layout, make_ascend_sf_layout
-from tilelang.utils.language import tensor_access_ptr
 from testing.ascend._ir import calls, nodes, kernel, copy
+
+
+def _raw_access_ptr(buf, elem_offset: int, extent: int = 1, rw_mask: int = 1):
+    elem_bytes = ir.PrimType(buf.dtype).dtype.bits // 8
+    base = tirx.ptr_byte_offset(buf.data, ir.IntImm("int32", elem_offset * elem_bytes), ty=buf.data.ty)
+    return ir.Call(
+        ir.Op.get("tl.access_ptr"),
+        [base, ir.IntImm("int32", extent), ir.IntImm("int32", rw_mask)],
+        ty=buf.data.ty,
+    )
 
 
 def _decl_view(view, owner):
@@ -86,7 +95,7 @@ def test_pointer_base_is_reexpressed_in_canonical_indices(raw):
     owner = tirx.Var("owner", tirx.TensorType((15, 15), "bfloat16", "shared.l1"))
     alias = tirx.Var("alias", tirx.TensorType((3, 75), "bfloat16", owner.ty.scope))
     row = tirx.Var("row", "int32")
-    pointer = tensor_access_ptr(owner, "r", offset=15, extent=1) if raw else T.access_ptr(alias[row, 0], "r", extent=1)
+    pointer = _raw_access_ptr(owner, 15, extent=1) if raw else T.access_ptr(alias[row, 0], "r", extent=1)
     body = ir.Evaluate(tirx.call_extern("consume", pointer, ty="int32"))
     layouts = {owner: make_ascend_nz_layout(owner)}
     if not raw:
@@ -124,7 +133,7 @@ def test_incompatible_alias_storage_is_rejected(kind, message):
     view = tirx.Var("view", tirx.TensorType((15, 15), "bfloat16", owner.ty.scope))
     stmts = [_decl_view(view, owner), ir.Evaluate(view[0, 0])]
     if kind == "raw-dtype":
-        stmts.append(ir.Evaluate(tirx.call_extern("consume", tensor_access_ptr(owner, "r", offset=15, extent=1), ty="int32")))
+        stmts.append(ir.Evaluate(tirx.call_extern("consume", _raw_access_ptr(owner, 15, extent=1), ty="int32")))
     before = _module(owner, view, ir.SeqStmt(stmts))
     with pytest.raises(RuntimeError, match=message):
         transform.NormalizeAscendFractalStorage()(before)
@@ -292,7 +301,7 @@ def test_reshape_uses_its_layout_when_storage_has_distinct_matrix_views(source, 
 def test_distinct_cube_layouts_require_typed_pointers(raw):
     owner = tirx.Var("owner", tirx.TensorType((64, 128), "bfloat16", "shared.l0b"))
     view = tirx.Var("view", tirx.TensorType((128, 64), "bfloat16", owner.ty.scope))
-    pointer = tensor_access_ptr(owner, "r", offset=64, extent=1) if raw else T.access_ptr(view[1, 0], "r", extent=1)
+    pointer = _raw_access_ptr(owner, 64, extent=1) if raw else T.access_ptr(view[1, 0], "r", extent=1)
     before = kernel(
         ir.SeqStmt([_decl_view(view, owner), ir.Evaluate(tirx.call_extern("consume", pointer, ty="int32"))]),
         buffers=[owner],

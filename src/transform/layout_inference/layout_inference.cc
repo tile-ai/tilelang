@@ -52,6 +52,7 @@
 #include "../../support/check.h"
 #include "op/tl_ops.h"
 #include "support/prim_expr_utils.h"
+#include "../common/access_ptr_utils.h"
 #include "../common/attr.h"
 #include "../common/loop_fusion_utils.h"
 #include "../common/pipeline_utils.h"
@@ -894,47 +895,18 @@ private:
   }
 
   Optional<TensorVar> getBufferFromAccessPtr(const Expr &expr) {
-    if (auto tv = expr.as<TensorVar>()) {
-      return tv;
-    }
-    if (const auto *bl = expr.as<TensorLoadObj>()) {
-      return bl->source.as<TensorVar>();
-    }
-    const auto *call = expr.as<CallObj>();
-    if (!call) {
-      return std::nullopt;
-    }
-    if (call->op.same_as(tl::tvm_access_ptr()) && call->args.size() >= 2U) {
-      if (auto tv = call->args[1].as<TensorVar>()) {
+    if (auto root_opt = ExtractPointerRootVar(expr)) {
+      Var var = root_opt.value();
+      if (auto tv = var.as<TensorVar>()) {
         return tv;
       }
-      if (const auto *ptr_call = call->args[1].as<CallObj>();
-          ptr_call && ptr_call->op.same_as(tirx::tensor_data_ptr_op()) &&
-          !ptr_call->args.empty()) {
-        return ptr_call->args[0].as<TensorVar>();
-      }
-      if (auto var_opt = call->args[1].as<Var>()) {
-        Var root = ResolveStorageRoot(var_opt.value()).value_or(var_opt.value());
-        if (storage_root_to_tensors_.count(root)) {
-          const auto &buffers = storage_root_to_tensors_[root];
-          if (!buffers.empty()) {
-            return buffers[0];
-          }
+      Var root = ResolveStorageRoot(var).value_or(var);
+      if (storage_root_to_tensors_.count(root)) {
+        const auto &buffers = storage_root_to_tensors_[root];
+        if (!buffers.empty()) {
+          return buffers[0];
         }
-        return std::nullopt;
       }
-      LOG(WARNING) << "[getBufferFromAccessPtr] args[1] is not a Var, type: "
-                   << call->args[1]->GetTypeKey();
-      return std::nullopt;
-    }
-    if (call->op.same_as(tl::access_ptr()) && !call->args.empty()) {
-      if (const auto *bl = call->args[0].as<TensorLoadObj>()) {
-        return bl->source.as<TensorVar>();
-      }
-      return call->args[0].as<TensorVar>();
-    }
-    if (call->op.same_as(tirx::tensor_data_ptr_op()) && !call->args.empty()) {
-      return call->args[0].as<TensorVar>();
     }
     return std::nullopt;
   }

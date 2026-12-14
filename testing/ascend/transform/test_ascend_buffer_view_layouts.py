@@ -180,15 +180,23 @@ def test_typed_pointers_use_each_view_layout_and_one_storage():
     mod = kernel(body, buffers=[owner], annotations={"layout_map": {owner: first, view: second}})
     mod = transform.AscendLowerTileOp()(mod)
     mod = tilelang.transform.LowerAccessPtr()(mod)
-    pointers = calls(mod, "tl.tvm_access_ptr")
+    pointers = calls(mod, "tirx.address_of")
     assert len(pointers) == 2
     roots = _decl_roots(mod)
-    assert roots.get(pointers[0].args[1].args[0], pointers[0].args[1].args[0]).same_as(
-        roots.get(pointers[1].args[1].args[0], pointers[1].args[1].args[0])
-    )
+    loads = [ptr.args[0] for ptr in pointers]
+    assert roots.get(loads[0].source, loads[0].source).same_as(roots.get(loads[1].source, loads[1].source))
+
+    def _linear_offset(load):
+        offset = ir.IntImm("int32", 0)
+        stride = ir.IntImm("int32", 1)
+        for idx, dim in zip(reversed(list(load.indices)), reversed(list(load.source.shape))):
+            offset = offset + idx * stride
+            stride = stride * dim
+        return offset
+
     analyzer = tvm.sym.Analyzer()
-    assert analyzer.can_prove_equal(pointers[0].args[2], 3 * 16 + 5)
-    assert analyzer.can_prove_equal(pointers[1].args[2], 5 * 8 + 3)
+    assert analyzer.can_prove_equal(_linear_offset(loads[0]), 3 * 16 + 5)
+    assert analyzer.can_prove_equal(_linear_offset(loads[1]), 5 * 8 + 3)
 
 
 @tilelang.testing.requires_ascend

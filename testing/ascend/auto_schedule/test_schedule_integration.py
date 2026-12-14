@@ -227,14 +227,24 @@ def test_sibling_l0_rings_survive_layout_lowering(k_tiles):
     assert int(allocated_buffer(materialized, "l0a").shape[0]) == 2
     lowered = tilelang.transform.LowerAccessPtr()(snapshots["tl.AscendLowerTileOp"])
     physical_a = allocated_buffer(lowered, "l0a")
-    offsets = [
-        call.args[2]
-        for call in calls(lowered, "tl.tvm_access_ptr")
-        if isinstance(call.args[1], ir.Call)
-        and isinstance(call.args[1].op, ir.Op)
-        and call.args[1].op.name == "tirx.tensor_data_ptr"
-        and call.args[1].args[0].same_as(physical_a)
-    ]
+    offsets = []
+    for call in calls(lowered, "tirx.address_of"):
+        load = call.args[0]
+        if isinstance(load, ir.TensorLoad) and load.source.same_as(physical_a):
+            linear = ir.IntImm("int32", 0)
+            stride = ir.IntImm("int32", 1)
+            for idx, dim in zip(reversed(list(load.indices)), reversed(list(physical_a.shape))):
+                linear = linear + idx * stride
+                stride = stride * dim
+            offsets.append(linear)
+    for call in calls(lowered, "tirx.ptr_byte_offset"):
+        if (
+            isinstance(call.args[0], ir.Call)
+            and isinstance(call.args[0].op, ir.Op)
+            and call.args[0].op.name == "tirx.tensor_data_ptr"
+            and call.args[0].args[0].same_as(physical_a)
+        ):
+            offsets.append(call.args[1])
     # Stale logical layout entries must not erase the automatic version axis
     # while decoding flat DMA/MMAD pointers into physical fractal coordinates.
     assert offsets and any(not tvm.sym.Analyzer().can_prove_equal(offset, 0) for offset in offsets)
@@ -1420,10 +1430,17 @@ def test_placement_rewrites_extern_storage_pointers(pointer_kind, address, dtype
             assert pointer.args[0].args[0].same_as(allocation)
             assert int(tvm.sym.Analyzer().simplify(pointer.args[1])) == address
     else:
-        assert pointer.op.name == "tl.tvm_access_ptr"
-        assert pointer.args[0].ty.dtype == dtype
-        assert pointer.args[1].args[0].same_as(allocation)
-        assert int(tvm.sym.Analyzer().simplify(pointer.args[2])) * tvm_ffi.dtype(dtype).bits // 8 == address
+        assert pointer.op.name == "tl.access_ptr"
+        base = pointer.args[0]
+        assert isinstance(base, ir.TensorLoad)
+        assert isinstance(pointer.ty, ir.PtrType) and pointer.ty.element_type.dtype == dtype
+        view_var = base.source
+        if not view_var.same_as(allocation):
+            (view_bind,) = [b for func in merged.functions.values() for b in nodes(func, ir.Bind) if b.var.same_as(view_var)]
+            assert view_bind.value.op.name == "tirx.decl_tensor"
+            assert view_bind.value.args[0].op.name == "tirx.tensor_data_ptr"
+            assert view_bind.value.args[0].args[0].same_as(allocation)
+        assert int(tvm.sym.Analyzer().simplify(base.indices[0])) * tvm_ffi.dtype(dtype).bits // 8 == address
     assert artifact.kernel_source
 
 

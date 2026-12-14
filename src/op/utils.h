@@ -44,7 +44,6 @@ TL_DLL bool IsBufferLikeExpr(const Expr &expr);
 
 // Normalize an argument (TensorRegion/TensorLoad/tl.region)
 // to TensorRegion so ops can uniformly consume regions.
-// Note: tvm_access_ptr is no longer supported here.
 TL_DLL TensorRegion NormalizeToBufferRegion(const Expr &arg);
 
 // Normalize an argument to TensorRegion together with an access mask.
@@ -74,15 +73,14 @@ inline Stmt MakeAllocTensorStmt(const tirx::TensorVar &tensor,
   return Bind(tensor, std::move(alloc_call), loc);
 }
 
-// Build a tl.tvm_access_ptr(ptr) from a TensorRegion.
+// Build a Form 1 tl.access_ptr(TensorLoad, extent, rw_mask) from a TensorRegion.
 // - If `require_2d` is true, checks tensor ndim >= 2.
-// - For 1D regions (when allowed), offset=begin, extent=extent.
-// - For ndim >= 2, offset sums all dims using row-major strides,
-//   extent is product of the last two extents.
+// - For 1D regions (when allowed), extent=region[0]->extent.
+// - For ndim >= 2, extent is product of the last two extents.
 TL_DLL Expr MakeAccessPtrFromRegion(const TensorRegion &region, int rw_mask,
                                     bool require_2d = false);
 
-// Build a tl.tvm_access_ptr(ptr) from a TensorLoad.
+// Build a Form 1 tl.access_ptr(TensorLoad, 1, rw_mask) from a TensorLoad.
 TL_DLL Expr MakeAccessPtrFromBufferLoad(const TensorLoad &load, int rw_mask);
 
 // Substitute variables using a Map<Var, PrimExpr> with datatype legalization.

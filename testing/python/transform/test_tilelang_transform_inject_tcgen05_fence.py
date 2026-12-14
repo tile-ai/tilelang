@@ -47,7 +47,7 @@ def _tcgen05_ld_call(tmem_ref, local_buf):
         False,
         tmem_ref,
         0,
-        T.tvm_access_ptr(T.call_intrin("float32", "tl.type_annotation"), local_buf.data, 0, 128, 2),
+        T.access_ptr(local_buf[0], "w", 128),
     )
 
 

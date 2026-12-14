@@ -34,6 +34,7 @@
 #include <utility>
 #include <vector>
 
+#include "common/access_ptr_utils.h"
 #include "common/attr.h"
 #include "common/stmt_attr_utils.h"
 #include "support/check.h"
@@ -104,17 +105,8 @@ struct BindUseInfo {
 };
 
 const VarObj* ExtractDeclTensorSourceVar(const Expr& expr) {
-  if (const auto* v = expr.as<VarObj>()) {
-    return v;
-  }
-  if (const auto* call = expr.as<CallObj>()) {
-    if ((call->op.same_as(tirx::tensor_data_ptr_op()) ||
-         call->op.same_as(tirx::reinterpret_op()) ||
-         call->op.same_as(tirx::ptr_byte_offset_op()) ||
-         call->op.same_as(tirx::handle_add_byte_offset_op())) &&
-        !call->args.empty()) {
-      return ExtractDeclTensorSourceVar(call->args[0]);
-    }
+  if (auto root = ExtractPointerRootVar(expr)) {
+    return root.value().get();
   }
   return nullptr;
 }

@@ -52,6 +52,8 @@ Optional<Var> ExtractTmemVar(const Expr &expr) {
   }
   if (const auto *call = expr.as<CallObj>()) {
     if ((call->op.same_as(tirx::tensor_data_ptr_op()) ||
+         call->op.same_as(tirx::ptr_byte_offset_op()) ||
+         call->op.same_as(tirx::handle_add_byte_offset_op()) ||
          call->op.same_as(tirx::reinterpret_op())) &&
         !call->args.empty()) {
       return ExtractTmemVar(call->args[0]);
@@ -227,9 +229,9 @@ PlanTmemArenas(const std::vector<int> &num_cols,
 }
 
 Expr MakeArenaAccessPtr(const TensorVar &arena_buffer) {
-  return Call(arena_buffer.ty()->DataPtrType(), tl::tvm_access_ptr(),
-              {TypeAnnotation(arena_buffer.dtype()), arena_buffer.data(),
-               IntImm::Int32(0), IntImm::Int32(1), IntImm::Int32(1)});
+  return Call(arena_buffer.ty()->DataPtrType(), tl::access_ptr(),
+              {TensorLoad(arena_buffer, {IntImm::Int32(0)}), IntImm::Int32(1),
+               IntImm::Int32(1)});
 }
 
 class SharedTmemRewriter : public StmtExprMutator {
@@ -620,20 +622,37 @@ private:
                   MakeCallAttrs(ann), {}, op->loc);
     }
 
-    if (op->op.same_as(tl::tvm_access_ptr())) {
-      ICHECK_EQ(op->args.size(), 5U);
-      if (Optional<Var> buf_var = ExtractTmemVar(op->args[1])) {
+    if (op->op.same_as(tl::access_ptr())) {
+      ICHECK_EQ(op->args.size(), 3U);
+      // Intercept BEFORE recursing so Mutate_(TensorLoadObj) does not rewrite
+      // TensorLoad(tmem, ...) into TensorLoad(arena_tv, {0}) + offset.
+      if (const auto *load = op->args[0].as<TensorLoadObj>()) {
+        if (auto tv = load->source.as<TensorVar>()) {
+          if (auto remap_it = buffer_remap_.find(tv.value());
+              remap_it != buffer_remap_.end()) {
+            CheckAddressableWithoutColOffset(tv.value());
+            TensorVar arena_tv = (*remap_it).second;
+            Array<Expr> new_args = op->args;
+            new_args.Set(0,
+                         TensorLoad(arena_tv, {IntImm::Int32(0)}, load->loc));
+            for (size_t i = 1; i < new_args.size(); ++i) {
+              new_args.Set(
+                  i, this->Mutate(new_args[i], inplace_mode)
+                         .ValueOrUnchanged(new_args[i]));
+            }
+            return Call(arena_tv.ty()->DataPtrType(), op->op,
+                        std::move(new_args), op->attrs, op->ty_args, op->loc);
+          }
+        }
+      } else if (Optional<Var> buf_var = ExtractTmemVar(op->args[0])) {
         if (auto tv = buf_var.value().as<TensorVar>()) {
           if (auto remap_it = buffer_remap_.find(tv.value());
               remap_it != buffer_remap_.end()) {
             CheckAddressableWithoutColOffset(tv.value());
             TensorVar arena_tv = (*remap_it).second;
-            Expr new_data = op->args[1].as<VarObj>() != nullptr
-                                ? Expr(arena_tv)
-                                : arena_tv.data();
             Array<Expr> new_args = op->args;
-            new_args.Set(1, std::move(new_data));
-            for (size_t i = 2; i < new_args.size(); ++i) {
+            new_args.Set(0, arena_tv.data());
+            for (size_t i = 1; i < new_args.size(); ++i) {
               new_args.Set(
                   i, this->Mutate(new_args[i], inplace_mode)
                          .ValueOrUnchanged(new_args[i]));

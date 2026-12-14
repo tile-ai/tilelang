@@ -44,6 +44,7 @@
 #include <utility>
 #include <vector>
 
+#include "common/access_ptr_utils.h"
 #include "common/attr.h"
 #include "metal/op/utils.h"
 #include "op/builtin.h"
@@ -683,40 +684,17 @@ class StoragePlanRewriter : public StmtExprMutator {
       }
     }
 
-    if (op->op.same_as(tl::tvm_access_ptr())) {
-      ICHECK_EQ(op->args.size(), 5U);
-      PrimType dtype = op->args[0].as_or_throw<PrimExpr>().ty();
-      auto data_var = GetBufferDataVar(op->args[1]);
-      if (!data_var.has_value()) {
-        return StmtExprMutator::Mutate_(op, inplace_mode);
+    if (op->op.same_as(tirx::ptr_byte_offset_op()) && op->args.size() == 2U) {
+      Expr new_base =
+          Mutate(op->args[0], inplace_mode).ValueOrUnchanged(op->args[0]);
+      PrimExpr new_off = Mutate(op->args[1], inplace_mode)
+                             .ValueOrUnchanged(op->args[1])
+                             .as_or_throw<PrimExpr>();
+      if (new_base.same_as(op->args[0]) && new_off.same_as(op->args[1])) {
+        return ffi::Unchanged();
       }
-      Var root = tensor_aliases_.Get(data_var.value()).value_or(data_var.value());
-      auto it = alloc_map_.find(root.get());
-      if (it == alloc_map_.end()) {
-        return StmtExprMutator::Mutate_(op, inplace_mode);
-      }
-      const StorageEntry *se = it->second;
-      PrimExpr offset = Mutate(op->args[2], inplace_mode)
-                            .ValueOrUnchanged(op->args[2])
-                            .as_or_throw<PrimExpr>();
-      PrimExpr extent = Mutate(op->args[3], inplace_mode)
-                            .ValueOrUnchanged(op->args[3])
-                            .as_or_throw<PrimExpr>();
-      Expr rw_mask =
-          Mutate(op->args[4], inplace_mode).ValueOrUnchanged(op->args[4]);
-      uint64_t elem_bits =
-          static_cast<uint64_t>(dtype.bits()) * dtype.lanes();
-      ICHECK_EQ(se->bits_offset % elem_bits, 0U);
-      if (se->bits_offset != 0) {
-        offset = MakeConst(offset.ty(),
-                           static_cast<int64_t>(se->bits_offset / elem_bits)) +
-                 offset;
-      }
-      Expr new_data = se->alloc_var.as_or_throw<TensorVar>().data();
-      return Call(op->ty, op->op,
-                  {op->args[0], std::move(new_data), std::move(offset),
-                   std::move(extent), std::move(rw_mask)},
-                  op->attrs, op->ty_args, op->loc);
+      return MakePtrByteOffset(op->ty, std::move(new_base), std::move(new_off),
+                               op->loc);
     }
 
     if (op->op.same_as(tirx::masked_load_op()) ||

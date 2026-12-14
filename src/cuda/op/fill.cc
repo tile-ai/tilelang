@@ -10,6 +10,7 @@
 #include "op/utils.h"
 #include "support/analyzer_context.h"
 #include "support/prim_expr_utils.h"
+#include "transform/common/access_ptr_utils.h"
 
 #include <tvm/ir/prim/op.h>
 #include <tvm/ir/prim/vector_expr.h>
@@ -86,11 +87,9 @@ std::optional<Stmt> TryLowerSharedBulkZeroFill(const FillNode &op,
 
   // Emit the destination as a write access_ptr so ThreadSync records the
   // st.bulk as a shared write and inserts the required barrier.
-  Expr dst_access_ptr =
-      Call(op.dst.ty()->DataPtrType(), tl::tvm_access_ptr(),
-           {TypeAnnotation(op.dst.dtype()), op.dst.data(), IntImm::Int32(0),
-            prim::cast(elements.value(), PrimType::Int(32)),
-            IntImm::Int32(/*rw_mask=write*/ 2)});
+  Expr dst_access_ptr = MakeAccessPtrFromElemOffset(
+      op.dst, IntImm::Int32(0), prim::cast(elements.value(), PrimType::Int(32)),
+      /*rw_mask=write*/ 2);
   Expr bulk_store =
       Call(PrimType::Void(), ptx_st_bulk_shared(),
            {dst_access_ptr, bytes, MakeConst(PrimType::UInt(64), 0)});

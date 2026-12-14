@@ -58,6 +58,7 @@
 #include "ascend_pipe.h"
 #include "core_mask.h"
 #include "op/builtin.h"
+#include "transform/common/access_ptr_utils.h"
 #include "op/utils.h"
 #include "transform/common/attr.h"
 #include "transform/common/stmt_attr_utils.h"
@@ -329,7 +330,7 @@ private:
 
   Optional<VisitInterrupt> Visit_(const VarObj *op) final {
     // Direct variable references count as reads for liveness.  Buffer-var
-    // arguments of tvm_access_ptr are handled by the CallObj override below
+    // arguments of tl.access_ptr are handled by the CallObj override below
     // (which knows the read/write mask); suppress the generic read here so we
     // do not mislabel every access_ptr operand as a read.
     if (suppress_var_read_.count(op))
@@ -380,7 +381,7 @@ private:
     if (inst_pipe != ResourcePipe::kUnknown) {
       pipe_stack_.push_back(inst_pipe);
       pushed_pipe = true;
-    } else if (!op->op.same_as(tl::tvm_access_ptr()) &&
+    } else if (!op->op.same_as(tl::access_ptr()) &&
                IsAscendPipeRelevantCall(call)) {
       if (auto op_ref = call->op.as<Op>()) {
         const String &name = op_ref.value()->name;
@@ -411,23 +412,46 @@ private:
         }
       }
     }
-    // tvm_access_ptr(type, buffer_var, offset, extent, rw_mask): record the
-    // access with the correct read/write flag from rw_mask (1=read, 2=write,
-    // 3=read+write) instead of letting the bare buffer_var count as a read.
-    if (op->op.same_as(tl::tvm_access_ptr()) && op->args.size() >= 5) {
-      if (auto raw_opt = GetBufferDataVar(op->args[1])) {
+    // tl.access_ptr(base, extent, rw_mask): record the access with the correct
+    // read/write flag from rw_mask (1=read, 2=write, 3=read+write) instead of
+    // letting the TensorLoad or bare buffer_var unconditionally count as a read.
+    if (op->op.same_as(tl::access_ptr()) && op->args.size() >= 3U) {
+      int64_t rw = 0;
+      if (const auto *imm = op->args[2].as<IntImmObj>())
+        rw = IntImmVal(imm);
+      bool is_read = (rw & 1) != 0;
+      bool is_write = (rw & 2) != 0;
+      // A pure access_ptr with an unknown/zero mask is treated as a read
+      // (conservative: keeps the buffer live) rather than being dropped.
+      if (!is_read && !is_write)
+        is_read = true;
+
+      if (const auto *load = op->args[0].as<TensorLoadObj>()) {
+        const VarObj *raw = load->source.as<VarObj>();
+        const VarObj *buf = ResolveRootPtr(raw);
+        if (buf != nullptr && alloc_info.count(buf)) {
+          LinearEvent e;
+          e.kind = EventKind::kBufferAccess;
+          e.scope_level = static_cast<int>(scope_stack_.size());
+          e.touched.push_back(buf);
+          e.is_write.push_back(is_write);
+          e.core_mask = current_core_mask_;
+          e.exec_pipe = CurrentExecPipe();
+          linear_events.push_back(e);
+          // Visit only load->indices, extent, and rw_mask (NOT load itself,
+          // because Visit_(TensorLoadObj) unconditionally records a read).
+          for (const PrimExpr &index : load->indices)
+            Visit(index);
+          Visit(op->args[1]);
+          Visit(op->args[2]);
+          if (pushed_pipe)
+            pipe_stack_.pop_back();
+          return std::nullopt;
+        }
+      } else if (auto raw_opt = ExtractPointerRootVar(op->args[0])) {
         const VarObj *raw = raw_opt.value().get();
         const VarObj *buf = ResolveRootPtr(raw);
         if (buf != nullptr && alloc_info.count(buf)) {
-          int64_t rw = 0;
-          if (const auto *imm = op->args[4].as<IntImmObj>())
-            rw = IntImmVal(imm);
-          bool is_read = (rw & 1) != 0;
-          bool is_write = (rw & 2) != 0;
-          // A pure access_ptr with an unknown/zero mask is treated as a read
-          // (conservative: keeps the buffer live) rather than being dropped.
-          if (!is_read && !is_write)
-            is_read = true;
           LinearEvent e;
           e.kind = EventKind::kBufferAccess;
           e.scope_level = static_cast<int>(scope_stack_.size());
@@ -535,7 +559,7 @@ private:
   }
   std::unordered_map<const VarObj *, const VarObj *> tensor_aliases_;
   // Buffer vars whose bare VarObj read should be suppressed because the
-  // enclosing tvm_access_ptr already recorded the access with its rw_mask.
+  // enclosing tl.access_ptr already recorded the access with its rw_mask.
   std::unordered_set<const VarObj *> suppress_var_read_;
   std::vector<const Object *> scope_stack_; // generic scope tracking
   std::vector<const ForObj *> loop_stack_;  // active For loops

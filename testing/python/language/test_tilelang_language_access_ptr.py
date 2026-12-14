@@ -62,7 +62,7 @@ def test_access_ptr_multiplies_extents_for_2d_load():
     assert int(ptr.args[2].value) == 2
 
 
-def test_lower_access_ptr_rewrites_to_tvm_access_ptr():
+def test_lower_access_ptr_rewrites_to_address_of():
     buf = ir.Var("A", tirx.TensorType((8, 8), "float16", "global"))
     load = ir.TensorLoad(buf, [ir.IntImm("int32", 2), ir.IntImm("int32", 3)])
     ptr = T.access_ptr(load, "w", 4, 5)
@@ -73,29 +73,25 @@ def test_lower_access_ptr_rewrites_to_tvm_access_ptr():
 
     calls: list[ir.Call] = []
     tvm_ffi.structural_walk(lowered["main"].body, (ir.Call, lambda e: calls.append(e)))
-    assert any(c.op.same_as(op.Op.get("tl.tvm_access_ptr")) for c in calls)
+    assert any(c.op.same_as(op.Op.get("tirx.address_of")) for c in calls)
     assert not any(c.op.same_as(op.Op.get("tl.access_ptr")) for c in calls)
 
-    # Check the lowered tvm_access_ptr carries the expected linear offset/extents.
-    acc = [c for c in calls if c.op.same_as(op.Op.get("tl.tvm_access_ptr"))][0]
-    assert len(acc.args) == 5
-    analyzer = sym.Analyzer()
-    offset = analyzer.simplify(acc.args[2])
-    extent = analyzer.simplify(acc.args[3])
-    assert isinstance(offset, ir.IntImm)
-    assert int(offset.value) == 19
-    assert isinstance(extent, ir.IntImm)
-    assert int(extent.value) == 20
-    assert isinstance(acc.args[4], ir.IntImm)
-    assert int(acc.args[4].value) == 2
+    # Matching pointer type lowers Form 1 tl.access_ptr directly to tirx.address_of.
+    acc = [c for c in calls if c.op.same_as(op.Op.get("tirx.address_of"))][0]
+    assert len(acc.args) == 1
+    assert isinstance(acc.args[0], ir.TensorLoad)
+    assert acc.args[0].source.same_as(buf)
+    assert [int(idx.value) for idx in acc.args[0].indices] == [2, 3]
+    assert acc.ty == ir.PtrType(ir.PrimType("float16"), "global")
 
 
-def test_lower_access_ptr_preserves_buffer_element_offset():
+def test_lower_access_ptr_reinterpreted_preserves_buffer_element_offset():
     elem_offset = ir.IntImm("int32", 5)
     layout = TileLayout.from_iters([Iter(8, 8, Axis.m), Iter(8, 1, Axis.m)], [], {Axis.m: elem_offset})
     buf = ir.Var("A", tirx.TensorType((8, 8), "float16", "global", layout=layout))
     load = ir.TensorLoad(buf, [ir.IntImm("int32", 2), ir.IntImm("int32", 3)])
-    ptr = T.access_ptr(load, "r", 1)
+    reinterp_ty = ir.PtrType(ir.PrimType("uint8"), "global")
+    ptr = ir.Call(op.Op.get("tl.access_ptr"), [load, ir.IntImm("int32", 1), ir.IntImm("int32", 1)], ty=reinterp_ty)
 
     func = tirx.Function([buf], ir.SeqStmt([ir.Evaluate(ptr)]), ir.PrimType("void"), ir.DictAttrs({"global_symbol": "main"}))
     mod = tvm.IRModule.from_expr(func)
@@ -103,10 +99,31 @@ def test_lower_access_ptr_preserves_buffer_element_offset():
 
     calls = []
     tvm_ffi.structural_walk(lowered["main"].body, (ir.Call, lambda expr: calls.append(expr)))
-    acc = [call for call in calls if call.op.same_as(op.Op.get("tl.tvm_access_ptr"))][0]
-    offset = sym.Analyzer().simplify(acc.args[2])
-    assert isinstance(offset, ir.IntImm)
-    assert int(offset.value) == 24
+    assert not any(call.op.same_as(op.Op.get("tl.access_ptr")) for call in calls)
+    acc = [call for call in calls if call.op.same_as(op.Op.get("tirx.ptr_byte_offset"))][0]
+    assert acc.ty == reinterp_ty
+    byte_offset = sym.Analyzer().simplify(acc.args[1])
+    assert isinstance(byte_offset, ir.IntImm)
+    # elem_offset = 2 * 8 + 3 + 5 = 24 float16 elements = 48 bytes.
+    assert int(byte_offset.value) == 48
+
+
+def test_lower_access_ptr_form2_ptr_byte_offset():
+    buf = ir.Var("A", tirx.TensorType((8, 8), "float16", "global"))
+    base = tirx.ptr_byte_offset(buf.data, ir.IntImm("int32", 38), ty=buf.data.ty)
+    ptr = ir.Call(op.Op.get("tl.access_ptr"), [base, ir.IntImm("int32", 20), ir.IntImm("int32", 2)], ty=buf.data.ty)
+
+    func = tirx.Function([buf], ir.SeqStmt([ir.Evaluate(ptr)]), ir.PrimType("void"), ir.DictAttrs({"global_symbol": "main"}))
+    mod = tvm.IRModule.from_expr(func)
+    lowered = tilelang.transform.LowerAccessPtr()(mod)
+
+    calls = []
+    tvm_ffi.structural_walk(lowered["main"].body, (ir.Call, lambda expr: calls.append(expr)))
+    assert not any(call.op.same_as(op.Op.get("tl.access_ptr")) for call in calls)
+    acc = [call for call in calls if call.op.same_as(op.Op.get("tirx.ptr_byte_offset"))][0]
+    byte_offset = sym.Analyzer().simplify(acc.args[1])
+    assert isinstance(byte_offset, ir.IntImm)
+    assert int(byte_offset.value) == 38
 
 
 def test_access_ptr_preserves_buffer_ptr_type():

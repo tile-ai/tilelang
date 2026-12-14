@@ -51,6 +51,7 @@
 #include "support/check.h"
 #include "op/tl_ops.h"
 #include "support/prim_expr_utils.h"
+#include "transform/common/access_ptr_utils.h"
 #include "transform/common/assume.h"
 #include "transform/common/attr.h"
 #include "transform/common/mbarrier.h"
@@ -609,9 +610,6 @@ private:
       return ResolveBackingStorageDType(load->source);
     }
     if (const auto *call = expr.as<CallObj>()) {
-      if (call->op.same_as(tl::tvm_access_ptr()) && call->args.size() >= 2U) {
-        return ResolveBackingStorageDType(call->args[1]);
-      }
       if ((call->op.same_as(tirx::tensor_data_ptr_op()) ||
            call->op.same_as(tirx::decl_tensor_op()) ||
            call->op.same_as(tirx::reinterpret_op()) ||
@@ -1121,6 +1119,15 @@ private:
     bool rewritten{false};
   };
 
+  bool IsAlreadyRemapped(const Var &var) const {
+    for (const auto &[old_buf, new_buf] : buffer_remap_) {
+      if (new_buf.same_as(var) && !old_buf.same_as(var)) {
+        return true;
+      }
+    }
+    return false;
+  }
+
   AccessPtrResult
   HandleAccessPtrAndOffset(const Expr &access_ptr,
                            const Optional<PrimExpr> &offset = std::nullopt) {
@@ -1129,145 +1136,7 @@ private:
         << "Invalid access ptr for permuted layout: " << access_ptr;
     Call access_ptr_call = access_ptr.as_or_throw<Call>();
 
-    if (access_ptr_call->op.same_as(tl::tvm_access_ptr())) {
-      // tl.tvm_access_ptr format: (dtype_annotation, data, offset, extent, rw_mask)
-      Var buffer_var = GetVarFromAccessPtr(access_ptr_call);
-
-      Optional<TensorVar> orig_buf_opt;
-      if (auto it = buffer_map_.find(buffer_var); it != buffer_map_.end()) {
-        orig_buf_opt = it->second;
-      } else {
-        for (const auto &[old_buf, new_buf] : buffer_remap_) {
-          if (new_buf.same_as(buffer_var)) {
-            orig_buf_opt = old_buf;
-            break;
-          }
-        }
-        if (!orig_buf_opt.has_value()) {
-          for (const auto &[old_var, new_buf] : var_remap_) {
-            if (new_buf.same_as(buffer_var)) {
-              if (auto it2 = buffer_map_.find(old_var);
-                  it2 != buffer_map_.end()) {
-                orig_buf_opt = it2->second;
-                break;
-              }
-            }
-          }
-        }
-      }
-
-      if (!orig_buf_opt.has_value()) {
-        return result;
-      }
-
-      TensorVar original_buffer = orig_buf_opt.value();
-      if (!layout_map_.count(original_buffer)) {
-        return result;
-      }
-
-      Layout layout = layout_map_[original_buffer];
-      TensorVar new_buffer = buffer_remap_[original_buffer];
-      Type new_ret_ty = access_ptr_call->ty.as<PtrTypeObj>() != nullptr
-                            ? Type(new_buffer.ty()->DataPtrType())
-                            : access_ptr_call->ty;
-      Expr new_data_arg =
-          access_ptr_call->args[1].as<CallObj>() != nullptr
-              ? new_buffer.data()
-              : Expr(new_buffer);
-
-      if (in_tma_context_) {
-        Array<Expr> new_args = access_ptr_call->args;
-        new_args.Set(1, std::move(new_data_arg));
-        layout_remap_.Set(new_buffer, layout);
-        result.rewritten = true;
-        result.expr = Call(new_ret_ty, access_ptr_call->op, std::move(new_args),
-                           access_ptr_call->attrs, access_ptr_call->ty_args,
-                           access_ptr_call->loc);
-        return result;
-      }
-
-      PrimExpr elem_offset = access_ptr_call->args[2].as_or_throw<PrimExpr>();
-      if (offset.has_value()) {
-        elem_offset = elem_offset + offset.value();
-      }
-      Array<PrimExpr> old_shape = original_buffer.shape();
-      Array<PrimExpr> new_shape = new_buffer.shape();
-      Layout access_layout = layout;
-      PrimType access_dtype = access_ptr_call->args[0].as_or_throw<PrimExpr>().ty();
-      int buffer_bits =
-          original_buffer.dtype().bits() * original_buffer.dtype().lanes();
-      int access_bits = access_dtype.bits() * access_dtype.lanes();
-      if (access_bits != buffer_bits) {
-        PrimExpr elements = MakeOne(elem_offset.ty());
-        for (const PrimExpr &extent : old_shape) {
-          PrimExpr ext = extent.ty() == elem_offset.ty()
-                             ? extent
-                             : prim::cast(extent, elem_offset.ty());
-          elements = elements * ext;
-        }
-        old_shape = {analyzer_->Simplify(tvm::floordiv(
-            elements * MakeConst(elem_offset.ty(), buffer_bits),
-            MakeConst(elem_offset.ty(), access_bits)))};
-        access_layout =
-            layout->Reshape(old_shape, analyzer_, IntImm::Int32(buffer_bits),
-                            IntImm::Int32(access_bits));
-        new_shape = access_layout->OutputShape();
-      }
-      Array<PrimExpr> zero_indices;
-      zero_indices.reserve(old_shape.size());
-      for (size_t i = 0; i < old_shape.size(); ++i) {
-        zero_indices.push_back(MakeZero(elem_offset.ty()));
-      }
-      Array<PrimExpr> forward_indices = RemapAccessIndices(
-          zero_indices, old_shape, new_shape, access_layout, elem_offset);
-      PrimExpr new_offset = MakeZero(elem_offset.ty());
-      PrimExpr stride_offset = MakeOne(elem_offset.ty());
-      for (int i = static_cast<int>(new_shape.size()) - 1; i >= 0; --i) {
-        PrimExpr fi = forward_indices[i];
-        if (fi.ty() != new_offset.ty()) {
-          fi = prim::cast(fi, new_offset.ty());
-        }
-        PrimExpr ns = new_shape[i];
-        if (ns.ty() != stride_offset.ty()) {
-          ns = prim::cast(ns, stride_offset.ty());
-        }
-        new_offset = new_offset + fi * stride_offset;
-        stride_offset = stride_offset * ns;
-      }
-      if (auto pitch =
-              GetCallAnnotations(access_ptr_call.get()).Get(attr::kL0AccessPitch)) {
-        ICHECK(IsL0ABuffer(original_buffer) || IsL0BBuffer(original_buffer));
-        ICHECK_GE(new_shape.size(), 4U);
-        size_t n = new_shape.size();
-        PrimExpr fi = forward_indices[n - 4];
-        if (fi.ty() != new_offset.ty()) {
-          fi = prim::cast(fi, new_offset.ty());
-        }
-        PrimExpr pitch_expr = pitch.value().as_or_throw<PrimExpr>();
-        if (pitch_expr.ty() != new_offset.ty()) {
-          pitch_expr = prim::cast(pitch_expr, new_offset.ty());
-        }
-        PrimExpr d3 = new_shape[n - 3];
-        PrimExpr d2 = new_shape[n - 2];
-        PrimExpr d1 = new_shape[n - 1];
-        if (d3.ty() != new_offset.ty()) d3 = prim::cast(d3, new_offset.ty());
-        if (d2.ty() != new_offset.ty()) d2 = prim::cast(d2, new_offset.ty());
-        if (d1.ty() != new_offset.ty()) d1 = prim::cast(d1, new_offset.ty());
-        new_offset =
-            new_offset + fi * (pitch_expr - d3) * d2 * d1;
-      }
-      new_offset = analyzer_->Simplify(new_offset);
-      layout_remap_.Set(new_buffer, layout);
-
-      Array<Expr> new_args = access_ptr_call->args;
-      new_args.Set(1, std::move(new_data_arg));
-      new_args.Set(2, std::move(new_offset));
-      result.rewritten = true;
-      result.expr = Call(new_ret_ty, access_ptr_call->op, std::move(new_args),
-                         access_ptr_call->attrs, access_ptr_call->ty_args,
-                         access_ptr_call->loc);
-      return result;
-    } else if (access_ptr_call->op.same_as(tirx::address_of_op())) {
+    if (access_ptr_call->op.same_as(tirx::address_of_op())) {
       Optional<PrimExpr> resolved = ResolveBufferLoad(access_ptr_call->args[0]);
       ICHECK(resolved.has_value())
           << "Invalid access op for permuted layout: " << access_ptr;
@@ -1280,6 +1149,9 @@ private:
       }
       TensorLoad load = access_ptr_call->args[0].as_or_throw<TensorLoad>();
       TensorVar buf = load->source.as_or_throw<TensorVar>();
+      if (IsAlreadyRemapped(buf)) {
+        return result;
+      }
       Array<PrimExpr> indices = load->indices;
       Array<PrimExpr> old_shape = buf.shape();
 
@@ -1325,13 +1197,168 @@ private:
                          access_ptr_call->loc);
       return result;
     } else if (access_ptr_call->op.same_as(tl::access_ptr())) {
-      // tl.access_ptr format: (base_load, extent, rw_mask)
+      // tl.access_ptr format: (base_load_or_ptr, extent, rw_mask)
       ICHECK_EQ(access_ptr_call->args.size(), 3U)
-          << "tl.access_ptr expects 3 args: (TensorLoad, extent, rw_mask)";
+          << "tl.access_ptr expects 3 args: (base, extent, rw_mask)";
       Optional<PrimExpr> resolved = ResolveBufferLoad(access_ptr_call->args[0]);
-      ICHECK(resolved.has_value())
-          << "Invalid tl.access_ptr argument for permuted layout: "
-          << access_ptr_call->args[0];
+      if (!resolved.has_value()) {
+        // Form 2: tl.access_ptr(ptr_byte_offset / tensor_data_ptr, extent, rw_mask)
+        UnpackedPointerExpr unpacked = UnpackPointerExpr(access_ptr_call->args[0]);
+        if (!unpacked.var.has_value()) {
+          return result;
+        }
+        Var buffer_var = unpacked.var.value();
+        if (IsAlreadyRemapped(buffer_var)) {
+          return result;
+        }
+        Optional<TensorVar> orig_buf_opt;
+        if (auto it = buffer_map_.find(buffer_var); it != buffer_map_.end()) {
+          orig_buf_opt = it->second;
+        } else if (auto tv = buffer_var.as<TensorVar>()) {
+          orig_buf_opt = FindRemapBuffer(tv.value());
+        }
+        if (!orig_buf_opt.has_value()) {
+          return result;
+        }
+        TensorVar original_buffer = orig_buf_opt.value();
+        Optional<Layout> layout_opt = FindLayout(original_buffer);
+        if (!layout_opt.has_value() || !buffer_map_.count(original_buffer)) {
+          return result;
+        }
+        Layout layout = layout_opt.value();
+        TensorVar new_buffer = buffer_remap_.count(original_buffer)
+                                   ? buffer_remap_[original_buffer]
+                                   : original_buffer;
+        Type new_ret_ty = access_ptr_call->ty;
+        if (const auto *ptr_ty = access_ptr_call->ty.as<PtrTypeObj>()) {
+          new_ret_ty = PtrType(ptr_ty->element_type, new_buffer.scope());
+        }
+        Expr extent =
+            this->Mutate(access_ptr_call->args[1], InplaceMode::kDisallow)
+                .ValueOrUnchanged(access_ptr_call->args[1]);
+        Expr rw_mask =
+            this->Mutate(access_ptr_call->args[2], InplaceMode::kDisallow)
+                .ValueOrUnchanged(access_ptr_call->args[2]);
+        PrimExpr byte_off =
+            unpacked.has_byte_offset
+                ? this->Mutate(unpacked.byte_offset, InplaceMode::kDisallow)
+                      .ValueOrUnchanged(unpacked.byte_offset)
+                : MakeZero(PrimType::Int(32));
+
+        if (in_tma_context_) {
+          Expr new_base = MakePtrByteOffset(new_ret_ty, new_buffer.data(),
+                                            std::move(byte_off),
+                                            access_ptr_call->args[0]->loc);
+          if (buffer_remap_.count(original_buffer)) {
+            layout_remap_.Set(new_buffer, layout);
+          }
+          result.rewritten = true;
+          result.expr = Call(new_ret_ty, access_ptr_call->op,
+                             {std::move(new_base), std::move(extent),
+                              std::move(rw_mask)},
+                             access_ptr_call->attrs, access_ptr_call->ty_args,
+                             access_ptr_call->loc);
+          return result;
+        }
+
+        PrimType access_dtype = GetPtrElementPrimType(access_ptr_call->ty)
+                                    .value_or(original_buffer.dtype());
+        PrimExpr elem_offset = ByteOffsetToElemOffset(byte_off, access_dtype);
+        if (offset.has_value()) {
+          PrimExpr extra = offset.value();
+          if (extra.ty() != elem_offset.ty()) {
+            extra = prim::cast(extra, elem_offset.ty());
+          }
+          elem_offset = elem_offset + extra;
+        }
+        Array<PrimExpr> old_shape = original_buffer.shape();
+        Array<PrimExpr> new_shape = new_buffer.shape();
+        Layout access_layout = layout;
+        int buffer_bits =
+            original_buffer.dtype().bits() * original_buffer.dtype().lanes();
+        int access_bits = access_dtype.bits() * access_dtype.lanes();
+        if (access_bits != buffer_bits) {
+          PrimExpr elements = MakeOne(elem_offset.ty());
+          for (const PrimExpr &ext_dim : old_shape) {
+            PrimExpr ext = ext_dim.ty() == elem_offset.ty()
+                               ? ext_dim
+                               : prim::cast(ext_dim, elem_offset.ty());
+            elements = elements * ext;
+          }
+          old_shape = {analyzer_->Simplify(tvm::floordiv(
+              elements * MakeConst(elem_offset.ty(), buffer_bits),
+              MakeConst(elem_offset.ty(), access_bits)))};
+          access_layout =
+              layout->Reshape(old_shape, analyzer_, IntImm::Int32(buffer_bits),
+                              IntImm::Int32(access_bits));
+          new_shape = access_layout->OutputShape();
+        }
+        Array<PrimExpr> zero_indices;
+        zero_indices.reserve(old_shape.size());
+        for (size_t i = 0; i < old_shape.size(); ++i) {
+          zero_indices.push_back(MakeZero(elem_offset.ty()));
+        }
+        Array<PrimExpr> forward_indices = RemapAccessIndices(
+            zero_indices, old_shape, new_shape, access_layout, elem_offset);
+        PrimExpr new_offset = MakeZero(elem_offset.ty());
+        PrimExpr stride_offset = MakeOne(elem_offset.ty());
+        for (int i = static_cast<int>(new_shape.size()) - 1; i >= 0; --i) {
+          PrimExpr fi = forward_indices[i];
+          if (fi.ty() != new_offset.ty()) {
+            fi = prim::cast(fi, new_offset.ty());
+          }
+          PrimExpr ns = new_shape[i];
+          if (ns.ty() != stride_offset.ty()) {
+            ns = prim::cast(ns, stride_offset.ty());
+          }
+          new_offset = new_offset + fi * stride_offset;
+          stride_offset = stride_offset * ns;
+        }
+        auto pitch =
+            GetCallAnnotations(access_ptr_call.get()).Get(attr::kL0AccessPitch);
+        if (pitch.has_value()) {
+          ICHECK(IsL0ABuffer(original_buffer) || IsL0BBuffer(original_buffer));
+          ICHECK_GE(new_shape.size(), 4U);
+          size_t n = new_shape.size();
+          PrimExpr fi = forward_indices[n - 4];
+          if (fi.ty() != new_offset.ty()) {
+            fi = prim::cast(fi, new_offset.ty());
+          }
+          PrimExpr pitch_expr =
+              this->Mutate(pitch.value().as_or_throw<PrimExpr>(),
+                           InplaceMode::kDisallow)
+                  .ValueOrUnchanged(pitch.value().as_or_throw<PrimExpr>());
+          if (pitch_expr.ty() != new_offset.ty()) {
+            pitch_expr = prim::cast(pitch_expr, new_offset.ty());
+          }
+          PrimExpr d3 = new_shape[n - 3];
+          PrimExpr d2 = new_shape[n - 2];
+          PrimExpr d1 = new_shape[n - 1];
+          if (d3.ty() != new_offset.ty()) d3 = prim::cast(d3, new_offset.ty());
+          if (d2.ty() != new_offset.ty()) d2 = prim::cast(d2, new_offset.ty());
+          if (d1.ty() != new_offset.ty()) d1 = prim::cast(d1, new_offset.ty());
+          new_offset = new_offset + fi * (pitch_expr - d3) * d2 * d1;
+        }
+        new_offset = analyzer_->Simplify(new_offset);
+        PrimExpr new_byte_off = analyzer_->Simplify(
+            ElemOffsetToByteOffset(new_offset, access_dtype));
+        if (buffer_remap_.count(original_buffer)) {
+          layout_remap_.Set(new_buffer, layout);
+        }
+        Expr new_base = MakePtrByteOffset(new_ret_ty, new_buffer.data(),
+                                          std::move(new_byte_off),
+                                          access_ptr_call->loc);
+        result.rewritten = true;
+        result.expr = Call(
+            new_ret_ty, tl::access_ptr(),
+            {std::move(new_base), std::move(extent), std::move(rw_mask)},
+            pitch.has_value() ? Optional<Attrs>(std::nullopt)
+                              : access_ptr_call->attrs,
+            access_ptr_call->ty_args, access_ptr_call->loc);
+        return result;
+      }
+
+      // Form 1: tl.access_ptr(TensorLoad(tv, indices), extent, rw_mask)
       PrimExpr load_expr = resolved.value();
       if (!load_expr.same_as(access_ptr_call->args[0])) {
         Array<Expr> new_args = access_ptr_call->args;
@@ -1364,31 +1391,38 @@ private:
              "buffer, got indices size: "
           << indices.size() << " and shape size: " << old_shape.size();
 
-      TensorVar remap_key = FindRemapBuffer(buf).value_or(buf);
-      Optional<Layout> layout = FindLayout(remap_key);
+      bool already_remapped = IsAlreadyRemapped(buf);
+      TensorVar remap_key =
+          already_remapped ? buf : FindRemapBuffer(buf).value_or(buf);
+      Optional<Layout> layout =
+          already_remapped ? Optional<Layout>(std::nullopt)
+                           : FindLayout(remap_key);
       auto pitch =
           GetCallAnnotations(access_ptr_call.get()).Get(attr::kL0AccessPitch);
       if (!layout.has_value() || !buffer_map_.count(remap_key)) {
         if (!pitch.has_value()) {
           return result;
         }
-        // Lower tl.access_ptr with kL0AccessPitch directly to tl.tvm_access_ptr
-        // with pitch-adjusted new_offset even without a layout map entry.
+        // Lower tl.access_ptr with kL0AccessPitch directly to Form 2
+        // tl.access_ptr(ptr_byte_offset(buf.data(), byte_off), extent, rw_mask)
+        // with pitch-adjusted offset even without a layout map entry.
         PrimExpr pitch_expr =
             this->Mutate(pitch.value().as_or_throw<PrimExpr>(),
                          InplaceMode::kDisallow)
                 .ValueOrUnchanged(pitch.value().as_or_throw<PrimExpr>());
         PrimExpr new_offset =
             ComputeLinearOffsetWithL0Pitch(buf, indices, pitch_expr);
-        PrimExpr ptype =
-            tl::TypeAnnotation(buf.dtype(), access_ptr_call->loc);
         Type ret_ty = access_ptr_call->ty.as<PtrTypeObj>() != nullptr
                           ? Type(buf.ty()->DataPtrType())
                           : access_ptr_call->ty;
+        PrimExpr byte_off = analyzer_->Simplify(
+            ElemOffsetToByteOffset(new_offset, buf.dtype()));
+        Expr base = MakePtrByteOffset(ret_ty, buf.data(), std::move(byte_off),
+                                      access_ptr_call->loc);
         result.rewritten = true;
-        result.expr = Call(ret_ty, tl::tvm_access_ptr(),
-                           {std::move(ptype), buf.data(), std::move(new_offset),
-                            std::move(extent), std::move(rw_mask)},
+        result.expr = Call(ret_ty, tl::access_ptr(),
+                           {std::move(base), std::move(extent),
+                            std::move(rw_mask)},
                            std::nullopt, {}, access_ptr_call->loc);
         return result;
       }
@@ -1426,12 +1460,14 @@ private:
                 .ValueOrUnchanged(pitch.value().as_or_throw<PrimExpr>());
         PrimExpr new_offset =
             ComputeLinearOffsetWithL0Pitch(new_buffer, new_indices, pitch_expr);
-        PrimExpr ptype =
-            tl::TypeAnnotation(new_buffer.dtype(), access_ptr_call->loc);
+        PrimExpr byte_off = analyzer_->Simplify(
+            ElemOffsetToByteOffset(new_offset, new_buffer.dtype()));
+        Expr base = MakePtrByteOffset(new_ret_ty, new_buffer.data(),
+                                      std::move(byte_off),
+                                      access_ptr_call->loc);
         result.rewritten = true;
-        result.expr = Call(new_ret_ty, tl::tvm_access_ptr(),
-                           {std::move(ptype), new_buffer.data(),
-                            std::move(new_offset), std::move(extent),
+        result.expr = Call(new_ret_ty, tl::access_ptr(),
+                           {std::move(base), std::move(extent),
                             std::move(rw_mask)},
                            std::nullopt, {}, access_ptr_call->loc);
         return result;
@@ -1531,8 +1567,7 @@ private:
                  access_ptr_call->loc));
         access_ptr = call->args[ptr_arg_idx];
       }
-    } else if (!access_ptr_call->op.same_as(tl::tvm_access_ptr()) &&
-               !access_ptr_call->op.same_as(tl::access_ptr())) {
+    } else if (!access_ptr_call->op.same_as(tl::access_ptr())) {
       LOG(FATAL) << "Invalid access ptr for permuted layout: " << access_ptr;
     }
 
@@ -1633,19 +1668,6 @@ private:
         return rewritten.expr;
       }
       return StmtExprMutator::Mutate_(op, inplace_mode);
-    }
-
-    if (op->op.same_as(tl::tvm_access_ptr())) {
-      Call call = StmtExprMutator::Mutate_(op, inplace_mode)
-                      .ValueOrUnchanged(GetRef<Expr>(op))
-                      .as_or_throw<Call>();
-      AccessPtrResult new_access_ptr =
-          HandleAccessPtrAndOffset(call, std::nullopt);
-      if (new_access_ptr.rewritten) {
-        return new_access_ptr.expr;
-      }
-      return call.get() == op ? UnchangedOr<Expr>(Unchanged())
-                              : UnchangedOr<Expr>(std::move(call));
     }
 
     return StmtExprMutator::Mutate_(op, inplace_mode);
@@ -1943,8 +1965,8 @@ private:
       } else {
         workspace_stack_.emplace_back(Array<TensorVar>{workspace});
       }
-      return Call(workspace.ty()->DataPtrType(), tl::tvm_access_ptr(),
-                  {TypeAnnotation(dtype), workspace.data(), IntImm::Int32(0),
+      return Call(workspace.ty()->DataPtrType(), tl::access_ptr(),
+                  {TensorLoad(workspace, {IntImm::Int32(0)}),
                    IntImm::Int32(num_elem), IntImm::Int32(kAccessReadWrite)});
     };
 
@@ -2089,21 +2111,15 @@ private:
           return ffi::WalkResult::Advance();
         },
         [&](const CallObj *call) -> ffi::Expected<ffi::WalkResult> {
-          if (call->op.same_as(tl::tvm_access_ptr()) &&
-              call->args.size() >= 2U) {
-            Var var = GetVarFromAccessPtr(GetRef<Call>(call));
-            if (auto tv = var.as<TensorVar>()) {
-              check_tensor_write(tv.value());
-            } else if (auto it = buffer_map_.find(var);
-                       it != buffer_map_.end()) {
-              check_tensor_write(it->second);
-            }
-          } else if ((call->op.same_as(tl::access_ptr()) ||
-                      call->op.same_as(tirx::address_of_op())) &&
-                     !call->args.empty()) {
-            if (const auto *load = call->args[0].as<TensorLoadObj>()) {
-              if (auto tv = load->source.as<TensorVar>()) {
+          if ((call->op.same_as(tl::access_ptr()) ||
+               call->op.same_as(tirx::address_of_op())) &&
+              !call->args.empty()) {
+            if (auto var = ExtractPointerRootVar(call->args[0])) {
+              if (auto tv = var.value().as<TensorVar>()) {
                 check_tensor_write(tv.value());
+              } else if (auto it = buffer_map_.find(var.value());
+                         it != buffer_map_.end()) {
+                check_tensor_write(it->second);
               }
             }
           }

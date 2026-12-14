@@ -52,7 +52,7 @@ def test_inject_set_max_nreg():
                         T.tma_load(
                             T.create_tma_descriptor(6, 2, A.data, 512, 512, 2, 1024, 32, 64, 1, 1, 0, 2, 2, 0),
                             mbars[k % 3],
-                            T.tvm_access_ptr(T.call_intrin("float16", "tl.type_annotation"), A_shared.data, k % 3 * 2048, 2048, 2),
+                            T.access_ptr(A_shared[k % 3, 0, 0, 0], "w", 2048),
                             k * 32,
                             by * 64,
                         )
@@ -64,9 +64,9 @@ def test_inject_set_max_nreg():
                     T.call_extern(
                         "handle",
                         "tl::gemm_ss<64, 64, 32, 4, 1, 0, 0>",
-                        T.tvm_access_ptr(T.call_intrin("float16", "tl.type_annotation"), A_shared.data, k % 3 * 2048, 2048, 1),
-                        T.tvm_access_ptr(T.call_intrin("float16", "tl.type_annotation"), B_shared.data, k % 3 * 2048, 2048, 1),
-                        T.tvm_access_ptr(T.call_intrin("float32", "tl.type_annotation"), C_local.data, 0, 32, 3),
+                        T.access_ptr(A_shared[k % 3, 0, 0, 0], "r", 2048),
+                        T.access_ptr(B_shared[k % 3, 0, 0, 0], "r", 2048),
+                        T.access_ptr(C_local[0], "rw", 32),
                     )
                     T.ptx_arrive_barrier(mbars[k % 3 + 3])
 

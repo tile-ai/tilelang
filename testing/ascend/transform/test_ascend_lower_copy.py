@@ -81,6 +81,69 @@ def _equal(actual, expected):
         assert analyzer.can_prove_equal(a, b), (a, b)
 
 
+def _load_elem_offset(load: ir.TensorLoad):
+    buf = load.source
+    indices = list(load.indices)
+    if buf.ty.layout is not None:
+        return buf.ty.layout.apply(*indices).get("m", ir.IntImm("int32", 0))
+    offset = ir.IntImm("int32", 0)
+    stride = ir.IntImm("int32", 1)
+    for idx, dim in zip(reversed(indices), reversed(list(buf.ty.shape))):
+        offset = offset + idx * stride
+        stride = stride * dim
+    return offset
+
+
+def _ptr_source(ptr):
+    if isinstance(ptr, ir.Call) and isinstance(ptr.op, ir.Op):
+        name = ptr.op.name
+        if name == "tirx.address_of":
+            return ptr.args[0].source
+        if name == "tirx.tensor_data_ptr":
+            return ptr.args[0]
+        if name in ("tirx.ptr_byte_offset", "tirx.handle_add_byte_offset", "tirx.reinterpret"):
+            return _ptr_source(ptr.args[0])
+    return ptr
+
+
+def _ptr_byte_offset(ptr):
+    if isinstance(ptr, ir.Call) and isinstance(ptr.op, ir.Op):
+        name = ptr.op.name
+        if name == "tirx.address_of":
+            load = ptr.args[0]
+            dt = load.source.dtype
+            bits = dt.bits * dt.lanes
+            elem_off = _load_elem_offset(load)
+            return elem_off * ir.IntImm(elem_off.ty.dtype, bits // 8) if bits % 8 == 0 else prim.floordiv(elem_off, 8 // bits)
+        if name == "tirx.tensor_data_ptr":
+            return ir.IntImm("int32", 0)
+        if name in ("tirx.ptr_byte_offset", "tirx.handle_add_byte_offset"):
+            base_off = _ptr_byte_offset(ptr.args[0])
+            if isinstance(base_off, ir.IntImm) and int(base_off.value) == 0:
+                return ptr.args[1]
+            return base_off + ptr.args[1]
+        if name == "tirx.reinterpret":
+            return _ptr_byte_offset(ptr.args[0])
+    raise AssertionError(f"Expected native pointer op, got {ptr}")
+
+
+def _ptr_elem_offset(ptr):
+    if isinstance(ptr, ir.Call) and isinstance(ptr.op, ir.Op):
+        name = ptr.op.name
+        if name == "tirx.address_of":
+            return _load_elem_offset(ptr.args[0])
+        if name == "tirx.tensor_data_ptr":
+            return ir.IntImm("int32", 0)
+        if name in ("tirx.ptr_byte_offset", "tirx.handle_add_byte_offset"):
+            dt = ptr.ty.element_type.dtype
+            bits = dt.bits * dt.lanes
+            byte_off = _ptr_byte_offset(ptr)
+            if bits % 8 == 0:
+                return prim.floordiv(byte_off, ir.IntImm(byte_off.ty.dtype, bits // 8))
+            return byte_off * ir.IntImm(byte_off.ty.dtype, 8 // bits)
+    raise AssertionError(f"Expected native pointer op, got {ptr}")
+
+
 @pytest.mark.parametrize("scope", ["shared.l0a", "shared.l0b"])
 def test_whole_buffer_transpose_preserves_ascend_copy_geometry(scope):
     src = _buf("src", (32, 16), "bfloat16", "shared.l1")
@@ -159,10 +222,10 @@ def test_dma_copy_preserves_buffer_element_offsets(case, store):
     )
     (copy,) = calls(after, "tl.ascend_copy_ubuf_to_gm" if store else "tl.ascend_copy_gm_to_ubuf")
     dst_ptr, src_ptr = copy.args[:2]
-    assert src_ptr.args[1].args[0].same_as(src)
-    assert dst_ptr.args[1].args[0].same_as(dst)
+    assert _ptr_source(src_ptr).same_as(src)
+    assert _ptr_source(dst_ptr).same_as(dst)
     _equal(
-        [src_ptr.args[2], dst_ptr.args[2]],
+        [_ptr_elem_offset(src_ptr), _ptr_elem_offset(dst_ptr)],
         [src_offset, dst_offset] if whole_buffer else [src_offset + 88, dst_offset + 208],
     )
     indices = (3, 4, 7, 6) if store else (3, 4, 9, 10)
@@ -204,7 +267,7 @@ def test_fixed_outer_axis_affects_the_pointer_but_not_the_l1_row_pitch():
     after = _lower(src, dst, _region(src, [1, 16, 64], [group, 0, 0]), layouts={dst: make_ascend_nz_layout(dst)})
     (copy,) = calls(after, "tl.ascend_copy_gm_to_cbuf")
     _equal([copy.args[i] for i in (3, 5, 6)], [160, 16, 64])
-    _equal([copy.args[1].args[2]], [group * 2000])
+    _equal([_ptr_elem_offset(copy.args[1])], [group * 2000])
 
 
 @pytest.mark.parametrize("case", ["grouped", "tail"])
@@ -237,7 +300,7 @@ def test_fix_nz_uses_physical_panel_pitch_and_slice_origin(dual, src_shape):
     )
     (copy,) = calls(after, "tl.ascend_copy_matrix_cc_to_ub")
     _equal(copy.args[3:8], [src_shape[1], src_shape[0], 64 * 16, src_shape[0], dual])
-    _equal([copy.args[0].args[2], copy.args[10], copy.args[14]], [64 * 96 + 64 * 16 + 16 * 16, 3, 0])
+    _equal([_ptr_elem_offset(copy.args[0]), copy.args[10], copy.args[14]], [64 * 96 + 64 * 16 + 16 * 16, 3, 0])
 
 
 @pytest.mark.parametrize("column,width", [(8, 32), (0, 24)])
@@ -333,7 +396,7 @@ def test_partial_l0_copy_uses_full_pitch_and_mapped_destination_origin(dtype, ma
     )
     (load,) = calls(after, "tl.ascend_load_cbuf_to_cb")
     base = 5 * rows * 128 if leading else 0
-    _equal([load.args[0].args[2], load.args[1].args[2]], [base + offset, base])
+    _equal([_ptr_elem_offset(load.args[0]), _ptr_elem_offset(load.args[1])], [base + offset, base])
     _equal(load.args[2:], geometry)
 
 
@@ -407,8 +470,10 @@ def test_explicit_l0_pitch_controls_offsets_and_keeps_plane_capacity(v_layout, o
     after = tl_transform.LowerAccessPtr()(transform.AscendLowerTileOp()(mod))
     loads = calls(after, "tl.ascend_load_cbuf_to_cb" if v_layout else "tl.ascend_load_cbuf_to_ca")
     _equal([load.args[7] for load in loads], [pitch, pitch])
-    _equal([load.args[0].args[2] for load in loads], [4096, 4096 + 2 * pitch * 256])
-    _equal([load.args[1].args[2] for load in loads], [4096, 4096])
+    for load in loads:
+        assert load.args[0].op.name == "tirx.ptr_byte_offset"
+    _equal([load.args[0].args[1] for load in loads], [4096 * 2, (4096 + 2 * pitch * 256) * 2])
+    _equal([_ptr_elem_offset(load.args[1]) for load in loads], [4096, 4096])
     assert math.prod(int(x) for x in allocated_buffer(after, dst.name).shape) == 2 * 64 * 64
     if not v_layout:
         (drain,) = calls(after, "tl.ascend_copy_matrix_cc_to_ub")
@@ -457,7 +522,8 @@ def test_explicit_dynamic_l0_pitch_maps_each_iteration_independently():
         wrap=lambda body: ir.For(i, 0, 3, 1, ir.ForKind.DEFAULT, ir.SeqStmt([body])),
     )
     (load,) = calls(after, "tl.ascend_load_cbuf_to_ca")
-    _equal([load.args[7], load.args[0].args[2]], [2 + i, 2 * (2 + i) * 256])
+    assert load.args[0].op.name == "tirx.ptr_byte_offset"
+    _equal([load.args[7], load.args[0].args[1]], [2 + i, 2 * (2 + i) * 256 * 2])
 
 
 @pytest.mark.parametrize("l0_pitch,error", [(0, ValueError), (-1, ValueError), (True, TypeError), (1.5, TypeError)])
@@ -614,8 +680,8 @@ def test_sf_copy_uses_bound_data_address_and_compact_pitch(leading, index, scope
     tile = 0
     for size, position in zip(leading, index):
         tile = tile * size + position
-    assert load.args[0].args[1].args[0].same_as(allocated_buffer(after, "data"))
-    _equal([load.args[0].args[2]], [tile * 64 * 128])
+    assert _ptr_source(load.args[0]).same_as(allocated_buffer(after, "data"))
+    _equal([_ptr_elem_offset(load.args[0])], [tile * 64 * 128])
     _equal(load.args[2:], [1, 1, 2, 1, 4, 1])
 
 
@@ -714,7 +780,9 @@ def test_address_backed_l0_view_remaps_partial_copy_origin(major_mn, pitch, offs
         lowered = tilelang.lower(main, target="ascend")
     source = lowered.kernel_source
     instruction = "asc_copy_l12l0b_transpose" if major_mn else "asc_copy_l12l0b"
-    assert re.search(rf"{instruction}\(.*dst \+ {offset}\)", source), source
+    assert re.search(rf"{instruction}\(.*dst\)\s*\+\s*{offset * 2}\)\)", source) or re.search(
+        rf"{instruction}\(.*dst \+ {offset}\)", source
+    ), source
     # The remapped data variable must still be defined by the pointer binding.
     assert re.search(r"__cb__ bfloat16_t \*dst =", source), source
 
@@ -772,9 +840,9 @@ def test_dma_reinterpreted_view_prefix_uses_pointer_element_units(storage_dtype,
     # changes its allocation size, but never the view's addressing.
     expected_bytes = (prefix * storage_bytes if annotate_view else 0) + (row * view_cols + col) * view_bytes
     for ptr in (load.args[0], store.args[1]):
-        assert ptr.op.name == "tl.tvm_access_ptr"
-        assert ptr.args[0].ty.dtype == view_dtype
-        _equal([ptr.args[2] * view_bytes], [expected_bytes])
+        assert ptr.op.name in ("tirx.address_of", "tirx.ptr_byte_offset", "tirx.tensor_data_ptr")
+        assert isinstance(ptr.ty, ir.PtrType) and ptr.ty.element_type.dtype == view_dtype
+        _equal([_ptr_byte_offset(ptr)], [expected_bytes])
 
 
 @pytest.mark.parametrize("normalize", [False, True])

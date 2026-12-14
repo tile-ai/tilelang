@@ -30,9 +30,9 @@ def _run_vectorized_loop_legalizer(func):
 def _run_vectorize_loop(func, target=_SM90_TARGET):
     mod = tvm.IRModule.from_expr(func.with_attr("global_symbol", "main"))
     mod = tirx.transform.BindTarget(target)(mod)
-    mod = tl.transform.LowerAccessPtr()(mod)
     mod = tl.transform.FlattenBuffer()(mod)
-    return tl.transform.VectorizeLoop()(mod)
+    mod = tl.transform.VectorizeLoop()(mod)
+    return tl.transform.LowerAccessPtr()(mod)
 
 
 @tilelang.testing.requires_cuda
@@ -156,12 +156,19 @@ def _plan_atomic_loop(
         indices = [indices]
     load = ir.TensorLoad(output, indices)
     if pointer_form == "access_ptr":
-        ptr = T.call_intrin("handle", "tl.access_ptr", load, 1, 3)
+        ptr = ir.Call(ir.Op.get("tl.access_ptr"), [load, ir.IntImm("int32", 1), ir.IntImm("int32", 3)], ty=output.data.ty)
     elif pointer_form == "address_of":
-        ptr = T.call_intrin("handle", "tirx.address_of", load)
+        ptr = tirx.address_of(load)
     else:
         assert len(indices) == 1
-        ptr = T.tvm_access_ptr(ir.Call(ir.Op.get("tl.type_annotation"), [], ty=ir.PrimType(dtype)), output.data, indices[0], 1, 3)
+        elem_bytes = tvm_ffi.dtype(dtype).bits // 8
+        idx0 = indices[0]
+        if isinstance(idx0, int):
+            byte_offset = ir.IntImm("int32", idx0 * elem_bytes)
+        else:
+            byte_offset = idx0 * ir.IntImm(idx0.ty.dtype, elem_bytes)
+        base = tirx.ptr_byte_offset(output.data, byte_offset, ty=output.data.ty)
+        ptr = ir.Call(ir.Op.get("tl.access_ptr"), [base, ir.IntImm("int32", 1), ir.IntImm("int32", 3)], ty=output.data.ty)
     atomic = T.call_intrin("handle", "tl.atomic_add_elem_op", ptr, ir.TensorLoad(source, [i - loop_min]), 0)
     body = ir.For(i, loop_min, loop_min + 8, 1, ir.ForKind.VECTORIZED, ir.SeqStmt([ir.Evaluate(atomic)]))
     func = tirx.Function([source, output, offset], ir.SeqStmt([body]), ir.PrimType("void"), ir.DictAttrs({"global_symbol": "main"}))
@@ -169,7 +176,7 @@ def _plan_atomic_loop(
 
 
 @tilelang.testing.requires_cuda
-@pytest.mark.parametrize("pointer_form", ["access_ptr", "address_of", "tvm_access_ptr"])
+@pytest.mark.parametrize("pointer_form", ["access_ptr", "address_of", "ptr_byte_offset"])
 @pytest.mark.parametrize(
     "loop_min,index,width",
     [(2, lambda i, _: i, 2), (-2, lambda i, _: i + 2, 4)],
@@ -179,8 +186,8 @@ def test_atomic_plan_uses_loop_min(loop_min, index, width, pointer_form):
     mod = tirx.transform.BindTarget(_SM90_TARGET)(mod)
     planned = tl.transform.LegalizeVectorizedLoop()(mod)
     assert _vectorized_extents(planned["main"]) == [width]
-    lowered = tl.transform.FlattenBuffer()(tl.transform.LowerAccessPtr()(planned))
-    emitted = tl.transform.VectorizeLoop()(lowered)
+    lowered = tl.transform.FlattenBuffer()(planned)
+    emitted = tl.transform.LowerAccessPtr()(tl.transform.VectorizeLoop()(lowered))
     assert _atomic_op_names(emitted["main"]) == [f"tl.atomic_addx{width}_elem_op"]
     assert not _undefined_local_vars(emitted["main"])
 
@@ -207,7 +214,7 @@ def test_vector_group_boundary_is_relative_to_min(access):
 
 
 @tilelang.testing.requires_cuda
-@pytest.mark.parametrize("pointer_form", ["access_ptr", "address_of", "tvm_access_ptr"])
+@pytest.mark.parametrize("pointer_form", ["access_ptr", "address_of", "ptr_byte_offset"])
 @pytest.mark.parametrize(
     "index,width",
     [
@@ -230,16 +237,15 @@ def test_atomic_destination_width_is_planned(index, width, pointer_form):
     mod = tirx.transform.BindTarget(_SM90_TARGET)(mod)
     planned = tl.transform.LegalizeVectorizedLoop()(mod)
     assert _vectorized_extents(planned["main"]) == ([width] if width > 1 else [])
-    lowered = tl.transform.LowerAccessPtr()(planned)
-    lowered = tl.transform.FlattenBuffer()(lowered)
-    emitted = tl.transform.VectorizeLoop()(lowered)
+    lowered = tl.transform.FlattenBuffer()(planned)
+    emitted = tl.transform.LowerAccessPtr()(tl.transform.VectorizeLoop()(lowered))
     op = f"tl.atomic_addx{width}_elem_op" if width > 1 else "tl.atomic_add_elem_op"
     assert _atomic_op_names(emitted["main"]) == [op]
     assert not _undefined_local_vars(emitted["main"])
 
 
 @tilelang.testing.requires_cuda
-@pytest.mark.parametrize("pointer_form", ["access_ptr", "address_of", "tvm_access_ptr"])
+@pytest.mark.parametrize("pointer_form", ["access_ptr", "address_of", "ptr_byte_offset"])
 @pytest.mark.parametrize(
     "dtype,scope,target,width",
     [
@@ -257,9 +263,8 @@ def test_atomic_capability_limits_the_plan(dtype, scope, target, width, pointer_
     mod = tirx.transform.BindTarget(target)(mod)
     planned = tl.transform.LegalizeVectorizedLoop()(mod)
     assert _vectorized_extents(planned["main"]) == ([width] if width > 1 else [])
-    lowered = tl.transform.LowerAccessPtr()(planned)
-    lowered = tl.transform.FlattenBuffer()(lowered)
-    emitted = tl.transform.VectorizeLoop()(lowered)
+    lowered = tl.transform.FlattenBuffer()(planned)
+    emitted = tl.transform.LowerAccessPtr()(tl.transform.VectorizeLoop()(lowered))
     op = f"tl.atomic_addx{width}_elem_op" if width > 1 else "tl.atomic_add_elem_op"
     assert _atomic_op_names(emitted["main"]) == [op]
 
@@ -353,7 +358,7 @@ def test_large_int32_bounded_residual_condition_does_not_abort():
 
 
 def test_large_int32_bounded_residual_access_ptr_does_not_abort():
-    """tvm_access_ptr offsets must be widened before simplification."""
+    """Form 2 tl.access_ptr(ptr_byte_offset) offsets must be widened before simplification."""
     extent = 8
     group_size = 4
     stride = 600_000_000
@@ -366,12 +371,18 @@ def test_large_int32_bounded_residual_access_ptr_does_not_abort():
                     T.call_intrin(
                         "float32",
                         "tl.atomic_add_elem_op",
-                        T.tvm_access_ptr(
-                            T.call_intrin("float32", "tl.type_annotation"),
-                            A.data,
-                            (i - (i // group_size) * group_size) * stride,
-                            1,
-                            3,
+                        ir.Call(
+                            ir.Op.get("tl.access_ptr"),
+                            [
+                                tirx.ptr_byte_offset(
+                                    A.data,
+                                    (i - (i // group_size) * group_size) * stride,
+                                    ty=A.data.ty,
+                                ),
+                                ir.IntImm("int32", 1),
+                                ir.IntImm("int32", 3),
+                            ],
+                            ty=A.data.ty,
                         ),
                         T.float32(1),
                         T.int32(0),

@@ -64,7 +64,7 @@ class ReadWriteMarker : public StmtExprVisitor {
     if (const auto* call = expr.as<CallObj>()) {
       if ((call->op.same_as(tirx::tensor_data_ptr_op()) ||
            call->op.same_as(tirx::decl_tensor_op()) || call->op.same_as(tirx::address_of_op()) ||
-           call->op.same_as(tirx::reinterpret_op()) ||
+           call->op.same_as(tl::access_ptr()) || call->op.same_as(tirx::reinterpret_op()) ||
            call->op.same_as(tirx::ptr_byte_offset_op()) ||
            call->op.same_as(tirx::handle_add_byte_offset_op())) &&
           !call->args.empty()) {
@@ -100,22 +100,13 @@ class ReadWriteMarker : public StmtExprVisitor {
     } else if (const auto* op_node = op->op.as<OpObj>()) {
       const ffi::String& name = op_node->name;
       if (name == "tl.access_ptr" && op->args.size() >= 3U) {
-        // tl.access_ptr(TensorLoad, extent, rw_mask)
+        // tl.access_ptr(base, extent, rw_mask) - Form 1 or Form 2
         bool maybe_write = true;
         if (const auto* flag = op->args[2].as<IntImmObj>()) {
           maybe_write = (IntImmVal(flag) & 2) != 0;
         }
         if (maybe_write) {
           MarkWritten(op->args[0]);
-        }
-      } else if (op->op.same_as(tl::tvm_access_ptr()) && op->args.size() == 5U) {
-        // Legacy 5-arg form: (ptype, data, offset, extent, rw_mask)
-        bool maybe_write = true;
-        if (const auto* flag = op->args[4].as<IntImmObj>()) {
-          maybe_write = (IntImmVal(flag) & 2) != 0;
-        }
-        if (maybe_write) {
-          MarkWritten(op->args[1]);
         }
       } else if (!op->op.same_as(tirx::tensor_data_ptr_op()) &&
                  !op->op.same_as(tirx::decl_tensor_op()) &&

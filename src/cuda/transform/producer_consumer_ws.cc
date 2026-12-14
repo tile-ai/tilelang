@@ -222,8 +222,12 @@ Optional<TensorVar> ExtractTensorVarFromData(const Expr &expr) {
     return tv.value();
   }
   if (const auto *call = expr.as<CallObj>()) {
-    if (call->op.same_as(tirx::tensor_data_ptr_op()) && !call->args.empty()) {
-      return call->args[0].as<TensorVar>();
+    if ((call->op.same_as(tirx::tensor_data_ptr_op()) ||
+         call->op.same_as(tirx::ptr_byte_offset_op()) ||
+         call->op.same_as(tirx::handle_add_byte_offset_op()) ||
+         call->op.same_as(tirx::reinterpret_op())) &&
+        !call->args.empty()) {
+      return ExtractTensorVarFromData(call->args[0]);
     }
   }
   return std::nullopt;
@@ -431,42 +435,38 @@ private:
 
     if (op->op.same_as(tl::access_ptr())) {
       ICHECK_EQ(op->args.size(), 3U);
-      const auto *base_load = op->args[0].as<TensorLoadObj>();
-      ICHECK(base_load != nullptr);
-      if (auto tv = base_load->source.as<TensorVar>()) {
-        if (IsBranchPrivateBuffer(tv.value())) {
-          int rw_mask = GetConstAccessMask(op->args[2].as_or_throw<PrimExpr>());
-          if (rw_mask & 1) {
-            summary_.read_buffers.insert(tv.value());
-          }
-          if (rw_mask & 2) {
-            summary_.write_buffers.insert(tv.value());
+      if (const auto *base_load = op->args[0].as<TensorLoadObj>()) {
+        if (auto tv = base_load->source.as<TensorVar>()) {
+          if (IsBranchPrivateBuffer(tv.value())) {
+            int rw_mask =
+                GetConstAccessMask(op->args[2].as_or_throw<PrimExpr>());
+            if (rw_mask & 1) {
+              summary_.read_buffers.insert(tv.value());
+            }
+            if (rw_mask & 2) {
+              summary_.write_buffers.insert(tv.value());
+            }
           }
         }
-      }
-      for (const auto &index : base_load->indices) {
-        this->Visit(index);
+        for (const auto &index : base_load->indices) {
+          this->Visit(index);
+        }
+      } else {
+        if (Optional<TensorVar> tv = ExtractTensorVarFromData(op->args[0])) {
+          if (IsBranchPrivateBuffer(tv.value())) {
+            int rw_mask =
+                GetConstAccessMask(op->args[2].as_or_throw<PrimExpr>());
+            if (rw_mask & 1) {
+              summary_.read_buffers.insert(tv.value());
+            }
+            if (rw_mask & 2) {
+              summary_.write_buffers.insert(tv.value());
+            }
+          }
+        }
+        this->Visit(op->args[0]);
       }
       this->Visit(op->args[1]);
-      VisitCallAttrs(op);
-      return std::nullopt;
-    }
-
-    if (op->op.same_as(tl::tvm_access_ptr())) {
-      ICHECK_EQ(op->args.size(), 5U);
-      if (Optional<TensorVar> tv = ExtractTensorVarFromData(op->args[1])) {
-        if (IsBranchPrivateBuffer(tv.value())) {
-          int rw_mask = GetConstAccessMask(op->args[4].as_or_throw<PrimExpr>());
-          if (rw_mask & 1) {
-            summary_.read_buffers.insert(tv.value());
-          }
-          if (rw_mask & 2) {
-            summary_.write_buffers.insert(tv.value());
-          }
-        }
-      }
-      this->Visit(op->args[2]);
-      this->Visit(op->args[3]);
       VisitCallAttrs(op);
       return std::nullopt;
     }
@@ -812,27 +812,22 @@ AnalyzeBufferDataAccess(const Stmt &stmt, const Var &buffer_data) {
     ffi::Optional<ffi::VisitInterrupt> Visit_(const CallObj *op) final {
       if (op->op.same_as(tl::access_ptr())) {
         ICHECK_EQ(op->args.size(), 3U);
-        const auto *base_load = op->args[0].as<TensorLoadObj>();
-        ICHECK(base_load != nullptr);
-        if (base_load->source.same_as(buffer_data_)) {
-          MarkAccess(op->args[2].as_or_throw<PrimExpr>());
-        }
-        for (const auto &index : base_load->indices) {
-          this->Visit(index);
+        if (const auto *base_load = op->args[0].as<TensorLoadObj>()) {
+          if (base_load->source.same_as(buffer_data_)) {
+            MarkAccess(op->args[2].as_or_throw<PrimExpr>());
+          }
+          for (const auto &index : base_load->indices) {
+            this->Visit(index);
+          }
+        } else {
+          if (Optional<TensorVar> tv = ExtractTensorVarFromData(op->args[0])) {
+            if (tv.value().same_as(buffer_data_)) {
+              MarkAccess(op->args[2].as_or_throw<PrimExpr>());
+            }
+          }
+          this->Visit(op->args[0]);
         }
         this->Visit(op->args[1]);
-        return std::nullopt;
-      }
-
-      if (op->op.same_as(tl::tvm_access_ptr())) {
-        ICHECK_EQ(op->args.size(), 5U);
-        if (Optional<TensorVar> tv = ExtractTensorVarFromData(op->args[1])) {
-          if (tv.value().same_as(buffer_data_)) {
-            MarkAccess(op->args[4].as_or_throw<PrimExpr>());
-          }
-        }
-        this->Visit(op->args[2]);
-        this->Visit(op->args[3]);
         return std::nullopt;
       }
 
@@ -991,10 +986,11 @@ int FindFirstAsyncProducerConsumerRead(
               if (earliest_read == 0) {
                 return ffi::WalkResult::Interrupt();
               }
-              if (ptr_call->op.same_as(tl::tvm_access_ptr()) &&
-                  ptr_call->args.size() >= 2U) {
+              if (ptr_call->op.same_as(tl::access_ptr()) &&
+                  ptr_call->args.size() >= 1U &&
+                  ptr_call->args[0].as<TensorLoadObj>() == nullptr) {
                 if (Optional<TensorVar> tv =
-                        ExtractTensorVarFromData(ptr_call->args[1])) {
+                        ExtractTensorVarFromData(ptr_call->args[0])) {
                   if (IsSharedBuffer(tv.value())) {
                     update_earliest_read(tv.value());
                   }

@@ -139,11 +139,6 @@ class VerifyParallelToPTOImpl : public StmtExprVisitor {
             continue;
           }
           if (const auto *call = cur.as<CallObj>()) {
-            if (call->op.same_as(tl::tvm_access_ptr()) &&
-                call->args.size() >= 2U) {
-              cur = call->args[1];
-              continue;
-            }
             if (!call->args.empty() &&
                 (call->op.same_as(tirx::tensor_data_ptr_op()) ||
                  call->op.same_as(tirx::reinterpret_op()) ||

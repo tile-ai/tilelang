@@ -39,7 +39,7 @@ torch_npu = pytest.importorskip("torch_npu")  # noqa: F401,E402  (must import be
 
 import tvm_ffi
 import tvm_tirx as tvm
-from tvm_tirx import ir, tirx
+from tvm_tirx import ir, prim, tirx
 
 import tilelang
 import tilelang.ascend.language as T
@@ -124,7 +124,22 @@ def _final_vload_descriptor_offsets(func):
 
     def visit(node):
         if isinstance(node, ir.Call) and hasattr(node.op, "name") and node.op.name == "tl.vmi.vload":
-            offsets.append(node.args[0].args[2])
+            ptr = node.args[0]
+            if isinstance(ptr, ir.Call) and isinstance(ptr.op, ir.Op) and ptr.op.name == "tirx.address_of":
+                offsets.append(ptr.args[0].indices[0])
+            elif isinstance(ptr, ir.Call) and isinstance(ptr.op, ir.Op) and ptr.op.name == "tirx.ptr_byte_offset":
+                dt = ptr.ty.element_type.dtype
+                bits = dt.bits * dt.lanes
+                byte_off = ptr.args[1]
+                offsets.append(
+                    prim.floordiv(byte_off, ir.IntImm(byte_off.ty.dtype, bits // 8))
+                    if bits % 8 == 0
+                    else byte_off * ir.IntImm(byte_off.ty.dtype, 8 // bits)
+                )
+            elif isinstance(ptr, ir.Call) and isinstance(ptr.op, ir.Op) and ptr.op.name == "tirx.tensor_data_ptr":
+                offsets.append(ir.IntImm("int32", 0))
+            else:
+                raise AssertionError(f"expected native pointer op, got {ptr}")
 
     for func in module.functions.values():
         if isinstance(func, tirx.Function):

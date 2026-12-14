@@ -57,6 +57,7 @@
 #include "../op/reducer.h"
 #include "../op/utils.h"
 #include "backend/common/target_utils.h"
+#include "common/access_ptr_utils.h"
 #include "common/int64_promoter.h"
 #include "common/loop_vectorization_utils.h"
 #include "support/analyzer_context.h"
@@ -174,7 +175,7 @@ Optional<TensorLoad> ExtractBufferLoadForAtomic(const Expr &expr) {
                           call->op.same_as(tl::access_ptr()))) {
     ICHECK_EQ(call->args.size(),
               call->op.same_as(tirx::address_of_op()) ? 1U : 3U);
-    return call->args[0].as_or_throw<TensorLoad>();
+    return call->args[0].as<TensorLoad>();
   }
   return expr.as<TensorLoad>();
 }
@@ -740,19 +741,23 @@ private:
     if (ptr_call == nullptr) {
       return std::nullopt;
     }
-    if (ptr_call->op.same_as(tl::tvm_access_ptr())) {
-      ICHECK(!ptr_call->args.empty());
-      PrimType dtype = ptr_call->args[0].as_or_throw<PrimExpr>().ty();
-      return dtype.bits() * dtype.lanes();
-    }
     if (ptr_call->op.same_as(tl::access_ptr())) {
       ICHECK_EQ(ptr_call->args.size(), 3U)
-          << "tl.access_ptr expects 3 args: (TensorLoad, extent, rw_mask)";
-      const auto *buffer_load = ptr_call->args[0].as<TensorLoadObj>();
-      ICHECK(buffer_load != nullptr)
-          << "tl.access_ptr arg0 must be TensorLoad";
-      PrimType dtype = buffer_load->source.as_or_throw<TensorVar>().dtype();
-      return dtype.bits() * dtype.lanes();
+          << "tl.access_ptr expects 3 args: (base, extent, rw_mask)";
+      if (auto elem_ty = GetPtrElementPrimType(ptr_call->ty);
+          elem_ty.has_value() && !elem_ty.value().IsVoid()) {
+        return elem_ty.value().bits() * elem_ty.value().lanes();
+      }
+      if (const auto *buffer_load = ptr_call->args[0].as<TensorLoadObj>()) {
+        PrimType dtype = buffer_load->source.as_or_throw<TensorVar>().dtype();
+        return dtype.bits() * dtype.lanes();
+      }
+      if (auto root = ExtractPointerRootVar(ptr_call->args[0])) {
+        if (auto tv = root.value().as<TensorVar>()) {
+          PrimType dtype = tv.value().dtype();
+          return dtype.bits() * dtype.lanes();
+        }
+      }
     }
     return std::nullopt;
   }
@@ -838,10 +843,6 @@ private:
       WithBranchCondition_(prim::Not(condition),
                            [&]() { this->Visit(node->args[2]); });
       return std::nullopt;
-    } else if (node->op.same_as(tl::tvm_access_ptr())) {
-      HandleTvmAccessPtr(node);
-      VisitWithoutCastWidthConstraints_(node->args);
-      return std::nullopt;
     } else if (node->op.same_as(tl::tl_cast_op()) && !node->args.empty() &&
                node->ty.as<PrimTypeObj>() != nullptr) {
       PrimType target_ty = node->ty.as_or_throw<PrimType>();
@@ -880,8 +881,18 @@ private:
       buffer_vector_infos_.push_back(
           {std::nullopt, vectorize_length, false, {}});
       return StmtExprVisitor::Visit_(node);
-    } else if (node->op.same_as(tirx::address_of_op()) ||
-               node->op.same_as(tl::access_ptr())) {
+    } else if (node->op.same_as(tirx::address_of_op())) {
+      VisitWithoutCastWidthConstraints_(node->args);
+      return std::nullopt;
+    } else if (node->op.same_as(tl::access_ptr())) {
+      if (!node->args.empty() && node->args[0].as<TensorLoadObj>() == nullptr) {
+        HandleForm2AccessPtr(node);
+        UnpackedPointerExpr unpacked = UnpackPointerExpr(node->args[0]);
+        if (unpacked.has_byte_offset) {
+          VisitWithoutCastWidthConstraints_(Array<Expr>{unpacked.byte_offset});
+        }
+        return std::nullopt;
+      }
       VisitWithoutCastWidthConstraints_(node->args);
       return std::nullopt;
     } else if (node->op.same_as(tl::reducer_update())) {
@@ -959,9 +970,10 @@ private:
             if (!all_invariant) {
               return ffi::WalkResult::Interrupt();
             }
-            if (call->op.same_as(tl::tvm_access_ptr()) &&
-                call->args.size() >= 3U) {
-              PrimExpr offset = call->args[2].as_or_throw<PrimExpr>();
+            if ((call->op.same_as(tirx::ptr_byte_offset_op()) ||
+                 call->op.same_as(tirx::handle_add_byte_offset_op())) &&
+                call->args.size() >= 2U) {
+              PrimExpr offset = call->args[1].as_or_throw<PrimExpr>();
               if (!IsExprInvariantInVectorBoundary(
                       offset, Var(inner_for_.value()->var),
                       inner_for_extent_.value(), target_vec_size, analyzer_,
@@ -1006,20 +1018,38 @@ private:
       }
     } else {
       Call ptr = destination.as_or_throw<Call>();
-      ICHECK(ptr->op.same_as(tl::tvm_access_ptr()))
+      ICHECK(ptr->op.same_as(tl::access_ptr()))
           << "Unsupported atomic destination: " << destination;
-      ICHECK_EQ(ptr->args.size(), 5U)
-          << "tvm_access_ptr expects (dtype, data, offset, extent, rw_mask)";
-      dtype = ptr->args[0].as_or_throw<PrimExpr>().ty();
-      Var data_var = GetVarFromAccessPtr(destination);
-      if (auto tv = data_var.as<TensorVar>()) {
-        storage_scope = tv.value().scope().name();
-      } else if (const auto *ptr_ty = data_var->ty.as<PtrTypeObj>()) {
-        storage_scope = ptr_ty->scope.name();
-      } else if (const auto *ptr_ty = ptr->args[1]->ty.as<PtrTypeObj>()) {
+      ICHECK_EQ(ptr->args.size(), 3U)
+          << "tl.access_ptr expects (base, extent, rw_mask)";
+      UnpackedPointerExpr unpacked = UnpackPointerExpr(ptr->args[0]);
+      Optional<PrimType> elem_dtype = GetPtrElementPrimType(ptr->ty);
+      if (const auto *ptr_ty = ptr->ty.as<PtrTypeObj>()) {
         storage_scope = ptr_ty->scope.name();
       }
-      offset = ptr->args[2].as_or_throw<PrimExpr>();
+      if (unpacked.var.has_value()) {
+        Var data_var = unpacked.var.value();
+        if (auto tv = data_var.as<TensorVar>()) {
+          if (!elem_dtype.has_value() || elem_dtype.value().IsVoid()) {
+            elem_dtype = tv.value().dtype();
+          }
+          if (storage_scope.empty()) {
+            storage_scope = tv.value().scope().name();
+          }
+        } else if (const auto *ptr_ty = data_var->ty.as<PtrTypeObj>();
+                   ptr_ty != nullptr && storage_scope.empty()) {
+          storage_scope = ptr_ty->scope.name();
+        }
+      }
+      ICHECK(elem_dtype.has_value() && !elem_dtype.value().IsVoid())
+          << "Cannot determine element dtype for atomic destination: "
+          << destination;
+      dtype = elem_dtype.value();
+      offset =
+          unpacked.has_byte_offset
+              ? analyzer_->Simplify(ByteOffsetToElemOffset(
+                    ExpandBoundVars_(unpacked.byte_offset), dtype))
+              : MakeZero(inner_for_.value()->var.ty());
     }
 
     offset = ExpandBoundVars_(offset);
@@ -1060,23 +1090,29 @@ private:
         {std::nullopt, condition_vector_size, false, {}});
   }
 
-  void HandleTvmAccessPtr(const CallObj *node) {
-    // tvm_access_ptr format: (ptype, data, offset, extent, rw_mask)
+  void HandleForm2AccessPtr(const CallObj *node) {
+    // Form 2 tl.access_ptr format: (native_ptr_expr, extent, rw_mask)
     if (!inner_for_.has_value() || !inner_for_extent_.has_value()) {
       return;
     }
-    ICHECK_GE(node->args.size(), 3U)
-        << "tvm_access_ptr requires at least 3 args";
+    ICHECK_EQ(node->args.size(), 3U)
+        << "tl.access_ptr requires 3 args: (base, extent, rw_mask)";
 
-    PrimType dtype = node->args[0].as_or_throw<PrimExpr>().ty();
-    Var data_var = GetVarFromAccessPtr(GetRef<Call>(node));
-    PrimExpr offset = ExpandBoundVars_(node->args[2].as_or_throw<PrimExpr>());
+    UnpackedPointerExpr unpacked = UnpackPointerExpr(node->args[0]);
+    if (!unpacked.var.has_value()) {
+      return;
+    }
+    Var data_var = unpacked.var.value();
+    Optional<PrimType> dtype_opt = GetPtrElementPrimType(node->ty);
 
     Optional<TensorVar> buffer_opt;
     Optional<Layout> layout_opt;
 
     if (auto tv = data_var.as<TensorVar>()) {
       buffer_opt = tv.value();
+      if (!dtype_opt.has_value() || dtype_opt.value().IsVoid()) {
+        dtype_opt = tv.value().dtype();
+      }
       if (auto it = layout_map_.find(tv.value()); it != layout_map_.end()) {
         layout_opt = (*it).second;
       }
@@ -1085,10 +1121,22 @@ private:
         if (buf.same_as(data_var)) {
           buffer_opt = buf;
           layout_opt = layout;
+          if (!dtype_opt.has_value() || dtype_opt.value().IsVoid()) {
+            dtype_opt = buf.dtype();
+          }
           break;
         }
       }
     }
+    if (!dtype_opt.has_value() || dtype_opt.value().IsVoid()) {
+      return;
+    }
+    PrimType dtype = dtype_opt.value();
+    PrimExpr offset =
+        unpacked.has_byte_offset
+            ? analyzer_->Simplify(ByteOffsetToElemOffset(
+                  ExpandBoundVars_(unpacked.byte_offset), dtype))
+            : MakeZero(inner_for_.value()->var.ty());
 
     int access_vec_size = loop_extent_vector_size_;
     int dtype_bits = dtype.bits() * dtype.lanes();

@@ -25,6 +25,7 @@
 
 #include "cuda/op/builtin.h"
 #include "cuda/runtime.h"
+#include "op/builtin.h"
 #include "support/check.h"
 #include "support/prim_expr_utils.h"
 
@@ -277,7 +278,8 @@ private:
            call->op.same_as(tirx::address_of_op()) ||
            call->op.same_as(tirx::reinterpret_op()) ||
            call->op.same_as(tirx::ptr_byte_offset_op()) ||
-           call->op.same_as(tirx::handle_add_byte_offset_op())) &&
+           call->op.same_as(tirx::handle_add_byte_offset_op()) ||
+           call->op.same_as(tl::access_ptr())) &&
           !call->args.empty()) {
         return ExtractBaseVar(call->args[0]);
       }
@@ -302,7 +304,8 @@ private:
       if ((call->op.same_as(tirx::address_of_op()) ||
            call->op.same_as(tirx::reinterpret_op()) ||
            call->op.same_as(tirx::ptr_byte_offset_op()) ||
-           call->op.same_as(tirx::handle_add_byte_offset_op())) &&
+           call->op.same_as(tirx::handle_add_byte_offset_op()) ||
+           call->op.same_as(tl::access_ptr())) &&
           !call->args.empty()) {
         Array<Expr> new_args = call->args;
         new_args.Set(0, ReplaceBaseVarAddr(call->args[0], root_base_var));

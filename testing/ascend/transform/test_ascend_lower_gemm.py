@@ -111,10 +111,11 @@ def test_invalid_binding_and_slice_are_rejected(case, diagnostic):
 
 @pytest.mark.parametrize("case", ["valid", "compact"])
 def test_matching_leading_indices_and_compact_regions(case):
-    after = tl_transform.LowerAccessPtr()(transform.AscendLowerTileOp()(_sf_gemm(case)))
+    after = tl_transform.LowerAccessPtr()(tl_transform.FlattenBuffer()(transform.AscendLowerTileOp()(_sf_gemm(case))))
     (mad,) = calls(after, "tl.ascend_mad_mx")
     analyzer = tvm.sym.Analyzer()
-    assert analyzer.can_prove_equal(mad.args[1].args[2], 5 * 32 * 128)
+    assert mad.args[1].op.name == "tirx.address_of"
+    assert analyzer.can_prove_equal(mad.args[1].args[0].indices[0], 5 * 32 * 128)
     assert analyzer.can_prove_equal(mad.args[4], 64 if case == "compact" else 128)
 
 

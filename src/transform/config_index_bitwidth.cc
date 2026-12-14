@@ -14,6 +14,7 @@
 #include <tvm/sym/analyzer.h>
 #include <tvm/tirx/expr.h>
 #include <tvm/tirx/function.h>
+#include <tvm/tirx/op/memory.h>
 #include <tvm/tirx/stmt.h>
 #include <tvm/tirx/stmt_functor_with_constraint_context.h>
 #include <tvm/tirx/transform.h>
@@ -90,6 +91,21 @@ class ConfigIndexBitwidthRewriter : public StmtExprMutatorWithConstraintContext 
       return ffi::Unchanged();
     }
     return TensorStore(op->dest, std::move(new_indices), std::move(new_val), op->loc);
+  }
+
+  ffi::UnchangedOr<Expr> Mutate_(const CallObj* op, ffi::InplaceMode mode) final {
+    if ((op->op.same_as(tirx::ptr_byte_offset_op()) ||
+         op->op.same_as(tirx::handle_add_byte_offset_op())) &&
+        op->args.size() == 2U) {
+      Expr new_base = Mutate(op->args[0], mode).ValueOrUnchanged(op->args[0]);
+      PrimExpr new_off = RewriteIndexExpr(op->args[1].as_or_throw<PrimExpr>());
+      if (new_base.same_as(op->args[0]) && new_off.same_as(op->args[1])) {
+        return ffi::Unchanged();
+      }
+      return Call(op->ty, op->op, {std::move(new_base), std::move(new_off)}, op->attrs,
+                  op->ty_args, op->loc);
+    }
+    return Parent::Mutate_(op, mode);
   }
 
   ffi::UnchangedOr<Expr> Mutate_(const VarObj* op, ffi::InplaceMode mode) final {
@@ -273,6 +289,24 @@ class IndexLegalizer : public StmtExprMutatorWithConstraintContext {
       return load;
     }
     return TensorLoad(load->source, std::move(new_indices), load->loc);
+  }
+
+  ffi::UnchangedOr<Expr> Mutate_(const CallObj* op, ffi::InplaceMode mode) final {
+    auto res = Parent::Mutate_(op, mode);
+    Call call = std::move(res).ValueOrUnchanged(ffi::GetRef<Expr>(op)).as_or_throw<Call>();
+    if ((call->op.same_as(tirx::ptr_byte_offset_op()) ||
+         call->op.same_as(tirx::handle_add_byte_offset_op())) &&
+        call->args.size() == 2U) {
+      PrimExpr byte_off = call->args[1].as_or_throw<PrimExpr>();
+      if (NeedsInt64Promotion(byte_off)) {
+        Int64Promoter promoter;
+        call.CopyOnWrite()->args.Set(1, promoter(byte_off));
+      }
+    }
+    if (call.get() == op) {
+      return ffi::Unchanged();
+    }
+    return call;
   }
 };
 

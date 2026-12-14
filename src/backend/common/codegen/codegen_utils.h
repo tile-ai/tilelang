@@ -169,7 +169,7 @@ inline std::string GetTensorScopeName(
   return default_scope;
 }
 
-/*! \brief Extract the element PrimType from an address_of / access_ptr / tvm_access_ptr call. */
+/*! \brief Extract the element PrimType from a pointer call (address_of / access_ptr / ptr_byte_offset / tensor_data_ptr / reinterpret). */
 TL_DLL std::optional<PrimType> GetAccessPtrElementType(const Expr& expr);
 
 /*! \brief Validate and return the transfer byte width (4, 8, or 16) for a cp.async call. */

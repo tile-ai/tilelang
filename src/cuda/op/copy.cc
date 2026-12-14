@@ -23,6 +23,7 @@
 #include "layout/tcgen05_layout.h"
 #include "op/utils.h"
 #include "span_utils.h"
+#include "transform/common/access_ptr_utils.h"
 #include "transform/common/loop_fusion_utils.h"
 #include "transform/loop_partition.h"
 #include "transform/loop_vectorize.h"
@@ -50,13 +51,6 @@ namespace {
 PrimExpr MakeTmaLeaderCondition(PrimExpr thread_extent) {
   return Call(PrimType::Bool(), tl_shuffle_elect(), {std::move(thread_extent)})
       .as_or_throw<PrimExpr>();
-}
-
-Expr MakeTvmAccessPtr(const TensorVar &tensor, int rw_mask, PrimExpr offset,
-                      PrimExpr extent) {
-  return Call(tensor.ty()->DataPtrType(), tl::tvm_access_ptr(),
-              {TypeAnnotation(tensor.dtype()), tensor.data(), std::move(offset),
-               std::move(extent), IntImm::Int32(rw_mask)});
 }
 
 PtrType MakeTmaDescType() {
@@ -301,20 +295,6 @@ MakeTMARows(const TensorVar &src, const Array<Range> &src_ranges,
             AnalyzerContext *analyzer) {
   int n = static_cast<int>(src_ranges.size());
 
-  auto linear_off = [](const TensorVar &buf,
-                       const Array<Range> &ranges) -> PrimExpr {
-    const Array<PrimExpr> &shape = buf.shape();
-    int r = static_cast<int>(ranges.size());
-    PrimExpr off = IntImm::Int32(0), stride = IntImm::Int32(1);
-    for (int i = r - 1; i >= 0; --i) {
-      off = off + ranges[i]->begin * stride;
-      if (i > 0) {
-        stride = stride * shape[i];
-      }
-    }
-    return off;
-  };
-
   if (IsContiguousRegion(src, src_ranges, analyzer) &&
       IsContiguousRegion(dst, dst_ranges, analyzer)) {
     PrimExpr total_elems = IntImm::Int32(1);
@@ -326,10 +306,22 @@ MakeTMARows(const TensorVar &src, const Array<Range> &src_ranges,
       return std::nullopt;
     }
     PrimExpr size_bytes = prim::cast(total_bytes, PrimType::UInt(32));
-    Expr src_ptr =
-        MakeTvmAccessPtr(src, 1, linear_off(src, src_ranges), total_elems);
-    Expr dst_ptr =
-        MakeTvmAccessPtr(dst, 2, linear_off(dst, dst_ranges), total_elems);
+    Array<PrimExpr> src_begins;
+    src_begins.reserve(src_ranges.size());
+    for (const auto &r : src_ranges) {
+      src_begins.push_back(r->begin);
+    }
+    Array<PrimExpr> dst_begins;
+    dst_begins.reserve(dst_ranges.size());
+    for (const auto &r : dst_ranges) {
+      dst_begins.push_back(r->begin);
+    }
+    Expr src_ptr = Call(src.ty()->DataPtrType(), tl::access_ptr(),
+                        {TensorLoad(src, std::move(src_begins)), total_elems,
+                         IntImm::Int32(1)});
+    Expr dst_ptr = Call(dst.ty()->DataPtrType(), tl::access_ptr(),
+                        {TensorLoad(dst, std::move(dst_begins)), total_elems,
+                         IntImm::Int32(2)});
     Stmt call = Evaluate(Call(PrimType::Void(), tma_store_cluster(),
                               {dst_ptr, src_ptr, dst_block, size_bytes,
                                barrier_load}));
@@ -1014,22 +1006,6 @@ Stmt Copy::LowerCluster(const CopyNode &op, const LowerArgs &lower_args,
     if (src_contiguous && dst_contiguous && element_match) {
       PrimExpr barrier_load = barrier_opt.value();
 
-      auto compute_linear_offset = [](const TensorVar &buf,
-                                      const Array<Range> &ranges) -> PrimExpr {
-        const Array<PrimExpr> &shape = buf.shape();
-        PrimExpr offset = IntImm::Int32(0);
-        PrimExpr stride = IntImm::Int32(1);
-        for (int i = static_cast<int>(ranges.size()) - 1; i >= 0; --i) {
-          offset = offset + ranges[i]->begin * stride;
-          if (i > 0) {
-            stride = stride * shape[i];
-          }
-        }
-        return offset;
-      };
-
-      PrimExpr dst_offset = compute_linear_offset(dst, dst_range);
-      PrimExpr src_offset = compute_linear_offset(src, src_range);
       PrimExpr total_elements = IntImm::Int32(1);
       for (const auto &r : src_range) {
         total_elements = total_elements * r->extent;
@@ -1039,8 +1015,22 @@ Stmt Copy::LowerCluster(const CopyNode &op, const LowerArgs &lower_args,
       if (IsProvably16ByteMultiple(total_bytes, analyzer)) {
         PrimExpr size_bytes = prim::cast(total_bytes, PrimType::UInt(32));
 
-        Expr dst_ptr = MakeTvmAccessPtr(dst, 2, dst_offset, total_elements);
-        Expr src_ptr = MakeTvmAccessPtr(src, 1, src_offset, total_elements);
+        Array<PrimExpr> dst_begins;
+        dst_begins.reserve(dst_range.size());
+        for (const auto &r : dst_range) {
+          dst_begins.push_back(r->begin);
+        }
+        Array<PrimExpr> src_begins;
+        src_begins.reserve(src_range.size());
+        for (const auto &r : src_range) {
+          src_begins.push_back(r->begin);
+        }
+        Expr dst_ptr = Call(dst.ty()->DataPtrType(), tl::access_ptr(),
+                            {TensorLoad(dst, std::move(dst_begins)),
+                             total_elements, IntImm::Int32(2)});
+        Expr src_ptr = Call(src.ty()->DataPtrType(), tl::access_ptr(),
+                            {TensorLoad(src, std::move(src_begins)),
+                             total_elements, IntImm::Int32(1)});
 
         Stmt bulk_copy = Evaluate(Call(PrimType::Void(), tma_store_cluster(),
                                        {dst_ptr, src_ptr, op.dst_block.value(),
@@ -1172,8 +1162,8 @@ Stmt Copy::LowerCluster(const CopyNode &op, const LowerArgs &lower_args,
 
         Stmt remote_store = Evaluate(Call(
             PrimType::Void(), ptx_cluster_store(),
-            {MakeTvmAccessPtr(target_buffer, 2, MakeZero(total_elems.ty()),
-                              total_elems),
+            {Call(target_buffer.ty()->DataPtrType(), tl::access_ptr(),
+                  {target_buffer.data(), total_elems, IntImm::Int32(2)}),
              op->value, dst_block_, linearized_index}));
 
         return If(linearized_index < total_elems, SeqStmt({remote_store}));
@@ -1705,8 +1695,6 @@ Stmt Copy::LowerTmem(const CopyNode &op, const LowerArgs &lower_args,
       //   tl::tcgen05_ld_32dp32bNx<64, false>(C_tmem[0, 64], 0,
       //                                       &C_local[64]);
       Array<Stmt> calls;
-      TensorVar orig_reg_buf = is_ld ? op.dst : op.src;
-      const Array<PrimExpr> &orig_reg_shape = orig_reg_buf.shape();
       for (int64_t issue = 0; issue < plan->num_issues; ++issue) {
         int64_t flat = cute::AsConst(plan->rest_domain(issue));
         Map<Var, PrimExpr> loop_to_issue;
@@ -1719,16 +1707,12 @@ Stmt Copy::LowerTmem(const CopyNode &op, const LowerArgs &lower_args,
             tmem_logical_indices.Map([&](const PrimExpr &index) {
               return analyzer->Simplify(SubstituteMap(index, loop_to_issue));
             });
-        // The access_ptr offset is a LOGICAL linear offset (row-major over
-        // the buffer shape); LowerTileOp later maps it through the Fragment
-        // to the per-thread register index.
-        PrimExpr issue_reg_offset = IntImm::Int32(0);
-        for (size_t d = 0; d < reg_logical_indices.size(); ++d) {
-          issue_reg_offset =
-              issue_reg_offset * orig_reg_shape[d] +
-              SubstituteMap(reg_logical_indices[d], loop_to_issue);
-        }
-        issue_reg_offset = analyzer->Simplify(issue_reg_offset);
+        // LowerTileOp maps the logical register indices through the Fragment
+        // layout to the per-thread register index.
+        Array<PrimExpr> issue_reg_indices =
+            reg_logical_indices.Map([&](const PrimExpr &index) {
+              return analyzer->Simplify(SubstituteMap(index, loop_to_issue));
+            });
         Array<Expr> args;
         args.push_back(IntImm::Int32(width * 32));
         args.push_back(IntImm::Int32(effective_chunks));
@@ -1737,9 +1721,10 @@ Stmt Copy::LowerTmem(const CopyNode &op, const LowerArgs &lower_args,
         args.push_back(col_offset);
         args.push_back(
             IntImm::Int32(static_cast<int>(plan->datapaths_per_warp)));
-        args.push_back(MakeTvmAccessPtr(
-            reg_buf, /*rw_mask=*/is_ld ? 2 : 1, issue_reg_offset,
-            IntImm::Int32(static_cast<int>(vals_per_issue))));
+        args.push_back(Call(reg_buf.ty()->DataPtrType(), tl::access_ptr(),
+                            {TensorLoad(reg_buf, issue_reg_indices),
+                             IntImm::Int32(static_cast<int>(vals_per_issue)),
+                             IntImm::Int32(is_ld ? 2 : 1)}));
         calls.push_back(Evaluate(
             Call(PrimType::Void(), is_ld ? tcgen05_ld() : tcgen05_st(), args)));
       }
@@ -2367,9 +2352,11 @@ Stmt Copy::LowerBulk(const CopyNode &op, const LowerArgs &lower_args,
     if (is_load)
       args.push_back(barrier_base_id >= 0 ? Expr(mbar_handle.value())
                                           : Expr(IntImm::Int32(0)));
-    args.push_back(MakeTvmAccessPtr(shared_tensor, is_load ? 2 : 1,
-                                    plan.SharedOffset(rest_idx),
-                                    total_elements));
+    args.push_back(MakeAccessPtrFromByteOffset(
+        shared_tensor,
+        ElemOffsetToByteOffset(plan.SharedOffset(rest_idx),
+                               shared_tensor.dtype()),
+        total_elements, is_load ? 2 : 1));
     for (const auto &coord : plan.TmaCoords(rest_idx))
       args.push_back(coord);
     if (!is_load)
@@ -2631,9 +2618,11 @@ Stmt Copy::LowerBulkGather4(const CopyNode &op, const LowerArgs &lower_args,
     args.push_back(create_descriptor);
     if (is_load)
       args.push_back(user_barrier.value());
-    args.push_back(MakeTvmAccessPtr(shared_physical, is_load ? 2 : 1,
-                                    plan.SharedOffset(rest_idx),
-                                    total_elements));
+    args.push_back(MakeAccessPtrFromByteOffset(
+        shared_physical,
+        ElemOffsetToByteOffset(plan.SharedOffset(rest_idx),
+                               shared_physical.dtype()),
+        total_elements, is_load ? 2 : 1));
     args.push_back(plan.TmaCoords(rest_idx)[0]); // column coordinate
     for (const auto &r : rows)
       args.push_back(r);
@@ -2679,20 +2668,13 @@ Stmt Copy::LowerBulk1D(const CopyNode &op, const LowerArgs &lower_args,
     shared_elements = shared_elements * shared_range[i]->extent;
   }
 
-  const Array<PrimExpr> &shared_shape = shared_tensor.shape();
-  std::vector<PrimExpr> shared_strides;
-  PrimExpr shared_stride = IntImm::Int32(1);
-  for (size_t i = 0; i < shared_shape.size(); i++) {
-    auto s = shared_shape[shared_shape.size() - i - 1];
-    shared_strides.insert(shared_strides.begin(), shared_stride);
-    shared_stride = shared_stride * s;
-  }
-
   Array<PrimExpr> shared_indices;
+  shared_indices.reserve(shared_range.size());
   for (const auto &r : shared_range)
     shared_indices.push_back(r->begin);
 
   Array<PrimExpr> global_indices;
+  global_indices.reserve(global_range.size());
   for (const auto &r : global_range) {
     global_indices.push_back(r->begin);
   }
@@ -2700,23 +2682,18 @@ Stmt Copy::LowerBulk1D(const CopyNode &op, const LowerArgs &lower_args,
   ICHECK(global_pattern.has_value())
       << "BulkCopy1D requires global tensor " << global_tensor->name
       << " to have a strided layout";
-  const Array<PrimExpr> &global_strides = global_pattern.value().get<1>();
-
-  PrimExpr global_offset = IntImm::Int32(0);
-  for (size_t i = 0; i < global_indices.size(); i++) {
-    global_offset = global_offset + global_indices[i] * global_strides[i];
-  }
-
-  PrimExpr shared_offset = IntImm::Int32(0);
-  for (size_t i = 0; i < shared_indices.size(); i++) {
-    shared_offset = shared_offset + shared_indices[i] * shared_strides[i];
-  }
 
   PrimExpr elements = analyzer->Simplify(shared_elements);
+  ICHECK_EQ(shared_indices.size(), shared_tensor.shape().size());
+  ICHECK_EQ(global_indices.size(), global_tensor.shape().size());
   Expr shared_addr =
-      MakeTvmAccessPtr(shared_tensor, is_load ? 2 : 1, shared_offset, elements);
+      Call(shared_tensor.ty()->DataPtrType(), tl::access_ptr(),
+           {TensorLoad(shared_tensor, std::move(shared_indices)), elements,
+            IntImm::Int32(is_load ? 2 : 1)});
   Expr global_addr =
-      MakeTvmAccessPtr(global_tensor, is_load ? 1 : 2, global_offset, elements);
+      Call(global_tensor.ty()->DataPtrType(), tl::access_ptr(),
+           {TensorLoad(global_tensor, std::move(global_indices)), elements,
+            IntImm::Int32(is_load ? 1 : 2)});
 
   int barrier_base_id = -1;
   Optional<PrimExpr> mbar_handle;
@@ -2943,8 +2920,11 @@ Stmt Im2Col::Lower(const Im2ColOpNode &op, const LowerArgs &lower_args,
     args.push_back(create_desc);
     args.push_back(barrier_base_id >= 0 ? Expr(mbar_handle.value())
                                         : Expr(IntImm::Int32(0)));
-    args.push_back(MakeTvmAccessPtr(shared_physical, /*rw_mask=*/2,
-                                    plan.SharedOffset(rest_idx), tile_elems));
+    args.push_back(MakeAccessPtrFromByteOffset(
+        shared_physical,
+        ElemOffsetToByteOffset(plan.SharedOffset(rest_idx),
+                               shared_physical.dtype()),
+        tile_elems, /*rw_mask=*/2));
     args.push_back(prim::FloorMod(channel_pos, channels));
     args.push_back(IntImm::Int32(op.stride_) * prim::FloorMod(pixel_pos, w_dim) -
                    IntImm::Int32(op.padding_));

@@ -168,7 +168,7 @@ def test_simdvf_local_register_address_uses_register_data():
     source = lower(main, target="ascend").kernel_source
 
     assert "vector_s8 dst_ptr[1];" in source
-    assert "simd_inst::vmula(dst_ptr, src, src, mask, MODE_ZEROING)" in source
+    assert "simd_inst::vmula((&(dst_ptr[0])), src, src, mask, MODE_ZEROING)" in source
 
 
 def test_simd_intrinsic_requires_simdvf_context():

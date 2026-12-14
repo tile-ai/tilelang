@@ -43,6 +43,7 @@
 #include "../op/gemm.h"
 #include "../op/gemm_sp.h"
 #include "../op/operator.h"
+#include "common/access_ptr_utils.h"
 #include "span_utils.h"
 #include "support/prim_expr_utils.h"
 
@@ -122,7 +123,6 @@ bool MayWriteThroughArgs(const CallObj *op) {
 /*! \brief Whether a buffer reaching this call may be written by it. */
 bool EscapesThroughArgs(const CallObj *op) {
   return op->op.same_as(tirx::address_of_op()) ||
-         op->op.same_as(tl::tvm_access_ptr()) ||
          op->op.same_as(tl::access_ptr()) ||
          op->op.same_as(tirx::call_extern_op()) || IsTileOpCall(op) ||
          MayWriteThroughArgs(op);
@@ -157,29 +157,13 @@ void ForEachOpaqueWrite(const CallObj *op, const F &record) {
     return;
   }
   if (op->op.same_as(tl::access_ptr())) {
-    // access_ptr(base_load, extent, rw_mask)
+    // access_ptr(base, extent, rw_mask) - Form 1 (TensorLoad) or Form 2
+    // (native pointer expr).
     if (op->args.size() >= 3) {
       if (auto mask_expr = op->args[2].as<PrimExpr>()) {
         if (GetConservativeAccessMask(mask_expr.value()) & kAccessWrite) {
-          if (const auto *load = op->args[0].as<TensorLoadObj>()) {
-            if (auto tv = load->source.as<Var>()) {
-              record(tv.value());
-            }
-          }
-        }
-      }
-    }
-    return;
-  }
-  if (op->op.same_as(tl::tvm_access_ptr())) {
-    // args: [type_hint, data_expr, offset, extent, rw_mask]
-    if (op->args.size() >= 5) {
-      if (auto mask_expr = op->args[4].as<PrimExpr>()) {
-        if (GetConservativeAccessMask(mask_expr.value()) & kAccessWrite) {
-          if (const auto *var = op->args[1].as<VarObj>()) {
-            record(GetRef<Var>(var));
-          } else if (const auto *call = op->args[1].as<CallObj>()) {
-            ForEachOpaqueWrite(call, record);
+          if (auto root = ExtractPointerRootVar(op->args[0])) {
+            record(root.value());
           }
         }
       }
@@ -200,7 +184,7 @@ void ForEachOpaqueWrite(const CallObj *op, const F &record) {
         record(tv.value());
       }
     } else if (const auto *call = arg.as<CallObj>()) {
-      // Nested address_of / tensor_data_ptr / tvm_access_ptr inside an extern
+      // Nested address_of / tensor_data_ptr / access_ptr inside an extern
       // argument list.
       ForEachOpaqueWrite(call, record);
     }

@@ -19,6 +19,7 @@
 #include "support/check.h"
 #include "op/tl_ops.h"
 #include "support/prim_expr_utils.h"
+#include "transform/common/access_ptr_utils.h"
 #include "transform/common/attr.h"
 
 #include <tvm/ffi/extra/structural_equal.h>
@@ -980,18 +981,16 @@ PrimType GetAnnotatedPointerDtype(const Expr &expr,
     return fallback_dtype;
   }
 
-  if (call->op.same_as(tl::tvm_access_ptr()) && !call->args.empty()) {
-    if (const auto *type_call = call->args[0].as<CallObj>()) {
-      if (type_call->op.same_as(tl::type_annotation())) {
-        if (auto prim = type_call->ty.as<PrimType>()) {
-          return prim.value();
-        }
+  if (call->op.same_as(tirx::ptr_byte_offset_op()) ||
+      call->op.same_as(tirx::tensor_data_ptr_op())) {
+    if (auto elem_ty = tl::GetPtrElementPrimType(call->ty)) {
+      return elem_ty.value();
+    }
+    if (!call->args.empty()) {
+      if (auto tv = GetTensorAccessBuffer(call->args[0])) {
+        return tv.value().dtype();
       }
-      if (!type_call->args.empty()) {
-        if (const auto *dtype_name = type_call->args[0].as<StringImmObj>()) {
-          return ParseDataType(dtype_name->value);
-        }
-      }
+      return GetAnnotatedPointerDtype(call->args[0], fallback_dtype);
     }
     return fallback_dtype;
   }
@@ -1015,6 +1014,9 @@ PrimType GetAnnotatedPointerDtype(const Expr &expr,
       if (auto prim = load->ty.as<PrimType>()) {
         return prim.value();
       }
+    }
+    if (auto elem_ty = tl::GetPtrElementPrimType(call->ty)) {
+      return elem_ty.value();
     }
   }
 
@@ -1058,15 +1060,42 @@ bool GetAddressOfIndex(const Expr &expr, PrimExpr *index,
     *buffer_var = var;
     return true;
   }
-  if (call->op.same_as(tl::tvm_access_ptr())) {
-    if (call->args.size() < 3U) {
+  if (call->op.same_as(tirx::tensor_data_ptr_op())) {
+    if (call->args.size() != 1U) {
       return false;
     }
-    const VarObj *var = GetTensorAccessVar(call->args[1]);
+    const VarObj *var = GetTensorAccessVar(call->args[0]);
     if (var == nullptr) {
       return false;
     }
-    *index = call->args[2].as_or_throw<PrimExpr>();
+    *index = IntImm::Int32(0);
+    *buffer_var = var;
+    return true;
+  }
+  if (call->op.same_as(tirx::ptr_byte_offset_op())) {
+    if (call->args.size() != 2U) {
+      return false;
+    }
+    tl::UnpackedPointerExpr unpacked =
+        tl::UnpackPointerExpr(ffi::GetRef<Call>(call));
+    if (!unpacked.var.has_value()) {
+      return false;
+    }
+    const VarObj *var = unpacked.var.value().get();
+    PrimType elem_dtype = PrimType::UInt(8);
+    if (auto ptr_elem = tl::GetPtrElementPrimType(call->ty)) {
+      elem_dtype = ptr_elem.value();
+    } else if (auto tv = unpacked.var.value().as<tirx::TensorVar>()) {
+      elem_dtype = tv.value().dtype();
+    } else if (const auto *tt = var->ty.as<tirx::TensorTypeObj>()) {
+      elem_dtype = tt->dtype;
+    }
+    PrimExpr byte_off = unpacked.has_byte_offset ? unpacked.byte_offset
+                                                 : PrimExpr(IntImm::Int32(0));
+    PrimExpr elem_off = tl::IsBoolType(elem_dtype)
+                            ? byte_off
+                            : tl::ByteOffsetToElemOffset(byte_off, elem_dtype);
+    *index = tl::AnalyzerContext().Simplify(elem_off);
     *buffer_var = var;
     return true;
   }
@@ -1074,17 +1103,19 @@ bool GetAddressOfIndex(const Expr &expr, PrimExpr *index,
     if (call->args.size() < 1U) {
       return false;
     }
-    const auto *load = call->args[0].as<TensorLoadObj>();
-    if (load == nullptr || load->indices.size() != 1U) {
-      return false;
+    if (const auto *load = call->args[0].as<TensorLoadObj>()) {
+      if (load->indices.size() != 1U) {
+        return false;
+      }
+      const VarObj *var = GetTensorAccessVar(load->source);
+      if (var == nullptr) {
+        return false;
+      }
+      *index = load->indices[0];
+      *buffer_var = var;
+      return true;
     }
-    const VarObj *var = GetTensorAccessVar(load->source);
-    if (var == nullptr) {
-      return false;
-    }
-    *index = load->indices[0];
-    *buffer_var = var;
-    return true;
+    return GetAddressOfIndex(call->args[0], index, buffer_var);
   }
   return false;
 }
@@ -2098,11 +2129,15 @@ bool CodeGenTileLangPTO::EmitSimdMergingCall_(const CallObj *op,
   const bool is_address_of =
       access_ptr && access_ptr->op.same_as(tirx::address_of_op()) &&
       access_ptr->args.size() == 1U;
-  const bool is_tvm_access_ptr =
-      access_ptr && access_ptr->op.same_as(tl::tvm_access_ptr()) &&
-      access_ptr->args.size() >= 3U &&
-      access_ptr->args[2].as<PrimExpr>().has_value();
-  ICHECK(is_access_ptr || is_address_of || is_tvm_access_ptr)
+  const bool is_ptr_byte_offset =
+      access_ptr && access_ptr->op.same_as(tirx::ptr_byte_offset_op()) &&
+      access_ptr->args.size() == 2U &&
+      access_ptr->args[1].as<PrimExpr>().has_value();
+  const bool is_tensor_data_ptr =
+      access_ptr && access_ptr->op.same_as(tirx::tensor_data_ptr_op()) &&
+      access_ptr->args.size() == 1U;
+  ICHECK(is_access_ptr || is_address_of || is_ptr_byte_offset ||
+         is_tensor_data_ptr)
       << "Legalized PTO MODE_MERGING call must carry a vector destination, "
          "got "
       << op->args[0];
@@ -2782,8 +2817,9 @@ std::string CodeGenTileLangPTO::GetPointerExpr(const VarObj *buffer_var,
                                                const PrimType &elem_dtype,
                                                const PrimExpr &index) {
   // A marked VMI allocation is a register value, not addressable storage.
-  // address_of / tl.access_ptr / tvm_access_ptr must not expose either kind
-  // as a pointer or reinterpret it through another dtype view.
+  // address_of / tl.access_ptr / ptr_byte_offset / tensor_data_ptr must not
+  // expose either kind as a pointer or reinterpret it through another dtype
+  // view.
   auto vmi_allocation = vmi_allocations_.find(ffi::GetRef<Var>(buffer_var));
   if (vmi_allocation != vmi_allocations_.end() &&
       vmi_allocation->second.kind == tl::attr::kVmiAllocKindDataArray) {
@@ -2890,7 +2926,8 @@ CodeGenTileLangPTO::GetMutableVectorRef(const Expr &address,
   const VarObj *buffer_var = nullptr;
   ICHECK(GetAddressOfIndex(address, &dst_index, &buffer_var))
       << "PTO " << op_name
-      << " expects address_of/tvm_access_ptr as its destination, got "
+      << " expects address_of/ptr_byte_offset/tensor_data_ptr as its "
+         "destination, got "
       << address;
 
   std::string scope;
@@ -3213,31 +3250,6 @@ std::string CodeGenTileLangPTO::GetAddressOfExpr_(const CallObj *op) {
   return GetPointerExpr(buf.value(), load->indices[0]);
 }
 
-std::string CodeGenTileLangPTO::GetAccessPtrExpr_(const CallObj *op) {
-  ICHECK_EQ(op->args.size(), 5U);
-  const VarObj *buffer_var = GetTensorAccessVar(op->args[1]);
-  ICHECK(buffer_var != nullptr)
-      << "tvm_access_ptr expects Var or tensor_data_ptr, got " << op->args[1];
-  PrimType elem_dtype = PrimType::Float(32);
-
-  if (const auto *type_call = op->args[0].as<CallObj>()) {
-    if (type_call->op.same_as(tl::type_annotation())) {
-      if (auto prim = type_call->ty.as<PrimType>()) {
-        elem_dtype = prim.value();
-      }
-    } else if (!type_call->args.empty()) {
-      if (const auto *dtype_name = type_call->args[0].as<StringImmObj>()) {
-        elem_dtype = ParseDataType(dtype_name->value);
-      }
-    }
-  } else if (HandleTypeMatch_(buffer_var, PrimType::Float(32))) {
-    elem_dtype = PrimType::Float(32);
-  }
-
-  return GetPointerExpr(buffer_var, elem_dtype,
-                        op->args[2].as_or_throw<PrimExpr>());
-}
-
 std::string CodeGenTileLangPTO::GetAscendCopyGmUbExpr_(const CallObj *op) {
   ICHECK_EQ(op->args.size(), 11U)
       << "tl.ascend_copy_gm_to_ubuf expects exactly 11 arguments";
@@ -3490,7 +3502,8 @@ void CodeGenTileLangPTO::GetCopyEndpoint_(const Expr &expr,
                                           PrimExpr *index, PrimType *dtype,
                                           std::string *scope) const {
   ICHECK(GetAddressOfIndex(expr, index, buffer_var))
-      << context << " expects address_of/tvm_access_ptr, got " << expr;
+      << context << " expects address_of/ptr_byte_offset/tensor_data_ptr, got "
+      << expr;
   *dtype = GetAnnotatedPointerDtype(expr, PrimType::Void());
   ICHECK(!dtype->IsVoid()) << context << " has no element dtype annotation";
 
@@ -3777,30 +3790,11 @@ std::string CodeGenTileLangPTO::GetLocalPtrExpr(
   PrimExpr index = 0;
   const VarObj *buffer_var = nullptr;
   ICHECK(GetAddressOfIndex(expr, &index, &buffer_var))
-      << "PTO local pointer expects address_of/tvm_access_ptr, got " << expr;
+      << "PTO local pointer expects address_of/ptr_byte_offset/tensor_data_ptr, "
+         "got "
+      << expr;
 
-  PrimType elem_dtype = fallback_dtype;
-  if (const auto *call = expr.as<CallObj>()) {
-    if (call->op.same_as(tl::tvm_access_ptr()) && !call->args.empty()) {
-      if (auto *type_call = call->args[0].as<CallObj>()) {
-        if (type_call->op.same_as(tl::type_annotation())) {
-          if (auto prim = type_call->ty.as<PrimType>()) {
-            elem_dtype = prim.value();
-          }
-        } else if (!type_call->args.empty()) {
-          if (const auto *dtype_name = type_call->args[0].as<StringImmObj>()) {
-            elem_dtype = ParseDataType(dtype_name->value);
-          }
-        }
-      }
-    } else if (call->op.same_as(tirx::address_of_op())) {
-      if (const auto *load = call->args[0].as<TensorLoadObj>()) {
-        if (auto tv = GetTensorAccessBuffer(load->source)) {
-          elem_dtype = tv.value().dtype();
-        }
-      }
-    }
-  }
+  PrimType elem_dtype = GetAnnotatedPointerDtype(expr, fallback_dtype);
 
   std::string scope;
   if (alloc_storage_scope_.count(buffer_var)) {
@@ -3815,8 +3809,20 @@ std::string CodeGenTileLangPTO::GetLocalPtrExpr(
       << "PTO local pointer expected shared/local.fragment storage, got "
       << scope;
 
-  std::string byte_addr =
-      GetLocalByteAddrExpr(index, elem_dtype, "PTO local pointer offset");
+  std::string byte_addr;
+  if (const auto *call = expr.as<CallObj>();
+      call != nullptr && call->op.same_as(tirx::ptr_byte_offset_op()) &&
+      call->args.size() == 2U) {
+    tl::UnpackedPointerExpr unpacked = tl::UnpackPointerExpr(expr);
+    PrimExpr total_bytes = unpacked.has_byte_offset ? unpacked.byte_offset
+                                                    : PrimExpr(IntImm::Int32(0));
+    byte_addr = GetLocalByteAddrExpr(tl::AnalyzerContext().Simplify(total_bytes),
+                                     PrimType::UInt(8),
+                                     "PTO local pointer offset");
+  } else {
+    byte_addr =
+        GetLocalByteAddrExpr(index, elem_dtype, "PTO local pointer offset");
+  }
   return "pto.castptr(" + byte_addr + ", " +
          PointerTypeName(elem_dtype, space) + ")";
 }
@@ -3825,7 +3831,8 @@ std::string CodeGenTileLangPTO::GetE8M0ScalePtrExpr(const Expr &expr) {
   PrimExpr index = 0;
   const VarObj *buffer_var = nullptr;
   ICHECK(GetAddressOfIndex(expr, &index, &buffer_var))
-      << "PTO E8M0 scale pointer expects address_of/tvm_access_ptr, got "
+      << "PTO E8M0 scale pointer expects "
+         "address_of/ptr_byte_offset/tensor_data_ptr, got "
       << expr;
 
   // Scale buffers use uint8 logical storage or an explicit uint16 pair-packed
@@ -3845,8 +3852,20 @@ std::string CodeGenTileLangPTO::GetE8M0ScalePtrExpr(const Expr &expr) {
   ICHECK(scope == "shared.l1" || scope == "shared.l1.dyn")
       << "PTO E8M0 scale pointer must refer to an L1 allocation, got " << scope;
 
-  std::string byte_addr = GetLocalByteAddrExpr(index, storage_dtype,
-                                               "PTO E8M0 scale pointer offset");
+  std::string byte_addr;
+  if (const auto *call = expr.as<CallObj>();
+      call != nullptr && call->op.same_as(tirx::ptr_byte_offset_op()) &&
+      call->args.size() == 2U) {
+    tl::UnpackedPointerExpr unpacked = tl::UnpackPointerExpr(expr);
+    PrimExpr total_bytes = unpacked.has_byte_offset ? unpacked.byte_offset
+                                                    : PrimExpr(IntImm::Int32(0));
+    byte_addr = GetLocalByteAddrExpr(tl::AnalyzerContext().Simplify(total_bytes),
+                                     PrimType::UInt(8),
+                                     "PTO E8M0 scale pointer offset");
+  } else {
+    byte_addr = GetLocalByteAddrExpr(index, storage_dtype,
+                                     "PTO E8M0 scale pointer offset");
+  }
   return "pto.castptr(" + byte_addr + ", pto.ptr(pto.f8e8m0, \"mat\"))";
 }
 
@@ -6572,20 +6591,113 @@ void CodeGenTileLangPTO::Dispatch_(const CallObj *op,
     return;
   }
 
-  if (op->op.same_as(tl::tvm_access_ptr())) {
-    os << GetAccessPtrExpr_(op);
+  if (op->op.same_as(tirx::tensor_data_ptr_op())) {
+    ICHECK_EQ(op->args.size(), 1U)
+        << "tirx.tensor_data_ptr expects 1 argument (tensor_var)";
+    const VarObj *buffer_var = GetTensorAccessVar(op->args[0]);
+    ICHECK(buffer_var != nullptr)
+        << "tirx.tensor_data_ptr expects Var, got " << op->args[0];
+    PrimType elem_dtype = PrimType::UInt(8);
+    if (auto ptr_elem = tl::GetPtrElementPrimType(op->ty)) {
+      elem_dtype = ptr_elem.value();
+    } else if (auto tv = GetTensorAccessBuffer(op->args[0])) {
+      elem_dtype = tv.value().dtype();
+    } else if (const auto *tt = buffer_var->ty.as<tirx::TensorTypeObj>()) {
+      elem_dtype = tt->dtype;
+    }
+    os << GetPointerExpr(buffer_var, elem_dtype, IntImm::Int32(0));
+    return;
+  }
+
+  if (op->op.same_as(tirx::ptr_byte_offset_op())) {
+    ICHECK_EQ(op->args.size(), 2U)
+        << "tirx.ptr_byte_offset expects 2 arguments (base, byte_offset)";
+    tl::UnpackedPointerExpr unpacked =
+        tl::UnpackPointerExpr(ffi::GetRef<Call>(op));
+    ICHECK(unpacked.var.has_value())
+        << "tirx.ptr_byte_offset expects addressable pointer base, got "
+        << op->args[0];
+    const VarObj *buffer_var = unpacked.var.value().get();
+    PrimType elem_dtype = PrimType::UInt(8);
+    if (auto ptr_elem = tl::GetPtrElementPrimType(op->ty)) {
+      elem_dtype = ptr_elem.value();
+    } else if (auto tv = unpacked.var.value().as<tirx::TensorVar>()) {
+      elem_dtype = tv.value().dtype();
+    } else if (const auto *tt = buffer_var->ty.as<tirx::TensorTypeObj>()) {
+      elem_dtype = tt->dtype;
+    }
+    PrimExpr total_byte_off = unpacked.has_byte_offset
+                                  ? unpacked.byte_offset
+                                  : PrimExpr(IntImm::Int32(0));
+    tl::AnalyzerContext analyzer;
+    total_byte_off = analyzer.Simplify(total_byte_off);
+    int64_t elem_bytes = PhysicalElementBytes(elem_dtype);
+    ICHECK_GT(elem_bytes, 0);
+    if (elem_bytes == 1) {
+      os << GetPointerExpr(buffer_var, elem_dtype, total_byte_off);
+      return;
+    }
+    PrimExpr divisor = tl::MakeConst(total_byte_off.ty(), elem_bytes);
+    PrimExpr rem = analyzer.Simplify(tvm::floormod(total_byte_off, divisor));
+    if (analyzer.CanProveEqual(rem, tl::MakeZero(rem.ty()))) {
+      PrimExpr elem_index =
+          analyzer.Simplify(tvm::floordiv(total_byte_off, divisor));
+      os << GetPointerExpr(buffer_var, elem_dtype, elem_index);
+      return;
+    }
+    // Non-multiple byte offset fallback: byte-step via ui8 pointer and cast.
+    std::string scope = "global";
+    if (alloc_storage_scope_.count(buffer_var)) {
+      scope =
+          static_cast<std::string>(alloc_storage_scope_.at(buffer_var).name());
+    } else if (const auto *pt = op->ty.as<PtrTypeObj>()) {
+      scope = static_cast<std::string>(pt->scope.name());
+    }
+    std::string pto_space;
+    if (scope == "shared" || scope == "shared.dyn") {
+      pto_space = "ub";
+    } else if (scope == "global" || scope.empty()) {
+      pto_space = "gm";
+    } else if (scope == "shared.l1" || scope == "shared.l1.dyn") {
+      pto_space = "mat";
+    } else if (scope == "shared.l0a" || scope == "shared.l0a.dyn") {
+      pto_space = "left";
+    } else if (scope == "shared.l0b" || scope == "shared.l0b.dyn") {
+      pto_space = "right";
+    } else if (scope == "shared.l0c" || scope == "shared.l0c.dyn") {
+      pto_space = "acc";
+    } else {
+      LOG(FATAL) << "Unsupported storage scope in PTO ptr_byte_offset: "
+                 << scope;
+    }
+    std::string byte_ptr;
+    if (scope == "global" || scope.empty() || scope == "shared" ||
+        scope == "shared.dyn") {
+      byte_ptr = GetPointerExpr(buffer_var, PrimType::UInt(8), total_byte_off);
+    } else {
+      std::string base = GetVarID(buffer_var);
+      std::string byte_off_str =
+          RemoveOutermostParentheses(PrintExpr_(total_byte_off));
+      byte_ptr = "pto.addptr(pto.castptr(" + base + ", " +
+                 PointerTypeName(PrimType::UInt(8), pto_space) + "), " +
+                 byte_off_str + ")";
+    }
+    os << "pto.castptr(" << byte_ptr << ", "
+       << PointerTypeName(elem_dtype, pto_space) << ")";
     return;
   }
 
   if (op->op.same_as(tl::access_ptr())) {
     ICHECK_EQ(op->args.size(), 3U)
-        << "tl.access_ptr expects 3 args: (TensorLoad, extent, rw_mask)";
-    const auto *load = op->args[0].as<TensorLoadObj>();
-    ICHECK(load) << "tl.access_ptr arg0 must be TensorLoad";
-    auto opt_buf = GetTensorAccessBuffer(load->source);
-    ICHECK(opt_buf.has_value())
-        << "tl.access_ptr TensorLoad must reference a TensorVar";
-    os << GetPointerExpr(opt_buf.value(), load->indices[0]);
+        << "tl.access_ptr expects 3 args: (base, extent, rw_mask)";
+    if (const auto *load = op->args[0].as<TensorLoadObj>()) {
+      auto opt_buf = GetTensorAccessBuffer(load->source);
+      ICHECK(opt_buf.has_value())
+          << "tl.access_ptr TensorLoad must reference a TensorVar";
+      os << GetPointerExpr(opt_buf.value(), load->indices[0]);
+    } else {
+      os << RemoveOutermostParentheses(PrintExpr_(op->args[0]));
+    }
     return;
   }
 

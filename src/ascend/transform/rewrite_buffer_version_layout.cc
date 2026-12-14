@@ -52,6 +52,7 @@
 #include "support/check.h"
 #include "op/tl_ops.h"
 #include "support/prim_expr_utils.h"
+#include "transform/common/access_ptr_utils.h"
 #include "transform/common/attr.h"
 
 namespace tvm {
@@ -101,10 +102,6 @@ ffi::Optional<Var> ExtractRootTensorVar(
         call->op.same_as(tirx::address_of_op())) {
       if (!call->args.empty()) {
         return ExtractRootTensorVar(call->args[0], alias_parent);
-      }
-    } else if (call->op.same_as(tl::tvm_access_ptr())) {
-      if (call->args.size() >= 2U) {
-        return ExtractRootTensorVar(call->args[1], alias_parent);
       }
     }
   }
@@ -491,30 +488,7 @@ private:
 
   ffi::UnchangedOr<Expr> Mutate_(const CallObj *op,
                                  ffi::InplaceMode mode) final {
-    if (op->op.same_as(tl::tvm_access_ptr()) && op->args.size() == 5U) {
-      if (auto root = ExtractRootTensorVar(op->args[1], alias_parent_)) {
-        if (layouts_.count(root.value())) {
-          ffi::Array<Expr> args = op->args;
-          PrimType ann_ty = op->args[0].as_or_throw<PrimExpr>().ty();
-          int elem_bits = ElementBits(ann_ty);
-          PrimExpr old_offset =
-              Mutate(op->args[2].as_or_throw<PrimExpr>(), mode)
-                  .ValueOrUnchanged(op->args[2].as_or_throw<PrimExpr>());
-          PrimExpr extent =
-              Mutate(op->args[3].as_or_throw<PrimExpr>(), mode)
-                  .ValueOrUnchanged(op->args[3].as_or_throw<PrimExpr>());
-          PrimExpr new_offset =
-              RewriteCompactOffset(root.value(), old_offset, elem_bits);
-          ValidatePointerSpan(root.value(), old_offset, extent, elem_bits);
-          args.Set(1, Mutate(op->args[1], mode).ValueOrUnchanged(op->args[1]));
-          args.Set(2, std::move(new_offset));
-          args.Set(3, std::move(extent));
-          args.Set(4, Mutate(op->args[4], mode).ValueOrUnchanged(op->args[4]));
-          return Expr(Call(op->ty, op->op, std::move(args), op->attrs,
-                           op->ty_args, op->loc));
-        }
-      }
-    } else if (op->op.same_as(tl::access_ptr()) && op->args.size() == 3U) {
+    if (op->op.same_as(tl::access_ptr()) && op->args.size() == 3U) {
       if (const auto *load = op->args[0].as<TensorLoadObj>()) {
         if (auto tv = load->source.as<TensorVar>()) {
           if (auto root = ResolveLayoutRoot(tv.value())) {
@@ -530,7 +504,8 @@ private:
                     .ValueOrUnchanged(op->args[1].as_or_throw<PrimExpr>());
             PrimExpr new_offset =
                 RewriteCompactOffset(root.value(), old_offset, elem_bits);
-            ValidatePointerSpan(root.value(), old_offset, extent, elem_bits);
+            ValidatePointerSpan(root.value(), old_offset, extent, elem_bits,
+                                elem_bits);
             TensorVar phys = GetPhysicalTensorVar(tv.value());
             return Expr(
                 Call(phys.ty()->DataPtrType(), op->op,
@@ -538,6 +513,54 @@ private:
                       std::move(extent),
                       Mutate(op->args[2], mode).ValueOrUnchanged(op->args[2])},
                      op->attrs, op->ty_args, op->loc));
+          }
+        }
+      } else {
+        // Form 2: tl.access_ptr(ptr_byte_offset / tensor_data_ptr, extent, rw_mask)
+        UnpackedPointerExpr unpacked = UnpackPointerExpr(op->args[0]);
+        if (unpacked.var.has_value()) {
+          if (auto root =
+                  ExtractRootTensorVar(unpacked.var.value(), alias_parent_);
+              root.has_value() && layouts_.count(root.value())) {
+            PrimExpr old_byte_off =
+                unpacked.has_byte_offset
+                    ? Mutate(unpacked.byte_offset, mode)
+                          .ValueOrUnchanged(unpacked.byte_offset)
+                    : MakeConst(PrimType::Int(32), 0);
+            PrimExpr extent =
+                Mutate(op->args[1].as_or_throw<PrimExpr>(), mode)
+                    .ValueOrUnchanged(op->args[1].as_or_throw<PrimExpr>());
+            PrimExpr new_byte_off =
+                RewriteCompactOffset(root.value(), old_byte_off, 8);
+            PrimType elem_ty =
+                GetPtrElementPrimType(op->ty).value_or(
+                    unpacked.var.value().as<TensorVar>().has_value()
+                        ? unpacked.var.value().as_or_throw<TensorVar>().dtype()
+                        : PrimType::Int(8));
+            ValidatePointerSpan(root.value(), old_byte_off, extent, 8,
+                                ElementBits(elem_ty));
+            Expr phys_base = op->args[0];
+            if (auto tv = unpacked.var.value().as<TensorVar>()) {
+              TensorVar phys = GetPhysicalTensorVar(tv.value());
+              phys_base = phys.data();
+            } else {
+              Expr orig_var = unpacked.var.value();
+              Expr mutated_var =
+                  Mutate(orig_var, mode).ValueOrUnchanged(orig_var);
+              if (auto tv = mutated_var.as<TensorVar>()) {
+                phys_base = tv.value().data();
+              } else {
+                phys_base = std::move(mutated_var);
+              }
+            }
+            Expr new_base = MakePtrByteOffset(op->ty, std::move(phys_base),
+                                              std::move(new_byte_off),
+                                              op->args[0]->loc);
+            return Expr(Call(
+                op->ty, op->op,
+                {std::move(new_base), std::move(extent),
+                 Mutate(op->args[2], mode).ValueOrUnchanged(op->args[2])},
+                op->attrs, op->ty_args, op->loc));
           }
         }
       }
@@ -587,21 +610,23 @@ private:
   }
 
   void ValidatePointerSpan(const Var &data, PrimExpr compact_offset,
-                           PrimExpr extent, int elem_bits) {
+                           PrimExpr extent, int offset_elem_bits,
+                           int extent_elem_bits) {
     auto layout = layouts_.find(data);
     ICHECK(layout != layouts_.end());
     PrimType dtype = compact_offset.ty();
-    PrimExpr elem_bits_c = MakeConst(dtype, elem_bits);
+    PrimExpr offset_bits_c = MakeConst(dtype, offset_elem_bits);
+    PrimExpr extent_bits_c = MakeConst(dtype, extent_elem_bits);
     PrimExpr storage_base = CastIndex(layout->second.storage_base_bits, dtype);
     PrimExpr compact_slot = CastIndex(layout->second.compact_slot_bits, dtype);
     if (extent.ty() != dtype) {
       extent = prim::cast(extent, dtype);
     }
     PrimExpr inner = tvm::indexmod(
-        compact_offset * elem_bits_c - storage_base, compact_slot);
-    if (GetSyncedAnalyzer()->CanProve(inner + extent * elem_bits_c >
+        compact_offset * offset_bits_c - storage_base, compact_slot);
+    if (GetSyncedAnalyzer()->CanProve(inner + extent * extent_bits_c >
                                       compact_slot)) {
-      LOG(FATAL) << "tvm_access_ptr for versioned buffer " << data->name
+      LOG(FATAL) << "tl.access_ptr for versioned buffer " << data->name
                  << " crosses a 32-byte-aligned version slot: offset="
                  << compact_offset << ", extent=" << extent
                  << ", compact_slot_bits=" << compact_slot;

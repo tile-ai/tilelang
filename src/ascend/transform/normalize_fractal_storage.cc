@@ -40,6 +40,7 @@
 #include "support/analyzer_context.h"
 #include "op/tl_ops.h"
 #include "support/prim_expr_utils.h"
+#include "transform/common/access_ptr_utils.h"
 #include "transform/common/attr.h"
 #include "transform/common/stmt_attr_utils.h"
 
@@ -981,40 +982,49 @@ private:
       }
       return Expr(call);
     }
-    if (op->op.same_as(tl::tvm_access_ptr()) && op->args.size() >= 5U) {
-      if (auto root = ResolvePointerRootFromExpr(op->args[1], storage_roots_)) {
-        if (auto views_opt = matrix_views_.Get(root.value())) {
-          const auto &views = views_opt.value();
-          TensorVar matrix = views[0];
-          for (const TensorVar &view : views)
-            ICHECK(layouts_[matrix]->IsEqual(layouts_[view].get()))
-                << "Raw Cube pointers cannot select among distinct view layouts; "
-                   "use T.access_ptr(view[...], ...)";
-          PrimType ann_ty = op->args[0].as_or_throw<PrimExpr>().ty();
-          ICHECK(ann_ty == matrix.dtype())
-              << "Cube raw pointer must use the canonical operand dtype "
-              << matrix.dtype() << "; take the pointer through that view";
-          TensorVar target = buffers_.Get(matrix).value_or(matrix);
-          PrimExpr remaining =
-              Mutate(op->args[2].as_or_throw<PrimExpr>(), mode)
-                  .ValueOrUnchanged(op->args[2].as_or_throw<PrimExpr>());
-          Array<PrimExpr> indices(matrix.shape().size(),
-                                  MakeConst(remaining.ty(), 0));
-          for (int i = static_cast<int>(matrix.shape().size()) - 1; i >= 0;
-               --i) {
-            PrimExpr dim = prim::cast(matrix.shape()[i], remaining.ty());
-            indices.Set(i, i == 0 ? remaining : tvm::floormod(remaining, dim));
-            remaining = tvm::floordiv(remaining, dim);
+    if (op->op.same_as(tl::access_ptr()) && op->args.size() == 3U &&
+        op->args[0].as<TensorLoadObj>() == nullptr) {
+      UnpackedPointerExpr unpacked = UnpackPointerExpr(op->args[0]);
+      if (unpacked.var.has_value()) {
+        if (auto root = ResolvePointerRootFromExpr(unpacked.var.value(),
+                                                   storage_roots_)) {
+          if (auto views_opt = matrix_views_.Get(root.value())) {
+            const auto &views = views_opt.value();
+            TensorVar matrix = views[0];
+            for (const TensorVar &view : views)
+              ICHECK(layouts_[matrix]->IsEqual(layouts_[view].get()))
+                  << "Raw Cube pointers cannot select among distinct view "
+                     "layouts; use T.access_ptr(view[...], ...)";
+            PrimType ann_ty =
+                GetPtrElementPrimType(op->ty).value_or(matrix.dtype());
+            ICHECK(ann_ty == matrix.dtype())
+                << "Cube raw pointer must use the canonical operand dtype "
+                << matrix.dtype() << "; take the pointer through that view";
+            TensorVar target = buffers_.Get(matrix).value_or(matrix);
+            PrimExpr byte_off =
+                unpacked.has_byte_offset
+                    ? Mutate(unpacked.byte_offset, mode)
+                          .ValueOrUnchanged(unpacked.byte_offset)
+                    : MakeConst(PrimType::Int(32), 0);
+            PrimExpr remaining = ByteOffsetToElemOffset(byte_off, ann_ty);
+            Array<PrimExpr> indices(matrix.shape().size(),
+                                    MakeConst(remaining.ty(), 0));
+            for (int i = static_cast<int>(matrix.shape().size()) - 1; i >= 0;
+                 --i) {
+              PrimExpr dim = prim::cast(matrix.shape()[i], remaining.ty());
+              indices.Set(i, i == 0 ? remaining : tvm::floormod(remaining, dim));
+              remaining = tvm::floordiv(remaining, dim);
+            }
+            // Preserve the caller's extent; only the logical base address
+            // changes.
+            return Expr(Call(target.ty()->DataPtrType(), tl::access_ptr(),
+                             {TensorLoad(target, indices),
+                              Mutate(op->args[1], mode).ValueOrUnchanged(
+                                  op->args[1]),
+                              Mutate(op->args[2], mode).ValueOrUnchanged(
+                                  op->args[2])},
+                             op->attrs, op->ty_args, op->loc));
           }
-          // Preserve the caller's extent; only the logical base address
-          // changes.
-          return Expr(Call(target.ty()->DataPtrType(), tl::access_ptr(),
-                           {TensorLoad(target, indices),
-                            Mutate(op->args[3], mode).ValueOrUnchanged(
-                                op->args[3]),
-                            Mutate(op->args[4], mode).ValueOrUnchanged(
-                                op->args[4])},
-                           op->attrs, op->ty_args, op->loc));
         }
       }
     }

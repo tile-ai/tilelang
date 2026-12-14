@@ -19,6 +19,7 @@
 #include "op/tl_ops.h"
 #include "support/prim_expr_utils.h"
 #include "support/printer_utils.h"
+#include "transform/common/access_ptr_utils.h"
 #include "transform/common/loop_fusion_utils.h"
 #include "transform/loop_partition.h"
 
@@ -131,11 +132,10 @@ Expr NormalizeFloat4ByteViewPtr(
   int storage_bits = storage_dtype.bits() * storage_dtype.lanes();
   ICHECK_EQ(storage_bits % 8, 0)
       << "FP4 view requires byte-addressable storage, got " << storage_dtype;
-  return Call(PtrType(PrimType::Int(8), buf.scope()), tl::tvm_access_ptr(),
-              {TypeAnnotation(PrimType::Int(8)), buf.data(),
-               Float4StorageBytes(logical_offset, buf.dtype()),
-               Float4StorageBytes(logical_extent, buf.dtype()),
-               IntImm::Int32(1)});
+  return MakeAccessPtrFromByteOffset(
+      buf, Float4StorageBytes(logical_offset, buf.dtype()),
+      Float4StorageBytes(logical_extent, buf.dtype()), 1,
+      PtrType(PrimType::Int(8), buf.scope()));
 }
 
 // Map float32 source (L0C) + destination dtype → quant_pre hardware mode.

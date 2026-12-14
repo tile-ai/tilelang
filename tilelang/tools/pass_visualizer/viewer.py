@@ -88,7 +88,7 @@ _TILE_OPS = (
 #    and pipelining passes (NOT tile ops).
 _SYNC_OPS = ("mbarrier_wait_parity", "ptx_arrive_barrier", "mbarrier_expect_tx", "tl_shuffle_elect", "barrier_wait", "fence_barrier_init")
 # 3) Lowered hardware intrinsics — the PTX/TMA-level result of LowerTileOp.
-_HW_OPS = ("ptx_mma", "ptx_ldmatrix", "tma_load", "create_tma_descriptor", "tvm_access_ptr", "access_ptr")
+_HW_OPS = ("ptx_mma", "ptx_ldmatrix", "tma_load", "create_tma_descriptor", "access_ptr")
 
 _TILEOP_RE = re.compile(r"\bT\.(" + "|".join(_TILE_OPS) + r")(?=\(|\s|$)")
 _SYNC_RE = re.compile(r"\bT\.(" + "|".join(_SYNC_OPS) + r")(?=\(|\s|$)")

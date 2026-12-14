@@ -37,7 +37,6 @@ _DECL_TENSOR_UNWRAP_OPS = frozenset(
         "tirx.reinterpret",
         "tirx.ptr_byte_offset",
         "tirx.handle_add_byte_offset",
-        "tl.tvm_access_ptr",
         "tl.access_ptr",
     }
 )

@@ -1097,13 +1097,16 @@ std::string CodeGenTileLangMetal::GetStorageScopeOf(const Expr &ptr_expr) const 
         return GetStorageScopeOf(load->source);
       }
       return GetStorageScopeOf(call->args[0]);
-    } else if (call->op.same_as(tirx::handle_add_byte_offset_op()) ||
-               call->op.same_as(tirx::ptr_byte_offset_op())) {
+    } else if (call->op.same_as(tirx::ptr_byte_offset_op())) {
+      TVM_FFI_ICHECK_EQ(call->args.size(), 2U);
+      if (const auto *ptr_ty = call->ty.as<PtrTypeObj>();
+          ptr_ty != nullptr && !ptr_ty->scope.name().empty()) {
+        return std::string(ptr_ty->scope.name());
+      }
+      return GetStorageScopeOf(call->args[0]);
+    } else if (call->op.same_as(tirx::handle_add_byte_offset_op())) {
       TVM_FFI_ICHECK_EQ(call->args.size(), 2U);
       return GetStorageScopeOf(call->args[0]);
-    } else if (call->op.same_as(tl::tvm_access_ptr())) {
-      TVM_FFI_ICHECK_GE(call->args.size(), 2U);
-      return GetStorageScopeOf(call->args[1]);
     } else if (call->op.same_as(tirx::reinterpret_op())) {
       TVM_FFI_ICHECK_EQ(call->args.size(), 1U);
       if (const auto *ptr_ty = call->ty.as<PtrTypeObj>();
@@ -1163,13 +1166,19 @@ std::string CodeGenTileLangMetal::GetPointeeTypeOf(
         return os.str();
       }
       return GetPointeeTypeOf(call->args[0], fallback);
-    } else if (call->op.same_as(tirx::handle_add_byte_offset_op()) ||
-               call->op.same_as(tirx::ptr_byte_offset_op())) {
+    } else if (call->op.same_as(tirx::ptr_byte_offset_op())) {
+      TVM_FFI_ICHECK_EQ(call->args.size(), 2U);
+      if (const auto *ptr_ty = call->ty.as<PtrTypeObj>()) {
+        if (const auto *elem = ptr_ty->element_type.as<PrimTypeObj>()) {
+          std::ostringstream os;
+          PrintType(ffi::GetRef<PrimType>(elem), os);
+          return os.str();
+        }
+      }
+      return GetPointeeTypeOf(call->args[0], fallback);
+    } else if (call->op.same_as(tirx::handle_add_byte_offset_op())) {
       TVM_FFI_ICHECK_EQ(call->args.size(), 2U);
       return GetPointeeTypeOf(call->args[0], fallback);
-    } else if (call->op.same_as(tl::tvm_access_ptr())) {
-      TVM_FFI_ICHECK_GE(call->args.size(), 2U);
-      return GetPointeeTypeOf(call->args[1], fallback);
     } else if (call->op.same_as(tirx::reinterpret_op())) {
       TVM_FFI_ICHECK_EQ(call->args.size(), 1U);
       if (const auto *ptr_ty = call->ty.as<PtrTypeObj>()) {

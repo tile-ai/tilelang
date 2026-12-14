@@ -10,6 +10,7 @@
  */
 
 #include "cpu/op/builtin.h"
+#include "op/builtin.h"
 #include "op/utils.h"
 #include "support/analyzer_context.h"
 #include "support/check.h"
@@ -263,9 +264,11 @@ class GridAccessAnalysis : public StmtExprVisitor {
   }
 
   Optional<VisitInterrupt> Visit_(const CallObj *op) override {
-    // address_of wraps its TensorLoad argument, hiding the tensor from the
-    // bare-Var check above.
-    if (op->op.same_as(tirx::address_of_op()) && !op->args.empty()) {
+    // address_of / tl.access_ptr wrap their TensorLoad argument, hiding the
+    // tensor from the bare-Var check above.
+    if ((op->op.same_as(tirx::address_of_op()) ||
+         op->op.same_as(tl::access_ptr())) &&
+        !op->args.empty()) {
       if (const auto *load = op->args[0].as<TensorLoadObj>()) {
         if (const auto *src_var = load->source.as<VarObj>()) {
           Var root = ResolveAlias(GetRef<Var>(src_var));
@@ -275,6 +278,9 @@ class GridAccessAnalysis : public StmtExprVisitor {
         }
         for (const PrimExpr &idx : load->indices) {
           if (auto r = Visit(idx)) return r;
+        }
+        for (size_t i = 1; i < op->args.size(); ++i) {
+          if (auto r = Visit(op->args[i])) return r;
         }
         return std::nullopt;
       }
@@ -953,7 +959,9 @@ class OverlapStoreChecker : public StmtExprVisitor {
     // range through that pointer is unanalyzable (the callee may store past
     // the addressed element), so it takes the same conservative path as
     // access_ptr: refuse.
-    if (op->op.same_as(tirx::address_of_op()) && !op->args.empty()) {
+    if ((op->op.same_as(tirx::address_of_op()) ||
+         op->op.same_as(tl::access_ptr())) &&
+        !op->args.empty()) {
       if (const auto *load = op->args[0].as<TensorLoadObj>()) {
         if (auto tv = load->source.as<tirx::TensorVar>()) {
           Var root = analysis_.ResolveAlias(tv.value());
@@ -965,6 +973,9 @@ class OverlapStoreChecker : public StmtExprVisitor {
         }
         for (const PrimExpr &idx : load->indices) {
           if (auto r = Visit(idx)) return r;
+        }
+        for (size_t i = 1; i < op->args.size(); ++i) {
+          if (auto r = Visit(op->args[i])) return r;
         }
         return std::nullopt;
       }

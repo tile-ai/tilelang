@@ -17,6 +17,7 @@
 #include "op/utils.h"
 #include "support/check.h"
 #include "support/prim_expr_utils.h"
+#include "transform/common/access_ptr_utils.h"
 
 namespace tvm {
 namespace tl {
@@ -309,10 +310,6 @@ private:
         return std::nullopt;
       }
 
-      if (op->op.same_as(tl::tvm_access_ptr())) {
-        return StmtExprVisitor::Visit_(op);
-      }
-
       if (op->op.same_as(tl::access_ptr())) {
         if (op->args.size() >= 3U) {
           const auto *buffer_load = op->args[0].as<TensorLoadObj>();
@@ -368,6 +365,29 @@ private:
                 }
               }
               return this->Visit(op->args[1]);
+            }
+          } else if (mask_opt.has_value()) {
+            if (auto root_var = ExtractPointerRootVar(op->args[0])) {
+              if (auto tv_opt = root_var.value().as<TensorVar>()) {
+                const TensorVar &buffer = tv_opt.value();
+                int rw_mask = static_cast<int>(*mask_opt);
+                size_t ndim = buffer.shape().size();
+                std::vector<sym::IntSet> region(ndim, sym::IntSet::Nothing());
+                for (size_t k = 0; k < ndim; ++k) {
+                  region[k] = sym::IntSet::FromRange(Range::FromMinExtent(
+                      MakeZero(buffer.shape()[k].ty()), buffer.shape()[k]));
+                }
+                if (rw_mask & 1) {
+                  Update(&read_buffers_, &read_regions_, buffer, region);
+                }
+                if (rw_mask & 2) {
+                  Update(&write_buffers_, &write_regions_, buffer, region);
+                }
+                if (auto intr = this->Visit(op->args[0])) {
+                  return intr;
+                }
+                return this->Visit(op->args[1]);
+              }
             }
           }
         }

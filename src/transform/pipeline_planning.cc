@@ -37,6 +37,7 @@
 #include "../op/parallel.h"
 #include "../op/utils.h"
 #include "backend/common/target_utils.h"
+#include "common/access_ptr_utils.h"
 #include "common/bind_utils.h"
 #include "common/pipeline_utils.h"
 #include "support/check.h"
@@ -87,17 +88,12 @@ TensorRegion PointTensorRegion(const TensorVar &tv,
 
 Optional<TensorVar> ResolveTensorFromExpr(
     const Expr &expr, const Map<Var, TensorVar> &buffer_data_to_buffer) {
-  if (auto tv = expr.as<TensorVar>()) {
-    return tv.value();
-  }
-  if (const auto *var = expr.as<VarObj>()) {
-    if (auto it = buffer_data_to_buffer.Get(GetRef<Var>(var))) {
-      return it.value();
+  if (auto root = ExtractPointerRootVar(expr)) {
+    if (auto tv = root.value().as<TensorVar>()) {
+      return tv.value();
     }
-  }
-  if (const auto *call = expr.as<CallObj>()) {
-    if (call->op.same_as(tirx::tensor_data_ptr_op()) && !call->args.empty()) {
-      return ResolveTensorFromExpr(call->args[0], buffer_data_to_buffer);
+    if (auto it = buffer_data_to_buffer.Get(root.value())) {
+      return it.value();
     }
   }
   return std::nullopt;
@@ -251,42 +247,41 @@ class BufferRegionCollector : public StmtExprVisitor {
     }
     if (op->op.same_as(tl::access_ptr())) {
       ICHECK_EQ(op->args.size(), 3U);
-      const auto *load = op->args[0].as<TensorLoadObj>();
-      ICHECK(load) << "tl.access_ptr base must be a TensorLoad";
-      TensorVar tv = load->source.as_or_throw<TensorVar>();
-      const TensorRegion full_region = FullTensorRegion(tv, op->loc);
       const int access_mask =
           GetConservativeAccessMask(op->args[2].as_or_throw<PrimExpr>());
-      if (access_mask & kAccessRead) {
-        reads_.push_back(full_region);
-      }
-      if (access_mask & kAccessWrite) {
-        writes_.push_back(full_region);
-      }
-      for (const PrimExpr &index : load->indices) {
-        Visit(index);
-      }
-      Visit(op->args[1]);
-      Visit(op->args[2]);
-      return std::nullopt;
-    }
-    if (op->op.same_as(tl::tvm_access_ptr()) && op->args.size() >= 2) {
-      if (auto tv = ResolveTensorFromExpr(op->args[1], buffer_data_to_buffer_)) {
-        const TensorRegion full_region = FullTensorRegion(tv.value(), op->loc);
-        const int access_mask =
-            op->args.size() == 5U
-                ? GetConservativeAccessMask(op->args[4].as_or_throw<PrimExpr>())
-                : kAccessReadWrite;
+      if (const auto *load = op->args[0].as<TensorLoadObj>()) {
+        TensorVar tv = load->source.as_or_throw<TensorVar>();
+        const TensorRegion full_region = FullTensorRegion(tv, op->loc);
         if (access_mask & kAccessRead) {
           reads_.push_back(full_region);
         }
         if (access_mask & kAccessWrite) {
           writes_.push_back(full_region);
         }
+        for (const PrimExpr &index : load->indices) {
+          Visit(index);
+        }
+      } else {
+        UnpackedPointerExpr unpacked = UnpackPointerExpr(op->args[0]);
+        if (auto tv =
+                ResolveTensorFromExpr(op->args[0], buffer_data_to_buffer_)) {
+          const TensorRegion full_region =
+              FullTensorRegion(tv.value(), op->loc);
+          if (access_mask & kAccessRead) {
+            reads_.push_back(full_region);
+          }
+          if (access_mask & kAccessWrite) {
+            writes_.push_back(full_region);
+          }
+        }
+        if (unpacked.has_byte_offset) {
+          Visit(unpacked.byte_offset);
+        } else if (!unpacked.var.has_value()) {
+          Visit(op->args[0]);
+        }
       }
-      for (size_t i = 2; i < op->args.size(); ++i) {
-        Visit(op->args[i]);
-      }
+      Visit(op->args[1]);
+      Visit(op->args[2]);
       return std::nullopt;
     }
     if (op->op.same_as(prim::if_then_else_op()) && !op->args.empty()) {

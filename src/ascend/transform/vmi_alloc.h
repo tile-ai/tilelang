@@ -422,7 +422,6 @@ inline ffi::Optional<Var> ResolveVmiAllocRoot(
            call->op.same_as(tirx::reinterpret_op()) ||
            call->op.same_as(tirx::ptr_byte_offset_op()) ||
            call->op.same_as(tirx::handle_add_byte_offset_op()) ||
-           call->op.same_as(tl::tvm_access_ptr()) ||
            call->op.same_as(tl::access_ptr()))) {
         cur = call->args[0];
         continue;

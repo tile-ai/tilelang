@@ -106,25 +106,83 @@ def retrieve_func_from_module(ir_module: IRModule) -> Function:
     return func
 
 
+def _normalize_rw_mask(access_type: str | int) -> int:
+    if isinstance(access_type, str):
+        return {"r": 1, "w": 2, "rw": 3}[access_type]
+    return int(access_type)
+
+
+def _is_const_zero(value: PrimExpr | int) -> bool:
+    return (isinstance(value, int) and value == 0) or (isinstance(value, ir.IntImm) and int(value.value) == 0)
+
+
+def _buffer_total_elems(buffer: Var) -> PrimExpr:
+    return reduce(lambda x, y: x * y, buffer.shape, ir.IntImm("int32", 1)) if len(buffer.shape) > 0 else ir.IntImm("int32", 1)
+
+
+def _elem_offset_to_byte_offset(offset: PrimExpr | int, dtype) -> PrimExpr:
+    offset_expr = prim.convert(offset) if isinstance(offset, int) else offset
+    dt = get_tvm_dtype(dtype)
+    bits = dt.bits * dt.lanes
+    if bits % 8 == 0:
+        elem_bytes = bits // 8
+        if elem_bytes == 1:
+            return offset_expr
+        return offset_expr * ir.IntImm(expr_dtype(offset_expr), elem_bytes)
+    assert 8 % bits == 0, f"Sub-byte element width must divide 8, got {dtype}"
+    return prim.floordiv(offset_expr, ir.IntImm(expr_dtype(offset_expr), 8 // bits))
+
+
+def _tensor_access_ptr_from_indices(
+    buffer: Var,
+    indices: list[PrimExpr],
+    access_type: str | int,
+    offset: PrimExpr | int,
+) -> PrimExpr:
+    rw_mask = _normalize_rw_mask(access_type)
+    extent = _buffer_total_elems(buffer)
+    if not _is_const_zero(offset):
+        extent = extent - offset
+    return ir.Call(
+        ir.Op.get("tl.access_ptr"),
+        [TensorLoad(buffer, indices), extent, ir.IntImm("int32", rw_mask)],
+        ty=buffer.data.ty,
+    )
+
+
 def tensor_access_ptr(
     buffer: Var,
     access_type: str | int = "r",
     offset: PrimExpr | int = 0,
     extent: PrimExpr | int | None = None,
 ) -> PrimExpr:
-    """Build a ``tl.tvm_access_ptr`` call for a TIRx ``TensorVar``."""
-    from tilelang.language.tir.op import tvm_access_ptr
-
-    if isinstance(access_type, str):
-        rw_mask = {"r": 1, "w": 2, "rw": 3}[access_type]
-    else:
-        rw_mask = int(access_type)
+    """Build a ``tl.access_ptr`` call for a TIRx ``TensorVar``."""
+    rw_mask = _normalize_rw_mask(access_type)
+    is_zero = _is_const_zero(offset)
     if extent is None:
-        extent = reduce(lambda x, y: x * y, buffer.shape, ir.IntImm("int32", 1)) if len(buffer.shape) > 0 else ir.IntImm("int32", 1)
-        if not (isinstance(offset, int) and offset == 0) and not (isinstance(offset, ir.IntImm) and int(offset.value) == 0):
+        extent = _buffer_total_elems(buffer)
+        if not is_zero:
             extent = extent - offset
-    ptype = ir.const(0, buffer.dtype)
-    return tvm_access_ptr(ptype, buffer.data, offset, extent, rw_mask)
+    elif isinstance(extent, int):
+        extent = prim.convert(extent)
+
+    ptr_ty = buffer.data.ty
+    if len(buffer.shape) == 1:
+        idx_dtype = expr_dtype(buffer.shape[0])
+        if is_zero:
+            idx = ir.IntImm(idx_dtype, 0)
+        elif isinstance(offset, int):
+            idx = ir.IntImm(idx_dtype, offset)
+        else:
+            idx = offset
+        base = TensorLoad(buffer, [idx])
+    elif is_zero and len(buffer.shape) > 1:
+        base = TensorLoad(buffer, [ir.IntImm(expr_dtype(dim), 0) for dim in buffer.shape])
+    else:
+        byte_offset = _elem_offset_to_byte_offset(offset, buffer.dtype)
+        base = ir.Call(ir.Op.get("tirx.ptr_byte_offset"), [buffer.data, byte_offset], ty=ptr_ty)
+
+    return ir.Call(ir.Op.get("tl.access_ptr"), [base, extent, ir.IntImm("int32", rw_mask)], ty=ptr_ty)
 
 
 def to_buffer_region(obj: BufferLikeType, access_type: str = "rw", extents: list[PrimExpr] | None = None) -> PrimExpr | TensorRegion:
@@ -235,8 +293,8 @@ def retrieve_ptr(
     Retrieve a pointer to the start of a (possibly sliced) buffer region.
 
     - TensorVar -> base pointer
-    - TensorRegion -> pointer with offset computed from region begins
-    - TensorLoad -> pointer offset computed from indices or derived region
+    - TensorRegion -> Form 1 ``tl.access_ptr`` from region begins
+    - TensorLoad -> Form 1 ``tl.access_ptr`` from indices or derived region
     """
     if tirx.is_tensor_var(obj):
         return tensor_access_ptr(obj, access_type)
@@ -249,7 +307,8 @@ def retrieve_ptr(
         offset = 0
         for i in range(upto):
             offset += region[i].begin * strides[i]
-        return tensor_access_ptr(buffer, access_type, offset=offset)
+        indices = [region[i].begin if i < upto else ir.IntImm(expr_dtype(buffer.shape[i]), 0) for i in range(len(region))]
+        return _tensor_access_ptr_from_indices(buffer, indices, access_type, offset)
 
     if isinstance(obj, TensorLoad):
         buffer = obj.source
@@ -257,13 +316,16 @@ def retrieve_ptr(
         if region is not None:
             mins = [r.begin for r in region.region]
         else:
-            mins = list(obj.indices)
+            mins = [
+                idx.base if isinstance(idx, prim.Ramp) else (idx.value if isinstance(idx, prim.Broadcast) else idx) for idx in obj.indices
+            ]
         strides = retrieve_stride(obj)
         upto = max(0, len(mins) - int(ignore_last_ndim))
         offset = 0
         for i in range(upto):
             offset += mins[i] * strides[i]
-        return tensor_access_ptr(buffer, access_type, offset=offset)
+        indices = [mins[i] if i < upto else ir.IntImm(expr_dtype(buffer.shape[i]), 0) for i in range(len(mins))]
+        return _tensor_access_ptr_from_indices(buffer, indices, access_type, offset)
 
     raise ValueError(f"Unsupported retrieve_ptr argument type: {type(obj)} for object {obj}")
 

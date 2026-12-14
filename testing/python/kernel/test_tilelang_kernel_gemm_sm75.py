@@ -226,9 +226,22 @@ def test_sm75_ldmatrix_shared_reads_stay_in_bounds(in_dtype, accum_dtype, block_
         elif isinstance(node, tvm.ir.Call) and str(getattr(node.op, "name", "")) == "tl.ptx_ldmatrix":
             ldmatrix_calls += 1
             src = node.args[2]
-            assert str(src.op.name) == "tl.tvm_access_ptr"
-            data, offset, extent = src.args[1], src.args[2], int(src.args[3])
-            tensor_var = data.args[0] if isinstance(data, tvm.ir.Call) and str(getattr(data.op, "name", "")) == "tirx.tensor_data_ptr" else data
+            op_name = str(src.op.name)
+            assert op_name in ("tirx.address_of", "tirx.ptr_byte_offset", "tirx.tensor_data_ptr"), f"unexpected ldmatrix src: {src}"
+            if op_name == "tirx.address_of":
+                base_load = src.args[0]
+                assert isinstance(base_load, tvm.ir.TensorLoad) and len(base_load.indices) == 1
+                tensor_var, offset = base_load.source, base_load.indices[0]
+            elif op_name == "tirx.tensor_data_ptr":
+                tensor_var, offset = src.args[0], tvm.ir.IntImm("int32", 0)
+            else:
+                data, byte_off = src.args[0], src.args[1]
+                tensor_var = (
+                    data.args[0] if isinstance(data, tvm.ir.Call) and str(getattr(data.op, "name", "")) == "tirx.tensor_data_ptr" else data
+                )
+                bits = tensor_var.dtype.bits * tensor_var.dtype.lanes
+                offset = tvm.prim.floordiv(byte_off, bits // 8) if bits % 8 == 0 else byte_off * (8 // bits)
+            extent = 2 * int(node.args[1])
             assert tensor_var in buffer_sizes, f"ldmatrix source {tensor_var.name} has no visible allocation"
             analyzer.sync_constraint_context(constraints)
             bound = analyzer.const_int_bound(offset)

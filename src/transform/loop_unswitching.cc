@@ -40,6 +40,7 @@
 
 #include "../op/builtin.h"
 #include "../op/utils.h"
+#include "common/access_ptr_utils.h"
 #include "support/check.h"
 #include "op/tl_ops.h"
 #include "support/prim_expr_utils.h"
@@ -53,13 +54,8 @@ using namespace ffi;
 namespace {
 
 const VarObj* ExtractBufferVarFromPtr(const Expr& expr) {
-  if (const auto* v = expr.as<VarObj>()) {
-    return v;
-  }
-  if (const auto* call = expr.as<CallObj>()) {
-    if (call->op.same_as(tirx::tensor_data_ptr_op()) && !call->args.empty()) {
-      return call->args[0].as<VarObj>();
-    }
+  if (auto root = ExtractPointerRootVar(expr)) {
+    return root.value().get();
   }
   return nullptr;
 }
@@ -69,7 +65,7 @@ const VarObj* ExtractBufferVarFromPtr(const Expr& expr) {
  *
  * Handles:
  *   - TensorStore / tirx.masked_store
- *   - tl.tvm_access_ptr / tl.access_ptr with write flag (rw_mask & 2)
+ *   - tl.access_ptr with write flag (rw_mask & 2)
  *   - tirx.address_of(TensorLoad) as call argument (conservative)
  */
 class WrittenVarCollector : public StmtExprVisitor {
@@ -88,28 +84,15 @@ class WrittenVarCollector : public StmtExprVisitor {
   }
 
   Optional<VisitInterrupt> Visit_(const CallObj* op) final {
-    if (op->op.same_as(tl::tvm_access_ptr())) {
-      // tl.tvm_access_ptr(dtype, data, offset, extent, rw_mask)
-      ICHECK_EQ(op->args.size(), 5U);
-      const VarObj* buf = ExtractBufferVarFromPtr(op->args[1]);
-      ICHECK(buf != nullptr) << "tvm_access_ptr data argument must resolve to a Var, got "
-                             << op->args[1];
-      auto flag = AsConstInt(op->args[4].as_or_throw<PrimExpr>());
+    if (op->op.same_as(tl::access_ptr())) {
+      // tl.access_ptr(base, extent, rw_mask) - Form 1 or Form 2
+      ICHECK_EQ(op->args.size(), 3U);
+      auto flag = AsConstInt(op->args[2].as_or_throw<PrimExpr>());
       // Conservative: assume write if flag is non-constant
       bool maybe_write = !flag.has_value() || (*flag & 2);
       if (maybe_write) {
-        written.insert(buf);
-      }
-    } else if (op->op.same_as(tl::access_ptr())) {
-      // tl.access_ptr(base_load, extent, rw_mask)
-      ICHECK_EQ(op->args.size(), 3U);
-      const auto* load = op->args[0].as<TensorLoadObj>();
-      ICHECK(load != nullptr) << "tl.access_ptr base argument must be a TensorLoad";
-      auto flag = AsConstInt(op->args[2].as_or_throw<PrimExpr>());
-      bool maybe_write = !flag.has_value() || (*flag & 2);
-      if (maybe_write) {
-        if (const auto* v = load->source.as<VarObj>()) {
-          written.insert(v);
+        if (const VarObj* buf = ExtractBufferVarFromPtr(op->args[0])) {
+          written.insert(buf);
         }
       }
     } else if (op->op.same_as(tirx::address_of_op())) {
@@ -173,25 +156,13 @@ class WrittenBufferReadChecker : public ExprVisitor {
   }
 
   Optional<VisitInterrupt> Visit_(const CallObj* op) final {
-    if (op->op.same_as(tl::tvm_access_ptr())) {
-      ICHECK_EQ(op->args.size(), 5U);
-      const VarObj* buf = ExtractBufferVarFromPtr(op->args[1]);
-      ICHECK(buf != nullptr) << "tvm_access_ptr data argument must resolve to a Var, got "
-                             << op->args[1];
-      auto flag = AsConstInt(op->args[4].as_or_throw<PrimExpr>());
-      bool maybe_read = !flag.has_value() || (*flag & 1);
-      if (maybe_read && written_vars.count(buf)) {
-        reads_written = true;
-        return VisitInterrupt{};
-      }
-    } else if (op->op.same_as(tl::access_ptr())) {
+    if (op->op.same_as(tl::access_ptr())) {
       ICHECK_EQ(op->args.size(), 3U);
-      const auto* load = op->args[0].as<TensorLoadObj>();
-      ICHECK(load != nullptr) << "tl.access_ptr base argument must be a TensorLoad";
       auto flag = AsConstInt(op->args[2].as_or_throw<PrimExpr>());
       bool maybe_read = !flag.has_value() || (*flag & 1);
       if (maybe_read) {
-        if (const auto* v = load->source.as<VarObj>(); v != nullptr && written_vars.count(v)) {
+        if (const VarObj* buf = ExtractBufferVarFromPtr(op->args[0]);
+            buf != nullptr && written_vars.count(buf)) {
           reads_written = true;
           return VisitInterrupt{};
         }

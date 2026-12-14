@@ -102,27 +102,15 @@ inline bool IsSharedExpr(const Expr &expr) {
     return IsSharedExpr(load->source);
   }
   if (const auto *call = expr.as<CallObj>()) {
-    if (call->op.same_as(tirx::tensor_data_ptr_op()) && !call->args.empty()) {
+    if ((call->op.same_as(tirx::tensor_data_ptr_op()) ||
+         call->op.same_as(tirx::ptr_byte_offset_op()) ||
+         call->op.same_as(tirx::handle_add_byte_offset_op()) ||
+         call->op.same_as(tirx::reinterpret_op())) &&
+        !call->args.empty()) {
       return IsSharedExpr(call->args[0]);
     }
   }
   return false;
-}
-
-inline bool ExprContainsSharedPointerVar(const Expr &expr) {
-  bool has_shared = false;
-  ffi::StructuralWalk<ffi::WalkOrder::kPreOrder>(
-      expr, [&](const VarObj *var) -> ffi::Expected<ffi::WalkResult> {
-        if (has_shared) {
-          return ffi::WalkResult::Interrupt();
-        }
-        if (IsSharedVar(var)) {
-          has_shared = true;
-          return ffi::WalkResult::Interrupt();
-        }
-        return ffi::WalkResult::Advance();
-      });
-  return has_shared;
 }
 
 inline bool IsFenceProxyAsyncCall(const CallObj *call) {
@@ -166,27 +154,6 @@ bool CallMayWriteSharedMemory(const CallObj *call) {
         if (writes_shared) {
           return ffi::WalkResult::Interrupt();
         }
-        if (c->op.same_as(tl::tvm_access_ptr())) {
-          // tvm_access_ptr(dtype, base_ptr, offset, extent, rw_mask)
-          if (c->args.size() != 5U) {
-            if (c->args.size() >= 2U &&
-                ExprContainsSharedPointerVar(c->args[1])) {
-              writes_shared = true;
-              return ffi::WalkResult::Interrupt();
-            }
-            return ffi::WalkResult::Advance();
-          }
-          if (!ExprContainsSharedPointerVar(c->args[1])) {
-            return ffi::WalkResult::Advance();
-          }
-          auto mask_opt = AsConstInt(c->args[4].as_or_throw<PrimExpr>());
-          if (!mask_opt.has_value() || (*mask_opt & 2)) {
-            writes_shared = true;
-            return ffi::WalkResult::Interrupt();
-          }
-          return ffi::WalkResult::Advance();
-        }
-
         if (c->op.same_as(tl::access_ptr()) && c->args.size() >= 3U) {
           if (IsSharedExpr(c->args[0])) {
             auto mask_opt = AsConstInt(c->args[2].as_or_throw<PrimExpr>());

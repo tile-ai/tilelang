@@ -66,6 +66,7 @@
 #include <utility>
 #include <vector>
 
+#include "transform/common/access_ptr_utils.h"
 #include "transform/common/attr.h"
 #include "transform/common/constr_visitor.h"
 #include "cuda/op/builtin.h"
@@ -477,8 +478,7 @@ class ConditionThreadPropertyChecker : public StmtExprVisitor {
   }
 
   ffi::Optional<VisitInterrupt> Visit_(const CallObj *op) final {
-    if (op->op.same_as(tl::tvm_access_ptr()) ||
-        op->op.same_as(tl::access_ptr()) ||
+    if (op->op.same_as(tl::access_ptr()) ||
         op->op.same_as(tirx::address_of_op()) ||
         op->op.same_as(tirx::masked_load_op())) {
       current_.depends_on_runtime = true;
@@ -1094,89 +1094,6 @@ struct TileLangThreadSyncPlanner : public ConstrVisitor {
       return ConstrVisitor::Visit_(op);
     }
 
-    if (op->op.same_as(tl::tvm_access_ptr())) {
-      ICHECK_EQ(op->args.size(), 5U);
-      PrimType dtype = op->args[0].as_or_throw<PrimExpr>().ty();
-      auto data_var_opt = GetBufferDataVar(op->args[1]);
-      if (data_var_opt.has_value()) {
-        Var buffer_var = data_var_opt.value();
-        PrimExpr offset = AddAliasElemOffset(
-            buffer_var.get(), dtype, op->args[2].as_or_throw<PrimExpr>());
-        PrimExpr extent = op->args[3].as_or_throw<PrimExpr>();
-        const auto *flag = op->args[4].as<IntImmObj>();
-        auto scope_opt = GetVarMemoryScope(buffer_var.get());
-        if (flag && scope_opt.has_value() &&
-            Enabled(buffer_var.get(), scope_opt.value())) {
-          ICHECK(allow_append_);
-          MemoryScope scope = scope_opt.value();
-          ffi::Array<Range> buffer_ranges;
-          auto tv_it = tensor_vars_.find(buffer_var.get());
-          if (tv_it == tensor_vars_.end()) {
-            buffer_ranges = {Range::FromMinExtent(offset, extent)};
-          } else {
-            const ffi::Array<PrimExpr> &buffer_shape = tv_it->second.shape();
-            auto linear_to_indices = [](PrimExpr off,
-                                        const ffi::Array<PrimExpr> &shape) {
-              ffi::Array<PrimExpr> indices;
-              PrimType index_dtype = off.ty();
-              ICHECK(IsIntType(index_dtype) || IsUIntType(index_dtype))
-                  << "Expected integer offset dtype in tvm_access_ptr, got "
-                  << index_dtype;
-              PrimExpr remaining = std::move(off);
-              for (size_t i = 0; i < shape.size(); ++i) {
-                PrimExpr stride = MakeConst(index_dtype, 1);
-                for (size_t j = i + 1; j < shape.size(); ++j) {
-                  PrimExpr dim = shape[j];
-                  if (dim.ty() != index_dtype) {
-                    dim = prim::cast(dim, index_dtype);
-                  }
-                  stride = stride * dim;
-                }
-                PrimExpr idx = tvm::floordiv(remaining, stride);
-                remaining = tvm::floormod(remaining, stride);
-                indices.push_back(idx);
-              }
-              return indices;
-            };
-            ffi::Array<PrimExpr> start_indices =
-                linear_to_indices(offset, buffer_shape);
-            ffi::Array<PrimExpr> end_indices =
-                linear_to_indices(offset + extent, buffer_shape);
-            for (size_t i = 0; i < buffer_shape.size(); ++i) {
-              buffer_ranges.push_back(Range::FromMinExtent(
-                  start_indices[i], end_indices[i] - start_indices[i]));
-            }
-          }
-          AccessEntry e;
-          e.cset = GetConstrSet();
-          e.threads = env_threads_;
-          e.dtype = dtype;
-          e.buffer = buffer_var;
-          if (tv_it != tensor_vars_.end()) {
-            e.tensor_var = tv_it->second;
-          }
-          e.buffer_ranges = std::move(buffer_ranges);
-          e.is_pointer_access = true;
-          e.is_atomic = (atomic_dst_ptr_depth_ > 0);
-          e.touched = {
-              sym::IntSet::FromRange(Range::FromMinExtent(offset, extent))};
-          e.scope = scope;
-          int64_t flag_val = IntImmVal(flag);
-          if (flag_val & 1) {
-            e.type = kRead;
-            e.is_async_copy = (tma_depth_ > 0 || cp_async_depth_ > 0);
-            curr_stmt_.access.emplace_back(e);
-          }
-          if (flag_val & 2) {
-            e.type = kWrite;
-            e.is_async_copy = (tma_depth_ > 0 || cp_async_depth_ > 0);
-            curr_stmt_.access.emplace_back(e);
-          }
-        }
-      }
-      return ConstrVisitor::Visit_(op);
-    }
-
     if (op->op.same_as(tl::access_ptr()) && op->args.size() == 3U) {
       if (const auto *load = op->args[0].as<TensorLoadObj>()) {
         TensorVar tensor = load->source.as_or_throw<TensorVar>();
@@ -1221,7 +1138,110 @@ struct TileLangThreadSyncPlanner : public ConstrVisitor {
         TVM_FFI_S_VISIT_MAYBE_EARLY_RETURN(this->Visit(op->args[1]));
         return std::nullopt;
       }
-      return ConstrVisitor::Visit_(op);
+
+      // Form 2: tl.access_ptr(ptr_byte_offset / tensor_data_ptr, extent, rw_mask)
+      UnpackedPointerExpr unpacked = UnpackPointerExpr(op->args[0]);
+      if (unpacked.var.has_value()) {
+        Var buffer_var = unpacked.var.value();
+        auto tv_it = tensor_vars_.find(buffer_var.get());
+        PrimType dtype = PrimType::UInt(8);
+        if (auto elem_ty = GetPtrElementPrimType(op->ty)) {
+          dtype = elem_ty.value();
+        } else if (tv_it != tensor_vars_.end()) {
+          dtype = tv_it->second.dtype();
+        } else if (auto tv = buffer_var.as<TensorVar>()) {
+          dtype = tv.value().dtype();
+        }
+        PrimExpr elem_off =
+            unpacked.has_byte_offset
+                ? ByteOffsetToElemOffset(unpacked.byte_offset, dtype)
+                : MakeConst(PrimType::Int(32), 0);
+        PrimExpr offset = AddAliasElemOffset(buffer_var.get(), dtype, elem_off);
+        PrimExpr extent = op->args[1].as_or_throw<PrimExpr>();
+        const auto *flag = op->args[2].as<IntImmObj>();
+        auto scope_opt = GetVarMemoryScope(buffer_var.get());
+        if (!scope_opt.has_value()) {
+          if (const auto *pt = op->ty.as<PtrTypeObj>()) {
+            scope_opt = pt->scope;
+          }
+        }
+        if (flag && scope_opt.has_value() &&
+            Enabled(buffer_var.get(), scope_opt.value())) {
+          ICHECK(allow_append_);
+          MemoryScope scope = scope_opt.value();
+          PrimExpr extent_cast = extent.ty() == offset.ty()
+                                     ? extent
+                                     : prim::cast(extent, offset.ty());
+          ffi::Array<Range> buffer_ranges;
+          if (tv_it == tensor_vars_.end()) {
+            buffer_ranges = {Range::FromMinExtent(offset, extent_cast)};
+          } else {
+            const ffi::Array<PrimExpr> &buffer_shape = tv_it->second.shape();
+            auto linear_to_indices = [](PrimExpr off,
+                                        const ffi::Array<PrimExpr> &shape) {
+              ffi::Array<PrimExpr> indices;
+              PrimType index_dtype = off.ty();
+              ICHECK(IsIntType(index_dtype) || IsUIntType(index_dtype))
+                  << "Expected integer offset dtype in tl.access_ptr, got "
+                  << index_dtype;
+              PrimExpr remaining = std::move(off);
+              for (size_t i = 0; i < shape.size(); ++i) {
+                PrimExpr stride = MakeConst(index_dtype, 1);
+                for (size_t j = i + 1; j < shape.size(); ++j) {
+                  PrimExpr dim = shape[j];
+                  if (dim.ty() != index_dtype) {
+                    dim = prim::cast(dim, index_dtype);
+                  }
+                  stride = stride * dim;
+                }
+                PrimExpr idx = tvm::floordiv(remaining, stride);
+                remaining = tvm::floormod(remaining, stride);
+                indices.push_back(idx);
+              }
+              return indices;
+            };
+            ffi::Array<PrimExpr> start_indices =
+                linear_to_indices(offset, buffer_shape);
+            ffi::Array<PrimExpr> end_indices =
+                linear_to_indices(offset + extent_cast, buffer_shape);
+            for (size_t i = 0; i < buffer_shape.size(); ++i) {
+              buffer_ranges.push_back(Range::FromMinExtent(
+                  start_indices[i], end_indices[i] - start_indices[i]));
+            }
+          }
+          AccessEntry e;
+          e.cset = GetConstrSet();
+          e.threads = env_threads_;
+          e.dtype = dtype;
+          e.buffer = buffer_var;
+          if (tv_it != tensor_vars_.end()) {
+            e.tensor_var = tv_it->second;
+          } else if (auto tv = buffer_var.as<TensorVar>()) {
+            e.tensor_var = tv.value();
+          }
+          e.buffer_ranges = std::move(buffer_ranges);
+          e.is_pointer_access = true;
+          e.is_atomic = (atomic_dst_ptr_depth_ > 0);
+          e.touched = {sym::IntSet::FromRange(
+              Range::FromMinExtent(offset, extent_cast))};
+          e.scope = scope;
+          int64_t flag_val = IntImmVal(flag);
+          if (flag_val & 1) {
+            e.type = kRead;
+            e.is_async_copy = (tma_depth_ > 0 || cp_async_depth_ > 0);
+            curr_stmt_.access.emplace_back(e);
+          }
+          if (flag_val & 2) {
+            e.type = kWrite;
+            e.is_async_copy = (tma_depth_ > 0 || cp_async_depth_ > 0);
+            curr_stmt_.access.emplace_back(e);
+          }
+        }
+      }
+      TVM_FFI_S_VISIT_MAYBE_EARLY_RETURN(this->Visit(op->args[0]));
+      TVM_FFI_S_VISIT_MAYBE_EARLY_RETURN(this->Visit(op->args[1]));
+      TVM_FFI_S_VISIT_MAYBE_EARLY_RETURN(this->Visit(op->args[2]));
+      return std::nullopt;
     }
 
     if (op->op.same_as(tirx::gpu_storage_sync_op())) {

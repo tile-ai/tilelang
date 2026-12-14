@@ -431,11 +431,10 @@ bool IsSupportedAddressExpr(const PrimExpr &expr) {
       // known-pure builtins are currently allowed.
       // call_extern/call_pure_extern/call_llvm_intrin etc. are rejected:
       // their effect is opaque to this pass.
-      if (op->op.same_as(tl::tvm_access_ptr()) ||
-          op->op.same_as(tl::type_annotation()) ||
-          op->op.same_as(tl::access_ptr()) ||
+      if (op->op.same_as(tl::access_ptr()) ||
           op->op.same_as(tirx::address_of_op()) ||
           op->op.same_as(tirx::tensor_data_ptr_op()) ||
+          op->op.same_as(tirx::ptr_byte_offset_op()) ||
           op->op.same_as(tirx::reinterpret_op())) {
         return tvm::ExprVisitor::Visit_(op);
       }

@@ -70,8 +70,7 @@ _INTERNAL_ERROR = RuntimeError
 _OP_VSTORE = ir.Op.get("tl.vmi.vstore")
 _OP_VSCATTER = ir.Op.get("tl.vmi.vscatter")
 _OP_CREATE_MASK = ir.Op.get("tl.vmi.create_mask")
-_OP_ACCESS_PTR = ir.Op.get("tl.tvm_access_ptr")
-_OP_TYPE_ANN = ir.Op.get("tl.type_annotation")
+_OP_PTR_BYTE_OFFSET = ir.Op.get("tirx.ptr_byte_offset")
 _OP_REINTERPRET = ir.Op.get("tirx.reinterpret")
 _OP_ALLOC_TENSOR = ir.Op.get("tirx.alloc_tensor")
 _PTR_VOID = ir.PtrType(ir.PrimType("void"), "global")
@@ -152,16 +151,16 @@ def _typed_int_base(name, dtype, base, scope="shared.dyn"):
 
 
 def _access(dtype, data, offset, extent=64):
+    del extent
+    elem_bytes = ir.PrimType(dtype).dtype.bits // 8
+    off_expr = _imm("int32", offset) if isinstance(offset, int) else offset
+    byte_off = off_expr if elem_bytes == 1 else off_expr * ir.IntImm(off_expr.ty.dtype, elem_bytes)
+    base = data.data if tirx.is_tensor_var(data) else data
+    scope = data.scope() if tirx.is_tensor_var(data) else (data.ty.scope if isinstance(data.ty, ir.PtrType) else "shared.dyn")
     return ir.Call(
-        _OP_ACCESS_PTR,
-        [
-            ir.Call(_OP_TYPE_ANN, [], ty=ir.PrimType(dtype)),
-            data,
-            offset if not isinstance(offset, int) else _imm("int32", offset),
-            _imm("int32", extent),
-            _imm("int32", 2),
-        ],
-        ty=_PTR_VOID,
+        _OP_PTR_BYTE_OFFSET,
+        [base, byte_off],
+        ty=ir.PtrType(ir.PrimType(dtype), scope),
     )
 
 
@@ -343,9 +342,10 @@ class TestInstructionUnit:
     @pytest.mark.pto
     def test_cross_type_inherited_offset_counted_once(self):
         root, alloc = _root()
-        base = ir.Var("base", _PTR_VOID)
-        alias = ir.Var("alias", _PTR_VOID)
-        prefix = [alloc, ir.Bind(base, _access("uint8", root, 32)), ir.Bind(alias, base)]
+        base_expr = _access("uint8", root, 32)
+        base = ir.Var("base", base_expr.ty)
+        alias = ir.Var("alias", base_expr.ty)
+        prefix = [alloc, ir.Bind(base, base_expr), ir.Bind(alias, base)]
         value = _value("float32", 64)
         # 32 + 6*4 + 2*4 = 64 bytes: aligned only when every layer is counted
         # exactly once with its own element unit.
@@ -868,7 +868,13 @@ class TestFinalPipeline:
                 tvm_ffi.structural_walk(fn.body, visit, order="post")
         assert stores, "expected a versioned VMI store"
         for store in stores:
-            descriptor_offset = store.args[1].args[2]
+            ptr = store.args[1]
+            if isinstance(ptr, ir.Call) and isinstance(ptr.op, ir.Op) and ptr.op.name == "tirx.address_of":
+                descriptor_offset = ptr.args[0].indices[0]
+            elif isinstance(ptr, ir.Call) and isinstance(ptr.op, ir.Op) and ptr.op.name == "tirx.ptr_byte_offset":
+                descriptor_offset = ptr.args[1]
+            else:
+                raise AssertionError(f"expected tirx.address_of or tirx.ptr_byte_offset, got {ptr}")
             version_terms = []
 
             def offset_visit(node, terms=version_terms):

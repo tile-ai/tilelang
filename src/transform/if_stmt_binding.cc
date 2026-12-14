@@ -23,6 +23,7 @@
 #include "../op/operator.h"
 #include "../op/parallel.h"
 #include "../op/utils.h"
+#include "common/access_ptr_utils.h"
 #include "common/bind_utils.h"
 #include "common/stmt_attr_utils.h"
 #include "support/check.h"
@@ -43,13 +44,8 @@ SeqStmt AsSeqStmt(const Stmt& stmt, const Location& loc) {
 }
 
 ffi::Optional<TensorVar> ExtractTensorVarFromExpr(const Expr& expr) {
-  if (auto tv = expr.as<TensorVar>()) {
-    return tv;
-  }
-  if (const auto* call = expr.as<CallObj>()) {
-    if (call->op.same_as(tirx::tensor_data_ptr_op()) && call->args.size() == 1U) {
-      return call->args[0].as<TensorVar>();
-    }
+  if (auto root = ExtractPointerRootVar(expr)) {
+    return root.value().as<TensorVar>();
   }
   return std::nullopt;
 }
@@ -114,27 +110,23 @@ class IfStmtAccessCollector : public StmtExprVisitor {
       }
     } else if (op->op.same_as(tl::access_ptr())) {
       ICHECK_EQ(op->args.size(), 3U);
-      const auto* load = op->args[0].as<TensorLoadObj>();
-      ICHECK(load != nullptr) << "tl.access_ptr base must be a TensorLoad";
-      if (auto tv = load->source.as<TensorVar>()) {
-        AddAccess(tv.value(), GetConservativeAccessMask(op->args[2].as_or_throw<PrimExpr>()));
-      }
-      for (const PrimExpr& index : load->indices) {
-        this->Visit(index);
+      const int access_mask = GetConservativeAccessMask(op->args[2].as_or_throw<PrimExpr>());
+      if (const auto* load = op->args[0].as<TensorLoadObj>()) {
+        if (auto tv = load->source.as<TensorVar>()) {
+          AddAccess(tv.value(), access_mask);
+        }
+        for (const PrimExpr& index : load->indices) {
+          this->Visit(index);
+        }
+      } else {
+        if (auto tv = ExtractTensorVarFromExpr(op->args[0])) {
+          AddAccess(tv.value(), access_mask);
+        }
+        this->Visit(op->args[0]);
       }
       this->Visit(op->args[1]);
       this->Visit(op->args[2]);
       return std::nullopt;
-    } else if (op->op.same_as(tl::tvm_access_ptr())) {
-      if (op->args.size() > 1U) {
-        if (auto tv = ExtractTensorVarFromExpr(op->args[1])) {
-          const int access_mask =
-              op->args.size() == 5U
-                  ? GetConservativeAccessMask(op->args[4].as_or_throw<PrimExpr>())
-                  : kAccessReadWrite;
-          AddAccess(tv.value(), access_mask);
-        }
-      }
     } else if (op->op.same_as(tirx::masked_load_op()) && !op->args.empty()) {
       if (auto tv = op->args[0].as<TensorVar>()) {
         AddRead(tv.value());

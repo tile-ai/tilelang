@@ -1556,19 +1556,6 @@ private:
         return StmtExprVisitor::Visit_(op);
       }
 
-      if (op->op.same_as(tl::tvm_access_ptr())) {
-        if (op->args.size() >= 2) {
-          if (auto root = ResolveDeclTensorPointerRoot(op->args[1],
-                                                       storage_roots_)) {
-            UpdateOpaqueAccessVar(root.value());
-          }
-          for (size_t i = 2; i < op->args.size(); ++i)
-            Visit(op->args[i]);
-          return std::nullopt;
-        }
-        return StmtExprVisitor::Visit_(op);
-      }
-
       if (op->op.same_as(tl_access_ptr_op)) {
         if (op->args.size() >= 3) {
           const auto *buffer_load = op->args[0].as<TensorLoadObj>();
@@ -1597,6 +1584,15 @@ private:
               Visit(index);
             }
             Visit(op->args[1]);
+            return std::nullopt;
+          }
+          if (!buffer_load) {
+            if (auto root = ResolveDeclTensorPointerRoot(op->args[0],
+                                                         storage_roots_)) {
+              UpdateOpaqueAccessVar(root.value());
+            }
+            for (size_t i = 0; i < op->args.size(); ++i)
+              Visit(op->args[i]);
             return std::nullopt;
           }
         }

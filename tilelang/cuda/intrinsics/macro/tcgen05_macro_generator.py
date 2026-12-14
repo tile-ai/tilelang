@@ -724,26 +724,47 @@ class TensorCoreIntrinEmitter(MMAIntrinEmitter):
             return tensor_access_ptr(buffer_or_load_or_region, access_type)
         elif isinstance(buffer_or_load_or_region, TensorLoad):
             buffer_load = buffer_or_load_or_region
-            offset, stride = 0, 1
             buffer = buffer_load.source
-            for i, shape in enumerate(reversed(buffer.shape)):
-                indice = buffer_load.indices[len(buffer_load.indices) - i - 1]
+            indices = []
+            for indice in buffer_load.indices:
                 if isinstance(indice, prim.Ramp):
-                    offset += indice.base * stride
+                    indices.append(indice.base)
                 elif isinstance(indice, (ir.IntImm, PrimExpr)):
-                    offset += indice * stride
+                    indices.append(indice)
                 else:
                     raise ValueError(f"Unsupported index type: {type(indice)}")
+            offset, stride = 0, 1
+            for i, shape in enumerate(reversed(buffer.shape)):
+                offset += indices[len(indices) - i - 1] * stride
                 stride *= shape
-            return tensor_access_ptr(buffer, access_type, offset=offset)
+            is_zero = (isinstance(offset, int) and offset == 0) or (isinstance(offset, ir.IntImm) and int(offset.value) == 0)
+            extent = stride if is_zero else stride - offset
+            if isinstance(extent, int):
+                extent = prim.convert(extent)
+            rw_mask = {"r": 1, "w": 2, "rw": 3}[access_type] if isinstance(access_type, str) else int(access_type)
+            return ir.Call(
+                ir.Op.get("tl.access_ptr"),
+                [TensorLoad(buffer, indices), extent, ir.IntImm("int32", rw_mask)],
+                ty=buffer.data.ty,
+            )
         elif isinstance(buffer_or_load_or_region, TensorRegion):
             buffer_region = buffer_or_load_or_region
             buffer = buffer_region.source
+            indices = [r.begin for r in buffer_region.region]
             offset, stride = 0, 1
             for i, shape in enumerate(reversed(buffer.shape)):
-                offset += buffer_region.region[len(buffer_region.region) - i - 1].begin * stride
+                offset += indices[len(indices) - i - 1] * stride
                 stride *= shape
-            return tensor_access_ptr(buffer, access_type, offset=offset)
+            is_zero = (isinstance(offset, int) and offset == 0) or (isinstance(offset, ir.IntImm) and int(offset.value) == 0)
+            extent = stride if is_zero else stride - offset
+            if isinstance(extent, int):
+                extent = prim.convert(extent)
+            rw_mask = {"r": 1, "w": 2, "rw": 3}[access_type] if isinstance(access_type, str) else int(access_type)
+            return ir.Call(
+                ir.Op.get("tl.access_ptr"),
+                [TensorLoad(buffer, indices), extent, ir.IntImm("int32", rw_mask)],
+                ty=buffer.data.ty,
+            )
         else:
             raise ValueError(f"Unsupported buffer type: {type(buffer_or_load_or_region)}")
 

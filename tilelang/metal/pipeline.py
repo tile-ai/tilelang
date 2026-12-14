@@ -63,7 +63,6 @@ def MetalPassPipelineBody(mod: IRModule, target: Target) -> IRModule:
     mod = tilelang.transform.DecoupleTypeCast()(mod)
     mod = tilelang.transform.LegalizeVectorizedLoop()(mod)
     mod = tilelang.transform.LegalizeSafeMemoryAccess()(mod)
-    mod = tilelang.transform.LowerAccessPtr()(mod)
     mod = tilelang.transform.Simplify()(mod)
     mod = tilelang.transform.HoistNonRestrictParams()(mod)
 
@@ -97,6 +96,7 @@ def MetalPassPipelineBody(mod: IRModule, target: Target) -> IRModule:
 
     mod = tilelang.transform.ThreadSync(["shared", "shared.dyn"])(mod)
     mod = tilelang.transform.MergeIfStmt()(mod)
+    mod = tilelang.transform.LowerAccessPtr()(mod)
     mod = tilelang.transform.MakePackedAPI()(mod)
     mod = tilelang.transform.Simplify()(mod)
     mod = tilelang.transform.LowerDeviceKernelLaunch()(mod)

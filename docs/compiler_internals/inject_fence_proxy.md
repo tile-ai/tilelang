@@ -12,7 +12,7 @@ Hopper separates memory instructions into generic and asynchronous proxy paths. 
 - Normalizes `tma_store` by ensuring the required `tma_store_arrive` / `tma_store_wait` handshake exists immediately after the store.
 - Injects `fence.proxy.async` right before an async-proxy instruction whenever the preceding state can be generic.
 
-By default, unknown/external calls do **not** affect proxy state. Opaque calls that may write into **shared memory** (e.g. via `tvm_access_ptr` / `address_of`) are treated as generic proxy traffic so a later async-proxy op will still be fenced.
+By default, unknown/external calls do **not** affect proxy state. Opaque calls that may write into **shared memory** (e.g. via `tl.access_ptr` / `address_of`) are treated as generic proxy traffic so a later async-proxy op will still be fenced.
 
 ### Timeline View
 

@@ -57,18 +57,6 @@ bool AccessMaskMayUse(const PrimExpr& expr, int required_mask) {
   return (GetConstAccessMask(expr) & required_mask) != 0;
 }
 
-const VarObj* ExtractBufferVarFromPtr(const Expr& expr) {
-  if (const auto* v = expr.as<VarObj>()) {
-    return v;
-  }
-  if (const auto* call = expr.as<CallObj>()) {
-    if (call->op.same_as(tirx::tensor_data_ptr_op()) && !call->args.empty()) {
-      return call->args[0].as<VarObj>();
-    }
-  }
-  return nullptr;
-}
-
 PrimExpr ComputeFlatShapeSize(const Array<PrimExpr>& shape) {
   if (shape.empty()) {
     return IntImm::Int32(1);
@@ -348,19 +336,40 @@ struct SafeMemChecker : public StmtExprVisitor {
 
     ICHECK_EQ(op->args.size(), 3U)
         << "tl.access_ptr expects 3 arguments, but got " << op->args;
-    const auto* base_load = op->args[0].as<TensorLoadObj>();
-    ICHECK(base_load != nullptr) << "tl.access_ptr base must be TensorLoad, but got "
-                                 << op->args[0];
-
-    TensorVar tv = base_load->source.as_or_throw<TensorVar>();
     int rw_mask = GetConstAccessMask(op->args[2].as_or_throw<PrimExpr>());
-    CheckBufferIndices(tv, base_load->indices, /*is_load=*/(rw_mask & kAccessRead) != 0,
-                       !disable_oob_warning && !IsGlobalBuffer(tv));
+    bool is_load = (rw_mask & kAccessRead) != 0;
 
-    if (recursively_collect_conds_) {
-      for (const PrimExpr& index : base_load->indices) {
-        if (auto intr = Visit(index)) return intr;
+    if (const auto* base_load = op->args[0].as<TensorLoadObj>()) {
+      TensorVar tv = base_load->source.as_or_throw<TensorVar>();
+      CheckBufferIndices(tv, base_load->indices, is_load,
+                         !disable_oob_warning && !IsGlobalBuffer(tv));
+
+      if (recursively_collect_conds_) {
+        for (const PrimExpr& index : base_load->indices) {
+          if (auto intr = Visit(index)) return intr;
+        }
+        if (auto intr = Visit(op->args[1])) return intr;
+        if (auto intr = Visit(op->args[2])) return intr;
       }
+      return std::nullopt;
+    }
+
+    // Form 2: native pointer expr (tensor_data_ptr, ptr_byte_offset, etc.)
+    UnpackedPointerExpr unpacked = UnpackPointerExpr(op->args[0]);
+    if (unpacked.var.has_value()) {
+      if (auto tv_opt = unpacked.var.value().as<TensorVar>()) {
+        TensorVar tv = tv_opt.value();
+        PrimExpr offset =
+            unpacked.has_byte_offset
+                ? analyzer_->Simplify(ByteOffsetToElemOffset(unpacked.byte_offset, tv.dtype()))
+                : MakeZero(tv.ty()->DefaultIndexType());
+        PrimExpr flat_size = ComputeFlatShapeSize(tv.shape());
+        CheckTensorIndices(tv, Array<PrimExpr>{flat_size}, Array<PrimExpr>{offset}, is_load,
+                           !disable_oob_warning && !IsGlobalBuffer(tv));
+      }
+    }
+    if (recursively_collect_conds_) {
+      if (auto intr = Visit(op->args[0])) return intr;
       if (auto intr = Visit(op->args[1])) return intr;
       if (auto intr = Visit(op->args[2])) return intr;
     }
@@ -417,7 +426,7 @@ struct SafeMemChecker : public StmtExprVisitor {
   }
 
   // Check each index against explicit shape dimensions (allows flat 1D checks
-  // for lowered tvm_access_ptr without fabricating a synthetic TensorVar).
+  // for Form 2 tl.access_ptr without fabricating a synthetic TensorVar).
   void CheckTensorIndices(const TensorVar& buffer, const Array<PrimExpr>& shape,
                           const Array<PrimExpr>& indices, bool is_load, bool throw_warning) {
     (void)is_load;
@@ -676,12 +685,18 @@ class SafeMemorysRewriter : public StmtExprMutatorWithConstraintContext {
 
   Expr VisitAccessPtrCall(const CallObj* op) {
     ICHECK_EQ(op->args.size(), 3U)
-        << "tl.access_ptr expects 3 args: (TensorLoad, extent, rw_mask)";
-    auto visit_expr = [this](const PrimExpr& expr) -> PrimExpr {
-      return this->Mutate(expr, InplaceMode::kDisallow).ValueOrUnchanged(expr);
-    };
+        << "tl.access_ptr expects 3 args: (base, extent, rw_mask)";
+    Expr new_base = op->args[0].as<TensorLoadObj>() != nullptr
+                        ? Expr(detail::VisitAccessPtrBase(
+                              op->args[0],
+                              [this](const PrimExpr& expr) -> PrimExpr {
+                                return this->Mutate(expr, InplaceMode::kDisallow)
+                                    .ValueOrUnchanged(expr);
+                              }))
+                        : Mutate(op->args[0], InplaceMode::kDisallow)
+                              .ValueOrUnchanged(op->args[0]);
     Array<Expr> args{
-        detail::VisitAccessPtrBase(op->args[0], visit_expr),
+        std::move(new_base),
         Mutate(op->args[1], InplaceMode::kDisallow).ValueOrUnchanged(op->args[1]),
         Mutate(op->args[2], InplaceMode::kDisallow).ValueOrUnchanged(op->args[2]),
     };
@@ -781,27 +796,23 @@ class SafeMemorysRewriter : public StmtExprMutatorWithConstraintContext {
     if (ptr_call->op.same_as(tl::access_ptr())) {
       ICHECK_EQ(ptr_call->args.size(), 3U)
           << "tl.access_ptr expects 3 arguments, but got " << ptr_call->args;
-      const auto* base_load_node = ptr_call->args[0].as<TensorLoadObj>();
-      ICHECK(base_load_node != nullptr)
-          << "tl.access_ptr base must be TensorLoad, but got " << ptr_call->args[0];
-      TensorLoad base_load = GetRef<TensorLoad>(base_load_node);
-      TensorVar tv = base_load->source.as_or_throw<TensorVar>();
-      return AccessPtrInfo{
-          tv,
-          base_load,
-          tv.shape(),
-          base_load->indices,
-          ptr_call->args[2].as_or_throw<PrimExpr>(),
-      };
-    }
+      if (const auto* base_load_node = ptr_call->args[0].as<TensorLoadObj>()) {
+        TensorLoad base_load = GetRef<TensorLoad>(base_load_node);
+        TensorVar tv = base_load->source.as_or_throw<TensorVar>();
+        return AccessPtrInfo{
+            tv,
+            base_load,
+            tv.shape(),
+            base_load->indices,
+            ptr_call->args[2].as_or_throw<PrimExpr>(),
+        };
+      }
 
-    if (ptr_call->op.same_as(tl::tvm_access_ptr())) {
-      ICHECK_EQ(ptr_call->args.size(), 5U)
-          << "tvm_access_ptr expects 5 arguments, but got " << ptr_call->args;
-      const VarObj* var_ptr = ExtractBufferVarFromPtr(ptr_call->args[1]);
-      ICHECK(var_ptr != nullptr)
-          << "tvm_access_ptr buffer data must resolve to Var, but got " << ptr_call->args[1];
-      Var buffer_var = GetRef<Var>(var_ptr);
+      // Form 2: native pointer expr (tensor_data_ptr, ptr_byte_offset, etc.)
+      UnpackedPointerExpr unpacked = UnpackPointerExpr(ptr_call->args[0]);
+      ICHECK(unpacked.var.has_value())
+          << "tl.access_ptr base must resolve to a Var, but got " << ptr_call->args[0];
+      Var buffer_var = unpacked.var.value();
       TensorVar tv{UnsafeInit{}};
       if (auto direct_tv = buffer_var.as<TensorVar>()) {
         tv = direct_tv.value();
@@ -811,7 +822,11 @@ class SafeMemorysRewriter : public StmtExprMutatorWithConstraintContext {
             << "Buffer data var " << buffer_var << " is not registered in var_to_tensor_.";
         tv = registered.value();
       }
-      PrimExpr offset = ptr_call->args[2].as_or_throw<PrimExpr>();
+      PrimExpr offset =
+          unpacked.has_byte_offset
+              ? GetSyncedAnalyzer()->Simplify(
+                    ByteOffsetToElemOffset(unpacked.byte_offset, tv.dtype()))
+              : MakeZero(tv.ty()->DefaultIndexType());
       PrimExpr flat_size = ComputeFlatShapeSize(tv.shape());
       Array<PrimExpr> store_indices = DelinearizeOffset(offset, tv.shape());
       return AccessPtrInfo{
@@ -819,7 +834,7 @@ class SafeMemorysRewriter : public StmtExprMutatorWithConstraintContext {
           TensorLoad(tv, std::move(store_indices), ptr_call->loc),
           Array<PrimExpr>{flat_size},
           Array<PrimExpr>{offset},
-          ptr_call->args[4].as_or_throw<PrimExpr>(),
+          ptr_call->args[2].as_or_throw<PrimExpr>(),
       };
     }
 
@@ -828,8 +843,7 @@ class SafeMemorysRewriter : public StmtExprMutatorWithConstraintContext {
 
   AccessPtrInfo GetRequiredAccessPtrInfo(const Expr& expr, const char* context) {
     std::optional<AccessPtrInfo> info = TryGetAccessPtrInfo(expr);
-    ICHECK(info.has_value())
-        << context << " expects tl.access_ptr or tl.tvm_access_ptr, got " << expr;
+    ICHECK(info.has_value()) << context << " expects tl.access_ptr, got " << expr;
     return info.value();
   }
 

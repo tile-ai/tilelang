@@ -56,43 +56,40 @@ TileOperator ParseOperator(const Stmt &stmt,
 }
 
 Var GetVarFromAccessPtr(const Expr &expr) {
-  const auto *call = expr.as<CallObj>();
-  ICHECK(call != nullptr) << "GetVarFromAccessPtr expects a Call, got: "
-                          << expr;
-  if (call->op.same_as(tl::tvm_access_ptr())) {
-    ICHECK_GE(call->args.size(), 2U);
-    if (const auto *var = call->args[1].as<VarObj>()) {
-      return ffi::GetRef<Var>(var);
+  Expr cur = expr;
+  while (const auto *call = cur.as<CallObj>()) {
+    if (call->op.same_as(tl::access_ptr())) {
+      ICHECK_EQ(call->args.size(), 3U);
+      cur = call->args[0];
+      continue;
     }
-    if (const auto *ptr_call = call->args[1].as<CallObj>();
-        ptr_call && ptr_call->op.same_as(tirx::tensor_data_ptr_op()) &&
-        ptr_call->args.size() == 1U) {
-      const auto *var = ptr_call->args[0].as<VarObj>();
-      ICHECK(var != nullptr);
-      return ffi::GetRef<Var>(var);
+    if (call->op.same_as(tirx::address_of_op()) ||
+        call->op.same_as(tirx::tensor_data_ptr_op()) ||
+        call->op.same_as(tirx::reinterpret_op())) {
+      ICHECK_EQ(call->args.size(), 1U);
+      cur = call->args[0];
+      continue;
     }
-    LOG(FATAL) << "tl.tvm_access_ptr args[1] must be a Var or "
-                  "tirx.tensor_data_ptr(Var), got: "
-               << call->args[1];
+    if (call->op.same_as(tirx::ptr_byte_offset_op()) ||
+        call->op.same_as(tirx::handle_add_byte_offset_op())) {
+      ICHECK_EQ(call->args.size(), 2U);
+      cur = call->args[0];
+      continue;
+    }
+    break;
   }
-  if (call->op.same_as(tl::access_ptr())) {
-    ICHECK_EQ(call->args.size(), 3U);
-    const auto *load = call->args[0].as<TensorLoadObj>();
-    ICHECK(load != nullptr);
+  if (const auto *load = cur.as<TensorLoadObj>()) {
     const auto *var = load->source.as<VarObj>();
     ICHECK(var != nullptr);
     return ffi::GetRef<Var>(var);
   }
-  if (call->op.same_as(tirx::tensor_data_ptr_op())) {
-    ICHECK_EQ(call->args.size(), 1U);
-    const auto *var = call->args[0].as<VarObj>();
-    ICHECK(var != nullptr);
+  if (const auto *var = cur.as<VarObj>()) {
     return ffi::GetRef<Var>(var);
   }
   LOG(FATAL)
-      << "GetVarFromAccessPtr expects a tl.tvm_access_ptr, tl.access_ptr, or "
-         "tirx.tensor_data_ptr call, but got: "
-      << ffi::GetRef<Call>(call);
+      << "GetVarFromAccessPtr expects a tl.access_ptr or native pointer call "
+         "(address_of/tensor_data_ptr/ptr_byte_offset), but got: "
+      << expr;
   throw;
 }
 

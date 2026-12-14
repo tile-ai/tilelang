@@ -118,9 +118,13 @@ def test_padded_alias_storage_sets_the_physical_version_pitch():
         and str(b.var.scope()) == "shared.l1"
     ]
     assert int(allocation.shape[0]) == 512
-    pointers = [call for call in calls(flat, "tl.tvm_access_ptr") if str(call.args[1].ty.scope) == "shared.l1"]
+    pointers = [
+        call
+        for call in calls(flat, "tl.access_ptr")
+        if isinstance(call.args[0], ir.TensorLoad) and str(call.args[0].source.scope()) == "shared.l1"
+    ]
     assert len(pointers) == 2
-    ir.assert_structural_equal(pointers[0].args[2], pointers[1].args[2])
+    ir.assert_structural_equal(pointers[0].args[0].indices[0], pointers[1].args[0].indices[0])
 
 
 def test_dynamic_fixpipe_padding_survives_full_lowering():

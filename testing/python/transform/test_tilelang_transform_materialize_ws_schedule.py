@@ -2283,17 +2283,18 @@ def test_tcgen05_async_arrive_count(blockscaled):
             for call in arrives
             if len(call.args) == 1
             and isinstance(call.args[0], ir.Call)
-            and call.args[0].op.same_as(ir.Op.get("tl.tvm_access_ptr"))
-            and len(call.args[0].args) == 5
-            and tvm_ffi.structural_equal(call.args[0].args[1], barrier.data)
+            and call.args[0].op.same_as(ir.Op.get("tl.access_ptr"))
+            and len(call.args[0].args) == 3
+            and isinstance(call.args[0].args[0], ir.TensorLoad)
+            and call.args[0].args[0].source.same_as(barrier)
         ]
         assert len(pointers) == 1
         pointer = pointers[0]
-        assert int(pointer.args[4]) == 3
+        assert int(pointer.args[2]) == 3
         analyzer = sym.Analyzer()
-        assert analyzer.can_prove(pointer.args[2] >= 0)
-        assert analyzer.can_prove(pointer.args[2] < barrier.shape[0])
-        assert analyzer.can_prove(pointer.args[3] >= 1)
+        assert analyzer.can_prove(pointer.args[0].indices[0] >= 0)
+        assert analyzer.can_prove(pointer.args[0].indices[0] < barrier.shape[0])
+        assert analyzer.can_prove(pointer.args[1] >= 1)
 
 
 @tilelang.testing.requires_cuda

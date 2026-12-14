@@ -32,7 +32,7 @@ def test_fuse_simple_tma_expect_arrive():
                 T.tma_load(
                     A_desc,
                     mbarrier[0],
-                    T.tvm_access_ptr(T.uint8(0), smem, 0, 16, 2),
+                    T.access_ptr(smem[0], "w", 16),
                     0,
                     0,
                     0,
@@ -57,7 +57,7 @@ def test_fuse_requires_same_barrier():
                 T.tma_load(
                     A_desc,
                     mbarrier[0],
-                    T.tvm_access_ptr(T.uint8(0), smem, 0, 16, 2),
+                    T.access_ptr(smem[0], "w", 16),
                     0,
                     0,
                     0,
@@ -84,7 +84,7 @@ def test_fuse_inside_warp_specialization_scope():
                         T.tma_load(
                             A_desc,
                             mbarrier[0],
-                            T.tvm_access_ptr(T.uint8(0), smem, 0, 16, 2),
+                            T.access_ptr(smem[0], "w", 16),
                             0,
                             0,
                             0,
@@ -92,7 +92,7 @@ def test_fuse_inside_warp_specialization_scope():
                         T.tma_load(
                             A_desc,
                             mbarrier[0],
-                            T.tvm_access_ptr(T.uint8(0), smem, 16, 16, 2),
+                            T.access_ptr(smem[16], "w", 16),
                             16,
                             0,
                             0,

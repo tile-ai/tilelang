@@ -67,6 +67,7 @@
 #include <utility>
 #include <vector>
 
+#include "common/access_ptr_utils.h"
 #include "common/attr.h"
 #include "common/constr_visitor.h"
 #include "common/thread_sync_types.h"
@@ -122,19 +123,7 @@ ffi::Optional<MemoryScope> GetVarMemoryScope(const VarObj *var) {
 }
 
 ffi::Optional<Var> GetBufferDataVar(const Expr &data) {
-  if (auto var = data.as<Var>()) {
-    return var;
-  }
-  if (const auto *call = data.as<CallObj>()) {
-    if (call->op.same_as(tirx::tensor_data_ptr_op()) &&
-        call->args.size() == 1U) {
-      return call->args[0].as<Var>();
-    }
-    if (call->op.same_as(tirx::reinterpret_op()) && !call->args.empty()) {
-      return GetBufferDataVar(call->args[0]);
-    }
-  }
-  return std::nullopt;
+  return UnpackPointerExpr(data).var;
 }
 
 int64_t ElemBytes(const PrimType &dtype) {
@@ -786,8 +775,7 @@ class ConditionThreadPropertyChecker : public StmtExprVisitor {
   }
 
   ffi::Optional<VisitInterrupt> Visit_(const CallObj *op) final {
-    if (op->op.same_as(tl::tvm_access_ptr()) ||
-        op->op.same_as(tl::access_ptr()) ||
+    if (op->op.same_as(tl::access_ptr()) ||
         op->op.same_as(tirx::address_of_op()) ||
         op->op.same_as(tirx::masked_load_op())) {
       current_.depends_on_runtime = true;
@@ -1403,23 +1391,106 @@ struct TileLangThreadSyncPlanner : public ConstrVisitor {
       return ConstrVisitor::Visit_(op);
     }
 
-    if (op->op.same_as(tl::tvm_access_ptr())) {
-      ICHECK_EQ(op->args.size(), 5U);
-      PrimType dtype = op->args[0].as_or_throw<PrimExpr>().ty();
-      auto data_var_opt = GetBufferDataVar(op->args[1]);
-      if (data_var_opt.has_value()) {
-        Var buffer_var = data_var_opt.value();
-        PrimExpr offset = AddAliasElemOffset(
-            buffer_var.get(), dtype, op->args[2].as_or_throw<PrimExpr>());
-        PrimExpr extent = op->args[3].as_or_throw<PrimExpr>();
-        const auto *flag = op->args[4].as<IntImmObj>();
+    if (op->op.same_as(tl::access_ptr()) && op->args.size() == 3U) {
+      if (const auto *load = op->args[0].as<TensorLoadObj>()) {
+        TensorVar tensor = load->source.as_or_throw<TensorVar>();
+        tensor_vars_.insert_or_assign(tensor.get(), tensor);
+        MemoryScope scope = tensor.scope();
+        PrimExpr extent = op->args[1].as_or_throw<PrimExpr>();
+        const auto *flag = op->args[2].as<IntImmObj>();
+        if (flag && Enabled(tensor.get(), scope)) {
+          ICHECK(allow_append_);
+          ffi::Array<PrimExpr> offsets = tensor.ty()->ElemOffset(load->indices);
+          PrimExpr offset =
+              offsets.empty()
+                  ? MakeConst(PrimType::Int(32), 0)
+                  : AddAliasElemOffset(tensor.get(), tensor.dtype(), offsets[0]);
+          PrimExpr range_offset = offset;
+          PrimExpr range_extent = extent;
+          if (range_offset.ty() != range_extent.ty()) {
+            PrimType wider =
+                range_offset.ty().bits() >= range_extent.ty().bits()
+                    ? range_offset.ty()
+                    : range_extent.ty();
+            if (range_offset.ty() != wider) {
+              range_offset = prim::cast(range_offset, wider);
+            }
+            if (range_extent.ty() != wider) {
+              range_extent = prim::cast(range_extent, wider);
+            }
+          }
+          AccessEntry e;
+          e.cset = GetConstrSet();
+          e.threads = env_threads_;
+          e.dtype = tensor.dtype();
+          e.buffer = tensor;
+          e.tensor_var = tensor;
+          e.buffer_ranges = {Range::FromMinExtent(range_offset, range_extent)};
+          e.is_pointer_access = true;
+          e.is_atomic = (atomic_dst_ptr_depth_ > 0);
+          e.touched = {sym::IntSet::FromRange(
+              Range::FromMinExtent(range_offset, range_extent))};
+          e.scope = scope;
+          int64_t flag_val = IntImmVal(flag);
+          if (flag_val & 1) {
+            e.type = kRead;
+            e.is_async_copy = (tma_depth_ > 0 || cp_async_depth_ > 0);
+            curr_stmt_.access.emplace_back(e);
+          }
+          if (flag_val & 2) {
+            e.type = kWrite;
+            e.is_async_copy = (tma_depth_ > 0 || cp_async_depth_ > 0);
+            curr_stmt_.access.emplace_back(e);
+          }
+        }
+        for (const PrimExpr &index : load->indices) {
+          TVM_FFI_S_VISIT_MAYBE_EARLY_RETURN(this->Visit(index));
+        }
+        TVM_FFI_S_VISIT_MAYBE_EARLY_RETURN(this->Visit(op->args[1]));
+        return std::nullopt;
+      }
+
+      // Form 2: native pointer expr (tensor_data_ptr, ptr_byte_offset,
+      // handle_add_byte_offset, reinterpret, or Var).
+      UnpackedPointerExpr unpacked = UnpackPointerExpr(op->args[0]);
+      if (unpacked.var.has_value()) {
+        Var buffer_var = unpacked.var.value();
+        if (auto tv = buffer_var.as<TensorVar>()) {
+          tensor_vars_.insert_or_assign(buffer_var.get(), tv.value());
+        }
+        auto tv_it = tensor_vars_.find(buffer_var.get());
+        ffi::Optional<PrimType> dtype_opt = GetPtrElementPrimType(op->ty);
+        if ((!dtype_opt.has_value() || dtype_opt.value().IsVoid()) &&
+            tv_it != tensor_vars_.end()) {
+          dtype_opt = tv_it->second.dtype();
+        }
         auto scope_opt = GetVarMemoryScope(buffer_var.get());
-        if (flag && scope_opt.has_value() &&
+        PrimExpr extent = op->args[1].as_or_throw<PrimExpr>();
+        const auto *flag = op->args[2].as<IntImmObj>();
+        if (flag && dtype_opt.has_value() && !dtype_opt.value().IsVoid() &&
+            scope_opt.has_value() &&
             Enabled(buffer_var.get(), scope_opt.value())) {
           ICHECK(allow_append_);
+          PrimType dtype = dtype_opt.value();
           MemoryScope scope = scope_opt.value();
+          PrimExpr raw_elem_offset =
+              unpacked.has_byte_offset
+                  ? ByteOffsetToElemOffset(unpacked.byte_offset, dtype)
+                  : MakeConst(extent.ty(), 0);
+          PrimExpr offset =
+              AddAliasElemOffset(buffer_var.get(), dtype, raw_elem_offset);
+          if (offset.ty() != extent.ty()) {
+            PrimType wider = offset.ty().bits() >= extent.ty().bits()
+                                 ? offset.ty()
+                                 : extent.ty();
+            if (offset.ty() != wider) {
+              offset = prim::cast(offset, wider);
+            }
+            if (extent.ty() != wider) {
+              extent = prim::cast(extent, wider);
+            }
+          }
           ffi::Array<Range> buffer_ranges;
-          auto tv_it = tensor_vars_.find(buffer_var.get());
           if (tv_it == tensor_vars_.end()) {
             buffer_ranges = {Range::FromMinExtent(offset, extent)};
           } else {
@@ -1429,7 +1500,7 @@ struct TileLangThreadSyncPlanner : public ConstrVisitor {
               ffi::Array<PrimExpr> indices;
               PrimType index_dtype = off.ty();
               ICHECK(IsIntType(index_dtype) || IsUIntType(index_dtype))
-                  << "Expected integer offset dtype in tvm_access_ptr, got "
+                  << "Expected integer offset dtype in tl.access_ptr, got "
                   << index_dtype;
               PrimExpr remaining = std::move(off);
               for (size_t i = 0; i < shape.size(); ++i) {
@@ -1483,54 +1554,10 @@ struct TileLangThreadSyncPlanner : public ConstrVisitor {
           }
         }
       }
-      return ConstrVisitor::Visit_(op);
-    }
-
-    if (op->op.same_as(tl::access_ptr()) && op->args.size() == 3U) {
-      if (const auto *load = op->args[0].as<TensorLoadObj>()) {
-        TensorVar tensor = load->source.as_or_throw<TensorVar>();
-        tensor_vars_.insert_or_assign(tensor.get(), tensor);
-        MemoryScope scope = tensor.scope();
-        PrimExpr extent = op->args[1].as_or_throw<PrimExpr>();
-        const auto *flag = op->args[2].as<IntImmObj>();
-        if (flag && Enabled(tensor.get(), scope)) {
-          ICHECK(allow_append_);
-          ffi::Array<PrimExpr> offsets = tensor.ty()->ElemOffset(load->indices);
-          PrimExpr offset =
-              offsets.empty()
-                  ? MakeConst(PrimType::Int(32), 0)
-                  : AddAliasElemOffset(tensor.get(), tensor.dtype(), offsets[0]);
-          AccessEntry e;
-          e.cset = GetConstrSet();
-          e.threads = env_threads_;
-          e.dtype = tensor.dtype();
-          e.buffer = tensor;
-          e.tensor_var = tensor;
-          e.buffer_ranges = {Range::FromMinExtent(offset, extent)};
-          e.is_pointer_access = true;
-          e.is_atomic = (atomic_dst_ptr_depth_ > 0);
-          e.touched = {
-              sym::IntSet::FromRange(Range::FromMinExtent(offset, extent))};
-          e.scope = scope;
-          int64_t flag_val = IntImmVal(flag);
-          if (flag_val & 1) {
-            e.type = kRead;
-            e.is_async_copy = (tma_depth_ > 0 || cp_async_depth_ > 0);
-            curr_stmt_.access.emplace_back(e);
-          }
-          if (flag_val & 2) {
-            e.type = kWrite;
-            e.is_async_copy = (tma_depth_ > 0 || cp_async_depth_ > 0);
-            curr_stmt_.access.emplace_back(e);
-          }
-        }
-        for (const PrimExpr &index : load->indices) {
-          TVM_FFI_S_VISIT_MAYBE_EARLY_RETURN(this->Visit(index));
-        }
-        TVM_FFI_S_VISIT_MAYBE_EARLY_RETURN(this->Visit(op->args[1]));
-        return std::nullopt;
-      }
-      return ConstrVisitor::Visit_(op);
+      TVM_FFI_S_VISIT_MAYBE_EARLY_RETURN(this->Visit(op->args[0]));
+      TVM_FFI_S_VISIT_MAYBE_EARLY_RETURN(this->Visit(op->args[1]));
+      TVM_FFI_S_VISIT_MAYBE_EARLY_RETURN(this->Visit(op->args[2]));
+      return std::nullopt;
     }
 
     if (op->op.same_as(tirx::gpu_storage_sync_op())) {

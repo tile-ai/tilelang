@@ -37,6 +37,7 @@
 #include "ascend/transform/buffer_addresses.h"
 #include "ascend/transform/buffer_alias.h"
 #include "op/builtin.h"
+#include "transform/common/access_ptr_utils.h"
 #include "transform/common/attr.h"
 
 namespace tvm {
@@ -253,10 +254,6 @@ const VarObj *ResolvePointerRoot(const Expr &expr) {
         call->op.same_as(tirx::address_of_op())) {
       if (!call->args.empty()) {
         return ResolvePointerRoot(call->args[0]);
-      }
-    } else if (call->op.same_as(tl::tvm_access_ptr())) {
-      if (call->args.size() >= 2U) {
-        return ResolvePointerRoot(call->args[1]);
       }
     }
   }
@@ -525,39 +522,119 @@ private:
 
   ffi::UnchangedOr<Expr> Mutate_(const CallObj *op,
                                  ffi::InplaceMode mode) final {
-    if (op->op.same_as(tl::tvm_access_ptr())) {
-      // tvm_access_ptr(type_annotation, data, offset, extent, rw_mask)
-      ICHECK_EQ(op->args.size(), 5U);
-      const VarObj *root = ResolvePointerRoot(op->args[1]);
-      if (root != nullptr && IsFp4Var(root)) {
-        if (auto ann = op->args[0].as<PrimExpr>()) {
-          if (IsFp4Scalar(ann.value().ty())) {
-            // Retype the annotation to the packed pair (fp4x2) and halve the
-            // offset/extent into packed-pair (byte) units.
-            Expr data = op->args[1];
-            if (param_vars_.count(root) == 0 ||
-                remapped_tensors.count(root) > 0) {
-              data = Mutate(op->args[1], mode).ValueOrUnchanged(op->args[1]);
-            }
-            PrimExpr offset =
-                Mutate(op->args[2].as_or_throw<PrimExpr>(), mode)
-                    .ValueOrUnchanged(op->args[2].as_or_throw<PrimExpr>());
+    if (op->op.same_as(tl::access_ptr()) && op->args.size() == 3U) {
+      // Form 1: tl.access_ptr(TensorLoad(tv, {idx}), extent, rw_mask)
+      if (const auto *load = op->args[0].as<TensorLoadObj>()) {
+        if (auto tv = load->source.as<TensorVar>()) {
+          if (IsFp4Var(tv.value().get()) && IsFp4Scalar(tv.value().dtype())) {
+            // Mutate_(TensorLoadObj) remaps tv -> new_tv (fp4x2) and halves index.
+            Expr new_load =
+                Mutate(op->args[0], mode).ValueOrUnchanged(op->args[0]);
             PrimExpr extent =
-                Mutate(op->args[3].as_or_throw<PrimExpr>(), mode)
-                    .ValueOrUnchanged(op->args[3].as_or_throw<PrimExpr>());
-            Expr rw_mask = Mutate(op->args[4], mode).ValueOrUnchanged(op->args[4]);
+                Mutate(op->args[1].as_or_throw<PrimExpr>(), mode)
+                    .ValueOrUnchanged(op->args[1].as_or_throw<PrimExpr>());
+            Expr rw_mask =
+                Mutate(op->args[2], mode).ValueOrUnchanged(op->args[2]);
             Type ret_ty = op->ty;
-            if (const auto *pt = ret_ty.as<PtrTypeObj>()) {
+            if (const auto *new_load_obj = new_load.as<TensorLoadObj>()) {
+              if (auto new_tv = new_load_obj->source.as<TensorVar>()) {
+                ret_ty = new_tv.value().ty()->DataPtrType();
+              }
+            } else if (const auto *pt = ret_ty.as<PtrTypeObj>()) {
               ret_ty = PtrType(Fp4x2(), pt->scope);
             }
             return Expr(Call(
                 ret_ty, op->op,
-                {tl::TypeAnnotation(Fp4x2(), op->args[0]->loc), std::move(data),
-                 HalveEven(offset, "fp4 access_ptr offset"),
-                 HalveEven(extent, "fp4 access_ptr extent"),
+                {std::move(new_load), HalveEven(extent, "fp4 access_ptr extent"),
                  std::move(rw_mask)},
                 op->attrs, op->ty_args, op->loc));
           }
+        }
+      } else {
+        // Form 2: tl.access_ptr(ptr_byte_offset / tensor_data_ptr, extent, rw_mask)
+        UnpackedPointerExpr unpacked = UnpackPointerExpr(op->args[0]);
+        const VarObj *root = unpacked.var.has_value()
+                                 ? unpacked.var.value().get()
+                                 : ResolvePointerRoot(op->args[0]);
+        if (root != nullptr && IsFp4Var(root)) {
+          auto elem_ty = GetPtrElementPrimType(op->ty);
+          if (elem_ty.has_value() && IsFp4Scalar(elem_ty.value())) {
+            Type ret_ty = op->ty;
+            if (const auto *pt = ret_ty.as<PtrTypeObj>()) {
+              ret_ty = PtrType(Fp4x2(), pt->scope);
+            }
+            Expr base_ptr = op->args[0];
+            if (unpacked.var.has_value()) {
+              if (auto tv = unpacked.var.value().as<TensorVar>()) {
+                TensorVar new_tv = GetOrCreateRemappedTensor(tv.value());
+                base_ptr = new_tv.data();
+              } else {
+                Expr orig_var = unpacked.var.value();
+                base_ptr = Mutate(orig_var, mode).ValueOrUnchanged(orig_var);
+              }
+              PrimExpr byte_off =
+                  unpacked.has_byte_offset
+                      ? Mutate(unpacked.byte_offset, mode)
+                            .ValueOrUnchanged(unpacked.byte_offset)
+                      : MakeConst(PrimType::Int(64), 0);
+              // Do NOT halve byte_off: Form 2 offsets are already in bytes.
+              base_ptr = MakePtrByteOffset(ret_ty, std::move(base_ptr),
+                                           std::move(byte_off),
+                                           op->args[0]->loc);
+            } else {
+              base_ptr =
+                  Mutate(op->args[0], mode).ValueOrUnchanged(op->args[0]);
+            }
+            PrimExpr extent =
+                Mutate(op->args[1].as_or_throw<PrimExpr>(), mode)
+                    .ValueOrUnchanged(op->args[1].as_or_throw<PrimExpr>());
+            Expr rw_mask =
+                Mutate(op->args[2], mode).ValueOrUnchanged(op->args[2]);
+            return Expr(Call(
+                ret_ty, op->op,
+                {std::move(base_ptr), HalveEven(extent, "fp4 access_ptr extent"),
+                 std::move(rw_mask)},
+                op->attrs, op->ty_args, op->loc));
+          }
+        }
+      }
+    } else if (op->op.same_as(tirx::address_of_op()) &&
+               op->args.size() == 1U) {
+      if (const auto *load = op->args[0].as<TensorLoadObj>()) {
+        if (auto tv = load->source.as<TensorVar>()) {
+          if (IsFp4Var(tv.value().get()) && IsFp4Scalar(tv.value().dtype())) {
+            Expr new_load =
+                Mutate(op->args[0], mode).ValueOrUnchanged(op->args[0]);
+            Type ret_ty = op->ty;
+            if (const auto *new_load_obj = new_load.as<TensorLoadObj>()) {
+              if (auto new_tv = new_load_obj->source.as<TensorVar>()) {
+                ret_ty = new_tv.value().ty()->DataPtrType();
+              }
+            } else if (const auto *pt = ret_ty.as<PtrTypeObj>()) {
+              ret_ty = PtrType(Fp4x2(), pt->scope);
+            }
+            return Expr(Call(ret_ty, op->op, {std::move(new_load)}, op->attrs,
+                             op->ty_args, op->loc));
+          }
+        }
+      }
+    } else if (op->op.same_as(tirx::ptr_byte_offset_op()) &&
+               op->args.size() == 2U) {
+      const VarObj *root = ResolvePointerRoot(op->args[0]);
+      if (root != nullptr && IsFp4Var(root)) {
+        auto elem_ty = GetPtrElementPrimType(op->ty);
+        if (elem_ty.has_value() && IsFp4Scalar(elem_ty.value())) {
+          Type ret_ty = op->ty;
+          if (const auto *pt = ret_ty.as<PtrTypeObj>()) {
+            ret_ty = PtrType(Fp4x2(), pt->scope);
+          }
+          Expr new_base =
+              Mutate(op->args[0], mode).ValueOrUnchanged(op->args[0]);
+          PrimExpr byte_off =
+              Mutate(op->args[1].as_or_throw<PrimExpr>(), mode)
+                  .ValueOrUnchanged(op->args[1].as_or_throw<PrimExpr>());
+          return MakePtrByteOffset(ret_ty, std::move(new_base),
+                                   std::move(byte_off), op->loc);
         }
       }
     } else if (op->op.same_as(tirx::tensor_data_ptr_op()) &&

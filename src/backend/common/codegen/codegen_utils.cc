@@ -202,6 +202,11 @@ std::string StrEscape(const std::string& val) {
 std::optional<PrimType> GetAccessPtrElementType(const Expr& expr) {
   const auto* ptr_call = expr.as<CallObj>();
   if (ptr_call == nullptr) {
+    if (const auto* ptr_ty = expr->ty.as<PtrTypeObj>()) {
+      if (auto elem = ptr_ty->element_type.as<PrimType>()) {
+        return elem.value();
+      }
+    }
     return std::nullopt;
   }
   if (ptr_call->op.same_as(tirx::address_of_op())) {
@@ -209,16 +214,35 @@ std::optional<PrimType> GetAccessPtrElementType(const Expr& expr) {
     ICHECK(buffer_load) << "address_of arg must be TensorLoad";
     return buffer_load->source.as_or_throw<tirx::TensorVar>().dtype();
   }
-  if (ptr_call->op.same_as(tl::tvm_access_ptr())) {
-    ICHECK(!ptr_call->args.empty());
-    return ptr_call->args[0].as_or_throw<PrimExpr>().ty();
-  }
   if (ptr_call->op.same_as(tl::access_ptr())) {
     ICHECK_EQ(ptr_call->args.size(), 3U)
-        << "tl.access_ptr expects 3 args: (TensorLoad, extent, rw_mask)";
-    const auto* buffer_load = ptr_call->args[0].as<TensorLoadObj>();
-    ICHECK(buffer_load) << "tl.access_ptr arg0 must be TensorLoad";
-    return buffer_load->source.as_or_throw<tirx::TensorVar>().dtype();
+        << "tl.access_ptr expects 3 args: (base, extent, rw_mask)";
+    if (const auto* ptr_ty = ptr_call->ty.as<PtrTypeObj>()) {
+      if (auto elem = ptr_ty->element_type.as<PrimType>()) {
+        return elem.value();
+      }
+    }
+    if (const auto* buffer_load = ptr_call->args[0].as<TensorLoadObj>()) {
+      return buffer_load->source.as_or_throw<tirx::TensorVar>().dtype();
+    }
+    return GetAccessPtrElementType(ptr_call->args[0]);
+  }
+  if (ptr_call->op.same_as(tirx::ptr_byte_offset_op()) ||
+      ptr_call->op.same_as(tirx::tensor_data_ptr_op()) ||
+      ptr_call->op.same_as(tirx::reinterpret_op())) {
+    if (const auto* ptr_ty = ptr_call->ty.as<PtrTypeObj>()) {
+      if (auto elem = ptr_ty->element_type.as<PrimType>()) {
+        return elem.value();
+      }
+    }
+    if (ptr_call->op.same_as(tirx::tensor_data_ptr_op()) && !ptr_call->args.empty()) {
+      if (auto tv = ptr_call->args[0].as<tirx::TensorVar>()) {
+        return tv.value().dtype();
+      }
+    }
+    if (!ptr_call->args.empty()) {
+      return GetAccessPtrElementType(ptr_call->args[0]);
+    }
   }
   return std::nullopt;
 }
@@ -237,7 +261,8 @@ int GetTileLangCPAsyncTransferBytes(const CallObj* op) {
   auto dst_elem_type = GetAccessPtrElementType(op->args[0]);
   auto src_elem_type = GetAccessPtrElementType(op->args[1]);
   ICHECK(dst_elem_type.has_value() && src_elem_type.has_value())
-      << "tl::ptx_cp_async expects address_of, tl.access_ptr, or tvm_access_ptr operands";
+      << "tl::ptx_cp_async expects pointer operands (address_of, tl.access_ptr, "
+         "ptr_byte_offset, or tensor_data_ptr)";
 
   int64_t dst_total_bits = num_elems * dst_elem_type.value().bits() * dst_elem_type.value().lanes();
   int64_t src_total_bits = num_elems * src_elem_type.value().bits() * src_elem_type.value().lanes();

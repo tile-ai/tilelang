@@ -80,10 +80,6 @@ ffi::Optional<Var> ExtractTensorOrDataVar(const Expr &expr) {
       if (!call->args.empty()) {
         return ExtractTensorOrDataVar(call->args[0]);
       }
-    } else if (call->op.same_as(tl::tvm_access_ptr())) {
-      if (call->args.size() >= 2U) {
-        return ExtractTensorOrDataVar(call->args[1]);
-      }
     }
   }
   return std::nullopt;

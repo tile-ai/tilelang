@@ -158,63 +158,40 @@ Expr MakeAccessPtrFromRegion(const TensorRegion &region, int rw_mask,
     ICHECK(ndim >= 2) << "Expect buffers with at least 2 dims";
   }
 
-  PrimExpr offset{ffi::UnsafeInit{}};
-  PrimExpr extent{ffi::UnsafeInit{}};
-  if (ndim == 1) {
-    auto axis = region->region[0];
-    offset = axis->begin;
-    extent = axis->extent;
-  } else {
-    // Compute row-major strides
-    std::vector<PrimExpr> strides(ndim, PrimExpr(ffi::UnsafeInit{}));
-    PrimType idx_ty = buf.shape()[0].ty();
-    PrimExpr cur = MakeOne(idx_ty);
-    for (int i = ndim - 1; i >= 0; --i) {
-      strides[i] = cur;
-      cur = cur * buf.shape()[i];
-    }
-    // Offset: sum_{i in [0..ndim-1]} begin_i * stride_i
-    offset = MakeZero(idx_ty);
-    for (int i = 0; i < ndim; ++i) {
-      offset = offset + region->region[i]->begin * strides[i];
-    }
-    // Extent: last two extents product (elements)
-    extent =
-        region->region[ndim - 2]->extent * region->region[ndim - 1]->extent;
+  ffi::Array<PrimExpr> begins;
+  begins.reserve(ndim);
+  for (int i = 0; i < ndim; ++i) {
+    begins.push_back(region->region[i]->begin);
   }
+  PrimExpr extent =
+      ndim == 1
+          ? region->region[0]->extent
+          : region->region[ndim - 2]->extent * region->region[ndim - 1]->extent;
 
-  PrimExpr ptype = TypeAnnotation(buf.dtype());
-  ffi::Array<Expr> acc_args{ptype, buf.data(), offset, extent,
-                            IntImm::Int32(rw_mask)};
-  return Call(buf.ty()->DataPtrType(), tl::tvm_access_ptr(),
-              std::move(acc_args));
+  TensorLoad base_load(buf, std::move(begins), region->loc);
+  return Call(buf.ty()->DataPtrType(), tl::access_ptr(),
+              {std::move(base_load), std::move(extent),
+               IntImm::Int32(rw_mask)},
+              std::nullopt, {}, region->loc);
 }
 
 Expr MakeAccessPtrFromBufferLoad(const TensorLoad &load, int rw_mask) {
   TensorVar buf = load->source.as_or_throw<TensorVar>();
-  int ndim = static_cast<int>(buf.shape().size());
-
-  // Compute offset using row-major layout (iterate in reverse)
-  PrimType idx_ty = buf.ty()->DefaultIndexType();
-  PrimExpr offset = MakeZero(idx_ty);
-  PrimExpr stride = MakeOne(idx_ty);
-
-  for (int i = ndim - 1; i >= 0; --i) {
-    const PrimExpr &index = load->indices[i];
+  ffi::Array<PrimExpr> scalar_indices;
+  scalar_indices.reserve(load->indices.size());
+  for (const PrimExpr &index : load->indices) {
     if (const auto *ramp = index.as<prim::RampObj>()) {
-      offset = offset + ramp->base * stride;
+      scalar_indices.push_back(ramp->base);
+    } else if (const auto *broadcast = index.as<prim::BroadcastObj>()) {
+      scalar_indices.push_back(broadcast->value);
     } else {
-      offset = offset + index * stride;
+      scalar_indices.push_back(index);
     }
-    stride = stride * buf.shape()[i];
   }
-
-  PrimExpr extent = IntImm::Int32(1);
-  PrimExpr ptype = TypeAnnotation(buf.dtype());
-  ffi::Array<Expr> acc_args{ptype, buf.data(), offset, extent,
-                            IntImm::Int32(rw_mask)};
-  return Call(buf.ty()->DataPtrType(), tl::tvm_access_ptr(),
-              std::move(acc_args));
+  TensorLoad base_load(buf, std::move(scalar_indices), load->loc);
+  return Call(buf.ty()->DataPtrType(), tl::access_ptr(),
+              {std::move(base_load), IntImm::Int32(1), IntImm::Int32(rw_mask)},
+              std::nullopt, {}, load->loc);
 }
 
 // Maps TVM PrimType (plus optional logical dtype tag) to CUDA's

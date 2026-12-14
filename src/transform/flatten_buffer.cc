@@ -52,6 +52,7 @@
 #include <utility>
 
 #include "../op/builtin.h"
+#include "common/access_ptr_utils.h"
 #include "common/attr.h"
 #include "common/int64_promoter.h"
 #include "support/check.h"
@@ -649,11 +650,32 @@ class BufferFlattener : public StmtExprMutatorWithConstraintContext {
   }
 
   ffi::UnchangedOr<Expr> Mutate_(const CallObj* op, ffi::InplaceMode inplace_mode) final {
-    if (op->op.same_as(tirx::address_of_op())) {
+    if (op->op.same_as(tirx::address_of_op()) || op->op.same_as(tl::access_ptr())) {
       bool prev = under_address_of_;
       under_address_of_ = true;
       auto res = Parent::Mutate_(op, inplace_mode);
       under_address_of_ = prev;
+      if (op->op.same_as(tl::access_ptr()) && !op->args.empty()) {
+        Call call = std::move(res).ValueOrUnchanged(ffi::GetRef<Expr>(op)).as_or_throw<Call>();
+        if (auto orig_var = ExtractPointerRootVar(op->args[0])) {
+          if (auto orig_tv = orig_var.value().as<TensorVar>()) {
+            if (auto it = flat_map_.find(orig_tv.value()); it != flat_map_.end()) {
+              const FlatInfo& info = it->second;
+              if (info.orig_is_bool &&
+                  ffi::StructuralEqual()(op->ty, orig_tv.value().ty()->DataPtrType())) {
+                Type new_ptr_ty = info.flattened.ty()->DataPtrType();
+                if (!ffi::StructuralEqual()(call->ty, new_ptr_ty)) {
+                  call.CopyOnWrite()->ty = std::move(new_ptr_ty);
+                }
+              }
+            }
+          }
+        }
+        if (call.get() == op) {
+          return ffi::Unchanged();
+        }
+        return call;
+      }
       return res;
     }
 
@@ -711,12 +733,25 @@ class BufferFlattener : public StmtExprMutatorWithConstraintContext {
 
     auto res = Parent::Mutate_(op, inplace_mode);
     Call call = std::move(res).ValueOrUnchanged(ffi::GetRef<Expr>(op)).as_or_throw<Call>();
-    if (call->op.same_as(tl::tvm_access_ptr())) {
-      ICHECK_GE(call->args.size(), 3U) << "tvm_access_ptr must have at least 3 arguments";
-      PrimExpr offset = call->args[2].as_or_throw<PrimExpr>();
-      if (NeedsInt64Promotion(offset)) {
+    if (call->op.same_as(tirx::ptr_byte_offset_op()) && call->args.size() == 2U) {
+      PrimExpr byte_offset = call->args[1].as_or_throw<PrimExpr>();
+      if (NeedsInt64Promotion(byte_offset)) {
         Int64Promoter promoter;
-        call.CopyOnWrite()->args.Set(2, promoter(offset));
+        call.CopyOnWrite()->args.Set(1, promoter(byte_offset));
+      }
+      if (auto orig_var = ExtractPointerRootVar(op->args[0])) {
+        if (auto orig_tv = orig_var.value().as<TensorVar>()) {
+          if (auto it = flat_map_.find(orig_tv.value()); it != flat_map_.end()) {
+            const FlatInfo& info = it->second;
+            if (info.orig_is_bool &&
+                ffi::StructuralEqual()(op->ty, orig_tv.value().ty()->DataPtrType())) {
+              Type new_ptr_ty = info.flattened.ty()->DataPtrType();
+              if (!ffi::StructuralEqual()(call->ty, new_ptr_ty)) {
+                call.CopyOnWrite()->ty = std::move(new_ptr_ty);
+              }
+            }
+          }
+        }
       }
     }
     if (call.get() == op) {

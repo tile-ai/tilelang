@@ -38,6 +38,7 @@
 #include "../op/builtin.h"
 #include "../op/utils.h"
 #include "backend/common/target_utils.h"
+#include "common/access_ptr_utils.h"
 #include "common/loop_vectorization_utils.h"
 #include "loop_vectorize.h"
 #include "support/check.h"
@@ -92,7 +93,6 @@ bool HasTileLangSpecialVectorizeOps(const Stmt &body) {
         if (call->op.same_as(atomic_add_elem_op()) ||
             call->op.same_as(tirx::address_of_op()) ||
             call->op.same_as(tl::access_ptr()) ||
-            call->op.same_as(tl::tvm_access_ptr()) ||
             call->op.same_as(tl::ptx_cp_async())) {
           found = true;
           return ffi::WalkResult::Interrupt();
@@ -105,7 +105,7 @@ bool HasTileLangSpecialVectorizeOps(const Stmt &body) {
 /*!
  * \brief TileLang loop vectorizer extending the shared vectorization helpers
  *        in common/loop_vectorization_utils.h with atomic_add, address_of,
- *        access_ptr, tvm_access_ptr, and ptx_cp_async widening plus whole-body
+ *        access_ptr, and ptx_cp_async widening plus whole-body
  *        scalarization fallback.
  */
 class TLVectorizer : public tirx::StmtExprMutator {
@@ -419,9 +419,6 @@ class TLVectorizer : public tirx::StmtExprMutator {
     }
     if (op->op.same_as(tl::access_ptr())) {
       return MutateTLAccessPtrCall_(op);
-    }
-    if (op->op.same_as(tl::tvm_access_ptr())) {
-      return MutateAccessPtrCall_(op);
     }
     if (op->op.same_as(tl::ptx_cp_async())) {
       return MutatePTXCPAsyncExpr_(op, m);
@@ -748,40 +745,61 @@ class TLVectorizer : public tirx::StmtExprMutator {
                 op->loc);
   }
 
-  // tl.access_ptr(base_load, extent, rw_mask)
-  UnchangedOr<Expr> MutateTLAccessPtrCall_(const CallObj *op) {
-    ICHECK_GE(op->args.size(), 3U);
-    const auto *load = op->args[0].as<TensorLoadObj>();
-    if (!load) {
-      return ffi::Unchanged();
+  Expr SubZeroInPtrExpr_(const Expr &expr, const Map<Var, PrimExpr> &zero_sub) {
+    const auto *call = expr.as<CallObj>();
+    if (!call) {
+      return expr;
     }
-    Array<PrimExpr> new_indices;
-    bool changed = false;
-    Map<Var, PrimExpr> zero_sub{{Var(var_), MakeZero(var_.ty())}};
-    for (const PrimExpr &index : load->indices) {
-      PrimExpr new_index = analyzer_->Simplify(SubstituteMap(index, zero_sub));
-      if (!new_index.same_as(index)) changed = true;
-      new_indices.push_back(std::move(new_index));
+    if ((call->op.same_as(tirx::ptr_byte_offset_op()) ||
+         call->op.same_as(tirx::handle_add_byte_offset_op())) &&
+        call->args.size() == 2U) {
+      Expr new_base = SubZeroInPtrExpr_(call->args[0], zero_sub);
+      PrimExpr off = call->args[1].as_or_throw<PrimExpr>();
+      PrimExpr new_off = analyzer_->Simplify(SubstituteMap(off, zero_sub));
+      if (new_base.same_as(call->args[0]) && new_off.same_as(off)) {
+        return expr;
+      }
+      return MakePtrByteOffset(call->ty, std::move(new_base),
+                               std::move(new_off), call->loc);
     }
-    if (!changed) return ffi::Unchanged();
-    TensorLoad new_load(load->source, std::move(new_indices), load->loc);
-    Array<Expr> new_args = op->args;
-    new_args.Set(0, std::move(new_load));
-    return Call(op->ty, op->op, std::move(new_args), op->attrs, op->ty_args,
-                op->loc);
+    if (call->op.same_as(tirx::reinterpret_op()) && call->args.size() == 1U) {
+      Expr new_inner = SubZeroInPtrExpr_(call->args[0], zero_sub);
+      if (new_inner.same_as(call->args[0])) {
+        return expr;
+      }
+      return Call(call->ty, call->op, {std::move(new_inner)}, call->attrs,
+                  call->ty_args, call->loc);
+    }
+    return expr;
   }
 
-  // tl.tvm_access_ptr(type_annotation, data, offset, extent, rw_mask)
-  UnchangedOr<Expr> MutateAccessPtrCall_(const CallObj *op) {
-    ICHECK_GE(op->args.size(), 5U);
-    PrimExpr offset = op->args[2].as_or_throw<PrimExpr>();
+  // tl.access_ptr(base, extent, rw_mask) - supports Form 1 (TensorLoad) and
+  // Form 2 (native pointer expr with byte offset).
+  UnchangedOr<Expr> MutateTLAccessPtrCall_(const CallObj *op) {
+    ICHECK_GE(op->args.size(), 3U);
     Map<Var, PrimExpr> zero_sub{{Var(var_), MakeZero(var_.ty())}};
-    PrimExpr new_offset = analyzer_->Simplify(SubstituteMap(offset, zero_sub));
-    if (new_offset.same_as(offset)) {
+    if (const auto *load = op->args[0].as<TensorLoadObj>()) {
+      Array<PrimExpr> new_indices;
+      bool changed = false;
+      for (const PrimExpr &index : load->indices) {
+        PrimExpr new_index =
+            analyzer_->Simplify(SubstituteMap(index, zero_sub));
+        if (!new_index.same_as(index)) changed = true;
+        new_indices.push_back(std::move(new_index));
+      }
+      if (!changed) return ffi::Unchanged();
+      TensorLoad new_load(load->source, std::move(new_indices), load->loc);
+      Array<Expr> new_args = op->args;
+      new_args.Set(0, std::move(new_load));
+      return Call(op->ty, op->op, std::move(new_args), op->attrs, op->ty_args,
+                  op->loc);
+    }
+    Expr new_base = SubZeroInPtrExpr_(op->args[0], zero_sub);
+    if (new_base.same_as(op->args[0])) {
       return ffi::Unchanged();
     }
     Array<Expr> new_args = op->args;
-    new_args.Set(2, std::move(new_offset));
+    new_args.Set(0, std::move(new_base));
     return Call(op->ty, op->op, std::move(new_args), op->attrs, op->ty_args,
                 op->loc);
   }
@@ -810,23 +828,28 @@ class TLVectorizer : public tirx::StmtExprMutator {
         max_vec_size = GetMaxAtomicVectorSize(tv.dtype(), tv.scope().name(),
                                               target_.value());
       } else if (auto ptr = dst.as<Call>();
-                 ptr.has_value() &&
-                 ptr.value()->op.same_as(tl::tvm_access_ptr())) {
-        ICHECK_EQ(ptr.value()->args.size(), 5U)
-            << "tvm_access_ptr expects (dtype, data, offset, extent, rw_mask)";
-        PrimType elem_dtype =
-            ptr.value()->args[0].as_or_throw<PrimExpr>().ty();
+                 ptr.has_value() && ptr.value()->op.same_as(tl::access_ptr())) {
+        ICHECK_EQ(ptr.value()->args.size(), 3U)
+            << "tl.access_ptr expects (base, extent, rw_mask)";
+        Optional<PrimType> elem_dtype = GetPtrElementPrimType(ptr.value()->ty);
         String scope = "global";
-        const Expr &data_arg = ptr.value()->args[1];
-        if (const auto *ptr_ty = data_arg->ty.as<PtrTypeObj>()) {
+        if (const auto *ptr_ty = ptr.value()->ty.as<PtrTypeObj>()) {
           scope = ptr_ty->scope.name();
-        } else if (const auto *tv = data_arg.as<VarObj>()) {
-          if (const auto *tty = tv->ty.as<TensorTypeObj>()) {
-            scope = tty->scope.name();
+        }
+        if (!elem_dtype.has_value() || elem_dtype.value().IsVoid()) {
+          if (auto root = ExtractPointerRootVar(ptr.value()->args[0])) {
+            if (auto tv = root.value().as<TensorVar>()) {
+              elem_dtype = tv.value().dtype();
+              if (ptr.value()->ty.as<PtrTypeObj>() == nullptr) {
+                scope = tv.value().scope().name();
+              }
+            }
           }
         }
-        max_vec_size =
-            GetMaxAtomicVectorSize(elem_dtype, scope, target_.value());
+        ICHECK(elem_dtype.has_value() && !elem_dtype.value().IsVoid())
+            << "Cannot determine element dtype for atomic destination: " << dst;
+        max_vec_size = GetMaxAtomicVectorSize(elem_dtype.value(), scope,
+                                              target_.value());
       } else {
         LOG(FATAL) << "Unsupported atomic destination: " << dst;
       }
@@ -849,17 +872,22 @@ class TLVectorizer : public tirx::StmtExprMutator {
     if (ptr_call == nullptr) {
       return std::nullopt;
     }
-    if (ptr_call->op.same_as(tl::tvm_access_ptr())) {
-      ICHECK(!ptr_call->args.empty());
-      PrimType dtype = ptr_call->args[0].as_or_throw<PrimExpr>().ty();
-      return dtype.bits() * dtype.lanes();
-    }
     if (ptr_call->op.same_as(tl::access_ptr())) {
       ICHECK_GE(ptr_call->args.size(), 3U);
-      const auto *load = ptr_call->args[0].as<TensorLoadObj>();
-      ICHECK(load) << "tl.access_ptr arg0 must be TensorLoad";
-      PrimType dtype = load->source.as_or_throw<TensorVar>().dtype();
-      return dtype.bits() * dtype.lanes();
+      if (auto elem_ty = GetPtrElementPrimType(ptr_call->ty);
+          elem_ty.has_value() && !elem_ty.value().IsVoid()) {
+        return elem_ty.value().bits() * elem_ty.value().lanes();
+      }
+      if (const auto *load = ptr_call->args[0].as<TensorLoadObj>()) {
+        PrimType dtype = load->source.as_or_throw<TensorVar>().dtype();
+        return dtype.bits() * dtype.lanes();
+      }
+      if (auto root = ExtractPointerRootVar(ptr_call->args[0])) {
+        if (auto tv = root.value().as<TensorVar>()) {
+          PrimType dtype = tv.value().dtype();
+          return dtype.bits() * dtype.lanes();
+        }
+      }
     }
     return std::nullopt;
   }

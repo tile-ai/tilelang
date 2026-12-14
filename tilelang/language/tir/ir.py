@@ -80,7 +80,6 @@ pow = _tir_op.pow  # pylint: disable=redefined-builtin
 reinterpret = _tir_op.reinterpret
 ret = _tir_op.ret
 round = _tir_op.round  # pylint: disable=redefined-builtin
-tvm_access_ptr = _tir_op.tvm_access_ptr
 tvm_storage_sync = _tir_op.tvm_storage_sync
 tvm_thread_allreduce = _tir_op.tvm_thread_allreduce
 ptx_wait_group = _tir_op.ptx_wait_group
@@ -183,7 +182,6 @@ __all__ = (
     "ret",
     "round",
     "thread_binding",
-    "tvm_access_ptr",
     "tvm_storage_sync",
     "tvm_thread_allreduce",
 )

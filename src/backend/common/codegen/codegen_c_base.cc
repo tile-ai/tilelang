@@ -46,6 +46,7 @@
 
 #include "backend/common/codegen/codegen_utils.h"
 #include "op/builtin.h"
+#include "transform/common/access_ptr_utils.h"
 
 namespace tvm {
 namespace tl {
@@ -731,43 +732,6 @@ void CodeGenC::Dispatch_(const CallObj* op, std::ostream& os) {  // NOLINT(*)
       TVM_FFI_ICHECK(buffer && buffer->ty.as<TensorTypeObj>())
           << "tensor_data_ptr expects a Var with TensorType";
       os << GetVarID(buffer);
-    } else if (op->op.same_as(tl::tvm_access_ptr())) {
-      TVM_FFI_ICHECK_EQ(op->args.size(), 5U);
-      PrimType dtype = op->args[0].as_or_throw<PrimExpr>().ty();
-      const VarObj* buffer_var = op->args[1].as<VarObj>();
-      if (const auto* dcall = op->args[1].as<CallObj>();
-          dcall && dcall->op.same_as(tirx::tensor_data_ptr_op()) && dcall->args.size() == 1U) {
-        buffer_var = dcall->args[0].as<VarObj>();
-      }
-      PrimExpr offset = op->args[2].as_or_throw<PrimExpr>();
-      std::string vid = buffer_var != nullptr ? GetVarID(buffer_var) : PrintExpr(op->args[1]);
-      ffi::Optional<runtime::MemoryScope> scope;
-      if (buffer_var != nullptr && alloc_storage_scope_.count(buffer_var)) {
-        scope = alloc_storage_scope_.at(buffer_var);
-      }
-      bool is_vol = buffer_var != nullptr && IsVolatile(buffer_var);
-      bool type_matches = buffer_var != nullptr && HandleTypeMatch(buffer_var, dtype);
-      std::string base_ptr;
-      if (type_matches && !is_vol) {
-        base_ptr = vid;
-      } else {
-        std::ostringstream ptr_os;
-        ptr_os << "((";
-        if (is_vol) {
-          ptr_os << "volatile ";
-        }
-        if (scope.has_value() && IsScopePartOfType()) {
-          PrintStorageScope(*scope, ptr_os);
-        }
-        PrintType(dtype, ptr_os);
-        ptr_os << "*)" << vid << ")";
-        base_ptr = ptr_os.str();
-      }
-      if (tl::IsConstInt(offset, 0)) {
-        os << base_ptr;
-      } else {
-        os << "(" << base_ptr << " + " << PrintExpr(offset) << ")";
-      }
     } else if (op->op.same_as(builtin_call_extern_) || op->op.same_as(builtin_call_pure_extern_)) {
       TVM_FFI_ICHECK_GE(op->args.size(), 1U);
       auto func = op->args[0].as_or_throw<StringImm>();
@@ -830,18 +794,15 @@ void CodeGenC::Dispatch_(const CallObj* op, std::ostream& os) {  // NOLINT(*)
         if (const prim::RampObj* ramp = index.as<prim::RampObj>()) {
           index = ramp->base;
         }
-        const VarObj* data = load->source.as_or_throw<tvm::tirx::TensorVar>().get();
-        if (pointer_offset_vars_.count(data) &&
-            HandleTypeMatch(data, load->source.as_or_throw<tvm::tirx::TensorVar>().dtype()) &&
-            !IsVolatile(data)) {
+        const auto tv = load->source.as_or_throw<tvm::tirx::TensorVar>();
+        const VarObj* data = tv.get();
+        if (tv.dtype().bits() >= 8 && pointer_offset_vars_.count(data) &&
+            HandleTypeMatch(data, tv.dtype()) && !IsVolatile(data)) {
           os << "(" << GetVarID(data) << " + ";
           this->PrintExpr(index, os);
           os << ")";
         } else {
-          os << "(&("
-             << GetBufferRef(load->ty.as_or_throw<PrimType>(),
-                             load->source.as_or_throw<tvm::tirx::TensorVar>().get(), index)
-             << "))";
+          os << "(&(" << GetBufferRef(load->ty.as_or_throw<PrimType>(), data, index) << "))";
         }
       } else {
         auto* var = op->args[0].as<tvm::VarObj>();
@@ -864,16 +825,33 @@ void CodeGenC::Dispatch_(const CallObj* op, std::ostream& os) {  // NOLINT(*)
     } else if (op->op.same_as(tirx::ptr_byte_offset_op())) {
       TVM_FFI_ICHECK_EQ(op->args.size(), 2U);
       const auto& pointer_type = op->ty.as_or_throw<PtrType>();
-      os << "((";
-      if (IsScopePartOfType()) PrintStorageScope(pointer_type->scope, os);
-      PrintType(pointer_type->element_type, os);
-      os << "*)(((";
-      if (IsScopePartOfType()) PrintStorageScope(pointer_type->scope, os);
-      os << "char*)";
-      this->PrintExpr(op->args[0], os);
-      os << ") + ";
-      this->PrintExpr(op->args[1], os);
-      os << "))";
+      bool is_vol = false;
+      if (auto root_var = tl::ExtractPointerRootVar(op->args[0])) {
+        is_vol = IsVolatile(root_var.value().get());
+      }
+      const PrimExpr byte_off = op->args[1].as_or_throw<PrimExpr>();
+      if (tl::IsConstInt(byte_off, 0)) {
+        os << "((";
+        if (is_vol) os << "volatile ";
+        if (IsScopePartOfType()) PrintStorageScope(pointer_type->scope, os);
+        PrintType(pointer_type->element_type, os);
+        os << "*)";
+        this->PrintExpr(op->args[0], os);
+        os << ")";
+      } else {
+        os << "((";
+        if (is_vol) os << "volatile ";
+        if (IsScopePartOfType()) PrintStorageScope(pointer_type->scope, os);
+        PrintType(pointer_type->element_type, os);
+        os << "*)(((";
+        if (is_vol) os << "volatile ";
+        if (IsScopePartOfType()) PrintStorageScope(pointer_type->scope, os);
+        os << "char*)";
+        this->PrintExpr(op->args[0], os);
+        os << ") + ";
+        this->PrintExpr(byte_off, os);
+        os << "))";
+      }
     } else if (op->op.same_as(tirx::handle_add_byte_offset_op())) {
       TVM_FFI_ICHECK_EQ(op->args.size(), 2U);
       os << "((void*)((char*)";

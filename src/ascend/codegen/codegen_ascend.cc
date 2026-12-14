@@ -41,6 +41,7 @@
 #include "support/analyzer_context.h"
 #include "op/tl_ops.h"
 #include "support/prim_expr_utils.h"
+#include "transform/common/access_ptr_utils.h"
 #include "transform/common/assume.h"
 #include "transform/common/attr.h"
 
@@ -1915,50 +1916,28 @@ bool CodeGenTileLangAscend::EmitSimdMergingCall(const CallObj *op,
   std::string resolved_name =
       ResolveSimdIntrinsicName_(GetRef<Call>(op), dtype);
   const auto *destination = op->args[0].as<CallObj>();
-  auto extract_tvm_access_ptr_var = [](const Expr &arg) -> const VarObj * {
-    if (const auto *var = arg.as<VarObj>()) {
-      return var;
-    }
-    if (const auto *dcall = arg.as<CallObj>();
-        dcall && dcall->op.same_as(tirx::tensor_data_ptr_op()) &&
-        dcall->args.size() == 1U) {
-      return dcall->args[0].as<VarObj>();
-    }
-    return nullptr;
-  };
   const VarObj *dest_var = nullptr;
-  if (destination != nullptr) {
-    if ((destination->op.same_as(tirx::address_of_op()) ||
-         destination->op.same_as(tl::access_ptr())) &&
-        !destination->args.empty()) {
-      if (const auto *load = destination->args[0].as<TensorLoadObj>()) {
-        if (auto tv = load->source.as<TensorVar>()) {
-          dest_var = tv.value().get();
-        } else {
-          dest_var = load->source.as<VarObj>();
-        }
-      } else if (const auto *var = destination->args[0].as<VarObj>()) {
-        dest_var = var;
-      }
-    } else if (destination->op.same_as(tl::tvm_access_ptr()) &&
-               destination->args.size() >= 2U) {
-      dest_var = extract_tvm_access_ptr_var(destination->args[1]);
-    }
+  if (auto root_opt = tl::ExtractPointerRootVar(op->args[0])) {
+    dest_var = root_opt.value().get();
   }
   if (intrinsic_name == "vdup") {
     // Scalar broadcast overloads are selected by the destination vector type.
-    ICHECK(destination &&
-           (((destination->op.same_as(tirx::address_of_op()) ||
-              destination->op.same_as(tl::access_ptr())) &&
-             !destination->args.empty()) ||
-            (destination->op.same_as(tl::tvm_access_ptr()) &&
-             destination->args.size() >= 3U)))
+    const bool is_valid_dest =
+        destination != nullptr &&
+        (((destination->op.same_as(tirx::address_of_op()) ||
+           destination->op.same_as(tl::access_ptr()) ||
+           destination->op.same_as(tirx::tensor_data_ptr_op())) &&
+          !destination->args.empty()) ||
+         (destination->op.same_as(tirx::ptr_byte_offset_op()) &&
+          destination->args.size() == 2U));
+    ICHECK(is_valid_dest)
         << "Legalized MODE_MERGING vdup destination must be address_of, "
-           "tl.access_ptr, or tl.tvm_access_ptr, got "
+           "tl.access_ptr, tensor_data_ptr, or ptr_byte_offset, got "
         << op->args[0];
-    if (destination->op.same_as(tl::tvm_access_ptr())) {
-      if (auto prim = destination->args[0]->ty.as<PrimType>()) {
-        dtype = prim.value();
+    if (destination->op.same_as(tirx::ptr_byte_offset_op()) ||
+        destination->op.same_as(tirx::tensor_data_ptr_op())) {
+      if (auto elem_ty = tl::GetPtrElementPrimType(destination->ty)) {
+        dtype = elem_ty.value();
       } else if (dest_var != nullptr) {
         if (const auto *tt = dest_var->ty.as<TensorTypeObj>()) {
           dtype = tt->dtype;
@@ -1974,6 +1953,10 @@ bool CodeGenTileLangAscend::EmitSimdMergingCall(const CallObj *op,
         LOG(FATAL) << "Cannot infer vdup destination dtype from "
                    << op->args[0];
       }
+    } else if (auto elem_ty = tl::GetPtrElementPrimType(destination->ty);
+               !destination->args[0]->ty.as<PrimTypeObj>() &&
+               elem_ty.has_value()) {
+      dtype = elem_ty.value();
     } else {
       dtype = destination->args[0]->ty.as_or_throw<PrimType>();
     }
@@ -2012,11 +1995,11 @@ bool CodeGenTileLangAscend::EmitSimdMergingCall(const CallObj *op,
   os << (use_wrapper ? "simd_inst::" : "::") << resolved_name << "(";
   if (is_local_var_buffer(dest_var)) {
     if (destination != nullptr &&
-        destination->op.same_as(tl::tvm_access_ptr()) &&
-        destination->args.size() >= 3U) {
-      PrimExpr offset = destination->args[2].as_or_throw<PrimExpr>();
+        destination->op.same_as(tirx::ptr_byte_offset_op()) &&
+        destination->args.size() >= 2U) {
+      PrimExpr offset = destination->args[1].as_or_throw<PrimExpr>();
       ICHECK(tl::IsConstInt(offset, 0))
-          << "local.var tvm_access_ptr expects zero offset, got " << offset;
+          << "local.var ptr_byte_offset expects zero offset, got " << offset;
     }
     os << GetVarID(dest_var);
   } else {
@@ -2817,10 +2800,10 @@ void CodeGenTileLangAscend::Dispatch_(const CallObj *op, std::ostream &os) {
         }
         os << ")";
       } else if (is_fp4_ptr) {
-        // Packed fp4 (float4_e2m1fnx2): the tvm_access_ptr lowering scaled the
-        // offset by lanes and wrapped a Ramp (treating the packed pair as a
-        // 2-wide vector). Recover the scalar byte index (ramp base / lanes) and
-        // emit a plain 1-byte pointer
+        // Packed fp4 (float4_e2m1fnx2): vectorization / Ramp lowering may
+        // scale the offset by lanes and wrap a Ramp (treating the packed pair
+        // as a 2-wide vector). Recover the scalar byte index (ramp base /
+        // lanes) and emit a plain 1-byte pointer
         // `(&(((scope float4_e2m1x2_t*)var)[byte]))`.
         PrimExpr index = load->indices[0];
         int lanes = index.ty().lanes();
@@ -2850,32 +2833,6 @@ void CodeGenTileLangAscend::Dispatch_(const CallObj *op, std::ostream &os) {
           << "tl.access_ptr expects TensorLoad as args[0], got " << op->args[0];
       CodeGenC::Dispatch_(op, os);
     }
-  } else if (op->op.same_as(tl::tvm_access_ptr())) {
-    ICHECK_EQ(op->args.size(), 5U);
-    const VarObj *buffer_var = op->args[1].as<VarObj>();
-    if (const auto *dcall = op->args[1].as<CallObj>();
-        dcall && dcall->op.same_as(tirx::tensor_data_ptr_op()) &&
-        dcall->args.size() == 1U) {
-      buffer_var = dcall->args[0].as<VarObj>();
-    }
-    if (buffer_var != nullptr) {
-      auto scope_it = alloc_storage_scope_.find(buffer_var);
-      const bool is_local_var =
-          (scope_it != alloc_storage_scope_.end() &&
-           scope_it->second.name() == "local.var") ||
-          (buffer_var->ty.as<TensorTypeObj>() != nullptr &&
-           buffer_var->ty.as<TensorTypeObj>()->scope.name() == "local.var") ||
-          (buffer_var->ty.as<PtrTypeObj>() != nullptr &&
-           buffer_var->ty.as<PtrTypeObj>()->scope.name() == "local.var");
-      if (is_local_var) {
-        PrimExpr offset = op->args[2].as_or_throw<PrimExpr>();
-        ICHECK(tl::IsConstInt(offset, 0))
-            << "local.var tvm_access_ptr expects zero offset, got " << offset;
-        os << "(&(" << GetVarID(buffer_var) << "))";
-        return;
-      }
-    }
-    CodeGenC::Dispatch_(op, os);
   }
   // --- Scalar GM dcache bypass intrinsics ---
   else if (op->op.same_as(tl::ascend_read_gm_bypass_dcache())) {

@@ -602,17 +602,25 @@ def test_fp4_logical_units_and_packing():
 
     mod = _module(ir.SeqStmt([alloc, _evaluate(call)]))
     mod = ascend.LegalizePTOVMIMemoryAccess()(mod)
-    mod = tilelang.transform.LowerAccessPtr()(mod)
     mod = ascend.RewriteFp4ToFp4x2()(mod)
     # The production pipeline simplifies right after the FP4 rewrite
     # (tilelang/ascend/pipeline.py), so a host-only check reproduces that step.
     mod = tilelang.transform.Simplify()(mod)
     (packed,) = _vmi_calls(mod)
     packed_ptr = packed.args[0]
-    assert isinstance(packed_ptr, ir.Call) and packed_ptr.op.name == "tl.tvm_access_ptr"
-    assert _constant(packed_ptr.args[2]) == 16
-    assert _constant(packed_ptr.args[3]) == 64
+    assert isinstance(packed_ptr, ir.Call) and packed_ptr.op.name == "tl.access_ptr"
+    assert isinstance(packed_ptr.args[0], ir.TensorLoad)
+    assert _constant(packed_ptr.args[0].indices[0]) == 16
+    assert _constant(packed_ptr.args[1]) == 64
     assert _constant(packed.args[1]) == 8
+
+    lowered = tilelang.transform.LowerAccessPtr()(mod)
+    (lowered_call,) = _vmi_calls(lowered)
+    lowered_ptr = lowered_call.args[0]
+    assert isinstance(lowered_ptr, ir.Call) and lowered_ptr.op.name == "tirx.address_of"
+    assert isinstance(lowered_ptr.args[0], ir.TensorLoad)
+    assert _constant(lowered_ptr.args[0].indices[0]) == 16
+    assert _constant(lowered_call.args[1]) == 8
 
     with pytest.raises(RuntimeError, match="even FP4"):
         _run(

@@ -11,8 +11,17 @@ from tvm_tirx import ir, tirx
 auto_target = tvm.target.Target(determine_target("auto"))
 
 
-def _type_ann(dtype):
-    return T.call_intrin(dtype, "tl.type_annotation")
+def _smem_fp16_ptr(buf, elem_offset, extent, rw_mask):
+    fp16_ptr_ty = ir.PtrType(ir.PrimType("float16"), "shared.dyn")
+    return ir.Call(
+        ir.Op.get("tl.access_ptr"),
+        [
+            tirx.ptr_byte_offset(buf.data, elem_offset * 2, ty=fp16_ptr_ty),
+            ir.IntImm("int32", extent),
+            ir.IntImm("int32", rw_mask),
+        ],
+        ty=fp16_ptr_ty,
+    )
 
 
 def _check(original, transformed):
@@ -36,8 +45,8 @@ def test_async_to_generic_no_double_fence():
             A_shared = T.alloc_shared((1024,), T.uint8, scope="shared.dyn")
             B_shared = T.alloc_shared((1024,), T.uint8, scope="shared.dyn")
             T.ptx_cp_async(
-                T.tvm_access_ptr(_type_ann(T.uint8), A_shared.data, 0, 16, 2),
-                T.tvm_access_ptr(_type_ann(T.uint8), B_shared.data, 0, 16, 1),
+                T.access_ptr(A_shared[0], "w", 16),
+                T.access_ptr(B_shared[0], "r", 16),
                 16,
             )
             T.fence_proxy_async()
@@ -77,8 +86,8 @@ def test_cp_async_then_wgmma_injects_fence_proxy():
             desc_b = T.alloc_descriptor("wgmma")
             C_local = T.alloc_local((32,), T.float16)
             T.ptx_cp_async(
-                T.tvm_access_ptr(_type_ann(T.uint8), A_shared.data, 0, 16, 2),
-                T.tvm_access_ptr(_type_ann(T.uint8), B_global.data, 0, 16, 1),
+                T.access_ptr(A_shared[0], "w", 16),
+                T.access_ptr(B_global[0], "r", 16),
                 16,
             )
             T.warpgroup_arrive()
@@ -110,8 +119,8 @@ def test_cp_async_then_wgmma_injects_fence_proxy():
             desc_b = T.alloc_descriptor("wgmma")
             C_local = T.alloc_local((32,), T.float16)
             T.ptx_cp_async(
-                T.tvm_access_ptr(_type_ann(T.uint8), A_shared.data, 0, 16, 2),
-                T.tvm_access_ptr(_type_ann(T.uint8), B_global.data, 0, 16, 1),
+                T.access_ptr(A_shared[0], "w", 16),
+                T.access_ptr(B_global[0], "r", 16),
                 16,
             )
             T.warpgroup_arrive()
@@ -183,7 +192,7 @@ def test_unknown_extern_shared_store_then_wgmma_injects_fence_proxy():
                 T.call_extern(
                     "handle",
                     "custom_smem_store",
-                    T.tvm_access_ptr(_type_ann(T.float16), smem.data, 0, 16, 2),
+                    T.access_ptr(smem[0], "w", 16),
                 )
             )
             T.warpgroup_arrive()
@@ -217,7 +226,7 @@ def test_unknown_extern_shared_store_then_wgmma_injects_fence_proxy():
                 T.call_extern(
                     "handle",
                     "custom_smem_store",
-                    T.tvm_access_ptr(_type_ann(T.float16), smem.data, 0, 16, 2),
+                    T.access_ptr(smem[0], "w", 16),
                 )
             )
             T.warpgroup_arrive()
@@ -453,7 +462,7 @@ def test_shared_barrier_ops_do_not_trigger_fence_proxy():
             T.tma_load(
                 A_desc,
                 mbarrier[0],
-                T.tvm_access_ptr(_type_ann(T.uint8), smem.data, 0, 16, 2),
+                T.access_ptr(smem[0], "w", 16),
                 0,
                 0,
                 0,
@@ -504,7 +513,7 @@ def test_shared_barrier_ops_do_not_trigger_fence_proxy():
             T.tma_load(
                 A_desc,
                 mbarrier[0],
-                T.tvm_access_ptr(_type_ann(T.uint8), smem.data, 0, 16, 2),
+                T.access_ptr(smem[0], "w", 16),
                 0,
                 0,
                 0,
@@ -600,7 +609,7 @@ def test_regression_0219_fence_no_fence_inserted():
                                             T.tma_load(
                                                 A_desc,
                                                 mbarrier[ko % 3],
-                                                T.tvm_access_ptr(_type_ann("float16"), buf_dyn_shmem.data, ko % 3 * 4096, 4096, 2),
+                                                _smem_fp16_ptr(buf_dyn_shmem, ko % 3 * 4096, 4096, 2),
                                                 ko * 32,
                                                 by * 128,
                                                 0,
@@ -610,13 +619,7 @@ def test_regression_0219_fence_no_fence_inserted():
                                             T.tma_load(
                                                 B_desc,
                                                 mbarrier[ko % 3],
-                                                T.tvm_access_ptr(
-                                                    _type_ann("float16"),
-                                                    buf_dyn_shmem.data,
-                                                    12288 + ko % 3 * 4096,
-                                                    2048,
-                                                    2,
-                                                ),
+                                                _smem_fp16_ptr(buf_dyn_shmem, 12288 + ko % 3 * 4096, 2048, 2),
                                                 bx * 128,
                                                 ko * 32,
                                                 0,
@@ -624,13 +627,7 @@ def test_regression_0219_fence_no_fence_inserted():
                                             T.tma_load(
                                                 B_desc,
                                                 mbarrier[ko % 3],
-                                                T.tvm_access_ptr(
-                                                    _type_ann("float16"),
-                                                    buf_dyn_shmem.data,
-                                                    12288 + (ko % 3 * 4096 + 2048),
-                                                    2048,
-                                                    2,
-                                                ),
+                                                _smem_fp16_ptr(buf_dyn_shmem, 12288 + (ko % 3 * 4096 + 2048), 2048, 2),
                                                 bx * 128 + 64,
                                                 ko * 32,
                                                 0,
@@ -645,7 +642,7 @@ def test_regression_0219_fence_no_fence_inserted():
                                         desc_a_2 = T.match_buffer(desc_a.data, (1,), "uint64", scope="local.descriptor.wgmma")
                                         T.initialize_wgmma_descriptor(
                                             desc_a_2[0],
-                                            T.tvm_access_ptr(_type_ann("float16"), buf_dyn_shmem.data, ko % 3 * 4096, 4096, 1),
+                                            _smem_fp16_ptr(buf_dyn_shmem, ko % 3 * 4096, 4096, 1),
                                             2,
                                             1,
                                             32,
@@ -653,7 +650,7 @@ def test_regression_0219_fence_no_fence_inserted():
                                         desc_b_2 = T.match_buffer(desc_b.data, (1,), "uint64", scope="local.descriptor.wgmma")
                                         T.initialize_wgmma_descriptor(
                                             desc_b_2[0],
-                                            T.tvm_access_ptr(_type_ann("float16"), buf_dyn_shmem.data, 12288 + ko % 3 * 4096, 4096, 1),
+                                            _smem_fp16_ptr(buf_dyn_shmem, 12288 + ko % 3 * 4096, 4096, 1),
                                             1,
                                             256,
                                             64,
@@ -760,7 +757,7 @@ def test_regression_0219_fence_no_fence_inserted():
                                             T.tma_load(
                                                 A_desc,
                                                 mbarrier[ko % 3],
-                                                T.tvm_access_ptr(_type_ann("float16"), buf_dyn_shmem.data, ko % 3 * 4096, 4096, 2),
+                                                _smem_fp16_ptr(buf_dyn_shmem, ko % 3 * 4096, 4096, 2),
                                                 ko * 32,
                                                 by * 128,
                                                 0,
@@ -770,13 +767,7 @@ def test_regression_0219_fence_no_fence_inserted():
                                             T.tma_load(
                                                 B_desc,
                                                 mbarrier[ko % 3],
-                                                T.tvm_access_ptr(
-                                                    _type_ann("float16"),
-                                                    buf_dyn_shmem.data,
-                                                    12288 + ko % 3 * 4096,
-                                                    2048,
-                                                    2,
-                                                ),
+                                                _smem_fp16_ptr(buf_dyn_shmem, 12288 + ko % 3 * 4096, 2048, 2),
                                                 bx * 128,
                                                 ko * 32,
                                                 0,
@@ -784,13 +775,7 @@ def test_regression_0219_fence_no_fence_inserted():
                                             T.tma_load(
                                                 B_desc,
                                                 mbarrier[ko % 3],
-                                                T.tvm_access_ptr(
-                                                    _type_ann("float16"),
-                                                    buf_dyn_shmem.data,
-                                                    12288 + (ko % 3 * 4096 + 2048),
-                                                    2048,
-                                                    2,
-                                                ),
+                                                _smem_fp16_ptr(buf_dyn_shmem, 12288 + (ko % 3 * 4096 + 2048), 2048, 2),
                                                 bx * 128 + 64,
                                                 ko * 32,
                                                 0,
@@ -805,7 +790,7 @@ def test_regression_0219_fence_no_fence_inserted():
                                         desc_a_2 = T.match_buffer(desc_a.data, (1,), "uint64", scope="local.descriptor.wgmma")
                                         T.initialize_wgmma_descriptor(
                                             desc_a_2[0],
-                                            T.tvm_access_ptr(_type_ann("float16"), buf_dyn_shmem.data, ko % 3 * 4096, 4096, 1),
+                                            _smem_fp16_ptr(buf_dyn_shmem, ko % 3 * 4096, 4096, 1),
                                             2,
                                             1,
                                             32,
@@ -813,7 +798,7 @@ def test_regression_0219_fence_no_fence_inserted():
                                         desc_b_2 = T.match_buffer(desc_b.data, (1,), "uint64", scope="local.descriptor.wgmma")
                                         T.initialize_wgmma_descriptor(
                                             desc_b_2[0],
-                                            T.tvm_access_ptr(_type_ann("float16"), buf_dyn_shmem.data, 12288 + ko % 3 * 4096, 4096, 1),
+                                            _smem_fp16_ptr(buf_dyn_shmem, 12288 + ko % 3 * 4096, 4096, 1),
                                             1,
                                             256,
                                             64,
@@ -885,7 +870,7 @@ def test_ldmatrix_then_wgmma_does_not_inject_fence_proxy():
                 ir.Op.get("tl.ptx_ldmatrix"),
                 T.int32(0),
                 1,
-                T.tvm_access_ptr(_type_ann(T.float16), smem.data, 0, 16, 1),
+                T.access_ptr(smem[0], "r", 16),
                 regs.data,
             )
             T.warpgroup_arrive()
@@ -925,7 +910,7 @@ def test_stmatrix_then_wgmma_injects_fence_proxy():
                 ir.Op.get("tl.ptx_stmatrix"),
                 T.int32(0),
                 1,
-                T.tvm_access_ptr(_type_ann(T.float16), smem.data, 0, 16, 2),
+                T.access_ptr(smem[0], "w", 16),
                 T.int32(0),
             )
             T.warpgroup_arrive()
@@ -960,7 +945,7 @@ def test_stmatrix_then_wgmma_injects_fence_proxy():
                 ir.Op.get("tl.ptx_stmatrix"),
                 T.int32(0),
                 1,
-                T.tvm_access_ptr(_type_ann(T.float16), smem.data, 0, 16, 2),
+                T.access_ptr(smem[0], "w", 16),
                 T.int32(0),
             )
             T.warpgroup_arrive()

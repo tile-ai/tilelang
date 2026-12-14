@@ -180,7 +180,7 @@ def LegalizeSafeMemoryAccess():
 
 
 def LowerAccessPtr():
-    """Lower TileLang frontend `tl.access_ptr` to `tir.builtin.tvm_access_ptr`.
+    """Lower TileLang `tl.access_ptr` to native `tirx.address_of` / `tirx.ptr_byte_offset` / `tirx.tensor_data_ptr`.
 
     Returns
     -------

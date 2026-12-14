@@ -254,9 +254,8 @@ private:
                        int access_mask) {
     PrimExpr visited_base =
         this->Mutate(base, InplaceMode::kDisallow).ValueOrUnchanged(base);
-    PrimExpr ptype = TypeAnnotation(buffer.dtype());
-    return Call(buffer.ty()->DataPtrType(), tl::tvm_access_ptr(),
-                {ptype, buffer.data(), visited_base, IntImm::Int32(1),
+    return Call(buffer.ty()->DataPtrType(), tl::access_ptr(),
+                {TensorLoad(buffer, {visited_base}), IntImm::Int32(1),
                  IntImm::Int32(access_mask)});
   }
 

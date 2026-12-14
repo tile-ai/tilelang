@@ -21,6 +21,7 @@
 #include "layout/layout.h"
 #include "op/utils.h"
 #include "span_utils.h"
+#include "transform/common/access_ptr_utils.h"
 #include "transform/common/loop_fusion_utils.h"
 #include "transform/loop_partition.h"
 
@@ -72,13 +73,6 @@ bool IsValidTMAReduceAddDtype(const PrimType &dtype,
   }
   return dtype.MatchesElementType(DLDataTypeCode::kDLUInt, 32) ||
          dtype.MatchesElementType(DLDataTypeCode::kDLUInt, 64);
-}
-
-Expr MakeTvmAccessPtr(const TensorVar &tensor, int rw_mask, PrimExpr offset,
-                      PrimExpr extent) {
-  return Call(tensor.ty()->DataPtrType(), tl::tvm_access_ptr(),
-              {TypeAnnotation(tensor.dtype()), tensor.data(), std::move(offset),
-               std::move(extent), IntImm::Int32(rw_mask)});
 }
 
 struct TMAAtomicAddPlan {
@@ -359,9 +353,11 @@ struct AtomicAdd {
       Array<Expr> args;
       args.reserve(desc.rank + 4);
       args.push_back(create_descriptor);
-      args.push_back(MakeTvmAccessPtr(shared_tensor, /*rw_mask=read*/ 1,
-                                      plan.SharedOffset(rest_idx),
-                                      total_elements));
+      args.push_back(MakeAccessPtrFromByteOffset(
+          shared_tensor,
+          ElemOffsetToByteOffset(plan.SharedOffset(rest_idx),
+                                 shared_tensor.dtype()),
+          total_elements, /*rw_mask=read*/ 1));
       for (const auto &coord : plan.TmaCoords(rest_idx))
         args.push_back(coord);
       args.push_back(IntImm::Int32(1)); // reduce (add)

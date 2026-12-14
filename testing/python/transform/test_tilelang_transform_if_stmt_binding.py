@@ -165,7 +165,7 @@ def test_if_stmt_binding_keeps_side_effecting_bind():
         if A[0] >= T.float32(0):
             pos: T.let[T.int32] = T.call_intrin(
                 "tl.atomic_add_ret_elem_op",
-                T.call_intrin("tl.tvm_access_ptr", T.int32(0), counter.data, 0, 1, 3, ty=T.Ptr(T.void)),
+                T.call_intrin("tl.access_ptr", counter[0], 1, 3, ty=T.Ptr(T.void)),
                 1,
                 ty="int32",
             )
@@ -177,7 +177,7 @@ def test_if_stmt_binding_keeps_side_effecting_bind():
         if A[0] >= T.float32(0):
             pos: T.let[T.int32] = T.call_intrin(
                 "tl.atomic_add_ret_elem_op",
-                T.call_intrin("tl.tvm_access_ptr", T.int32(0), counter.data, 0, 1, 3, ty=T.Ptr(T.void)),
+                T.call_intrin("tl.access_ptr", counter[0], 1, 3, ty=T.Ptr(T.void)),
                 1,
                 ty="int32",
             )
@@ -192,20 +192,26 @@ def test_if_stmt_binding_keeps_bind_that_reads_atomic_target():
     @T.function
     def before(
         flag: T.Tensor((2,), "int32"),
-        counter_tvm: T.Tensor((1,), "int32"),
+        counter_form2: T.Tensor((1,), "int32"),
         counter_tl: T.Tensor((1,), "int32"),
         out: T.Tensor((4,), "int32"),
     ):
         if flag[0] != 0:
-            snapshot_tvm: T.let[T.int32] = counter_tvm[0]
-            pos_tvm: T.let[T.int32] = T.call_intrin(
+            snapshot_form2: T.let[T.int32] = counter_form2[0]
+            pos_form2: T.let[T.int32] = T.call_intrin(
                 "tl.atomic_add_ret_elem_op",
-                T.call_intrin("tl.tvm_access_ptr", T.int32(0), counter_tvm.data, 0, 1, 3, ty=T.Ptr(T.void)),
+                T.call_intrin(
+                    "tl.access_ptr",
+                    T.ptr_byte_offset(counter_form2.data, 0, ty=T.Ptr(T.int32)),
+                    1,
+                    3,
+                    ty=T.Ptr(T.void),
+                ),
                 1,
                 ty="int32",
             )
-            out[0] = snapshot_tvm
-            out[1] = pos_tvm
+            out[0] = snapshot_form2
+            out[1] = pos_form2
         if flag[1] != 0:
             snapshot_tl: T.let[T.int32] = counter_tl[0]
             pos_tl: T.let[T.int32] = T.call_intrin(
@@ -226,20 +232,26 @@ def test_if_stmt_binding_keeps_bind_that_reads_atomic_target():
     @T.function
     def expected(
         flag: T.Tensor((2,), "int32"),
-        counter_tvm: T.Tensor((1,), "int32"),
+        counter_form2: T.Tensor((1,), "int32"),
         counter_tl: T.Tensor((1,), "int32"),
         out: T.Tensor((4,), "int32"),
     ):
         if flag[0] != 0:
-            snapshot_tvm: T.let[T.int32] = counter_tvm[0]
-            pos_tvm: T.let[T.int32] = T.call_intrin(
+            snapshot_form2: T.let[T.int32] = counter_form2[0]
+            pos_form2: T.let[T.int32] = T.call_intrin(
                 "tl.atomic_add_ret_elem_op",
-                T.call_intrin("tl.tvm_access_ptr", T.int32(0), counter_tvm.data, 0, 1, 3, ty=T.Ptr(T.void)),
+                T.call_intrin(
+                    "tl.access_ptr",
+                    T.ptr_byte_offset(counter_form2.data, 0, ty=T.Ptr(T.int32)),
+                    1,
+                    3,
+                    ty=T.Ptr(T.void),
+                ),
                 1,
                 ty="int32",
             )
-            out[0] = snapshot_tvm
-            out[1] = pos_tvm
+            out[0] = snapshot_form2
+            out[1] = pos_form2
         if flag[1] != 0:
             snapshot_tl: T.let[T.int32] = counter_tl[0]
             pos_tl: T.let[T.int32] = T.call_intrin(

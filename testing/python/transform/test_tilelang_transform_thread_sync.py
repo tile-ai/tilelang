@@ -134,13 +134,11 @@ def test_no_sync_between_atomic_adds_to_shared():
                                 T.call_intrin(
                                     "tl.atomic_add_elem_op",
                                     T.call_intrin(
-                                        "tl.tvm_access_ptr",
-                                        T.float32(0),
-                                        A_shared.data,
-                                        i * 128 + tx,
+                                        "tl.access_ptr",
+                                        A_shared[i, tx],
                                         1,
                                         3,
-                                        ty="handle",
+                                        ty=T.Ptr(T.float32, "shared"),
                                     ),
                                     T.float32(1),
                                     T.int32(0),
@@ -193,12 +191,12 @@ def test_thread_sync_shared_dyn_alias_different_element_sizes():
 
 
 @tilelang.testing.requires_cuda
-def test_thread_sync_handles_int64_tvm_access_ptr_offset():
+def test_thread_sync_handles_int64_access_ptr_offset():
     """Regression: shared/shared.dyn pointer offsets may be int64.
 
     ThreadSync used to reconstruct multidimensional indices with hardcoded
     int32 temporaries, which crashed on expressions like FloorDiv(int64, int32)
-    while analyzing tvm_access_ptr from lowered atomic ops.
+    while analyzing Form 2 tl.access_ptr from lowered atomic ops.
     """
 
     @T.function(private=True)
@@ -212,13 +210,15 @@ def test_thread_sync_handles_int64_tvm_access_ptr_offset():
                             T.call_intrin(
                                 "tl.atomic_add_elem_op",
                                 T.call_intrin(
-                                    "tl.tvm_access_ptr",
-                                    T.float32(0),
-                                    A_shared.data,
-                                    T.Cast("int64", tx),
+                                    "tl.access_ptr",
+                                    T.ptr_byte_offset(
+                                        A_shared.data,
+                                        T.Cast("int64", tx) * T.int64(4),
+                                        ty=T.Ptr(T.float32, "shared.dyn"),
+                                    ),
                                     1,
                                     3,
-                                    ty="handle",
+                                    ty=T.Ptr(T.float32, "shared.dyn"),
                                 ),
                                 T.float32(1),
                                 T.int32(0),
@@ -449,13 +449,11 @@ def test_sync_shared_dyn_stmatrix_loop_hoist():
                                 T.int32(0),
                                 T.int32(4),
                                 T.call_intrin(
-                                    "tl.tvm_access_ptr",
-                                    T.uint8(0),
-                                    buf_dyn_shmem.data,
-                                    off,
+                                    "tl.access_ptr",
+                                    buf_dyn_shmem[off],
                                     98304 - off,
                                     2,
-                                    ty="handle",
+                                    ty=T.Ptr(T.uint8, "shared.dyn"),
                                 ),
                                 T.int32(2),
                                 ty="handle",
@@ -1870,7 +1868,7 @@ def test_unbounded_atomic_touched_range_stays_conservative():
                         T.evaluate(
                             T.call_extern(
                                 "fake_fill",
-                                T.call_intrin("tl.tvm_access_ptr", T.float32(0), A_shared.data, 0, 256, 2, ty="handle"),
+                                T.call_intrin("tl.access_ptr", A_shared[0], 256, 2, ty=T.Ptr(T.float32, "shared")),
                                 ty="handle",
                             )
                         )
@@ -1912,7 +1910,7 @@ def test_sync_grid_acts_as_shared_barrier():
                         T.evaluate(
                             T.call_extern(
                                 "fake_fill",
-                                T.call_intrin("tl.tvm_access_ptr", T.float32(0), A_shared.data, 0, 256, 2, ty="handle"),
+                                T.call_intrin("tl.access_ptr", A_shared[0], 256, 2, ty=T.Ptr(T.float32, "shared")),
                                 ty="handle",
                             )
                         )

@@ -49,6 +49,7 @@
 #include <vector>
 
 #include "backend/common/target_utils.h"
+#include "common/access_ptr_utils.h"
 #include "common/attr.h"
 #include "common/bind_utils.h"
 #include "common/mbarrier.h"
@@ -198,13 +199,8 @@ std::vector<int64_t> ExtractIntArray(const Any &val) {
 }
 
 Optional<TensorVar> ExtractTensorVarFromDataArg(const Expr &arg) {
-  if (auto tv = arg.as<TensorVar>()) {
-    return tv;
-  }
-  if (const auto *call = arg.as<CallObj>()) {
-    if (call->op.same_as(tirx::tensor_data_ptr_op()) && !call->args.empty()) {
-      return call->args[0].as<TensorVar>();
-    }
+  if (auto var = UnpackPointerExpr(arg).var) {
+    return var.value().as<TensorVar>();
   }
   return std::nullopt;
 }
@@ -520,8 +516,8 @@ private:
       }
       return StmtExprVisitor::Visit_(op);
     }
-    if (op->op.same_as(tl::tvm_access_ptr()) && op->args.size() > 1) {
-      if (auto tv = ExtractTensorVarFromDataArg(op->args[1])) {
+    if (op->op.same_as(tl::access_ptr()) && !op->args.empty()) {
+      if (auto tv = ExtractTensorVarFromDataArg(op->args[0])) {
         AddBuffer(tv.value());
       }
     } else if (op->op.same_as(tirx::tensor_data_ptr_op()) &&
@@ -915,11 +911,10 @@ private:
     }
 
     if (op->op.same_as(tl::access_ptr()) && op->args.size() == 3) {
-      const auto *load = op->args[0].as<TensorLoadObj>();
-      if (load != nullptr) {
+      int mask =
+          GetConservativeAccessMask(op->args[2].as_or_throw<PrimExpr>());
+      if (const auto *load = op->args[0].as<TensorLoadObj>()) {
         if (auto tv = load->source.as<TensorVar>()) {
-          int mask =
-              GetConservativeAccessMask(op->args[2].as_or_throw<PrimExpr>());
           RecordFullAccess(tv.value(), (mask & kAccessRead) != 0,
                            (mask & kAccessWrite) != 0);
         }
@@ -928,28 +923,28 @@ private:
             return intr;
           }
         }
+      } else {
+        UnpackedPointerExpr unpacked = UnpackPointerExpr(op->args[0]);
+        if (unpacked.var.has_value()) {
+          if (auto tv = unpacked.var.value().as<TensorVar>()) {
+            RecordFullAccess(tv.value(), (mask & kAccessRead) != 0,
+                             (mask & kAccessWrite) != 0);
+          }
+          if (unpacked.has_byte_offset) {
+            if (auto intr = Visit(unpacked.byte_offset)) {
+              return intr;
+            }
+          }
+        } else {
+          if (auto intr = Visit(op->args[0])) {
+            return intr;
+          }
+        }
       }
       if (auto intr = Visit(op->args[1])) {
         return intr;
       }
       return Visit(op->args[2]);
-    }
-
-    if (op->op.same_as(tl::tvm_access_ptr()) && op->args.size() >= 2) {
-      if (auto tv = ExtractTensorVarFromDataArg(op->args[1])) {
-        int mask = op->args.size() == 5
-                       ? GetConservativeAccessMask(
-                             op->args[4].as_or_throw<PrimExpr>())
-                       : kAccessReadWrite;
-        RecordFullAccess(tv.value(), (mask & kAccessRead) != 0,
-                         (mask & kAccessWrite) != 0);
-      }
-      for (size_t i = 2; i < op->args.size(); ++i) {
-        if (auto intr = Visit(op->args[i])) {
-          return intr;
-        }
-      }
-      return std::nullopt;
     }
 
     if (op->op.same_as(tirx::address_of_op()) && !op->args.empty()) {
@@ -1952,38 +1947,50 @@ private:
   }
 
   UnchangedOr<Expr> Mutate_(const CallObj *op, InplaceMode mode) final {
-    // Intercept tl.tvm_access_ptr BEFORE recursing into args[1] so we can
-    // see the original TensorVar and add its version offset to args[2].
-    if (op->op.same_as(tl::tvm_access_ptr()) && op->args.size() >= 3) {
-      if (auto tv_opt = ExtractTensorVarFromDataArg(op->args[1])) {
-        auto it = buffer_remap_.find(tv_opt.value());
-        if (it != buffer_remap_.end()) {
-          const TensorVar &old_tensor = tv_opt.value();
-          const TensorVar &new_tensor = (*it).second;
-          Array<Expr> new_args;
-          new_args.reserve(op->args.size());
-          for (size_t i = 0; i < op->args.size(); ++i) {
-            if (i == 1) {
-              if (op->args[1].as<TensorVar>().has_value()) {
-                new_args.push_back(new_tensor);
-              } else {
-                new_args.push_back(new_tensor.data());
-              }
-            } else {
-              new_args.push_back(
-                  Mutate(op->args[i], mode).ValueOrUnchanged(op->args[i]));
+    // Intercept Form 2 tl.access_ptr BEFORE recursing into args[0] so we can
+    // see the original TensorVar and add version * slice_bytes to its byte
+    // offset. Form 1 tl.access_ptr(TensorLoad(...)) is handled via
+    // Mutate_(TensorLoadObj).
+    if (op->op.same_as(tl::access_ptr()) && op->args.size() == 3U &&
+        op->args[0].as<TensorLoadObj>() == nullptr) {
+      UnpackedPointerExpr unpacked = UnpackPointerExpr(op->args[0]);
+      if (unpacked.var.has_value()) {
+        if (auto tv_opt = unpacked.var.value().as<TensorVar>()) {
+          auto it = buffer_remap_.find(tv_opt.value());
+          if (it != buffer_remap_.end()) {
+            const TensorVar &old_tensor = tv_opt.value();
+            const TensorVar &new_tensor = (*it).second;
+            PrimExpr old_byte_off =
+                unpacked.has_byte_offset
+                    ? Mutate(unpacked.byte_offset, mode)
+                          .ValueOrUnchanged(unpacked.byte_offset)
+                          .as_or_throw<PrimExpr>()
+                    : MakeZero(new_tensor.ty()->DefaultIndexType());
+            PrimExpr slice_elems = ComputeOuterSliceOffset(
+                old_tensor, new_tensor, old_byte_off.ty());
+            PrimExpr slice_bytes =
+                ElemOffsetToByteOffset(slice_elems, old_tensor.dtype());
+            PrimExpr version = MakeVersionIndex(new_tensor);
+            if (version.ty() != slice_bytes.ty()) {
+              version = prim::Cast(slice_bytes.ty(), version);
             }
+            PrimExpr total_byte_off =
+                AddByteOffsets(old_byte_off, version * slice_bytes);
+            Type ptr_ty = op->args[0]->ty.as<PtrTypeObj>() != nullptr
+                              ? op->args[0]->ty
+                              : Type(new_tensor.ty()->DataPtrType());
+            Expr new_base = MakePtrByteOffset(
+                ptr_ty, new_tensor.data(), std::move(total_byte_off),
+                op->args[0]->loc);
+            Expr new_extent =
+                Mutate(op->args[1], mode).ValueOrUnchanged(op->args[1]);
+            Expr new_rw_mask =
+                Mutate(op->args[2], mode).ValueOrUnchanged(op->args[2]);
+            return Call(op->ty, op->op,
+                        {std::move(new_base), std::move(new_extent),
+                         std::move(new_rw_mask)},
+                        op->attrs, op->ty_args, op->loc);
           }
-          PrimExpr old_index = new_args[2].as_or_throw<PrimExpr>();
-          PrimExpr offset =
-              ComputeOuterSliceOffset(old_tensor, new_tensor, old_index.ty());
-          PrimExpr version = MakeVersionIndex(new_tensor);
-          if (version.ty() != old_index.ty()) {
-            version = prim::Cast(old_index.ty(), version);
-          }
-          new_args.Set(2, old_index + version * offset);
-          return Call(op->ty, op->op, std::move(new_args), op->attrs,
-                      op->ty_args, op->loc);
         }
       }
     }

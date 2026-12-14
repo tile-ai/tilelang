@@ -1007,44 +1007,30 @@ private:
     if (auto tv = expr.as<TensorVar>()) {
       return tv;
     }
+    if (auto var_opt = expr.as<Var>()) {
+      Var root = ResolveStorageRoot(var_opt.value()).value_or(var_opt.value());
+      if (storage_root_to_tensors_.count(root)) {
+        const auto &buffers = storage_root_to_tensors_[root];
+        if (!buffers.empty()) {
+          return buffers[0];
+        }
+      }
+      return std::nullopt;
+    }
     if (const auto *bl = expr.as<TensorLoadObj>()) {
       return bl->source.as<TensorVar>();
     }
     const auto *call = expr.as<CallObj>();
-    if (!call) {
+    if (!call || call->args.empty()) {
       return std::nullopt;
     }
-    if (call->op.same_as(tl::tvm_access_ptr()) && call->args.size() >= 2U) {
-      if (auto tv = call->args[1].as<TensorVar>()) {
-        return tv;
-      }
-      if (const auto *ptr_call = call->args[1].as<CallObj>();
-          ptr_call && ptr_call->op.same_as(tirx::tensor_data_ptr_op()) &&
-          !ptr_call->args.empty()) {
-        return ptr_call->args[0].as<TensorVar>();
-      }
-      if (auto var_opt = call->args[1].as<Var>()) {
-        Var root = ResolveStorageRoot(var_opt.value()).value_or(var_opt.value());
-        if (storage_root_to_tensors_.count(root)) {
-          const auto &buffers = storage_root_to_tensors_[root];
-          if (!buffers.empty()) {
-            return buffers[0];
-          }
-        }
-        return std::nullopt;
-      }
-      LOG(WARNING) << "[getBufferFromAccessPtr] args[1] is not a Var, type: "
-                   << call->args[1]->GetTypeKey();
-      return std::nullopt;
-    }
-    if (call->op.same_as(tl::access_ptr()) && !call->args.empty()) {
-      if (const auto *bl = call->args[0].as<TensorLoadObj>()) {
-        return bl->source.as<TensorVar>();
-      }
-      return call->args[0].as<TensorVar>();
-    }
-    if (call->op.same_as(tirx::tensor_data_ptr_op()) && !call->args.empty()) {
-      return call->args[0].as<TensorVar>();
+    if (call->op.same_as(tl::access_ptr()) ||
+        call->op.same_as(tirx::address_of_op()) ||
+        call->op.same_as(tirx::tensor_data_ptr_op()) ||
+        call->op.same_as(tirx::ptr_byte_offset_op()) ||
+        call->op.same_as(tirx::handle_add_byte_offset_op()) ||
+        call->op.same_as(tirx::reinterpret_op())) {
+      return getBufferFromAccessPtr(call->args[0]);
     }
     return std::nullopt;
   }

@@ -11,12 +11,11 @@ from tvm_tirx.tirx import Function
 import tilelang
 import tilelang.language as T
 import tilelang.testing
-from tilelang.utils.language import tensor_access_ptr
 
 
 @tilelang.testing.requires_cuda
 def test_cuda_codegen_bind_ptr_void_tensor_access_ptr():
-    """CUDA codegen emits valid void* bindings for unnarrowed Ptr(Void) from tensor_access_ptr."""
+    """CUDA codegen emits valid void* bindings for unnarrowed Ptr(Void) pointers."""
     import torch
 
     @T.prim_func
@@ -24,7 +23,7 @@ def test_cuda_codegen_bind_ptr_void_tensor_access_ptr():
         with T.Kernel(1, threads=128) as _:
             tx = T.get_thread_binding(0)
             s = T.alloc_shared((4, 128), "float32", scope="shared.dyn")
-            ptr = tensor_access_ptr(s, "rw", offset=0)
+            ptr = T.call_intrin("handle", "tl.access_ptr", s[0, 0], 512, 3)
             T.evaluate(ptr)
             B[0, tx] = A[0, tx]
 

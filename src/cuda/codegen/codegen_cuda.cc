@@ -47,6 +47,7 @@
 #include "support/check.h"
 #include "op/tl_ops.h"
 #include "support/prim_expr_utils.h"
+#include "transform/common/access_ptr_utils.h"
 #include "transform/common/attr.h"
 
 namespace tvm {
@@ -2660,69 +2661,49 @@ void CodeGenTileLangCUDA::Dispatch_(const CallObj *op, std::ostream &os) {
               tl::GetCallAnnotations(op), rbits_arg, os);
     return;
   }
-  if (op->op.same_as(tl::tvm_access_ptr())) {
-    ICHECK_EQ(op->args.size(), 5U);
-    PrimType dtype = op->args[0].as_or_throw<PrimExpr>().ty();
-    const VarObj *buffer_var = op->args[1].as<VarObj>();
-    if (const auto *dcall = op->args[1].as<CallObj>();
-        dcall && dcall->op.same_as(tirx::tensor_data_ptr_op()) &&
-        dcall->args.size() == 1U) {
-      buffer_var = dcall->args[0].as<VarObj>();
-    }
-    PrimExpr offset = op->args[2].as_or_throw<PrimExpr>();
-    std::string vid;
-    bool is_fp4_packed = false;
-    bool is_local_scalar = false;
-    if (buffer_var != nullptr) {
-      std::string scope = GetTensorScopeName(buffer_var, alloc_storage_scope_);
-      if (scope == "local.var" || scope.find("local.descriptor") == 0) {
-        is_local_scalar = true;
-      }
-      auto fp4_it = fp4_packed_buffers_.find(GetRef<Var>(buffer_var));
-      if (fp4_it != fp4_packed_buffers_.end()) {
-        vid = fp4_it->second;
-        is_fp4_packed = true;
-      } else {
-        vid = GetVarID(buffer_var);
-      }
-    } else {
-      vid = PrintExpr(op->args[1]);
-    }
-    if (is_local_scalar) {
-      os << "(&(" << vid << "))";
+  if (op->op.same_as(tirx::tensor_data_ptr_op()) && op->args.size() == 1U) {
+    const VarObj *buffer_var = op->args[0].as<VarObj>();
+    ICHECK(buffer_var && buffer_var->ty.as<TensorTypeObj>())
+        << "tensor_data_ptr expects a Var with TensorType";
+    auto fp4_it = fp4_packed_buffers_.find(GetRef<Var>(buffer_var));
+    if (fp4_it != fp4_packed_buffers_.end()) {
+      os << fp4_it->second;
       return;
     }
-    if ((IsFloat4E2M1FN(dtype) || dtype == PrimType::Int(4) ||
-         dtype == PrimType::UInt(4)) &&
-        dtype.IsScalar()) {
-      sym::Analyzer analyzer;
-      offset = analyzer->Simplify(truncdiv(offset, 2));
-    }
-    bool type_matches = buffer_var != nullptr && !is_fp4_packed &&
-                        HandleTypeMatch(buffer_var, dtype);
-    std::string base_ptr;
-    if (type_matches) {
-      base_ptr = vid;
-    } else {
-      std::ostringstream ptr_os;
-      ptr_os << "((";
-      if (IsFloat4E2M1FN(dtype) && dtype.IsScalar()) {
-        ptr_os << "fp4_e2_2_t";
-      } else {
-        PrintType(dtype, ptr_os);
+    os << GetVarID(buffer_var);
+    return;
+  }
+  if (op->op.same_as(tirx::ptr_byte_offset_op()) && op->args.size() == 2U) {
+    const auto &pointer_type = op->ty.as_or_throw<PtrType>();
+    if (auto elem_ty = pointer_type->element_type.as<PrimType>();
+        elem_ty.has_value() && IsFloat4E2M1FN(elem_ty.value()) &&
+        elem_ty.value().IsScalar()) {
+      enable_fp4_ = true;
+      bool is_vol = false;
+      if (auto root_var = tl::ExtractPointerRootVar(op->args[0])) {
+        is_vol = IsVolatile(root_var.value().get());
       }
-      ptr_os << "*)" << vid << ")";
-      base_ptr = ptr_os.str();
-    }
-    if (tl::IsConstInt(offset, 0)) {
-      if (!dtype.IsVoid() && !dtype.MatchesCode(DLDataTypeCode::kDLOpaqueHandle)) {
-        os << "(&(" << base_ptr << "[0]))";
+      const PrimExpr byte_off = op->args[1].as_or_throw<PrimExpr>();
+      if (tl::IsConstInt(byte_off, 0)) {
+        os << "((";
+        if (is_vol) os << "volatile ";
+        os << "fp4_e2_2_t*)";
+        this->PrintExpr(op->args[0], os);
+        os << ")";
       } else {
-        os << base_ptr;
+        os << "((";
+        if (is_vol) os << "volatile ";
+        os << "fp4_e2_2_t*)(((";
+        if (is_vol) os << "volatile ";
+        os << "char*)";
+        this->PrintExpr(op->args[0], os);
+        os << ") + ";
+        this->PrintExpr(byte_off, os);
+        os << "))";
       }
-    } else {
-      os << "(" << base_ptr << " + " << PrintExpr(offset) << ")";
+      return;
     }
+    CodeGenC::Dispatch_(op, os);
     return;
   }
   if (op->op.same_as(tirx::address_of_op()) && op->args.size() == 1U) {
@@ -2735,22 +2716,63 @@ void CodeGenTileLangCUDA::Dispatch_(const CallObj *op, std::ostream &os) {
         return;
       }
     }
-  }
-  if (op->op.same_as(tl::access_ptr())) {
-    ICHECK_EQ(op->args.size(), 3U)
-        << "tl.access_ptr expects 3 args: (TensorLoad, extent, rw_mask)";
-    const auto *load = op->args[0].as<TensorLoadObj>();
-    ICHECK(load != nullptr) << "tl.access_ptr arg0 must be TensorLoad";
-    ICHECK_EQ(load->indices.size(), 1U);
-    PrimExpr idx = load->indices[0];
-    if (const auto *ramp = idx.as<prim::RampObj>()) {
-      idx = ramp->base;
+    if (const auto *load = op->args[0].as<TensorLoadObj>()) {
+      ICHECK_EQ(load->indices.size(), 1U)
+          << "CodeGenTileLangCUDA only supports flat memory allocations.";
+      TensorVar tv = load->source.as_or_throw<TensorVar>();
+      const VarObj *buffer_var = tv.get();
+      std::string scope = GetTensorScopeName(buffer_var, alloc_storage_scope_);
+      if (scope == "local.var" || scope.find("local.descriptor") == 0) {
+        os << "(&(" << GetVarID(buffer_var) << "))";
+        return;
+      }
+      PrimType dtype = tv.dtype();
+      auto fp4_it = fp4_packed_buffers_.find(tv);
+      bool is_fp4_packed = (fp4_it != fp4_packed_buffers_.end());
+      bool is_subbyte_4bit =
+          dtype.IsScalar() &&
+          (IsFloat4E2M1FN(dtype) || dtype == PrimType::Int(4) ||
+           dtype == PrimType::UInt(4));
+      if (is_fp4_packed || is_subbyte_4bit) {
+        PrimExpr idx = load->indices[0];
+        if (const auto *ramp = idx.as<prim::RampObj>()) {
+          idx = ramp->base;
+        }
+        if (is_subbyte_4bit) {
+          sym::Analyzer analyzer;
+          idx = analyzer->Simplify(truncdiv(idx, 2));
+        }
+        std::string vid =
+            is_fp4_packed ? fp4_it->second : GetVarID(buffer_var);
+        bool is_vol = IsVolatile(buffer_var);
+        bool type_matches =
+            !is_fp4_packed && !is_vol && HandleTypeMatch(buffer_var, dtype);
+        std::string base_ptr;
+        if (type_matches) {
+          base_ptr = vid;
+        } else {
+          std::ostringstream ptr_os;
+          ptr_os << "((";
+          if (is_vol) {
+            ptr_os << "volatile ";
+          }
+          if (IsFloat4E2M1FN(dtype) && dtype.IsScalar()) {
+            enable_fp4_ = true;
+            ptr_os << "fp4_e2_2_t";
+          } else {
+            PrintType(dtype, ptr_os);
+          }
+          ptr_os << "*)" << vid << ")";
+          base_ptr = ptr_os.str();
+        }
+        if (tl::IsConstInt(idx, 0)) {
+          os << "(&(" << base_ptr << "[0]))";
+        } else {
+          os << "(" << base_ptr << " + " << PrintExpr(idx) << ")";
+        }
+        return;
+      }
     }
-    os << "(&("
-       << GetBufferRef(load->ty.as_or_throw<PrimType>(),
-                       load->source.as_or_throw<TensorVar>().get(), idx)
-       << "))";
-    return;
   }
   if (op->op.same_as(tirx::gpu_warp_shuffle_op()) ||
       op->op.same_as(tirx::gpu_warp_shuffle_up_op()) ||

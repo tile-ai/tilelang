@@ -52,8 +52,6 @@ TVM_FFI_STATIC_INIT_BLOCK() {
 }
 
 // TileLang-owned replacements for ops removed from tvm-tirx core builtins.
-TIR_DEFINE_TL_BUILTIN(tvm_access_ptr, CallEffectKind::kPure)
-TIR_DEFINE_TL_BUILTIN(type_annotation, CallEffectKind::kPure)
 TIR_DEFINE_TL_BUILTIN(ptx_commit_group, CallEffectKind::kOpaque)
 TIR_DEFINE_TL_BUILTIN(ptx_wait_group, CallEffectKind::kOpaque)
 TIR_DEFINE_TL_BUILTIN(ptx_cp_async_barrier, CallEffectKind::kOpaque)

@@ -49,6 +49,7 @@
 #include "op/builtin.h"
 #include "support/check.h"
 #include "support/prim_expr_utils.h"
+#include "transform/common/access_ptr_utils.h"
 
 namespace tvm {
 namespace tl {
@@ -623,12 +624,9 @@ private:
       extent = extent * prim::cast(dim, PrimType::Int(32));
     }
     PrimExpr elem_off = GetBufferOffset(var, orig.dtype());
-    return Expr(Call(
-        orig.ty()->DataPtrType(), tl::tvm_access_ptr(),
-        {tl::TypeAnnotation(orig.dtype()), merged_buf_var_.value().data(),
-         std::move(elem_off), std::move(extent),
-         MakeConst(PrimType::Int(32), 3)},
-        std::nullopt, {}, orig->loc));
+    tirx::TensorVar updated = GetUpdatedTensor(orig);
+    return MakeAccessPtrFromElemOffset(updated, std::move(elem_off),
+                                       std::move(extent), 3, orig->loc);
   }
 
   ffi::UnchangedOr<Expr> Mutate_(const CallObj *op,
@@ -695,58 +693,125 @@ private:
             }
             return merged_buf_var_.value().data();
           }
-          return Expr(Call(
-              op->ty, tirx::ptr_byte_offset_op(),
-              {merged_buf_var_.value().data(), std::move(byte_offset)},
-              std::nullopt, {}, op->loc));
+          return MakePtrByteOffset(UpdatePtrScope(op->ty),
+                                   merged_buf_var_.value().data(),
+                                   std::move(byte_offset), op->loc);
         }
       }
       return Parent::Mutate_(op, mode);
     }
 
-    if (!op->op.same_as(tl::tvm_access_ptr())) {
-      return Parent::Mutate_(op, mode);
-    }
-    ICHECK_EQ(op->args.size(), 5U);
-    PrimType dtype = op->args[0].as_or_throw<PrimExpr>().ty();
-    auto [data_var, expr_byte_off] =
-        ExtractBufferDataAndByteOffset(op->args[1]);
-    if (!data_var.has_value()) {
-      return Parent::Mutate_(op, mode);
-    }
-    Var root = ResolveRoot(data_var.value());
-    if (!IsAppropriateSharedMemory(root.get()) ||
-        !IsManagedAllocation(root.get())) {
-      return Parent::Mutate_(op, mode);
-    }
-    ICHECK(HasBufferOffset(root.get()))
-        << "Ascend buffer allocation " << root->name
-        << " was collected for merging but was not assigned an offset.";
-    PrimExpr offset = Mutate(op->args[2], mode)
-                          .ValueOrUnchanged(op->args[2])
-                          .as_or_throw<PrimExpr>();
-    PrimExpr extent = Mutate(op->args[3], mode)
-                          .ValueOrUnchanged(op->args[3])
-                          .as_or_throw<PrimExpr>();
-    Expr rw_mask = Mutate(op->args[4], mode).ValueOrUnchanged(op->args[4]);
-    PrimExpr total_byte_off = GetTotalByteOffset(data_var.value());
-    if (!IsConstInt(expr_byte_off, 0)) {
-      expr_byte_off = Mutate(expr_byte_off, mode)
-                          .ValueOrUnchanged(expr_byte_off)
-                          .as_or_throw<PrimExpr>();
-      if (expr_byte_off.ty() != total_byte_off.ty()) {
-        expr_byte_off = prim::cast(expr_byte_off, total_byte_off.ty());
+    if ((op->op.same_as(tirx::ptr_byte_offset_op()) ||
+         op->op.same_as(tirx::handle_add_byte_offset_op())) &&
+        op->args.size() == 2U) {
+      UnpackedPointerExpr unpacked = UnpackPointerExpr(op->args[0]);
+      if (unpacked.var.has_value()) {
+        Var root = ResolveRoot(unpacked.var.value());
+        if (IsAppropriateSharedMemory(root.get()) &&
+            IsManagedAllocation(root.get())) {
+          ICHECK(HasBufferOffset(root.get()))
+              << "Ascend buffer allocation " << root->name
+              << " was collected for merging but was not assigned an offset.";
+          PrimExpr expr_byte_off = Mutate(op->args[1], mode)
+                                       .ValueOrUnchanged(op->args[1])
+                                       .as_or_throw<PrimExpr>();
+          if (unpacked.has_byte_offset) {
+            PrimExpr inner_off = Mutate(unpacked.byte_offset, mode)
+                                     .ValueOrUnchanged(unpacked.byte_offset);
+            expr_byte_off = AddByteOffsets(inner_off, expr_byte_off);
+          }
+          PrimExpr total_byte_off = AddByteOffsets(
+              GetTotalByteOffset(unpacked.var.value()), expr_byte_off);
+          Type updated_ptr_ty = UpdatePtrScope(op->ty);
+          return MakePtrByteOffset(updated_ptr_ty,
+                                   merged_buf_var_.value().data(),
+                                   std::move(total_byte_off), op->loc);
+        }
       }
-      total_byte_off = total_byte_off + expr_byte_off;
+      return Parent::Mutate_(op, mode);
     }
-    PrimExpr elem_off =
-        PackedElemsFromBytes(total_byte_off, dtype.bits() * dtype.lanes());
-    return Expr(Call(
-        op->ty, op->op,
-        {op->args[0], merged_buf_var_.value().data(),
-         AddBufferOffset(std::move(offset), std::move(elem_off)),
-         std::move(extent), std::move(rw_mask)},
-        op->attrs, op->ty_args, op->loc));
+
+    if (op->op.same_as(tl::access_ptr()) && op->args.size() == 3U) {
+      // Form 1: tl.access_ptr(TensorLoad(tv, indices), extent, rw_mask)
+      if (const auto *orig_load = op->args[0].as<TensorLoadObj>()) {
+        auto orig_tv_opt = orig_load->source.as<tirx::TensorVar>();
+        Expr new_base = Mutate(op->args[0], mode).ValueOrUnchanged(op->args[0]);
+        Expr new_extent =
+            Mutate(op->args[1], mode).ValueOrUnchanged(op->args[1]);
+        Expr new_rw = Mutate(op->args[2], mode).ValueOrUnchanged(op->args[2]);
+        Type new_ty = op->ty;
+        if (const auto *new_load = new_base.as<TensorLoadObj>()) {
+          if (auto updated_tv = new_load->source.as<tirx::TensorVar>();
+              updated_tv.has_value() && orig_tv_opt.has_value()) {
+            Var root = ResolveRoot(orig_tv_opt.value());
+            if (IsAppropriateSharedMemory(root.get()) &&
+                IsManagedAllocation(root.get())) {
+              auto orig_elem = GetPtrElementPrimType(op->ty);
+              if (!orig_elem.has_value() ||
+                  orig_elem.value() == updated_tv.value().dtype()) {
+                new_ty = updated_tv.value().ty()->DataPtrType();
+              } else {
+                new_ty = PtrType(orig_elem.value(), updated_tv.value().scope());
+              }
+            }
+          }
+        }
+        if (new_base.same_as(op->args[0]) &&
+            new_extent.same_as(op->args[1]) &&
+            new_rw.same_as(op->args[2]) &&
+            ffi::StructuralEqual()(new_ty, op->ty)) {
+          return ffi::Unchanged();
+        }
+        return Expr(Call(std::move(new_ty), op->op,
+                         {std::move(new_base), std::move(new_extent),
+                          std::move(new_rw)},
+                         op->attrs, op->ty_args, op->loc));
+      }
+
+      // Form 2: tl.access_ptr(ptr_byte_offset / tensor_data_ptr, extent, rw_mask)
+      bool is_managed = false;
+      if (auto base_var = ExtractPointerRootVar(op->args[0])) {
+        Var root = ResolveRoot(base_var.value());
+        is_managed = IsAppropriateSharedMemory(root.get()) &&
+                     IsManagedAllocation(root.get());
+      }
+      Expr new_base = op->args[0];
+      if (auto v = op->args[0].as<Var>(); v.has_value() && is_managed) {
+        Var root = ResolveRoot(v.value());
+        ICHECK(HasBufferOffset(root.get()))
+            << "Ascend buffer allocation " << root->name
+            << " was collected for merging but was not assigned an offset.";
+        new_base = MakePtrByteOffset(
+            UpdatePtrScope(op->ty), merged_buf_var_.value().data(),
+            GetTotalByteOffset(v.value()), op->args[0]->loc);
+      } else {
+        new_base = Mutate(op->args[0], mode).ValueOrUnchanged(op->args[0]);
+      }
+      Expr new_extent = Mutate(op->args[1], mode).ValueOrUnchanged(op->args[1]);
+      Expr new_rw = Mutate(op->args[2], mode).ValueOrUnchanged(op->args[2]);
+      Type new_ty = is_managed ? UpdatePtrScope(op->ty) : op->ty;
+      if (new_base.same_as(op->args[0]) && new_extent.same_as(op->args[1]) &&
+          new_rw.same_as(op->args[2]) &&
+          ffi::StructuralEqual()(new_ty, op->ty)) {
+        return ffi::Unchanged();
+      }
+      return Expr(Call(std::move(new_ty), op->op,
+                       {std::move(new_base), std::move(new_extent),
+                        std::move(new_rw)},
+                       op->attrs, op->ty_args, op->loc));
+    }
+
+    return Parent::Mutate_(op, mode);
+  }
+
+  Type UpdatePtrScope(const Type &ty) const {
+    if (const auto *ptr = ty.as<PtrTypeObj>()) {
+      runtime::MemoryScope scope = runtime::MemoryScope::Get(merged_scope_);
+      if (ptr->scope.name() != scope.name()) {
+        return PtrType(ptr->element_type, scope);
+      }
+    }
+    return ty;
   }
 
   Var ResolveRoot(const Var &var) const {

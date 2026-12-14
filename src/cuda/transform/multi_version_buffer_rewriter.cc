@@ -29,6 +29,7 @@
 #include "support/check.h"
 #include "op/tl_ops.h"
 #include "support/prim_expr_utils.h"
+#include "transform/common/access_ptr_utils.h"
 #include "transform/common/tensor_access_lca.h"
 #include "transform/common/pipeline_utils.h"
 
@@ -314,23 +315,15 @@ private:
     }
 
     if (op->op.same_as(tl::access_ptr()) && op->args.size() >= 3U) {
+      int mask = GetConservativeAccessMask(op->args[2].as_or_throw<PrimExpr>());
       if (const auto *load = op->args[0].as<TensorLoadObj>()) {
         if (load->source.as<TensorVar>().has_value()) {
-          int mask = GetConservativeAccessMask(
-              op->args[2].as_or_throw<PrimExpr>());
           AppendAccessRegionByMask(
               AccessRegion(NormalizeToBufferRegion(op->args[0]), mask),
               &result_.reads, &result_.writes);
         }
-      }
-      return std::nullopt;
-    }
-
-    if (op->op.same_as(tl::tvm_access_ptr()) && op->args.size() == 5U) {
-      Optional<TensorVar> tv = ExtractTensorVarFromData(op->args[1]);
-      if (tv.has_value()) {
-        int mask = GetConservativeAccessMask(
-            op->args[4].as_or_throw<PrimExpr>());
+      } else if (Optional<TensorVar> tv =
+                     ExtractTensorVarFromData(op->args[0])) {
         AppendAccessRegionByMask(
             AccessRegion(FullTensorRegion(tv.value()), mask), &result_.reads,
             &result_.writes);
@@ -346,8 +339,12 @@ private:
       return tv.value();
     }
     if (const auto *call = expr.as<CallObj>()) {
-      if (call->op.same_as(tirx::tensor_data_ptr_op()) && !call->args.empty()) {
-        return call->args[0].as<TensorVar>();
+      if ((call->op.same_as(tirx::tensor_data_ptr_op()) ||
+           call->op.same_as(tirx::ptr_byte_offset_op()) ||
+           call->op.same_as(tirx::handle_add_byte_offset_op()) ||
+           call->op.same_as(tirx::reinterpret_op())) &&
+          !call->args.empty()) {
+        return ExtractTensorVarFromData(call->args[0]);
       }
     }
     return std::nullopt;
@@ -525,18 +522,6 @@ Optional<TensorVar> MatchAllocTensorBind(const Stmt &stmt) {
     return std::nullopt;
   }
   return bind->var.as<TensorVar>();
-}
-
-Optional<TensorVar> ExtractTensorVarFromExpr(const Expr &expr) {
-  if (auto tv = expr.as<TensorVar>()) {
-    return tv.value();
-  }
-  if (const auto *call = expr.as<CallObj>()) {
-    if (call->op.same_as(tirx::tensor_data_ptr_op()) && !call->args.empty()) {
-      return call->args[0].as<TensorVar>();
-    }
-  }
-  return std::nullopt;
 }
 
 class MultiVersionBufferRewriter : public StmtExprMutator {
@@ -1148,8 +1133,51 @@ private:
     Expr e = std::move(mutated).ValueOrUnchanged(GetRef<Expr>(op));
     Call call = e.as_or_throw<Call>();
 
-    if (call->op.same_as(tl::tvm_access_ptr())) {
-      return RewriteBufferAccess(call, {1});
+    // Rewrite Form 2 tl.access_ptr Calls for versioned tensors by shifting the
+    // byte offset. Form 1 (TensorLoad) is already handled by Mutate_(TensorLoadObj).
+    if (call->op.same_as(tl::access_ptr()) && call->args.size() >= 3U &&
+        call->args[0].as<TensorLoadObj>() == nullptr) {
+      UnpackedPointerExpr unpacked = UnpackPointerExpr(call->args[0]);
+      if (unpacked.var.has_value()) {
+        if (auto old_tv_opt = unpacked.var.value().as<TensorVar>()) {
+          const TensorVar &old_tv = old_tv_opt.value();
+          if (auto it = buffer_remap_.find(old_tv); it != buffer_remap_.end()) {
+            Optional<PrimExpr> version_index = CurrentVersionIndex();
+            ICHECK(version_index.has_value())
+                << "Versioned access_ptr escaped pipeline stage context";
+            const TensorVar &new_tv = (*it).second;
+            PrimType off_ty = unpacked.has_byte_offset
+                                  ? unpacked.byte_offset.ty()
+                                  : version_index.value().ty();
+            PrimExpr elem_count = MakeConst(off_ty, 1);
+            for (const PrimExpr &dim : old_tv.shape()) {
+              PrimExpr typed =
+                  dim.ty() == off_ty ? dim : prim::cast(dim, off_ty);
+              elem_count = elem_count * typed;
+            }
+            PrimExpr typed_version =
+                version_index.value().ty() == off_ty
+                    ? version_index.value()
+                    : prim::cast(version_index.value(), off_ty);
+            PrimExpr version_byte_off = ElemOffsetToByteOffset(
+                typed_version * elem_count, old_tv.dtype());
+            PrimExpr new_byte_off =
+                unpacked.has_byte_offset
+                    ? AddByteOffsets(unpacked.byte_offset, version_byte_off)
+                    : version_byte_off;
+            Type ptr_ty = call->ty.as<PtrTypeObj>() != nullptr
+                              ? call->ty
+                              : Type(new_tv.ty()->DataPtrType());
+            Expr new_base = MakePtrByteOffset(ptr_ty, new_tv.data(),
+                                              std::move(new_byte_off),
+                                              call->loc);
+            Array<Expr> new_args = call->args;
+            new_args.Set(0, std::move(new_base));
+            return Call(ptr_ty, call->op, std::move(new_args), call->attrs,
+                        call->ty_args, call->loc);
+          }
+        }
+      }
     }
 
     // Rewrite tl.region Calls for versioned tensors.
@@ -1216,53 +1244,6 @@ private:
 
     return is_unchanged ? UnchangedOr<Expr>(ffi::Unchanged())
                         : UnchangedOr<Expr>(std::move(call));
-  }
-
-  Expr RewriteBufferAccess(const Call &call,
-                           const std::vector<int> &arg_indices) {
-    auto product = [](const Array<PrimExpr> &input, PrimType dtype) {
-      PrimExpr result = MakeConst(dtype, 1);
-      for (const PrimExpr &expr : input) {
-        PrimExpr typed =
-            expr.ty() == dtype ? expr : prim::cast(expr, dtype);
-        result = result * typed;
-      }
-      return result;
-    };
-    Array<Expr> new_args = call->args;
-    bool changed = false;
-    for (int i : arg_indices) {
-      Optional<TensorVar> old_tv_opt = ExtractTensorVarFromExpr(call->args[i]);
-      if (!old_tv_opt.has_value()) {
-        continue;
-      }
-      const TensorVar &old_tv = old_tv_opt.value();
-      auto it = buffer_remap_.find(old_tv);
-      if (it == buffer_remap_.end()) {
-        continue;
-      }
-      Optional<PrimExpr> version_index = CurrentVersionIndex();
-      ICHECK(version_index.has_value())
-          << "Versioned access_ptr escaped pipeline stage context";
-      const TensorVar &new_tv = (*it).second;
-      PrimExpr old_index = call->args[i + 1].as_or_throw<PrimExpr>();
-      PrimExpr offset = product(old_tv.shape(), old_index.ty());
-      PrimExpr typed_version =
-          version_index.value().ty() == old_index.ty()
-              ? version_index.value()
-              : prim::cast(version_index.value(), old_index.ty());
-      PrimExpr new_index = old_index + typed_version * offset;
-      Expr new_data = call->args[i].as<VarObj>() != nullptr ? Expr(new_tv)
-                                                            : new_tv.data();
-      new_args.Set(i, std::move(new_data));
-      new_args.Set(i + 1, std::move(new_index));
-      changed = true;
-    }
-    if (!changed) {
-      return call;
-    }
-    return Call(call->ty, call->op, std::move(new_args), call->attrs,
-                call->ty_args, call->loc);
   }
 
   Optional<PrimExpr> version_index_;

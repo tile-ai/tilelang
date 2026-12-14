@@ -118,24 +118,6 @@ static constexpr const char *kPassProfileThresholdMs =
 // TileLang-owned replacements for ops removed from tvm-tirx core builtins
 // ---------------------------------------------------------------------------
 
-/*!
- * \brief Lowered 5-arg access pointer:
- *        tvm_access_ptr(type_annotation, data, offset, extent, rw_mask)
- */
-TL_DLL const Op &tvm_access_ptr();
-
-/*!
- * \brief Pure type annotation marker op; TypeAnnotation(ty) produces a PrimExpr
- *        whose `.ty()` is `ty`.
- */
-TL_DLL const Op &type_annotation();
-
-inline PrimExpr TypeAnnotation(const PrimType &ty,
-                               Location loc = UnknownLoc()) {
-  return Call(ty, type_annotation(), {}, std::nullopt, {}, loc)
-      .as_or_throw<PrimExpr>();
-}
-
 TL_DLL const Op &ptx_commit_group();
 TL_DLL const Op &ptx_wait_group();
 TL_DLL const Op &ptx_cp_async_barrier();

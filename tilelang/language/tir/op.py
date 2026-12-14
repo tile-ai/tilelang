@@ -137,12 +137,6 @@ def call_llvm_pure_intrin(dtype, name, *args, span: Location | None = None):
     return _tvm_op.call_llvm_pure_intrin(name, *args, ty=_normalize_call_ty(dtype), loc=_normalize_loc(span))
 
 
-def tvm_access_ptr(ptype, data, offset, extent, rw_mask):
-    """Get head access address with memory access pattern info."""
-    data = _buffer_data(data)
-    return call_intrin("handle", "tl.tvm_access_ptr", ptype, data, offset, extent, rw_mask)
-
-
 def ptx_commit_group():
     return call_intrin("void", "tl.ptx_commit_group")
 

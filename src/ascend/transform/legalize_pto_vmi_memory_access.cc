@@ -1169,9 +1169,6 @@ Var ResolveStorageRoot(
     return ResolveStorageRoot(load->source, storage_roots);
   }
   if (const auto *call = expr.as<CallObj>()) {
-    if (call->op.same_as(tl::tvm_access_ptr()) && call->args.size() >= 2U) {
-      return ResolveStorageRoot(call->args[1], storage_roots);
-    }
     if ((call->op.same_as(tirx::tensor_data_ptr_op()) ||
          call->op.same_as(tirx::decl_tensor_op()) ||
          call->op.same_as(tirx::reinterpret_op()) ||

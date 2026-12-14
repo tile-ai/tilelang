@@ -44,6 +44,7 @@
 #include "support/check.h"
 #include "op/tl_ops.h"
 #include "support/prim_expr_utils.h"
+#include "transform/common/access_ptr_utils.h"
 #include "transform/common/attr.h"
 
 namespace tvm {
@@ -950,24 +951,12 @@ void CodeGenTileLangCuTeDSL::Dispatch_(const CallObj *op,
     std::string false_val = cast_branch(
         PrintExpr_(op->args[2]), op->args[2].as_or_throw<PrimExpr>().ty());
     os << "(" << true_val << " if " << cond << " else " << false_val << ")";
-  } else if (op->op.same_as(tl::access_ptr())) {
-    ICHECK_EQ(op->args.size(), 3U)
-        << "tl.access_ptr expects 3 args: (TensorLoad, extent, rw_mask)";
-    const auto *load = op->args[0].as<TensorLoadObj>();
-    ICHECK(load != nullptr) << "tl.access_ptr arg0 must be TensorLoad";
-    TensorVar buf = load->source.as_or_throw<TensorVar>();
-    os << GetBufferPtr_(buf, LinearizeBufferIndices_(buf, load->indices));
-  } else if (op->op.same_as(tl::tvm_access_ptr())) {
-    ICHECK_GE(op->args.size(), 3U);
-    PrimType elem_dtype = op->args[0].as_or_throw<PrimExpr>().ty();
-    const VarObj *buf_var = op->args[1].as<VarObj>();
-    if (const auto *data_call = op->args[1].as<CallObj>();
-        data_call && data_call->op.same_as(tirx::tensor_data_ptr_op()) &&
-        data_call->args.size() == 1U) {
-      buf_var = data_call->args[0].as<VarObj>();
-    }
+  } else if (op->op.same_as(tirx::tensor_data_ptr_op())) {
+    ICHECK_EQ(op->args.size(), 1U);
+    const VarObj *buf_var = op->args[0].as<VarObj>();
     ICHECK(buf_var != nullptr)
-        << "tl.tvm_access_ptr arg1 must be a buffer Var, got " << op->args[1];
+        << "tirx.tensor_data_ptr arg0 must be a buffer Var, got "
+        << op->args[0];
     std::string vid = GetVarID(buf_var);
     std::string scope = GetCuTeTensorScopeName(buf_var, alloc_storage_scope_);
     if (scope == "local.var" || scope.rfind("local.descriptor", 0) == 0) {
@@ -975,25 +964,144 @@ void CodeGenTileLangCuTeDSL::Dispatch_(const CallObj *op,
       return;
     }
     bool is_fp4_unpacked = IsFloat4E2M1UnpackedVar_(buf_var);
+    PrimType elem_dtype = PrimType::Void();
+    if (auto elem_opt = tl::GetPtrElementPrimType(op->ty)) {
+      elem_dtype = elem_opt.value();
+    } else if (const auto *tty = buf_var->ty.as<tirx::TensorTypeObj>()) {
+      elem_dtype = tty->dtype;
+    }
     PrimType eff_dtype = tl::ElementOf(elem_dtype);
     if (IsBool(eff_dtype) && scope != "local" && scope != "local.var") {
       eff_dtype = PrimType::UInt(8);
     }
-    std::string ptr_str;
     if (raw_pointer_vars_.count(buf_var)) {
-      ptr_str = HandleTypeMatch_(buf_var, eff_dtype)
-                    ? vid
-                    : "tl.recast_ptr(" + vid + ", dtype=" +
-                          DTypeToString(eff_dtype, is_fp4_unpacked) + ")";
+      if (HandleTypeMatch_(buf_var, eff_dtype)) {
+        os << vid;
+      } else {
+        os << "tl.recast_ptr(" << vid
+           << ", dtype=" << DTypeToString(eff_dtype, is_fp4_unpacked) << ")";
+      }
     } else if (scope == "shared.barrier" || scope == "shared.cluster_barrier") {
-      ptr_str = vid;
+      os << vid;
     } else {
-      ptr_str = HandleTypeMatch_(buf_var, eff_dtype)
-                    ? vid + ".iterator"
-                    : "tl.recast_ptr(" + vid + ".iterator, dtype=" +
-                          DTypeToString(eff_dtype, is_fp4_unpacked) + ")";
+      if (HandleTypeMatch_(buf_var, eff_dtype)) {
+        os << vid << ".iterator";
+      } else {
+        os << "tl.recast_ptr(" << vid
+           << ".iterator, dtype=" << DTypeToString(eff_dtype, is_fp4_unpacked)
+           << ")";
+      }
     }
-    os << "(" << ptr_str << " + " << PrintExpr_(op->args[2]) << ")";
+  } else if (op->op.same_as(tirx::ptr_byte_offset_op())) {
+    ICHECK_EQ(op->args.size(), 2U);
+    const auto &ptr_ty = op->ty.as_or_throw<PtrType>();
+    auto root_var_opt = tl::ExtractPointerRootVar(op->args[0]);
+    const VarObj *root_var =
+        root_var_opt.has_value() ? root_var_opt.value().get() : nullptr;
+    std::string scope =
+        root_var != nullptr
+            ? GetCuTeTensorScopeName(root_var, alloc_storage_scope_)
+            : std::string(ptr_ty->scope.name());
+    if (root_var != nullptr &&
+        (scope == "local.var" || scope.rfind("local.descriptor", 0) == 0)) {
+      os << GetVarID(root_var);
+      return;
+    }
+    bool is_fp4_unpacked =
+        root_var != nullptr && IsFloat4E2M1UnpackedVar_(root_var);
+    PrimType target_dtype =
+        tl::ElementOf(ptr_ty->element_type.as_or_throw<PrimType>());
+    if (IsBool(target_dtype) && scope != "local" && scope != "local.var") {
+      target_dtype = PrimType::UInt(8);
+    }
+
+    std::string base_ptr;
+    bool base_matches_target = false;
+    bool base_is_plain_u8 = false;
+    if (const auto *v = op->args[0].as<VarObj>()) {
+      std::string vscope = GetCuTeTensorScopeName(v, alloc_storage_scope_);
+      if (raw_pointer_vars_.count(v) || vscope == "shared.barrier" ||
+          vscope == "shared.cluster_barrier") {
+        base_ptr = GetVarID(v);
+      } else {
+        base_ptr = GetVarID(v) + ".iterator";
+      }
+      base_matches_target = HandleTypeMatch_(v, target_dtype);
+      base_is_plain_u8 =
+          !is_fp4_unpacked && HandleTypeMatch_(v, PrimType::UInt(8));
+    } else {
+      base_ptr = PrintExpr_(op->args[0]);
+      if (auto base_elem_opt = tl::GetPtrElementPrimType(op->args[0]->ty)) {
+        PrimType base_eff = tl::ElementOf(base_elem_opt.value());
+        if (IsBool(base_eff) && scope != "local" && scope != "local.var") {
+          base_eff = PrimType::UInt(8);
+        }
+        base_matches_target = (base_eff == target_dtype);
+        base_is_plain_u8 = !is_fp4_unpacked && (base_eff == PrimType::UInt(8));
+      }
+    }
+
+    PrimExpr byte_off = op->args[1].as_or_throw<PrimExpr>();
+    if (tl::IsConstInt(byte_off, 0)) {
+      if (base_matches_target) {
+        os << base_ptr;
+      } else {
+        os << "tl.recast_ptr(" << base_ptr
+           << ", dtype=" << DTypeToString(target_dtype, is_fp4_unpacked) << ")";
+      }
+      return;
+    }
+
+    // Prefer recasting at the aligned base pointer and adding an element offset
+    // when byte_off is provably element-aligned, preserving static alignment
+    // required by cute.recast_ptr.
+    int bits = target_dtype.bits();
+    if (bits < 8 && !is_fp4_unpacked && 8 % bits == 0) {
+      int elems_per_byte = 8 / bits;
+      sym::Analyzer analyzer;
+      PrimExpr elem_off = analyzer->Simplify(
+          byte_off * prim::MakeConst(byte_off.ty(), elems_per_byte));
+      std::string typed_ptr =
+          base_matches_target
+              ? base_ptr
+              : "tl.recast_ptr(" + base_ptr +
+                    ", dtype=" + DTypeToString(target_dtype, false) + ")";
+      os << "(" << typed_ptr << " + " << PrintExpr_(elem_off) << ")";
+      return;
+    }
+    if (bits >= 8 && bits % 8 == 0) {
+      int elem_bytes = bits / 8;
+      sym::Analyzer analyzer;
+      if (elem_bytes == 1 ||
+          analyzer->CanProveEqual(
+              floormod(byte_off, prim::MakeConst(byte_off.ty(), elem_bytes)),
+              prim::MakeConst(byte_off.ty(), 0))) {
+        PrimExpr elem_off =
+            elem_bytes == 1
+                ? byte_off
+                : analyzer->Simplify(floordiv(
+                      byte_off, prim::MakeConst(byte_off.ty(), elem_bytes)));
+        std::string typed_ptr =
+            base_matches_target
+                ? base_ptr
+                : "tl.recast_ptr(" + base_ptr + ", dtype=" +
+                      DTypeToString(target_dtype, is_fp4_unpacked) + ")";
+        os << "(" << typed_ptr << " + " << PrintExpr_(elem_off) << ")";
+        return;
+      }
+    }
+
+    std::string byte_ptr =
+        base_is_plain_u8
+            ? base_ptr
+            : "tl.recast_ptr(" + base_ptr + ", dtype=cutlass.Uint8)";
+    std::string shifted = "(" + byte_ptr + " + " + PrintExpr_(byte_off) + ")";
+    if (target_dtype == PrimType::UInt(8) && !is_fp4_unpacked) {
+      os << shifted;
+    } else {
+      os << "tl.recast_ptr(" << shifted
+         << ", dtype=" << DTypeToString(target_dtype, is_fp4_unpacked) << ")";
+    }
   } else if (op->op.same_as(tl::ptx_cp_async())) {
     // TileLang version: args[0] = dst_access_ptr, args[1] = src_access_ptr,
     // args[2] = num_elems, args[3] = predicate (optional)
@@ -3418,18 +3526,46 @@ void CodeGenTileLangCuTeDSL::DispatchDeclTensor_(const BindObj *op,
                                                  const CallObj *buffer_call) {
   Expr data = buffer_call->args[0];
   const VarObj *source = data.as<VarObj>();
-  if (const auto *call = data.as<CallObj>();
-      call && call->op.same_as(tirx::tensor_data_ptr_op()) &&
-      call->args.size() == 1U) {
-    source = call->args[0].as<VarObj>();
+  bool is_direct_alias = (source != nullptr);
+  bool produces_raw_ptr = false;
+  if (const auto *call = data.as<CallObj>()) {
+    if (call->op.same_as(tirx::tensor_data_ptr_op()) &&
+        call->args.size() == 1U) {
+      source = call->args[0].as<VarObj>();
+      is_direct_alias = (source != nullptr);
+    } else if (call->op.same_as(tirx::ptr_byte_offset_op()) ||
+               (call->op.same_as(tirx::reinterpret_op()) &&
+                data->ty.as<PtrTypeObj>() != nullptr)) {
+      produces_raw_ptr = true;
+      if (auto root = tl::ExtractPointerRootVar(data)) {
+        source = root.value().get();
+      }
+    } else if (call->op.same_as(tirx::handle_add_byte_offset_op())) {
+      if (auto root = tl::ExtractPointerRootVar(data)) {
+        source = root.value().get();
+      }
+    }
   }
-  if (source != nullptr) {
-    if (raw_pointer_vars_.count(source)) {
-      raw_pointer_vars_.insert(op->var.get());
-    }
-    if (IsFloat4E2M1UnpackedVar_(source)) {
-      dtype_tags_.Set(op->var, tl::kFloat4E2M1UnpackedTag);
-    }
+  if (produces_raw_ptr || (is_direct_alias && source != nullptr &&
+                           raw_pointer_vars_.count(source))) {
+    raw_pointer_vars_.insert(op->var.get());
+  }
+  bool source_is_fp4_unpacked =
+      source != nullptr && IsFloat4E2M1UnpackedVar_(source);
+  if (source_is_fp4_unpacked) {
+    dtype_tags_.Set(op->var, tl::kFloat4E2M1UnpackedTag);
+  }
+  if (produces_raw_ptr && IsFloat4E2M1UnpackedVar_(op->var.get()) &&
+      !source_is_fp4_unpacked) {
+    TensorType tensor_ty = buffer_call->ty_args[0].as_or_throw<TensorType>();
+    TensorVar buffer = op->var.as_or_throw<TensorVar>();
+    std::string value = PrintExpr_(data);
+    PrintIndent();
+    stream << AllocVarID(buffer.get()) << " = tl.recast_ptr(" << value
+           << ", dtype=tl.Float4E2M1FN_unpack)\n";
+    alloc_storage_scope_[buffer.get()] = tensor_ty->scope;
+    RegisterHandleType_(buffer.get(), tensor_ty->dtype);
+    return;
   }
   CodeGenTileLangPY::DispatchDeclTensor_(op, buffer_call);
 }
@@ -4117,10 +4253,13 @@ std::string CodeGenTileLangCuTeDSL::GetBufferPtr_(const TensorVar &buffer,
                                                   PrimExpr index) {
   const VarObj *buffer_var = buffer.get();
   const std::string vid = GetVarID(buffer_var);
+  std::string scope = GetCuTeTensorScopeName(buffer_var, alloc_storage_scope_);
+  if (scope == "local.var" || scope.rfind("local.descriptor", 0) == 0) {
+    return vid;
+  }
   const bool is_fp4_unpacked = IsFloat4E2M1UnpackedVar_(buffer_var);
 
   PrimType buffer_element_dtype = buffer.dtype();
-  std::string scope = GetCuTeTensorScopeName(buffer_var, alloc_storage_scope_);
   // Vector-typed shared / shared.dyn / local buffers are backed by a scalar
   // storage type (see DispatchAllocTensor_), so their indices are lane-scaled.
   const bool scalarized_local_vector_buffer =
@@ -4235,6 +4374,16 @@ std::string CodeGenTileLangCuTeDSL::PrintBytePointerExpr_(const Expr &expr) {
         ICHECK_EQ(load->indices.size(), 1U)
             << "CodeGenTileLangCuTeDSL only supports flat memory";
         return GetSubByteBufferPtrAsByte_(buf, load->indices[0]);
+      }
+    }
+  } else if (call && (call->op.same_as(tirx::tensor_data_ptr_op()) ||
+                      call->op.same_as(tirx::ptr_byte_offset_op()))) {
+    tl::UnpackedPointerExpr unpacked = tl::UnpackPointerExpr(expr);
+    if (unpacked.var.has_value()) {
+      if (auto buf = unpacked.var.value().as<TensorVar>()) {
+        if (IsFloat4E2M1UnpackedVar_(buf.value().get())) {
+          return GetSubByteBufferPtrAsByte_(buf.value(), unpacked.byte_offset);
+        }
       }
     }
   }
