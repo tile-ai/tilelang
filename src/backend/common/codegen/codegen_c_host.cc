@@ -91,11 +91,11 @@ void CodeGenCHost::Init(bool output_ssa, bool emit_asserts,
   preamble_stream_ << "#endif\n";
 
   CodeGenCHost::InitGlobalContext();
-  tvm::codegen::CodeGenC::Init(output_ssa);
+  tvm::tl::codegen::CodeGenC::Init(output_ssa);
 }
 
 void CodeGenCHost::InitFuncState(const tirx::Function& func) {
-  tvm::codegen::CodeGenTileLangCBase::InitFuncState(func);
+  tvm::tl::codegen::CodeGenTileLangCBase::InitFuncState(func);
   object_frame_ = any_frame_ = "NULL";
   object_frame_count_ = any_frame_count_ = 0;
   // Keep parameters and locals from shadowing a handle or callback emitted for
@@ -132,7 +132,7 @@ void CodeGenCHost::AddFunction(const tvm::GlobalVar& gvar,
   }
 
   emit_fwd_func_decl_ = emit_fwd_func_decl;
-  tvm::codegen::CodeGenC::AddFunction(gvar, func);
+  tvm::tl::codegen::CodeGenC::AddFunction(gvar, func);
   if (func->HasNonzeroAttr(tvm::tirx::attr::kIsEntryFunc.name) &&
       !has_tvm_ffi_main_func_) {
     ICHECK(global_symbol.has_value())
@@ -267,7 +267,7 @@ void CodeGenCHost::PrintType(const Type& type, std::ostream& os) {
   } else if (type.as<AnyTypeObj>()) {
     os << "TVMFFIAny";
   } else {
-    tvm::codegen::CodeGenC::PrintType(type, os);
+    tvm::tl::codegen::CodeGenC::PrintType(type, os);
   }
 }
 
@@ -609,7 +609,7 @@ void CodeGenCHost::Dispatch_(const CallObj* op,
     this->PrintIndent();
     this->stream << "return -1;\n";
   } else {
-    tvm::codegen::CodeGenC::Dispatch_(op, os);
+    tvm::tl::codegen::CodeGenC::Dispatch_(op, os);
   }
 }
 
@@ -629,7 +629,7 @@ void CodeGenCHost::Dispatch_(const EvaluateObj* op) {  // NOLINT(*)
       }
     }
   }
-  tvm::codegen::CodeGenC::Dispatch_(op);
+  tvm::tl::codegen::CodeGenC::Dispatch_(op);
 }
 
 void CodeGenCHost::Dispatch_(const AssertStmtObj* op) {  // NOLINT(*)
@@ -706,13 +706,13 @@ void CodeGenCHost::Dispatch_(const RegionStmtObj* op) {  // NOLINT(*)
     is_in_metal_context = false;
     return;
   }
-  tvm::codegen::CodeGenC::Dispatch_(op);
+  tvm::tl::codegen::CodeGenC::Dispatch_(op);
 }
 
 void CodeGenCHost::Dispatch_(const FloatImmObj* op,
                              std::ostream& os) {  // NOLINT(*)
   if (std::isfinite(op->value)) {
-    tvm::codegen::CodeGenC::Dispatch_(op, os);
+    tvm::tl::codegen::CodeGenC::Dispatch_(op, os);
     return;
   }
   const char* literal;
@@ -793,8 +793,6 @@ ffi::Module BuildTileLangCHost(IRModule mod, Target target) {
   CodeGenCHost cg;
   cg.Init(output_ssa, emit_asserts, emit_fwd_func_decl, target->str(), devices);
   cg.SetEmitLineDirectives(tl_config::EmitLineDirectivesEnabled());
-  cg.SetConstantsByteAlignment(
-      target->GetAttr<int64_t>("constants-byte-alignment").value_or(16));
 
   auto is_aot_executor_fn = [](const tirx::Function& func) -> bool {
     return func->GetAttr<bool>("runner_function", false).value();
@@ -829,7 +827,7 @@ ffi::Module BuildTileLangCHost(IRModule mod, Target target) {
           ffi::Function::GetGlobal("tilelang_callback_c_host_postproc")) {
     code = (*f)(code, target).cast<std::string>();
   }
-  return ::tvm::codegen::CSourceModuleCreate(code, "c", cg.GetFunctionNames());
+  return ::tvm::tl::codegen::CSourceModuleCreate(code, "c", cg.GetFunctionNames());
 }
 
 TVM_FFI_STATIC_INIT_BLOCK() {

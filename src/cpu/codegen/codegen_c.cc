@@ -17,6 +17,7 @@
 #include <unordered_set>
 #include <utility>
 
+#include "backend/common/codegen/codegen_utils.h"
 #include "support/check.h"
 #include "support/tirx_compat.h"
 #include "transform/common/attr.h"
@@ -412,7 +413,7 @@ void CodeGenTileLangC::Dispatch_(const AssertStmtObj* op) {
     for (const auto& part : op->message_parts) {
       joined_msg += part->value;
     }
-    stream << "TVMAPISetLastError(\"" << tl::StrEscape(joined_msg) << "\");\n";
+    stream << "TVMAPISetLastError(\"" << StrEscape(joined_msg) << "\");\n";
     PrintIndent();
     stream << "return -1;\n";
     this->EndScope(assert_if_scope);

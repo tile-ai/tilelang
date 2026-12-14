@@ -33,6 +33,7 @@
 #include "support/tl_export.h"
 
 namespace tvm {
+namespace tl {
 namespace codegen {
 
 using namespace tirx;
@@ -133,7 +134,6 @@ class TL_DLL CodeGenC : public tvm::ExprFunctor<void(const Expr&, std::ostream&)
   void DispatchDeclTensor(const BindObj* op, const CallObj* buffer_call);
 
   virtual void BindThreadIndex(const PrimVar& var, const ffi::String& thread_tag);
-  virtual void PrintStorageQualifier(const VarObj* var, std::ostream& os);
   virtual void PrintStorageScope(const runtime::MemoryScope& scope, std::ostream& os);
   virtual void PrintStorageSync(const CallObj* op);
   virtual void PrintVecBinaryOp(const std::string& op, const PrimType& op_type, PrimExpr lhs,
@@ -150,10 +150,6 @@ class TL_DLL CodeGenC : public tvm::ExprFunctor<void(const Expr&, std::ostream&)
   virtual void PrintVecElemLoadExpr(const PrimType& t, int i, const std::string& value,
                                     std::ostream& os);
   virtual void PrintRestrict(const Var& v, std::ostream& os);
-
-  virtual void SetConstantsByteAlignment(int64_t constants_byte_alignment) {
-    constants_byte_alignment_ = constants_byte_alignment;
-  }
 
  protected:
   std::string PrintExprToSSA(const Expr& expr);
@@ -191,14 +187,12 @@ class TL_DLL CodeGenC : public tvm::ExprFunctor<void(const Expr&, std::ostream&)
       Op::GetAttrMap(tvm::tirx::op_attr::kGlobalSymbol);
   const Op& builtin_call_extern_ = tirx::call_extern_op();
   const Op& builtin_call_pure_extern_ = tirx::call_pure_extern_op();
-  int64_t constants_byte_alignment_ = 16;
   bool print_ssa_form_{false};
   bool has_tvm_ffi_main_func_{false};
   UniqueNameSupply func_name_supply_;
 
  private:
   std::unordered_set<const VarObj*> volatile_buf_;
-  std::unordered_set<std::string> extern_headers_;
   prim::ExprDeepEqual deep_equal_;
   std::unordered_map<Var, const prim::LetObj*> let_binding_;
   std::unordered_map<GlobalVar, ffi::String> internal_functions_;
@@ -442,6 +436,7 @@ class TL_DLL CodeGenTileLangCBase : public CodeGenC {
 };
 
 }  // namespace codegen
+}  // namespace tl
 }  // namespace tvm
 
 #endif  // TILELANG_BACKEND_COMMON_CODEGEN_CODEGEN_C_BASE_H_

@@ -27,6 +27,7 @@
 #include <utility>
 #include <vector>
 
+#include "backend/common/codegen/codegen_utils.h"
 #include "config.h"
 #include "cuda/runtime_module.h"
 #include "op/builtin.h"
@@ -50,13 +51,6 @@ constexpr const char* kUseProgramticDependentLaunchAlias = "tirx.use_programtic_
 constexpr const char* kClusterDimXTag = "clusterCtaIdx.x";
 constexpr const char* kClusterDimYTag = "clusterCtaIdx.y";
 constexpr const char* kClusterDimZTag = "clusterCtaIdx.z";
-
-std::string GetDeviceGlobalSymbol(const GlobalVar& gvar, const tirx::Function& f) {
-  if (auto global_symbol = f->GetAttr(tvm::attr::kGlobalSymbol)) {
-    return static_cast<std::string>(global_symbol.value());
-  }
-  return static_cast<std::string>(gvar->name_hint);
-}
 
 void ValidateUniqueDeviceGlobalSymbols(const IRModule& mod) {
   std::unordered_map<std::string, std::string> symbol_to_gvar;
@@ -92,50 +86,6 @@ bool IsPDLTag(const ffi::String& tag) {
 bool IsCooperativeTag(const ffi::String& tag) {
   return tag == kUseCooperativeLaunchTag || tag == "use_cooperative_launch";
 }
-
-// Fallback scan of launch_thread_op regions and shared.dyn allocations when
-// kKernelLaunchParams was not attached by LowerDeviceKernelLaunch.
-class LaunchTagFallbackCollector : public tirx::StmtExprVisitor {
- public:
-  using StmtExprVisitor::Visit;
-  using StmtExprVisitor::Visit_;
-
-  ffi::Optional<VisitInterrupt> Visit(ffi::AnyView value) final {
-    if (value.as<ExprObj>()) return std::nullopt;
-    return StmtExprVisitor::Visit(value);
-  }
-
-  ffi::Optional<VisitInterrupt> Visit_(const RegionStmtObj* op) final {
-    if (op->op.same_as(tirx::launch_thread_op()) && op->args.size() >= 1U) {
-      if (const auto* str = op->args[0].as<StringImmObj>()) {
-        std::string tag(str->value);
-        if (!tag.empty() && tag.rfind("vthread", 0) != 0 && seen_tags_.insert(tag).second) {
-          thread_tags.push_back(str->value);
-        }
-      }
-    }
-    return StmtExprVisitor::Visit_(op);
-  }
-
-  ffi::Optional<VisitInterrupt> Visit_(const BindObj* op) final {
-    if (const auto* call = op->value.as<CallObj>();
-        call != nullptr && call->op.same_as(tirx::alloc_tensor_op()) && !call->ty_args.empty()) {
-      if (const auto* tensor_ty = call->ty_args[0].as<tirx::TensorTypeObj>()) {
-        static const auto kSharedDyn = runtime::MemoryScope::Get("shared.dyn");
-        if (tensor_ty->scope == kSharedDyn) {
-          has_dyn_smem = true;
-        }
-      }
-    }
-    return StmtExprVisitor::Visit_(op);
-  }
-
-  std::vector<ffi::String> thread_tags;
-  bool has_dyn_smem{false};
-
- private:
-  std::unordered_set<std::string> seen_tags_;
-};
 
 std::vector<tl::TLKernelMeta> ExtractFuncInfo(const IRModule& mod) {
   static const auto kGridConstantScope = runtime::MemoryScope::Get("grid_constant");
@@ -220,14 +170,7 @@ std::vector<tl::TLKernelMeta> ExtractFuncInfo(const IRModule& mod) {
         meta.launch_param_tags.push_back(tag);
       }
     } else {
-      auto collector = ffi::make_object<LaunchTagFallbackCollector>();
-      collector->Visit(f->body);
-      for (const ffi::String& tag : collector->thread_tags) {
-        meta.launch_param_tags.push_back(tag);
-      }
-      if (collector->has_dyn_smem) {
-        meta.launch_param_tags.push_back(ffi::String(kUseDynamicSharedMemoryTag));
-      }
+      CollectFallbackLaunchTags(f->body, &meta.launch_param_tags, kUseDynamicSharedMemoryTag);
     }
 
     kernels.push_back(std::move(meta));
@@ -289,7 +232,7 @@ ffi::Module BuildTileLangCUDA(IRModule mod, Target target) {
 
 ffi::Module BuildTileLangCUDAWithoutCompile(IRModule mod, Target target) {
   std::string code = GenerateCUDASource(mod, target);
-  return SourceModuleCreate(std::move(code), "cuda");
+  return tl::codegen::SourceModuleCreate(std::move(code), "cuda");
 }
 
 TVM_FFI_STATIC_INIT_BLOCK() {

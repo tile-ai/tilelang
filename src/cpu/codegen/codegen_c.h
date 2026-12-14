@@ -22,7 +22,7 @@
 namespace tvm {
 namespace codegen {
 
-class TL_DLL CodeGenTileLangC : public CodeGenTileLangCBase {
+class TL_DLL CodeGenTileLangC : public tl::codegen::CodeGenTileLangCBase {
  public:
   CodeGenTileLangC();
   void Init(bool output_ssa, bool emit_asserts, bool emit_fwd_func_decl, std::string target_str,

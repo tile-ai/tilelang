@@ -44,7 +44,7 @@ using namespace tirx;
 class TL_DLL CodeGenTileLangPY
     : public tvm::ExprFunctor<void(const Expr&, std::ostream&)>,
       public StmtFunctor<void(const Stmt&)>,
-      public CodeGenSourceBase {
+      public tl::codegen::CodeGenSourceBase {
  public:
   using tvm::ExprFunctor<void(const Expr&, std::ostream&)>::Dispatch;
   using tvm::ExprFunctor<void(const Expr&, std::ostream&)>::Dispatch_;

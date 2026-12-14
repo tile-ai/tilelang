@@ -73,31 +73,7 @@ bool IsPtoVoidType(const Type &ty) {
 }
 
 bool IsPrimHandle(const PrimType &t) {
-  return t.MatchesCode(DLDataTypeCode::kDLOpaqueHandle) && !t.IsVoid();
-}
-
-bool IsFloat16(const PrimType &t) {
-  return t.MatchesCode(DLDataTypeCode::kDLFloat) && t.bits() == 16;
-}
-
-bool IsBFloat16(const PrimType &t) {
-  return t.MatchesCode(DLDataTypeCode::kDLBfloat);
-}
-
-bool IsFloat8E4M3(const PrimType &t) {
-  return t.MatchesCode(DLDataTypeCode::kDLFloat8_e4m3);
-}
-
-bool IsFloat8E4M3FN(const PrimType &t) {
-  return t.MatchesCode(DLDataTypeCode::kDLFloat8_e4m3fn);
-}
-
-bool IsFloat8E5M2(const PrimType &t) {
-  return t.MatchesCode(DLDataTypeCode::kDLFloat8_e5m2);
-}
-
-bool IsFloat4E2M1FN(const PrimType &t) {
-  return t.MatchesCode(DLDataTypeCode::kDLFloat4_e2m1fn);
+  return IsHandle(t);
 }
 
 PrimType PrimBFloat16(int lanes = 1) {
@@ -5267,7 +5243,7 @@ CodeGenTileLangPTO::PrintVmiAnnotationValue(const std::string &key,
     return std::to_string(*i);
   }
   if (auto s = get_str()) {
-    return "\"" + tl::StrEscape(*s) + "\"";
+    return "\"" + StrEscape(*s) + "\"";
   }
   std::ostringstream os;
   os << value;

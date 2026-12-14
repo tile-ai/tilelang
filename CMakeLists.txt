@@ -271,6 +271,7 @@ file(GLOB TILE_LANG_SRCS
   src/transform/pipeline/*.cc
   src/op/*.cc
   src/backend/common/target_utils.cc
+  src/backend/common/runtime/kernel_meta.cc
   src/backend/common/codegen/codegen_utils.cc
   src/backend/common/codegen/codegen_source_base.cc
   src/backend/common/codegen/codegen_c_base.cc

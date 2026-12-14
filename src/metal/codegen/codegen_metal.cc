@@ -1993,13 +1993,13 @@ std::string GenerateMetalSource(IRModule mod, const Target &target,
 ffi::Module BuildTileLangMetal(IRModule mod, Target target) {
   std::string source = GenerateMetalSource(std::move(mod), target,
                                            /*run_postproc=*/true);
-  return SourceModuleCreate(std::move(source), "metal");
+  return tl::codegen::SourceModuleCreate(std::move(source), "metal");
 }
 
 ffi::Module BuildTileLangMetalWithoutCompile(IRModule mod, Target target) {
   std::string source = GenerateMetalSource(std::move(mod), target,
                                            /*run_postproc=*/false);
-  return SourceModuleCreate(std::move(source), "metal");
+  return tl::codegen::SourceModuleCreate(std::move(source), "metal");
 }
 
 TVM_FFI_STATIC_INIT_BLOCK() {

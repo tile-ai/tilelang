@@ -30,7 +30,7 @@
 namespace tvm {
 namespace codegen {
 
-class CodeGenTileLangHIP final : public CodeGenTileLangCBase {
+class CodeGenTileLangHIP final : public tl::codegen::CodeGenTileLangCBase {
 public:
   CodeGenTileLangHIP();
 

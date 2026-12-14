@@ -26,6 +26,7 @@
 #include <utility>
 #include <vector>
 
+#include "backend/common/codegen/codegen_utils.h"
 #include "config.h"
 #include "rocm/runtime_module.h"
 #include "support/check.h"
@@ -38,72 +39,14 @@ using namespace ffi;
 
 namespace {
 
-constexpr uint8_t kDLGridConstantCode = 128;
 constexpr const char *kUseDynamicSharedMemoryTag = "tirx.use_dyn_shared_memory";
 constexpr const char *kUseCooperativeLaunchTag = "tirx.use_cooperative_launch";
-
-std::string GetDeviceGlobalSymbol(const GlobalVar &gvar,
-                                  const tirx::Function &f) {
-  if (auto global_symbol = f->GetAttr(tvm::attr::kGlobalSymbol)) {
-    return static_cast<std::string>(global_symbol.value());
-  }
-  return static_cast<std::string>(gvar->name_hint);
-}
 
 bool IsCooperativeTag(const ffi::String &tag) {
   return tag == kUseCooperativeLaunchTag || tag == "use_cooperative_launch";
 }
 
-// Fallback scan of launch_thread_op regions and shared.dyn allocations when
-// kKernelLaunchParams was not attached by LowerDeviceKernelLaunch.
-class LaunchTagFallbackCollector : public tirx::StmtExprVisitor {
-public:
-  using StmtExprVisitor::Visit;
-  using StmtExprVisitor::Visit_;
-
-  ffi::Optional<VisitInterrupt> Visit(ffi::AnyView value) final {
-    if (value.as<ExprObj>())
-      return std::nullopt;
-    return StmtExprVisitor::Visit(value);
-  }
-
-  ffi::Optional<VisitInterrupt> Visit_(const RegionStmtObj *op) final {
-    if (op->op.same_as(tirx::launch_thread_op()) && op->args.size() >= 1U) {
-      if (const auto *str = op->args[0].as<StringImmObj>()) {
-        std::string tag(str->value);
-        if (!tag.empty() && tag.rfind("vthread", 0) != 0 &&
-            seen_tags_.insert(tag).second) {
-          thread_tags.push_back(str->value);
-        }
-      }
-    }
-    return StmtExprVisitor::Visit_(op);
-  }
-
-  ffi::Optional<VisitInterrupt> Visit_(const BindObj *op) final {
-    if (const auto *call = op->value.as<CallObj>();
-        call != nullptr && call->op.same_as(tirx::alloc_tensor_op()) &&
-        !call->ty_args.empty()) {
-      if (const auto *tensor_ty = call->ty_args[0].as<tirx::TensorTypeObj>()) {
-        static const auto kSharedDyn = runtime::MemoryScope::Get("shared.dyn");
-        if (tensor_ty->scope == kSharedDyn) {
-          has_dyn_smem = true;
-        }
-      }
-    }
-    return StmtExprVisitor::Visit_(op);
-  }
-
-  std::vector<ffi::String> thread_tags;
-  bool has_dyn_smem{false};
-
-private:
-  std::unordered_set<std::string> seen_tags_;
-};
-
 std::vector<tl::TLKernelMeta> ExtractFuncInfo(const IRModule &mod) {
-  static const auto kGridConstantScope =
-      runtime::MemoryScope::Get("grid_constant");
   std::vector<tl::TLKernelMeta> kernels;
 
   for (auto [gvar, base_func] : mod->functions) {
@@ -119,21 +62,12 @@ std::vector<tl::TLKernelMeta> ExtractFuncInfo(const IRModule &mod) {
       if (const auto *tensor_ty = pty.as<tirx::TensorTypeObj>()) {
         pty = tensor_ty->DataPtrType();
       }
-      if (const auto *ptr = pty.as<PtrTypeObj>()) {
-        if (ptr->scope == kGridConstantScope) {
-          meta.arg_types.push_back(DLDataType{kDLGridConstantCode, 64, 1});
-          meta.arg_extra_tags.push_back(ffi::String("grid_constant"));
-          continue;
-        }
-        meta.arg_types.push_back(DLDataType{kDLOpaqueHandle, 64, 1});
-        meta.arg_extra_tags.push_back(ffi::String(""));
-      } else if (const auto *prim = pty.as<PrimTypeObj>()) {
+      if (const auto *prim = pty.as<PrimTypeObj>()) {
         meta.arg_types.push_back(prim->dtype);
-        meta.arg_extra_tags.push_back(ffi::String(""));
       } else {
         meta.arg_types.push_back(DLDataType{kDLOpaqueHandle, 64, 1});
-        meta.arg_extra_tags.push_back(ffi::String(""));
       }
+      meta.arg_extra_tags.push_back(ffi::String(""));
     }
 
     bool has_coop = f->HasNonzeroAttr("use_cooperative_groups");
@@ -153,15 +87,8 @@ std::vector<tl::TLKernelMeta> ExtractFuncInfo(const IRModule &mod) {
         meta.launch_param_tags.push_back(tag);
       }
     } else {
-      auto collector = ffi::make_object<LaunchTagFallbackCollector>();
-      collector->Visit(f->body);
-      for (const ffi::String &tag : collector->thread_tags) {
-        meta.launch_param_tags.push_back(tag);
-      }
-      if (collector->has_dyn_smem) {
-        meta.launch_param_tags.push_back(
-            ffi::String(kUseDynamicSharedMemoryTag));
-      }
+      CollectFallbackLaunchTags(f->body, &meta.launch_param_tags,
+                                kUseDynamicSharedMemoryTag);
     }
 
     kernels.push_back(std::move(meta));
@@ -224,7 +151,7 @@ ffi::Module BuildTileLangHIP(IRModule mod, Target target) {
 
 ffi::Module BuildTileLangHIPWithoutCompile(IRModule mod, Target target) {
   std::string code = GenerateHIPSource(mod, target);
-  return SourceModuleCreate(std::move(code), "hip");
+  return tl::codegen::SourceModuleCreate(std::move(code), "hip");
 }
 
 TVM_FFI_STATIC_INIT_BLOCK() {

@@ -51,83 +51,6 @@ namespace codegen {
 using namespace ffi;
 namespace {
 
-inline bool IsFloat(const PrimType &t) {
-  return t.MatchesCode(DLDataTypeCode::kDLFloat);
-}
-inline bool IsFloat16(const PrimType &t) {
-  return t.MatchesElementType(DLDataTypeCode::kDLFloat, 16);
-}
-inline bool IsBFloat16(const PrimType &t) {
-  return t.MatchesElementType(DLDataTypeCode::kDLBfloat, 16);
-}
-inline bool IsFloat8E3M4(const PrimType &t) {
-  return t.MatchesCode(DLDataTypeCode::kDLFloat8_e3m4);
-}
-inline bool IsFloat8E4M3(const PrimType &t) {
-  return t.MatchesCode(DLDataTypeCode::kDLFloat8_e4m3);
-}
-inline bool IsFloat8E4M3B11FNUZ(const PrimType &t) {
-  return t.MatchesCode(DLDataTypeCode::kDLFloat8_e4m3b11fnuz);
-}
-inline bool IsFloat8E4M3FN(const PrimType &t) {
-  return t.MatchesCode(DLDataTypeCode::kDLFloat8_e4m3fn);
-}
-inline bool IsFloat8E4M3FNUZ(const PrimType &t) {
-  return t.MatchesCode(DLDataTypeCode::kDLFloat8_e4m3fnuz);
-}
-inline bool IsFloat8E5M2(const PrimType &t) {
-  return t.MatchesCode(DLDataTypeCode::kDLFloat8_e5m2);
-}
-inline bool IsFloat8E5M2FNUZ(const PrimType &t) {
-  return t.MatchesCode(DLDataTypeCode::kDLFloat8_e5m2fnuz);
-}
-inline bool IsFloat8E8M0FNU(const PrimType &t) {
-  return t.MatchesCode(DLDataTypeCode::kDLFloat8_e8m0fnu);
-}
-inline bool IsFloat8(const PrimType &t) {
-  return t.MatchesCode(
-      DLDataTypeCode::kDLFloat8_e3m4, DLDataTypeCode::kDLFloat8_e4m3,
-      DLDataTypeCode::kDLFloat8_e4m3b11fnuz, DLDataTypeCode::kDLFloat8_e4m3fn,
-      DLDataTypeCode::kDLFloat8_e4m3fnuz, DLDataTypeCode::kDLFloat8_e5m2,
-      DLDataTypeCode::kDLFloat8_e5m2fnuz, DLDataTypeCode::kDLFloat8_e8m0fnu);
-}
-inline bool IsFloat6E3M2FN(const PrimType &t) {
-  return t.MatchesCode(DLDataTypeCode::kDLFloat6_e3m2fn);
-}
-inline bool IsFloat6E2M3FN(const PrimType &t) {
-  return t.MatchesCode(DLDataTypeCode::kDLFloat6_e2m3fn);
-}
-inline bool IsFloat6(const PrimType &t) {
-  return IsFloat6E3M2FN(t) || IsFloat6E2M3FN(t);
-}
-inline bool IsFloat4E2M1FN(const PrimType &t) {
-  return t.MatchesCode(DLDataTypeCode::kDLFloat4_e2m1fn);
-}
-inline bool IsInt(const PrimType &t) { return tl::IsIntType(t); }
-inline bool IsUInt(const PrimType &t) { return tl::IsUIntType(t); }
-inline bool IsBool(const PrimType &t) { return tl::IsBoolType(t); }
-
-inline int64_t GetIntImmArg(const Expr &e) {
-  return tl::IntImmVal(e.as_or_throw<IntImm>());
-}
-inline bool GetBoolImmArg(const Expr &e) { return GetIntImmArg(e) != 0; }
-inline std::string GetStringImmArg(const Expr &e) {
-  return static_cast<std::string>(e.as_or_throw<StringImm>()->value);
-}
-
-inline std::optional<int64_t> TryExtractIntAny(const ffi::Any &val) {
-  if (const auto *imm = val.as<IntImmObj>()) {
-    return tl::IntImmVal(imm);
-  }
-  if (auto v = val.try_cast<int64_t>()) {
-    return *v;
-  }
-  if (auto b = val.try_cast<bool>()) {
-    return *b ? 1 : 0;
-  }
-  return std::nullopt;
-}
-
 inline bool GetBoolAnnotation(const CallObj *op, const char *key) {
   auto annos = tl::GetCallAnnotations(op);
   if (auto val = annos.Get(key)) {
@@ -138,21 +61,11 @@ inline bool GetBoolAnnotation(const CallObj *op, const char *key) {
   return false;
 }
 
-inline std::string GetTensorScopeName(
+inline std::string GetCuTeTensorScopeName(
     const VarObj *var,
     const std::unordered_map<const VarObj *, runtime::MemoryScope>
         &alloc_storage_scope) {
-  if (auto it = alloc_storage_scope.find(var);
-      it != alloc_storage_scope.end()) {
-    return std::string(it->second.name());
-  }
-  if (const auto *tensor_ty = var->ty.as<tirx::TensorTypeObj>()) {
-    return std::string(tensor_ty->scope.name());
-  }
-  if (const auto *ptr_ty = var->ty.as<PtrTypeObj>()) {
-    return std::string(ptr_ty->scope.name());
-  }
-  return "";
+  return GetTensorScopeName(var, alloc_storage_scope, "");
 }
 
 // Helper to check if a statement subtree contains loop break ops
@@ -248,90 +161,6 @@ void ReplaceAll(std::string &str, const std::string &from,
   }
 }
 
-bool IsValidCPAsyncTransferBytes(int64_t bytes) {
-  return bytes == 4 || bytes == 8 || bytes == 16;
-}
-
-std::optional<PrimType> GetAccessPtrElementType(const Expr &expr) {
-  const auto *ptr_call = expr.as<CallObj>();
-  if (ptr_call == nullptr) {
-    return std::nullopt;
-  }
-  if (ptr_call->op.same_as(tirx::address_of_op())) {
-    const auto *load = ptr_call->args[0].as<TensorLoadObj>();
-    ICHECK(load) << "address_of arg must be TensorLoad";
-    return load->source.as_or_throw<TensorVar>().dtype();
-  }
-  if (ptr_call->op.same_as(tl::tvm_access_ptr())) {
-    ICHECK(!ptr_call->args.empty());
-    return ptr_call->args[0].as_or_throw<PrimExpr>().ty();
-  }
-  if (ptr_call->op.same_as(tl::access_ptr())) {
-    ICHECK_EQ(ptr_call->args.size(), 3U)
-        << "tl.access_ptr expects 3 args: (TensorLoad, extent, rw_mask)";
-    const auto *load = ptr_call->args[0].as<TensorLoadObj>();
-    ICHECK(load) << "tl.access_ptr arg0 must be TensorLoad";
-    return load->source.as_or_throw<TensorVar>().dtype();
-  }
-  return std::nullopt;
-}
-
-int GetTileLangCPAsyncTransferBytes(const CallObj *op) {
-  ICHECK(op->args.size() == 3 || op->args.size() == 4)
-      << "tl::ptx_cp_async expects 3 or 4 arguments (dst_access_ptr, "
-         "src_access_ptr, num_elems, [predicate])";
-  const auto *num_elems_imm = op->args[2].as<IntImmObj>();
-  ICHECK(num_elems_imm) << "tl::ptx_cp_async num_elems must be IntImm, but got "
-                        << op->args[2];
-  int64_t num_elems = tl::IntImmVal(num_elems_imm);
-  ICHECK_GT(num_elems, 0);
-
-  auto dst_elem_type = GetAccessPtrElementType(op->args[0]);
-  auto src_elem_type = GetAccessPtrElementType(op->args[1]);
-  ICHECK(dst_elem_type.has_value() && src_elem_type.has_value())
-      << "tl::ptx_cp_async expects address_of, tl.access_ptr, or "
-         "tvm_access_ptr operands";
-
-  int64_t dst_total_bits =
-      num_elems * dst_elem_type.value().bits() * dst_elem_type.value().lanes();
-  int64_t src_total_bits =
-      num_elems * src_elem_type.value().bits() * src_elem_type.value().lanes();
-  ICHECK_EQ(dst_total_bits, src_total_bits)
-      << "tl::ptx_cp_async requires src/dst transfer widths to match, but got "
-      << dst_total_bits << " vs " << src_total_bits << " bits";
-  ICHECK_EQ(dst_total_bits % 8, 0)
-      << "tl::ptx_cp_async requires byte-aligned transfers, but got "
-      << dst_total_bits << " bits";
-
-  int64_t total_bytes = dst_total_bits / 8;
-  ICHECK(IsValidCPAsyncTransferBytes(total_bytes))
-      << "tl::ptx_cp_async requires a final PTX byte width in {4, 8, 16}, but "
-         "got "
-      << total_bytes;
-  return static_cast<int>(total_bytes);
-}
-
-class ClusterInfoExtractor {
- public:
-  std::optional<std::tuple<int64_t, int64_t, int64_t>> extract(
-      const tirx::Function &f) {
-    if (f->attrs.defined()) {
-      if (auto raw = f->attrs->dict.Get("cluster_dims")) {
-        if (auto dims = raw.value().try_cast<ffi::Array<ffi::Any>>()) {
-          ICHECK_GE(dims.value().size(), 3U);
-          auto x = TryExtractIntAny(dims.value()[0]);
-          auto y = TryExtractIntAny(dims.value()[1]);
-          auto z = TryExtractIntAny(dims.value()[2]);
-          ICHECK(x.has_value() && y.has_value() && z.has_value());
-          ICHECK(*x > 0 && *y > 0 && *z > 0);
-          return std::make_tuple(*x, *y, *z);
-        }
-      }
-    }
-    return std::nullopt;
-  }
-};
-
 }  // namespace
 
 CodeGenTileLangCuTeDSL::CodeGenTileLangCuTeDSL() {
@@ -350,7 +179,7 @@ void CodeGenTileLangCuTeDSL::InitFuncState_(const tirx::Function &f) {
   dtype_tags_ = {};
   local_var_init_map_ = {};
   rng_state_declared_ = false;
-  cluster_dims_ = ClusterInfoExtractor().extract(f);
+  cluster_dims_ = ExtractClusterDims(f);
   if (auto opt = f->GetAttr<ffi::Map<Var, ffi::String>>(tl::kDtypeTagsAttr)) {
     dtype_tags_ = opt.value();
   }
@@ -1148,7 +977,7 @@ void CodeGenTileLangCuTeDSL::Dispatch_(const CallObj *op,
     ICHECK(buf_var != nullptr)
         << "tl.tvm_access_ptr arg1 must be a buffer Var, got " << op->args[1];
     std::string vid = GetVarID(buf_var);
-    std::string scope = GetTensorScopeName(buf_var, alloc_storage_scope_);
+    std::string scope = GetCuTeTensorScopeName(buf_var, alloc_storage_scope_);
     if (scope == "local.var" || scope.rfind("local.descriptor", 0) == 0) {
       os << vid;
       return;
@@ -2040,7 +1869,7 @@ void CodeGenTileLangCuTeDSL::Dispatch_(const CallObj *op,
     const auto *load = op->args[0].as<TensorLoadObj>();
     if (load) {
       TensorVar buf = load->source.as_or_throw<TensorVar>();
-      std::string scope = GetTensorScopeName(buf.get(), alloc_storage_scope_);
+      std::string scope = GetCuTeTensorScopeName(buf.get(), alloc_storage_scope_);
       if (scope == "local.var") {
         std::string expr_str = GetBufferRef_(
             src_dtype, buf.get(), LinearizeBufferIndices_(buf, load->indices));
@@ -2774,7 +2603,7 @@ void CodeGenTileLangCuTeDSL::Dispatch_(const TensorLoadObj *op,
   if (is_narrow_unaligned) {
     int aligned_lanes = 32 / value_dtype.bits();
     std::string vid = GetVarID(buffer_var);
-    std::string scope = GetTensorScopeName(buffer_var, alloc_storage_scope_);
+    std::string scope = GetCuTeTensorScopeName(buffer_var, alloc_storage_scope_);
 
     // Compute scalar base offset
     PrimExpr scalar_base = IntImm::Int32(0);
@@ -2901,7 +2730,7 @@ void CodeGenTileLangCuTeDSL::Dispatch_(const TensorLoadObj *op,
   } else if (value_lanes == element_dtype.lanes()) {
     std::string ref = GetBufferRef_(value_dtype, buffer_var, index);
     // Check if this is a barrier buffer - barrier pointers don't need .load()
-    std::string scope = GetTensorScopeName(buffer_var, alloc_storage_scope_);
+    std::string scope = GetCuTeTensorScopeName(buffer_var, alloc_storage_scope_);
     if (ref.back() == ')' && scope != "shared.barrier" &&
         scope != "shared.cluster_barrier") {
       ref += ".load()";
@@ -3285,7 +3114,7 @@ void CodeGenTileLangCuTeDSL::Dispatch_(const TensorStoreObj *op) {
 
     // Determine store target scope
     std::string vid = GetVarID(buffer_var);
-    std::string scope = GetTensorScopeName(buffer_var, alloc_storage_scope_);
+    std::string scope = GetCuTeTensorScopeName(buffer_var, alloc_storage_scope_);
 
     if (scope == "local") {
       // For local rmem: use element-by-element assignment when the scalar
@@ -4313,7 +4142,7 @@ std::string CodeGenTileLangCuTeDSL::GetBufferPtr_(const TensorVar &buffer,
   const bool is_fp4_unpacked = IsFloat4E2M1UnpackedVar_(buffer_var);
 
   PrimType buffer_element_dtype = buffer.dtype();
-  std::string scope = GetTensorScopeName(buffer_var, alloc_storage_scope_);
+  std::string scope = GetCuTeTensorScopeName(buffer_var, alloc_storage_scope_);
   // Vector-typed shared / shared.dyn / local buffers are backed by a scalar
   // storage type (see DispatchAllocTensor_), so their indices are lane-scaled.
   const bool scalarized_local_vector_buffer =
@@ -4382,7 +4211,7 @@ std::string CodeGenTileLangCuTeDSL::GetSubByteBufferPtrAsByte_(
   }
 
   const std::string vid = GetVarID(buffer_var);
-  std::string scope = GetTensorScopeName(buffer_var, alloc_storage_scope_);
+  std::string scope = GetCuTeTensorScopeName(buffer_var, alloc_storage_scope_);
 
   std::string ptr_str;
   PrimType byte_dtype = PrimType::UInt(8);
@@ -4466,7 +4295,7 @@ std::string CodeGenTileLangCuTeDSL::GetBufferRef_(const PrimType &t,
                                                   PrimExpr index) {
   TensorVar buffer = ffi::GetRef<Var>(buffer_var).as_or_throw<TensorVar>();
   std::string vid = GetVarID(buffer_var);
-  std::string scope = GetTensorScopeName(buffer_var, alloc_storage_scope_);
+  std::string scope = GetCuTeTensorScopeName(buffer_var, alloc_storage_scope_);
   const bool is_fp4_unpacked = IsFloat4E2M1UnpackedVar_(buffer_var);
   if (scope == "local.var" || scope.find("local.descriptor") == 0) {
     return vid;

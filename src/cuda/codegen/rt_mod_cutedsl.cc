@@ -41,7 +41,7 @@ ffi::Module BuildTileLangCuTeDSLWithoutCompile(IRModule mod, Target target) {
           ffi::Function::GetGlobal("tilelang_callback_cutedsl_postproc")) {
     code = (*f)(code, target).cast<std::string>();
   }
-  return SourceModuleCreate(std::move(code), "cuda");
+  return tl::codegen::SourceModuleCreate(std::move(code), "cuda");
 }
 
 TVM_FFI_STATIC_INIT_BLOCK() {

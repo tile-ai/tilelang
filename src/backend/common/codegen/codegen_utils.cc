@@ -1,16 +1,116 @@
 /*!
  * \file backend/common/codegen/codegen_utils.cc
- * \brief Shared utility functions for code generation
+ * \brief Shared utility functions for TileLang code generators and runtime module builders.
  */
 
 #include "codegen_utils.h"
 
+#include <tvm/ir/function.h>
+#include <tvm/tirx/op/memory.h>
+#include <tvm/tirx/op/region.h>
+#include <tvm/tirx/stmt_functor.h>
+#include <tvm/tirx/type.h>
+
 #include <sstream>
+#include <unordered_set>
+
+#include "cuda/op/builtin.h"
+#include "op/builtin.h"
+#include "support/check.h"
 
 namespace tvm {
 namespace codegen {
 
-bool CheckOutermostParenthesesMatch(const std::string &s) {
+namespace {
+
+bool IsValidCPAsyncTransferBytes(int64_t bytes) {
+  return bytes == 4 || bytes == 8 || bytes == 16;
+}
+
+class LaunchConfigVisitor : public tirx::StmtExprVisitor {
+ public:
+  using StmtExprVisitor::Visit;
+  using StmtExprVisitor::Visit_;
+
+  ffi::Optional<ffi::VisitInterrupt> Visit(ffi::AnyView value) final {
+    if (value.as<ExprObj>()) return std::nullopt;
+    return StmtExprVisitor::Visit(value);
+  }
+
+  ffi::Optional<ffi::VisitInterrupt> Visit_(const RegionStmtObj* op) final {
+    if (op->op.same_as(tirx::launch_thread_op()) && op->args.size() >= 2U) {
+      std::string tag = GetStringImmArg(op->args[0]);
+      PrimExpr extent = op->args[1].as_or_throw<PrimExpr>();
+      std::string var_name;
+      if (!op->body_params.empty()) {
+        var_name = static_cast<std::string>(op->body_params[0]->name);
+      }
+      if (var_name == "threadIdx.x" || tag == "threadIdx.x") {
+        info.threadIdx_x_ext = extent;
+      } else if (var_name == "threadIdx.y" || tag == "threadIdx.y") {
+        info.threadIdx_y_ext = extent;
+      } else if (var_name == "threadIdx.z" || tag == "threadIdx.z") {
+        info.threadIdx_z_ext = extent;
+      }
+    }
+    if (op->attrs.defined()) {
+      if (auto val = op->attrs->dict.Get(tl::attr::kMinBlocksPerSM)) {
+        if (auto n = TryExtractIntAny(val.value())) {
+          info.min_blocks_per_sm = *n;
+        }
+      }
+    }
+    return StmtExprVisitor::Visit_(op);
+  }
+
+  LaunchConfigInfo info;
+};
+
+class LaunchTagFallbackVisitor : public tirx::StmtExprVisitor {
+ public:
+  using StmtExprVisitor::Visit;
+  using StmtExprVisitor::Visit_;
+
+  ffi::Optional<ffi::VisitInterrupt> Visit(ffi::AnyView value) final {
+    if (value.as<ExprObj>()) return std::nullopt;
+    return StmtExprVisitor::Visit(value);
+  }
+
+  ffi::Optional<ffi::VisitInterrupt> Visit_(const RegionStmtObj* op) final {
+    if (op->op.same_as(tirx::launch_thread_op()) && op->args.size() >= 1U) {
+      if (const auto* str = op->args[0].as<StringImmObj>()) {
+        std::string tag(str->value);
+        if (!tag.empty() && tag.rfind("vthread", 0) != 0 && seen_tags_.insert(tag).second) {
+          thread_tags.push_back(str->value);
+        }
+      }
+    }
+    return StmtExprVisitor::Visit_(op);
+  }
+
+  ffi::Optional<ffi::VisitInterrupt> Visit_(const BindObj* op) final {
+    if (const auto* call = op->value.as<CallObj>();
+        call != nullptr && call->op.same_as(tirx::alloc_tensor_op()) && !call->ty_args.empty()) {
+      if (const auto* tensor_ty = call->ty_args[0].as<tirx::TensorTypeObj>()) {
+        static const auto kSharedDyn = runtime::MemoryScope::Get("shared.dyn");
+        if (tensor_ty->scope == kSharedDyn) {
+          has_dyn_smem = true;
+        }
+      }
+    }
+    return StmtExprVisitor::Visit_(op);
+  }
+
+  std::vector<ffi::String> thread_tags;
+  bool has_dyn_smem{false};
+
+ private:
+  std::unordered_set<std::string> seen_tags_;
+};
+
+}  // namespace
+
+bool CheckOutermostParenthesesMatch(const std::string& s) {
   if (!s.empty() && s.front() == '(' && s.back() == ')') {
     size_t len = s.size();
     int n_unmatched = 0;
@@ -31,12 +131,11 @@ bool CheckOutermostParenthesesMatch(const std::string &s) {
   return false;
 }
 
-std::string RemoveOutermostParentheses(const std::string &s) {
+std::string RemoveOutermostParentheses(const std::string& s) {
   if (CheckOutermostParenthesesMatch(s)) {
     return s.substr(1, s.size() - 2);
-  } else {
-    return s;
   }
+  return s;
 }
 
 std::string FlexibleHexFormat(double value) {
@@ -68,5 +167,135 @@ std::string FlexibleHexFormat(double value) {
   return repr;
 }
 
-} // namespace codegen
-} // namespace tvm
+std::string StrEscape(const std::string& val) {
+  std::ostringstream os;
+  for (unsigned char c : val) {
+    switch (c) {
+      case '\\':
+        os << "\\\\";
+        break;
+      case '\"':
+        os << "\\\"";
+        break;
+      case '\n':
+        os << "\\n";
+        break;
+      case '\r':
+        os << "\\r";
+        break;
+      case '\t':
+        os << "\\t";
+        break;
+      default:
+        os << static_cast<char>(c);
+        break;
+    }
+  }
+  return os.str();
+}
+
+std::optional<PrimType> GetAccessPtrElementType(const Expr& expr) {
+  const auto* ptr_call = expr.as<CallObj>();
+  if (ptr_call == nullptr) {
+    return std::nullopt;
+  }
+  if (ptr_call->op.same_as(tirx::address_of_op())) {
+    const auto* buffer_load = ptr_call->args[0].as<TensorLoadObj>();
+    ICHECK(buffer_load) << "address_of arg must be TensorLoad";
+    return buffer_load->source.as_or_throw<tirx::TensorVar>().dtype();
+  }
+  if (ptr_call->op.same_as(tl::tvm_access_ptr())) {
+    ICHECK(!ptr_call->args.empty());
+    return ptr_call->args[0].as_or_throw<PrimExpr>().ty();
+  }
+  if (ptr_call->op.same_as(tl::access_ptr())) {
+    ICHECK_EQ(ptr_call->args.size(), 3U)
+        << "tl.access_ptr expects 3 args: (TensorLoad, extent, rw_mask)";
+    const auto* buffer_load = ptr_call->args[0].as<TensorLoadObj>();
+    ICHECK(buffer_load) << "tl.access_ptr arg0 must be TensorLoad";
+    return buffer_load->source.as_or_throw<tirx::TensorVar>().dtype();
+  }
+  return std::nullopt;
+}
+
+int GetTileLangCPAsyncTransferBytes(const CallObj* op) {
+  ICHECK(op->args.size() == 3 || op->args.size() == 4)
+      << "tl::ptx_cp_async expects 3 or 4 arguments (dst_access_ptr, "
+         "src_access_ptr, num_elems, [predicate])";
+  const auto* num_elems_imm = op->args[2].as<IntImmObj>();
+  ICHECK(num_elems_imm) << "tl::ptx_cp_async num_elems must be IntImm, but got " << op->args[2];
+  auto opt_num_elems = num_elems_imm->value.as<int64_t>();
+  ICHECK(opt_num_elems.has_value());
+  int64_t num_elems = *opt_num_elems;
+  ICHECK_GT(num_elems, 0) << "tl::ptx_cp_async num_elems must be positive";
+
+  auto dst_elem_type = GetAccessPtrElementType(op->args[0]);
+  auto src_elem_type = GetAccessPtrElementType(op->args[1]);
+  ICHECK(dst_elem_type.has_value() && src_elem_type.has_value())
+      << "tl::ptx_cp_async expects address_of, tl.access_ptr, or tvm_access_ptr operands";
+
+  int64_t dst_total_bits = num_elems * dst_elem_type.value().bits() * dst_elem_type.value().lanes();
+  int64_t src_total_bits = num_elems * src_elem_type.value().bits() * src_elem_type.value().lanes();
+  ICHECK_EQ(dst_total_bits, src_total_bits)
+      << "tl::ptx_cp_async requires src/dst transfer widths to match, but got " << dst_total_bits
+      << " vs " << src_total_bits << " bits";
+  ICHECK_EQ(dst_total_bits % 8, 0)
+      << "tl::ptx_cp_async requires byte-aligned transfers, but got " << dst_total_bits << " bits";
+
+  int64_t total_bytes = dst_total_bits / 8;
+  ICHECK(IsValidCPAsyncTransferBytes(total_bytes))
+      << "tl::ptx_cp_async requires a final PTX byte width in {4, 8, 16}, but got " << total_bytes;
+  return static_cast<int>(total_bytes);
+}
+
+LaunchConfigInfo ExtractLaunchConfig(const tirx::Function& f) {
+  auto visitor = ffi::make_object<LaunchConfigVisitor>();
+  if (f->attrs.defined()) {
+    if (auto val = f->attrs->dict.Get(tl::attr::kMinBlocksPerSM)) {
+      if (auto n = TryExtractIntAny(val.value())) {
+        visitor->info.min_blocks_per_sm = *n;
+      }
+    }
+  }
+  visitor->Visit(f->body);
+  return std::move(visitor->info);
+}
+
+std::optional<std::tuple<int64_t, int64_t, int64_t>> ExtractClusterDims(const tirx::Function& f) {
+  if (f->attrs.defined()) {
+    if (auto raw = f->attrs->dict.Get("cluster_dims")) {
+      if (auto dims = raw.value().try_cast<ffi::Array<ffi::Any>>()) {
+        ICHECK_GE(dims.value().size(), 3U);
+        auto x = TryExtractIntAny(dims.value()[0]);
+        auto y = TryExtractIntAny(dims.value()[1]);
+        auto z = TryExtractIntAny(dims.value()[2]);
+        ICHECK(x.has_value() && y.has_value() && z.has_value());
+        ICHECK(*x > 0 && *y > 0 && *z > 0);
+        return std::make_tuple(*x, *y, *z);
+      }
+    }
+  }
+  return std::nullopt;
+}
+
+std::string GetDeviceGlobalSymbol(const GlobalVar& gvar, const tirx::Function& f) {
+  if (auto global_symbol = f->GetAttr(tvm::attr::kGlobalSymbol)) {
+    return static_cast<std::string>(global_symbol.value());
+  }
+  return static_cast<std::string>(gvar->name_hint);
+}
+
+void CollectFallbackLaunchTags(const Stmt& body, ffi::Array<ffi::String>* launch_param_tags,
+                               const char* dyn_smem_tag) {
+  auto collector = ffi::make_object<LaunchTagFallbackVisitor>();
+  collector->Visit(body);
+  for (const ffi::String& tag : collector->thread_tags) {
+    launch_param_tags->push_back(tag);
+  }
+  if (collector->has_dyn_smem) {
+    launch_param_tags->push_back(ffi::String(dyn_smem_tag));
+  }
+}
+
+}  // namespace codegen
+}  // namespace tvm

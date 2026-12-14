@@ -1,6 +1,6 @@
 /*!
  * \file rocm/runtime_module.cc
- * \brief Stubbed ROCm runtime Module implementation for TileLang (Option B).
+ * \brief Self-hosted ROCm runtime Module implementation for TileLang.
  */
 #include "rocm/runtime_module.h"
 
@@ -49,126 +49,6 @@ struct LaunchConfig {
   bool use_cooperative{false};
 };
 
-struct KernelMetaEntry {
-  std::string name;
-  std::vector<DLDataType> arg_types;
-  std::vector<std::string> launch_param_tags;
-  std::vector<std::string> arg_extra_tags;
-};
-
-template <typename T>
-inline void WritePOD(std::string* buf, const T& val) {
-  const char* p = reinterpret_cast<const char*>(&val);
-  buf->append(p, sizeof(T));
-}
-
-inline void WriteBlob(std::string* buf, const char* data, size_t len) {
-  uint64_t n = static_cast<uint64_t>(len);
-  WritePOD(buf, n);
-  if (len > 0) buf->append(data, len);
-}
-
-template <typename T>
-inline bool ReadPOD(const char* data, size_t size, size_t* pos, T* out) {
-  if (*pos + sizeof(T) > size) return false;
-  std::memcpy(out, data + *pos, sizeof(T));
-  *pos += sizeof(T);
-  return true;
-}
-
-inline bool ReadBlob(const char* data, size_t size, size_t* pos, std::string* out) {
-  uint64_t n = 0;
-  if (!ReadPOD(data, size, pos, &n)) return false;
-  if (*pos + n > size) return false;
-  out->assign(data + *pos, static_cast<size_t>(n));
-  *pos += static_cast<size_t>(n);
-  return true;
-}
-
-inline uint16_t DoubleToFloat16(double d) {
-  uint64_t bits = 0;
-  std::memcpy(&bits, &d, sizeof(bits));
-  uint16_t sign = static_cast<uint16_t>((bits >> 48) & 0x8000u);
-  uint64_t exp_bits = (bits >> 52) & 0x7FFu;
-  uint64_t mant = bits & 0xFFFFFFFFFFFFFull;
-  if (exp_bits == 0x7FFu) {
-    if (mant != 0) {
-      return static_cast<uint16_t>(sign | 0x7E00u);
-    }
-    return static_cast<uint16_t>(sign | 0x7C00u);
-  }
-  int exp = static_cast<int>(exp_bits) - 1008;  // 1023 -> 15
-  if (exp >= 31) {
-    return static_cast<uint16_t>(sign | 0x7C00u);
-  }
-  uint64_t sig = mant | (exp_bits != 0 ? (uint64_t{1} << 52) : 0);
-  if (exp <= 0) {
-    int shift = 42 + (1 - exp);
-    if (shift >= 54) {
-      return sign;
-    }
-    uint64_t round_bit = uint64_t{1} << (shift - 1);
-    uint64_t rem = sig & ((uint64_t{1} << shift) - 1);
-    uint64_t lsb = (sig >> shift) & 1u;
-    uint64_t fp16_sig = sig >> shift;
-    if (rem > round_bit || (rem == round_bit && lsb != 0)) {
-      ++fp16_sig;
-    }
-    return static_cast<uint16_t>(sign | fp16_sig);
-  }
-  uint64_t round_bit = uint64_t{1} << 41;
-  uint64_t rem = sig & ((uint64_t{1} << 42) - 1);
-  uint64_t lsb = (sig >> 42) & 1u;
-  uint16_t res = static_cast<uint16_t>(sign | (static_cast<uint16_t>(exp) << 10) |
-                                       static_cast<uint16_t>((sig >> 42) & 0x3FFu));
-  if (rem > round_bit || (rem == round_bit && lsb != 0)) {
-    ++res;
-  }
-  return res;
-}
-
-inline uint16_t DoubleToBFloat16(double d) {
-  uint64_t bits = 0;
-  std::memcpy(&bits, &d, sizeof(bits));
-  uint16_t sign = static_cast<uint16_t>((bits >> 48) & 0x8000u);
-  uint64_t exp_bits = (bits >> 52) & 0x7FFu;
-  uint64_t mant = bits & 0xFFFFFFFFFFFFFull;
-  if (exp_bits == 0x7FFu) {
-    if (mant != 0) {
-      return static_cast<uint16_t>(sign | 0x7FC0u);
-    }
-    return static_cast<uint16_t>(sign | 0x7F80u);
-  }
-  int exp = static_cast<int>(exp_bits) - 896;  // 1023 -> 127
-  if (exp >= 255) {
-    return static_cast<uint16_t>(sign | 0x7F80u);
-  }
-  uint64_t sig = mant | (exp_bits != 0 ? (uint64_t{1} << 52) : 0);
-  if (exp <= 0) {
-    int shift = 45 + (1 - exp);
-    if (shift >= 54) {
-      return sign;
-    }
-    uint64_t round_bit = uint64_t{1} << (shift - 1);
-    uint64_t rem = sig & ((uint64_t{1} << shift) - 1);
-    uint64_t lsb = (sig >> shift) & 1u;
-    uint64_t bf_sig = sig >> shift;
-    if (rem > round_bit || (rem == round_bit && lsb != 0)) {
-      ++bf_sig;
-    }
-    return static_cast<uint16_t>(sign | bf_sig);
-  }
-  uint64_t round_bit = uint64_t{1} << 44;
-  uint64_t rem = sig & ((uint64_t{1} << 45) - 1);
-  uint64_t lsb = (sig >> 45) & 1u;
-  uint16_t res = static_cast<uint16_t>(sign | (static_cast<uint16_t>(exp) << 7) |
-                                       static_cast<uint16_t>((sig >> 45) & 0x7Fu));
-  if (rem > round_bit || (rem == round_bit && lsb != 0)) {
-    ++res;
-  }
-  return res;
-}
-
 class TLROCmModuleObj : public ffi::ModuleObj {
  public:
   TLROCmModuleObj(ffi::Bytes code, ffi::String fmt, std::vector<KernelMetaEntry> kernels,
@@ -181,7 +61,10 @@ class TLROCmModuleObj : public ffi::ModuleObj {
   }
 
   ~TLROCmModuleObj() {
-    if (!hip::HIPDriverAPI::is_available()) return;
+    if (std::none_of(modules_.begin(), modules_.end(),
+                     [](hipModule_t m) { return m != nullptr; })) {
+      return;
+    }
     int prev_dev = -1;
     hipError_t get_err = hipGetDevice(&prev_dev);
     for (size_t i = 0; i < modules_.size(); ++i) {
@@ -205,32 +88,7 @@ class TLROCmModuleObj : public ffi::ModuleObj {
   ffi::Optional<ffi::Function> GetFunction(const ffi::String& name) final;
 
   ffi::Bytes SaveToBytes() const final {
-    std::string buf;
-    WriteBlob(&buf, fmt_.data(), fmt_.size());
-    WriteBlob(&buf, code_.data(), code_.size());
-    uint64_t num_kernels = static_cast<uint64_t>(kernels_.size());
-    WritePOD(&buf, num_kernels);
-    for (const auto& [kname, k] : kernels_) {
-      WriteBlob(&buf, k.name.data(), k.name.size());
-      uint64_t nargs = static_cast<uint64_t>(k.arg_types.size());
-      WritePOD(&buf, nargs);
-      for (const DLDataType& dt : k.arg_types) {
-        WritePOD(&buf, dt.code);
-        WritePOD(&buf, dt.bits);
-        WritePOD(&buf, dt.lanes);
-      }
-      uint64_t ntags = static_cast<uint64_t>(k.launch_param_tags.size());
-      WritePOD(&buf, ntags);
-      for (const std::string& t : k.launch_param_tags) {
-        WriteBlob(&buf, t.data(), t.size());
-      }
-      uint64_t nextra = static_cast<uint64_t>(k.arg_extra_tags.size());
-      WritePOD(&buf, nextra);
-      for (const std::string& t : k.arg_extra_tags) {
-        WriteBlob(&buf, t.data(), t.size());
-      }
-    }
-    return ffi::Bytes(std::move(buf));
+    return SerializeDeviceModuleBytes(fmt_, code_, kernels_);
   }
 
   ffi::String InspectSource(const ffi::String& format) const final {
@@ -490,47 +348,9 @@ ffi::Optional<ffi::Function> TLROCmModuleObj::GetFunction(const ffi::String& nam
 }
 
 ffi::Module TLROCmModuleLoadFromBytes(const ffi::Bytes& bytes) {
-  const char* data = bytes.data();
-  const size_t size = bytes.size();
-  size_t pos = 0;
-  std::string fmt_str, code_str;
-  uint64_t num_kernels = 0;
-  ICHECK(ReadBlob(data, size, &pos, &fmt_str));
-  ICHECK(ReadBlob(data, size, &pos, &code_str));
-  ICHECK(ReadPOD(data, size, &pos, &num_kernels));
-  std::vector<KernelMetaEntry> kernels;
-  kernels.reserve(num_kernels);
-  for (uint64_t i = 0; i < num_kernels; ++i) {
-    KernelMetaEntry entry;
-    ICHECK(ReadBlob(data, size, &pos, &entry.name));
-    uint64_t nargs = 0;
-    ICHECK(ReadPOD(data, size, &pos, &nargs));
-    entry.arg_types.resize(nargs);
-    for (uint64_t j = 0; j < nargs; ++j) {
-      ICHECK(ReadPOD(data, size, &pos, &entry.arg_types[j].code));
-      ICHECK(ReadPOD(data, size, &pos, &entry.arg_types[j].bits));
-      ICHECK(ReadPOD(data, size, &pos, &entry.arg_types[j].lanes));
-    }
-    uint64_t ntags = 0;
-    ICHECK(ReadPOD(data, size, &pos, &ntags));
-    entry.launch_param_tags.reserve(ntags);
-    for (uint64_t j = 0; j < ntags; ++j) {
-      std::string t;
-      ICHECK(ReadBlob(data, size, &pos, &t));
-      entry.launch_param_tags.push_back(std::move(t));
-    }
-    uint64_t nextra = 0;
-    ICHECK(ReadPOD(data, size, &pos, &nextra));
-    entry.arg_extra_tags.reserve(nextra);
-    for (uint64_t j = 0; j < nextra; ++j) {
-      std::string t;
-      ICHECK(ReadBlob(data, size, &pos, &t));
-      entry.arg_extra_tags.push_back(std::move(t));
-    }
-    kernels.push_back(std::move(entry));
-  }
-  auto obj = ffi::make_object<TLROCmModuleObj>(ffi::Bytes(std::move(code_str)),
-                                               ffi::String(std::move(fmt_str)), std::move(kernels),
+  DeserializedDeviceModule decoded = DeserializeDeviceModuleBytes(bytes);
+  auto obj = ffi::make_object<TLROCmModuleObj>(std::move(decoded.code), std::move(decoded.fmt),
+                                               std::move(decoded.kernels),
                                                ffi::Map<ffi::String, ffi::String>{});
   return ffi::Module(std::move(obj));
 }
@@ -540,22 +360,8 @@ ffi::Module TLROCmModuleLoadFromBytes(const ffi::Bytes& bytes) {
 ffi::Module CreateTLROCmModule(ffi::Bytes code, ffi::String fmt,
                                std::vector<TLKernelMeta> kernels,
                                ffi::Map<ffi::String, ffi::String> source) {
-  std::vector<KernelMetaEntry> entries;
-  entries.reserve(kernels.size());
-  for (const auto& k : kernels) {
-    KernelMetaEntry e;
-    e.name = static_cast<std::string>(k.name);
-    for (const DLDataType& dt : k.arg_types) e.arg_types.push_back(dt);
-    for (const ffi::String& t : k.launch_param_tags) {
-      e.launch_param_tags.push_back(static_cast<std::string>(t));
-    }
-    for (const ffi::String& t : k.arg_extra_tags) {
-      e.arg_extra_tags.push_back(static_cast<std::string>(t));
-    }
-    entries.push_back(std::move(e));
-  }
   auto obj = ffi::make_object<TLROCmModuleObj>(std::move(code), std::move(fmt),
-                                               std::move(entries), std::move(source));
+                                               ToKernelMetaEntries(kernels), std::move(source));
   return ffi::Module(std::move(obj));
 }
 

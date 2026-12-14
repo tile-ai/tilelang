@@ -32,7 +32,7 @@
 namespace tvm {
 namespace codegen {
 
-class CodeGenTileLangAscend final : public CodeGenTileLangCBase {
+class CodeGenTileLangAscend final : public tl::codegen::CodeGenTileLangCBase {
 public:
   using CodeGenC::Dispatch_;
   using CodeGenSourceBase::PrintType;

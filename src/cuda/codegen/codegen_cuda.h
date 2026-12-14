@@ -34,7 +34,7 @@
 namespace tvm {
 namespace codegen {
 
-class CodeGenTileLangCUDA final : public CodeGenTileLangCBase {
+class CodeGenTileLangCUDA final : public tl::codegen::CodeGenTileLangCBase {
  public:
   CodeGenTileLangCUDA();
 

@@ -38,6 +38,7 @@
 #include <utility>
 #include <vector>
 
+#include "backend/common/codegen/codegen_utils.h"
 #include "backend/common/target_utils.h"
 #include "op/builtin.h"
 #include "op/operator.h"
@@ -51,123 +52,9 @@ namespace tvm {
 namespace codegen {
 
 using namespace ffi;
+using namespace tirx;
 
 namespace {
-
-inline bool IsFloat(const PrimType &t) {
-  return t.MatchesCode(DLDataTypeCode::kDLFloat);
-}
-inline bool IsFloat16(const PrimType &t) {
-  return t.MatchesElementType(DLDataTypeCode::kDLFloat, 16);
-}
-inline bool IsBFloat16(const PrimType &t) {
-  return t.MatchesElementType(DLDataTypeCode::kDLBfloat, 16);
-}
-inline bool IsFloat8E4M3(const PrimType &t) {
-  return t.MatchesCode(DLDataTypeCode::kDLFloat8_e4m3);
-}
-inline bool IsFloat8E4M3FN(const PrimType &t) {
-  return t.MatchesCode(DLDataTypeCode::kDLFloat8_e4m3fn);
-}
-inline bool IsFloat8E4M3FNUZ(const PrimType &t) {
-  return t.MatchesCode(DLDataTypeCode::kDLFloat8_e4m3fnuz);
-}
-inline bool IsFloat8E4M3B11FNUZ(const PrimType &t) {
-  return t.MatchesCode(DLDataTypeCode::kDLFloat8_e4m3b11fnuz);
-}
-inline bool IsFloat8E5M2(const PrimType &t) {
-  return t.MatchesCode(DLDataTypeCode::kDLFloat8_e5m2);
-}
-inline bool IsFloat8E5M2FNUZ(const PrimType &t) {
-  return t.MatchesCode(DLDataTypeCode::kDLFloat8_e5m2fnuz);
-}
-inline bool IsFloat8E8M0FNU(const PrimType &t) {
-  return t.MatchesCode(DLDataTypeCode::kDLFloat8_e8m0fnu);
-}
-inline bool IsFloat8(const PrimType &t) {
-  return t.MatchesCode(
-      DLDataTypeCode::kDLFloat8_e3m4, DLDataTypeCode::kDLFloat8_e4m3,
-      DLDataTypeCode::kDLFloat8_e4m3b11fnuz, DLDataTypeCode::kDLFloat8_e4m3fn,
-      DLDataTypeCode::kDLFloat8_e4m3fnuz, DLDataTypeCode::kDLFloat8_e5m2,
-      DLDataTypeCode::kDLFloat8_e5m2fnuz, DLDataTypeCode::kDLFloat8_e8m0fnu);
-}
-inline bool IsFloat4E2M1FN(const PrimType &t) {
-  return t.MatchesCode(DLDataTypeCode::kDLFloat4_e2m1fn);
-}
-inline bool IsInt(const PrimType &t) { return tl::IsIntType(t); }
-inline bool IsUInt(const PrimType &t) { return tl::IsUIntType(t); }
-inline bool IsBool(const PrimType &t) { return tl::IsBoolType(t); }
-inline bool IsVectorBool(const PrimType &t) {
-  return tl::IsBoolType(t) && !t.IsScalar();
-}
-inline bool IsHandle(const PrimType &t) {
-  return t.MatchesCode(DLDataTypeCode::kDLOpaqueHandle) && !t.IsVoid();
-}
-
-inline int64_t GetIntImmArg(const Expr &e) {
-  return tl::IntImmVal(e.as_or_throw<IntImm>());
-}
-inline std::string GetStringImmArg(const Expr &e) {
-  return static_cast<std::string>(e.as_or_throw<StringImm>()->value);
-}
-
-inline std::optional<int64_t> TryExtractIntAny(const ffi::Any &val) {
-  if (const auto *imm = val.as<IntImmObj>()) {
-    return tl::IntImmVal(imm);
-  }
-  if (auto v = val.try_cast<int64_t>()) {
-    return *v;
-  }
-  if (auto b = val.try_cast<bool>()) {
-    return *b ? 1 : 0;
-  }
-  return std::nullopt;
-}
-
-inline std::string GetTensorScopeName(
-    const VarObj *var,
-    const std::unordered_map<const VarObj *, runtime::MemoryScope>
-        &alloc_storage_scope) {
-  if (auto it = alloc_storage_scope.find(var);
-      it != alloc_storage_scope.end()) {
-    return std::string(it->second.name());
-  }
-  if (const auto *tensor_ty = var->ty.as<tirx::TensorTypeObj>()) {
-    return std::string(tensor_ty->scope.name());
-  }
-  if (const auto *ptr_ty = var->ty.as<PtrTypeObj>()) {
-    return std::string(ptr_ty->scope.name());
-  }
-  return "global";
-}
-
-bool IsValidCPAsyncTransferBytes(int64_t bytes) {
-  return bytes == 4 || bytes == 8 || bytes == 16;
-}
-
-std::optional<PrimType> GetAccessPtrElementType(const Expr &expr) {
-  const auto *ptr_call = expr.as<CallObj>();
-  if (ptr_call == nullptr) {
-    return std::nullopt;
-  }
-  if (ptr_call->op.same_as(tirx::address_of_op())) {
-    const auto *buffer_load = ptr_call->args[0].as<TensorLoadObj>();
-    ICHECK(buffer_load) << "address_of arg must be TensorLoad";
-    return buffer_load->source.as_or_throw<TensorVar>().dtype();
-  }
-  if (ptr_call->op.same_as(tl::tvm_access_ptr())) {
-    ICHECK(!ptr_call->args.empty());
-    return ptr_call->args[0].as_or_throw<PrimExpr>().ty();
-  }
-  if (ptr_call->op.same_as(tl::access_ptr())) {
-    ICHECK_EQ(ptr_call->args.size(), 3U)
-        << "tl.access_ptr expects 3 args: (TensorLoad, extent, rw_mask)";
-    const auto *buffer_load = ptr_call->args[0].as<TensorLoadObj>();
-    ICHECK(buffer_load) << "tl.access_ptr arg0 must be TensorLoad";
-    return buffer_load->source.as_or_throw<TensorVar>().dtype();
-  }
-  return std::nullopt;
-}
 
 // Convert an element-wise vector expression into the scalar expression for a
 // single lane. In particular, this keeps TensorLoad nodes inside a scalar
@@ -489,41 +376,6 @@ private:
   int lane_;
 };
 
-int GetTileLangCPAsyncTransferBytes(const CallObj *op) {
-  ICHECK(op->args.size() == 3 || op->args.size() == 4)
-      << "tl::ptx_cp_async expects 3 or 4 arguments (dst_access_ptr, "
-         "src_access_ptr, num_elems, [predicate])";
-  const auto *num_elems_imm = op->args[2].as<IntImmObj>();
-  ICHECK(num_elems_imm) << "tl::ptx_cp_async num_elems must be IntImm, but got "
-                        << op->args[2];
-  int64_t num_elems = tl::IntImmVal(num_elems_imm);
-  ICHECK_GT(num_elems, 0);
-
-  auto dst_elem_type = GetAccessPtrElementType(op->args[0]);
-  auto src_elem_type = GetAccessPtrElementType(op->args[1]);
-  ICHECK(dst_elem_type.has_value() && src_elem_type.has_value())
-      << "tl::ptx_cp_async expects address_of, tl.access_ptr, or "
-         "tvm_access_ptr operands";
-
-  int64_t dst_total_bits =
-      num_elems * dst_elem_type.value().bits() * dst_elem_type.value().lanes();
-  int64_t src_total_bits =
-      num_elems * src_elem_type.value().bits() * src_elem_type.value().lanes();
-  ICHECK_EQ(dst_total_bits, src_total_bits)
-      << "tl::ptx_cp_async requires src/dst transfer widths to match, but got "
-      << dst_total_bits << " vs " << src_total_bits << " bits";
-  ICHECK_EQ(dst_total_bits % 8, 0)
-      << "tl::ptx_cp_async requires byte-aligned transfers, but got "
-      << dst_total_bits << " bits";
-
-  int64_t total_bytes = dst_total_bits / 8;
-  ICHECK(IsValidCPAsyncTransferBytes(total_bytes))
-      << "tl::ptx_cp_async requires a final PTX byte width in {4, 8, 16}, but "
-         "got "
-      << total_bytes;
-  return static_cast<int>(total_bytes);
-}
-
 } // namespace
 
 static std::string GetFP8Type(const PrimType &type) {
@@ -642,49 +494,13 @@ void CodeGenTileLangHIP::PrintFuncPrefix(std::ostream &os) {
   os << "extern \"C\" __global__ ";
 }
 
-class LaunchConfigExtractor : public tirx::StmtExprVisitor {
-public:
-  using StmtExprVisitor::Visit;
-  using StmtExprVisitor::Visit_;
-
-  ffi::Optional<VisitInterrupt> Visit(ffi::AnyView value) final {
-    if (value.as<ExprObj>())
-      return std::nullopt;
-    return StmtExprVisitor::Visit(value);
-  }
-
-  ffi::Optional<VisitInterrupt> Visit_(const RegionStmtObj *op) final {
-    if (op->op.same_as(tirx::launch_thread_op()) && op->args.size() >= 2U) {
-      std::string tag = GetStringImmArg(op->args[0]);
-      PrimExpr extent = op->args[1].as_or_throw<PrimExpr>();
-      std::string var_name;
-      if (!op->body_params.empty()) {
-        var_name = static_cast<std::string>(op->body_params[0]->name);
-      }
-      if (var_name == "threadIdx.x" || tag == "threadIdx.x") {
-        threadIdx_x_ext = extent;
-      } else if (var_name == "threadIdx.y" || tag == "threadIdx.y") {
-        threadIdx_y_ext = extent;
-      } else if (var_name == "threadIdx.z" || tag == "threadIdx.z") {
-        threadIdx_z_ext = extent;
-      }
-    }
-    return StmtExprVisitor::Visit_(op);
-  }
-
-  PrimExpr threadIdx_x_ext = IntImm::Int32(1);
-  PrimExpr threadIdx_y_ext = IntImm::Int32(1);
-  PrimExpr threadIdx_z_ext = IntImm::Int32(1);
-};
-
 void CodeGenTileLangHIP::PrintExtraAttrs(const tirx::Function &f,
                                          std::ostream &os) {
-  auto extractor = ffi::make_object<LaunchConfigExtractor>();
-  extractor->Visit(f->body);
+  LaunchConfigInfo launch = ExtractLaunchConfig(f);
   sym::Analyzer analyzer;
-  PrimExpr threadIdx_ext = analyzer->Simplify(extractor->threadIdx_x_ext *
-                                              extractor->threadIdx_y_ext *
-                                              extractor->threadIdx_z_ext);
+  PrimExpr threadIdx_ext = analyzer->Simplify(launch.threadIdx_x_ext *
+                                              launch.threadIdx_y_ext *
+                                              launch.threadIdx_z_ext);
   if (const IntImmObj *const threadIdx_ext_int =
           threadIdx_ext.as<IntImmObj>()) {
     int64_t ext_val = tl::IntImmVal(threadIdx_ext_int);

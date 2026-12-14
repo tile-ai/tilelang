@@ -467,51 +467,6 @@ AscendProfiler::KernelInfo QueryKernelInfo(AclFuncHandle function,
 }
 #endif
 
-struct KernelMetaEntry {
-  std::string name;
-  std::vector<DLDataType> arg_types;
-  std::vector<std::string> launch_param_tags;
-  std::vector<std::string> arg_extra_tags;
-};
-
-template <typename T>
-inline void WritePOD(std::string *buf, const T &val) {
-  const char *p = reinterpret_cast<const char *>(&val);
-  buf->append(p, sizeof(T));
-}
-
-inline void WriteBlob(std::string *buf, const char *data, size_t len) {
-  uint64_t n = static_cast<uint64_t>(len);
-  WritePOD(buf, n);
-  if (len > 0) {
-    buf->append(data, len);
-  }
-}
-
-template <typename T>
-inline bool ReadPOD(const char *data, size_t size, size_t *pos, T *out) {
-  if (*pos > size || sizeof(T) > size - *pos) {
-    return false;
-  }
-  std::memcpy(out, data + *pos, sizeof(T));
-  *pos += sizeof(T);
-  return true;
-}
-
-inline bool ReadBlob(const char *data, size_t size, size_t *pos,
-                     std::string *out) {
-  uint64_t n = 0;
-  if (!ReadPOD(data, size, pos, &n)) {
-    return false;
-  }
-  if (*pos > size || n > size - *pos) {
-    return false;
-  }
-  out->assign(data + *pos, static_cast<size_t>(n));
-  *pos += static_cast<size_t>(n);
-  return true;
-}
-
 struct AscendThreadWorkLoad {
   std::array<size_t, 3> grid_dim{1, 1, 1};
   size_t dyn_shmem_size{0};
@@ -587,7 +542,7 @@ private:
 class AscendModuleNode : public ffi::ModuleObj {
 public:
   AscendModuleNode(ffi::Bytes code, ffi::String fmt,
-                   std::vector<KernelMetaEntry> kernels,
+                   std::vector<tl::KernelMetaEntry> kernels,
                    ffi::Map<ffi::String, ffi::String> source)
       : code_(std::move(code)), fmt_(std::move(fmt)),
         source_(std::move(source)) {
@@ -622,34 +577,7 @@ public:
   ffi::Optional<ffi::Function> GetFunction(const ffi::String &name) final;
 
   ffi::Bytes SaveToBytes() const final {
-    // Payload shape: [fmt][code][kernels].
-    std::string buf;
-    WriteBlob(&buf, fmt_.data(), fmt_.size());
-    WriteBlob(&buf, code_.data(), code_.size());
-    uint64_t num_kernels = static_cast<uint64_t>(kernels_.size());
-    WritePOD(&buf, num_kernels);
-    for (const auto &[kname, k] : kernels_) {
-      (void)kname;
-      WriteBlob(&buf, k.name.data(), k.name.size());
-      uint64_t nargs = static_cast<uint64_t>(k.arg_types.size());
-      WritePOD(&buf, nargs);
-      for (const DLDataType &dt : k.arg_types) {
-        WritePOD(&buf, dt.code);
-        WritePOD(&buf, dt.bits);
-        WritePOD(&buf, dt.lanes);
-      }
-      uint64_t ntags = static_cast<uint64_t>(k.launch_param_tags.size());
-      WritePOD(&buf, ntags);
-      for (const std::string &t : k.launch_param_tags) {
-        WriteBlob(&buf, t.data(), t.size());
-      }
-      uint64_t nextra = static_cast<uint64_t>(k.arg_extra_tags.size());
-      WritePOD(&buf, nextra);
-      for (const std::string &t : k.arg_extra_tags) {
-        WriteBlob(&buf, t.data(), t.size());
-      }
-    }
-    return ffi::Bytes(std::move(buf));
+    return tl::SerializeDeviceModuleBytes(fmt_, code_, kernels_);
   }
 
   ffi::String InspectSource(const ffi::String &format) const final {
@@ -697,7 +625,7 @@ private:
 
   ffi::Bytes code_;
   ffi::String fmt_;
-  std::unordered_map<std::string, KernelMetaEntry> kernels_;
+  std::unordered_map<std::string, tl::KernelMetaEntry> kernels_;
   ffi::Map<ffi::String, ffi::String> source_;
 
   std::mutex mutex_;
@@ -869,7 +797,7 @@ AscendModuleNode::GetFunction(const ffi::String &name) {
     return std::nullopt;
   }
   ffi::ObjectPtr<ffi::Object> module_ref = ffi::GetObjectPtr<ffi::Object>(this);
-  const KernelMetaEntry &meta = it->second;
+  const tl::KernelMetaEntry &meta = it->second;
   for (const std::string &tag : meta.arg_extra_tags) {
     TVM_FFI_CHECK(tag.empty(), RuntimeError)
         << "Ascend runtime does not support extra kernel argument tags";
@@ -892,85 +820,21 @@ AscendModuleNode::GetFunction(const ffi::String &name) {
 ffi::Module AscendModuleCreate(ffi::Bytes code, ffi::String fmt,
                                std::vector<tl::TLKernelMeta> kernels,
                                ffi::Map<ffi::String, ffi::String> source) {
-  std::vector<KernelMetaEntry> entries;
-  entries.reserve(kernels.size());
-  for (const auto &k : kernels) {
-    KernelMetaEntry entry;
-    entry.name = static_cast<std::string>(k.name);
-    for (const DLDataType &dt : k.arg_types) {
-      entry.arg_types.push_back(dt);
-    }
-    for (const ffi::String &t : k.launch_param_tags) {
-      entry.launch_param_tags.push_back(static_cast<std::string>(t));
-    }
-    for (const ffi::String &t : k.arg_extra_tags) {
-      entry.arg_extra_tags.push_back(static_cast<std::string>(t));
-    }
-    entries.push_back(std::move(entry));
-  }
   auto module = ffi::make_object<AscendModuleNode>(
-      std::move(code), std::move(fmt), std::move(entries), std::move(source));
+      std::move(code), std::move(fmt), tl::ToKernelMetaEntries(kernels),
+      std::move(source));
   return ffi::Module(module);
 }
 
 static ffi::Module AscendModuleLoadFromBytes(const ffi::Bytes &bytes) {
-  const char *data = bytes.data();
-  const size_t size = bytes.size();
-  size_t pos = 0;
-  std::string fmt_str;
-  std::string code_str;
-  uint64_t num_kernels = 0;
-  TVM_FFI_ICHECK(ReadBlob(data, size, &pos, &fmt_str));
-  TVM_FFI_ICHECK(ReadBlob(data, size, &pos, &code_str));
-  TVM_FFI_ICHECK(ReadPOD(data, size, &pos, &num_kernels));
-  // Minimum kernel entry: name blob len (8) + nargs (8) + ntags (8) + nextra (8).
-  constexpr size_t kMinKernelEntryBytes = 4 * sizeof(uint64_t);
-  TVM_FFI_ICHECK_LE(num_kernels, (size - pos) / kMinKernelEntryBytes);
-  std::vector<KernelMetaEntry> kernels;
-  kernels.reserve(num_kernels);
-  for (uint64_t i = 0; i < num_kernels; ++i) {
-    KernelMetaEntry entry;
-    TVM_FFI_ICHECK(ReadBlob(data, size, &pos, &entry.name));
-    uint64_t nargs = 0;
-    TVM_FFI_ICHECK(ReadPOD(data, size, &pos, &nargs));
-    // Each DLDataType writes code (1) + bits (1) + lanes (2) = 4 bytes.
-    constexpr size_t kArgTypeBytes =
-        sizeof(uint8_t) + sizeof(uint8_t) + sizeof(uint16_t);
-    TVM_FFI_ICHECK_LE(nargs, (size - pos) / kArgTypeBytes);
-    entry.arg_types.resize(nargs);
-    for (uint64_t j = 0; j < nargs; ++j) {
-      TVM_FFI_ICHECK(ReadPOD(data, size, &pos, &entry.arg_types[j].code));
-      TVM_FFI_ICHECK(ReadPOD(data, size, &pos, &entry.arg_types[j].bits));
-      TVM_FFI_ICHECK(ReadPOD(data, size, &pos, &entry.arg_types[j].lanes));
-    }
-    uint64_t ntags = 0;
-    TVM_FFI_ICHECK(ReadPOD(data, size, &pos, &ntags));
-    TVM_FFI_ICHECK_LE(ntags, (size - pos) / sizeof(uint64_t));
-    entry.launch_param_tags.reserve(ntags);
-    for (uint64_t j = 0; j < ntags; ++j) {
-      std::string t;
-      TVM_FFI_ICHECK(ReadBlob(data, size, &pos, &t));
-      entry.launch_param_tags.push_back(std::move(t));
-    }
-    uint64_t nextra = 0;
-    TVM_FFI_ICHECK(ReadPOD(data, size, &pos, &nextra));
-    TVM_FFI_ICHECK_LE(nextra, (size - pos) / sizeof(uint64_t));
-    entry.arg_extra_tags.reserve(nextra);
-    for (uint64_t j = 0; j < nextra; ++j) {
-      std::string t;
-      TVM_FFI_ICHECK(ReadBlob(data, size, &pos, &t));
-      entry.arg_extra_tags.push_back(std::move(t));
-    }
-    kernels.push_back(std::move(entry));
-  }
-  TVM_FFI_ICHECK_EQ(pos, size);
-  TVM_FFI_CHECK(fmt_str == "aibin", RuntimeError)
-      << "Unsupported Ascend module format `" << fmt_str
+  tl::DeserializedDeviceModule decoded = tl::DeserializeDeviceModuleBytes(bytes);
+  TVM_FFI_CHECK(decoded.fmt == "aibin", RuntimeError)
+      << "Unsupported Ascend module format `" << decoded.fmt
       << "`. This is likely a legacy source-only cache entry; remove it and "
          "recompile.";
   auto module = ffi::make_object<AscendModuleNode>(
-      ffi::Bytes(std::move(code_str)), ffi::String(std::move(fmt_str)),
-      std::move(kernels), ffi::Map<ffi::String, ffi::String>());
+      std::move(decoded.code), std::move(decoded.fmt),
+      std::move(decoded.kernels), ffi::Map<ffi::String, ffi::String>());
   return ffi::Module(module);
 }
 
@@ -981,42 +845,8 @@ TVM_FFI_STATIC_INIT_BLOCK() {
   AscendProfiler::GetIfEnabled();
 #endif
   namespace refl = tvm::ffi::reflection;
-  refl::GlobalDef()
-      .def("ffi.Module.load_from_bytes.asc", AscendModuleLoadFromBytes)
-      .def("tl.ascend.ModuleCreate",
-           [](ffi::Bytes code, ffi::String fmt,
-              ffi::Array<ffi::Map<ffi::String, ffi::Any>> kernels,
-              ffi::Map<ffi::String, ffi::String> source) {
-             std::vector<tl::TLKernelMeta> meta_vec;
-             meta_vec.reserve(kernels.size());
-             for (const auto &item : kernels) {
-               tl::TLKernelMeta meta;
-               auto name_opt = item.Get("name");
-               TVM_FFI_CHECK(name_opt.has_value() && *name_opt != nullptr,
-                             ValueError)
-                   << "tl.ascend.ModuleCreate kernel metadata missing required "
-                      "`name`";
-               meta.name = name_opt->cast<ffi::String>();
-               if (auto arg_types = item.Get("arg_types");
-                   arg_types.has_value() && *arg_types != nullptr) {
-                 meta.arg_types =
-                     arg_types.value().cast<ffi::Array<DLDataType>>();
-               }
-               if (auto tags = item.Get("launch_param_tags");
-                   tags.has_value() && *tags != nullptr) {
-                 meta.launch_param_tags =
-                     tags.value().cast<ffi::Array<ffi::String>>();
-               }
-               if (auto extra = item.Get("arg_extra_tags");
-                   extra.has_value() && *extra != nullptr) {
-                 meta.arg_extra_tags =
-                     extra.value().cast<ffi::Array<ffi::String>>();
-               }
-               meta_vec.push_back(std::move(meta));
-             }
-             return AscendModuleCreate(std::move(code), std::move(fmt),
-                                       std::move(meta_vec), std::move(source));
-           });
+  refl::GlobalDef().def("ffi.Module.load_from_bytes.asc",
+                        AscendModuleLoadFromBytes);
 }
 
 } // namespace ascend

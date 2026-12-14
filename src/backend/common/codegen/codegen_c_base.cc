@@ -44,10 +44,11 @@
 #include <limits>
 #include <utility>
 
+#include "backend/common/codegen/codegen_utils.h"
 #include "op/builtin.h"
 
-
 namespace tvm {
+namespace tl {
 namespace codegen {
 using namespace tvm::prim;
 
@@ -114,27 +115,10 @@ void CodeGenC::PrintFunctionParameters(const Function& func, std::ostream& os) {
       os << ", ";
     }
 
-    PrintStorageQualifier(v.get(), os);
-
-    auto is_tensormap_ptr = [&]() -> bool {
-      if (auto* ptr = v->ty.as<PtrTypeObj>()) {
-        return ptr->element_type.as<tirx::TensorMapTypeObj>();
-      }
-      return false;
-    };
-    if (is_tensormap_ptr()) {
-      os << "const __grid_constant__ CUtensorMap";
-    } else {
-      PrintType(v->ty, os);
-    }
+    PrintType(v->ty, os);
 
     bool no_alias = func->HasNonzeroAttr(tvm::tirx::attr::kNoAlias.name);
-    bool is_handle = v->ty.as<PtrTypeObj>();
-    auto* ptr = v->ty.as<PtrTypeObj>();
-    if (ptr && ptr->element_type.as<tirx::TensorMapTypeObj>()) {
-      is_handle = false;
-    }
-    if (no_alias && is_handle) {
+    if (no_alias && v->ty.as<PtrTypeObj>()) {
       PrintRestrict(v, os);
     }
 
@@ -258,17 +242,9 @@ void CodeGenC::PrintExpr(const Expr& n, std::ostream& os) {  // NOLINT(*)
   }
 }
 
-static bool CheckOutermostBracketMatch(const std::string& s);
-
 void CodeGenC::PrintSSAAssign(const std::string& target, const std::string& src, const Type& t) {
   PrintType(t, stream);
-  stream << ' ' << target << " = ";
-  if (CheckOutermostBracketMatch(src)) {
-    stream << src.substr(1, src.length() - 2);
-  } else {
-    stream << src;
-  }
-  stream << ";\n";
+  stream << ' ' << target << " = " << tvm::codegen::RemoveOutermostParentheses(src) << ";\n";
 }
 
 // Print a reference expression to a buffer.
@@ -306,25 +282,12 @@ std::string CodeGenC::GetBufferRef(const PrimType& t, const VarObj* buffer, Prim
   }
 
   std::string index_str = PrintExpr(index);
-  if ((t.bits() == 4 && !t.MatchesCode(DLDataTypeCode::kDLFloat4_e2m1fn)) ||
-      (t.bits() == 1 && t.MatchesCode(DLDataTypeCode::kDLInt))) {
-    // This is a special case, because CodegenCUDA::PrintType()
-    // returns "int" for bool and for 4-bit integers. In most cases,
-    // we divide by the number of lanes to determine the index.
-    // However, the backing type for scalar int4 and scalar bool is
-    // int32.  Therefore, we need to divide by the ratio of their
-    // sizes in that case.
+  if (t.bits() == 4 || (t.bits() == 1 && t.MatchesCode(DLDataTypeCode::kDLInt))) {
     int div_factor = (t.lanes() == 1) ? (32 / t.bits()) : t.lanes();
 
     os << "*("
        << "(" << ptr_cast(t) << vid << ")"
        << " + " << index_str << " / " << div_factor << ")";
-  } else if (t.MatchesCode(DLDataTypeCode::kDLFloat4_e2m1fn) && t.lanes() == 1) {
-    // float4_e2m1fn: sizeof(__nv_fp4_e2m1) = 1 byte, but data is packed
-    // 2 elements per byte.  Divide element index by 2 to get byte offset.
-    // This returns an lvalue so it works for address_of() and stores.
-    // Nibble extraction (for loads) is handled in Dispatch_(TensorLoadObj*).
-    os << "*(" << ptr_cast(t) << "(" << vid << " + " << index_str << " / 2))";
   } else if (t == buffer_element_dtype) {
     os << buffer_str << "[" << index_str << "]";
   } else {
@@ -475,13 +438,14 @@ void CodeGenC::RegisterHandleTypeFromPointer(const tvm::Var& var, const Expr* va
 
 void CodeGenC::PrintVecElemLoad(const std::string& vec, const PrimType& t, int i,
                                 std::ostream& os) {  // NOLINT(*)
-  os << vec << ".s" << std::hex << i << std::dec;
+  TVM_FFI_THROW(InternalError)
+      << "CodeGenC::PrintVecElemLoad must be overridden by target codegen for type " << t;
 }
 
 void CodeGenC::PrintVecElemStore(const std::string& vec, const PrimType& t, int i,
                                  const std::string& value) {
-  this->PrintIndent();
-  stream << vec << ".s" << std::hex << i << " = " << value << ";\n" << std::dec;
+  TVM_FFI_THROW(InternalError)
+      << "CodeGenC::PrintVecElemStore must be overridden by target codegen for type " << t;
 }
 
 std::string CodeGenC::GetVecLoad(const PrimType& t, const VarObj* buffer, PrimExpr base) {
@@ -513,12 +477,6 @@ void CodeGenC::BindThreadIndex(const PrimVar& var, const ffi::String& thread_tag
 }
 
 void CodeGenC::PrintStorageSync(const CallObj* op) {  // NOLINT(*)
-}
-
-void CodeGenC::PrintStorageQualifier(const VarObj* var, std::ostream& os) {
-  if (auto it = alloc_storage_scope_.find(var); it != alloc_storage_scope_.end()) {
-    PrintStorageScope(it->second, os);
-  }
 }
 
 void CodeGenC::PrintStorageScope(const runtime::MemoryScope& scope,
@@ -816,17 +774,7 @@ void CodeGenC::Dispatch_(const CallObj* op, std::ostream& os) {  // NOLINT(*)
       ffi::Array<Expr> args = op->args;
       this->PrintCallExtern(op->ty, func->value, args, true, os);
 
-      // A system header can express const and opaque pointer types absent from host IR.
-      // Calls into the IRModule already have declarations emitted by DeclareFunction.
-      const auto* attrs = op->attrs.as<DictAttrsObj>();
-      if (attrs && attrs->dict.count("c_header")) {
-        std::string header = attrs->dict.at("c_header").cast<ffi::String>();
-        TVM_FFI_CHECK(!header.empty() && header.find_first_of(">\r\n") == std::string::npos &&
-                          header.find('\0') == std::string::npos,
-                      ValueError)
-            << "Invalid C header name: " << header;
-        if (extern_headers_.insert(header).second) decl_stream << "#include <" << header << ">\n";
-      } else if (!func_name_supply_->ContainsName(func->value)) {
+      if (!func_name_supply_->ContainsName(func->value)) {
         ffi::Array<Type> arg_types;
         for (size_t i = 1; i < op->args.size(); i++) {
           arg_types.push_back(op->args[i]->ty);
@@ -900,21 +848,9 @@ void CodeGenC::Dispatch_(const CallObj* op, std::ostream& os) {  // NOLINT(*)
         TVM_FFI_ICHECK(var)
             << "Builtin address_of() expects the argument to be a TensorLoad or Var, but "
             << "received argument " << op->args[0];
-        if (auto* ptr = var->ty.as<PtrTypeObj>()) {
-          if (ptr->element_type.as<tirx::TensorMapTypeObj>()) {
-            os << "((unsigned long long)(&(";
-            this->PrintExpr(op->args[0], os);
-            os << ")))";
-          } else {
-            os << "(&(";
-            this->PrintExpr(op->args[0], os);
-            os << "))";
-          }
-        } else {
-          os << "(&(";
-          this->PrintExpr(op->args[0], os);
-          os << "))";
-        }
+        os << "(&(";
+        this->PrintExpr(op->args[0], os);
+        os << "))";
       }
     } else if (op->op.same_as(tirx::abi_field_get_op())) {
       TVM_FFI_ICHECK_EQ(op->args.size(), 3U);
@@ -1085,17 +1021,7 @@ void CodeGenC::Dispatch_(const TensorLoadObj* op, std::ostream& os) {  // NOLINT
   if (value_ty.lanes() == element_ty.lanes()) {
     std::string ref = GetBufferRef(op->ty.as_or_throw<PrimType>(),
                                    op->source.as_or_throw<tvm::tirx::TensorVar>().get(), index);
-    if (value_ty.MatchesCode(DLDataTypeCode::kDLFloat4_e2m1fn) && value_ty.lanes() == 1) {
-      // GetBufferRef returns an lvalue: *(ptr + index/2), which reads the
-      // full byte.  Extract the correct nibble (low for even, high for odd).
-      std::string index_str = PrintExpr(index);
-      std::ostringstream nibble;
-      nibble << "([](__nv_fp4_storage_t v) { __nv_fp4_e2m1 t; t.__x = v; return t; })"
-             << "(((" << ref << ").__x >> ((" << index_str << " % 2) * 4)) & 0xF)";
-      HandleVolatileLoads(nibble.str(), op, os);
-    } else {
-      HandleVolatileLoads(ref, op, os);
-    }
+    HandleVolatileLoads(ref, op, os);
   } else {
     bool can_vector_load = false;
     tvm::PVar<PrimExpr> base;
@@ -1107,12 +1033,6 @@ void CodeGenC::Dispatch_(const TensorLoadObj* op, std::ostream& os) {  // NOLINT
       if (me->coeff % value_ty.lanes() == 0 && me->base % value_ty.lanes() == 0) {
         can_vector_load = true;
       }
-    }
-
-    if (value_ty.MatchesCode(DLDataTypeCode::kDLFloat4_e2m1fn) && lanes != 1) {
-      // A float4_e2m1fn element has 4 bits, which is an incomplete byte.
-      // So we cannot vector load it.
-      can_vector_load = false;
     }
     if (can_vector_load) {
       std::string ref =
@@ -1166,8 +1086,7 @@ void CodeGenC::Dispatch_(const TensorStoreObj* op) {
   } else {
     tvm::PVar<PrimExpr> base;
 
-    if (tvm::ramp(base, 1, value_ty.lanes()).Match(index_expr) &&
-        value_ty.code() != DLDataTypeCode::kDLFloat4_e2m1fn) {
+    if (tvm::ramp(base, 1, value_ty.lanes()).Match(index_expr)) {
       std::string value = this->PrintExpr(op->value);
       this->PrintVecStore(op->dest.as_or_throw<TensorVar>().get(), value_ty, base.Eval(), value);
     } else {
@@ -1598,7 +1517,7 @@ void CodeGenC::Dispatch_(const SeqStmtObj* op) {
 }
 
 void CodeGenC::Dispatch_(const EvaluateObj* op) {
-  if (auto value = op->value.as<PrimExpr>(); value && IsConstInt(value.value())) return;
+  if (auto value = op->value.as<PrimExpr>(); value && prim::IsConstInt(value.value())) return;
   const CallObj* call = op->value.as<CallObj>();
   if (call) {
     if (call->op.same_as(tirx::assume_aligned_op()) || call->op.same_as(tirx::assume_always_op())) {
@@ -1682,23 +1601,6 @@ void CodeGenC::PrintRestrict(const Var& v, std::ostream& os) {
   }
 }
 
-static bool CheckOutermostBracketMatch(const std::string& s) {
-  if (!s.empty() && s.front() == '(' && s.back() == ')') {
-    size_t len = s.size();
-    int n_unmatched = 0;
-    for (size_t i = 0; i < len; ++i) {
-      if (s[i] == '(') {
-        n_unmatched++;
-      } else if (s[i] == ')') {
-        n_unmatched--;
-      }
-      if (n_unmatched == 0) {
-        return i == len - 1;
-      }
-    }
-  }
-  return false;
-}
-
 }  // namespace codegen
+}  // namespace tl
 }  // namespace tvm

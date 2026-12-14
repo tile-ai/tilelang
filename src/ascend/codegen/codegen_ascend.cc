@@ -45,6 +45,7 @@
 
 namespace tvm {
 namespace codegen {
+using namespace tirx;
 using ffi::GetRef;
 
 namespace {

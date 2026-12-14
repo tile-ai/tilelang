@@ -133,7 +133,7 @@ ffi::Module BuildTileLangAscendWithoutCompile(IRModule mod, Target target) {
   // Source-only module used by the cython adapter / inspect_source. The cython
   // path compiles host+device together with bisheng, so no runnable module is
   // needed here.
-  return CSourceModuleCreate(code, "asc", ffi::Array<ffi::String>());
+  return tl::codegen::CSourceModuleCreate(code, "asc", ffi::Array<ffi::String>());
 }
 
 TVM_FFI_STATIC_INIT_BLOCK() {

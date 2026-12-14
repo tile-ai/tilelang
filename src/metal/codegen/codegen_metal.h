@@ -19,7 +19,7 @@
 namespace tvm {
 namespace codegen {
 
-class TL_DLL CodeGenTileLangMetal final : public CodeGenTileLangCBase {
+class TL_DLL CodeGenTileLangMetal final : public tl::codegen::CodeGenTileLangCBase {
  public:
   explicit CodeGenTileLangMetal(Target target);
   // override print thread tag.

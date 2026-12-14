@@ -26,6 +26,7 @@
 #include "support/tl_export.h"
 
 namespace tvm {
+namespace tl {
 namespace codegen {
 
 /*!
@@ -83,6 +84,7 @@ TL_DLL ffi::Module CSourceModuleCreate(const ffi::String& code, const ffi::Strin
                                        const ffi::Array<ffi::String>& const_vars = {});
 
 }  // namespace codegen
+}  // namespace tl
 }  // namespace tvm
 
 #endif  // TILELANG_BACKEND_COMMON_CODEGEN_CODEGEN_SOURCE_BASE_H_

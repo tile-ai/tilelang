@@ -29,7 +29,7 @@ namespace tvm {
 namespace tl {
 
 // TileLang copy of TVM's CodeGenCHost, under the tl namespace.
-class TL_DLL CodeGenCHost : public tvm::codegen::CodeGenTileLangCBase {
+class TL_DLL CodeGenCHost : public tvm::tl::codegen::CodeGenTileLangCBase {
  public:
   CodeGenCHost();
   void Init(bool output_ssa, bool emit_asserts, bool emit_fwd_func_decl,
@@ -52,9 +52,9 @@ class TL_DLL CodeGenCHost : public tvm::codegen::CodeGenTileLangCBase {
       std::vector<std::pair<tvm::GlobalVar, tvm::BaseFunc>> functions);
   void DefineModuleName();
 
-  using tvm::codegen::CodeGenTileLangCBase::Dispatch;
-  using tvm::codegen::CodeGenTileLangCBase::Dispatch_;
-  using tvm::codegen::CodeGenTileLangCBase::PrintType;
+  using tvm::tl::codegen::CodeGenTileLangCBase::Dispatch;
+  using tvm::tl::codegen::CodeGenTileLangCBase::Dispatch_;
+  using tvm::tl::codegen::CodeGenTileLangCBase::PrintType;
 
   void PrintType(const PrimType& t, std::ostream& os) final;  // NOLINT(*)
   void PrintType(const Type& type, std::ostream& os) override;

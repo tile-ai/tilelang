@@ -38,7 +38,6 @@ Module BuildTileLangC(IRModule mod, Target target) {
 
   CodeGenTileLangC cg;
   cg.Init(output_ssa, emit_asserts, emit_fwd_func_decl, target->str(), devices);
-  cg.SetConstantsByteAlignment(target->GetAttr<int64_t>("constants-byte-alignment").value_or(16));
   cg.SetEmitLineDirectives(tl::tl_config::EmitLineDirectivesEnabled());
 
   auto is_aot_executor_fn = [](const tirx::Function& func) -> bool {
@@ -71,7 +70,7 @@ Module BuildTileLangC(IRModule mod, Target target) {
   }
 
   std::string code = cg.Finish();
-  return CSourceModuleCreate(code, "c", cg.GetFunctionNames());
+  return tl::codegen::CSourceModuleCreate(code, "c", cg.GetFunctionNames());
 }
 
 TVM_FFI_STATIC_INIT_BLOCK() {

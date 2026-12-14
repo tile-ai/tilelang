@@ -10,6 +10,7 @@
 #include "support/check.h"
 
 namespace tvm {
+namespace tl {
 namespace codegen {
 
 void CodeGenSourceBase::ClearFuncState() {
@@ -156,4 +157,5 @@ ffi::Module CSourceModuleCreate(const ffi::String& code, const ffi::String& fmt,
 }
 
 }  // namespace codegen
+}  // namespace tl
 }  // namespace tvm
