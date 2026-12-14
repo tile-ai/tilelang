@@ -146,185 +146,6 @@ class TargetedLoopBreakDetector : public StmtExprVisitor {
   bool found_{false};
 };
 
-// Freshen every variable definition inside an unrolled loop body so every
-// unrolled iteration has strictly unique SSA definitions (Vars, PrimVars,
-// TensorVars) and distinct StmtObj identities.
-class UnrolledBodyDefFreshener : public StmtExprMutator {
- public:
-  using StmtExprMutator::Mutate;
-  using StmtExprMutator::Mutate_;
-
-  static Stmt Apply(const Stmt &stmt) {
-    auto freshener = ffi::make_object<UnrolledBodyDefFreshener>();
-    return freshener->Mutate(stmt, InplaceMode::kDisallow)
-        .ValueOrUnchanged(stmt);
-  }
-
-  UnchangedOr<Expr> Mutate_(const VarObj *op, InplaceMode inplace_mode) final {
-    (void)inplace_mode;
-    if (def_region_kind() != kTVMFFIDefRegionKindNone) {
-      // Definition site: mutate the variable's type first, then allocate fresh.
-      Type new_ty =
-          Mutate(op->ty, InplaceMode::kDisallow).as_or_throw<UnchangedOr<Type>>()
-              .ValueOrUnchanged(op->ty);
-      Var fresh(op->name, std::move(new_ty), op->loc);
-      scope_.Current().insert_or_assign(op, fresh);
-      return fresh;
-    }
-    if (auto repl = Lookup(op)) {
-      return repl.value();
-    }
-    return ffi::Unchanged();
-  }
-
-  UnchangedOr<Stmt> Mutate_(const IfObj *op, InplaceMode inplace_mode) final {
-    (void)inplace_mode;
-    PrimExpr cond =
-        Mutate(op->condition, InplaceMode::kDisallow).ValueOrUnchanged(op->condition);
-    SeqStmt then_case = scope_.WithNewScope([&]() {
-      return Mutate(op->then_case, InplaceMode::kDisallow)
-          .ValueOrUnchanged(op->then_case);
-    });
-    Optional<SeqStmt> else_case;
-    if (op->else_case.has_value()) {
-      else_case = scope_.WithNewScope([&]() {
-        return Mutate(op->else_case.value(), InplaceMode::kDisallow)
-            .ValueOrUnchanged(op->else_case.value());
-      });
-    }
-    return If(std::move(cond), std::move(then_case), std::move(else_case),
-              op->loc);
-  }
-
-  UnchangedOr<Stmt> Mutate_(const ForObj *op, InplaceMode inplace_mode) final {
-    (void)inplace_mode;
-    PrimExpr begin =
-        Mutate(op->begin, InplaceMode::kDisallow).ValueOrUnchanged(op->begin);
-    PrimExpr end =
-        Mutate(op->end, InplaceMode::kDisallow).ValueOrUnchanged(op->end);
-    PrimExpr step =
-        Mutate(op->step, InplaceMode::kDisallow).ValueOrUnchanged(op->step);
-    return scope_.WithNewScope([&]() -> Stmt {
-      Var new_var = WithDefRegionKind(kTVMFFIDefRegionKindSimple, [&]() {
-        return Mutate(Var(op->var), InplaceMode::kDisallow)
-            .as_or_throw<UnchangedOr<Var>>()
-            .ValueOrUnchanged(op->var);
-      });
-      SeqStmt body =
-          Mutate(op->body, InplaceMode::kDisallow).ValueOrUnchanged(op->body);
-      bool ann_changed = false;
-      Map<String, Any> new_annos = MutateAnnotationsMapWith(
-          op->annotations,
-          [this](const Expr &e) {
-            return Mutate(e, InplaceMode::kDisallow).ValueOrUnchanged(e);
-          },
-          [this](const Var &v) -> Optional<Var> { return Lookup(v.get()); },
-          &ann_changed);
-      auto copy = ffi::make_object<ForObj>(*op);
-      copy->var = new_var.as_or_throw<PrimVar>();
-      copy->begin = std::move(begin);
-      copy->end = std::move(end);
-      copy->step = std::move(step);
-      if (ann_changed) {
-        copy->annotations = std::move(new_annos);
-      }
-      copy->body = std::move(body);
-      return For(std::move(copy));
-    });
-  }
-
-  UnchangedOr<Expr> Mutate_(const CallObj *op, InplaceMode inplace_mode) final {
-    return MutateCallWithAttrs(
-        StmtExprMutator::Mutate_(op, inplace_mode), op,
-        [this](const Expr &e) {
-          return Mutate(e, InplaceMode::kDisallow).ValueOrUnchanged(e);
-        },
-        [this](const Var &v) -> Optional<Var> { return Lookup(v.get()); });
-  }
-
-  UnchangedOr<Stmt> Mutate_(const WhileObj *op, InplaceMode inplace_mode) final {
-    (void)inplace_mode;
-    PrimExpr cond =
-        Mutate(op->condition, InplaceMode::kDisallow).ValueOrUnchanged(op->condition);
-    return scope_.WithNewScope([&]() -> Stmt {
-      SeqStmt body =
-          Mutate(op->body, InplaceMode::kDisallow).ValueOrUnchanged(op->body);
-      return While(std::move(cond), std::move(body), op->loc);
-    });
-  }
-
-  UnchangedOr<Stmt> Mutate_(const RegionStmtObj *op,
-                            InplaceMode inplace_mode) final {
-    (void)inplace_mode;
-    Array<Expr> args = Mutate(op->args, InplaceMode::kDisallow)
-                           .as_or_throw<UnchangedOr<Array<Expr>>>()
-                           .ValueOrUnchanged(op->args);
-    Array<Var> params;
-    DictAttrs attrs = op->attrs;
-    SeqStmt body = scope_.WithNewScope([&]() -> SeqStmt {
-      params = WithDefRegionKind(kTVMFFIDefRegionKindSimple, [&]() {
-        return Mutate(op->body_params, InplaceMode::kDisallow)
-            .as_or_throw<UnchangedOr<Array<Var>>>()
-            .ValueOrUnchanged(op->body_params);
-      });
-      SeqStmt new_body =
-          Mutate(op->body, InplaceMode::kDisallow).ValueOrUnchanged(op->body);
-      bool ann_changed = false;
-      Optional<Attrs> new_attrs = MutateCallAttrsWith(
-          op->attrs,
-          [this](const Expr &e) {
-            return Mutate(e, InplaceMode::kDisallow).ValueOrUnchanged(e);
-          },
-          [this](const Var &v) -> Optional<Var> { return Lookup(v.get()); },
-          &ann_changed);
-      if (ann_changed) {
-        attrs = new_attrs.value().as_or_throw<DictAttrs>();
-      }
-      return new_body;
-    });
-    Array<Var> results = WithDefRegionKind(kTVMFFIDefRegionKindSimple, [&]() {
-      return Mutate(op->result_vars, InplaceMode::kDisallow)
-          .as_or_throw<UnchangedOr<Array<Var>>>()
-          .ValueOrUnchanged(op->result_vars);
-    });
-    return RegionStmt(op->op, std::move(args), std::move(params),
-                      std::move(attrs), std::move(body), std::move(results),
-                      op->loc);
-  }
-
- private:
-  Optional<Var> Lookup(const VarObj *var) const {
-    for (auto it = scope_.rbegin(); it != scope_.rend(); ++it) {
-      if (auto found = it->find(var); found != it->end()) {
-        return found->second;
-      }
-    }
-    return std::nullopt;
-  }
-
-  ScopeStack<std::unordered_map<const VarObj *, Var>> scope_;
-};
-
-Stmt MakeStmtUniqueLocal(Stmt stmt) {
-  std::unordered_set<const StmtObj *> seen;
-  auto visit = [&](const Stmt &node,
-                   ffi::StructuralMutatorObj *mutator) -> ffi::Any {
-    bool repeated = !seen.insert(node.get()).second;
-    auto result =
-        mutator->DefaultMutateExpected(node, InplaceMode::kDisallow).value();
-    if (!repeated || !result.UnchangedOrSameAs(node)) {
-      return result;
-    }
-    static const ffi::reflection::TypeAttrColumn shallow_copy(
-        ffi::type_attr::kShallowCopy);
-    return shallow_copy[node->type_index()].cast<ffi::Function>()(node);
-  };
-  auto keep_expr = [](const Expr &, ffi::StructuralMutatorObj *) {
-    return ffi::Unchanged();
-  };
-  return ffi::StructuralMutate(std::move(stmt), visit, keep_expr).cast<Stmt>();
-}
-
 bool IsLocalOrWarpScope(const runtime::MemoryScope &scope) {
   const std::string name = scope.name();
   return name == "local" || name.rfind("local.", 0) == 0 || name == "warp";
@@ -531,7 +352,7 @@ class LoopUnroller : public StmtExprMutator {
       vmap.Set(op->var,
                op->begin + MakeConst(op->var.ty(), static_cast<int64_t>(i) * step));
       Stmt step_body = SubstituteStmtWithCallAttrs(body, vmap);
-      step_body = UnrolledBodyDefFreshener::Apply(step_body);
+      step_body = RenewStmtDefs(step_body);
       FlattenSeqAppend(step_body, &unrolled);
     }
     return SeqStmt(std::move(unrolled), op->loc);
@@ -597,7 +418,7 @@ Stmt UnrollLoop(Stmt stmt, UnrollLoopConfig cfg) {
       static_cast<bool>(cfg->unroll_local_access));
   auto result = unroller->Mutate(stmt, InplaceMode::kDisallow);
   if (!result.UnchangedOrSameAs(stmt)) {
-    return MakeStmtUniqueLocal(std::move(result).ValueUnchecked());
+    return MakeStmtUnique(std::move(result).ValueUnchecked());
   }
   return stmt;
 }

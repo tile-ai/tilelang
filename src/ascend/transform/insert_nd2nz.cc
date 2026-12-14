@@ -33,7 +33,6 @@
 #include "op/copy.h"
 #include "op/operator.h"
 #include "op/utils.h"
-#include "support/analyzer_context.h"
 #include "support/check.h"
 #include "support/tirx_compat.h"
 #include "transform/common/attr.h"

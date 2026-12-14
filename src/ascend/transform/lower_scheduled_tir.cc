@@ -991,67 +991,6 @@ private:
   std::vector<std::pair<Var, Var>> var_remaps_;
 };
 
-Stmt CloneFreshStmts(const Stmt &stmt) {
-  if (const auto *seq = stmt.as<SeqStmtObj>()) {
-    Array<Stmt> cloned;
-    cloned.reserve(seq->seq.size());
-    for (const Stmt &sub : seq->seq) {
-      cloned.push_back(CloneFreshStmts(sub));
-    }
-    return SeqStmt(std::move(cloned), seq->loc);
-  }
-  if (const auto *reg = stmt.as<RegionStmtObj>()) {
-    SeqStmt body = CloneFreshStmts(reg->body).as_or_throw<SeqStmt>();
-    return RegionStmt(reg->op, reg->args, reg->body_params, reg->attrs,
-                      std::move(body), reg->result_vars, reg->loc);
-  }
-  if (const auto *loop = stmt.as<ForObj>()) {
-    SeqStmt body = CloneFreshStmts(loop->body).as_or_throw<SeqStmt>();
-    return For(loop->var, loop->begin, loop->end, loop->step, loop->kind,
-               std::move(body), loop->annotations, loop->loc);
-  }
-  if (const auto *cond = stmt.as<IfObj>()) {
-    SeqStmt then_case =
-        CloneFreshStmts(cond->then_case).as_or_throw<SeqStmt>();
-    Optional<SeqStmt> else_case;
-    if (cond->else_case.has_value()) {
-      else_case =
-          CloneFreshStmts(cond->else_case.value()).as_or_throw<SeqStmt>();
-    }
-    return If(cond->condition, std::move(then_case), std::move(else_case),
-              cond->loc);
-  }
-  if (const auto *loop = stmt.as<WhileObj>()) {
-    SeqStmt body = CloneFreshStmts(loop->body).as_or_throw<SeqStmt>();
-    return While(loop->condition, std::move(body), loop->loc);
-  }
-  if (const auto *bind = stmt.as<BindObj>()) {
-    return Bind(bind->var, bind->value, bind->loc);
-  }
-  if (const auto *eval = stmt.as<EvaluateObj>()) {
-    return Evaluate(eval->value, eval->loc);
-  }
-  if (const auto *store = stmt.as<TensorStoreObj>()) {
-    return TensorStore(store->dest, store->indices, store->value, store->loc);
-  }
-  if (const auto *assert_stmt = stmt.as<AssertStmtObj>()) {
-    return AssertStmt(assert_stmt->condition, assert_stmt->error_kind,
-                      assert_stmt->message_parts, assert_stmt->loc);
-  }
-  if (const auto *ret = stmt.as<ReturnObj>()) {
-    return Return(ret->value, ret->loc);
-  }
-  if (stmt.as<BreakObj>() != nullptr) {
-    return Break(stmt->loc);
-  }
-  if (stmt.as<ContinueObj>() != nullptr) {
-    return Continue(stmt->loc);
-  }
-  LOG(FATAL) << "Unsupported Stmt node in CloneFreshStmts: "
-             << stmt->GetTypeKey();
-  return stmt;
-}
-
 Stmt MakeCodeBlock(const char *name, Map<String, ffi::Any> annotations,
                    Stmt body) {
   annotations.Set(tl::kBlockNameAttr, String(name));
@@ -1103,7 +1042,7 @@ Stmt LowerScheduledKernel(
     if (aiv0.has_value()) {
       Optional<SeqStmt> else_seq;
       if (aiv1.has_value()) {
-        else_seq = AsSeqStmt(CloneFreshStmts(aiv1.value()));
+        else_seq = AsSeqStmt(aiv1.value());
       }
       vector_body = If(sid_expr == tl::MakeZero(sid_ty),
                        AsSeqStmt(aiv0.value()), std::move(else_seq));
@@ -1112,7 +1051,8 @@ Stmt LowerScheduledKernel(
                        AsSeqStmt(aiv1.value()), std::nullopt);
     }
     // Shared tasks can contain nested Bind/For/alloc_tensor definitions too.
-    vector_body = tl::RenewStmtDefs(vector_body.value(), out_var_remaps);
+    vector_body = tl::MakeStmtUnique(
+        tl::RenewStmtDefs(vector_body.value(), out_var_remaps));
   }
   if (vector_body.has_value() && !external_sid.has_value() &&
       (cube_body.has_value() || needs_sid)) {
@@ -1122,18 +1062,16 @@ Stmt LowerScheduledKernel(
         DictAttrs(), AsSeqStmt(vector_body.value()), {});
   }
   if (vector_body.has_value() && cube_body.has_value()) {
-    // Renew local defs and clone all Stmt nodes on the Cube stream so CUBE
-    // and VECTOR never share local Var defs or identical StmtObj* pointers
-    // (including leaf Evaluate/TensorStore/If nodes referencing only free Vars).
-    cube_body =
-        CloneFreshStmts(tl::RenewStmtDefs(cube_body.value(), out_var_remaps));
+    // Renew local defs and deduplicate Stmt nodes across CUBE and VECTOR so
+    // they never share local Var defs or identical StmtObj* pointers.
+    cube_body = tl::RenewStmtDefs(cube_body.value(), out_var_remaps);
     Array<Stmt> blocks;
     blocks.push_back(MakeCodeBlock("CUBE", {}, cube_body.value()));
     Map<String, ffi::Any> vector_annotations;
     vector_annotations.Set("vector_count", IntImm::Int32(vector_count));
     blocks.push_back(MakeCodeBlock("VECTOR", std::move(vector_annotations),
                                    vector_body.value()));
-    return SeqStmt(blocks);
+    return tl::MakeStmtUnique(SeqStmt(blocks));
   }
   if (vector_body.has_value()) {
     Map<String, ffi::Any> annotations;

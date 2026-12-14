@@ -74,208 +74,53 @@ void FlattenSeqAppend(const Stmt &stmt, Array<Stmt> *out) {
   }
 }
 
-Stmt MakeStmtUniqueLocal(Stmt stmt) {
-  std::unordered_set<const StmtObj *> seen;
-  auto visit = [&](const Stmt &node,
-                   ffi::StructuralMutatorObj *mutator) -> ffi::Any {
-    bool repeated = !seen.insert(node.get()).second;
-    auto result =
-        mutator->DefaultMutateExpected(node, InplaceMode::kDisallow).value();
-    if (!repeated || !result.UnchangedOrSameAs(node)) {
-      return result;
-    }
-    static const ffi::reflection::TypeAttrColumn shallow_copy(
-        ffi::type_attr::kShallowCopy);
-    return shallow_copy[node->type_index()].cast<ffi::Function>()(node);
-  };
-  auto keep_expr = [](const Expr &, ffi::StructuralMutatorObj *) {
-    return ffi::Unchanged();
-  };
-  return ffi::StructuralMutate(std::move(stmt), visit, keep_expr).cast<Stmt>();
-}
-
-// Renames Var definitions in each unrolled body copy so every iteration gets
-// fresh SSA identities and distinct StmtObj pointers.
-class UnrolledBodyDefFreshener : public StmtExprMutator {
+// Update VMI alloc-kind carrier regions whose args[0] references a TensorVar
+// defined inside the carrier's own body (and therefore renewed after args[0]
+// was visited by RenewStmtDefs).
+class VMIAllocKindCarrierRemapper : public StmtExprMutator {
  public:
   using StmtExprMutator::Mutate;
   using StmtExprMutator::Mutate_;
 
-  static Stmt Apply(const Stmt &stmt,
-                    std::vector<std::pair<Var, Var>> *out_var_remaps = nullptr) {
-    auto freshener = ffi::make_object<UnrolledBodyDefFreshener>(out_var_remaps);
-    return freshener->Mutate(stmt, InplaceMode::kDisallow)
-        .ValueOrUnchanged(stmt);
-  }
-
-  explicit UnrolledBodyDefFreshener(
-      std::vector<std::pair<Var, Var>> *out_var_remaps)
-      : out_var_remaps_(out_var_remaps) {}
-
-  UnchangedOr<Expr> Mutate_(const VarObj *op, InplaceMode inplace_mode) final {
-    (void)inplace_mode;
-    if (def_region_kind() != kTVMFFIDefRegionKindNone) {
-      Type new_ty =
-          Mutate(op->ty, InplaceMode::kDisallow)
-              .as_or_throw<UnchangedOr<Type>>()
-              .ValueOrUnchanged(op->ty);
-      Var fresh(op->name, std::move(new_ty), op->loc);
-      scope_.Current().insert_or_assign(op, fresh);
-      if (out_var_remaps_ != nullptr) {
-        out_var_remaps_->emplace_back(ffi::GetRef<Var>(op), fresh);
-      }
-      return fresh;
-    }
-    if (auto repl = Lookup(op)) {
-      return repl.value();
-    }
-    return ffi::Unchanged();
-  }
-
-  UnchangedOr<Stmt> Mutate_(const IfObj *op, InplaceMode inplace_mode) final {
-    (void)inplace_mode;
-    PrimExpr cond = Mutate(op->condition, InplaceMode::kDisallow)
-                        .ValueOrUnchanged(op->condition);
-    SeqStmt then_case = scope_.WithNewScope([&]() {
-      return Mutate(op->then_case, InplaceMode::kDisallow)
-          .ValueOrUnchanged(op->then_case);
-    });
-    Optional<SeqStmt> else_case;
-    if (op->else_case.has_value()) {
-      else_case = scope_.WithNewScope([&]() {
-        return Mutate(op->else_case.value(), InplaceMode::kDisallow)
-            .ValueOrUnchanged(op->else_case.value());
-      });
-    }
-    return If(std::move(cond), std::move(then_case), std::move(else_case),
-              op->loc);
-  }
-
-  UnchangedOr<Stmt> Mutate_(const ForObj *op, InplaceMode inplace_mode) final {
-    (void)inplace_mode;
-    PrimExpr begin =
-        Mutate(op->begin, InplaceMode::kDisallow).ValueOrUnchanged(op->begin);
-    PrimExpr end =
-        Mutate(op->end, InplaceMode::kDisallow).ValueOrUnchanged(op->end);
-    PrimExpr step =
-        Mutate(op->step, InplaceMode::kDisallow).ValueOrUnchanged(op->step);
-    return scope_.WithNewScope([&]() -> Stmt {
-      Var new_var = WithDefRegionKind(kTVMFFIDefRegionKindSimple, [&]() {
-        return Mutate(Var(op->var), InplaceMode::kDisallow)
-            .as_or_throw<UnchangedOr<Var>>()
-            .ValueOrUnchanged(op->var);
-      });
-      SeqStmt body =
-          Mutate(op->body, InplaceMode::kDisallow).ValueOrUnchanged(op->body);
-      bool ann_changed = false;
-      Map<String, Any> new_annos = MutateAnnotationsMapWith(
-          op->annotations,
-          [this](const Expr &e) {
-            return Mutate(e, InplaceMode::kDisallow).ValueOrUnchanged(e);
-          },
-          [this](const Var &v) -> Optional<Var> { return Lookup(v.get()); },
-          &ann_changed);
-      auto copy = ffi::make_object<ForObj>(*op);
-      copy->var = new_var.as_or_throw<PrimVar>();
-      copy->begin = std::move(begin);
-      copy->end = std::move(end);
-      copy->step = std::move(step);
-      if (ann_changed) {
-        copy->annotations = std::move(new_annos);
-      }
-      copy->body = std::move(body);
-      return For(std::move(copy));
-    });
-  }
-
-  UnchangedOr<Expr> Mutate_(const CallObj *op, InplaceMode inplace_mode) final {
-    return MutateCallWithAttrs(
-        StmtExprMutator::Mutate_(op, inplace_mode), op,
-        [this](const Expr &e) {
-          return Mutate(e, InplaceMode::kDisallow).ValueOrUnchanged(e);
-        },
-        [this](const Var &v) -> Optional<Var> { return Lookup(v.get()); });
-  }
-
-  UnchangedOr<Stmt> Mutate_(const WhileObj *op, InplaceMode inplace_mode) final {
-    (void)inplace_mode;
-    PrimExpr cond = Mutate(op->condition, InplaceMode::kDisallow)
-                        .ValueOrUnchanged(op->condition);
-    return scope_.WithNewScope([&]() -> Stmt {
-      SeqStmt body =
-          Mutate(op->body, InplaceMode::kDisallow).ValueOrUnchanged(op->body);
-      return While(std::move(cond), std::move(body), op->loc);
-    });
-  }
+  explicit VMIAllocKindCarrierRemapper(
+      const std::unordered_map<const VarObj *, Var> &remaps)
+      : remaps_(remaps) {}
 
   UnchangedOr<Stmt> Mutate_(const RegionStmtObj *op,
                             InplaceMode inplace_mode) final {
-    (void)inplace_mode;
-    Optional<Var> carrier_data;
-    if (vmi::IsAllocKindCarrier(op)) {
+    auto base = StmtExprMutator::Mutate_(op, inplace_mode);
+    RegionStmt reg = std::move(base)
+                         .ValueOrUnchanged(ffi::GetRef<Stmt>(op))
+                         .as_or_throw<RegionStmt>();
+    if (vmi::IsAllocKindCarrier(reg.get()) && !reg->args.empty()) {
       ffi::String kind;
-      carrier_data = vmi::DecodeAllocKindCarrier(op, &kind, kContext);
-    }
-    const bool had_outer_carrier_remap =
-        carrier_data.has_value() &&
-        Lookup(carrier_data.value().get()).has_value();
-
-    Array<Expr> args = Mutate(op->args, InplaceMode::kDisallow)
-                           .as_or_throw<UnchangedOr<Array<Expr>>>()
-                           .ValueOrUnchanged(op->args);
-    Array<Var> params;
-    DictAttrs attrs = op->attrs;
-    Optional<Var> body_carrier_remap;
-    SeqStmt body = scope_.WithNewScope([&]() -> SeqStmt {
-      params = WithDefRegionKind(kTVMFFIDefRegionKindSimple, [&]() {
-        return Mutate(op->body_params, InplaceMode::kDisallow)
-            .as_or_throw<UnchangedOr<Array<Var>>>()
-            .ValueOrUnchanged(op->body_params);
-      });
-      SeqStmt new_body =
-          Mutate(op->body, InplaceMode::kDisallow).ValueOrUnchanged(op->body);
-      bool ann_changed = false;
-      Optional<Attrs> new_attrs = MutateCallAttrsWith(
-          op->attrs,
-          [this](const Expr &e) {
-            return Mutate(e, InplaceMode::kDisallow).ValueOrUnchanged(e);
-          },
-          [this](const Var &v) -> Optional<Var> { return Lookup(v.get()); },
-          &ann_changed);
-      if (ann_changed) {
-        attrs = new_attrs.value().as_or_throw<DictAttrs>();
+      Var carrier_data = vmi::DecodeAllocKindCarrier(reg.get(), &kind, kContext);
+      if (auto it = remaps_.find(carrier_data.get()); it != remaps_.end()) {
+        Array<Expr> new_args = reg->args;
+        new_args.Set(0, it->second);
+        return RegionStmt(reg->op, std::move(new_args), reg->body_params,
+                          reg->attrs, reg->body, reg->result_vars, reg->loc);
       }
-      if (carrier_data.has_value() && !had_outer_carrier_remap) {
-        body_carrier_remap = Lookup(carrier_data.value().get());
-      }
-      return new_body;
-    });
-    if (body_carrier_remap.has_value() && !args.empty()) {
-      args.Set(0, body_carrier_remap.value());
     }
-    Array<Var> results = WithDefRegionKind(kTVMFFIDefRegionKindSimple, [&]() {
-      return Mutate(op->result_vars, InplaceMode::kDisallow)
-          .as_or_throw<UnchangedOr<Array<Var>>>()
-          .ValueOrUnchanged(op->result_vars);
-    });
-    return RegionStmt(op->op, std::move(args), std::move(params),
-                      std::move(attrs), std::move(body), std::move(results),
-                      op->loc);
+    return reg.same_as(ffi::GetRef<Stmt>(op)) ? UnchangedOr<Stmt>(ffi::Unchanged())
+                                              : UnchangedOr<Stmt>(std::move(reg));
   }
 
  private:
-  Optional<Var> Lookup(const VarObj *var) const {
-    for (auto it = scope_.rbegin(); it != scope_.rend(); ++it) {
-      if (auto found = it->find(var); found != it->end()) {
-        return found->second;
-      }
-    }
-    return std::nullopt;
-  }
-
-  ScopeStack<std::unordered_map<const VarObj *, Var>> scope_;
-  std::vector<std::pair<Var, Var>> *out_var_remaps_{nullptr};
+  const std::unordered_map<const VarObj *, Var> &remaps_;
 };
+
+Stmt RemapVMIAllocKindCarriers(
+    const Stmt &stmt, const std::vector<std::pair<Var, Var>> &remaps,
+    size_t start_idx) {
+  std::unordered_map<const VarObj *, Var> map;
+  map.reserve(remaps.size() - start_idx);
+  for (size_t i = start_idx; i < remaps.size(); ++i) {
+    map.insert_or_assign(remaps[i].first.get(), remaps[i].second);
+  }
+  auto mut = ffi::make_object<VMIAllocKindCarrierRemapper>(map);
+  return mut->Mutate(stmt, InplaceMode::kDisallow).ValueOrUnchanged(stmt);
+}
 
 class ExplicitLoopUnroller : public StmtExprMutator {
  public:
@@ -424,12 +269,15 @@ class ExplicitLoopUnroller : public StmtExprMutator {
       substitutions.Set(op->var, std::move(iteration));
       Stmt body = SubstituteStmtWithCallAttrs(op->body, substitutions);
       size_t mark = var_remaps_.size();
-      body = UnrolledBodyDefFreshener::Apply(body, &var_remaps_);
-      if (out_var_remaps_ != nullptr && var_remaps_.size() > mark) {
-        out_var_remaps_->insert(out_var_remaps_->end(),
-                                var_remaps_.begin() +
-                                    static_cast<ptrdiff_t>(mark),
-                                var_remaps_.end());
+      body = RenewStmtDefs(body, &var_remaps_);
+      if (var_remaps_.size() > mark) {
+        body = RemapVMIAllocKindCarriers(body, var_remaps_, mark);
+        if (out_var_remaps_ != nullptr) {
+          out_var_remaps_->insert(out_var_remaps_->end(),
+                                  var_remaps_.begin() +
+                                      static_cast<ptrdiff_t>(mark),
+                                  var_remaps_.end());
+        }
       }
       FlattenSeqAppend(body, &unrolled);
     }
@@ -446,7 +294,7 @@ Stmt UnrollLoopSkipVF(
   auto unroller = ffi::make_object<ExplicitLoopUnroller>(out_var_remaps);
   auto result = unroller->Mutate(stmt, InplaceMode::kDisallow);
   if (!result.UnchangedOrSameAs(stmt)) {
-    return MakeStmtUniqueLocal(std::move(result).ValueUnchecked());
+    return MakeStmtUnique(std::move(result).ValueUnchecked());
   }
   return stmt;
 }

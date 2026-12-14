@@ -1,17 +1,19 @@
 /*!
  * \file stmt_attr_utils.cc
- * \brief Implementation of RenewStmtDefs and SubstituteStmtWithCallAttrs.
+ * \brief Implementation of RenewStmtDefs, MakeStmtUnique,
+ *        PropagateRenewedVarAnnotations, and SubstituteStmtWithCallAttrs.
  */
 #include "stmt_attr_utils.h"
 
+#include <tvm/ffi/extra/structural_mutate.h>
+#include <tvm/ffi/reflection/accessor.h>
 #include <tvm/ir/prim/expr.h>
 #include <tvm/tirx/layout.h>
-#include <tvm/tirx/op/memory.h>
-#include <tvm/tirx/op/region.h>
 #include <tvm/tirx/stmt_functor.h>
 #include <tvm/tirx/type.h>
 
 #include <unordered_map>
+#include <unordered_set>
 #include <utility>
 #include <vector>
 
@@ -31,8 +33,8 @@ namespace {
  * \brief Clone every locally-defined Var (Bind, For, RegionStmt::body_params,
  *        RegionStmt::result_vars, prim::Let, LambdaExpr) inside a Stmt and
  *        remap all uses inside its scope, ensuring strict SSA when subtrees
- *        are duplicated across prologue/body/epilogue, peeled iterations, or
- *        warp-specialized branches.
+ *        are duplicated across prologue/body/epilogue, peeled iterations,
+ *        unrolled loops, or warp-specialized branches.
  *
  * Free variables defined outside \p stmt are preserved untouched.
  */
@@ -85,33 +87,21 @@ private:
     }
   }
 
+  Optional<Var> LookupVar(const Var &v) const {
+    if (auto it = var_remap_.find(v.get()); it != var_remap_.end()) {
+      return it->second;
+    }
+    return std::nullopt;
+  }
+
   Type MutateType(const Type &ty) {
     if (ty.as<PrimTypeObj>() != nullptr) {
       return ty;
     }
     auto mutated_u = Mutate(AnyView(ty), InplaceMode::kDisallow);
-    Type mutated = mutated_u.IsUnchanged()
-                       ? ty
-                       : std::move(mutated_u).ValueUnchecked().cast<Type>();
-    if (const auto *tty = mutated.as<TensorTypeObj>()) {
-      if (const auto *compose = tty->layout.as<ComposeLayoutObj>()) {
-        auto tile_u =
-            Mutate(AnyView(compose->tile_layout), InplaceMode::kDisallow);
-        if (!tile_u.IsUnchanged()) {
-          TileLayout new_tile =
-              std::move(tile_u).ValueUnchecked().cast<TileLayout>();
-          if (!new_tile.same_as(compose->tile_layout)) {
-            tirx::Layout new_compose = ComposeLayout(
-                compose->per_element, compose->swizzle_len, compose->atom_len,
-                std::move(new_tile), compose->swizzle_inner);
-            return TensorType(tty->shape, tty->dtype, tty->scope,
-                              tty->data_alignment, std::move(new_compose),
-                              tty->loc);
-          }
-        }
-      }
-    }
-    return mutated;
+    return mutated_u.IsUnchanged()
+               ? ty
+               : std::move(mutated_u).ValueUnchecked().cast<Type>();
   }
 
   Var CloneDefVar(const Var &old_var) {
@@ -126,13 +116,7 @@ private:
         [this](const Expr &e) {
           return Mutate(e, InplaceMode::kDisallow).ValueOrUnchanged(e);
         },
-        [this](const Var &v) -> Optional<Var> {
-          if (auto it = var_remap_.find(v.get()); it != var_remap_.end()) {
-            return it->second;
-          }
-          return std::nullopt;
-        },
-        out_changed);
+        [this](const Var &v) { return LookupVar(v); }, out_changed);
   }
 
   UnchangedOr<Any> Mutate(AnyView value, InplaceMode mode) final {
@@ -148,7 +132,22 @@ private:
       Expr new_body =
           Mutate(lam->body, InplaceMode::kDisallow).ValueOrUnchanged(lam->body);
       PopScopeFrame();
-      return Expr(LambdaExpr(std::move(new_vars), std::move(new_body), lam->loc));
+      return Expr(
+          LambdaExpr(std::move(new_vars), std::move(new_body), lam->loc));
+    }
+    if (const auto *compose = value.as<ComposeLayoutObj>()) {
+      auto tile_u =
+          Mutate(AnyView(compose->tile_layout), InplaceMode::kDisallow);
+      if (!tile_u.IsUnchanged()) {
+        TileLayout new_tile =
+            std::move(tile_u).ValueUnchecked().cast<TileLayout>();
+        if (!new_tile.same_as(compose->tile_layout)) {
+          return tirx::Layout(ComposeLayout(
+              compose->per_element, compose->swizzle_len, compose->atom_len,
+              std::move(new_tile), compose->swizzle_inner));
+        }
+      }
+      return Unchanged();
     }
     return StmtExprMutator::Mutate(value, mode);
   }
@@ -283,117 +282,13 @@ private:
                      std::move(new_body), op->loc);
   }
 
-  UnchangedOr<PrimExpr> Mutate_(const TensorLoadObj *op,
-                                InplaceMode mode) final {
-    (void)mode;
-    Expr new_src =
-        Mutate(op->source, InplaceMode::kDisallow).ValueOrUnchanged(op->source);
-    Array<PrimExpr> new_indices;
-    new_indices.reserve(op->indices.size());
-    bool changed = !new_src.same_as(op->source);
-    for (const PrimExpr &idx : op->indices) {
-      PrimExpr ni = Mutate(idx, InplaceMode::kDisallow).ValueOrUnchanged(idx);
-      changed = changed || !ni.same_as(idx);
-      new_indices.push_back(std::move(ni));
-    }
-    if (!changed) {
-      return Unchanged();
-    }
-    return TensorLoad(std::move(new_src), std::move(new_indices), op->loc);
-  }
-
-  UnchangedOr<Stmt> Mutate_(const TensorStoreObj *op, InplaceMode mode) final {
-    (void)mode;
-    Expr new_dest =
-        Mutate(op->dest, InplaceMode::kDisallow).ValueOrUnchanged(op->dest);
-    Array<PrimExpr> new_indices;
-    new_indices.reserve(op->indices.size());
-    bool changed = !new_dest.same_as(op->dest);
-    for (const PrimExpr &idx : op->indices) {
-      PrimExpr ni = Mutate(idx, InplaceMode::kDisallow).ValueOrUnchanged(idx);
-      changed = changed || !ni.same_as(idx);
-      new_indices.push_back(std::move(ni));
-    }
-    PrimExpr new_val =
-        Mutate(op->value, InplaceMode::kDisallow).ValueOrUnchanged(op->value);
-    changed = changed || !new_val.same_as(op->value);
-    if (!changed) {
-      return Unchanged();
-    }
-    return TensorStore(std::move(new_dest), std::move(new_indices),
-                       std::move(new_val), op->loc);
-  }
-
-  UnchangedOr<Expr> Mutate_(const TensorRegionObj *op, InplaceMode mode) final {
-    (void)mode;
-    Expr new_src =
-        Mutate(op->source, InplaceMode::kDisallow).ValueOrUnchanged(op->source);
-    Type new_ty = MutateType(op->ty);
-    Array<Range> new_region;
-    new_region.reserve(op->region.size());
-    bool changed = !new_src.same_as(op->source) || !new_ty.same_as(op->ty);
-    for (const Range &r : op->region) {
-      PrimExpr nb =
-          Mutate(r->begin, InplaceMode::kDisallow).ValueOrUnchanged(r->begin);
-      PrimExpr ne =
-          Mutate(r->extent, InplaceMode::kDisallow).ValueOrUnchanged(r->extent);
-      if (!nb.same_as(r->begin) || !ne.same_as(r->extent)) {
-        changed = true;
-        new_region.push_back(Range::FromMinExtent(nb, ne, r->loc));
-      } else {
-        new_region.push_back(r);
-      }
-    }
-    if (!changed) {
-      return Unchanged();
-    }
-    return TensorRegion(std::move(new_src), std::move(new_region),
-                        std::move(new_ty), op->loc);
-  }
-
   UnchangedOr<Expr> Mutate_(const CallObj *op, InplaceMode mode) final {
-    (void)mode;
-    Type new_ty = MutateType(op->ty);
-    Expr new_op =
-        Mutate(op->op, InplaceMode::kDisallow).ValueOrUnchanged(op->op);
-    Array<Expr> new_args;
-    new_args.reserve(op->args.size());
-    bool changed = !new_ty.same_as(op->ty) || !new_op.same_as(op->op);
-    for (const Expr &arg : op->args) {
-      Expr na = Mutate(arg, InplaceMode::kDisallow).ValueOrUnchanged(arg);
-      changed = changed || !na.same_as(arg);
-      new_args.push_back(std::move(na));
-    }
-    Array<Type> new_ty_args;
-    if (!op->ty_args.empty()) {
-      new_ty_args.reserve(op->ty_args.size());
-      for (const Type &ta : op->ty_args) {
-        Type nta = ta.same_as(op->ty) ? new_ty : MutateType(ta);
-        changed = changed || !nta.same_as(ta);
-        new_ty_args.push_back(std::move(nta));
-      }
-    }
-    bool ann_changed = false;
-    Optional<Attrs> new_attrs = MutateCallAttrsWith(
-        op->attrs,
+    return MutateCallWithAttrs(
+        StmtExprMutator::Mutate_(op, mode), op,
         [this](const Expr &e) {
           return Mutate(e, InplaceMode::kDisallow).ValueOrUnchanged(e);
         },
-        [this](const Var &v) -> Optional<Var> {
-          if (auto it = var_remap_.find(v.get()); it != var_remap_.end()) {
-            return it->second;
-          }
-          return std::nullopt;
-        },
-        &ann_changed);
-    changed = changed || ann_changed;
-    if (!changed) {
-      return Unchanged();
-    }
-    return Call(std::move(new_ty), std::move(new_op), std::move(new_args),
-                std::move(new_attrs),
-                op->ty_args.empty() ? op->ty_args : std::move(new_ty_args),
-                op->loc);
+        [this](const Var &v) { return LookupVar(v); });
   }
 
   std::unordered_map<const VarObj *, Var> var_remap_;
@@ -483,7 +378,7 @@ private:
         [this](const Var &v) { return LookupAttrVar(v); }, &ann_changed);
     if (!ann_changed) {
       return base_unchanged ? UnchangedOr<Stmt>(Unchanged())
-                          : UnchangedOr<Stmt>(std::move(reg));
+                            : UnchangedOr<Stmt>(std::move(reg));
     }
     return RegionStmt(reg->op, reg->args, reg->body_params,
                       new_attrs.value().as_or_throw<DictAttrs>(), reg->body,
@@ -500,33 +395,25 @@ Stmt RenewStmtDefs(const Stmt &stmt,
   return StmtDefRenewer::Renew(stmt, out_var_remaps);
 }
 
-namespace {
-
-template <typename KeyType, typename ValType>
-bool PropagateVarMapEntries(const std::vector<std::pair<Var, Var>> &remaps,
-                            Map<KeyType, ValType> *map) {
-  if (map->empty()) {
-    return false;
-  }
-  bool changed = false;
-  for (const auto &[old_var, new_var] : remaps) {
-    if (old_var.same_as(new_var)) {
-      continue;
+Stmt MakeStmtUnique(Stmt stmt) {
+  std::unordered_set<const StmtObj *> seen;
+  auto visit = [&](const Stmt &node,
+                   ffi::StructuralMutatorObj *mutator) -> ffi::Any {
+    bool repeated = !seen.insert(node.get()).second;
+    auto result =
+        mutator->DefaultMutateExpected(node, InplaceMode::kDisallow).value();
+    if (!repeated || !result.UnchangedOrSameAs(node)) {
+      return result;
     }
-    auto old_key = old_var.as<KeyType>();
-    auto new_key = new_var.as<KeyType>();
-    if (!old_key.has_value() || !new_key.has_value()) {
-      continue;
-    }
-    if (auto val = map->Get(old_key.value())) {
-      map->Set(new_key.value(), val.value());
-      changed = true;
-    }
-  }
-  return changed;
+    static const ffi::reflection::TypeAttrColumn shallow_copy(
+        ffi::type_attr::kShallowCopy);
+    return shallow_copy[node->type_index()].cast<ffi::Function>()(node);
+  };
+  auto keep_expr = [](const Expr &, ffi::StructuralMutatorObj *) {
+    return ffi::Unchanged();
+  };
+  return ffi::StructuralMutate(std::move(stmt), visit, keep_expr).cast<Stmt>();
 }
-
-} // namespace
 
 bool PropagateRenewedVarAnnotations(
     const std::vector<std::pair<Var, Var>> &remaps,
@@ -542,48 +429,27 @@ bool PropagateRenewedVarAnnotations(
   }
   for (const String &k : keys) {
     Any v = annos->at(k);
-    if (auto m = v.as<Map<Var, String>>()) {
-      Map<Var, String> updated = m.value();
-      if (PropagateVarMapEntries(remaps, &updated)) {
-        annos->Set(k, std::move(updated));
-        changed = true;
+    auto opt_map = v.as<Map<Any, Any>>();
+    if (!opt_map.has_value() || opt_map.value().empty()) {
+      continue;
+    }
+    if ((*opt_map.value().begin()).first.as<VarObj>() == nullptr) {
+      continue;
+    }
+    Map<Any, Any> updated = opt_map.value();
+    bool map_changed = false;
+    for (const auto &[old_var, new_var] : remaps) {
+      if (old_var.same_as(new_var)) {
+        continue;
       }
-    } else if (auto m = v.as<Map<Var, IntImm>>()) {
-      Map<Var, IntImm> updated = m.value();
-      if (PropagateVarMapEntries(remaps, &updated)) {
-        annos->Set(k, std::move(updated));
-        changed = true;
+      if (auto val = updated.Get(Any(old_var))) {
+        updated.Set(Any(new_var), val.value());
+        map_changed = true;
       }
-    } else if (auto m = v.as<Map<Var, PrimExpr>>()) {
-      Map<Var, PrimExpr> updated = m.value();
-      if (PropagateVarMapEntries(remaps, &updated)) {
-        annos->Set(k, std::move(updated));
-        changed = true;
-      }
-    } else if (auto m = v.as<Map<Var, Array<PrimExpr>>>()) {
-      Map<Var, Array<PrimExpr>> updated = m.value();
-      if (PropagateVarMapEntries(remaps, &updated)) {
-        annos->Set(k, std::move(updated));
-        changed = true;
-      }
-    } else if (auto m = v.as<Map<TensorVar, tl::Layout>>()) {
-      Map<TensorVar, tl::Layout> updated = m.value();
-      if (PropagateVarMapEntries(remaps, &updated)) {
-        annos->Set(k, std::move(updated));
-        changed = true;
-      }
-    } else if (auto m = v.as<Map<Var, tl::Layout>>()) {
-      Map<Var, tl::Layout> updated = m.value();
-      if (PropagateVarMapEntries(remaps, &updated)) {
-        annos->Set(k, std::move(updated));
-        changed = true;
-      }
-    } else if (auto m = v.as<Map<Var, Var>>()) {
-      Map<Var, Var> updated = m.value();
-      if (PropagateVarMapEntries(remaps, &updated)) {
-        annos->Set(k, std::move(updated));
-        changed = true;
-      }
+    }
+    if (map_changed) {
+      annos->Set(k, std::move(updated));
+      changed = true;
     }
   }
   return changed;

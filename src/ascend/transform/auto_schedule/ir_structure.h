@@ -279,68 +279,14 @@ public:
         old_var_.same_as(new_var_)) {
       return value;
     }
-    if (auto expr = value.as<Expr>()) {
-      return SubstituteExpr(expr.value());
-    }
-    if (const auto *dict = value.as<DictAttrsObj>()) {
-      bool changed = false;
-      ffi::Map<ffi::String, ffi::Any> new_dict =
-          SubstituteStringMap(dict->dict, &changed);
-      return changed ? ffi::Any(DictAttrs(std::move(new_dict))) : value;
-    }
-    if (auto tv_arr = value.as<ffi::Array<TensorVar>>()) {
-      if (auto new_tv = new_var_.as<TensorVar>()) {
-        bool changed = false;
-        ffi::Array<TensorVar> result;
-        result.reserve(tv_arr.value().size());
-        for (const TensorVar &elem : tv_arr.value()) {
-          if (elem.same_as(old_var_)) {
-            result.push_back(new_tv.value());
-            changed = true;
-          } else {
-            result.push_back(elem);
-          }
-        }
-        return changed ? ffi::Any(std::move(result)) : value;
-      }
-    }
-    if (auto var_arr = value.as<ffi::Array<Var>>()) {
-      bool changed = false;
-      ffi::Array<Var> result;
-      result.reserve(var_arr.value().size());
-      for (const Var &elem : var_arr.value()) {
-        if (elem.same_as(old_var_)) {
-          result.push_back(new_var_);
-          changed = true;
-        } else {
-          result.push_back(elem);
-        }
-      }
-      return changed ? ffi::Any(std::move(result)) : value;
-    }
-    if (auto arr = value.try_cast<ffi::Array<ffi::Any>>()) {
-      bool changed = false;
-      ffi::Array<ffi::Any> result;
-      result.reserve(arr.value().size());
-      for (const ffi::Any &entry : arr.value()) {
-        ffi::Any sub = SubstituteAny(entry);
-        changed = changed || !sub.same_as(entry);
-        result.push_back(std::move(sub));
-      }
-      return changed ? ffi::Any(std::move(result)) : value;
-    }
-    if (auto map = value.try_cast<ffi::Map<ffi::Any, ffi::Any>>()) {
-      bool changed = false;
-      ffi::Map<ffi::Any, ffi::Any> result;
-      for (const auto &[k, v] : map.value()) {
-        ffi::Any nk = SubstituteAny(k);
-        ffi::Any nv = SubstituteAny(v);
-        changed = changed || !nk.same_as(k) || !nv.same_as(v);
-        result.Set(std::move(nk), std::move(nv));
-      }
-      return changed ? ffi::Any(std::move(result)) : value;
-    }
-    return value;
+    bool changed = false;
+    return tl::MutateAnnotationAnyWith(
+        value, [this](const Expr &e) { return SubstituteExpr(e); },
+        [this](const Var &v) -> ffi::Optional<Var> {
+          return v.same_as(old_var_) ? ffi::Optional<Var>(new_var_)
+                                     : std::nullopt;
+        },
+        &changed);
   }
 
   ffi::Map<ffi::String, ffi::Any>
@@ -350,57 +296,13 @@ public:
       *out_changed = false;
       return annos;
     }
-    bool changed = false;
-    ffi::Map<ffi::String, ffi::Any> pre_filtered;
-    ffi::Map<ffi::String, ffi::Any> var_arr_updates;
-    for (const auto &[k, v] : annos) {
-      if (v.as<ffi::Array<TensorVar>>() || v.as<ffi::Array<Var>>()) {
-        ffi::Any sub = SubstituteAny(v);
-        if (!sub.same_as(v)) {
-          changed = true;
-          var_arr_updates.Set(k, std::move(sub));
-        } else {
-          var_arr_updates.Set(k, v);
-        }
-      } else {
-        pre_filtered.Set(k, v);
-      }
-    }
-
-    bool typed_changed = false;
-    ffi::Map<ffi::String, ffi::Any> typed_mut = tl::MutateAnnotationsMapWith(
-        pre_filtered, [this](const Expr &e) { return SubstituteExpr(e); },
+    return tl::MutateAnnotationsMapWith(
+        annos, [this](const Expr &e) { return SubstituteExpr(e); },
         [this](const Var &v) -> ffi::Optional<Var> {
           return v.same_as(old_var_) ? ffi::Optional<Var>(new_var_)
                                      : std::nullopt;
         },
-        &typed_changed);
-    changed = changed || typed_changed;
-
-    ffi::Map<ffi::String, ffi::Any> result;
-    for (const auto &[k, v] : var_arr_updates) {
-      result.Set(k, v);
-    }
-    for (const auto &[k, v] : typed_mut) {
-      if (v.as<DictAttrsObj>() ||
-          (!v.as<Expr>() && !v.as<ffi::Array<PrimExpr>>() &&
-           !v.as<ffi::Array<Expr>>() &&
-           !v.as<ffi::Map<Var, ffi::Array<PrimExpr>>>() &&
-           !v.as<ffi::Map<TensorVar, tl::Layout>>() &&
-           !v.as<ffi::Map<Var, tl::Layout>>() &&
-           !v.as<ffi::Map<Var, ffi::String>>() &&
-           !v.as<ffi::Map<Var, PrimExpr>>())) {
-        ffi::Any sub = SubstituteAny(v);
-        if (!sub.same_as(v)) {
-          changed = true;
-          result.Set(k, std::move(sub));
-          continue;
-        }
-      }
-      result.Set(k, v);
-    }
-    *out_changed = changed;
-    return changed ? result : annos;
+        out_changed);
   }
 
   ConstrSet SubstituteConstrSet(const ConstrSet &ctx) {

@@ -1,7 +1,8 @@
 /*!
  * \file stmt_attr_utils.h
- * \brief Shared utilities for renewing/substituting/mutating Stmts including
- *        CallObj::attrs, ForObj::annotations, and RegionStmtObj::attrs.
+ * \brief Shared utilities for visiting, mutating, renewing, and deduplicating
+ *        Stmts including CallObj::attrs, ForObj::annotations, and
+ *        RegionStmtObj::attrs.
  *
  * tvm-tirx's ExprMutator::Mutate_(CallObj*), StmtExprMutator::Mutate_(ForObj*),
  * tirx::RenewDef, and tirx::SubstituteWithDataTypeLegalization intentionally
@@ -27,7 +28,6 @@
 #include <utility>
 #include <vector>
 
-#include "layout/layout.h"
 #include "support/tl_export.h"
 
 namespace tvm {
@@ -35,17 +35,17 @@ namespace tl {
 
 using namespace tirx;
 
-/*!
- * \brief Visit Expr values and Var/TensorVar keys inside an annotations/attrs value.
- *
- * Recurses through nested generic ffi::Map<ffi::Any, ffi::Any>,
- * ffi::Array<ffi::Any>, and DictAttrsObj in addition to typed containers.
- */
 template <typename FVisitExpr, typename FVisitVar>
 inline void VisitAnnotationsMapWith(
     const ffi::Map<ffi::String, ffi::Any> &annos, FVisitExpr &&visit_expr,
     FVisitVar &&visit_var);
 
+/*!
+ * \brief Visit Expr values and Var/TensorVar keys inside any annotation value.
+ *
+ * Uses tvm-ffi's type-erased Array<Any> / Map<Any, Any> checks to handle all
+ * typed and nested containers in O(1) dispatch without enumerating value types.
+ */
 template <typename FVisitExpr, typename FVisitVar>
 inline void VisitAnnotationAnyWith(const ffi::Any &v, FVisitExpr &&visit_expr,
                                    FVisitVar &&visit_var) {
@@ -57,49 +57,17 @@ inline void VisitAnnotationAnyWith(const ffi::Any &v, FVisitExpr &&visit_expr,
   } else if (const auto *dict = v.as<DictAttrsObj>()) {
     VisitAnnotationsMapWith(dict->dict, std::forward<FVisitExpr>(visit_expr),
                             std::forward<FVisitVar>(visit_var));
-  } else if (auto arr = v.as<ffi::Array<PrimExpr>>()) {
-    for (const PrimExpr &elem : arr.value()) {
-      visit_expr(elem);
-    }
-  } else if (auto arr = v.as<ffi::Array<Expr>>()) {
-    for (const Expr &elem : arr.value()) {
-      visit_expr(elem);
-    }
   } else if (auto arr = v.as<ffi::Array<ffi::Any>>()) {
     for (const ffi::Any &elem : arr.value()) {
       VisitAnnotationAnyWith(elem, visit_expr, visit_var);
     }
-  } else if (auto var_arr_map =
-                 v.as<ffi::Map<Var, ffi::Array<PrimExpr>>>()) {
-    for (const auto &[mk, mv] : var_arr_map.value()) {
-      visit_var(mk);
-      for (const PrimExpr &elem : mv) {
-        visit_expr(elem);
-      }
-    }
-  } else if (auto tv_layout = v.as<ffi::Map<TensorVar, tl::Layout>>()) {
-    for (const auto &[mk, mv] : tv_layout.value()) {
-      (void)mv;
-      visit_var(mk);
-    }
-  } else if (auto var_layout = v.as<ffi::Map<Var, tl::Layout>>()) {
-    for (const auto &[mk, mv] : var_layout.value()) {
-      (void)mv;
-      visit_var(mk);
-    }
-  } else if (auto var_str = v.as<ffi::Map<Var, ffi::String>>()) {
-    for (const auto &[mk, mv] : var_str.value()) {
-      (void)mv;
-      visit_var(mk);
-    }
-  } else if (auto var_expr = v.as<ffi::Map<Var, PrimExpr>>()) {
-    for (const auto &[mk, mv] : var_expr.value()) {
-      visit_var(mk);
-      visit_expr(mv);
-    }
   } else if (auto any_map = v.as<ffi::Map<ffi::Any, ffi::Any>>()) {
     for (const auto &[mk, mv] : any_map.value()) {
-      VisitAnnotationAnyWith(mk, visit_expr, visit_var);
+      if (auto var = mk.as<Var>()) {
+        visit_var(var.value());
+      } else {
+        VisitAnnotationAnyWith(mk, visit_expr, visit_var);
+      }
       VisitAnnotationAnyWith(mv, visit_expr, visit_var);
     }
   }
@@ -107,8 +75,6 @@ inline void VisitAnnotationAnyWith(const ffi::Any &v, FVisitExpr &&visit_expr,
 
 /*!
  * \brief Visit Expr values and Var/TensorVar keys inside an annotations/attrs map.
- *
- * Mirrors MutateAnnotationsMapWith for read-only visitors/collectors.
  */
 template <typename FVisitExpr, typename FVisitVar>
 inline void VisitAnnotationsMapWith(
@@ -139,13 +105,87 @@ inline void VisitCallAttrsWith(const ffi::Optional<Attrs> &attrs,
   }
 }
 
+template <typename FMutateExpr, typename FLookupVar>
+inline ffi::Map<ffi::String, ffi::Any> MutateAnnotationsMapWith(
+    const ffi::Map<ffi::String, ffi::Any> &annos, FMutateExpr &&mutate_expr,
+    FLookupVar &&lookup_var, bool *out_changed);
+
+/*!
+ * \brief Recursively mutate Expr values and Var/TensorVar keys inside any
+ *        annotation value (Expr, DictAttrs, Array, Map).
+ */
+template <typename FMutateExpr, typename FLookupVar>
+inline ffi::Any MutateAnnotationAnyWith(const ffi::Any &v,
+                                        FMutateExpr &&mutate_expr,
+                                        FLookupVar &&lookup_var,
+                                        bool *out_changed) {
+  if (v.type_index() == ffi::TypeIndex::kTVMFFINone) {
+    *out_changed = false;
+    return v;
+  }
+  if (auto expr = v.as<Expr>()) {
+    Expr mutated = mutate_expr(expr.value());
+    if (!mutated.same_as(expr.value())) {
+      *out_changed = true;
+      return ffi::Any(std::move(mutated));
+    }
+    *out_changed = false;
+    return v;
+  }
+  if (const auto *dict = v.as<DictAttrsObj>()) {
+    bool dict_changed = false;
+    ffi::Map<ffi::String, ffi::Any> new_dict = MutateAnnotationsMapWith(
+        dict->dict, mutate_expr, lookup_var, &dict_changed);
+    *out_changed = dict_changed;
+    return dict_changed ? ffi::Any(DictAttrs(std::move(new_dict))) : v;
+  }
+  if (auto arr = v.as<ffi::Array<ffi::Any>>()) {
+    bool arr_changed = false;
+    ffi::Array<ffi::Any> new_arr;
+    new_arr.reserve(arr.value().size());
+    for (const ffi::Any &elem : arr.value()) {
+      bool elem_changed = false;
+      ffi::Any me =
+          MutateAnnotationAnyWith(elem, mutate_expr, lookup_var, &elem_changed);
+      arr_changed = arr_changed || elem_changed;
+      new_arr.push_back(std::move(me));
+    }
+    *out_changed = arr_changed;
+    return arr_changed ? ffi::Any(std::move(new_arr)) : v;
+  }
+  if (auto any_map = v.as<ffi::Map<ffi::Any, ffi::Any>>()) {
+    bool map_changed = false;
+    ffi::Map<ffi::Any, ffi::Any> new_map;
+    for (const auto &[mk, mv] : any_map.value()) {
+      ffi::Any new_mk = mk;
+      if (auto var = mk.as<Var>()) {
+        if (ffi::Optional<Var> repl = lookup_var(var.value())) {
+          if (!repl.value().same_as(var.value())) {
+            new_mk = ffi::Any(repl.value());
+            map_changed = true;
+          }
+        }
+      } else {
+        bool key_changed = false;
+        new_mk =
+            MutateAnnotationAnyWith(mk, mutate_expr, lookup_var, &key_changed);
+        map_changed = map_changed || key_changed;
+      }
+      bool val_changed = false;
+      ffi::Any new_mv =
+          MutateAnnotationAnyWith(mv, mutate_expr, lookup_var, &val_changed);
+      map_changed = map_changed || val_changed;
+      new_map.Set(std::move(new_mk), std::move(new_mv));
+    }
+    *out_changed = map_changed;
+    return map_changed ? ffi::Any(std::move(new_map)) : v;
+  }
+  *out_changed = false;
+  return v;
+}
+
 /*!
  * \brief Mutate values and Var/TensorVar keys inside an annotations/attrs map.
- *
- * Handles Expr (PrimExpr, Var, TensorVar, TensorLoad, TensorRegion, Call, ...),
- * Array<PrimExpr>, Array<Expr>, Map<Var, Array<PrimExpr>>,
- * Map<TensorVar, tl::Layout>, Map<Var, tl::Layout>, Map<Var, String>, and
- * Map<Var, PrimExpr>.
  *
  * \param annos Input attribute/annotation map.
  * \param mutate_expr Callable `(const Expr&) -> Expr` to mutate expression nodes.
@@ -163,121 +203,11 @@ inline ffi::Map<ffi::String, ffi::Any> MutateAnnotationsMapWith(
   bool changed = false;
   ffi::Map<ffi::String, ffi::Any> result;
   for (const auto &[k, v] : annos) {
-    if (auto expr = v.as<Expr>()) {
-      Expr mutated = mutate_expr(expr.value());
-      const bool elem_changed = !mutated.same_as(expr.value());
-      changed = changed || elem_changed;
-      result.Set(k, elem_changed ? ffi::Any(std::move(mutated)) : v);
-    } else if (auto arr = v.as<ffi::Array<PrimExpr>>()) {
-      bool arr_changed = false;
-      ffi::Array<PrimExpr> new_arr;
-      new_arr.reserve(arr.value().size());
-      for (const PrimExpr &elem : arr.value()) {
-        Expr me = mutate_expr(elem);
-        arr_changed = arr_changed || !me.same_as(elem);
-        new_arr.push_back(me.as_or_throw<PrimExpr>());
-      }
-      changed = changed || arr_changed;
-      result.Set(k, arr_changed ? ffi::Any(std::move(new_arr)) : v);
-    } else if (auto arr = v.as<ffi::Array<Expr>>()) {
-      bool arr_changed = false;
-      ffi::Array<Expr> new_arr;
-      new_arr.reserve(arr.value().size());
-      for (const Expr &elem : arr.value()) {
-        Expr me = mutate_expr(elem);
-        arr_changed = arr_changed || !me.same_as(elem);
-        new_arr.push_back(std::move(me));
-      }
-      changed = changed || arr_changed;
-      result.Set(k, arr_changed ? ffi::Any(std::move(new_arr)) : v);
-    } else if (auto var_arr_map =
-                   v.as<ffi::Map<Var, ffi::Array<PrimExpr>>>()) {
-      bool map_changed = false;
-      ffi::Map<Var, ffi::Array<PrimExpr>> new_map;
-      for (const auto &[mk, mv] : var_arr_map.value()) {
-        Var new_mk = mk;
-        if (ffi::Optional<Var> repl = lookup_var(mk)) {
-          if (!repl.value().same_as(mk)) {
-            new_mk = repl.value();
-            map_changed = true;
-          }
-        }
-        ffi::Array<PrimExpr> new_mv;
-        new_mv.reserve(mv.size());
-        for (const PrimExpr &elem : mv) {
-          Expr me = mutate_expr(elem);
-          map_changed = map_changed || !me.same_as(elem);
-          new_mv.push_back(me.as_or_throw<PrimExpr>());
-        }
-        new_map.Set(std::move(new_mk), std::move(new_mv));
-      }
-      changed = changed || map_changed;
-      result.Set(k, map_changed ? ffi::Any(std::move(new_map)) : v);
-    } else if (auto tv_layout = v.as<ffi::Map<TensorVar, tl::Layout>>()) {
-      bool map_changed = false;
-      ffi::Map<TensorVar, tl::Layout> new_map;
-      for (const auto &[mk, mv] : tv_layout.value()) {
-        TensorVar new_mk = mk;
-        if (ffi::Optional<Var> repl = lookup_var(mk)) {
-          if (!repl.value().same_as(mk)) {
-            new_mk = repl.value().as_or_throw<TensorVar>();
-            map_changed = true;
-          }
-        }
-        new_map.Set(std::move(new_mk), mv);
-      }
-      changed = changed || map_changed;
-      result.Set(k, map_changed ? ffi::Any(std::move(new_map)) : v);
-    } else if (auto var_layout = v.as<ffi::Map<Var, tl::Layout>>()) {
-      bool map_changed = false;
-      ffi::Map<Var, tl::Layout> new_map;
-      for (const auto &[mk, mv] : var_layout.value()) {
-        Var new_mk = mk;
-        if (ffi::Optional<Var> repl = lookup_var(mk)) {
-          if (!repl.value().same_as(mk)) {
-            new_mk = repl.value();
-            map_changed = true;
-          }
-        }
-        new_map.Set(std::move(new_mk), mv);
-      }
-      changed = changed || map_changed;
-      result.Set(k, map_changed ? ffi::Any(std::move(new_map)) : v);
-    } else if (auto var_str = v.as<ffi::Map<Var, ffi::String>>()) {
-      bool map_changed = false;
-      ffi::Map<Var, ffi::String> new_map;
-      for (const auto &[mk, mv] : var_str.value()) {
-        Var new_mk = mk;
-        if (ffi::Optional<Var> repl = lookup_var(mk)) {
-          if (!repl.value().same_as(mk)) {
-            new_mk = repl.value();
-            map_changed = true;
-          }
-        }
-        new_map.Set(std::move(new_mk), mv);
-      }
-      changed = changed || map_changed;
-      result.Set(k, map_changed ? ffi::Any(std::move(new_map)) : v);
-    } else if (auto var_expr = v.as<ffi::Map<Var, PrimExpr>>()) {
-      bool map_changed = false;
-      ffi::Map<Var, PrimExpr> new_map;
-      for (const auto &[mk, mv] : var_expr.value()) {
-        Var new_mk = mk;
-        if (ffi::Optional<Var> repl = lookup_var(mk)) {
-          if (!repl.value().same_as(mk)) {
-            new_mk = repl.value();
-            map_changed = true;
-          }
-        }
-        Expr nmv = mutate_expr(mv);
-        map_changed = map_changed || !nmv.same_as(mv);
-        new_map.Set(std::move(new_mk), nmv.as_or_throw<PrimExpr>());
-      }
-      changed = changed || map_changed;
-      result.Set(k, map_changed ? ffi::Any(std::move(new_map)) : v);
-    } else {
-      result.Set(k, v);
-    }
+    bool elem_changed = false;
+    ffi::Any mutated =
+        MutateAnnotationAnyWith(v, mutate_expr, lookup_var, &elem_changed);
+    changed = changed || elem_changed;
+    result.Set(k, elem_changed ? std::move(mutated) : v);
   }
   *out_changed = changed;
   return changed ? result : annos;
@@ -370,6 +300,12 @@ inline ffi::UnchangedOr<Stmt> MutateForWithAnnotations(
 TL_DLL Stmt RenewStmtDefs(
     const Stmt &stmt,
     std::vector<std::pair<Var, Var>> *out_var_remaps = nullptr);
+
+/*!
+ * \brief Shallow-copy any repeated StmtObj pointers in \p stmt so every
+ *        statement node in the tree has a distinct object identity.
+ */
+TL_DLL Stmt MakeStmtUnique(Stmt stmt);
 
 /*!
  * \brief Propagate entries in Var-keyed annotation maps (e.g., tl.dtype_tags,
