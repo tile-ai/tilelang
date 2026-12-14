@@ -210,11 +210,11 @@ jobs:
             echo "| \`ascend\` | ${RUN_ASCEND} |"
           } >> "${GITHUB_STEP_SUMMARY}"
 
-      - name: Setup Python 3.10
+      - name: Setup Python 3.11
         id: setup-pylowest
         uses: actions/setup-python@v7
         with:
-          python-version: "3.10"
+          python-version: "3.11"
           update-environment: true
           cache: pip
           cache-dependency-path: |
@@ -222,7 +222,7 @@ jobs:
             requirements*.txt
             .pre-commit-config.yaml
 
-      - name: Check AST with Python 3.10
+      - name: Check AST with Python 3.11
         run: |
           "${{ steps.setup-pylowest.outputs.python-path }}" -m compileall -q -f tilelang
 
@@ -266,9 +266,9 @@ jobs:
           save: false
           max-size: "2GB"
           append-timestamp: false
-          key: wheel-${{ runner.os }}-${{ runner.arch }}-3.10-${{ github.sha }}
+          key: wheel-${{ runner.os }}-${{ runner.arch }}-3.11-${{ github.sha }}
           restore-keys: |
-            wheel-${{ runner.os }}-${{ runner.arch }}-3.10
+            wheel-${{ runner.os }}-${{ runner.arch }}-3.11
 
       - name: Use host ccache in the manylinux build
         run: |
@@ -279,7 +279,7 @@ jobs:
         uses: pypa/cibuildwheel@v4.4
         env:
           # Use the same multi-backend Linux wheel configuration as Dist.
-          CIBW_BUILD: cp310-manylinux_${{ matrix.arch }}
+          CIBW_BUILD: cp311-manylinux_${{ matrix.arch }}
           CIBW_TEST_SKIP: "*"
           CUDA_VERSION: "13.0"
         with:
