@@ -13,8 +13,8 @@
 
 #include <algorithm>
 
-#include "op/builtin.h"
-#include "op/utils.h"
+#include "../../op/builtin.h"
+#include "../../op/utils.h"
 
 namespace tvm {
 namespace tl {
