@@ -528,7 +528,6 @@ def test_split_host_device_cpu_device_abi_is_clean():
     mod, target = _cpu_while_kernel_module(with_host=True)
     mod = tl.transform.LayoutInference()(mod)
     mod = tl.transform.LowerTileOp()(mod)
-    mod = tl.transform.AnnotateDeviceRegions()(mod)
     mod = tl.transform.SplitHostDevice()(mod)
 
     host_func = None

@@ -93,7 +93,6 @@ def CPUPassPipelineBody(mod: IRModule, target: Target) -> IRModule:
     mod = tirx.transform.AnnotateEntryFunc()(mod)
     # CPU thread bindings are serial, so LowerThreadAllreduce is unnecessary.
 
-    mod = tilelang.transform.AnnotateDeviceRegions()(mod)
     mod = tilelang.transform.SplitHostDevice()(mod)
     mod = tilelang.transform.AnnotateReadOnlyParams()(mod)
 

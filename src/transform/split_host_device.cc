@@ -491,6 +491,10 @@ class HostDeviceSplitter : public StmtExprMutator {
     has_buffer_alias_map_ = true;
   }
 
+  void SetDefaultDeviceTarget(Target device_target) {
+    default_device_target_ = std::move(device_target);
+  }
+
   UnchangedOr<Any> Mutate(AnyView input, InplaceMode inplace_mode) override {
     if (input.as<ExprObj>()) return ffi::Unchanged();
     return StmtExprMutator::Mutate(input, inplace_mode);
@@ -499,14 +503,26 @@ class HostDeviceSplitter : public StmtExprMutator {
   UnchangedOr<Stmt> Mutate_(const RegionStmtObj *op,
                             InplaceMode inplace_mode) final {
     if (op->op.same_as(DeviceScopeOp())) {
-      auto target_opt = op->attrs->dict.Get(tvm::attr::kTarget.name);
-      if (!target_opt.has_value()) {
+      Optional<Target> device_target;
+      if (auto target_opt = op->attrs->dict.Get(tvm::attr::kTarget.name)) {
+        device_target = target_opt.value().as_or_throw<Target>().WithoutHost();
+      } else if (default_device_target_.has_value()) {
+        device_target = default_device_target_;
+      }
+      if (!device_target.has_value()) {
         return Mutate(op->body, inplace_mode).ValueOrUnchanged(op->body);
       }
       found_device_region_ = true;
-      Target device_target =
-          target_opt.value().as_or_throw<Target>().WithoutHost();
-      return SplitDeviceFunc(op->body, std::move(device_target), op);
+      return SplitDeviceFunc(op->body, std::move(device_target).value(), op);
+    }
+    if (default_device_target_.has_value() &&
+        (op->op.same_as(tirx::launch_thread_op()) ||
+         op->op.same_as(tirx::device_entry_op()) ||
+         op->op.same_as(tl::region_op::pipeline_exec_scope()) ||
+         op->op.same_as(tl::region_op::grid_launch()))) {
+      found_device_region_ = true;
+      return SplitDeviceFunc(SeqStmt(ffi::GetRef<Stmt>(op)),
+                             default_device_target_.value(), nullptr);
     }
     return StmtExprMutator::Mutate_(op, inplace_mode);
   }
@@ -909,6 +925,7 @@ class HostDeviceSplitter : public StmtExprMutator {
   IRModule *device_mod_;
   std::function<GlobalVar(Optional<String>)> var_supply_;
   tirx::Function cur_func_;
+  Optional<Target> default_device_target_{std::nullopt};
   bool found_device_region_{false};
   Array<Var> non_restrict_params_;
   Optional<Array<Any>> cluster_dims_{std::nullopt};
@@ -966,23 +983,37 @@ tirx::Function SplitHostDevice(
     splitter->SetBufferAliasMap(opt.value());
   }
 
-  auto body_result = splitter->Mutate(
-      func->body,
-      func.unique() ? InplaceMode::kAllow : InplaceMode::kDisallow);
-  bool did_split = splitter->found_device_region();
-  if (!body_result.UnchangedOrSameAs(func->body)) {
-    func.CopyOnWrite()->body = SeqStmt(std::move(body_result).ValueUnchecked());
-  } else if (!splitter->found_device_region()) {
-    if (auto target = func->GetAttr(tvm::attr::kTarget)) {
-      if (target.value()->GetHost().has_value()) {
-        Target device_target = target.value().WithoutHost();
-        if (func->GetAttr(tirx::attr::kIsEntryFunc).value_or(false) &&
-            IsNoOpStmt(func->body)) {
-          Stmt forced = splitter->ForceSplit(func->body, device_target);
-          if (!forced.same_as(func->body)) {
-            func.CopyOnWrite()->body = SeqStmt(std::move(forced));
-            did_split = true;
-          }
+  Optional<Target> default_device_target;
+  if (auto opt_target = func->GetAttr(tvm::attr::kTarget)) {
+    if (opt_target.value()->GetHost().has_value()) {
+      default_device_target = opt_target.value().WithoutHost();
+      splitter->SetDefaultDeviceTarget(default_device_target.value());
+    }
+  }
+
+  bool did_split = false;
+  if (default_device_target.has_value() &&
+      default_device_target.value()->kind->name == "c") {
+    Stmt split_body =
+        splitter->ForceSplit(func->body, default_device_target.value());
+    func.CopyOnWrite()->body = SeqStmt(std::move(split_body));
+    did_split = true;
+  } else {
+    auto body_result = splitter->Mutate(
+        func->body,
+        func.unique() ? InplaceMode::kAllow : InplaceMode::kDisallow);
+    did_split = splitter->found_device_region();
+    if (!body_result.UnchangedOrSameAs(func->body)) {
+      func.CopyOnWrite()->body = SeqStmt(std::move(body_result).ValueUnchecked());
+    } else if (!splitter->found_device_region() &&
+               default_device_target.has_value()) {
+      if (func->GetAttr(tirx::attr::kIsEntryFunc).value_or(false) &&
+          IsNoOpStmt(func->body)) {
+        Stmt forced =
+            splitter->ForceSplit(func->body, default_device_target.value());
+        if (!forced.same_as(func->body)) {
+          func.CopyOnWrite()->body = SeqStmt(std::move(forced));
+          did_split = true;
         }
       }
     }

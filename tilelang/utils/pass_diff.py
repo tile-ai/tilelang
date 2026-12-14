@@ -11,8 +11,7 @@ Usage
 
     # Pass chain with named steps
     pass_diff(func, [
-        ("AnnotateDeviceRegions", tvm.tirx.transform.AnnotateDeviceRegions()),
-        ("SplitHostDevice",       tvm.tirx.transform.SplitHostDevice()),
+        ("SplitHostDevice",       tilelang.transform.SplitHostDevice()),
         ("ThreadSync",            tilelang.transform.ThreadSync("shared")),
     ])
 

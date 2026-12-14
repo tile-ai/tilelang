@@ -48,7 +48,6 @@ def test_kernel_names_and_host_calls(requested, expected):
     mod = tvm.tirx.transform.BindTarget(tvm.target.Target("cuda", "c"))(mod)
     mod = tilelang.transform.MaterializeKernelLaunch()(mod)
     mod = tilelang.transform.LowerOpaqueBlock()(mod)
-    mod = tilelang.transform.AnnotateDeviceRegions()(mod)
     mod = tilelang.transform.SplitHostDevice()(mod)
 
     calls = []

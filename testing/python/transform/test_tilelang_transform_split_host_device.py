@@ -17,7 +17,6 @@ def run_split_host_device_passes(func: tirx.Function):
     mod = tvm.tirx.transform.BindTarget(tvm.target.Target("cuda", "c"))(mod)
     mod = tl.transform.MaterializeKernelLaunch()(mod)
     mod = tl.transform.InjectAssumes()(mod)
-    mod = tl.transform.AnnotateDeviceRegions()(mod)
     mod = tl.transform.SplitHostDevice()(mod)
     return mod
 

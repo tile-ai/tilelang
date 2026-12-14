@@ -88,7 +88,6 @@ def MetalPassPipelineBody(mod: IRModule, target: Target) -> IRModule:
     mod = tirx.transform.AnnotateEntryFunc()(mod)
     mod = tilelang.transform.LowerThreadAllreduce()(mod)
 
-    mod = tilelang.transform.AnnotateDeviceRegions()(mod)
     mod = tilelang.transform.SplitHostDevice()(mod)
     mod = tilelang.transform.AnnotateReadOnlyParams()(mod)
 

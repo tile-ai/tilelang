@@ -637,19 +637,17 @@ class TestThreadSyncPassDiff:
         mod = tvm.tirx.transform.Apply(lambda f: f.with_attr({"global_symbol": "test", "target": cuda_target}))(mod)
 
         passes = [
-            ("AnnotateDeviceRegions", tvm.tirx.transform.AnnotateDeviceRegions()),
-            ("SplitHostDevice", tvm.tirx.transform.SplitHostDevice()),
+            ("SplitHostDevice", tilelang.transform.SplitHostDevice()),
             ("ThreadSync", tilelang.transform.ThreadSync("shared")),
         ]
         results = pass_diff(mod, passes, mode="terminal")
 
-        assert len(results) == 3
-        assert results[0]["name"] == "AnnotateDeviceRegions"
-        assert results[1]["name"] == "SplitHostDevice"
-        assert results[2]["name"] == "ThreadSync"
+        assert len(results) == 2
+        assert results[0]["name"] == "SplitHostDevice"
+        assert results[1]["name"] == "ThreadSync"
         # ThreadSync is the one that should produce changes
-        assert results[2]["changed"] is True
-        assert "tvm_storage_sync" in results[2]["after_script"]
+        assert results[1]["changed"] is True
+        assert "tvm_storage_sync" in results[1]["after_script"]
 
     def test_thread_sync_html_report(self, tmp_path):
         """HTML report from ThreadSync should contain sync-related diff content."""

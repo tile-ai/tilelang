@@ -1947,10 +1947,7 @@ namespace {
 std::string GenerateMetalSource(IRModule mod, const Target &target,
                                 bool run_postproc) {
   bool output_ssa = false;
-  auto pvt_rewrite =
-      tvm::ffi::Function::GetGlobalRequired("tl.transform.PointerValueTypeRewrite")()
-          .cast<tvm::transform::Pass>();
-  mod = pvt_rewrite(std::move(mod));
+  mod = tirx::transform::PointerValueTypeRewrite()(std::move(mod));
 
   std::ostringstream source_maker;
   const auto fmetal_postproc =

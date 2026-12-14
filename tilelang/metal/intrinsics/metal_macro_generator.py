@@ -133,7 +133,7 @@ class MPSIntrinEmitter:
                 else:
                     row_idx = offset_row + warp_m * warp_row_tiles + i * micro_size_x
                     col_idx = offset_col + ki * micro_size_k
-                ptr = T.access_ptr(buffer[extra + (row_idx, col_idx)], "r")
+                ptr = T.address_of(buffer[extra + (row_idx, col_idx)])
                 if use_cooperative_tensor:
                     T.cooperative_tensor_load(
                         A_local_buf.data,
@@ -185,7 +185,7 @@ class MPSIntrinEmitter:
                 else:
                     row_idx = offset_row + ki * micro_size_k
                     col_idx = offset_col + warp_n * warp_col_tiles + j * micro_size_y
-                ptr = T.access_ptr(buffer[extra + (row_idx, col_idx)], "r")
+                ptr = T.address_of(buffer[extra + (row_idx, col_idx)])
                 if use_cooperative_tensor:
                     T.cooperative_tensor_load(
                         B_local_buf.data,
@@ -274,7 +274,6 @@ class MPSIntrinEmitter:
 
         ct_op = T.cooperative_tensor_store if is_store else T.cooperative_tensor_load
         simd_op = T.simdgroup_store if is_store else T.simdgroup_load
-        access_mode = "w" if is_store else "r"
 
         @T.macro
         def _simdgroup_copy(C_simd_buf, buffer, offset_m, offset_n, stride, warp_m, warp_n):
@@ -282,7 +281,7 @@ class MPSIntrinEmitter:
                 row = offset_m + warp_m * warp_row_tiles + i * micro_size_x
                 col = offset_n + warp_n * warp_col_tiles + j * micro_size_y
                 index_c = i * warp_cols + j
-                ptr = T.access_ptr(buffer[extra + (row, col)], access_mode)
+                ptr = T.address_of(buffer[extra + (row, col)])
                 if use_cooperative_tensor:
                     ct_op(
                         C_simd_buf.data,
