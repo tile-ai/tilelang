@@ -16,7 +16,7 @@ def make_filled_simdgroup_matrix(d, index, value, col=8, row=8):
     return T_ib.evaluate(
         _call_intrin(
             "void",
-            ir.Op.get("tl.make_filled_simdgroup_matrix"),
+            ir.Op.get("tirx.metal.make_filled_simdgroup_matrix"),
             d,
             index,
             value,
@@ -32,7 +32,7 @@ def simdgroup_load(d, index, ptr, stride, col=8, row=8, transpose_matrix=False):
     return T_ib.evaluate(
         _call_intrin(
             "void",
-            ir.Op.get("tl.simdgroup_load"),
+            ir.Op.get("tirx.metal.simdgroup_load"),
             d,
             index,
             ptr,
@@ -50,7 +50,7 @@ def simdgroup_store(d, index, ptr, stride, col=8, row=8, transpose_matrix=False)
     return T_ib.evaluate(
         _call_intrin(
             "void",
-            ir.Op.get("tl.simdgroup_store"),
+            ir.Op.get("tirx.metal.simdgroup_store"),
             d,
             index,
             ptr,
@@ -68,7 +68,7 @@ def simdgroup_multiply_accumulate(d, index_d, a, index_a, b, index_b, c, index_c
     return T_ib.evaluate(
         _call_intrin(
             "void",
-            ir.Op.get("tl.simdgroup_multiply_accumulate"),
+            ir.Op.get("tirx.metal.simdgroup_multiply_accumulate"),
             d,
             index_d,
             a,

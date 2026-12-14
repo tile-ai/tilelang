@@ -794,8 +794,8 @@ def increase_descriptor_offset(descriptor: Expr, offset: Expr) -> Expr:
 def cooperative_tensor_fill(data, idx, value, rows: int, cols: int):
     return T_ib.evaluate(
         call_intrin(
-            "handle",
-            ir.Op.get("tl.cooperative_tensor_fill"),
+            "void",
+            ir.Op.get("tirx.metal.cooperative_tensor_fill"),
             data,
             idx,
             value,
@@ -820,8 +820,8 @@ def cooperative_tensor_load(
 ):
     return T_ib.evaluate(
         call_intrin(
-            "handle",
-            ir.Op.get("tl.cooperative_tensor_load"),
+            "void",
+            ir.Op.get("tirx.metal.cooperative_tensor_load"),
             data,
             idx,
             ptr,
@@ -852,8 +852,8 @@ def cooperative_tensor_store(
 ):
     return T_ib.evaluate(
         call_intrin(
-            "handle",
-            ir.Op.get("tl.cooperative_tensor_store"),
+            "void",
+            ir.Op.get("tirx.metal.cooperative_tensor_store"),
             data,
             idx,
             ptr,
@@ -886,8 +886,8 @@ def cooperative_tensor_multiply_accumulate(
 ):
     return T_ib.evaluate(
         call_intrin(
-            "handle",
-            ir.Op.get("tl.cooperative_tensor_multiply_accumulate"),
+            "void",
+            ir.Op.get("tirx.metal.cooperative_tensor_multiply_accumulate"),
             c_data,
             c_idx,
             a_data,

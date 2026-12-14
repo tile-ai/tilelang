@@ -158,7 +158,7 @@ class TLROCmWrappedFunc {
     size_t arg_cursor = n_kernel_args;
     for (size_t i = 0; i < n_tags; ++i) {
       const std::string& tag = meta_.launch_param_tags[i];
-      if (tag == "tirx.use_cooperative_launch" || tag == "use_cooperative_launch") {
+      if (tag == "tirx.use_cooperative_launch") {
         cfg.use_cooperative = true;
         continue;
       }
@@ -177,7 +177,7 @@ class TLROCmWrappedFunc {
         cfg.block_y = u;
       } else if (tag == "threadIdx.z") {
         cfg.block_z = u;
-      } else if (tag == "tirx.use_dyn_shared_memory" || tag == "use_dyn_shared_memory") {
+      } else if (tag == "tirx.use_dyn_shared_memory") {
         cfg.dyn_smem_bytes = v > 0 ? static_cast<uint32_t>(v) : 0U;
       }
     }

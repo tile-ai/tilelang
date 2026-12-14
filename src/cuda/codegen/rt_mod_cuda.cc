@@ -44,9 +44,7 @@ namespace {
 constexpr uint8_t kDLGridConstantCode = 128;
 constexpr const char* kUseDynamicSharedMemoryTag = "tirx.use_dyn_shared_memory";
 constexpr const char* kUseCooperativeLaunchTag = "tirx.use_cooperative_launch";
-constexpr const char* kUseProgramaticDependentLaunchTag = "tirx.use_programatic_dependent_launch";
-// Accept the misspelled variant emitted by lower_device_kernel_launch.cc as well.
-constexpr const char* kUseProgramticDependentLaunchAlias = "tirx.use_programtic_dependent_launch";
+constexpr const char* kUseProgramticDependentLaunchTag = "tirx.use_programtic_dependent_launch";
 constexpr const char* kClusterDimXTag = "clusterCtaIdx.x";
 constexpr const char* kClusterDimYTag = "clusterCtaIdx.y";
 constexpr const char* kClusterDimZTag = "clusterCtaIdx.z";
@@ -73,18 +71,12 @@ void ValidateUniqueDeviceGlobalSymbols(const IRModule& mod) {
 }
 
 bool IsClusterTag(const ffi::String& tag) {
-  return tag == kClusterDimXTag || tag == kClusterDimYTag || tag == kClusterDimZTag ||
-         tag == "clusterIdx.x" || tag == "clusterIdx.y" || tag == "clusterIdx.z";
+  return tag == kClusterDimXTag || tag == kClusterDimYTag || tag == kClusterDimZTag;
 }
 
-bool IsPDLTag(const ffi::String& tag) {
-  return tag == kUseProgramaticDependentLaunchTag || tag == kUseProgramticDependentLaunchAlias ||
-         tag == "use_programatic_dependent_launch";
-}
+bool IsPDLTag(const ffi::String& tag) { return tag == kUseProgramticDependentLaunchTag; }
 
-bool IsCooperativeTag(const ffi::String& tag) {
-  return tag == kUseCooperativeLaunchTag || tag == "use_cooperative_launch";
-}
+bool IsCooperativeTag(const ffi::String& tag) { return tag == kUseCooperativeLaunchTag; }
 
 std::vector<tl::TLKernelMeta> ExtractFuncInfo(const IRModule& mod) {
   static const auto kGridConstantScope = runtime::MemoryScope::Get("grid_constant");
@@ -133,7 +125,7 @@ std::vector<tl::TLKernelMeta> ExtractFuncInfo(const IRModule& mod) {
     bool has_cluster = f->attrs.defined() && f->attrs->dict.count("cluster_dims") != 0;
 
     if (has_pdl) {
-      meta.launch_param_tags.push_back(ffi::String(kUseProgramaticDependentLaunchTag));
+      meta.launch_param_tags.push_back(ffi::String(kUseProgramticDependentLaunchTag));
     }
     if (has_coop) {
       meta.launch_param_tags.push_back(ffi::String(kUseCooperativeLaunchTag));
@@ -154,7 +146,7 @@ std::vector<tl::TLKernelMeta> ExtractFuncInfo(const IRModule& mod) {
         }
         if (IsPDLTag(tag)) {
           if (!has_pdl) {
-            meta.launch_param_tags.push_back(ffi::String(kUseProgramaticDependentLaunchTag));
+            meta.launch_param_tags.push_back(ffi::String(kUseProgramticDependentLaunchTag));
             has_pdl = true;
           }
           continue;

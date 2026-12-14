@@ -275,12 +275,6 @@ class VerifyParallelToPTOImpl : public StmtExprVisitor {
         oss << "`)";
         parent_->Fail("region", oss.str());
       }
-      if (op->op.same_as(tl::region_op::volatile_scope())) {
-        parent_->Fail("memory access",
-                      "volatile_scope attribute inside a converting region "
-                      "marks accesses volatile; volatile accesses are not "
-                      "yet supported");
-      }
       // Scan region metadata expressions (args and DictAttrs) so any
       // TensorLoad in metadata reaches CheckScope.
       if (op->attrs.defined()) {

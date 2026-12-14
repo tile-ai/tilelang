@@ -314,7 +314,7 @@ class OpaqueBlockLower : public StmtExprMutator {
     const bool is_code_block = op->op.same_as(tl::region_op::code_block());
     if (!is_kernel_root && !is_code_block) {
       // Preserve tl.lexical_alloc_scope, tirx.launch_thread, tl.grid_launch,
-      // tl.volatile_scope, tl.kernel_name, etc., while mutating their children.
+      // tl.kernel_name, etc., while mutating their children.
       return StmtExprMutator::Mutate_(op, mode);
     }
 

@@ -155,14 +155,6 @@ TL_DLL const Op &create_barriers();
 // ---------------------------------------------------------------------------
 
 /*!
- * \brief Call a TVM-FFI packed function with an existing argument array and
- * result slot.
- *
- * tvm_ffi_call_with_result(func_name, args, num_args, result)
- */
-TL_DLL const Op &tvm_ffi_call_with_result();
-
-/*!
  * \brief TileLang intrinsic for carrying pointer access metadata in frontend.
  *
  * access_ptr(base_load, extent, rw_mask)

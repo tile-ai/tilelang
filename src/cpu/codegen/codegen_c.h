@@ -25,14 +25,10 @@ namespace codegen {
 class TL_DLL CodeGenTileLangC : public tl::codegen::CodeGenTileLangCBase {
  public:
   CodeGenTileLangC();
-  void Init(bool output_ssa, bool emit_asserts, bool emit_fwd_func_decl, std::string target_str,
-            const std::unordered_set<std::string>& devices);
+  void Init(bool output_ssa, bool emit_asserts, bool emit_fwd_func_decl, std::string target_str);
 
-  void InitGlobalContext();
   void AddFunction(const GlobalVar& gvar, const tirx::Function& f) override;
   void AddFunction(const tirx::Function& f);
-
-  void DefineModuleName();
 
   using CodeGenC::PrintType;
   void PrintType(const PrimType& t, std::ostream& os) final;
@@ -63,25 +59,11 @@ class TL_DLL CodeGenTileLangC : public tl::codegen::CodeGenTileLangCBase {
   void EmitPreamble_(std::ostream& os) const final;
 
  private:
-  struct FunctionInfo {
-    std::string func_name;
-    int64_t num_args;
-    std::string resource_handle_name;
-  };
-  std::string module_name_;
-  std::unordered_map<std::string, std::string> declared_globals_;
   ffi::Array<ffi::String> function_names_;
   bool emit_asserts_{false};
   bool emit_fwd_func_decl_{true};
   bool uses_half_{false};
   std::unordered_set<const ForObj*> omp_chain_members_;
-
-  FunctionInfo GetFunctionInfo(const CallObj* op, bool has_resource_handle);
-  std::string GetPackedName(const CallObj* op);
-  void PrintGetFuncFromBackend(const std::string& func_name, const std::string& packed_func_name);
-  void PrintFuncCall(const std::string& packed_func_name, int num_args);
-  void PrintFuncCallC(const std::string& packed_func_name, int num_args,
-                      const std::string& resource_handle_name);
 
   template <typename T>
   inline void PrintTernaryCondExpr(const T* op, const char* compare, std::ostream& os);

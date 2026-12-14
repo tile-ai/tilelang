@@ -473,20 +473,19 @@ class AscendSimdVFLowerParallel : public StmtExprMutator {
     if (const auto *call = expr.as<CallObj>()) {
       if (const auto *opn = call->op.as<OpObj>()) {
         std::string n = opn->name;
-        if ((n == "prim.exp" || n == "tir.exp") && call->args.size() == 1) {
+        if (n == "prim.exp" && call->args.size() == 1) {
           return EmitUnary(call->args[0].as_or_throw<PrimExpr>(), dtype,
                            simd_vexp(), stmts);
         }
-        if ((n == "prim.log" || n == "tir.log" || n == "tir.ln") &&
-            call->args.size() == 1) {
+        if (n == "prim.log" && call->args.size() == 1) {
           return EmitUnary(call->args[0].as_or_throw<PrimExpr>(), dtype,
                            simd_vln(), stmts);
         }
-        if ((n == "prim.sqrt" || n == "tir.sqrt") && call->args.size() == 1) {
+        if (n == "prim.sqrt" && call->args.size() == 1) {
           return EmitUnary(call->args[0].as_or_throw<PrimExpr>(), dtype,
                            simd_vsqrt(), stmts);
         }
-        if ((n == "prim.fabs" || n == "tir.fabs") && call->args.size() == 1) {
+        if (n == "prim.fabs" && call->args.size() == 1) {
           return EmitUnary(call->args[0].as_or_throw<PrimExpr>(), dtype,
                            simd_vabs(), stmts);
         }

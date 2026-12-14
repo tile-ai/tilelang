@@ -248,13 +248,6 @@ BindUseInfo CollectBindUseInfo(const tirx::Function& func) {
         return ffi::WalkResult::Advance();
       },
       [&](const RegionStmtObj* op) -> ffi::Expected<ffi::WalkResult> {
-        if (op->op.same_as(tl::region_op::volatile_scope())) {
-          for (const Expr& arg : op->args) {
-            if (const auto* v = arg.as<VarObj>()) {
-              info.volatile_vars.insert(v);
-            }
-          }
-        }
         VisitCallAttrsWith(
             op->attrs, [&](const Expr& e) { WalkUsedVarsInExpr(e, &info.used_vars); },
             [&](const Var& v) { info.used_vars.insert(v.get()); });
@@ -1150,8 +1143,7 @@ class StmtSimplifier : public StmtExprMutatorWithConstraintContext {
 
   ffi::UnchangedOr<Stmt> Mutate_(const RegionStmtObj* op, ffi::InplaceMode inplace_mode) final {
     bool is_isolated = op->op.same_as(tirx::launch_thread_op()) ||
-                       op->op.same_as(tl::region_op::grid_launch()) ||
-                       op->op.same_as(tl::region_op::volatile_scope());
+                       op->op.same_as(tl::region_op::grid_launch());
     if (is_isolated) {
       known_values_.clear();
     }

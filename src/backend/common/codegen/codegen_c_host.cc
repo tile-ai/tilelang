@@ -56,9 +56,7 @@ CodeGenCHost::CodeGenCHost() {
 }
 
 void CodeGenCHost::Init(bool output_ssa, bool emit_asserts,
-                        bool emit_fwd_func_decl, std::string target_str,
-                        const std::unordered_set<std::string>& devices) {
-  (void)devices;
+                        bool emit_fwd_func_decl, std::string target_str) {
   emit_asserts_ = emit_asserts;
   emit_fwd_func_decl_ = emit_fwd_func_decl;
   packed_globals_.clear();
@@ -109,10 +107,6 @@ void CodeGenCHost::InitFuncState(const tirx::Function& func) {
 
 void CodeGenCHost::InitGlobalContext() {
   decl_stream << "void* " << ffi::symbol::tvm_ffi_library_ctx << " = NULL;\n";
-}
-
-void CodeGenCHost::DefineModuleName() {
-  decl_stream << "void* " << module_name_ << " = NULL;\n";
 }
 
 void CodeGenCHost::AddFunction(const tvm::GlobalVar& gvar,
@@ -557,19 +551,7 @@ void CodeGenCHost::Dispatch_(const CallObj* op,
   if (op->op.same_as(tirx::drop_any_slot_op()))
     return EmitDropAnySlot(op, os);
 
-  if (const auto* call_op = op->op.as<OpObj>();
-      call_op && call_op->name == "tl.tvm_ffi_call_with_result") {
-    ICHECK_EQ(op->args.size(), 4U);
-    const auto* func_name = op->args[0].as<StringImmObj>();
-    const auto* num_args = op->args[2].as<IntImmObj>();
-    ICHECK(func_name != nullptr);
-    ICHECK(num_args != nullptr);
-
-    std::string packed_func_name = PrintGetFuncFromBackend(func_name->value);
-    os << "TVMFFIFunctionCall(" << packed_func_name << ", (TVMFFIAny*) "
-       << PrintExpr(op->args[1]) << ", " << IntImmVal(num_args)
-       << ", (TVMFFIAny*) " << PrintExpr(op->args[3]) << ")";
-  } else if (op->op.same_as(tirx::stack_alloca_op())) {
+  if (op->op.same_as(tirx::stack_alloca_op())) {
     std::string stack_name = name_supply_->FreshName("stack");
     const std::string& type = op->args[0].as<StringImmObj>()->value;
     const IntImmObj* num = op->args[1].as<IntImmObj>();
@@ -783,21 +765,9 @@ ffi::Module BuildTileLangCHost(IRModule mod, Target target) {
   bool emit_asserts = true;
   bool emit_fwd_func_decl = true;
 
-  std::unordered_set<std::string> devices;
-  if (auto device_contexts =
-          mod->GetAttr<ffi::Map<GlobalVar, ffi::String>>("device_contexts")) {
-    for (auto const& context : device_contexts.value()) {
-      devices.insert(context.second.data());
-    }
-  }
-
   CodeGenCHost cg;
-  cg.Init(output_ssa, emit_asserts, emit_fwd_func_decl, target->str(), devices);
+  cg.Init(output_ssa, emit_asserts, emit_fwd_func_decl, target->str());
   cg.SetEmitLineDirectives(tl_config::EmitLineDirectivesEnabled());
-
-  auto is_aot_executor_fn = [](const tirx::Function& func) -> bool {
-    return func->GetAttr<bool>("runner_function", false).value();
-  };
 
   std::vector<std::pair<GlobalVar, tirx::Function>> funcs;
   for (auto [gvar, base_func] : mod->functions) {
@@ -807,12 +777,9 @@ ffi::Module BuildTileLangCHost(IRModule mod, Target target) {
     funcs.push_back({gvar, prim_func});
   }
 
-  auto sort_key = [&is_aot_executor_fn](const auto& kv) {
-    return std::tuple{is_aot_executor_fn(kv.second), kv.first->name_hint};
-  };
   std::sort(funcs.begin(), funcs.end(),
-            [&sort_key](const auto& kv_a, const auto& kv_b) {
-              return sort_key(kv_a) < sort_key(kv_b);
+            [](const auto& kv_a, const auto& kv_b) {
+              return kv_a.first->name_hint < kv_b.first->name_hint;
             });
 
   for (const auto& [gvar, prim_func] : funcs) {

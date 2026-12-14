@@ -8,7 +8,6 @@ file(GLOB TILE_LANG_CUDA_ALWAYS_SRCS
   src/cuda/op/builtin.cc
   src/cuda/op/copy_analysis.cc
   src/cuda/target_utils.cc
-  src/cuda/transform/lower_ptx_async_copy.cc
   src/cuda/transform/ptx_async_copy_injector.cc
 )
 list(APPEND TILE_LANG_SRCS ${TILE_LANG_CUDA_ALWAYS_SRCS})
@@ -100,7 +99,6 @@ file(GLOB TILE_LANG_CUDA_ACTIVE_SRCS
   src/cuda/runtime_module.cc
   src/cuda/codegen/ptx.cc
   src/cuda/codegen/codegen_cuda.cc
-  src/cuda/codegen/codegen_py.cc
   src/cuda/codegen/codegen_cutedsl.cc
   src/cuda/codegen/rt_mod_cuda.cc
   src/cuda/codegen/rt_mod_cutedsl.cc
@@ -111,8 +109,7 @@ file(GLOB TILE_LANG_CUDA_ACTIVE_SRCS
 list(REMOVE_ITEM TILE_LANG_CUDA_ACTIVE_SRCS
   "${CMAKE_CURRENT_SOURCE_DIR}/src/cuda/op/builtin.cc"
   "${CMAKE_CURRENT_SOURCE_DIR}/src/cuda/op/copy_analysis.cc"
-  "${CMAKE_CURRENT_SOURCE_DIR}/src/cuda/transform/ptx_async_copy_injector.cc"
-  "${CMAKE_CURRENT_SOURCE_DIR}/src/cuda/transform/lower_ptx_async_copy.cc")
+  "${CMAKE_CURRENT_SOURCE_DIR}/src/cuda/transform/ptx_async_copy_injector.cc")
 list(APPEND TILE_LANG_SRCS ${TILE_LANG_CUDA_ACTIVE_SRCS})
 
 list(APPEND TILE_LANG_INCLUDES ${CUDAToolkit_INCLUDE_DIRS})

@@ -279,10 +279,6 @@ file(GLOB TILE_LANG_SRCS
   src/backend/common/codegen/codegen_py.cc
 )
 
-# Always include CPU-safe runtime helpers
-list(APPEND TILE_LANG_SRCS
-  src/runtime/error_helpers.cc
-)
 # Backend-local CMake files own native source lists, stubs, include paths, and
 # compile definitions. Top-level CMake only selects and delegates.
 include("${CMAKE_CURRENT_SOURCE_DIR}/src/cpu/CMakeLists.txt")

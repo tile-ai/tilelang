@@ -485,8 +485,7 @@ public:
     AscendThreadWorkLoad workload;
     size_t arg_cursor = base_arg_count_;
     for (const std::string &tag : tags_) {
-      if (tag == "tirx.use_cooperative_launch" ||
-          tag == "use_cooperative_launch") {
+      if (tag == "tirx.use_cooperative_launch") {
         // Flag-only tag; consumes no positional argument.
         continue;
       }
@@ -513,8 +512,7 @@ public:
             << "Ascend launch grid.z out of uint32 range for kernel "
             << function_name << ": " << val;
         workload.grid_dim[2] = static_cast<size_t>(val);
-      } else if (tag == "tirx.use_dyn_shared_memory" ||
-                 tag == "use_dyn_shared_memory") {
+      } else if (tag == "tirx.use_dyn_shared_memory") {
         TVM_FFI_CHECK(val >= 0 && val <= std::numeric_limits<uint32_t>::max(),
                       RuntimeError)
             << "Ascend dynamic UBUF size out of uint32 range for kernel "

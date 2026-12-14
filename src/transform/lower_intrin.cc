@@ -293,19 +293,6 @@ class IntrinInjecter : public StmtExprMutatorWithConstraintContext {
 
 }  // namespace
 
-Stmt LowerIntrinStmt(Stmt stmt, const Target& target, bool enable_fast_math = false) {
-  return ffi::make_object<IntrinInjecter>(sym::ConstraintContext(), target, enable_fast_math)
-      ->Mutate(stmt, InplaceMode::kAllow)
-      .ValueOrUnchanged(stmt);
-}
-
-Stmt LowerIntrinStmt(Stmt stmt, const std::string& target) {
-  bool enable_fast_math =
-      tvm::transform::PassContext::Current()->GetConfig<bool>("tl.enable_fast_math").value_or(false) ||
-      tvm::transform::PassContext::Current()->GetConfig<bool>("tirx.enable_fast_math").value_or(false);
-  return LowerIntrinStmt(std::move(stmt), Target(ffi::String(target)), enable_fast_math);
-}
-
 namespace transform {
 
 tvm::transform::Pass LowerIntrin() {

@@ -834,8 +834,7 @@ def test_simplify_keeps_bind_with_side_effects(make_value):
     simplify_and_compare(mod_before, mod_expected)
 
 
-@pytest.mark.parametrize("annotation", ["volatile_scope", "tirx.volatile"])
-def test_simplify_keeps_bind_reading_volatile_buffer(annotation):
+def test_simplify_keeps_bind_reading_volatile_buffer():
     """A read through an alias still observes the original buffer's volatility."""
     local_scope = tvm.runtime.MemoryScope("local")
     a_ty = tirx.TensorType((1,), "float32", local_scope)
@@ -846,10 +845,7 @@ def test_simplify_keeps_bind_reading_volatile_buffer(annotation):
     value = tirx.Var("value", "float32")
 
     def wrap_volatile(body):
-        if annotation == "volatile_scope":
-            wrapped = ir.SeqStmt([ir.Bind(A, ir.Call(ir.Op.get("tirx.alloc_tensor"), [], ty_args=[a_ty])), alias_bind, ir.RegionStmt(ir.Op.get("tl.volatile_scope"), [A], [], None, body)])
-        else:
-            wrapped = ir.SeqStmt([ir.Bind(A, ir.Call(ir.Op.get("tirx.alloc_tensor"), [], ir.DictAttrs({"tirx.volatile": True}), ty_args=[a_ty])), alias_bind, body])
+        wrapped = ir.SeqStmt([ir.Bind(A, ir.Call(ir.Op.get("tirx.alloc_tensor"), [], ir.DictAttrs({"tirx.volatile": True}), ty_args=[a_ty])), alias_bind, body])
         return tvm.IRModule.from_expr(tirx.Function([], wrapped))
 
     volatile_read = ir.Bind(value, ir.TensorLoad(alias, [0]))

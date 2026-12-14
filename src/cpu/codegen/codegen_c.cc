@@ -39,17 +39,12 @@ const ForObj* UnwrapSingleFor(const SeqStmt& body) {
 
 using namespace ffi;
 
-CodeGenTileLangC::CodeGenTileLangC() {
-  module_name_ = name_supply_->FreshName(ffi::symbol::tvm_ffi_library_ctx);
-}
+CodeGenTileLangC::CodeGenTileLangC() = default;
 
 void CodeGenTileLangC::Init(bool output_ssa, bool emit_asserts, bool emit_fwd_func_decl,
-                            std::string target_str,
-                            const std::unordered_set<std::string>& devices) {
-  (void)devices;
+                            std::string target_str) {
   emit_asserts_ = emit_asserts;
   emit_fwd_func_decl_ = emit_fwd_func_decl;
-  declared_globals_.clear();
   preamble_stream_ << "// tilelang target: " << target_str << "\n";
   CodeGenC::Init(output_ssa);
 }
@@ -59,14 +54,6 @@ void CodeGenTileLangC::EmitPreamble_(std::ostream& os) const {
     os << "#define TL_ENABLE_FP16 1\n";
   }
   os << "#include <tl_templates/cpu/common.h>\n\n";
-}
-
-void CodeGenTileLangC::InitGlobalContext() {
-  decl_stream << "void* " << ffi::symbol::tvm_ffi_library_ctx << " = NULL;\n";
-}
-
-void CodeGenTileLangC::DefineModuleName() {
-  decl_stream << "void* " << module_name_ << " = NULL;\n";
 }
 
 void CodeGenTileLangC::GenerateForwardFunctionDeclarations(String global_symbol,
@@ -193,64 +180,6 @@ void CodeGenTileLangC::Dispatch_(const prim::BroadcastObj* op, std::ostream& os)
   os << "))";
 }
 
-void CodeGenTileLangC::PrintGetFuncFromBackend(const std::string& func_name,
-                                               const std::string& packed_func_name) {
-  this->PrintIndent();
-  this->stream << "if (" << packed_func_name << " == NULL) {\n";
-  int packed_func_if_scope = this->BeginScope();
-  this->PrintIndent();
-  this->stream << "if (TVMBackendGetFuncFromEnv(" << module_name_ << ", \"" << func_name
-               << "\", &" << packed_func_name << ") != 0) {\n";
-  int get_func_env_scope = this->BeginScope();
-  this->PrintIndent();
-  this->stream << "return -1;\n";
-  this->EndScope(get_func_env_scope);
-  this->PrintIndent();
-  this->stream << "}\n";
-  this->EndScope(packed_func_if_scope);
-  this->PrintIndent();
-  this->stream << "}\n";
-}
-
-void CodeGenTileLangC::PrintFuncCall(const std::string& packed_func_name, int num_args) {
-  this->PrintIndent();
-  std::string ret_val = name_supply_->FreshName("ret_val");
-  std::string ret_type_code = name_supply_->FreshName("ret_type_code");
-  this->stream << "TVMFFIAny " << ret_val << ";\n";
-  this->PrintIndent();
-  this->stream << "int " << ret_type_code << ";\n";
-  this->PrintIndent();
-  this->stream << "if (TVMFuncCall(" << packed_func_name << ", (TVMFFIAny*) stack_value"
-               << ", (int*) stack_tcode, " << num_args << ", &" << ret_val << ", &"
-               << ret_type_code << ") != 0) {\n";
-  int func_call_scope = this->BeginScope();
-  this->PrintIndent();
-  this->stream << "return -1;\n";
-  this->EndScope(func_call_scope);
-  this->PrintIndent();
-  this->stream << "}\n";
-}
-
-void CodeGenTileLangC::PrintFuncCallC(const std::string& packed_func_name, int num_args,
-                                      const std::string& resource_handle_name) {
-  this->PrintIndent();
-  std::string ret_val = name_supply_->FreshName("ret_val");
-  std::string ret_type_code = name_supply_->FreshName("ret_type_code");
-  this->stream << "TVMFFIAny " << ret_val << ";\n";
-  this->PrintIndent();
-  this->stream << "int " << ret_type_code << ";\n";
-  this->PrintIndent();
-  this->stream << "if (" << packed_func_name << "( (TVMFFIAny*) stack_value "
-               << ", (int*) stack_tcode, " << num_args << ", &" << ret_val << ", &"
-               << ret_type_code << ", " << resource_handle_name << ") != 0){\n";
-  int func_call_scope = this->BeginScope();
-  this->PrintIndent();
-  this->stream << "return -1;\n";
-  this->EndScope(func_call_scope);
-  this->PrintIndent();
-  this->stream << "}\n";
-}
-
 void CodeGenTileLangC::AddFunction(const GlobalVar& gvar, const tirx::Function& f) {
   RegisterFunctionName(gvar, f);
   AddFunction(f);
@@ -322,41 +251,6 @@ void CodeGenTileLangC::AddFunction(const tirx::Function& f) {
   this->stream << "}\n\n";
 }
 
-std::string CodeGenTileLangC::GetPackedName(const CallObj* op) {
-  const StringImmObj* s = op->args[0].as<StringImmObj>();
-  ICHECK(s != nullptr) << "call_packed_lowered expects first argument as function name";
-  std::string func_name = s->value;
-  std::string packed_func_name = func_name + "_packed";
-  std::string unique_name;
-  auto it = declared_globals_.find(packed_func_name);
-  if (it != declared_globals_.end()) {
-    unique_name = it->second;
-  } else {
-    unique_name = name_supply_->FreshName(packed_func_name);
-    declared_globals_[packed_func_name] = unique_name;
-    decl_stream << "static void* " << unique_name << " = NULL;\n";
-  }
-  return unique_name;
-}
-
-CodeGenTileLangC::FunctionInfo CodeGenTileLangC::GetFunctionInfo(const CallObj* op,
-                                                                 bool has_resource_handle) {
-  const StringImmObj* s = op->args[0].as<StringImmObj>();
-  ICHECK(s != nullptr) << "call_[c]packed_lowered expects first argument as function name";
-  int64_t begin = tl::IntImmVal(op->args[2].as_or_throw<IntImm>());
-  int64_t end = tl::IntImmVal(op->args[3].as_or_throw<IntImm>());
-  int64_t num_args = end - begin;
-  ICHECK_GE(num_args, 0);
-  std::string func_name = s->value;
-
-  if (has_resource_handle && op->args.size() > 5) {
-    if (const auto* resource_handle_var = op->args[5].as<StringImmObj>()) {
-      return {func_name, num_args - 1, resource_handle_var->value};
-    }
-  }
-  return {func_name, num_args, "NULL"};
-}
-
 void CodeGenTileLangC::Dispatch_(const CallObj* op, std::ostream& os) {
   if (op->op.same_as(tirx::stack_alloca_op())) {
     std::string stack_name = name_supply_->FreshName("stack");
@@ -367,11 +261,9 @@ void CodeGenTileLangC::Dispatch_(const CallObj* op, std::ostream& os) {
     size_t size = 0;
     if (type == "shape") {
       size = (static_cast<size_t>(num) * sizeof(int64_t) + unit - 1) / unit;
-    } else if (type == "arg_value" || type == "tvm_ffi_any") {
+    } else if (type == "tvm_ffi_any") {
       size = (static_cast<size_t>(num) * sizeof(TVMFFIAny) + unit - 1) / unit;
-    } else if (type == "arg_tcode") {
-      size = (static_cast<size_t>(num) * sizeof(int) + unit - 1) / unit;
-    } else if (type == "array" || type == "dltensor") {
+    } else if (type == "array") {
       size = (static_cast<size_t>(num) * sizeof(DLTensor) + unit - 1) / unit;
     } else if (type == "tensormap") {
       size = (static_cast<size_t>(num) * 128 + unit - 1) / unit;
@@ -379,21 +271,12 @@ void CodeGenTileLangC::Dispatch_(const CallObj* op, std::ostream& os) {
       LOG(FATAL) << "Unknown stack alloca type " << type;
     }
     this->PrintIndent();
-    if (type == "arg_value" || type == "tvm_ffi_any" || type == "tensormap") {
+    if (type == "tvm_ffi_any" || type == "tensormap") {
       this->stream << "alignas(128) TVMFFIAny " << stack_name << "[" << size << "];\n";
     } else {
       this->stream << "TVMFFIAny " << stack_name << "[" << size << "];\n";
     }
     os << stack_name;
-  } else if (op->op.same_as(tirx::call_packed_lowered_op())) {
-    auto function_info = GetFunctionInfo(op, false);
-    std::string func_name_packed = GetPackedName(op);
-    this->PrintGetFuncFromBackend(function_info.func_name, func_name_packed);
-    this->PrintFuncCall(func_name_packed, function_info.num_args);
-  } else if (op->op.same_as(tirx::call_cpacked_lowered_op())) {
-    auto function_info = GetFunctionInfo(op, true);
-    this->PrintFuncCallC(function_info.func_name, function_info.num_args,
-                         function_info.resource_handle_name);
   } else if (op->op.same_as(tirx::throw_last_error_op())) {
     this->PrintIndent();
     this->stream << "return -1;\n";
@@ -413,7 +296,8 @@ void CodeGenTileLangC::Dispatch_(const AssertStmtObj* op) {
     for (const auto& part : op->message_parts) {
       joined_msg += part->value;
     }
-    stream << "TVMAPISetLastError(\"" << StrEscape(joined_msg) << "\");\n";
+    stream << "TVMFFIErrorSetRaisedFromCStr(\"RuntimeError\", \"" << StrEscape(joined_msg)
+           << "\");\n";
     PrintIndent();
     stream << "return -1;\n";
     this->EndScope(assert_if_scope);

@@ -42,7 +42,7 @@ constexpr const char *kUseDynamicSharedMemoryTag = "tirx.use_dyn_shared_memory";
 constexpr const char *kUseCooperativeLaunchTag = "tirx.use_cooperative_launch";
 
 bool IsCooperativeTag(const ffi::String &tag) {
-  return tag == kUseCooperativeLaunchTag || tag == "use_cooperative_launch";
+  return tag == kUseCooperativeLaunchTag;
 }
 
 std::vector<tl::TLKernelMeta> ExtractFuncInfo(const IRModule &mod) {

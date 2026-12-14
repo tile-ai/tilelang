@@ -19,6 +19,7 @@
 #include <unordered_map>
 #include <unordered_set>
 
+#include "op/builtin.h"
 #include "support/check.h"
 #include "support/prim_expr_utils.h"
 
@@ -107,9 +108,7 @@ class ReadWriteMarker : public StmtExprVisitor {
         if (maybe_write) {
           MarkWritten(op->args[0]);
         }
-      } else if ((name == "tl.tvm_access_ptr" || name == "tir.builtin.tvm_access_ptr" ||
-                  name == "tirx.builtin.tvm_access_ptr") &&
-                 op->args.size() == 5U) {
+      } else if (op->op.same_as(tl::tvm_access_ptr()) && op->args.size() == 5U) {
         // Legacy 5-arg form: (ptype, data, offset, extent, rw_mask)
         bool maybe_write = true;
         if (const auto* flag = op->args[4].as<IntImmObj>()) {

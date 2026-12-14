@@ -56,26 +56,6 @@ class TVMFFIABIBuilder {
             bool with_let = false);
 
   /*!
-   * \brief Bind array of expressions element-wise.
-   * \param arg The argument expressions to bind.
-   * \param value The target expression values.
-   * \param arg_name Human-readable argument name prefix.
-   */
-  void BindArray(const ffi::Array<PrimExpr>& arg, const ffi::Array<PrimExpr>& value,
-                 const std::string& arg_name);
-
-  /*!
-   * \brief Bind symbolic TensorVar to another symbolic TensorVar.
-   * \param arg The expected TensorVar to be bound.
-   * \param value The provided TensorVar value.
-   * \param arg_name Human-readable argument name.
-   * \param fuzzy_match If enabled, allow value to have leading unit dimensions
-   *        beyond arg's rank.
-   */
-  void BindTensor(const tirx::TensorVar& arg, const tirx::TensorVar& value,
-                  const std::string& arg_name, bool fuzzy_match);
-
-  /*!
    * \brief Bind symbolic TensorVars to DLTensor handles.
    * \param tensor_def List of (dl_tensor_handle_var, tensor_var) pairs.
    * \param device_type Expected DLDeviceType expression.

@@ -2417,16 +2417,11 @@ void CodeGenTileLangCuTeDSL::Dispatch_(const CallObj *op,
        << PrintExpr_(op->args[1]) << ")";
   } else if (const auto *op_obj = op->op.as<OpObj>();
              op_obj != nullptr &&
-             (op_obj->name == "tir.tvm_fill_fragment" ||
-              op_obj->name == "tirx.tvm_fill_fragment" ||
-              op_obj->name == "tir.tvm_load_matrix_sync" ||
-              op_obj->name == "tirx.tvm_load_matrix_sync" ||
-              op_obj->name == "tir.tvm_store_matrix_sync" ||
-              op_obj->name == "tirx.tvm_store_matrix_sync" ||
-              op_obj->name == "tir.tvm_mma_sync" ||
-              op_obj->name == "tirx.tvm_mma_sync" ||
-              op_obj->name == "tir.tvm_bmma_sync" ||
-              op_obj->name == "tirx.tvm_bmma_sync")) {
+             (op_obj->name == "tirx.gpu_fill_fragment" ||
+              op_obj->name == "tirx.gpu_load_matrix_sync" ||
+              op_obj->name == "tirx.gpu_store_matrix_sync" ||
+              op_obj->name == "tirx.gpu_mma_sync" ||
+              op_obj->name == "tirx.cuda.bmma_sync")) {
     // These lower to the nvcuda::wmma API, which has no CuTeDSL equivalent.
     LOG(FATAL) << "The CuTeDSL backend does not implement the nvcuda::wmma "
                   "fragment API ("

@@ -230,7 +230,7 @@ Stmt GemmNode::Lower(const LowerArgs &lower_args,
         (*f)(op, lower_args.layout_map, lower_args.target,
              lower_args.thread_bounds, lower_args.thread_index, mbar_phase)
             .cast<tirx::Function>();
-    auto global_symbol = prim_func->GetAttr<String>("global_symbol");
+    auto global_symbol = prim_func->GetAttr(tvm::attr::kGlobalSymbol);
     ICHECK(global_symbol.has_value());
     if (prim_func->body->size() == 1) {
       if (auto region_stmt = prim_func->body[0].as<RegionStmt>()) {

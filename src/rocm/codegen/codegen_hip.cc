@@ -1854,9 +1854,7 @@ void CodeGenTileLangHIP::Dispatch_(const CallObj *op, std::ostream &os) {
         this->GetBufferRef(op->ty.as_or_throw<PrimType>(), buffer, base);
     os << buffer_ref;
   } else if (const auto *op_node = op->op.as<OpObj>();
-             op_node != nullptr &&
-             (op_node->name == "tir.tvm_fill_fragment" ||
-              op_node->name == "tirx.gpu_fill_fragment")) {
+             op_node != nullptr && op_node->name == "tirx.gpu_fill_fragment") {
     need_mma_h_ = true;
     ICHECK_EQ(op->args.size(), 6U);
     os << "nvcuda::wmma::fill_fragment(";
@@ -1867,9 +1865,7 @@ void CodeGenTileLangHIP::Dispatch_(const CallObj *op, std::ostream &os) {
     this->PrintExpr(op->args[5], os);
     os << ")";
   } else if (const auto *op_node = op->op.as<OpObj>();
-             op_node != nullptr &&
-             (op_node->name == "tir.tvm_load_matrix_sync" ||
-              op_node->name == "tirx.gpu_load_matrix_sync")) {
+             op_node != nullptr && op_node->name == "tirx.gpu_load_matrix_sync") {
     need_mma_h_ = true;
     ICHECK_EQ(op->args.size(), 8U);
     os << "nvcuda::wmma::load_matrix_sync(";
@@ -1882,9 +1878,7 @@ void CodeGenTileLangHIP::Dispatch_(const CallObj *op, std::ostream &os) {
     this->PrintExpr(op->args[6], os);
     os << ")";
   } else if (const auto *op_node = op->op.as<OpObj>();
-             op_node != nullptr &&
-             (op_node->name == "tir.tvm_store_matrix_sync" ||
-              op_node->name == "tirx.gpu_store_matrix_sync")) {
+             op_node != nullptr && op_node->name == "tirx.gpu_store_matrix_sync") {
     need_mma_h_ = true;
     ICHECK_EQ(op->args.size(), 8U);
     os << "nvcuda::wmma::store_matrix_sync(";
@@ -1902,8 +1896,7 @@ void CodeGenTileLangHIP::Dispatch_(const CallObj *op, std::ostream &os) {
     }
     os << ")";
   } else if (const auto *op_node = op->op.as<OpObj>();
-             op_node != nullptr && (op_node->name == "tir.tvm_mma_sync" ||
-                                    op_node->name == "tirx.gpu_mma_sync")) {
+             op_node != nullptr && op_node->name == "tirx.gpu_mma_sync") {
     need_mma_h_ = true;
     ICHECK_EQ(op->args.size(), 8U);
     os << "nvcuda::wmma::mma_sync(";
@@ -1914,8 +1907,7 @@ void CodeGenTileLangHIP::Dispatch_(const CallObj *op, std::ostream &os) {
       os << "]" << ((i < 3) ? ", " : ")");
     }
   } else if (const auto *op_node = op->op.as<OpObj>();
-             op_node != nullptr && (op_node->name == "tir.tvm_bmma_sync" ||
-                                    op_node->name == "tirx.gpu_bmma_sync")) {
+             op_node != nullptr && op_node->name == "tirx.cuda.bmma_sync") {
     need_mma_h_ = true;
     ICHECK_EQ(op->args.size(), 8U);
     os << "nvcuda::wmma::bmma_sync(";

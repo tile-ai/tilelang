@@ -1337,8 +1337,6 @@ private:
           std::string op_name = std::string(op_node->name);
           if (op_name.rfind("prim.", 0) == 0) {
             op_name = op_name.substr(5);
-          } else if (op_name.rfind("tirx.", 0) == 0) {
-            op_name = op_name.substr(5);
           }
 
           // Check for special math functions

@@ -22,8 +22,3 @@ if(NOT APPLE)
   message(STATUS "Metal backend on non-Apple: enabling codegen-only mode (no Metal runtime)")
   return()
 endif()
-
-file(GLOB TILE_LANG_METAL_ACTIVE_SRCS
-  src/metal/codegen/rt_mod_metal.cc
-)
-list(APPEND TILE_LANG_SRCS ${TILE_LANG_METAL_ACTIVE_SRCS})

@@ -63,17 +63,11 @@ using namespace tirx::transform;
 
 class AscendRemoveNoOpConfigObj : public AttrsObj {
 public:
-  bool use_dataflow_analysis{false};
   int64_t max_simplification_steps{0};
 
   static void RegisterReflection() {
     namespace refl = tvm::ffi::reflection;
     refl::ObjectDef<AscendRemoveNoOpConfigObj>()
-        .def_ro("use_dataflow_analysis",
-                &AscendRemoveNoOpConfigObj::use_dataflow_analysis,
-                "If true, known buffer values are propagated and used to "
-                "statically prove statements as no-ops.",
-                refl::DefaultValue(false))
         .def_ro("max_simplification_steps",
                 &AscendRemoveNoOpConfigObj::max_simplification_steps,
                 "If non-zero, RewriteSimplifier throws an error after this "
@@ -232,11 +226,6 @@ private:
 
   ffi::UnchangedOr<Stmt> Mutate_(const RegionStmtObj *op,
                                  ffi::InplaceMode inplace_mode) final {
-    if (op->attrs.defined() &&
-        op->attrs->dict.Get("pragma_debug_skip_region").has_value()) {
-      return Stmt(Evaluate(0, op->loc));
-    }
-
     Stmt stmt = Parent::Mutate_(op, inplace_mode)
                     .ValueOrUnchanged(ffi::GetRef<Stmt>(op));
     const auto *mutated = stmt.as<RegionStmtObj>();

@@ -1,7 +1,7 @@
 """Rewrite local.fragment to metal.simdgroup for legacy Metal GEMM accumulators.
 
 M5 cooperative-tensor GEMM keeps fragment/local buffers in regular scopes until
-Metal codegen sees explicit tl.cooperative_tensor_* builtins.  Only legacy
+Metal codegen sees explicit tirx.metal.cooperative_tensor_* builtins.  Only legacy
 simdgroup GEMM requires changing the accumulator scope before layout inference.
 """
 

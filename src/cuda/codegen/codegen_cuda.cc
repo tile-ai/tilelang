@@ -3306,9 +3306,7 @@ void CodeGenTileLangCUDA::Dispatch_(const CallObj *op, std::ostream &os) {
     this->PrintIndent();
     this->stream << "break;\n";
   } else if (const auto *op_node = op->op.as<OpObj>();
-             op_node != nullptr &&
-             (op_node->name == "tir.tvm_fill_fragment" ||
-              op_node->name == "tirx.gpu_fill_fragment")) {
+             op_node != nullptr && op_node->name == "tirx.gpu_fill_fragment") {
     need_mma_h_ = true;
     ICHECK_EQ(op->args.size(), 6U);
     os << "nvcuda::wmma::fill_fragment(";
@@ -3319,9 +3317,7 @@ void CodeGenTileLangCUDA::Dispatch_(const CallObj *op, std::ostream &os) {
     this->PrintExpr(op->args[5], os);
     os << ")";
   } else if (const auto *op_node = op->op.as<OpObj>();
-             op_node != nullptr &&
-             (op_node->name == "tir.tvm_load_matrix_sync" ||
-              op_node->name == "tirx.gpu_load_matrix_sync")) {
+             op_node != nullptr && op_node->name == "tirx.gpu_load_matrix_sync") {
     need_mma_h_ = true;
     ICHECK_EQ(op->args.size(), 8U);
     os << "nvcuda::wmma::load_matrix_sync(";
@@ -3334,9 +3330,7 @@ void CodeGenTileLangCUDA::Dispatch_(const CallObj *op, std::ostream &os) {
     this->PrintExpr(op->args[6], os);
     os << ")";
   } else if (const auto *op_node = op->op.as<OpObj>();
-             op_node != nullptr &&
-             (op_node->name == "tir.tvm_store_matrix_sync" ||
-              op_node->name == "tirx.gpu_store_matrix_sync")) {
+             op_node != nullptr && op_node->name == "tirx.gpu_store_matrix_sync") {
     need_mma_h_ = true;
     ICHECK_EQ(op->args.size(), 8U);
     os << "nvcuda::wmma::store_matrix_sync(";
@@ -3354,8 +3348,7 @@ void CodeGenTileLangCUDA::Dispatch_(const CallObj *op, std::ostream &os) {
     }
     os << ")";
   } else if (const auto *op_node = op->op.as<OpObj>();
-             op_node != nullptr && (op_node->name == "tir.tvm_mma_sync" ||
-                                    op_node->name == "tirx.gpu_mma_sync")) {
+             op_node != nullptr && op_node->name == "tirx.gpu_mma_sync") {
     need_mma_h_ = true;
     ICHECK_EQ(op->args.size(), 8U);
     os << "nvcuda::wmma::mma_sync(";
@@ -3366,8 +3359,7 @@ void CodeGenTileLangCUDA::Dispatch_(const CallObj *op, std::ostream &os) {
       os << "]" << ((i < 3) ? ", " : ")");
     }
   } else if (const auto *op_node = op->op.as<OpObj>();
-             op_node != nullptr && (op_node->name == "tir.tvm_bmma_sync" ||
-                                    op_node->name == "tirx.gpu_bmma_sync")) {
+             op_node != nullptr && op_node->name == "tirx.cuda.bmma_sync") {
     need_mma_h_ = true;
     ICHECK_EQ(op->args.size(), 8U);
     os << "nvcuda::wmma::bmma_sync(";
@@ -4201,28 +4193,16 @@ void CodeGenTileLangCUDA::Dispatch_(const CallObj *op, std::ostream &os) {
     ICHECK(m == 16 && n == 16)
         << "Only m == 16 && n == 16 case supported for now";
 
-    const auto index_map_func =
-        ffi::Function::GetGlobal("tir.index_map.shared_16x16_to_mma_32x8_layout");
-
-    IndexMap index_map({}, {});
-    if (!index_map_func) {
-      PrimVar i("i", PrimType::Int(32));
-      PrimVar j("j", PrimType::Int(32));
-
-      index_map = IndexMap(
-          {i, j},
-          {4 * prim::FloorMod(i, IntImm::Int32(8)) +
-               prim::FloorDiv(prim::FloorMod(j, IntImm::Int32(8)),
-                              IntImm::Int32(2)),
-           4 * prim::FloorDiv(j, IntImm::Int32(8)) +
-               prim::FloorDiv(i, IntImm::Int32(8)) * 2 +
-               prim::FloorMod(j, IntImm::Int32(2))});
-    } else {
-      index_map = IndexMap::FromFunc(
-          2,
-          ffi::TypedFunction<ffi::Array<PrimExpr>(ffi::Array<Var>)>(
-              *index_map_func));
-    }
+    PrimVar i("i", PrimType::Int(32));
+    PrimVar j("j", PrimType::Int(32));
+    IndexMap index_map(
+        {i, j},
+        {4 * prim::FloorMod(i, IntImm::Int32(8)) +
+             prim::FloorDiv(prim::FloorMod(j, IntImm::Int32(8)),
+                            IntImm::Int32(2)),
+         4 * prim::FloorDiv(j, IntImm::Int32(8)) +
+             prim::FloorDiv(i, IntImm::Int32(8)) * 2 +
+             prim::FloorMod(j, IntImm::Int32(2))});
 
     sym::Analyzer analyzer;
     auto inverse_index_map = index_map.Inverse(

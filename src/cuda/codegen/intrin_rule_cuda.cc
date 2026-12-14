@@ -88,39 +88,19 @@ static PrimExpr DispatchCUDAPopcount(const PrimExpr& e, const Target& target) {
   return prim::cast(count, e.ty());
 }
 
-static PrimExpr DispatchCUDAIsFinite(const PrimExpr& e, const Target& target) {
-  (void)target;
-  const CallObj* call = e.as<CallObj>();
-  ICHECK(call != nullptr);
-  ICHECK_EQ(call->args.size(), 1U);
-
-  PrimExpr arg = call->args[0].as_or_throw<PrimExpr>();
-  PrimType arg_dtype = arg.ty();
-  if (arg_dtype.MatchesCode(DLDataTypeCode::kDLFloat) &&
-      (arg_dtype.bits() == 32 || arg_dtype.bits() == 64)) {
-    Array<Expr> new_args = {StringImm("isfinite"), arg};
-    return Call(e.ty(), tirx::call_pure_extern_op(), new_args, call->attrs).as_or_throw<PrimExpr>();
-  }
-
-  return e;
-}
-
 TVM_FFI_STATIC_INIT_BLOCK() {
   OpDef("prim.popcount")
       .set_attr<FLowerIntrinsic>("cuda.FLowerIntrinsic", DispatchCUDAPopcount, /*override=*/true);
 
   const char* kMathOps[] = {
-      "prim.rsqrt",     "prim.asin",   "prim.acos",  "prim.asinh",  "prim.acosh",
-      "prim.atanh",     "prim.log1p",  "prim.atan2", "prim.hypot",  "prim.copysign",
-      "prim.ldexp",     "prim.nextafter",
+      "prim.asin",   "prim.acos",  "prim.asinh",  "prim.acosh",
+      "prim.atanh",  "prim.log1p", "prim.atan2",  "prim.hypot",
+      "prim.copysign", "prim.ldexp", "prim.nextafter",
   };
   for (const char* op_name : kMathOps) {
     OpDef(op_name).set_attr<FLowerIntrinsic>(
         "cuda.FLowerIntrinsic", DispatchPureExtern<CUDAMath>, /*override=*/true);
   }
-
-  OpDef("tl.isfinite")
-      .set_attr<FLowerIntrinsic>("cuda.FLowerIntrinsic", DispatchCUDAIsFinite, /*override=*/true);
 }
 
 }  // namespace intrin

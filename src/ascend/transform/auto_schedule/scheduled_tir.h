@@ -72,8 +72,7 @@ inline bool IsScheduleGuardAttribute(const ffi::String &key) {
 
 inline bool IsScheduleGuardRegion(const RegionStmtObj *op) {
   return op != nullptr &&
-         (op->op.same_as(tl::region_op::volatile_scope()) ||
-          op->op.same_as(tl::region_op::pipeline_exec_scope()));
+         op->op.same_as(tl::region_op::pipeline_exec_scope());
 }
 
 inline Stmt WrapScheduledGuards(Stmt body, const GuardList &guards) {

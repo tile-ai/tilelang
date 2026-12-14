@@ -551,18 +551,6 @@ struct SafeMemChecker : public StmtExprVisitor {
         [&](const prim::RShiftObj*) -> ffi::Expected<ffi::WalkResult> {
           fragile = true;
           return ffi::WalkResult::Interrupt();
-        },
-        [&](const CallObj* call) -> ffi::Expected<ffi::WalkResult> {
-          if (const auto* op_node = call->op.as<OpObj>()) {
-            String name = op_node->name;
-            if (name == "tir.bitwise_and" || name == "tir.bitwise_or" ||
-                name == "tir.bitwise_xor" || name == "tir.shift_left" ||
-                name == "tir.shift_right") {
-              fragile = true;
-              return ffi::WalkResult::Interrupt();
-            }
-          }
-          return ffi::WalkResult::Advance();
         });
     return fragile;
   }

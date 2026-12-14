@@ -742,15 +742,7 @@ private:
       }
     }
     if (n.empty()) {
-      bool is_type_ann = call->op.same_as(tl::type_annotation());
-      if (!is_type_ann) {
-        if (auto opt_op = call->op.as<Op>()) {
-          const std::string &op_name = opt_op.value()->name;
-          is_type_ann = (op_name == "tl.type_annotation" ||
-                         op_name == "tirx.type_annotation");
-        }
-      }
-      if (!is_type_ann) {
+      if (!call->op.same_as(tl::type_annotation())) {
         return std::nullopt;
       }
       auto prim_opt = call->ty.as<PrimType>();

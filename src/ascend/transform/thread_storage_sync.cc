@@ -57,21 +57,17 @@
 #include <cstdint>
 #include <exception>
 #include <functional>
-#include <map>
 #include <optional>
 #include <sstream>
 #include <string>
 #include <string_view>
-#include <tuple>
 #include <unordered_map>
 #include <unordered_set>
 #include <utility>
 #include <vector>
 
-#include "ascend/target_utils.h"
 #include "transform/common/attr.h"
 #include "transform/common/constr_visitor.h"
-#include "transform/common/thread_sync_types.h"
 #include "cuda/op/builtin.h"
 #include "op/builtin.h"
 #include "support/analyzer_context.h"
@@ -210,10 +206,6 @@ bool IsGlobalScope(const MemoryScope &scope) {
   return name == "global" || name.rfind("global.", 0) == 0;
 }
 
-bool IsStaticSharedScope(const MemoryScope &scope) {
-  return scope.name() == "shared";
-}
-
 bool IsDynamicSharedScope(const MemoryScope &scope) {
   return scope.name() == "shared.dyn";
 }
@@ -278,121 +270,6 @@ std::array<ffi::Optional<Var>, 3> ExtractThreadIdxVars(
   }
   return result;
 }
-
-// Conservatively inserts a shared-memory storage sync immediately after every
-// ptx_wait_group statement unless an identical sync already follows.
-class ThreadSyncAfterWaitGroupInserter : public StmtExprMutator {
- public:
-  using StmtExprMutator::Mutate;
-  using StmtExprMutator::Mutate_;
-
-  explicit ThreadSyncAfterWaitGroupInserter(MemoryScope sync_scope)
-      : sync_scope_(std::move(sync_scope)) {}
-
-  ffi::UnchangedOr<Stmt> Mutate_(const SeqStmtObj *op,
-                                 InplaceMode inplace_mode) final {
-    ffi::Array<Stmt> visited;
-    visited.reserve(op->seq.size());
-    bool changed = false;
-    for (const Stmt &stmt : op->seq) {
-      auto res = Mutate(stmt, inplace_mode);
-      if (!res.UnchangedOrSameAs(stmt)) {
-        changed = true;
-      }
-      visited.push_back(std::move(res).ValueOrUnchanged(stmt));
-    }
-
-    ffi::Array<Stmt> rewritten;
-    rewritten.reserve(visited.size());
-    for (int i = 0, n = static_cast<int>(visited.size()); i < n; ++i) {
-      const Stmt &stmt = visited[i];
-      rewritten.push_back(stmt);
-      if (IsWaitGroupStmt(stmt)) {
-        bool next_is_sync = false;
-        if (i + 1 < n && IsStorageSyncStmt(visited[i + 1])) {
-          next_is_sync = true;
-        }
-        if (!next_is_sync) {
-          rewritten.push_back(MakeStorageSyncStmt(sync_scope_, stmt->loc));
-          changed = true;
-        }
-      }
-    }
-
-    if (!changed) {
-      return ffi::Unchanged();
-    }
-    return SeqStmt(std::move(rewritten), op->loc);
-  }
-
- private:
-  MemoryScope sync_scope_;
-
-  bool IsWaitGroupStmt(const Stmt &stmt) const {
-    if (stmt.as<BindObj>()) {
-      return false;
-    }
-    if (const auto *region = stmt.as<RegionStmtObj>()) {
-      return IsWaitGroupStmt(region->body);
-    }
-    if (const auto *seq = stmt.as<SeqStmtObj>()) {
-      if (seq->seq.size() == 1U) {
-        return IsWaitGroupStmt(seq->seq[0]);
-      }
-      return false;
-    }
-    if (const auto *iff = stmt.as<IfObj>()) {
-      if (!iff->else_case.has_value()) {
-        return IsWaitGroupStmt(iff->then_case);
-      }
-      return false;
-    }
-    const auto *eval = stmt.as<EvaluateObj>();
-    if (!eval) {
-      return false;
-    }
-    const auto *call = eval->value.as<CallObj>();
-    if (!call) {
-      return false;
-    }
-    return call->op.same_as(tl::ptx_wait_group());
-  }
-
-  bool IsStorageSyncStmt(const Stmt &stmt) const {
-    if (stmt.as<BindObj>()) {
-      return false;
-    }
-    if (const auto *region = stmt.as<RegionStmtObj>()) {
-      return IsStorageSyncStmt(region->body);
-    }
-    if (const auto *seq = stmt.as<SeqStmtObj>()) {
-      if (seq->seq.size() == 1U) {
-        return IsStorageSyncStmt(seq->seq[0]);
-      }
-      return false;
-    }
-    if (const auto *iff = stmt.as<IfObj>()) {
-      if (!iff->else_case.has_value()) {
-        return IsStorageSyncStmt(iff->then_case);
-      }
-      return false;
-    }
-    const auto *eval = stmt.as<EvaluateObj>();
-    if (!eval) {
-      return false;
-    }
-    const auto *call = eval->value.as<CallObj>();
-    if (!call || !call->op.same_as(tirx::gpu_storage_sync_op()) ||
-        call->args.size() != 1U) {
-      return false;
-    }
-    const auto *scope = call->args[0].as<StringImmObj>();
-    if (!scope) {
-      return false;
-    }
-    return scope->value == sync_scope_.name();
-  }
-};
 
 class ThreadSyncInserter : public StmtExprMutator {
  public:
@@ -511,302 +388,6 @@ PrimExpr MakeLinearThreadId(const std::vector<ThreadAxis> &thread_vars) {
   }
   return linear_thread_id;
 }
-
-using SyncConstraintMap =
-    std::unordered_map<Call, std::vector<ConstrSet>, ffi::ObjectPtrHash,
-                       ffi::ObjectPtrEqual>;
-
-class SyncConstraintCollector : public ConstrVisitor {
- public:
-  using ConstrVisitor::Visit_;
-
-  static SyncConstraintMap Collect(const Stmt &stmt) {
-    auto collector = ffi::make_object<SyncConstraintCollector>();
-    collector->Visit(stmt);
-    return std::move(collector->constraints_);
-  }
-
- private:
-  ffi::Optional<VisitInterrupt> Visit_(const CallObj *op) final {
-    if (op->op.same_as(tirx::gpu_storage_sync_op()) && op->args.size() == 1U) {
-      constraints_[ffi::GetRef<Call>(op)].push_back(GetConstrSet());
-    }
-    return ConstrVisitor::Visit_(op);
-  }
-
-  SyncConstraintMap constraints_;
-};
-
-class ThreadPartialSyncRewriter : public StmtExprMutatorWithConstraintContext {
- public:
-  using StmtExprMutatorWithConstraintContext::Mutate;
-  using StmtExprMutatorWithConstraintContext::Mutate_;
-
-  static Stmt Rewrite(Stmt stmt, int warp_size = 32) {
-    auto rewriter = ffi::make_object<ThreadPartialSyncRewriter>(warp_size);
-    rewriter->sync_constraints_ = SyncConstraintCollector::Collect(stmt);
-
-    // Reserve ids from earlier ThreadSync invocations and explicit partial
-    // syncs.
-    ffi::StructuralWalk<ffi::WalkOrder::kPreOrder>(
-        stmt, [&rewriter](const CallObj *call) -> ffi::Expected<ffi::WalkResult> {
-          if (call->op.same_as(tirx::gpu_storage_sync_op()) &&
-              call->args.size() == 3U) {
-            if (const auto *id = call->args[1].as<IntImmObj>()) {
-              rewriter->used_barrier_ids_.insert(
-                  static_cast<size_t>(IntImmVal(id)));
-            }
-          }
-          return ffi::WalkResult::Advance();
-        });
-    return rewriter->Mutate(stmt, InplaceMode::kDisallow).ValueOrUnchanged(stmt);
-  }
-
-  explicit ThreadPartialSyncRewriter(int warp_size) : warp_size_(warp_size) {}
-
- private:
-  using BarrierKey = std::tuple<std::array<int64_t, 6>, size_t, std::string>;
-
-  ffi::UnchangedOr<Stmt> Mutate_(const RegionStmtObj *op,
-                                 InplaceMode inplace_mode) final {
-    if (op->op.same_as(tirx::launch_thread_op()) && op->args.size() >= 2U &&
-        !op->body_params.empty()) {
-      if (const auto *tag_imm = op->args[0].as<StringImmObj>()) {
-        PrimExpr extent = op->args[1].as_or_throw<PrimExpr>();
-        ThreadAxis axis{op->body_params[0],
-                        Range::FromMinExtent(MakeZero(extent.ty()), extent),
-                        std::string(tag_imm->value)};
-        if (axis.thread_tag == "threadIdx.x") {
-          tx_ = axis;
-        } else if (axis.thread_tag == "threadIdx.y") {
-          ty_ = axis;
-        } else if (axis.thread_tag == "threadIdx.z") {
-          tz_ = axis;
-        }
-      }
-    }
-    return StmtExprMutatorWithConstraintContext::Mutate_(op, inplace_mode);
-  }
-
-  ffi::UnchangedOr<Stmt> Mutate_(const EvaluateObj *op,
-                                 InplaceMode inplace_mode) final {
-    if (const auto *call = op->value.as<CallObj>();
-        call && call->op.same_as(tirx::gpu_storage_sync_op())) {
-      const auto &args = call->args;
-      ICHECK(!args.empty());
-      const auto *scope_node = args[0].as<StringImmObj>();
-      ICHECK(scope_node != nullptr);
-      std::string scope(scope_node->value);
-      if (args.size() != 1U || (scope != "shared" && scope != "shared.dyn")) {
-        return StmtExprMutatorWithConstraintContext::Mutate_(op, inplace_mode);
-      }
-      analyzer_->SyncConstraintContext(this->constraints);
-      return ProcessSharedSync_(ffi::GetRef<Call>(call), scope, op->loc);
-    }
-    return StmtExprMutatorWithConstraintContext::Mutate_(op, inplace_mode);
-  }
-
-  Stmt ProcessSharedSync_(const Call &call, const std::string &scope,
-                          const Location &loc) {
-    sym::ConstIntBound bound_tx =
-        analyzer_->const_int_bound(tx_.var.as_or_throw<PrimExpr>());
-    sym::ConstIntBound bound_ty =
-        analyzer_->const_int_bound(ty_.var.as_or_throw<PrimExpr>());
-    sym::ConstIntBound bound_tz =
-        analyzer_->const_int_bound(tz_.var.as_or_throw<PrimExpr>());
-
-    if (IsFullThreadExtent(tx_, bound_tx) &&
-        IsFullThreadExtent(ty_, bound_ty) &&
-        IsFullThreadExtent(tz_, bound_tz)) {
-      return Evaluate(call, loc);
-    }
-
-    auto dense_count =
-        TryGetDenseThreadCount_(call, {bound_tx, bound_ty, bound_tz});
-    size_t thread_count = dense_count
-                              ? *dense_count
-                              : CalculateThreadExtent(tx_, bound_tx) *
-                                    CalculateThreadExtent(ty_, bound_ty) *
-                                    CalculateThreadExtent(tz_, bound_tz);
-    BarrierKey key{{bound_tx->min_value, bound_tx->max_value,
-                    bound_ty->min_value, bound_ty->max_value,
-                    bound_tz->min_value, bound_tz->max_value},
-                   thread_count,
-                   dense_count ? "" : scope};
-    if (thread_count % warp_size_ != 0) {
-      LOG(FATAL) << "[ThreadSync] Cannot lower a required shared-memory sync "
-                 << "inside a divergent region with " << thread_count
-                 << " participating threads (not a multiple of " << warp_size_
-                 << "). Make the guarded thread range a warp multiple.";
-    }
-
-    size_t barrier_id = GetOrCreateBarrierId_(key);
-    ffi::Array<Expr> new_args = {
-        StringImm(scope, call->loc),
-        IntImm::Int32(static_cast<int64_t>(barrier_id), call->loc),
-        IntImm::Int32(static_cast<int64_t>(thread_count), call->loc)};
-    return Evaluate(Call(PrimType::Void(), call->op, std::move(new_args),
-                         std::nullopt, {}, call->loc),
-                    loc);
-  }
-
-  size_t GetOrCreateBarrierId_(const BarrierKey &key) {
-    if (auto it = barrier_ids_.find(key); it != barrier_ids_.end()) {
-      return it->second;
-    }
-    size_t barrier_id =
-        static_cast<size_t>(ReservedNamedBarriers::kFirstUsedBarrier);
-    while (used_barrier_ids_.count(barrier_id)) {
-      ++barrier_id;
-    }
-    used_barrier_ids_.insert(barrier_id);
-    barrier_ids_[key] = barrier_id;
-    return barrier_id;
-  }
-
-  std::optional<size_t> TryGetDenseThreadCount_(
-      const Call &call,
-      const std::array<sym::ConstIntBound, 3> &bounds) const {
-    auto it = sync_constraints_.find(call);
-    if (it == sync_constraints_.end()) {
-      return std::nullopt;
-    }
-    std::array<ThreadAxis, 3> thread_vars{tx_, ty_, tz_};
-    size_t thread_count = 1;
-    ffi::Array<Range> ranges;
-    for (size_t i = 0; i < thread_vars.size(); ++i) {
-      int64_t min_val = 0;
-      int64_t extent_val = 1;
-      if (analyzer_->const_int_bound.IsBound(thread_vars[i].var)) {
-        const auto &bound = bounds[i];
-        if (bound->min_value == sym::ConstIntBound::kNegInf ||
-            bound->max_value == sym::ConstIntBound::kPosInf ||
-            bound->min_value > bound->max_value) {
-          return std::nullopt;
-        }
-        min_val = bound->min_value;
-        extent_val = bound->max_value - min_val + 1;
-      }
-      PrimType dtype = thread_vars[i].var->ty.as_or_throw<PrimType>();
-      ranges.push_back(Range::FromMinExtent(MakeConst(dtype, min_val),
-                                            MakeConst(dtype, extent_val)));
-      thread_count *= static_cast<size_t>(extent_val);
-    }
-
-    for (const ConstrSet &context : it->second) {
-      AnalyzerContext proof;
-      std::unordered_set<Var, ffi::ObjectPtrHash, ffi::ObjectPtrEqual>
-          varying_vars;
-      for (size_t i = 0; i < thread_vars.size(); ++i) {
-        proof.Bind(thread_vars[i].var, ranges[i]);
-        varying_vars.insert(thread_vars[i].var);
-      }
-
-      auto is_uniform = [&](const PrimExpr &expr) {
-        bool uniform = true;
-        ffi::StructuralWalk<ffi::WalkOrder::kPreOrder>(
-            expr,
-            [&](const ffi::Object *node) -> ffi::Expected<ffi::WalkResult> {
-              if (node->IsInstance<VarObj>()) {
-                const auto *var = static_cast<const VarObj *>(node);
-                uniform &= !IsHandleType(var->ty) &&
-                           !var->ty.as<TensorTypeObj>() &&
-                           !varying_vars.count(ffi::GetRef<Var>(var));
-              } else if (node->IsInstance<CallObj>()) {
-                const auto *c = static_cast<const CallObj *>(node);
-                uniform &= c->op.same_as(prim::likely_op());
-              }
-              return uniform ? ffi::WalkResult::Advance()
-                             : ffi::WalkResult::Interrupt();
-            });
-        return uniform;
-      };
-
-      ffi::Array<PrimExpr> predicates;
-      for (const Constr &c : context.constrs_) {
-        if (c.kind == Constr::kConstr) {
-          if (!c.value.value().ty().IsScalar() ||
-              SideEffect(c.value.value()) > CallEffectKind::kPure) {
-            return std::nullopt;
-          }
-          predicates.push_back(c.value.value());
-        } else if (c.kind == Constr::kBindValue) {
-          if (!c.value.value().ty().IsScalar() ||
-              SideEffect(c.value.value()) > CallEffectKind::kPure) {
-            varying_vars.insert(c.var.value());
-            continue;
-          }
-          if (!is_uniform(c.value.value())) {
-            varying_vars.insert(c.var.value());
-          }
-          proof.Bind(c.var.value(), c.value.value());
-        } else if (!c.var.value().same_as(tx_.var) &&
-                   !c.var.value().same_as(ty_.var) &&
-                   !c.var.value().same_as(tz_.var)) {
-          varying_vars.insert(c.var.value());
-          c.Populate(proof);
-        }
-      }
-      for (const PrimExpr &predicate : predicates) {
-        if (is_uniform(predicate)) {
-          proof.EnterConstraint(predicate);
-        }
-      }
-      for (const PrimExpr &predicate : predicates) {
-        if (!proof.CanProve(predicate)) {
-          return std::nullopt;
-        }
-      }
-    }
-    return thread_count;
-  }
-
-  size_t CalculateThreadExtent(const ThreadAxis &iv,
-                               const sym::ConstIntBound &bound) {
-    if (!analyzer_->const_int_bound.IsBound(iv.var)) {
-      return 1;
-    }
-    auto extent = AsConstInt(iv.dom->extent);
-    if (extent.has_value()) {
-      int64_t z3_count =
-          analyzer_->z3_prover.CountSatisfyingValues(iv.var, *extent);
-      if (z3_count > 0) {
-        return static_cast<size_t>(z3_count);
-      }
-    }
-    return static_cast<size_t>(bound->max_value - bound->min_value + 1);
-  }
-
-  bool IsFullThreadExtent(const ThreadAxis &iv,
-                          const sym::ConstIntBound &bound) const {
-    if (!analyzer_->const_int_bound.IsBound(iv.var)) {
-      return true;
-    }
-    auto min_opt = AsConstInt(iv.dom->begin);
-    auto extent_opt = AsConstInt(iv.dom->extent);
-    if (!min_opt.has_value() || !extent_opt.has_value()) {
-      return true;
-    }
-    int64_t min_val = *min_opt;
-    int64_t max_val = min_val + *extent_opt - 1;
-    return min_val == bound->min_value && max_val == bound->max_value;
-  }
-
-  ThreadAxis tx_{PrimVar("tx", PrimType::Int(32)),
-                 Range::FromMinExtent(IntImm::Int32(0), IntImm::Int32(1)),
-                 "threadIdx.x"};
-  ThreadAxis ty_{PrimVar("ty", PrimType::Int(32)),
-                 Range::FromMinExtent(IntImm::Int32(0), IntImm::Int32(1)),
-                 "threadIdx.y"};
-  ThreadAxis tz_{PrimVar("tz", PrimType::Int(32)),
-                 Range::FromMinExtent(IntImm::Int32(0), IntImm::Int32(1)),
-                 "threadIdx.z"};
-  std::map<BarrierKey, size_t> barrier_ids_;
-  SyncConstraintMap sync_constraints_;
-  std::unordered_set<size_t> used_barrier_ids_;
-  sym::Analyzer analyzer_;
-  int warp_size_;
-};
 
 struct ConditionThreadProperty {
   bool depends_on_runtime{false};
@@ -2212,51 +1793,23 @@ tirx::Function AscendThreadSync(tirx::Function func,
   }
   Stmt stmt = func->body;
   int warp_size = 32;
-  bool is_ascend = false;
   if (auto target = func->GetAttr(tvm::attr::kTarget); target.has_value()) {
     warp_size = static_cast<int>(
         target.value()->GetAttr<int64_t>("thread_warp_size").value_or(32));
-    is_ascend = TargetIsAscend(target.value());
   }
 
-  if (is_ascend) {
-    // Ascend: process each SimtVF block independently.
-    // ThreadSyncAfterWaitGroupInserter and ThreadPartialSyncRewriter are
-    // CUDA-specific and skipped for Ascend.
-    std::vector<TensorVar> params;
-    for (const Var &param : func->params) {
-      if (auto tv = param.as<TensorVar>()) {
-        params.push_back(tv.value());
-      }
-    }
-    auto mutator = ffi::make_object<SimtVFThreadSyncMutator>(
-        sync_scope, warp_size, std::move(params));
-    Stmt new_body =
-        mutator->Mutate(stmt, ffi::InplaceMode::kDisallow).ValueOrUnchanged(stmt);
-    func.CopyOnWrite()->body = std::move(new_body);
-    return func;
-  }
-
-  // Original non-Ascend path
-  if (IsStaticSharedScope(sync_scope)) {
-    auto wait_inserter =
-        ffi::make_object<ThreadSyncAfterWaitGroupInserter>(sync_scope);
-    stmt = wait_inserter->Mutate(stmt, ffi::InplaceMode::kDisallow)
-               .ValueOrUnchanged(stmt);
-  }
-  auto planner =
-      ffi::make_object<TileLangThreadSyncPlanner>(sync_scope, warp_size);
+  // Ascend: process each SimtVF block independently.
+  std::vector<TensorVar> params;
   for (const Var &param : func->params) {
     if (auto tv = param.as<TensorVar>()) {
-      planner->RegisterTensorVar(tv.value());
+      params.push_back(tv.value());
     }
   }
-  planner->Visit(stmt);
-  auto inserter =
-      ffi::make_object<ThreadSyncInserter>(sync_scope, planner->syncs_inserted_);
-  stmt = inserter->Apply(std::move(stmt));
-  func.CopyOnWrite()->body =
-      ThreadPartialSyncRewriter::Rewrite(std::move(stmt), warp_size);
+  auto mutator = ffi::make_object<SimtVFThreadSyncMutator>(
+      sync_scope, warp_size, std::move(params));
+  Stmt new_body =
+      mutator->Mutate(stmt, ffi::InplaceMode::kDisallow).ValueOrUnchanged(stmt);
+  func.CopyOnWrite()->body = std::move(new_body);
   return func;
 }
 

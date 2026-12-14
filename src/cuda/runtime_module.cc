@@ -275,12 +275,11 @@ class TLCUDAWrappedFunc {
     size_t arg_cursor = n_kernel_args;
     for (size_t i = 0; i < n_tags; ++i) {
       const std::string& tag = meta_.launch_param_tags[i];
-      if (tag == "tirx.use_cooperative_launch" || tag == "use_cooperative_launch") {
+      if (tag == "tirx.use_cooperative_launch") {
         cfg.use_cooperative = true;
         continue;
       }
-      if (tag == "tirx.use_programatic_dependent_launch" ||
-          tag == "use_programatic_dependent_launch") {
+      if (tag == "tirx.use_programtic_dependent_launch") {
         cfg.use_pdl = true;
         continue;
       }
@@ -299,16 +298,16 @@ class TLCUDAWrappedFunc {
         cfg.block_y = u;
       } else if (tag == "threadIdx.z") {
         cfg.block_z = u;
-      } else if (tag == "clusterCtaIdx.x" || tag == "clusterIdx.x") {
+      } else if (tag == "clusterCtaIdx.x") {
         cfg.cluster_x = u;
         cfg.use_cluster = true;
-      } else if (tag == "clusterCtaIdx.y" || tag == "clusterIdx.y") {
+      } else if (tag == "clusterCtaIdx.y") {
         cfg.cluster_y = u;
         cfg.use_cluster = true;
-      } else if (tag == "clusterCtaIdx.z" || tag == "clusterIdx.z") {
+      } else if (tag == "clusterCtaIdx.z") {
         cfg.cluster_z = u;
         cfg.use_cluster = true;
-      } else if (tag == "tirx.use_dyn_shared_memory" || tag == "use_dyn_shared_memory") {
+      } else if (tag == "tirx.use_dyn_shared_memory") {
         cfg.dyn_smem_bytes = v > 0 ? static_cast<uint32_t>(v) : 0U;
       }
     }

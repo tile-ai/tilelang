@@ -442,8 +442,7 @@ class InplaceOpVerifier : public StmtExprVisitor {
   }
 
   ffi::Optional<VisitInterrupt> Visit_(const RegionStmtObj *op) final {
-    if (op->op.same_as(tl::region_op::code_block()) ||
-        op->op.same_as(tl::region_op::volatile_scope())) {
+    if (op->op.same_as(tl::region_op::code_block())) {
       result_ = false;
       return std::nullopt;
     }
@@ -771,27 +770,6 @@ class StoragePlanRewriter : public StmtExprMutator {
     RegionStmt region = StmtExprMutator::Mutate_(op, inplace_mode)
                             .ValueOrUnchanged(ffi::GetRef<Stmt>(op))
                             .as_or_throw<RegionStmt>();
-    if (op->op.same_as(tl::region_op::volatile_scope()) &&
-        !region->args.empty()) {
-      ffi::Array<Expr> new_args;
-      bool changed = false;
-      for (const Expr &arg : region->args) {
-        if (auto var = arg.as<Var>()) {
-          Var root = tensor_aliases_.Get(var.value()).value_or(var.value());
-          if (auto ait = alloc_map_.find(root.get());
-              ait != alloc_map_.end() &&
-              !ait->second->alloc_var.same_as(var.value())) {
-            new_args.push_back(ait->second->alloc_var);
-            changed = true;
-            continue;
-          }
-        }
-        new_args.push_back(arg);
-      }
-      if (changed) {
-        region.CopyOnWrite()->args = std::move(new_args);
-      }
-    }
     if (it != attach_map_.end()) {
       region.CopyOnWrite()->body = MakeAttach(it->second, region->body);
     }
@@ -2391,14 +2369,7 @@ tvm::transform::Pass StorageRewrite() {
                                      detect_inplace, enable_reuse,
                                      /*reuse_require_exact_matched_dtype=*/false,
                                      std::move(local_var_init_map));
-    // Parameters and internal allocations are kept scalar in TileLang's
-    // StorageRewrite (matching legacy parameters).
-    return tl::PointerValueTypeRewrite(
-        std::move(f), /*allow_untyped_pointers=*/true,
-        /*rewrite_tensor_params=*/false, /*rewrite_pointer_params=*/false,
-        /*rewrite_alloc_tensor_node=*/false, /*rewrite_indices=*/true,
-        /*rewrite_let_node=*/false,
-        /*rewrite_scalar_read_to_vector_shuffle=*/true);
+    return f;
   };
   return tirx::transform::CreateFunctionPass(pass_func, 0, "tl.StorageRewrite");
 }

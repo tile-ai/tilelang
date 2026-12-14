@@ -1340,13 +1340,6 @@ void CodeGenC::Dispatch_(const RegionStmtObj* op) {
              op->op.same_as(tl::region_op::lexical_alloc_scope()) ||
              op->op.same_as(tl::region_op::code_block())) {
     this->PrintStmt(op->body);
-  } else if (op->op.same_as(tl::region_op::volatile_scope())) {
-    for (const Expr& arg : op->args) {
-      if (const auto* var = arg.as<VarObj>()) {
-        MarkVolatile(var);
-      }
-    }
-    this->PrintStmt(op->body);
   } else {
     TVM_FFI_THROW(ValueError) << "Unsupported region op " << op->op;
   }

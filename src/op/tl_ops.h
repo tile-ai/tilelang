@@ -49,7 +49,6 @@ namespace region_op {
 TL_DLL const Op& kernel_root();
 TL_DLL const Op& grid_launch();
 TL_DLL const Op& warp_specialize();
-TL_DLL const Op& volatile_scope();
 TL_DLL const Op& pipeline_exec_scope();
 TL_DLL const Op& kernel_name();
 TL_DLL const Op& code_block();

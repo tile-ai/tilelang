@@ -33,8 +33,7 @@ class TL_DLL CodeGenCHost : public tvm::tl::codegen::CodeGenTileLangCBase {
  public:
   CodeGenCHost();
   void Init(bool output_ssa, bool emit_asserts, bool emit_fwd_func_decl,
-            std::string target_str,
-            const std::unordered_set<std::string>& devices);
+            std::string target_str);
 
   void InitGlobalContext();
 
@@ -42,15 +41,6 @@ class TL_DLL CodeGenCHost : public tvm::tl::codegen::CodeGenTileLangCBase {
                    const tvm::tirx::Function& f) override;
   void AddFunction(const tvm::GlobalVar& gvar, const tvm::tirx::Function& f,
                    bool emit_fwd_func_decl);
-  /*!
-   * \brief Add functions from the (unordered) range to the current module in a
-   * deterministic order. This helps with debugging.
-   *
-   * \param functions A vector of unordered range of current module.
-   */
-  void AddFunctionsOrdered(
-      std::vector<std::pair<tvm::GlobalVar, tvm::BaseFunc>> functions);
-  void DefineModuleName();
 
   using tvm::tl::codegen::CodeGenTileLangCBase::Dispatch;
   using tvm::tl::codegen::CodeGenTileLangCBase::Dispatch_;

@@ -208,8 +208,7 @@ private:
   }
 
   static bool IsTransparentRegion(const RegionStmtObj *op) {
-    if (op->op.same_as(region_op::pipeline_exec_scope()) ||
-        op->op.same_as(region_op::volatile_scope())) {
+    if (op->op.same_as(region_op::pipeline_exec_scope())) {
       return true;
     }
     if (op->attrs.defined() &&
