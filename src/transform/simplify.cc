@@ -1128,7 +1128,12 @@ class StmtSimplifier : public StmtExprMutatorWithConstraintContext {
     known_values_.clear();
     auto res = MutateForWithAnnotations(
         Parent::Mutate_(op, inplace_mode), op,
-        [this](const Expr& e) {
+        [this](const Expr& e) -> Expr {
+          // Preserve bare Var references inside loop metadata annotations so
+          // constant Bind inlining keeps annotation-referenced bindings live.
+          if (e.as<VarObj>() != nullptr) {
+            return e;
+          }
           return this->Mutate(e, ffi::InplaceMode::kDisallow).ValueOrUnchanged(e);
         },
         [](const Var&) { return std::nullopt; });
