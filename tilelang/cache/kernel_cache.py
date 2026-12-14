@@ -109,17 +109,16 @@ class KernelCache:
             pass
 
         if sys.platform == "win32":
-            lib_names = ["tvm_runtime.dll", "tvm_tirx_compiler.dll", "tvm_compiler.dll", "tvm_ffi.dll"]
+            lib_names = ["tvm_runtime.dll", "tvm_tirx_compiler.dll", "tvm_ffi.dll"]
         elif sys.platform == "darwin":
             lib_names = [
                 "libtilelang.dylib",
                 "libtilelang.so",
                 "libtvm_runtime.dylib",
                 "libtvm_tirx_compiler.dylib",
-                "libtvm_compiler.dylib",
             ]
         else:
-            lib_names = ["libtilelang.so", "libtvm_runtime.so", "libtvm_tirx_compiler.so", "libtvm_compiler.so"]
+            lib_names = ["libtilelang.so", "libtvm_runtime.so", "libtvm_tirx_compiler.so"]
 
         stamps: list[str] = []
         seen_names: set[str] = set()

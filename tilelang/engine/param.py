@@ -96,10 +96,7 @@ class KernelParam:
         Returns:
             bool: True if parameter is an unsigned integer type, False otherwise
         """
-        dtype_str = str(self.dtype)
-        if dtype_str.startswith("torch."):
-            dtype_str = dtype_str[6:]
-        return dtype_str.startswith("uint")
+        return str(self.dtype).startswith("uint")
 
     def is_float8(self) -> bool:
         """
@@ -108,10 +105,7 @@ class KernelParam:
         Returns:
             bool: True if parameter is a float8 type, False otherwise
         """
-        dtype_str = str(self.dtype)
-        if dtype_str.startswith("torch."):
-            dtype_str = dtype_str[6:]
-        return dtype_str.startswith("float8")
+        return str(self.dtype).startswith("float8")
 
     def is_float4(self) -> bool:
         """
@@ -122,10 +116,7 @@ class KernelParam:
         """
         if self.dtype_tag == "float4_e2m1_unpacked":
             return True
-        dtype_str = str(self.dtype)
-        if dtype_str.startswith("torch."):
-            dtype_str = dtype_str[6:]
-        return dtype_str.startswith("float4")
+        return str(self.dtype).startswith("float4")
 
     def is_boolean(self) -> bool:
         """
@@ -134,10 +125,7 @@ class KernelParam:
         Returns:
             bool: True if parameter is a boolean type, False otherwise
         """
-        dtype_str = str(self.dtype)
-        if dtype_str.startswith("torch."):
-            dtype_str = dtype_str[6:]
-        return dtype_str.startswith("bool")
+        return str(self.dtype).startswith("bool")
 
     def torch_dtype(self) -> torch.dtype:
         """

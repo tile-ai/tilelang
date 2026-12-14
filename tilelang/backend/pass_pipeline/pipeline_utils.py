@@ -29,13 +29,6 @@ def allow_vectorize(pass_ctx: PassContext | None = None) -> bool:
     return not disable_vectorize
 
 
-def allow_global_thread_synchronization(pass_ctx: PassContext | None = None) -> bool:
-    if pass_ctx is None:
-        pass_ctx = tilelang.transform.get_pass_context()
-    enable_global_thread_sync = pass_ctx.config.get("tir.detect_global_barrier", False)
-    return enable_global_thread_sync
-
-
 def should_enable_aggressive_merge(pass_ctx: PassContext | None = None, target: Target | None = None) -> bool:
     del target
     if pass_ctx is None:

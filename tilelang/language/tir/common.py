@@ -6,8 +6,6 @@ import keyword
 
 import tvm_tirx.script.ir_builder.tirx as _tir_ib
 
-from .exports import BACKEND_ONLY_TIR_EXPORTS
-
 _DIALECT_SUBMODULES = frozenset(
     {
         "cuda",
@@ -23,9 +21,7 @@ _DIALECT_SUBMODULES = frozenset(
     }
 )
 
-_EXCLUDED_EXPORTS = BACKEND_ONLY_TIR_EXPORTS | _DIALECT_SUBMODULES
-
-__all__ = tuple(dict.fromkeys(name for name in _tir_ib.__all__ if name not in _EXCLUDED_EXPORTS and not keyword.iskeyword(name)))
+__all__ = tuple(dict.fromkeys(name for name in _tir_ib.__all__ if name not in _DIALECT_SUBMODULES and not keyword.iskeyword(name)))
 
 
 def __getattr__(name: str):

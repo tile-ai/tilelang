@@ -42,82 +42,9 @@ def _normalize_call_ty(dtype) -> ir.Type:
     return ir.PrimType(storage_dtype)
 
 
-# Re-export unchanged tvm_tirx operators without adding another Python call layer.
-call_packed = _tvm_op.call_packed
-call_cpacked = _tvm_op.call_cpacked
-call_packed_lowered = _tvm_op.call_packed_lowered
-call_cpacked_lowered = _tvm_op.call_cpacked_lowered
-tvm_stack_alloca = _tvm_op.stack_alloca
-tvm_stack_make_shape = _tvm_op.stack_make_shape
-tvm_stack_make_array = _tvm_op.stack_make_dltensor
-undef = _tvm_op.undef
-address_of = _tvm_op.address_of
+# Legacy TVM operator names still referenced on the TileLang surface.
 tvm_thread_allreduce = _tvm_op.gpu_thread_allreduce
-tvm_thread_invariant = _tvm_op.gpu_thread_invariant
-tvm_warp_shuffle = _tvm_op.gpu_warp_shuffle
-tvm_warp_shuffle_up = _tvm_op.gpu_warp_shuffle_up
-tvm_warp_shuffle_down = _tvm_op.gpu_warp_shuffle_down
-tvm_warp_activemask = _tvm_op.gpu_warp_activemask
-tvm_throw_last_error = _tvm_op.throw_last_error
-tvm_load_matrix_sync = _tvm_op.gpu_load_matrix_sync
-tvm_mma_sync = _tvm_op.gpu_mma_sync
-tvm_fill_fragment = _tvm_op.gpu_fill_fragment
-tvm_store_matrix_sync = _tvm_op.gpu_store_matrix_sync
-exp = _tvm_op.exp
-exp2 = _tvm_op.exp2
-exp10 = _tvm_op.exp10
-erf = _tvm_op.erf
-tanh = _tvm_op.tanh
-sigmoid = _tvm_op.sigmoid
-log = _tvm_op.log
-log2 = _tvm_op.log2
-log10 = _tvm_op.log10
-log1p = _tvm_op.log1p
-tan = _tvm_op.tan
-cos = _tvm_op.cos
-cosh = _tvm_op.cosh
-acos = _tvm_op.acos
-acosh = _tvm_op.acosh
-sin = _tvm_op.sin
-sinh = _tvm_op.sinh
-asin = _tvm_op.asin
-asinh = _tvm_op.asinh
-atan = _tvm_op.atan
-atanh = _tvm_op.atanh
-atan2 = _tvm_op.atan2
-sqrt = _tvm_op.sqrt
-rsqrt = _tvm_op.rsqrt
-clz = _tvm_op.clz
-floor = _tvm_op.floor
-ceil = _tvm_op.ceil
-trunc = _tvm_op.trunc
-abs = _tvm_op.abs
-bitwise_and = _tvm_op.bitwise_and
-bitwise_not = _tvm_op.bitwise_not
-bitwise_or = _tvm_op.bitwise_or
-bitwise_xor = _tvm_op.bitwise_xor
-nearbyint = _tvm_op.nearbyint
-nextafter = _tvm_op.nextafter
-hypot = _tvm_op.hypot
-copysign = _tvm_op.copysign
-ldexp = _tvm_op.ldexp
-likely = _tvm_op.likely
-isnan = _tvm_op.isnan
-isnullptr = _tvm_op.isnullptr
-isinf = _tvm_op.isinf
-popcount = _tvm_op.popcount
-shift_left = _tvm_op.shift_left
-shift_right = _tvm_op.shift_right
-fmod = _tvm_op.fmod
-if_then_else = _tvm_op.if_then_else
-truncdiv = _tvm_op.truncdiv
-truncmod = _tvm_op.truncmod
-floordiv = _tvm_op.floordiv
-floormod = _tvm_op.floormod
-ceildiv = _tvm_op.ceildiv
 TVMBackendAllocWorkspace = _tvm_op.alloc_workspace
-TVMBackendFreeWorkspace = _tvm_op.free_workspace
-vscale = _tvm_op.vscale
 
 
 def isfinite(x, span: Location | None = None):
@@ -129,30 +56,9 @@ def isfinite(x, span: Location | None = None):
     return call_intrin(ret_dtype, "tl.isfinite", x, span=span)
 
 
-def assume(cond=None, span: Location | None = None):
-    """Emit a compiler assumption (``tirx.assume``)."""
-    loc = _normalize_loc(span)
-    if cond is None:
-        return _tvm_op.assume(loc=loc)
-    return _tvm_op.assume(cond, loc=loc)
-
-
-def tvm_tuple(*args):
-    """Construct a first-class TIRx Tuple."""
-    return ir.Tuple(list(args))
-
-
 def ret(val):
     """Construct a first-class TIRx Return statement."""
     return ir.Return(val)
-
-
-def tvm_struct_get(dtype, arr, index, field, span: Location | None = None):
-    return _tvm_op.abi_field_get(arr, index, field, ty=_normalize_call_ty(dtype), loc=_normalize_loc(span))
-
-
-def tvm_struct_set(arr, index, field, value, span: Location | None = None):
-    return _tvm_op.abi_field_set(arr, index, field, value, loc=_normalize_loc(span))
 
 
 def tvm_storage_sync(storage_scope, *args, span: Location | None = None):
@@ -167,18 +73,6 @@ def min_value(dtype, span: Location | None = None):
 
 def max_value(dtype, span: Location | None = None):
     return _tvm_op.max_value(ty=get_storage_dtype(dtype), loc=_normalize_loc(span))
-
-
-def vectorlow(dtype, vec, span: Location | None = None):
-    return _tvm_op.vector_low(vec, ty=_normalize_call_ty(dtype), loc=_normalize_loc(span))
-
-
-def vectorhigh(dtype, vec, span: Location | None = None):
-    return _tvm_op.vector_high(vec, ty=_normalize_call_ty(dtype), loc=_normalize_loc(span))
-
-
-def vectorcombine(dtype, vec1, vec2, span: Location | None = None):
-    return _tvm_op.vector_combine(vec1, vec2, ty=_normalize_call_ty(dtype), loc=_normalize_loc(span))
 
 
 def extract_lane(vector: Expr, lane: int | IntImm, span: Location | None = None) -> Expr:

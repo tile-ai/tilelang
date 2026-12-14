@@ -151,7 +151,7 @@ def to_buffer_region(obj: BufferLikeType, access_type: str = "rw", extents: list
         mins = [ir.IntImm("int32", 0) for _ in obj.shape]
         if extents is None:
             ranges = [ir.Range.from_min_extent(m, e) for m, e in zip(mins, obj.shape)]
-            return TensorRegion(obj, ranges, obj.ty)
+            return TensorRegion(obj, ranges, ir.TensorRegionType())
         exts = list(extents)
         return _make_region_call(TensorLoad(obj, mins), access_type, *exts)
     if isinstance(obj, TensorLoad):
@@ -162,7 +162,7 @@ def to_buffer_region(obj: BufferLikeType, access_type: str = "rw", extents: list
             mins = [idx for idx in obj.indices]
             ones = [ir.IntImm("int32", 1) for _ in obj.indices]
             ranges = [ir.Range.from_min_extent(m, e) for m, e in zip(mins, ones)]
-            return TensorRegion(obj.source, ranges, obj.source.ty)
+            return TensorRegion(obj.source, ranges, ir.TensorRegionType())
         exts = list(extents)
         if len(obj.indices) > len(exts):
             exts = [ir.IntImm("int32", 1) for _ in range(len(obj.indices) - len(exts))] + exts
@@ -224,35 +224,6 @@ def retrieve_stride(obj: BufferLikeType) -> list:
         return list(strides)
 
     return list(construct_strides(buffer.shape))
-
-
-def retrive_ptr_from_buffer_region(buffer_or_load_or_region: BufferLikeType, access_type: str = "r") -> PrimExpr:
-    if tirx.is_tensor_var(buffer_or_load_or_region):
-        return tensor_access_ptr(buffer_or_load_or_region, access_type)
-    elif isinstance(buffer_or_load_or_region, TensorLoad):
-        buffer_load = buffer_or_load_or_region
-        offset, stride = 0, 1
-        buffer = buffer_load.source
-        for i, shape in enumerate(reversed(buffer.shape)):
-            indice = buffer_load.indices[len(buffer_load.indices) - i - 1]
-            if isinstance(indice, prim.Ramp):
-                offset += indice.base * stride
-            elif isinstance(indice, (ir.IntImm, PrimExpr)):
-                offset += indice * stride
-            else:
-                raise ValueError(f"Unsupported index type: {type(indice)}")
-            stride *= shape
-        return tensor_access_ptr(buffer, access_type, offset=offset)
-    elif isinstance(buffer_or_load_or_region, TensorRegion):
-        buffer_region = buffer_or_load_or_region
-        buffer = buffer_region.source
-        offset, stride = 0, 1
-        for i, shape in enumerate(reversed(buffer.shape)):
-            offset += buffer_region.region[len(buffer_region.region) - i - 1].begin * stride
-            stride *= shape
-        return tensor_access_ptr(buffer, access_type, offset=offset)
-    else:
-        raise ValueError(f"Unsupported buffer type: {type(buffer_or_load_or_region)}")
 
 
 def retrieve_ptr(

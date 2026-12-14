@@ -504,7 +504,6 @@ def warpgroup_fence_operand(
                 in (
                     "tl.access_ptr",
                     "tirx.address_of",
-                    "tirx.tvm_access_ptr",
                 )
             ):
                 if len(data_ptr.args) > 0:

@@ -16,7 +16,7 @@ import torch
 import tvm_ffi
 from tvm_ffi import use_raw_stream, use_torch_stream
 import tvm_tirx as tvm
-from tvm_tirx import codegen, ir, runtime, tirx
+from tvm_tirx import codegen, ir, tirx
 from tvm_tirx.target import Target
 from tilelang.backend.target import determine_target
 from tilelang.jit.abi import CALLEE_ALLOCATED_OUTPUTS_ATTR
@@ -466,14 +466,13 @@ class TVMFFIKernelAdapter(BaseKernelAdapter):
         else:
             adapter.ir_module = func_or_mod
 
-        target = determine_target(target, return_object=True)
-        adapter.target = Target(determine_target(target))
+        adapter.target = determine_target(target, return_object=True)
 
         adapter.verbose = verbose
         adapter.libpath = kernel_lib_path
         adapter.kernel_global_source = device_kernel_source.text
         adapter.rt_mod = None
-        adapter.executable = runtime.load_module(kernel_lib_path)
+        adapter.executable = tvm_ffi.load_module(kernel_lib_path)
         adapter._ffi_callee_allocated_output_abi = adapter._uses_ffi_callee_allocated_output_abi()
         adapter.dynamic_symbolic_map = None if adapter._ffi_callee_allocated_output_abi else adapter._process_dynamic_symbolic()
         adapter._executable_lock = threading.Lock()

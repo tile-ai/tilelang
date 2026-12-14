@@ -1,5 +1,3 @@
-import sys
-import inspect
 import contextlib
 import importlib.util
 import pytest
@@ -11,7 +9,8 @@ from tilelang.backend.target import determine_target
 from tilelang.cuda.target import target_is_cuda
 from tilelang.env import CacheState
 from tilelang.rocm.target import target_is_cdna, target_is_gfx950
-from tvm_tirx.testing import env as _tvm_testing_env
+import tvm_tirx.runtime as _tvm_runtime
+from tvm_tirx.testing import env as _tvm_testing_env, main as main
 
 from tilelang.utils.tensor import torch_assert_close as torch_assert_close
 from .perf_regression import process_func, regression
@@ -118,7 +117,7 @@ def rocm_backend_compiled() -> bool:
 requires_cuda = Feature(
     "cuda",
     "CUDA",
-    compile_time_check=lambda: _tvm_testing_env._runtime_enabled("cuda"),
+    compile_time_check=lambda: _tvm_runtime.enabled("cuda"),
     run_time_check=_tvm_testing_env.has_cuda,
 )
 requires_rocm = Feature(
@@ -130,7 +129,7 @@ requires_rocm = Feature(
 requires_metal = Feature(
     "metal",
     "Metal",
-    compile_time_check=lambda: _tvm_testing_env._runtime_enabled("metal"),
+    compile_time_check=lambda: _tvm_runtime.enabled("metal"),
     run_time_check=_tvm_testing_env.has_metal,
 )
 requires_llvm = Feature(
@@ -320,12 +319,6 @@ def requires_gfx950(func):
         *requires_rocm.marks(),
     ]
     return _compose([func], marks)
-
-
-# pytest.main() wrapper to allow running single test file
-def main():
-    test_file = inspect.getsourcefile(sys._getframe(1))
-    sys.exit(pytest.main([test_file] + sys.argv[1:]))
 
 
 def set_random_seed(seed: int = 42) -> None:

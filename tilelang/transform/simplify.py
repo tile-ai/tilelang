@@ -1,5 +1,4 @@
 from __future__ import annotations
-import tvm_tirx as tvm  # noqa: F401
 from tvm_tirx import IRModule
 from tvm_tirx.tirx import Function
 from collections.abc import Callable

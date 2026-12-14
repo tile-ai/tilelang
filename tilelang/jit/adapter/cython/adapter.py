@@ -220,8 +220,7 @@ class CythonKernelAdapter(BaseKernelAdapter):
         else:
             adapter.ir_module = func_or_mod
 
-        target = determine_target(target, return_object=True)
-        adapter.target = Target(determine_target(target))
+        adapter.target = determine_target(target, return_object=True)
 
         adapter.dynamic_symbolic_map = adapter._process_dynamic_symbolic()
         adapter.dynamic_symbolic_sources = adapter._process_dynamic_symbolic_sources()

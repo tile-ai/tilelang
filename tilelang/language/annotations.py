@@ -5,7 +5,6 @@ from __future__ import annotations
 from collections.abc import Callable
 from typing import Any
 
-import tvm_ffi
 from tvm_tirx import ir, tirx
 from tvm_tirx.ir import FloatImm, IntImm
 from tvm_tirx.script.ir_builder import IRBuilder, frame as ib_frame, tirx as T_ib
@@ -13,7 +12,6 @@ from tvm_tirx.script.ir_builder import IRBuilder, frame as ib_frame, tirx as T_i
 from tilelang.language.dtypes import get_storage_dtype
 from tilelang.layout import Fragment, Layout, PartialFragment
 from tilelang.utils.language import is_fragment, is_reducer
-from .tir.op import tvm_tuple
 
 __all__ = [
     "WSID",
@@ -50,16 +48,11 @@ def _find_enclosing_kernel_root() -> ib_frame.RegionFrame | None:
 def annotate_region(attrs: dict[str, Any]):
     """Attach annotations to the innermost ``tl.kernel_root`` region.
 
-    Uses ``tl.RegionAttr`` if registered by C++, and otherwise accumulates the
-    annotations onto the active TileLang :class:`Builder` so they are merged
-    into the enclosing ``tl.kernel_root`` ``RegionStmt`` (or a host root
-    region if called outside ``T.Kernel``) when ``Builder.get()`` finalizes
-    the function.
+    Accumulates the annotations onto the active TileLang :class:`Builder` so
+    they are merged into the enclosing ``tl.kernel_root`` ``RegionStmt`` (or a
+    host root region if called outside ``T.Kernel``) when ``Builder.get()``
+    finalizes the function.
     """
-    region_attr_fn = tvm_ffi.get_global_func("tl.RegionAttr", allow_missing=True)
-    if region_attr_fn is not None:
-        return region_attr_fn(attrs)
-
     from tilelang.language.eager.builder import Builder
     from tilelang.jit.exceptions import JITNoBuilderError
 
@@ -82,7 +75,7 @@ def use_swizzle(panel_size: int, order: str = "row", enable: bool = True):
         raise ValueError(f"Unsupported swizzle order: {order}")
     if not enable:
         return None
-    return annotate_region({"threadblock_swizzle_pattern": tvm_tuple(device_func, panel_size)})
+    return annotate_region({"threadblock_swizzle_pattern": ir.Tuple([device_func, panel_size])})
 
 
 def _normalize_layout_map(layout_map: dict):

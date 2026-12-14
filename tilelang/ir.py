@@ -110,7 +110,7 @@ def set_stmt_span(stmt, span: Location) -> None:
 
 
 def get_stmt_span(stmt) -> SourceLoc | None:
-    return _extract_source_loc(_span_ffi("GetStmtSpan")(stmt))
+    return _extract_source_loc(stmt.loc)
 
 
 def set_buffer_span(buffer, span: Location) -> None:
@@ -118,7 +118,7 @@ def set_buffer_span(buffer, span: Location) -> None:
 
 
 def get_buffer_span(buffer) -> SourceLoc | None:
-    return _extract_source_loc(_span_ffi("GetBufferSpan")(buffer))
+    return _extract_source_loc(buffer.loc)
 
 
 def set_prim_func_span(func, span: Location) -> None:
@@ -139,7 +139,7 @@ def stamp_stmt_spans(stmt, span: Location | None) -> None:
 
 
 def get_prim_func_span(func) -> SourceLoc | None:
-    return _extract_source_loc(_span_ffi("GetPrimFuncSpan")(func))
+    return _extract_source_loc(func.loc)
 
 
 def span_to_location(span: Location | None) -> tuple[str, int] | None:

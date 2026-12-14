@@ -6,11 +6,9 @@ from tvm_tirx import ir
 from tvm_tirx.script.ir_builder import tirx as T_ib
 
 from tilelang.language.tir.exports import METAL_ONLY_TIR_EXPORTS
-from tilelang.language.tir.ir import _op_wrapper
 from tilelang.language.tir.op import call_intrin as _call_intrin
 
 
-@_op_wrapper
 def make_filled_simdgroup_matrix(d, index, value, col=8, row=8):
     """Metal simdgroup matrix fill intrinsic."""
     return T_ib.evaluate(
@@ -26,7 +24,6 @@ def make_filled_simdgroup_matrix(d, index, value, col=8, row=8):
     )
 
 
-@_op_wrapper
 def simdgroup_load(d, index, ptr, stride, col=8, row=8, transpose_matrix=False):
     """Metal simdgroup matrix load intrinsic."""
     return T_ib.evaluate(
@@ -44,7 +41,6 @@ def simdgroup_load(d, index, ptr, stride, col=8, row=8, transpose_matrix=False):
     )
 
 
-@_op_wrapper
 def simdgroup_store(d, index, ptr, stride, col=8, row=8, transpose_matrix=False):
     """Metal simdgroup matrix store intrinsic."""
     return T_ib.evaluate(
@@ -62,7 +58,6 @@ def simdgroup_store(d, index, ptr, stride, col=8, row=8, transpose_matrix=False)
     )
 
 
-@_op_wrapper
 def simdgroup_multiply_accumulate(d, index_d, a, index_a, b, index_b, c, index_c):
     """Metal simdgroup matrix multiply-accumulate intrinsic."""
     return T_ib.evaluate(

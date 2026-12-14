@@ -8,7 +8,6 @@ from tvm_tirx.ir import IntImm, StringImm
 from tilelang.language.tir.exports import CUDA_ONLY_TIR_EXPORTS, SHARED_LEGACY_TIR_EXPORTS
 from tilelang.language.tir.ir import (
     _dtype_forward,
-    _op_wrapper,
     ptx_arrive_barrier as ptx_arrive_barrier,
     ptx_arrive_barrier_expect_tx as ptx_arrive_barrier_expect_tx,
     ptx_commit_group as ptx_commit_group,
@@ -71,7 +70,6 @@ def ptx_mma(
     )
 
 
-@_op_wrapper
 def ptx_wait_barrier(barrier_id):
     """TileLang intrinsic for waiting on a PTX mbarrier."""
     return _call_intrin("void", "tl.ptx_wait_barrier", barrier_id)
@@ -490,7 +488,6 @@ def mma_fill(dtype, local_size, local_ptr, offset):
     return _call_intrin(dtype, "tl.mma_fill", local_size, local_ptr, offset)
 
 
-@_dtype_forward
 def ptx_ldmatrix(trans, num, src_access_ptr, dst_access_ptr):
     """TileLang intrinsic for PTX ldmatrix from shared memory."""
     return _call_intrin(
@@ -503,7 +500,6 @@ def ptx_ldmatrix(trans, num, src_access_ptr, dst_access_ptr):
     )
 
 
-@_op_wrapper
 def ptx_fence_barrier_init():
     """TileLang intrinsic for PTX fence barrier initialization."""
     return _call_intrin("handle", ir.Op.get("tl.ptx_fence_barrier_init"))

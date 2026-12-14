@@ -360,9 +360,6 @@ class PassConfigKey(str, Enum):
 
     # TIR related configs: TIR_XX
 
-    TIR_ENABLE_EQUIV_TERMS_IN_CSE = "tir.enable_equiv_terms_in_cse_tir"
-    """Enable equivalent terms in TIR Common Subexpression Elimination. Default: True"""
-
     TIR_DISABLE_CSE = "tirx.disable_cse_tir"
     """Disable TIR Common Subexpression Elimination. Default: False"""
 

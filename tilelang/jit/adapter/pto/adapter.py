@@ -19,7 +19,7 @@ from tilelang.jit.adapter.base import BaseKernelAdapter, CachedTextSource
 from tilelang.jit.adapter.utils import get_output_scalar_dim_map
 from tilelang.language.dtypes import dtype as tl_dtype
 from tilelang.language.utils import get_tensor_strides
-from tilelang.utils.language import prim_expr_equal, retrieve_func_from_module
+from tilelang.utils.language import retrieve_func_from_module
 
 from .libgen import PTOLibraryGenerator
 from .wrapper import TLPTOWrapper
@@ -370,7 +370,7 @@ class PTOKernelAdapter(BaseKernelAdapter):
                         static_strides.append((j, stride))
                 is_contiguous, prod = True, 1
                 for dim, stride in reversed(list(zip(param.shape, strides))):
-                    if not (prim_expr_equal(stride, prod) or analyzer.can_prove_equal(stride, prod)):
+                    if not analyzer.can_prove_equal(stride, prod):
                         is_contiguous = False
                         break
                     prod *= dim

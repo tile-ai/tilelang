@@ -7,7 +7,6 @@ import tilelang
 from tilelang.backend.pass_pipeline import PassPipeline
 from tilelang.backend.pass_pipeline.pipeline_utils import (
     LayoutVisual,
-    allow_global_thread_synchronization,
     allow_vectorize,
     should_disable_shared_memory_reuse,
     should_enable_race_check,
@@ -182,8 +181,6 @@ def AscendPassPipelineBody(mod: IRModule, target: Target) -> IRModule:
     mod = tirx.transform.AnnotateEntryFunc()(mod)
     mod = tilelang.transform.LowerThreadAllreduce()(mod)
 
-    if allow_global_thread_synchronization(pass_ctx=pass_ctx):
-        mod = ascend_transform.AscendThreadSync("global")(mod)
     mod = ascend_transform.MarkScalarDcacheBypass()(mod)
     mod = tilelang.transform.SplitHostDevice()(mod)
     mod = tilelang.transform.AnnotateReadOnlyParams()(mod)

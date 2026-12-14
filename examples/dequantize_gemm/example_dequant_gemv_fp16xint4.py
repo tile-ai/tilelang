@@ -2,7 +2,7 @@ import tilelang
 from tilelang import language as T
 from typing import Optional, Callable, Any
 import torch
-from tilelang import DataType
+from tvm_ffi import dtype as DataType
 from quantize import (
     _tir_packed_int_to_int_convert,
 )

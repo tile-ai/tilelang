@@ -698,7 +698,7 @@ import os
 from pathlib import Path
 
 # Minimal imports for runtime (no cutlass/cute - only needed for cubin generation)
-import tvm_tirx.runtime as runtime
+import tvm_ffi
 {workspace_imports}
 _cpp_launcher = None
 _cpp_launcher_lib = None
@@ -871,7 +871,7 @@ def _load_cpp_launcher():
   if not os.path.exists(lib_path):
     raise FileNotFoundError(f"Launcher not found: {{lib_path}}")
 
-  _cpp_launcher_lib = runtime.load_module(lib_path)
+  _cpp_launcher_lib = tvm_ffi.load_module(lib_path)
   _cpp_launcher = _cpp_launcher_lib["launch_kernel"]
   return _cpp_launcher
 
