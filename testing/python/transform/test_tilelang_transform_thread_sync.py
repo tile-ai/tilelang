@@ -3,7 +3,7 @@
 import pytest
 import tvm_ffi
 
-from tilelang import tvm as tvm
+import tvm_tirx as tvm
 import tilelang.testing
 from tilelang.testing.ir import collect_calls, collect_nodes
 from tvm_tirx import ir, prim, tirx

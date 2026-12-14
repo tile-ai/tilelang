@@ -37,7 +37,7 @@ import torch
 import tilelang
 import tilelang.testing
 from tilelang import language as T
-from tilelang import tvm
+import tvm_tirx as tvm
 from tilelang.engine.lower import lower as tilelang_lower
 
 

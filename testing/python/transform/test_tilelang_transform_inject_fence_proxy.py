@@ -1,7 +1,7 @@
 # ruff: noqa
 import tvm_ffi
 
-from tilelang import tvm as tvm
+import tvm_tirx as tvm
 import tilelang as tl
 from tilelang.backend.target import determine_target
 import tilelang.language as T

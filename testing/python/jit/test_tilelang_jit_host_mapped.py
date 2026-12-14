@@ -226,7 +226,7 @@ def test_host_mapped_disk_cache(backend, tmp_path, monkeypatch):
     from tilelang.backend import create_backend_context
     from tilelang.cache import _dispatch_map
     from tilelang.env import env
-    from tilelang import tvm
+    import tvm_tirx as tvm
     from tilelang.jit.kernel import JITKernel
 
     monkeypatch.setattr(env, "TILELANG_CACHE_DIR", str(tmp_path / "cache"))

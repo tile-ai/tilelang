@@ -1,7 +1,7 @@
 import tilelang
 import tilelang.language as T
 import tilelang.testing
-from tilelang import tvm
+import tvm_tirx as tvm
 
 
 def test_annotate_readonly_bare_data_var():

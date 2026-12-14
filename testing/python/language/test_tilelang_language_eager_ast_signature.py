@@ -1,6 +1,6 @@
 from tilelang.language.eager.ast import BaseBuilder, mutate
 import tilelang.language as T
-from tilelang import tvm
+import tvm_tirx as tvm
 import tvm_ffi
 from contextlib import nullcontext
 from types import FunctionType, SimpleNamespace

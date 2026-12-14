@@ -126,7 +126,7 @@ hook:
 
 ```python
 from tilelang.tools import lower_trace as lt
-from tilelang import tvm
+import tvm_tirx as tvm
 import tilelang.transform as transform
 
 # Diff a single pass

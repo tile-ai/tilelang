@@ -3,7 +3,7 @@
 
 import pytest
 
-from tilelang import tvm as tvm
+import tvm_tirx as tvm
 from tvm_tirx import ir, prim
 import tilelang as tl
 import tilelang.language as T

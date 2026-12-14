@@ -10,7 +10,7 @@ import pytest
 import tilelang
 import tilelang.language as T
 import tilelang.testing
-from tilelang import tvm
+import tvm_tirx as tvm
 from tilelang.ir import (
     get_buffer_span,
     get_stmt_span,

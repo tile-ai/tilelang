@@ -7,7 +7,7 @@ import tvm_ffi
 import tilelang
 import tilelang.testing
 import tilelang.language as T
-from tilelang import tvm
+import tvm_tirx as tvm
 from tilelang.language.fp8 import determine_fp8_type
 
 

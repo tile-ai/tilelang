@@ -21,7 +21,7 @@ try:
     import tilelang
     import tilelang.testing
     import tilelang.language as T
-    from tilelang import tvm
+    import tvm_tirx as tvm
     from tilelang.tools.lower_trace import core as _core
 finally:
     for key, value in _saved_trace_env.items():

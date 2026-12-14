@@ -1,6 +1,5 @@
 import tilelang
 import tilelang.language as T
-from tilelang import tvm as tvm
 from tvm import DataType
 from tvm import tirx
 import torch

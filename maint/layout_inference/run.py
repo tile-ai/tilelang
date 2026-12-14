@@ -128,7 +128,7 @@ def run_cute(modules) -> int:
     in-tree CuTe layout algebra) and by exact enumeration (oracle, numpy),
     and diff (V, issue, bw, segments). This keeps the production C++ model's
     symbolic formulation calibrated against an independent exact oracle."""
-    from tilelang import tvm  # noqa: PLC0415
+    import tvm_tirx as tvm  # noqa: PLC0415
     from tilelang.layout import Fragment  # noqa: PLC0415
 
     from cute_model import CuteScore, score_statement_cute  # noqa: PLC0415

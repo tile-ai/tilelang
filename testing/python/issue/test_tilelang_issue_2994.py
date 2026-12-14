@@ -3,7 +3,8 @@ import torch
 
 import tilelang
 import tilelang.testing
-from tilelang import language as T, tvm
+from tilelang import language as T
+import tvm_tirx as tvm
 from tvm import tirx
 
 

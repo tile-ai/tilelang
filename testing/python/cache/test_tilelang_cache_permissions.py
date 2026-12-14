@@ -7,7 +7,8 @@ from pathlib import Path
 
 import pytest
 
-from tilelang import env, tvm
+from tilelang import env
+import tvm_tirx as tvm
 from tilelang.cache.kernel_cache import KernelCache
 from tilelang.engine.param import KernelParam
 

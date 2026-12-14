@@ -3,7 +3,7 @@ import pytest
 import tilelang
 import tilelang.language as T
 import tilelang.testing
-from tilelang import tvm
+import tvm_tirx as tvm
 from tilelang.engine.host_mapped import get_host_mapped_params
 from tilelang.jit.exceptions import JITNoBuilderError
 

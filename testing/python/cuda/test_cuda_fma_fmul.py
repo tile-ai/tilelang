@@ -6,7 +6,7 @@ import torch
 import tilelang
 import tilelang.language as T
 import tilelang.testing
-from tilelang import tvm
+import tvm_tirx as tvm
 from tilelang.cuda.target import normalize_cutedsl_target
 from tilelang.engine.lower import lower
 

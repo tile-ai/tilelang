@@ -3,7 +3,7 @@ import pytest
 import tilelang
 import tilelang.language as T
 import tilelang.testing
-from tilelang import tvm
+import tvm_tirx as tvm
 from tilelang.layout import SwizzleMode
 
 ir, tirx = tvm.ir, tvm.tirx

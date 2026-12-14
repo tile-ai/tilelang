@@ -15,7 +15,7 @@
 # specific language governing permissions and limitations
 # under the License.
 
-from tilelang import tvm
+import tvm_tirx as tvm
 import tilelang.testing
 from tvm import tirx
 import tvm.ir

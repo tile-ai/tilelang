@@ -2,7 +2,7 @@ import pytest
 
 
 import tilelang.testing
-from tilelang import tvm as tvm
+import tvm_tirx as tvm
 from tvm_tirx.target import Target
 
 from tilelang.backend.target import determine_target

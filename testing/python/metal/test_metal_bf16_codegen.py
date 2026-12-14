@@ -5,7 +5,7 @@ source code while correctly handling both float16 and bfloat16.
 """
 
 import tilelang
-from tilelang import tvm as tvm
+import tvm_tirx as tvm
 import tilelang.testing
 import tilelang.language as T
 

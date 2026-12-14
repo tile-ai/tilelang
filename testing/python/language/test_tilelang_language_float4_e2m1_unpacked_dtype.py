@@ -6,7 +6,7 @@ import tvm_ffi
 import tilelang
 import tilelang.testing
 import tilelang.language as T
-from tilelang import tvm as tvm
+import tvm_tirx as tvm
 from tilelang import _ffi_api
 from tilelang.language.dtypes import (
     DTYPE_TAGS_ATTR,

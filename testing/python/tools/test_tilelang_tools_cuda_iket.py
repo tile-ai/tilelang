@@ -7,7 +7,7 @@ import tvm_ffi
 
 import tilelang
 import tilelang.language as T
-from tilelang import tvm
+import tvm_tirx as tvm
 from tilelang.cache import _dispatch_map
 from tilelang.env import CacheState
 from tilelang.tools.cuda import iket

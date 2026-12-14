@@ -7,7 +7,7 @@ import tvm_ffi
 import tilelang
 import tilelang.language as T
 import tilelang.testing
-from tilelang import tvm as tvm
+import tvm_tirx as tvm
 from tilelang.layout import make_swizzled_layout
 from tilelang.backend.target import determine_target
 from tvm_tirx import ir

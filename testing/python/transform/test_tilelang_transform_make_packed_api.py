@@ -20,7 +20,7 @@ import pytest
 import numpy as np
 import tvm_ffi
 import tilelang
-from tilelang import tvm as tvm
+import tvm_tirx as tvm
 import tilelang.testing
 from tvm_tirx import ir, tirx
 from tvm_tirx.script import tirx as T, ir as I

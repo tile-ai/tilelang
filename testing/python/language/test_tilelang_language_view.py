@@ -1,5 +1,5 @@
 import tilelang.language as T
-from tilelang import tvm as tvm
+import tvm_tirx as tvm
 import tilelang.testing
 import tilelang as tl
 import pytest

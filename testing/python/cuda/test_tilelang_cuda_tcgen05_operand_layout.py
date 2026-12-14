@@ -3,7 +3,7 @@
 import pytest
 
 import tilelang.language as T
-from tilelang import tvm
+import tvm_tirx as tvm
 from tilelang.cuda.intrinsics.layout.mma_sm100_layout import (
     TCGEN05Meta,
     TCGEN05TmemAllocMode,

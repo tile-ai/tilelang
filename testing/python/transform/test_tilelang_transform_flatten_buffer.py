@@ -2,7 +2,7 @@ import tvm_ffi
 
 import tilelang
 import tilelang.testing
-from tilelang import tvm
+import tvm_tirx as tvm
 import tilelang.language as T
 
 

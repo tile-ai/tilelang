@@ -4,7 +4,7 @@ import torch
 import tilelang
 import tilelang.cpu.language as T
 import tilelang.testing
-from tilelang import tvm
+import tvm_tirx as tvm
 from tvm import tirx
 
 M = N = K = 256

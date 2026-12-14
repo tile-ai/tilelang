@@ -105,7 +105,6 @@ Hence, by registering a Python function named `tilelang_callback_cuda_postproc`,
 ```python
 import tilelang
 import tilelang.language as T
-from tilelang import tvm
 from tilelang.engine.callback import register_cuda_postproc_callback
 
 

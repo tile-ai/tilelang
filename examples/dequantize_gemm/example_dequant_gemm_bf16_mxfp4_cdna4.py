@@ -14,7 +14,7 @@ underlying HIP C++ (hip_fp4.h) is compiled only for __gfx950__.
 import itertools
 import tilelang
 import tilelang.language as T
-from tilelang import tvm as tvm
+import tvm_tirx as tvm
 from tvm import DataType
 from tvm import tirx
 import torch

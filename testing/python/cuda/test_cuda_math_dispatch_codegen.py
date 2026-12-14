@@ -1,7 +1,7 @@
 import pytest
 
 import tilelang.testing
-from tilelang import tvm
+import tvm_tirx as tvm
 import tvm_ffi
 
 tirx = tvm.tirx

@@ -1,5 +1,5 @@
 import tvm_ffi
-from tilelang import tvm as tvm
+import tvm_tirx as tvm
 import tilelang as tl
 from tilelang.cuda import transform as cuda_transform
 from tilelang.backend.target import determine_target

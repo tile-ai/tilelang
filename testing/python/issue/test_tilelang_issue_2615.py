@@ -2,7 +2,7 @@ import pytest
 
 import tilelang.testing
 import tilelang.language as T
-from tilelang import tvm
+import tvm_tirx as tvm
 from examples.dequantize_gemm.quantize import _tir_u8_to_f4_to_bf16
 
 

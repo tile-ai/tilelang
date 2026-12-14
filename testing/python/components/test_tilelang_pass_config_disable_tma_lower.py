@@ -2,7 +2,7 @@ import warnings
 
 import tilelang
 import tilelang.testing
-from tilelang import tvm
+import tvm_tirx as tvm
 from tilelang.jit.kernel import JITKernel
 
 

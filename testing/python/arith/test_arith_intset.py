@@ -14,7 +14,7 @@
 # KIND, either express or implied.  See the License for the
 # specific language governing permissions and limitations
 # under the License.
-from tilelang import tvm
+import tvm_tirx as tvm
 import tvm.testing
 from tvm import te
 from tvm import tirx

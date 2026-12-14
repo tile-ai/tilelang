@@ -9,7 +9,7 @@ import tilelang
 import tilelang.language as T
 import tilelang.testing
 import tvm_ffi
-from tilelang import tvm
+import tvm_tirx as tvm
 from tilelang.jit.adapter.nvrtc import is_nvrtc_available
 
 

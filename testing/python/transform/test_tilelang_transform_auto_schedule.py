@@ -16,7 +16,7 @@ import tilelang
 import tilelang.testing
 import torch
 from tilelang import language as T
-from tilelang import tvm
+import tvm_tirx as tvm
 
 _TARGET = tvm.target.Target({"kind": "cuda", "arch": "sm_100a"})
 

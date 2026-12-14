@@ -1,4 +1,4 @@
-from tilelang import tvm as tvm
+import tvm_tirx as tvm
 import tilelang
 import tilelang.testing
 from tvm_tirx.script import tirx as T

@@ -14,7 +14,7 @@ import tvm_ffi
 import tilelang
 import tilelang.language as T
 import tilelang.testing
-from tilelang import tvm
+import tvm_tirx as tvm
 from tilelang.transform.pass_config import normalize_pass_configs
 
 ir, tirx = tvm.ir, tvm.tirx

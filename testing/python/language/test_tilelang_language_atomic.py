@@ -6,7 +6,7 @@ import tilelang.layout
 import tilelang.language as T
 import torch
 import tvm_ffi
-from tilelang import tvm
+import tvm_tirx as tvm
 
 
 # ======================= Thread-level atomic add =======================

@@ -165,10 +165,10 @@ if not env.is_light_import():
             dll_dirs = dict.fromkeys([*libinfo.get_dll_directories(), *runtime_library_dirs])
             _dll_handles = [os.add_dll_directory(p) for p in dll_dirs]
 
-        import tvm_tirx
+        # Preload tvm_tirx under RTLD_LAZY before loading libtilelang.
+        import tvm_tirx as _tvm_tirx
 
-        # Keep tilelang.tvm as a compatibility alias to external tvm_tirx.
-        tvm = tvm_tirx
+        del _tvm_tirx
 
         def _load_tile_lang_lib():
             """Load Tile Lang lib"""

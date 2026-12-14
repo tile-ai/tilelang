@@ -1,4 +1,4 @@
-from tilelang import tvm as tvm
+import tvm_tirx as tvm
 from tvm_tirx import ir, tirx
 import pytest
 import tilelang as tl

@@ -19,7 +19,7 @@ import tilelang.language as T
 import tilelang.rocm.language as Trocm
 import tilelang.testing
 import tvm_ffi
-from tilelang import tvm
+import tvm_tirx as tvm
 
 ir = tvm.ir
 

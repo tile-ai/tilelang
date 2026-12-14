@@ -6,7 +6,7 @@ import tilelang.language as T
 import tilelang.testing
 import pytest
 import torch
-from tilelang import tvm
+import tvm_tirx as tvm
 from tilelang.utils.language import to_tile_region
 
 tilelang.testing.set_random_seed()

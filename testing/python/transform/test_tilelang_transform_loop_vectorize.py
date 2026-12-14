@@ -5,7 +5,7 @@ import tilelang as tl
 import tilelang.language as T
 from tilelang.language.proxy import _make_tile_layout
 import tilelang.testing
-from tilelang import tvm
+import tvm_tirx as tvm
 from tvm_tirx import ir, prim, tirx
 
 

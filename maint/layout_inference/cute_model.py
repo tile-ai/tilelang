@@ -33,7 +33,7 @@ from __future__ import annotations
 from dataclasses import dataclass, field
 
 import tvm.error
-from tilelang import tvm
+import tvm_tirx as tvm
 from tilelang.layout import Layout as TLLayout
 from tilelang.layout import cute
 from tvm.tirx.stmt_functor import substitute

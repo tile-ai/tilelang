@@ -22,7 +22,7 @@
 """TIR computation utilities for quantization."""
 
 from tilelang import language as T
-from tilelang import tvm as tvm
+import tvm_tirx as tvm
 
 
 # fmt: off

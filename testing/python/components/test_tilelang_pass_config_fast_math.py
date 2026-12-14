@@ -1,4 +1,4 @@
-from tilelang import tvm
+import tvm_tirx as tvm
 
 
 def test_disable_fast_math_pass_config_is_removed():

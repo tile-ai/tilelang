@@ -606,7 +606,7 @@ To reproduce the fp16-output MSL snippet in Section 1.4 from the repository root
 TILELANG_DISABLE_CACHE=1 python - <<'PY'
 import tilelang
 import tilelang.language as T
-from tilelang import tvm
+import tvm_tirx as tvm
 from testing.python.metal.test_metal_gemm_v2_linux import matmul_gemm_v2_global_c
 
 func = matmul_gemm_v2_global_c(

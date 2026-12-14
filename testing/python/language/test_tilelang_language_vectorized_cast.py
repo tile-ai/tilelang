@@ -3,7 +3,7 @@ import torch
 import tvm_ffi
 import tilelang.testing
 import tilelang.language as T
-from tilelang import tvm
+import tvm_tirx as tvm
 from tvm_tirx import ir, prim, tirx
 
 

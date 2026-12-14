@@ -27,7 +27,7 @@ Two idiomatic TileLang patterns trigger this:
 import tilelang
 import tilelang.language as T
 import tilelang.testing
-from tilelang import tvm as tvm
+import tvm_tirx as tvm
 from tilelang.backend.target import determine_target
 
 

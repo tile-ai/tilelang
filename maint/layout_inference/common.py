@@ -18,7 +18,7 @@ from __future__ import annotations
 
 import tilelang as tl
 import tilelang.language as T  # noqa: F401  (cases import via common)
-from tilelang import tvm
+import tvm_tirx as tvm
 from tilelang.backend.target import determine_target
 from tilelang.layout import Fragment
 from tvm.tirx.stmt_functor import post_order_visit

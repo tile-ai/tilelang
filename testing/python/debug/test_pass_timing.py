@@ -7,7 +7,7 @@ from types import SimpleNamespace
 import pytest
 
 import tilelang.language as T
-from tilelang import tvm
+import tvm_tirx as tvm
 from tilelang.transform import PassConfigKey
 from tilelang.instrumentation import (
     compile_pass_instrumentation,

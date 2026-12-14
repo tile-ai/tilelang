@@ -2,6 +2,7 @@
 
 import pytest
 import torch
+import tvm_tirx
 import tilelang
 import tilelang.language as T
 import tilelang.testing
@@ -17,7 +18,7 @@ def _lower_cutedsl(program):
     target = determine_target(CUTEDSL_SM90_TARGET)
     with target:
         artifact = tilelang.lower(program, target=target)
-    mod = tilelang.tvm.IRModule({program.attrs["global_symbol"]: program})
+    mod = tvm_tirx.IRModule({program.attrs["global_symbol"]: program})
     wrapper = TLCuTeDSLSourceWrapper(mod, artifact.kernel_source, target, artifact.device_mod, artifact.host_mod)
     return artifact, wrapper
 
@@ -156,15 +157,15 @@ def test_cutedsl_host_wrapper_preserves_repeated_same_kernel_call_sites():
     _, wrapper = _lower_cutedsl(single_kernel_program(64))
     original_call_site = wrapper._collect_host_kernel_call_sites()[0]
     function_name = original_call_site["function_name"]
-    repeated_body = tilelang.tvm.tirx.SeqStmt(
+    repeated_body = tvm_tirx.tirx.SeqStmt(
         [
-            tilelang.tvm.tirx.Evaluate(tilelang.tvm.tirx.call_packed(function_name, *original_call_site["function_params"])),
-            tilelang.tvm.tirx.Evaluate(tilelang.tvm.tirx.call_packed(function_name, *original_call_site["function_params"])),
+            tvm_tirx.tirx.Evaluate(tvm_tirx.tirx.call_packed(function_name, *original_call_site["function_params"])),
+            tvm_tirx.tirx.Evaluate(tvm_tirx.tirx.call_packed(function_name, *original_call_site["function_params"])),
         ]
     )
 
     entry_gvar, entry_func = _host_entry_gvar_and_func(wrapper)
-    wrapper.host_mod = tilelang.tvm.IRModule({entry_gvar.name_hint: entry_func.with_body(repeated_body)})
+    wrapper.host_mod = tvm_tirx.IRModule({entry_gvar.name_hint: entry_func.with_body(repeated_body)})
 
     call_sites = wrapper._collect_host_kernel_call_sites()
     call_names = [call_site["function_name"] for call_site in call_sites]
@@ -193,11 +194,11 @@ def test_cutedsl_host_call_sites_ignore_dead_helper_funcs():
     function_name = call_sites[0]["function_name"]
 
     entry_gvar, entry_func = _host_entry_gvar_and_func(wrapper)
-    dead_helper = tilelang.tvm.tirx.PrimFunc(
+    dead_helper = tvm_tirx.tirx.PrimFunc(
         [],
-        tilelang.tvm.tirx.Evaluate(tilelang.tvm.tirx.call_packed(function_name)),
+        tvm_tirx.tirx.Evaluate(tvm_tirx.tirx.call_packed(function_name)),
     ).with_attr("global_symbol", "dead_helper")
-    wrapper.host_mod = tilelang.tvm.IRModule(
+    wrapper.host_mod = tvm_tirx.IRModule(
         {
             entry_gvar.name_hint: entry_func,
             "dead_helper": dead_helper,
@@ -256,7 +257,7 @@ def test_cutedsl_adapter_resolves_dynamic_symbol_from_live_tensor_candidate():
 
     program = repeated_dynamic_shape_program()
     adapter = CuTeDSLKernelAdapter.__new__(CuTeDSLKernelAdapter)
-    adapter.ir_module = tilelang.tvm.IRModule({program.attrs["global_symbol"]: program})
+    adapter.ir_module = tvm_tirx.IRModule({program.attrs["global_symbol"]: program})
     adapter.dynamic_symbolic_map, adapter.dynamic_symbolic_order = adapter._process_dynamic_symbolic()
 
     assert len(adapter.dynamic_symbolic_order) == 1
@@ -274,7 +275,7 @@ def test_cutedsl_adapter_allows_optional_stride_symbol_without_live_tensor():
 
     program = optional_stride_symbol_program()
     adapter = CuTeDSLKernelAdapter.__new__(CuTeDSLKernelAdapter)
-    adapter.ir_module = tilelang.tvm.IRModule({program.attrs["global_symbol"]: program})
+    adapter.ir_module = tvm_tirx.IRModule({program.attrs["global_symbol"]: program})
     adapter.dynamic_symbolic_map, adapter.dynamic_symbolic_order = adapter._process_dynamic_symbolic()
 
     dynamic_symbols = {sym.name: sym for sym in adapter.dynamic_symbolic_order}
@@ -292,7 +293,7 @@ def test_cutedsl_adapter_allows_optional_abi_shape_symbol_without_live_tensor():
 
     program = optional_shape_symbol_program()
     adapter = CuTeDSLKernelAdapter.__new__(CuTeDSLKernelAdapter)
-    adapter.ir_module = tilelang.tvm.IRModule({program.attrs["global_symbol"]: program})
+    adapter.ir_module = tvm_tirx.IRModule({program.attrs["global_symbol"]: program})
     adapter.dynamic_symbolic_map, adapter.dynamic_symbolic_order = adapter._process_dynamic_symbolic()
 
     dynamic_symbols = {sym.name: sym for sym in adapter.dynamic_symbolic_order}
@@ -329,7 +330,7 @@ def test_cutedsl_cache_restore_does_not_fallback_to_host_source(monkeypatch, tmp
 
     monkeypatch.setattr(cutedsl_adapter, "CuTeDSLLibraryGenerator", FakeLibraryGenerator)
 
-    prim_func = tilelang.tvm.tirx.PrimFunc([], tilelang.tvm.tirx.Evaluate(0)).with_attr("global_symbol", "main")
+    prim_func = tvm_tirx.tirx.PrimFunc([], tvm_tirx.tirx.Evaluate(0)).with_attr("global_symbol", "main")
     missing_kernel_py = tmp_path / "missing_kernel.py"
     restored = CuTeDSLKernelAdapter.from_database(
         params=[],

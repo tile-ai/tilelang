@@ -2,7 +2,7 @@ import tilelang
 import tilelang.language as T
 import tilelang.testing
 import torch
-from tilelang import tvm
+import tvm_tirx as tvm
 
 
 @T.prim_func

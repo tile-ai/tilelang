@@ -13,7 +13,7 @@ import tvm_ffi
 import tilelang
 import tilelang.testing
 from tilelang import language as T
-from tilelang import tvm
+import tvm_tirx as tvm
 from tilelang.testing.ir import assert_call_count, collect_calls, collect_nodes
 from tvm_tirx import ir, sym, tirx
 

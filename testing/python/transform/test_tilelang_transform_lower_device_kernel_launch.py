@@ -1,5 +1,5 @@
 import tilelang
-from tilelang import tvm
+import tvm_tirx as tvm
 
 
 def test_same_device_cross_target_call_uses_callee_global_symbol():

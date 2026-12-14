@@ -6,6 +6,7 @@ import statistics
 import subprocess
 import sys
 
+import tvm_tirx
 import tilelang.testing
 import tilelang.language as T
 import pytest
@@ -309,7 +310,7 @@ def _lower_cutedsl_for_pdl(program):
     # does not depend on the default CUDA device, which may be sm_80 on mixed-GPU hosts.
     target = determine_target({"kind": "cutedsl", "arch": "sm_90"})
     artifact = tilelang.lower(program, target=target)
-    mod = tilelang.tvm.IRModule({program.attrs["global_symbol"]: program})
+    mod = tvm_tirx.IRModule({program.attrs["global_symbol"]: program})
     wrapper = TLCuTeDSLSourceWrapper(mod, artifact.kernel_source, target, artifact.device_mod, artifact.host_mod)
     return artifact, wrapper
 

@@ -1,7 +1,7 @@
 import torch
 import torch.backends
 import tilelang.testing
-from tilelang import tvm as tvm
+import tvm_tirx as tvm
 from tvm import DataType
 import tilelang.language as T
 

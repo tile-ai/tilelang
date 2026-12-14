@@ -15,7 +15,7 @@ import tvm_ffi
 import tilelang
 import tilelang.cpu.language as T
 import tilelang.testing
-from tilelang import tvm
+import tvm_tirx as tvm
 from tvm_tirx import ir, tirx
 
 

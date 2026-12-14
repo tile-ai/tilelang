@@ -75,7 +75,7 @@ provided passes in order:
 
 ```python
 import tilelang
-from tilelang import tvm
+import tvm_tirx as tvm
 from tilelang.utils.pass_diff import pass_diff
 
 steps = pass_diff(

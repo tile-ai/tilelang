@@ -5,7 +5,7 @@ import tvm_ffi
 import tilelang
 import tilelang.testing
 import tilelang.language as T
-from tilelang import tvm
+import tvm_tirx as tvm
 from tilelang.language.tir.ir import _VALID_CAST_ROUNDING_MODES
 
 # T.cast is provided by tilelang.language.tir.ir (and re-exported by

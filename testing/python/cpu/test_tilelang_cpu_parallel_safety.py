@@ -6,7 +6,7 @@ import tvm_ffi
 
 import tilelang
 import tilelang.cpu.language as T
-from tilelang import tvm
+import tvm_tirx as tvm
 from tvm_tirx import ir, tirx
 from tvm_tirx.runtime import MemoryScope
 from tvm_tirx.target import Target

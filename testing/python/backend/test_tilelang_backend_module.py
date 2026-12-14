@@ -5,7 +5,7 @@ from dataclasses import replace
 import pytest
 import tvm_ffi
 
-from tilelang import tvm
+import tvm_tirx as tvm
 from tilelang.backend import BackendContext, create_backend_context, get_backend, list_backends, register_backend
 
 

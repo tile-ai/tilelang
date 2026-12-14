@@ -3,7 +3,7 @@
 import pytest
 
 import tilelang.testing
-from tilelang import tvm
+import tvm_tirx as tvm
 
 
 def test_z3_rlimit_proves_reduction_projection():

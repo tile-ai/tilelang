@@ -1,7 +1,7 @@
 # ruff: noqa
 import pytest
 
-from tilelang import tvm as tvm
+import tvm_tirx as tvm
 import tilelang as tl
 import tilelang.language as T
 import tilelang.testing

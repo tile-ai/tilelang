@@ -5,7 +5,7 @@ import pytest
 import tilelang.language as language
 import tilelang.testing
 import tvm_ffi
-from tilelang import tvm
+import tvm_tirx as tvm
 from tvm_tirx.script.ir_builder import IRBuilder
 
 

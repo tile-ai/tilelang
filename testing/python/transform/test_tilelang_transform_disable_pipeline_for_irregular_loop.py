@@ -9,7 +9,7 @@ from such loops so they lower as plain sequential loops.
 
 import tvm_ffi
 
-from tilelang import tvm as tvm
+import tvm_tirx as tvm
 import tilelang as tl
 import tilelang.testing
 import tilelang.language as T

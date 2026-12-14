@@ -3,7 +3,7 @@ import numpy as np
 import tilelang
 import tilelang.language as T
 import tilelang.testing
-from tilelang import tvm
+import tvm_tirx as tvm
 from examples.dequantize_gemm.quantize.quantization import (
     _tir_u8_to_f8_e4m3_to_f16,
     _tir_u8_to_f8_e4m3_to_f16_naive,

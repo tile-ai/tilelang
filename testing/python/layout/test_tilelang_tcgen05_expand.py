@@ -16,7 +16,7 @@ import pytest
 
 import tilelang.testing
 from tilelang import _ffi_api
-from tilelang import tvm
+import tvm_tirx as tvm
 from tilelang.layout import cute
 
 

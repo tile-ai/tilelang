@@ -2,7 +2,7 @@ import tilelang
 import tilelang.testing
 from tilelang.testing.ir import assert_call_count, collect_calls
 import tilelang.language as T
-from tilelang import tvm
+import tvm_tirx as tvm
 from tilelang.cuda.pipeline import CUDAPassPipelineBodyPrologue
 from tilelang.transform import LowerAccessPtr
 

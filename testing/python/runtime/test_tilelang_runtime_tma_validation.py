@@ -6,7 +6,7 @@ import pytest
 import tilelang
 import tilelang.language as T
 import tilelang.testing
-from tilelang import tvm
+import tvm_tirx as tvm
 
 
 CUDA_SM90_TARGET = {"kind": "cuda", "arch": "sm_90"}

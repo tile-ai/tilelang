@@ -5,7 +5,7 @@ from types import SimpleNamespace
 
 import pytest
 
-from tilelang import tvm
+import tvm_tirx as tvm
 
 import tilelang.cache.kernel_cache as kernel_cache_mod
 from tilelang.backend import create_backend_context

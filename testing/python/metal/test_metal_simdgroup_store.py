@@ -7,7 +7,7 @@ to simdgroup_store directly to device memory via LowerSIMDGroupStore.
 """
 
 import tilelang
-from tilelang import tvm as tvm
+import tvm_tirx as tvm
 import tilelang.testing
 import tilelang.language as T
 import torch

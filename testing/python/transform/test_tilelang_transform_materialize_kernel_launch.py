@@ -13,7 +13,7 @@ import tilelang as tl
 import tilelang.language as T
 import tilelang
 import tilelang.testing
-from tilelang import tvm
+import tvm_tirx as tvm
 from tilelang.testing.ir import collect_nodes
 from tvm_tirx import ir, prim
 

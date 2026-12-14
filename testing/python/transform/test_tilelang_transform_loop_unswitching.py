@@ -1,6 +1,6 @@
 import numpy as np
 
-from tilelang import tvm as tvm
+import tvm_tirx as tvm
 from tvm_tirx import ir, tirx
 import tilelang as tl
 import tilelang.language as T

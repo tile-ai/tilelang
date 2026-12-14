@@ -12,7 +12,7 @@ Verifies that:
 import tvm_ffi
 import tilelang as tl
 import tilelang.language as T
-from tilelang import tvm
+import tvm_tirx as tvm
 from tilelang.cuda.pipeline import CUDAPassPipelineBodyPrologue
 from tvm_tirx import ir
 from tvm_tirx.script.ir_builder import tirx as T_ib

@@ -12,7 +12,7 @@ import tvm_ffi
 import tilelang
 import tilelang.language as T
 import tilelang.testing
-from tilelang import tvm
+import tvm_tirx as tvm
 from tilelang.ir import get_stmt_span, span_to_location
 from tvm_tirx import ir, tirx
 from tvm_tirx.ir.transform import pass_instrument

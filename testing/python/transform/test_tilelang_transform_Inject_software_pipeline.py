@@ -3,7 +3,7 @@ from collections import Counter
 import pytest
 import tvm_ffi
 
-from tilelang import tvm as tvm
+import tvm_tirx as tvm
 import tilelang as tl
 import tilelang.language as T
 from tilelang.layout import Layout

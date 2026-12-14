@@ -10,7 +10,7 @@ import tvm_ffi
 from tvm_tirx.tirx.layout import Axis, Iter
 
 import tilelang
-from tilelang import tvm as tvm
+import tvm_tirx as tvm
 import tilelang.testing
 import tilelang.language as T
 from tilelang.metal.intrinsics.metal_macro_generator import MPSIntrinEmitter

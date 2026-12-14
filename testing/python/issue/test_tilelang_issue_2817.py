@@ -10,7 +10,7 @@ import pytest
 
 import tilelang
 import tilelang.testing
-from tilelang import tvm
+import tvm_tirx as tvm
 from tilelang.cache.kernel_cache import KernelCache
 from tilelang.engine.param import KernelParam, dump_kernel_params, load_kernel_params
 from tilelang.env import env

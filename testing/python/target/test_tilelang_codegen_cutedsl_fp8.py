@@ -5,7 +5,7 @@ import tvm_ffi
 
 import tilelang.language as T
 import tilelang.testing
-from tilelang import tvm
+import tvm_tirx as tvm
 from tilelang.engine import lower
 
 BUILD = "target.build.tilelang_cutedsl_without_compile"

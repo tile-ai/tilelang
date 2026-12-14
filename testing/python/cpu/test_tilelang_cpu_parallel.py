@@ -8,7 +8,7 @@ import tilelang.cpu.language as T
 import tilelang.testing
 from tilelang.transform import PassConfigKey
 
-from tilelang import tvm
+import tvm_tirx as tvm
 from tvm_tirx import tirx
 from tvm_tirx.target import Target
 

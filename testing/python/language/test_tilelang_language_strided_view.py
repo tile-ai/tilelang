@@ -2,7 +2,7 @@
 
 import pytest
 import tvm_ffi
-from tilelang import tvm
+import tvm_tirx as tvm
 from tvm_tirx.script.ir_builder import IRBuilder, tirx as T_ib
 from tvm_tirx.tirx.layout import Axis, Iter, TileLayout
 import tilelang.language as T

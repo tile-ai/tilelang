@@ -1,5 +1,5 @@
 import tilelang.testing
-from tilelang import tvm
+import tvm_tirx as tvm
 from tilelang.layout import Layout
 
 

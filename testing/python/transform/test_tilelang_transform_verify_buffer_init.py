@@ -5,7 +5,7 @@ import tilelang
 import tilelang as tl
 import tilelang.language as T
 import tilelang.testing
-from tilelang import tvm
+import tvm_tirx as tvm
 
 BC, BK, NB = 16, 64, 16
 MESSAGE = "Buffer read before initialization"

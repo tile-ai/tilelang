@@ -5,7 +5,7 @@ import tilelang
 import tilelang.language as T
 import tilelang.testing
 import tvm_ffi
-from tilelang import tvm as tvm
+import tvm_tirx as tvm
 from tilelang.transform import DecoupleTypeCast
 from tvm_tirx import ir, tirx
 from tvm_tirx.script.ir_builder import tirx as T_ib

@@ -1,7 +1,7 @@
 import pytest
 
 import tilelang.language as T
-from tilelang import tvm
+import tvm_tirx as tvm
 import tilelang.testing
 from tilelang.cuda.intrinsics.macro.mma_macro_generator import TensorCoreIntrinEmitter, TensorCoreIntrinEmitterWithLadderTransform
 from tilelang.cuda.intrinsics.macro.mma_sm75_macro_generator import TensorCoreIntrinEmitterSM75

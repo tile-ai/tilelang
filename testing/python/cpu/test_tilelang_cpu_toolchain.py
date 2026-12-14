@@ -5,7 +5,7 @@ import sys
 import pytest
 
 from tilelang.cpu import toolchain
-from tilelang import tvm
+import tvm_tirx as tvm
 
 
 @pytest.mark.parametrize("backend", ["cython", "tvm_ffi"])

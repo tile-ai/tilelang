@@ -16,7 +16,7 @@ from __future__ import annotations
 from dataclasses import dataclass
 
 import numpy as np
-from tilelang import tvm
+import tvm_tirx as tvm
 
 
 @dataclass

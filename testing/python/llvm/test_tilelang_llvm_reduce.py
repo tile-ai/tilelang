@@ -14,7 +14,7 @@ import torch
 import tilelang
 import tilelang.language as T
 import tilelang.testing
-from tilelang import tvm
+import tvm_tirx as tvm
 
 
 def _ref_reduce(A, op, dim):

@@ -8,7 +8,8 @@ import tvm_ffi
 import tilelang
 import tilelang.language as T
 import tilelang.testing
-from tilelang import _ffi_api, tvm
+from tilelang import _ffi_api
+import tvm_tirx as tvm
 from tilelang.layout import (
     Fragment,
     Layout,

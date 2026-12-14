@@ -2,6 +2,7 @@ import importlib
 
 import pytest
 
+import tvm_tirx
 import tilelang
 import tilelang.testing
 import tilelang.language as T_default
@@ -125,7 +126,7 @@ def test_rocm_language_composes_common_and_rocm_symbols():
 def test_rocm_emitters_resolve_backend_tir_intrinsics(emitter_name, method_name, mcpu, expected_call):
     from tilelang.rocm import intrinsics
 
-    target = tilelang.tvm.target.Target({"kind": "hip", "mcpu": mcpu})
+    target = tvm_tirx.target.Target({"kind": "hip", "mcpu": mcpu})
     emitter_cls = getattr(intrinsics, emitter_name)
     emitter = emitter_cls(
         a_dtype="float16",
@@ -170,7 +171,7 @@ def test_backend_tir_modules_own_their_vendor_ops():
 
 
 def test_upstream_vendor_tir_exports_are_classified():
-    upstream_tir_parser = tilelang.tvm.script.parser.tirx
+    upstream_tir_parser = tvm_tirx.script.parser.tirx
 
     def _is_vendor_name(name: str) -> bool:
         return name.startswith("ptx_") or "simdgroup" in name or name in {"mma_fill", "mma_store"}

@@ -17,7 +17,7 @@ from tilelang.autotuner.param import (
 )
 from tilelang.engine.param import KernelParam
 from tilelang.env import env
-from tilelang import tvm
+import tvm_tirx as tvm
 
 
 class _FakeAdapter:

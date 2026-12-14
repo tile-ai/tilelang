@@ -4,7 +4,7 @@ import torch
 import tilelang
 import tilelang.language as language
 import tilelang.testing
-from tilelang import tvm
+import tvm_tirx as tvm
 from tilelang.contrib import nvcc
 
 

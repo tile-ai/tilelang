@@ -1,6 +1,6 @@
 from itertools import product
 
-from tilelang import tvm as tvm
+import tvm_tirx as tvm
 import tvm_ffi
 import pytest
 import tilelang.testing

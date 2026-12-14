@@ -1,6 +1,6 @@
 import re
 
-from tilelang import tvm as tvm
+import tvm_tirx as tvm
 from tilelang.backend.target import determine_target
 import tilelang as tl
 import tilelang.language as T
