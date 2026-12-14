@@ -3371,9 +3371,6 @@ void CodeGenTileLangAscend::Dispatch_(const CallObj *op, std::ostream &os) {
         static_cast<std::string>(op->args[0].as_or_throw<StringImm>()->value);
     this->PrintIndent();
     this->stream << "simd_inst::mem_bar(" << mem_type_str << ");\n";
-  } else if (op->op.same_as(tl::loop_break())) {
-    this->PrintIndent();
-    this->stream << "break;\n";
     // --- Atomic ops: emit asc_atomic_{add,max,min}(ptr, val) ---
   } else if (op->op.same_as(tl::atomic_add_elem_op()) ||
              op->op.same_as(tl::atomic_max_elem_op()) ||

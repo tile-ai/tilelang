@@ -317,77 +317,46 @@ class DeviceKernelAttrExtractor : public StmtExprMutator {
     if (op->op.same_as(DeviceScopeOp())) {
       return Mutate(op->body, inplace_mode).ValueOrUnchanged(op->body);
     }
-    if (op->op.same_as(region_op::kernel_name())) {
-      Optional<String> name;
-      if (!op->args.empty()) {
-        name = TryExtractString(op->args[0]);
-      }
-      if (!name.has_value()) {
-        if (auto val = op->attrs->dict.Get(tl::attr::kKernelName)) {
-          name = TryExtractString(val.value());
-        }
-      }
-      ICHECK(name.has_value()) << "Expected `" << tl::attr::kKernelName
-                               << "` region to carry a string kernel name";
-      ICHECK(!kernel_name_->has_value())
-          << "Multiple kernel names in a single device region";
-      *kernel_name_ = name.value();
-      return Mutate(op->body, inplace_mode).ValueOrUnchanged(op->body);
-    }
-    if (op->op.same_as(region_op::code_block())) {
-      bool stripped = false;
-      if (auto val = op->attrs->dict.Get(tl::attr::kCodeBlockSource)) {
-        auto src = TryExtractString(val.value());
-        ICHECK(src.has_value())
-            << "Expected `" << tl::attr::kCodeBlockSource
-            << "` attribute to carry a string value";
-        *code_block_source_ = src.value();
-        stripped = true;
-      }
-      if (auto val = op->attrs->dict.Get(tl::attr::kCodeBlockEntryName)) {
-        auto entry = TryExtractString(val.value());
-        ICHECK(entry.has_value())
-            << "Expected `" << tl::attr::kCodeBlockEntryName
-            << "` attribute to carry a string value";
-        *code_block_entry_name_ = entry.value();
-        stripped = true;
-      }
-      if (stripped) {
-        return Mutate(op->body, inplace_mode).ValueOrUnchanged(op->body);
-      }
-    }
 
-    // Also inspect RegionStmt attrs (e.g. kernel_root) for kernel_name /
-    // code_block_* metadata attached on the root block.
+    // Extract kernel_name / code_block_source / code_block_entry_name from
+    // RegionStmt attrs (e.g. tl.code_block or tl.kernel_root).
     bool attrs_modified = false;
     Map<String, Any> new_dict = op->attrs->dict;
     if (auto val = new_dict.Get(tl::attr::kKernelName)) {
-      if (auto name = TryExtractString(val.value())) {
-        ICHECK(!kernel_name_->has_value() ||
-               kernel_name_->value() == name.value())
-            << "Multiple kernel names in a single device region";
-        *kernel_name_ = name.value();
-        new_dict.erase(tl::attr::kKernelName);
-        attrs_modified = true;
-      }
+      auto name = TryExtractString(val.value());
+      ICHECK(name.has_value()) << "Expected `" << tl::attr::kKernelName
+                               << "` attribute to carry a string kernel name";
+      ICHECK(!kernel_name_->has_value() ||
+             kernel_name_->value() == name.value())
+          << "Multiple kernel names in a single device region";
+      *kernel_name_ = name.value();
+      new_dict.erase(tl::attr::kKernelName);
+      attrs_modified = true;
     }
     if (auto val = new_dict.Get(tl::attr::kCodeBlockSource)) {
-      if (auto src = TryExtractString(val.value())) {
-        *code_block_source_ = src.value();
-        new_dict.erase(tl::attr::kCodeBlockSource);
-        attrs_modified = true;
-      }
+      auto src = TryExtractString(val.value());
+      ICHECK(src.has_value()) << "Expected `" << tl::attr::kCodeBlockSource
+                              << "` attribute to carry a string value";
+      *code_block_source_ = src.value();
+      new_dict.erase(tl::attr::kCodeBlockSource);
+      attrs_modified = true;
     }
     if (auto val = new_dict.Get(tl::attr::kCodeBlockEntryName)) {
-      if (auto entry = TryExtractString(val.value())) {
-        *code_block_entry_name_ = entry.value();
-        new_dict.erase(tl::attr::kCodeBlockEntryName);
-        attrs_modified = true;
-      }
+      auto entry = TryExtractString(val.value());
+      ICHECK(entry.has_value()) << "Expected `" << tl::attr::kCodeBlockEntryName
+                                << "` attribute to carry a string value";
+      *code_block_entry_name_ = entry.value();
+      new_dict.erase(tl::attr::kCodeBlockEntryName);
+      attrs_modified = true;
     }
 
     SeqStmt new_body =
         Mutate(op->body, inplace_mode).ValueOrUnchanged(op->body);
+    if (attrs_modified && op->op.same_as(region_op::code_block()) &&
+        new_dict.empty() && op->args.empty() && op->body_params.empty() &&
+        op->result_vars.empty()) {
+      return Stmt(std::move(new_body));
+    }
     if (!attrs_modified && new_body.same_as(op->body)) {
       return ffi::Unchanged();
     }

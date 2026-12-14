@@ -158,10 +158,8 @@ private:
     if (prim::IsOne(op->condition)) {
       body = visited_body;
     } else {
-      Stmt raw_guard = If(
-          prim::Not(op->condition),
-          SeqStmt({Evaluate(Call(PrimType::Void(), tl::loop_break(), {}))}),
-          std::nullopt);
+      Stmt raw_guard =
+          If(prim::Not(op->condition), SeqStmt({Break(op->loc)}), std::nullopt);
       Stmt guard = Mutate(raw_guard, mode).ValueOrUnchanged(raw_guard);
       body = FlattenStmts({guard, visited_body});
     }

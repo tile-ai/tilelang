@@ -76,13 +76,6 @@ bool CheckCalls(const Stmt &body) {
         if (!ok) {
           return ffi::WalkResult::Interrupt();
         }
-        if (call->op.same_as(tl::loop_break())) {
-          LOG(WARNING)
-              << "AutoWarpSpecialization skipped: cannot schedule loop exit '"
-              << call->op.as_or_throw<Op>()->name << "'";
-          ok = false;
-          return ffi::WalkResult::Interrupt();
-        }
         if (IsBarrierOrTmaControlCall(call)) {
           LOG(WARNING)
               << "AutoWarpSpecialization skipped: cannot schedule hand-written "

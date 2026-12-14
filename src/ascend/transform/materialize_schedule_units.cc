@@ -159,7 +159,7 @@ bool IsTaskBoundary(const Stmt &stmt) {
     return !IsScheduleGuardRegion(reg) && !IsTaskMarkerRegion(reg);
   }
   return stmt.as<TensorStoreObj>() || stmt.as<BindObj>() ||
-         stmt.as<WhileObj>();
+         stmt.as<WhileObj>() || stmt.as<BreakObj>();
 }
 
 Stmt MakeWrappedTask(const Stmt &stmt) {
@@ -302,6 +302,12 @@ private:
   }
 
   ffi::UnchangedOr<Stmt> Mutate_(const WhileObj *op,
+                                 ffi::InplaceMode mode) final {
+    (void)mode;
+    return WrapOrPassBoundary(GetRef<Stmt>(op));
+  }
+
+  ffi::UnchangedOr<Stmt> Mutate_(const BreakObj *op,
                                  ffi::InplaceMode mode) final {
     (void)mode;
     return WrapOrPassBoundary(GetRef<Stmt>(op));
@@ -601,6 +607,10 @@ private:
     FatalUnmarkedTask("MaterializeScheduleUnits", "While");
   }
 
+  ffi::Optional<ffi::VisitInterrupt> Visit_(const BreakObj *) final {
+    FatalUnmarkedTask("MaterializeScheduleUnits", "Break");
+  }
+
   uint16_t expected_pipe_mask_{0};
   bool has_dependency_task_{false};
 };
@@ -719,6 +729,8 @@ private:
       FatalUnmarkedTask("MaterializeScheduleUnits", "Bind");
     if (stmt.as<WhileObj>())
       FatalUnmarkedTask("MaterializeScheduleUnits", "While");
+    if (stmt.as<BreakObj>())
+      FatalUnmarkedTask("MaterializeScheduleUnits", "Break");
     LOG(FATAL) << "MaterializeScheduleUnits found an unsupported statement: "
                << stmt;
     return {};

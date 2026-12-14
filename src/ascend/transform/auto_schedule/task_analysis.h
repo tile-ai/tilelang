@@ -291,10 +291,13 @@ public:
     return analyzer->mask_;
   }
 
+  ffi::Optional<ffi::VisitInterrupt> Visit_(const BreakObj *) final {
+    Add(SpecialRegister::kLoopControl);
+    return std::nullopt;
+  }
+
   ffi::Optional<ffi::VisitInterrupt> Visit_(const CallObj *op) final {
-    if (op->op.same_as(tl::loop_break())) {
-      Add(SpecialRegister::kLoopControl);
-    } else if (op->op.same_as(tl::ascend_set_hf32_mode())) {
+    if (op->op.same_as(tl::ascend_set_hf32_mode())) {
       Add(SpecialRegister::kHf32Mode);
     } else if (op->op.same_as(tl::ascend_set_mmad_direction())) {
       Add(SpecialRegister::kMmadDirection);
@@ -327,6 +330,11 @@ public:
     analyzer->Visit(stmt);
     analyzer->usage_.pipe_mask = ResolvePipe(analyzer->usage_.pipe_mask);
     return analyzer->usage_;
+  }
+
+  ffi::Optional<ffi::VisitInterrupt> Visit_(const BreakObj *) final {
+    usage_.pipe_mask |= PipeMask(ResourcePipe::kScalar);
+    return std::nullopt;
   }
 
   ffi::Optional<ffi::VisitInterrupt> Visit_(const CallObj *op) final {

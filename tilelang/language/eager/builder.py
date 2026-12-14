@@ -648,7 +648,7 @@ class Builder(BaseBuilder):
         elif isinstance(val, TensorStore):
             tirx.tensor_store(val.dest, list(val.indices), val.value)
         elif isinstance(val, Stmt):
-            _ib_ffi.AddToParent(val, UnknownLoc())
+            _ib_ffi.AddToParent(val)
         elif is_tensor_var(val) or isinstance(val, Var):
             pass
         elif isinstance(val, Expr):

@@ -11,7 +11,7 @@ def test_unroll_decl_buffer_defs_are_fresh():
     class Before:
         @T.function
         def main(A: T.Tensor((16,), "float32")):
-            for i in T.unroll(2, annotations={"pragma_unroll_explicit": True}):
+            for i in T.unroll(2, annotations={"tirx.unroll_explicit": True}):
                 A_flat = T.decl_tensor(A.data, ty_args=[T.Tensor((16,), "float32")])
                 A_flat[0] = T.float32(i)
 
@@ -34,9 +34,9 @@ def test_unroll_explicit_loops_only():
     class Before:
         @T.function
         def main(A: T.Tensor((4,), "int32")):
-            for i in T.unroll(2, annotations={"pragma_unroll_explicit": True}):
+            for i in T.unroll(2, annotations={"tirx.unroll_explicit": True}):
                 A[i] = i
-            for j in T.unroll(2, annotations={"pragma_unroll_explicit": False}):
+            for j in T.unroll(2, annotations={"tirx.unroll_explicit": False}):
                 A[j + 2] = j
 
     after = tilelang.transform.UnrollLoop()(Before)
@@ -54,7 +54,7 @@ def test_unroll_explicit_loops_preserves_dynamic_and_factor_loops():
     class Before:
         @T.function
         def main(n: T.int32, A: T.Tensor((16,), "int32")):
-            for i in T.unroll(2, annotations={"pragma_unroll_explicit": True}):
+            for i in T.unroll(2, annotations={"tirx.unroll_explicit": True}):
                 A[i] = i
             for j in T.unroll(n):
                 A[j] = j
@@ -74,10 +74,10 @@ def test_explicit_unroll_rejects_break_targeting_loop():
     class Before:
         @T.function
         def main(A: T.Tensor((2,), "int32")):
-            for i in T.unroll(2, annotations={"pragma_unroll_explicit": True}):
+            for i in T.unroll(2, annotations={"tirx.unroll_explicit": True}):
                 A[i] = i
                 if A[i] != 0:
-                    T.evaluate(T.call_intrin("tl.loop_break", ty="handle"))
+                    break
 
     with pytest.raises(ValueError, match="cannot be fully expanded"):
         tilelang.transform.UnrollLoop()(Before)
@@ -91,7 +91,7 @@ def test_non_explicit_unroll_allows_break():
             for i in T.unroll(2):
                 A[i] = i
                 if A[i] != 0:
-                    T.evaluate(T.call_intrin("tl.loop_break", ty="handle"))
+                    break
 
     after = tilelang.transform.UnrollLoop()(Before)
     body = after["main"].body
@@ -105,11 +105,11 @@ def test_explicit_unroll_allows_break_targeting_nested_loop():
     class Before:
         @T.function
         def main(A: T.Tensor((4,), "int32")):
-            for i in T.unroll(2, annotations={"pragma_unroll_explicit": True}):
+            for i in T.unroll(2, annotations={"tirx.unroll_explicit": True}):
                 for j in T.serial(2):
                     A[i * 2 + j] = j
                     if A[i * 2 + j] != 0:
-                        T.evaluate(T.call_intrin("tl.loop_break", ty="handle"))
+                        break
 
     after = tilelang.transform.UnrollLoop()(Before)
     loops = collect_nodes(after["main"].body, ir.For)

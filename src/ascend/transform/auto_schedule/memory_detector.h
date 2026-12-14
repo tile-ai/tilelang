@@ -853,6 +853,11 @@ private:
       return std::nullopt;
     }
 
+    ffi::Optional<ffi::VisitInterrupt> Visit_(const BreakObj *) final {
+      has_loop_break_ = true;
+      return std::nullopt;
+    }
+
     ffi::Optional<ffi::VisitInterrupt>
     Visit_(const EvaluateObj *op) override {
       if (auto cond = tl::GetAssumeAlwaysExpr(ffi::GetRef<Stmt>(op))) {
@@ -1294,9 +1299,6 @@ private:
           return intr;
         }
       }
-
-      if (op->op.same_as(tl::loop_break()))
-        has_loop_break_ = true;
 
       if (mode_ == AccessMode::kLogical &&
           (IsAscendCopyCall(op) || op->op.same_as(Gemm::Get()) ||

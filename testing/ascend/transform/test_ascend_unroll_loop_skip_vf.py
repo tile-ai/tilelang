@@ -10,7 +10,7 @@ from testing.ascend._ir import nodes
 
 def _loop(body, *, kind=ir.ForKind.UNROLLED, explicit=True, extent=2, step=None):
     var = tirx.Var("i", "int32")
-    annotations = {} if explicit is None else {"pragma_unroll_explicit": explicit}
+    annotations = {} if explicit is None else {"tirx.unroll_explicit": explicit}
     b = body(var)
     body_seq = b if isinstance(b, ir.SeqStmt) else ir.SeqStmt([b])
     return ir.For(var, 0, extent, 1 if step is None else step, kind, body_seq, annotations=annotations)

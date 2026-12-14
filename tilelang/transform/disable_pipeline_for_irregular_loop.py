@@ -21,20 +21,13 @@ A loop exit inside a *nested* loop targets that nested loop, so nested
 from __future__ import annotations
 
 import tvm_ffi
-from tvm_tirx.ir import Break, Call, Continue, For, Stmt, While
+from tvm_tirx.ir import Break, Continue, For, Stmt, While
 from tvm_tirx.tirx import Function
 from tvm_tirx.tirx.transform import function_pass
 
 # Loop annotations consumed by PipelinePlanning to enable software
 # pipelining. They are set by the frontend for T.Pipelined loops.
 _PIPELINE_ANNOTATIONS = ("num_stages", "tl_pipeline_order", "tl_pipeline_stage")
-
-# Op name suffixes of legacy loop-exit intrinsics.
-_LOOP_EXIT_OP_SUFFIXES = ("continue_loop", "break_loop", "loop_break")
-
-
-def _is_loop_exit_call(op: Call) -> bool:
-    return hasattr(op.op, "name") and any(op.op.name.endswith(suffix) for suffix in _LOOP_EXIT_OP_SUFFIXES)
 
 
 def _body_has_loop_exit(body: Stmt) -> bool:
@@ -46,13 +39,6 @@ def _body_has_loop_exit(body: Stmt) -> bool:
         found = True
         return tvm_ffi.VisitInterrupt(True)
 
-    def on_call(node: Call, visitor):
-        nonlocal found
-        if _is_loop_exit_call(node):
-            found = True
-            return tvm_ffi.VisitInterrupt(True)
-        return visitor.default_visit(node)
-
     def on_nested_loop(node, visitor):
         # A loop exit inside a nested loop targets that loop, not the loop
         # being checked. Prune recursion into nested loops.
@@ -63,7 +49,6 @@ def _body_has_loop_exit(body: Stmt) -> bool:
         [
             (Break, on_exit),
             (Continue, on_exit),
-            (Call, on_call),
             (For, on_nested_loop),
             (While, on_nested_loop),
         ],

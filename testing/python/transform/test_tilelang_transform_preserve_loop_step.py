@@ -46,7 +46,7 @@ def test_unroll_loop_preserves_non_unit_loop_step(rng, explicit):
         ir.IntImm("int32", step),
         ir.ForKind.UNROLLED,
         ir.SeqStmt([ir.TensorStore(output_buffer, [i], i)]),
-        annotations={"pragma_unroll_explicit": explicit},
+        annotations={"tirx.unroll_explicit": explicit},
     )
     before = tirx.Function([output_buffer], ir.SeqStmt([loop])).with_attr("global_symbol", "main")
 
@@ -72,7 +72,7 @@ def test_unroll_loop_preserves_empty_non_unit_loop():
         ir.IntImm("int32", 2),
         ir.ForKind.UNROLLED,
         ir.SeqStmt([ir.TensorStore(output_buffer, [0], 1)]),
-        annotations={"pragma_unroll_explicit": True},
+        annotations={"tirx.unroll_explicit": True},
     )
     before = tirx.Function([output_buffer], ir.SeqStmt([loop])).with_attr("global_symbol", "main")
 

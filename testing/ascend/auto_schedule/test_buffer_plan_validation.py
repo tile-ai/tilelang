@@ -168,7 +168,7 @@ def test_unsupported_write_counter_structure(case, message):
     if case == "opaque":
         write = seq(write, ir.Evaluate(tirx.call_extern("opaque_write", x.data, ty="int32")))
     elif case == "loop-break":
-        write = seq(write, ir.Evaluate(tirx.call_intrin(ir.Op.get("tl.loop_break"), ty="handle")))
+        write = seq(write, ir.Break())
     if case == "changing-view":
         write = seq(decl_view, write)
     body = seq(

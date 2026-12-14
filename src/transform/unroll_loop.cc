@@ -124,14 +124,6 @@ class TargetedLoopBreakDetector : public StmtExprVisitor {
     return VisitInterrupt{};
   }
 
-  Optional<VisitInterrupt> Visit_(const CallObj *op) final {
-    if (op->op.same_as(tl::loop_break())) {
-      found_ = true;
-      return VisitInterrupt{};
-    }
-    return StmtExprVisitor::Visit_(op);
-  }
-
   Optional<VisitInterrupt> Visit_(const ForObj *) final {
     // A break inside a nested loop targets that loop, not the loop being
     // considered for full expansion.
@@ -174,15 +166,9 @@ class LoopUnroller : public StmtExprMutator {
       if (auto val = TryGetIntAnnotation(
               op->annotations, tvm::tirx::attr::kAutoUnrollMaxStep.name)) {
         policy.auto_unroll_max_step = static_cast<int>(*val);
-      } else if (auto val = TryGetIntAnnotation(op->annotations,
-                                                "pragma_auto_unroll_max_step")) {
-        policy.auto_unroll_max_step = static_cast<int>(*val);
       }
       if (auto val = TryGetBoolAnnotation(
               op->annotations, tvm::tirx::attr::kUnrollExplicit.name)) {
-        policy.unroll_explicit = *val;
-      } else if (auto val = TryGetBoolAnnotation(op->annotations,
-                                                 "pragma_unroll_explicit")) {
         policy.unroll_explicit = *val;
       }
       return RewriteLoop(op, inplace_mode);

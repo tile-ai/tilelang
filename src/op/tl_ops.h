@@ -50,7 +50,6 @@ TL_DLL const Op& kernel_root();
 TL_DLL const Op& grid_launch();
 TL_DLL const Op& warp_specialize();
 TL_DLL const Op& pipeline_exec_scope();
-TL_DLL const Op& kernel_name();
 TL_DLL const Op& code_block();
 TL_DLL const Op& lexical_alloc_scope();
 }  // namespace region_op

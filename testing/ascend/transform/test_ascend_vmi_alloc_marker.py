@@ -177,7 +177,7 @@ def _import_raw(body, target=_PTO_TARGET):
 
 def _loop(body_fn, *, extent=2, kind=ir.ForKind.UNROLLED, explicit=True):
     var = tirx.Var("i", "int32")
-    annotations = {} if explicit is None else {"pragma_unroll_explicit": explicit}
+    annotations = {} if explicit is None else {"tirx.unroll_explicit": explicit}
     return ir.For(var, 0, extent, 1, kind, _seq(body_fn(var)), annotations=annotations)
 
 
@@ -868,7 +868,7 @@ def test_late_unroll_clones_marked_array_allocation_and_marker():
         1,
         ir.ForKind.UNROLLED,
         body,
-        annotations={"pragma_unroll_explicit": True},
+        annotations={"tirx.unroll_explicit": True},
     )
     after = tilelang.transform.UnrollLoop()(_module(loop))["main"].body
 

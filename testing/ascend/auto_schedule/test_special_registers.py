@@ -97,10 +97,10 @@ def test_shared_special_register_writer_covers_both_cores(operation):
     out = _tensor((16, 16), "float32", "out")
     ub = _tensor((16, 16), "float32", "ub", scope="shared.dyn")
     accum = _tensor((16, 16), "float32", "accum", scope="shared.l0c")
-    writer = T.set_atomic("add", "float32") if operation == "atomic" else T.loop_break()
+    writer_stmt = ir.Evaluate(T.set_atomic("add", "float32")) if operation == "atomic" else T.loop_break()
     exit_loop = tirx.Var("exit_loop", "bool")
     body = seq(
-        unit(ir.Evaluate(writer), core=7, guard=exit_loop if operation == "loop-break" else None),
+        unit(writer_stmt, core=7, guard=exit_loop if operation == "loop-break" else None),
         unit(copy(ub, out)),
         unit(copy(accum, out), core=2),
     )
@@ -109,7 +109,11 @@ def test_shared_special_register_writer_covers_both_cores(operation):
         body = unit(ir.For(i, 0, 2, 1, ir.ForKind.DEFAULT, body), core=None)
     before = kernel(body, buffers=[ub, accum], params=[out, exit_loop])
     after = transform.ResolveCore()(before)
-    assert task_core_masks(after, writer.op.name) == {7}
+    if operation == "atomic":
+        assert task_core_masks(after, writer_stmt.value.op.name) == {7}
+    else:
+        masks = {int(t.attrs["tl.ascend_task"]["core_mask"]) for t in nodes(after, ir.RegionStmt) if "tl.ascend_task" in t.attrs and nodes(t, ir.Break)}
+        assert masks == {7}
 
 
 def _cube_mode_program(mode):

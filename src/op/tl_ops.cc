@@ -113,7 +113,6 @@ DEFINE_TL_REGION_OP(kernel_root, "tl.kernel_root")
 DEFINE_TL_REGION_OP(grid_launch, "tl.grid_launch")
 DEFINE_TL_REGION_OP(warp_specialize, "tl.warp_specialize")
 DEFINE_TL_REGION_OP(pipeline_exec_scope, "tl.pipeline_exec_scope")
-DEFINE_TL_REGION_OP(kernel_name, "tl.kernel_name")
 DEFINE_TL_REGION_OP(code_block, "tl.code_block")
 DEFINE_TL_REGION_OP(lexical_alloc_scope, "tl.lexical_alloc_scope")
 
@@ -147,7 +146,6 @@ TVM_FFI_STATIC_INIT_BLOCK() {
                       "TileLang root kernel/host block carrying layout and schedule metadata.");
   register_seq_region("tl.warp_specialize", "TileLang warp-specialization region.");
   register_seq_region("tl.pipeline_exec_scope", "TileLang pipeline execution stage scope.");
-  register_seq_region("tl.kernel_name", "Attach a device kernel symbol name to a launch region.");
   register_seq_region("tl.code_block", "Raw target source code block region.");
   register_seq_region("tl.lexical_alloc_scope", "Lexical scope bounding local allocations.");
 

@@ -234,9 +234,6 @@ TL_DLL const Op &shfl_up_sync();
 TL_DLL const Op &match_any_sync();
 TL_DLL const Op &match_all_sync();
 
-// Loop break marker.
-TL_DLL const Op &loop_break();
-
 // Element-wise atomic intrinsics.
 TL_DLL const Op &atomic_add_elem_op();
 TL_DLL const Op &atomic_add_ret_elem_op();

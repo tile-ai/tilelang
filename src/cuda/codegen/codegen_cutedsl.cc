@@ -69,22 +69,13 @@ inline std::string GetCuTeTensorScopeName(
   return GetTensorScopeName(var, alloc_storage_scope, "");
 }
 
-// Helper to check if a statement subtree contains loop break ops
-// (either tl::loop_break() or BreakObj)
+// Helper to check if a statement subtree contains a BreakObj.
 class LoopBreakDetector : public tirx::StmtExprVisitor {
  public:
   using StmtExprVisitor::Visit;
   using StmtExprVisitor::Visit_;
 
   bool found = false;
-
-  ffi::Optional<VisitInterrupt> Visit_(const CallObj *op) final {
-    if (op->op.same_as(tl::loop_break())) {
-      found = true;
-      return VisitInterrupt();
-    }
-    return StmtExprVisitor::Visit_(op);
-  }
 
   ffi::Optional<VisitInterrupt> Visit_(const BreakObj *op) final {
     (void)op;
@@ -1463,15 +1454,6 @@ void CodeGenTileLangCuTeDSL::Dispatch_(const CallObj *op,
     os << "tl.clc_get_first_ctaid_y(" << PrintExpr_(op->args[0]) << ")";
   } else if (op->op.same_as(tl::clc_get_first_ctaid_z())) {
     os << "tl.clc_get_first_ctaid_z(" << PrintExpr_(op->args[0]) << ")";
-  } else if (op->op.same_as(tl::loop_break())) {
-    if (in_break_loop_) {
-      PrintIndent();
-      stream << "_loop_break_" << current_break_id_ << " = 1\n";
-      break_emitted_in_seq_ = true;
-    } else {
-      PrintIndent();
-      stream << "break\n";
-    }
   } else if (op->op.same_as(tl::ptx_mma())) {
     ICHECK(op->args.size() == 13U || op->args.size() == 14U);
     std::string shape = GetStringImmArg(op->args[0]);

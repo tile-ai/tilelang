@@ -210,11 +210,8 @@ class ExplicitLoopUnroller : public StmtExprMutator {
     }
     if (auto it = op->annotations.find(tvm::tirx::attr::kUnrollExplicit.name);
         it != op->annotations.end()) {
-      return ParseBoolAnnotation((*it).second, "unroll_explicit");
-    }
-    if (auto it = op->annotations.find("pragma_unroll_explicit");
-        it != op->annotations.end()) {
-      return ParseBoolAnnotation((*it).second, "pragma_unroll_explicit");
+      return ParseBoolAnnotation((*it).second,
+                                 tvm::tirx::attr::kUnrollExplicit.name);
     }
     return false;
   }

@@ -125,7 +125,7 @@ def test_loop_backedge_conflict_is_rejected():
 
 def test_break_does_not_restore_unreachable_direction():
     def body(flag, value, mad):
-        loop_body = ir.SeqStmt([_set("n"), ir.Evaluate(tirx.call_intrin(ir.Op.get("tl.loop_break"), ty="handle")), _set("m")])
+        loop_body = ir.SeqStmt([_set("n"), ir.Break(), _set("m")])
         return [ir.While(ir.const(True, "bool"), loop_body), mad()]
 
     assert _mad_directions(_codegen(body)) == [True]
@@ -141,7 +141,7 @@ def test_setter_only_control_flow_is_valid_python(kind):
         elif kind == "while":
             stmt = ir.While(flag > 0, _seq(_set("m")))
         else:
-            stmt = ir.For(tirx.Var("i", "int32"), 0, 1, 1, ir.ForKind.UNROLLED, _seq(_set("m")), annotations={"pragma_unroll_explicit": True})
+            stmt = ir.For(tirx.Var("i", "int32"), 0, 1, 1, ir.ForKind.UNROLLED, _seq(_set("m")), annotations={"tirx.unroll_explicit": True})
         return [stmt, mad()]
 
     _codegen(body)  # The shared verifier parses the generated Python source.

@@ -271,7 +271,7 @@ def test_write_counter_owner_frontier(case, expected):
             )
         body = seq(fill, unit(ir.For(writer, 0, 3, 1, ir.ForKind.DEFAULT, seq(unit(update), read)), core=None))
     elif case == "nested-break":
-        stop = unit(ir.Evaluate(tirx.call_intrin(ir.Op.get("tl.loop_break"), ty="handle")), guard=writer == 1)
+        stop = unit(ir.Break(), guard=writer == 1)
         body = unit(ir.For(writer, 0, 3, 1, ir.ForKind.DEFAULT, seq(load, read, stop)), core=None)
     elif case == "outside-fill":
         body = seq(fill, body)

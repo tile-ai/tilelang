@@ -3,7 +3,6 @@
 import pytest
 import tvm_ffi
 import tvm_tirx as tvm
-import tilelang.ascend.language as T
 from tilelang.ascend import transform
 from tilelang.language import proxy
 from tvm_tirx import ir, prim, tirx
@@ -637,7 +636,7 @@ def test_projected_loop_break_follows_its_cube_branch(cube_owners, nested, via_s
             [],
             [],
             ir.DictAttrs({"tl.ascend_task": {"core_mask": ir.IntImm("int64", core | 2), "subcore": ir.IntImm("int64", sid)}}),
-            ir.SeqStmt([ir.Evaluate(tirx.call_intrin(ir.Op.get("tl.loop_break"), ty="handle"))]),
+            ir.SeqStmt([ir.Break()]),
             [],
         )
         body.extend((unit(marker, core=None, guard=i >= sid + 1), unit(copy(src, buffers[sid]), core=core)))
@@ -682,7 +681,7 @@ def test_projected_loop_break_follows_its_cube_branch(cube_owners, nested, via_s
             transform.ResolveCore()(before)
         return
     after = transform.ResolveCore()(before)
-    exits = [task for task in _tasks(after) if calls(task, "tl.loop_break")]
+    exits = [task for task in _tasks(after) if nodes(task, ir.Break)]
     assert len(exits) == 2
     assert {int(task.attrs["tl.ascend_task"]["subcore"]): int(task.attrs["tl.ascend_task"]["core_mask"]) for task in exits} == {
         sid: core | (2 if sid in cube_owners else 0) for sid, core in enumerate((1, 4))
@@ -717,7 +716,7 @@ def test_projected_loop_exit_follows_scalar_demand_from_later_consumers(owner, c
             guard=guard,
         )
 
-    loop_break = ir.Evaluate(tirx.call_intrin(ir.Op.get("tl.loop_break"), ty="handle"))
+    loop_break = ir.Break()
     loop = unit(
         ir.For(
             i,
@@ -747,7 +746,7 @@ def test_projected_loop_exit_follows_scalar_demand_from_later_consumers(owner, c
         read = unit(ir.For(j, 0, count[0] if consumer == "loop-bound" else 4, 1, ir.ForKind.DEFAULT, read), core=None)
     before = kernel(seq(task(ir.TensorStore(count, [0], 0), 7, owner), loop, read), buffers=[l1, ub, count], params=[src])
     after = transform.ResolveCore()(before)
-    exits = [task for task in _tasks(after) if calls(task, "tl.loop_break") and "subcore" in task.attrs["tl.ascend_task"]]
+    exits = [task for task in _tasks(after) if nodes(task, ir.Break) and "subcore" in task.attrs["tl.ascend_task"]]
     assert {int(task.attrs["tl.ascend_task"]["subcore"]): int(task.attrs["tl.ascend_task"]["core_mask"]) for task in exits} == {
         sid: 2 if sid == owner else core for sid, core in enumerate((1, 4))
     }

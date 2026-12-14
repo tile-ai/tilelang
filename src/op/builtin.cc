@@ -109,8 +109,6 @@ TIR_DEFINE_TL_BUILTIN(shfl_up_sync, CallEffectKind::kOpaque)
 TIR_DEFINE_TL_BUILTIN(match_any_sync, CallEffectKind::kOpaque)
 TIR_DEFINE_TL_BUILTIN(match_all_sync, CallEffectKind::kOpaque)
 
-TIR_DEFINE_TL_BUILTIN(loop_break, CallEffectKind::kOpaque)
-
 TIR_DEFINE_TL_BUILTIN(atomic_add_elem_op, CallEffectKind::kOpaque)
 TIR_DEFINE_TL_BUILTIN(atomic_add_ret_elem_op, CallEffectKind::kOpaque)
 TIR_DEFINE_TL_BUILTIN(atomic_addx2_elem_op, CallEffectKind::kOpaque)

@@ -274,6 +274,11 @@ public:
     return std::nullopt;
   }
 
+  ffi::Optional<ffi::VisitInterrupt> Visit_(const BreakObj *) final {
+    LOG(FATAL) << "DecodeScheduledTIR found an unmarked Break in scheduled TIR";
+    return std::nullopt;
+  }
+
 private:
   std::vector<std::shared_ptr<IRStructure>> DecodeList(const Stmt &stmt,
                                                        IRStructure *parent) {

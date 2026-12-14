@@ -20,7 +20,7 @@ from .atomic import (
 from .builtin import access_ptr
 from .dtypes import dtype as tl_dtype, int8, int32, resolve_tensor_logical_dtype
 from .proxy import StridedTensor, Tensor
-from .tir.op import call_extern, call_intrin
+from .tir.op import call_extern
 from .utils import get_tensor_elem_offset, get_tensor_strides
 
 
@@ -111,6 +111,6 @@ def view(
     return StridedTensor(shape, tuple(strides), dtype, data=src.data)
 
 
-def loop_break() -> Expr:
+def loop_break() -> ir.Stmt:
     """Break out of the current loop."""
-    return call_intrin("handle", ir.Op.get("tl.loop_break"))
+    return ir.Break()

@@ -59,10 +59,9 @@ def _trace_persistent(loop, worker, body, wave_size, parameters):
             return execute(branch, values, coordinates) if branch is not None else False
         if isinstance(statement, tvm.ir.Bind):
             return False
-        assert isinstance(statement, tvm.ir.Evaluate)
-        if isinstance(statement.value, tvm.ir.Call):
-            assert statement.value.op.name == "tl.loop_break"
+        if isinstance(statement, tvm.ir.Break):
             return True
+        assert isinstance(statement, tvm.ir.Evaluate)
         coordinates.append(evaluate(statement.value, values))
         return False
 
@@ -121,9 +120,9 @@ def test_persistent_guards_body_without_loop_break(wave_size):
     _, _, body = _make_persistent([2, 3, 10], workers, group_size=3, num_stages=2)
 
     def check_no_loop_break(node):
-        assert node.op.name != "tl.loop_break"
+        raise AssertionError(f"Unexpected Break in persistent loop body: {node}")
 
-    tvm_ffi.structural_walk(body, (tvm.ir.Call, check_no_loop_break))
+    tvm_ffi.structural_walk(body, (tvm.ir.Break, check_no_loop_break))
     guard = body.seq[0] if isinstance(body, tvm.ir.SeqStmt) and len(body.seq) == 1 else body
     assert isinstance(guard, tvm.ir.If)
     assert guard.else_case is None

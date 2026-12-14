@@ -231,9 +231,9 @@ def unroll(
         annotations = dict(annotations)
 
     if explicit:
-        annotations["pragma_unroll_explicit"] = True
+        annotations["tirx.unroll_explicit"] = True
     else:
-        explicit = annotations.get("pragma_unroll_explicit", False)
+        explicit = annotations.get("tirx.unroll_explicit", False)
 
     unroll_factor = annotations.get("pragma_unroll_factor")
 

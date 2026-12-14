@@ -2039,9 +2039,6 @@ void CodeGenTileLangHIP::Dispatch_(const CallObj *op, std::ostream &os) {
     os << wmma_replacer.rewrite(call_wmma_code);
   } else if (op->op.same_as(tirx::gpu_thread_return_op())) {
     os << "return";
-  } else if (op->op.same_as(tl::loop_break())) {
-    this->PrintIndent();
-    this->stream << "break;\n";
   } else if (op->op.same_as(tl::no_set_max_nreg())) {
     return;
   } else if (op->op.same_as(tl::annotate_producer_reg_dealloc()) ||

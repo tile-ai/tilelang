@@ -1445,9 +1445,6 @@ private:
     const auto *call = op->value.as<CallObj>();
     if (call == nullptr)
       return {state, {}};
-    if (call->op.same_as(tl::loop_break())) {
-      return {{}, state};
-    }
     if (call->op.same_as(tl::ascend_set_mmad_direction())) {
       ICHECK_EQ(call->args.size(), 1U);
       const auto *direction = call->args[0].as<StringImmObj>();
@@ -1473,8 +1470,8 @@ private:
   tl::AnalyzerContext analyzer_;
 };
 
-// Detects whether a statement (loop body) contains a BreakObj or tl.loop_break()
-// call, without recursing into nested loops (their breaks are their own).
+// Detects whether a statement (loop body) contains a BreakObj,
+// without recursing into nested loops (their breaks are their own).
 static bool ContainsLoopBreak(const Stmt &stmt) {
   bool found = false;
   ffi::StructuralWalk<ffi::WalkOrder::kPreOrder>(
@@ -1488,13 +1485,6 @@ static bool ContainsLoopBreak(const Stmt &stmt) {
       [&](const BreakObj *) -> ffi::Expected<ffi::WalkResult> {
         found = true;
         return ffi::WalkResult::Interrupt();
-      },
-      [&](const CallObj *op) -> ffi::Expected<ffi::WalkResult> {
-        if (op->op.same_as(tl::loop_break())) {
-          found = true;
-          return ffi::WalkResult::Interrupt();
-        }
-        return ffi::WalkResult::Advance();
       });
   return found;
 }
@@ -7466,14 +7456,6 @@ void CodeGenTileLangPTO::Dispatch_(const CallObj *op,
     return;
   }
 
-  if (op->op.same_as(tl::loop_break())) {
-    ICHECK_GT(native_loop_depth_, 0)
-        << "tl.loop_break encountered outside a native Python loop";
-    PrintIndent();
-    stream << "break\n";
-    return;
-  }
-
   if (op->op.same_as(tl::simd_vexpdif())) {
     ICHECK_EQ(op->args.size(), 3U)
         << "tl.simd.vexpdif expects 3 arguments (src0, src1, mask)";
@@ -8786,18 +8768,15 @@ void CodeGenTileLangPTO::Dispatch_(const ForObj *op) {
   bool explicit_unroll_requested = false;
   std::string range_vid;
   if (op->kind == ForKind::kUnrolled) {
-    auto opt_unroll = op->annotations.Get("tirx.unroll_explicit");
-    if (!opt_unroll.has_value()) {
-      opt_unroll = op->annotations.Get("pragma_unroll_explicit");
-    }
+    auto opt_unroll = op->annotations.Get(tvm::tirx::attr::kUnrollExplicit.name);
     if (opt_unroll.has_value()) {
       if (auto annotated = opt_unroll.value().try_cast<bool>()) {
         explicit_unroll_requested = annotated.value();
       } else if (const auto *imm = opt_unroll.value().as<IntImmObj>()) {
         explicit_unroll_requested = (tl::IntImmVal(imm) != 0);
       } else {
-        LOG(FATAL) << "pragma_unroll_explicit must be a boolean, got "
-                   << opt_unroll.value();
+        LOG(FATAL) << tvm::tirx::attr::kUnrollExplicit.name
+                   << " must be a boolean, got " << opt_unroll.value();
       }
     }
   }

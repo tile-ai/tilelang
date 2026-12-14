@@ -3302,9 +3302,6 @@ void CodeGenTileLangCUDA::Dispatch_(const CallObj *op, std::ostream &os) {
   } else if (op->op.same_as(tl::clc_get_first_ctaid_z())) {
     need_cluster_h_ = true;
     os << "tl::clc_get_first_ctaid_z(" << this->PrintExpr(op->args[0]) << ")";
-  } else if (op->op.same_as(tl::loop_break())) {
-    this->PrintIndent();
-    this->stream << "break;\n";
   } else if (const auto *op_node = op->op.as<OpObj>();
              op_node != nullptr && op_node->name == "tirx.gpu_fill_fragment") {
     need_mma_h_ = true;

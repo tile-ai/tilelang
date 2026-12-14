@@ -286,7 +286,7 @@ inline uint16_t GetAscendCallPipeMask(const Call &call) {
       op.same_as(ascend_set_mmad_direction()) ||
       op.same_as(ascend_set_atomic()) || op.same_as(ascend_set_atomic_none()) ||
       op.same_as(ascend_read_gm_bypass_dcache()) ||
-      op.same_as(ascend_write_gm_bypass_dcache()) || op.same_as(loop_break()) ||
+      op.same_as(ascend_write_gm_bypass_dcache()) ||
       op.same_as(device_assert()) || op.same_as(device_assert_with_msg())) {
     return PipeMask(ResourcePipe::kScalar);
   }

@@ -314,7 +314,7 @@ class OpaqueBlockLower : public StmtExprMutator {
     const bool is_code_block = op->op.same_as(tl::region_op::code_block());
     if (!is_kernel_root && !is_code_block) {
       // Preserve tl.lexical_alloc_scope, tirx.launch_thread, tl.grid_launch,
-      // tl.kernel_name, etc., while mutating their children.
+      // etc., while mutating their children.
       return StmtExprMutator::Mutate_(op, mode);
     }
 
@@ -323,7 +323,6 @@ class OpaqueBlockLower : public StmtExprMutator {
     // Bind statements.
     bool has_lexical_alloc_scope = false;
     bool is_stmt_group = false;
-    Optional<Any> kernel_name_val;
     Map<String, Any> preserved_code_block_attrs;
     Array<TensorVar> local_allocs;
     bool collected_local_allocs = false;
@@ -382,7 +381,7 @@ class OpaqueBlockLower : public StmtExprMutator {
             }
           }
         } else if (key_str == tl::attr::kKernelName) {
-          kernel_name_val = val;
+          preserved_code_block_attrs.Set(key, val);
         } else if (key_str == tl::attr::kAscendBufferAddresses) {
           if (auto addr_map = val.try_cast<Map<Var, IntImm>>()) {
             for (const auto& pair : addr_map.value()) {
@@ -426,14 +425,9 @@ class OpaqueBlockLower : public StmtExprMutator {
                           DictAttrs({{tl::attr::kLexicalAllocScope, IntImm::Int32(1)}}),
                           SeqStmt(std::move(result)), {}, op->loc);
     }
-    if (kernel_name_val.has_value()) {
-      result = RegionStmt(tl::region_op::kernel_name(), {}, {},
-                          DictAttrs({{tl::attr::kKernelName, kernel_name_val.value()}}),
-                          SeqStmt(std::move(result)), {}, op->loc);
-    }
     // Preserve code_block wrappers only when they carry codegen/split-host-device
-    // load-bearing attributes (e.g. pragma_import_c, code_block_source,
-    // code_block_entry_name, metal_context, Ascend VF args).
+    // load-bearing attributes (e.g. tl.kernel_name, pragma_import_c,
+    // code_block_source, code_block_entry_name, metal_context, Ascend VF args).
     if (!preserved_code_block_attrs.empty() || (is_code_block && !op->args.empty())) {
       Array<Expr> new_args;
       new_args.reserve(op->args.size());
@@ -512,34 +506,25 @@ class OpaqueBlockLower : public StmtExprMutator {
   }
 
   // Treat annotations as empty if they are truly empty or contain only
-  // the unroll hint `pragma_unroll_explicit` / `tirx.unroll_explicit`.
+  // the unroll hint `tirx.unroll_explicit`.
   static bool IsEffectivelyEmptyAnnotation(const Map<String, Any>& annotations) {
     if (annotations.empty()) {
       return true;
     }
     if (annotations.size() == 1U) {
-      if (annotations.count("pragma_unroll_explicit") ||
-          annotations.count(tirx::attr::kUnrollExplicit.name)) {
+      if (annotations.count(tirx::attr::kUnrollExplicit.name)) {
         return true;
       }
     }
     return false;
   }
 
-  // Whether `stmt` contains a `tl.loop_break` call or native `Break`. Used to
-  // prevent unit-loop flattening from orphaning a `break;`.
+  // Whether `stmt` contains a native `Break`. Used to prevent unit-loop
+  // flattening from orphaning a `break;`.
   static bool ContainsLoopBreak(const SeqStmt& stmt) {
     bool found = false;
     ffi::StructuralWalk<ffi::WalkOrder::kPreOrder>(
-        stmt,
-        [&](const CallObj* call) -> ffi::Expected<ffi::WalkResult> {
-          if (call->op.same_as(tl::loop_break())) {
-            found = true;
-            return ffi::WalkResult::Interrupt();
-          }
-          return ffi::WalkResult::Advance();
-        },
-        [&](const BreakObj*) -> ffi::Expected<ffi::WalkResult> {
+        stmt, [&](const BreakObj*) -> ffi::Expected<ffi::WalkResult> {
           found = true;
           return ffi::WalkResult::Interrupt();
         });
