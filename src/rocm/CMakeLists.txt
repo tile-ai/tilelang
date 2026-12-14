@@ -16,7 +16,6 @@ endif()
 
 message(STATUS "ROCM Backend is enabled")
 
-set(CMAKE_HIP_STANDARD 17)
 add_compile_definitions(__HIP_PLATFORM_AMD__ __HIP_PLATFORM_HCC__=1)
 
 set(_TL_ROCM_SDK "")
@@ -109,23 +108,6 @@ if(TILELANG_USE_HIP_STUBS)
     # stub naming convention.
     OUTPUT_NAME "stub_hip"
   )
-
-  # ============================================================================
-  # HIPRTC Stub Library (libstub_hiprtc.so)
-  # ============================================================================
-  # This library provides a minimal HIPRTC API surface and lazily loads
-  # libhiprtc.so at runtime.
-  # ============================================================================
-  add_library(hiprtc_stub SHARED src/rocm/stubs/hiprtc.cc)
-  target_include_directories(hiprtc_stub PRIVATE ${ROCM_INCLUDE_DIRS})
-  target_compile_definitions(hiprtc_stub PRIVATE TILELANG_HIPRTC_STUB_EXPORTS)
-  target_link_libraries(hiprtc_stub PRIVATE ${CMAKE_DL_LIBS})
-  set_target_properties(hiprtc_stub PROPERTIES
-    LIBRARY_OUTPUT_DIRECTORY "${CMAKE_BINARY_DIR}/lib"
-    RUNTIME_OUTPUT_DIRECTORY "${CMAKE_BINARY_DIR}/lib"
-    ARCHIVE_OUTPUT_DIRECTORY "${CMAKE_BINARY_DIR}/lib"
-    OUTPUT_NAME "stub_hiprtc"
-  )
 endif()
 
 file(GLOB TILE_LANG_ROCM_ACTIVE_SRCS
@@ -143,7 +125,7 @@ list(APPEND TILE_LANG_INCLUDES ${ROCM_INCLUDE_DIRS})
 # Register runtime library (stub or real libamdhip64) for linking and install
 if(TILELANG_USE_HIP_STUBS)
   list(APPEND TILELANG_ACTIVE_BACKEND_STUB_LINK hip_stub)
-  list(APPEND TILELANG_ACTIVE_BACKEND_STUB_TARGETS hip_stub hiprtc_stub)
+  list(APPEND TILELANG_ACTIVE_BACKEND_STUB_TARGETS hip_stub)
 elseif(ROCM_HIPHCC_LIBRARY)
   list(APPEND TILELANG_ACTIVE_BACKEND_STUB_LINK "${ROCM_HIPHCC_LIBRARY}")
 else()

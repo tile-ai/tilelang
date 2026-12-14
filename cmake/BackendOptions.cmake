@@ -1,12 +1,11 @@
 # Resolve each backend independently. Linux builds include ROCm and Ascend by
 # default: vendored/local headers and runtime stubs avoid a build-time dependency
 # on either SDK. CUDA still needs a toolkit, while macOS defaults to Metal.
-set(TILELANG_BACKENDS CUDA ROCM METAL LLVM ASCEND)
+set(TILELANG_BACKENDS CUDA ROCM METAL ASCEND)
 
 set(TILELANG_BACKEND_DOC_CUDA "Enable CUDA backend (ON/OFF/or CUDA SDK path)")
 set(TILELANG_BACKEND_DOC_ROCM "Enable ROCm backend (ON/OFF/or ROCm SDK path)")
 set(TILELANG_BACKEND_DOC_METAL "Enable Metal backend")
-set(TILELANG_BACKEND_DOC_LLVM "Enable LLVM backend")
 set(TILELANG_BACKEND_DOC_ASCEND "Enable Ascend backend")
 
 foreach(BACKEND IN LISTS TILELANG_BACKENDS)
@@ -31,8 +30,4 @@ foreach(BACKEND IN LISTS TILELANG_BACKENDS)
   endif()
   # STRING preserves SDK paths as well as ON/OFF values.
   set(${_backend_var} "${_default}" CACHE STRING "${_doc}")
-
-  # TVM's config.cmake redefines USE_* options later. Save the resolved value
-  # so the caller can restore it after including that configuration.
-  set(TILELANG_OPTION_${_backend_var} "${${_backend_var}}")
 endforeach()

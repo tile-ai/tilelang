@@ -1,4 +1,4 @@
-# Discover external apache-tvm-tirx and apache-tvm-ffi packages (Option B).
+# Discover external apache-tvm-tirx and apache-tvm-ffi packages.
 # Both packages expose CMake config modules via their Python config helpers.
 
 if(NOT DEFINED tvm_ffi_DIR OR "${tvm_ffi_DIR}" STREQUAL "")
