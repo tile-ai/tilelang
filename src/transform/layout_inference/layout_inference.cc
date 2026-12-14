@@ -1390,7 +1390,7 @@ private:
   Map<Var, Array<TensorVar>> storage_root_to_tensors_;
   // Map from Bind variable to its bound expression
   Map<Var, PrimExpr> bind_var_to_expr_;
-  // Scheme A dtype tags merged from Function attrs and kernel_root RegionStmt
+  // Logical dtype tags merged from Function attrs and kernel_root RegionStmt
   Map<Var, String> dtype_tags_;
   // Enclosing kernel_root annotations passed to ParseOperator
   BlockAnnotations current_block_annotations_;

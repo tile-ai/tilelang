@@ -27,7 +27,7 @@ using namespace tirx;
 /*! \brief Whether a constant has an all-zero bit pattern, excluding -0.0. */
 TL_DLL bool IsZeroBitPattern(const PrimExpr &expr);
 
-// Maps TVM PrimType (plus optional Scheme A dtype tag) to CUDA's
+// Maps TVM PrimType (plus optional logical dtype tag) to CUDA's
 // CUtensorMapDataType enum value.
 TL_DLL int
 to_CUtensorMapDataType(PrimType dtype,

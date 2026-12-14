@@ -2,21 +2,43 @@
 
 from __future__ import annotations
 
+from collections.abc import Sequence
 from typing import Any
 
 from tvm_tirx import ir, prim, tirx
 from tvm_tirx.ir import Expr, IntImm, StringImm, TensorLoad, TensorRegion, TensorRegionType, Var
-from tvm_tirx.tirx.layout import Axis, TileLayout
+from tvm_tirx.tirx.layout import Axis, Iter, TileLayout
 
 from tilelang._typing import BufferLikeType, ShapeType
 from tilelang.language.frame import get_let_value, has_let_value
+
+
+def make_tile_layout(
+    shape: Sequence[Any],
+    strides: Sequence[Any] | None = None,
+    elem_offset: Any = None,
+) -> TileLayout | None:
+    """Build a TIRx TileLayout from shape, optional strides, and optional elem_offset."""
+    if len(shape) == 0:
+        return None
+    if not strides and elem_offset is None:
+        return None
+    if not strides:
+        from tilelang.language.eager.utils import construct_strides
+
+        strides = construct_strides(shape)
+    if len(shape) != len(strides):
+        raise ValueError(f"shape length ({len(shape)}) must match strides length ({len(strides)})")
+    iters = [Iter(ext, st, Axis.m) for ext, st in zip(shape, strides)]
+    offset = {Axis.m: elem_offset} if elem_offset is not None else None
+    return TileLayout.from_iters(iters, [], offset)
 
 
 def get_tensor_strides(tensor_var: Var) -> list[Any]:
     """Extract explicit strides from a TensorVar's TileLayout, or [] if implicit."""
     ty = getattr(tensor_var, "ty", None)
     layout = getattr(ty, "layout", None) if ty is not None else None
-    if isinstance(layout, TileLayout) and len(layout.shard) == len(tensor_var.shape):
+    if isinstance(layout, TileLayout) and len(layout.shard) == len(ty.shape):
         return [it.stride for it in layout.shard]
     return []
 

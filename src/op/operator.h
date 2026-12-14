@@ -225,7 +225,7 @@ struct LowerArgs {
   // the results into the kSmemAlignmentMap Function attribute.
   RequireSmemAlignmentCallback require_smem_alignment = nullptr;
 
-  // Scheme A dtype tags (e.g., "tfloat32", "float4_e2m1_unpacked") keyed by
+  // Logical dtype tags (e.g., "tfloat32", "float4_e2m1_unpacked") keyed by
   // TensorVar, populated from tl.dtype_tags on kernel_root / Function attrs.
   ffi::Map<Var, ffi::String> dtype_tags;
 };
@@ -265,7 +265,7 @@ struct LayoutInferArgs {
   // the vectorizer's width; scalar reducer-root attempts pass one. This is
   // a search option, not operator state or a constraint on inferred layouts.
   int candidate_vector_size_limit = 0;
-  // Scheme A dtype tags (e.g., "tfloat32", "float4_e2m1_unpacked") keyed by
+  // Logical dtype tags (e.g., "tfloat32", "float4_e2m1_unpacked") keyed by
   // TensorVar, populated from tl.dtype_tags on kernel_root / Function attrs.
   ffi::Map<Var, ffi::String> dtype_tags;
 };

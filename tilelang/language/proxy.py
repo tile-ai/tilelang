@@ -10,28 +10,26 @@ import tvm_ffi
 from tvm_tirx import ir, tirx
 from tvm_tirx.ir import Expr, Var
 from tvm_tirx.script.ir_builder import IRBuilder, tirx as T_ib
-from tvm_tirx.tirx.layout import Axis, Iter, TileLayout
 
 from tilelang._typing import DType, ShapeType
 from tilelang.jit.exceptions import JITNoBuilderError
 from tilelang.language import dtypes as _dtypes
+from tilelang.language.utils import (
+    get_tensor_elem_offset as _get_tensor_elem_offset,
+    get_tensor_strides as _get_tensor_strides,
+    make_tile_layout as _make_tile_layout,
+)
 from tilelang.utils import deprecated
 
 
 def _tensor_strides_property(ty: tirx.TensorType, expr: Expr) -> list[Any]:
-    del expr
-    layout = getattr(ty, "layout", None)
-    if isinstance(layout, TileLayout) and len(layout.shard) == len(ty.shape):
-        return [it.stride for it in layout.shard]
-    return []
+    del ty
+    return _get_tensor_strides(expr)
 
 
 def _tensor_elem_offset_property(ty: tirx.TensorType, expr: Expr) -> Any:
-    del expr
-    layout = getattr(ty, "layout", None)
-    if isinstance(layout, TileLayout) and layout.offset and Axis.m in layout.offset:
-        return layout.offset[Axis.m]
-    return ir.IntImm("int32", 0)
+    del ty
+    return _get_tensor_elem_offset(expr)
 
 
 if "strides" not in tirx.TensorType.__expr_properties__:
@@ -42,27 +40,6 @@ if "elem_offset" not in tirx.TensorType.__expr_properties__:
 
 def _is_dtype_arg(obj: Any) -> bool:
     return isinstance(obj, (str, _dtypes.dtype, _dtypes.TaggedDType)) or obj is ptr
-
-
-def _make_tile_layout(
-    shape: Sequence[Any],
-    strides: Sequence[Any] | None = None,
-    elem_offset: Any = None,
-) -> TileLayout | None:
-    """Build a TIRx TileLayout from shape, optional strides, and optional elem_offset."""
-    if len(shape) == 0:
-        return None
-    if not strides and elem_offset is None:
-        return None
-    if not strides:
-        from tilelang.language.eager.utils import construct_strides
-
-        strides = construct_strides(shape)
-    if len(shape) != len(strides):
-        raise ValueError(f"shape length ({len(shape)}) must match strides length ({len(strides)})")
-    iters = [Iter(ext, st, Axis.m) for ext, st in zip(shape, strides)]
-    offset = {Axis.m: elem_offset} if elem_offset is not None else None
-    return TileLayout.from_iters(iters, [], offset)
 
 
 def _infer_scope_from_data(data: Any) -> Any:
@@ -153,7 +130,7 @@ def _make_buffer_var(
     tv = ir.Var("v", tensor_ty)
     if tag is not None:
         # Prototype tensor descriptor (e.g. parameter annotation `A: T.Tensor(...)`):
-        # carry the Scheme A tag on the Python wrapper without registering the
+        # carry the logical dtype tag on the Python wrapper without registering the
         # temporary prototype Var into the active Builder's `tl.dtype_tags`.
         tv._tl_dtype_tag = tag
     return tv

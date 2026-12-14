@@ -21,7 +21,7 @@ _bind = T_ib.bind_
 
 # Numeric element type codes accepted for VMI register arrays.  These are the
 # standard DLDataType codes int=0, uint=1, float=2, bfloat=4, float8=7..14,
-# float6=15..16, float4=17; bool, handle and void are excluded.  Scheme A
+# float6=15..16, float4=17; bool, handle and void are excluded.  Logical dtype tags
 # logical types (tfloat32, float4_e2m1_unpacked) are TaggedDType instances
 # backed by standard storage dtypes and are accepted as numeric too.
 _NUMERIC_ELEMENT_TYPE_CODES = frozenset({0, 1, 2, 4, *range(7, 18)})

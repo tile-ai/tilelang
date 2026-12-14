@@ -217,7 +217,7 @@ Expr MakeAccessPtrFromBufferLoad(const TensorLoad &load, int rw_mask) {
               std::move(acc_args));
 }
 
-// Maps TVM PrimType (plus optional Scheme A dtype tag) to CUDA's
+// Maps TVM PrimType (plus optional logical dtype tag) to CUDA's
 // CUtensorMapDataType enum value.
 int to_CUtensorMapDataType(PrimType dtype,
                            const ffi::Optional<ffi::String> &dtype_tag) {
@@ -239,7 +239,7 @@ int to_CUtensorMapDataType(PrimType dtype,
       tp = CU_TENSOR_MAP_DATA_TYPE_FLOAT64;
       break;
     case 32:
-      // Includes tfloat32 (Scheme A tag on float32), which shares float32
+      // Includes tfloat32 (logical dtype tag on float32), which shares float32
       // memory layout.
       tp = CU_TENSOR_MAP_DATA_TYPE_FLOAT32;
       break;

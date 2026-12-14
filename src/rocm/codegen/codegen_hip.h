@@ -140,7 +140,7 @@ private:
   // Targets
   ffi::Optional<Target> default_target_;
   ffi::Optional<Target> current_target_;
-  // Scheme A logical dtype tags (tfloat32 / float4_e2m1_unpacked) per Var.
+  // logical dtype tags (tfloat32 / float4_e2m1_unpacked) per Var.
   ffi::Map<Var, ffi::String> dtype_tags_;
   // Function-level local.var initializer fallback (from tl.local_var_init).
   ffi::Map<Var, PrimExpr> local_var_init_map_;

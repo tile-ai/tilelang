@@ -14,13 +14,13 @@ from tvm_tirx.target import Target
 from tilelang.engine.param import KernelParam
 from tilelang.engine.host_mapped import get_host_mapped_params
 from tilelang.language.dtypes import dtype as tl_dtype
+from tilelang.language.utils import get_tensor_strides
 
 from tilelang.jit.adapter.base import BaseKernelAdapter, CachedTextSource
 from tilelang.jit.adapter.wrapper import TLWrapper
 from tilelang.jit.adapter.libgen import LibraryGenerator
 from tilelang.jit.adapter.utils import (
     get_output_scalar_dim_map,
-    get_tensor_strides,
     is_ascend_target,
     is_cpu_target,
     is_cuda_target,

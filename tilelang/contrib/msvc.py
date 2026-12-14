@@ -10,9 +10,7 @@ import shutil
 import subprocess
 import tempfile
 
-
-def _py_str(x):
-    return x.decode("utf-8", errors="replace") if isinstance(x, (bytes, bytearray)) else str(x)
+from .cc import _py_str
 
 
 _MSVC_ENV_ERROR: str | None = None

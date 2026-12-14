@@ -6,9 +6,10 @@ from typing import Any
 from tvm_tirx import IRModule, ir, tirx
 from tvm_tirx.target import Target
 
+from tilelang.language.dtypes import expr_dtype
+from tilelang.language.utils import get_tensor_strides
+
 from .utils import (
-    get_expr_dtype,
-    get_tensor_strides,
     is_ascend_target,
     is_metal_target,
     is_cutedsl_target,
@@ -333,7 +334,7 @@ class TLCUDASourceWrapper:
                     }
                 )
             elif isinstance(param, ir.Var):
-                function_args.append({"name": param.name, "type": self._lookup_type(get_expr_dtype(param))})
+                function_args.append({"name": param.name, "type": self._lookup_type(expr_dtype(param))})
             else:
                 raise ValueError(f"Unsupported parameter type in primary function: {param}")
         # Add dynamic symbols as integer arguments
@@ -580,14 +581,14 @@ class TLCUDASourceWrapper:
             if tirx.is_tensor_var(param):
                 for dim in param.shape:
                     if isinstance(dim, ir.Var):
-                        unique_push_back(dim.name, str(get_expr_dtype(dim)))
+                        unique_push_back(dim.name, str(expr_dtype(dim)))
 
         # Note: In tensor definitions, any dynamic symbols appearing in strides are listed after those in the shape.
         for param in prim_func.params:
             if tirx.is_tensor_var(param):
                 for stride in get_tensor_strides(param):
                     if isinstance(stride, ir.Var):
-                        unique_push_back(stride.name, str(get_expr_dtype(stride)))
+                        unique_push_back(stride.name, str(expr_dtype(stride)))
 
         return list(dynamic_symbolic_set.items())
 
@@ -675,7 +676,7 @@ class TLCUDASourceWrapper:
         else:
             for _, function in self.mod.functions_items():
                 attr = function.attrs
-                if attr and (attr.get("tirx.is_global_func") or attr.get("tir.is_global_func")):
+                if attr and attr.get("tirx.is_global_func"):
                     return function
             raise ValueError("Cannot find primary function in the module.")
 
@@ -688,7 +689,7 @@ class TLCUDASourceWrapper:
         else:
             for _, function in self.device_mod.functions.items():
                 attr = function.attrs
-                if attr and (attr.get("tirx.is_global_func") or attr.get("tir.is_global_func")):
+                if attr and attr.get("tirx.is_global_func"):
                     return function
             raise ValueError("Cannot find primary function in the module.")
 
@@ -701,7 +702,7 @@ class TLCUDASourceWrapper:
         else:
             for _, function in self.host_mod.functions.items():
                 attr = function.attrs
-                if attr and (attr.get("tirx.is_global_func") or attr.get("tir.is_global_func")):
+                if attr and attr.get("tirx.is_global_func"):
                     return function
             raise ValueError("Cannot find primary function in the module.")
 
@@ -853,7 +854,7 @@ class TLCPUSourceWrapper:
                     }
                 )
             elif isinstance(param, ir.Var):
-                function_args.append({"name": param.name, "type": self._lookup_type(get_expr_dtype(param))})
+                function_args.append({"name": param.name, "type": self._lookup_type(expr_dtype(param))})
             else:
                 raise ValueError(f"Unsupported parameter type in primary function: {param}")
         # Add dynamic symbols as integer arguments
@@ -927,7 +928,7 @@ class TLCPUSourceWrapper:
             if tirx.is_tensor_var(param):
                 for dim in param.shape:
                     if isinstance(dim, ir.Var) and (dim.name not in dynamic_symbolic_set):
-                        dynamic_symbolic_set[dim.name] = str(get_expr_dtype(dim))
+                        dynamic_symbolic_set[dim.name] = str(expr_dtype(dim))
         return list(dynamic_symbolic_set.items())
 
     def get_cpu_init_func(self):
@@ -968,7 +969,7 @@ class TLCPUSourceWrapper:
         else:
             for _, function in self.mod.functions_items():
                 attr = function.attrs
-                if attr and (attr.get("tirx.is_global_func") or attr.get("tir.is_global_func")):
+                if attr and attr.get("tirx.is_global_func"):
                     return function
             raise ValueError("Cannot find primary function in the module.")
 
@@ -1035,7 +1036,7 @@ class TLAscendSourceWrapper(TLCUDASourceWrapper):
                     }
                 )
             elif isinstance(param, ir.Var):
-                function_args.append({"name": param.name, "type": self._lookup_type(get_expr_dtype(param))})
+                function_args.append({"name": param.name, "type": self._lookup_type(expr_dtype(param))})
             else:
                 raise ValueError(f"Unsupported parameter type in primary function: {param}")
         for dyn_sym, dyn_sym_dtype in dynamic_symbolic_set:

@@ -7,8 +7,9 @@ import torch
 import tvm_ffi
 import tvm_tirx as tvm
 from tvm_tirx import ir, tirx
-from tvm_tirx.ir import Expr, IntImm, PrimType, PtrType, Var
+from tvm_tirx.ir import Expr, IntImm, PrimType, Var
 import tilelang.language as T
+from tilelang.language.utils import get_tensor_strides
 
 
 def _extract_dim(dim) -> int | Var | Expr:
@@ -22,13 +23,8 @@ def _extract_dim(dim) -> int | Var | Expr:
 
 
 def _extract_strides(tensor_var: Var) -> list[int | Var | Expr] | None:
-    ty = getattr(tensor_var, "ty", None)
-    layout = getattr(ty, "layout", None) if ty is not None else None
-    if layout is None:
-        return None
-    if isinstance(layout, tirx.TileLayout) and len(layout.shard) == len(tensor_var.shape):
-        return [_extract_dim(it.stride) for it in layout.shard]
-    return None
+    strides = get_tensor_strides(tensor_var)
+    return [_extract_dim(s) for s in strides] if strides else None
 
 
 @dataclass
@@ -43,7 +39,7 @@ class KernelParam:
     dtype: tvm_ffi.dtype  # Data type (supports all TVM/DLPack types)
     shape: list[int | Var | Expr]  # List of dimensions, can be integers or TVM expressions
     strides: list[int | Var | Expr] | None = None
-    dtype_tag: str | None = None  # Scheme A logical dtype tag (e.g., "tfloat32", "float4_e2m1_unpacked")
+    dtype_tag: str | None = None  # logical dtype tag (e.g., "tfloat32", "float4_e2m1_unpacked")
 
     @classmethod
     def from_tensor_var(cls, tensor_var: Var, *, dtype_tag: str | None = None):
@@ -52,7 +48,7 @@ class KernelParam:
 
         Args:
             tensor_var: TIRx Var with TensorType containing dtype, shape, and optional layout.
-            dtype_tag: Optional Scheme A logical dtype tag from ``tl.dtype_tags``.
+            dtype_tag: Optional logical dtype tag from ``tl.dtype_tags``.
 
         Returns:
             KernelParam instance with dtype, shape, optional strides, and optional dtype_tag.
@@ -81,12 +77,7 @@ class KernelParam:
         if tirx.is_tensor_var(var):
             return cls.from_tensor_var(var)
         ty = var.ty
-        if isinstance(ty, PrimType):
-            dtype = ty.dtype
-        elif isinstance(ty, PtrType):
-            dtype = tvm_ffi.dtype("handle")
-        else:
-            dtype = tvm_ffi.dtype("handle")
+        dtype = ty.dtype if isinstance(ty, PrimType) else tvm_ffi.dtype("handle")
         return cls(dtype, [])
 
     def is_scalar(self) -> bool:

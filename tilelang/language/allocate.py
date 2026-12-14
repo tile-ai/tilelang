@@ -54,7 +54,7 @@ def _with_span(buffer: Var) -> Var:
 
 
 def _alloc_tensor_var(shape: ShapeType, dtype: DType, scope: str) -> Var:
-    """Allocate a TIRx TensorVar with Scheme A custom dtype tag recording."""
+    """Allocate a TIRx TensorVar with logical dtype tag recording."""
     storage_dtype, tag = split_storage_dtype_and_tag(dtype)
     res = T_ib.alloc_tensor(ty_args=[tirx.TensorType(shape, storage_dtype, scope=scope)])
     tensor = res.value if isinstance(res, AlreadyEmitted) else res

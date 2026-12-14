@@ -241,10 +241,10 @@ vectorhigh = _dtype_forward(_tir_op.vectorhigh)
 vectorcombine = _dtype_forward(_tir_op.vectorcombine)
 
 # ---------------------------------------------------------------------------
-# Cast with optional CUDA/PTX rounding hints and Scheme A tagged dtypes.
+# Cast with optional CUDA/PTX rounding hints and tagged logical dtypes.
 #
 # Plain casts emit ``prim.Cast``. Annotated casts (rounding mode, saturation
-# override, stochastic-rounding rbits, or Scheme A tagged dtypes such as
+# override, stochastic-rounding rbits, or tagged logical dtypes such as
 # ``T.tfloat32``) emit ``Call(Op.get("tl.cast"), [value[, rbits]], attrs)``.
 # ---------------------------------------------------------------------------
 

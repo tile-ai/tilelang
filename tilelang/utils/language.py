@@ -209,7 +209,7 @@ def retrieve_stride(obj: BufferLikeType) -> list:
     strides take precedence, with compact row-major strides as the fallback.
     """
     # Imported lazily to avoid a cycle: `tilelang.language` imports this module.
-    from tilelang.jit.adapter.utils import get_tensor_strides
+    from tilelang.language.utils import get_tensor_strides
     from tilelang.language.eager.utils import construct_strides
 
     if tirx.is_tensor_var(obj):

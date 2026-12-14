@@ -1,53 +1,17 @@
+"""Codegen tests for unnarrowed Ptr(Void) bindings across CUDA, C, and C-host."""
+
+from __future__ import annotations
+
 import tvm_ffi
 import tvm_tirx as tvm
 from tvm_tirx import ir
-from tvm_tirx.ir import Bind, Call, DictAttrs, Evaluate, For, ForKind, IntImm, Op, PtrType, SeqStmt, TensorStore, Var
-from tvm_tirx.tirx import Function, Select, TensorType
+from tvm_tirx.ir import Bind, Call, DictAttrs, Evaluate, Op, PtrType, SeqStmt, Var
+from tvm_tirx.tirx import Function
 
 import tilelang
 import tilelang.language as T
 import tilelang.testing
 from tilelang.utils.language import tensor_access_ptr
-
-
-def test_simplify_inlines_bind_inside_nested_call_attrs():
-    """tl.Simplify simplifies CallObj::attrs even when Call is nested inside compound PrimExprs."""
-    simplify_pass = tvm_ffi.get_global_func("tl.transform.Simplify")(True)
-    out_buf = Var("out", TensorType([IntImm("int32", 4)], ir.PrimType("int32"), tvm.runtime.MemoryScope("global")))
-    dummy_op = Op.get("tirx.call_extern")
-    xb = Var("xb", "int32")
-
-    inner_call = Call(
-        dummy_op,
-        [ir.StringImm("inner")],
-        DictAttrs({"k": Select(xb == IntImm("int32", 3), IntImm("int32", 5), IntImm("int32", 9))}),
-        ty=ir.PrimType("int32"),
-    )
-    outer_call = Call(
-        dummy_op,
-        [ir.StringImm("outer")],
-        DictAttrs({"nested_expr": inner_call + IntImm("int32", 2)}),
-        ty=ir.PrimType("int32"),
-    )
-    loop_var = Var("i", "int32")
-    loop = For(
-        loop_var,
-        IntImm("int32", 0),
-        IntImm("int32", 2),
-        IntImm("int32", 1),
-        ForKind.DEFAULT,
-        Evaluate(outer_call + IntImm("int32", 3)),
-        {"loop_attr": inner_call + IntImm("int32", 4)},
-    )
-    func = Function(
-        [out_buf],
-        SeqStmt([Bind(xb, IntImm("int32", 3)), TensorStore(out_buf, [IntImm("int32", 0)], inner_call + IntImm("int32", 1)), loop]),
-        ir.PrimType("void"),
-        DictAttrs({"global_symbol": "f_nest"}),
-    )
-    simplified = str(simplify_pass(tvm.IRModule({"f_nest": func})))
-    assert "xb" not in simplified
-    assert "T.int32(5)" in simplified
 
 
 @tilelang.testing.requires_cuda

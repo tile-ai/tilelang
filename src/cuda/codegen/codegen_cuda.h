@@ -199,7 +199,7 @@ class CodeGenTileLangCUDA final : public tl::codegen::CodeGenTileLangCBase {
   ffi::Optional<Target> default_target_;
   ffi::Optional<Target> current_target_;
   std::optional<std::tuple<int64_t, int64_t, int64_t>> cluster_dims;
-  // Scheme A logical dtype tags (tfloat32 / float4_e2m1_unpacked) per Var.
+  // logical dtype tags (tfloat32 / float4_e2m1_unpacked) per Var.
   ffi::Map<Var, ffi::String> dtype_tags_;
   // Per-buffer explicit shared memory byte alignment (from tl.smem_alignment_map).
   std::unordered_map<std::string, int> smem_alignment_map_;

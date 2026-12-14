@@ -3488,7 +3488,7 @@ private:
       }
     }
 
-    // Remap Scheme A dtype tags from original TensorVars to versioned
+    // Remap logical dtype tags from original TensorVars to versioned
     // TensorVars.
     if (auto tags_ref = ann.Get(kDtypeTagsAttr)) {
       if (auto tags_opt = tags_ref.value().try_cast<Map<Var, String>>()) {

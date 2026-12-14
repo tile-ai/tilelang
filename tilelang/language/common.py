@@ -12,7 +12,6 @@ from __future__ import annotations
 # Import the upstream TIR script surface through a target-aware adapter so
 # backend-only parser exports do not leak into the common language manifest.
 from .tir.common import *  # noqa: F401,F403
-from . import overrides as _overrides  # noqa: F401
 
 from .eager import *  # noqa: F401,F403
 from .tir.ir import *  # noqa: F401,F403

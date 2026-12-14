@@ -990,5 +990,44 @@ def test_simplify_dead_bind_with_shared_nodes(store_uses_shared_value):
     simplify_and_compare(mod_before, mod_expected)
 
 
+def test_simplify_inlines_bind_inside_nested_call_attrs():
+    """tl.Simplify simplifies CallObj::attrs even when Call is nested inside compound PrimExprs."""
+    out_buf = ir.Var("out", tirx.TensorType([ir.IntImm("int32", 4)], ir.PrimType("int32"), tvm.runtime.MemoryScope("global")))
+    dummy_op = ir.Op.get("tirx.call_extern")
+    xb = ir.Var("xb", "int32")
+
+    inner_call = ir.Call(
+        dummy_op,
+        [ir.StringImm("inner")],
+        ir.DictAttrs({"k": tirx.Select(xb == ir.IntImm("int32", 3), ir.IntImm("int32", 5), ir.IntImm("int32", 9))}),
+        ty=ir.PrimType("int32"),
+    )
+    outer_call = ir.Call(
+        dummy_op,
+        [ir.StringImm("outer")],
+        ir.DictAttrs({"nested_expr": inner_call + ir.IntImm("int32", 2)}),
+        ty=ir.PrimType("int32"),
+    )
+    loop_var = ir.Var("i", "int32")
+    loop = ir.For(
+        loop_var,
+        ir.IntImm("int32", 0),
+        ir.IntImm("int32", 2),
+        ir.IntImm("int32", 1),
+        ir.ForKind.DEFAULT,
+        ir.Evaluate(outer_call + ir.IntImm("int32", 3)),
+        {"loop_attr": inner_call + ir.IntImm("int32", 4)},
+    )
+    func = tirx.Function(
+        [out_buf],
+        ir.SeqStmt([ir.Bind(xb, ir.IntImm("int32", 3)), ir.TensorStore(out_buf, [ir.IntImm("int32", 0)], inner_call + ir.IntImm("int32", 1)), loop]),
+        ir.PrimType("void"),
+        ir.DictAttrs({"global_symbol": "f_nest"}),
+    )
+    simplified = str(tl.transform.Simplify(True)(tvm.IRModule({"f_nest": func})))
+    assert "xb" not in simplified
+    assert "T.int32(5)" in simplified
+
+
 if __name__ == "__main__":
     tilelang.testing.main()

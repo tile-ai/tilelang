@@ -1,9 +1,9 @@
-"""TileLang data type surface and Scheme A logical dtype tags.
+"""TileLang data type surface and logical dtype tags.
 
 Under external ``apache/tvm-tirx``, standard DLPack data types are represented
 directly by ``tvm_ffi.dtype``. TileLang-only logical data types that have no
 upstream DLPack type code (``T.tfloat32`` and ``T.float4_e2m1_unpacked``) are
-represented by :class:`TaggedDType` sentinels (Scheme A):
+represented by :class:`TaggedDType` sentinels:
 
 - Underlying IR types (``TensorType``, ``PrimType``, ``Cast``) ALWAYS use the
   standard storage dtype (``float32`` for ``tfloat32``, ``uint8`` for
@@ -67,7 +67,7 @@ def _make_raw_dtype(s: str) -> tvm_ffi.dtype:
 
 
 class TaggedDType:
-    """User-facing sentinel for Scheme A TileLang logical dtypes.
+    """User-facing sentinel for TileLang logical dtypes.
 
     Never passed raw to ``tvm_ffi.dtype(...)`` or ``TensorType(...)``; use
     :func:`split_storage_dtype_and_tag` to obtain ``(storage_dtype, dtype_tag)``.
@@ -474,7 +474,7 @@ def split_storage_dtype_and_tag(value: AnyDType) -> tuple[tvm_ffi.dtype, str | N
     """Split a TileLang dtype into ``(storage_dtype, dtype_tag)``.
 
     For standard DLPack dtypes, returns ``(tvm_ffi.dtype, None)``.
-    For Scheme A custom dtypes (``T.tfloat32``, ``T.float4_e2m1_unpacked``),
+    For tagged logical dtypes (``T.tfloat32``, ``T.float4_e2m1_unpacked``),
     returns ``(tvm_ffi.dtype("float32"), "tfloat32")`` or
     ``(tvm_ffi.dtype("uint8"), "float4_e2m1_unpacked")``.
     """
@@ -493,7 +493,7 @@ def get_storage_dtype(value: AnyDType) -> tvm_ffi.dtype:
 
 
 def get_dtype_tag(value: AnyDType) -> str | None:
-    """Return the Scheme A logical dtype tag for *value*, or ``None``."""
+    """Return the logical dtype tag for *value*, or ``None``."""
     _, tag = split_storage_dtype_and_tag(value)
     return tag
 
@@ -520,7 +520,7 @@ def expr_dtype(value: object) -> tvm_ffi.dtype:
     ty = getattr(value, "ty", None)
     if isinstance(ty, ir.PrimType):
         return ty.dtype
-    if isinstance(ty, ir.PtrType):
+    if isinstance(ty, (ir.PtrType, tirx.TensorMapType)):
         return _make_raw_dtype("handle")
     if isinstance(ty, tirx.TensorType):
         return ty.dtype.dtype
@@ -530,7 +530,7 @@ def expr_dtype(value: object) -> tvm_ffi.dtype:
 
 
 def record_tensor_dtype_tag(tensor_var: ir.Var, tag: str | None, *, is_param: bool = False) -> None:
-    """Record a Scheme A logical dtype tag for *tensor_var*.
+    """Record a logical dtype tag for *tensor_var*.
 
     - Always stores ``tensor_var._tl_dtype_tag = tag`` on the Python wrapper
       so function-parameter tensors built before ``IRBuilder`` entry retain
@@ -560,7 +560,7 @@ def record_tensor_dtype_tag(tensor_var: ir.Var, tag: str | None, *, is_param: bo
 
 
 def get_tensor_dtype_tag(tensor_var: object) -> str | None:
-    """Retrieve the Scheme A logical dtype tag attached to *tensor_var*, if any."""
+    """Retrieve the logical dtype tag attached to *tensor_var*, if any."""
     if isinstance(tensor_var, (ir.TensorLoad, ir.TensorRegion)):
         tensor_var = tensor_var.source
     tag = getattr(tensor_var, "_tl_dtype_tag", None)
@@ -575,7 +575,7 @@ def get_tensor_dtype_tag(tensor_var: object) -> str | None:
 
 
 def resolve_tensor_logical_dtype(tensor_var: object) -> dtype | TaggedDType:
-    """Return the logical TileLang dtype of *tensor_var* (including Scheme A tags)."""
+    """Return the logical TileLang dtype of *tensor_var* (including logical dtype tag tags)."""
     if isinstance(tensor_var, (ir.TensorLoad, ir.TensorRegion)):
         tensor_var = tensor_var.source
     tag = get_tensor_dtype_tag(tensor_var)
@@ -932,11 +932,11 @@ else:
     float4_e2m1fnx16 = dtype("float4_e2m1fnx16")
     float4_e2m1fnx32 = dtype("float4_e2m1fnx32")
     float4_e2m1fnx64 = dtype("float4_e2m1fnx64")
-    # SMEM/TMA-only layout type (Scheme A sentinel backed by uint8).
+    # SMEM/TMA-only layout type (logical dtype sentinel backed by uint8).
     float4_e2m1_unpacked = TaggedDType(FLOAT4_E2M1_UNPACKED_TAG, _make_raw_dtype("uint8"), lanes=1, torch_dtype=torch.uint8)
     bfloat16 = dtype("bfloat16")
     bfloat16x2 = dtype("bfloat16x2")
-    # TF32 logical type (Scheme A sentinel backed by float32).
+    # TF32 logical type (logical dtype sentinel backed by float32).
     tfloat32 = TaggedDType(TFLOAT32_TAG, _make_raw_dtype("float32"), lanes=1, torch_dtype=torch.float32)
     tfloat32x2 = TaggedDType(TFLOAT32_TAG, _make_raw_dtype("float32"), lanes=2, torch_dtype=torch.float32)
     tfloat32x4 = TaggedDType(TFLOAT32_TAG, _make_raw_dtype("float32"), lanes=4, torch_dtype=torch.float32)

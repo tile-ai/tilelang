@@ -26,7 +26,7 @@ public:
   Optional<PrimExpr> dst_block;      // Destination block index for cluster copy
   // Annotated source OOB fallback value resolved from the enclosing block.
   Optional<PrimExpr> src_oob_safe_value;
-  // Scheme A dtype tags for src and dst (populated from kDtypeTagsAttr on the
+  // Logical dtype tags for src and dst (populated from kDtypeTagsAttr on the
   // enclosing block).
   Optional<String> src_dtype_tag;
   Optional<String> dst_dtype_tag;

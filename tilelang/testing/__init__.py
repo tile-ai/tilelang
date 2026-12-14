@@ -39,19 +39,13 @@ class Feature:
         self,
         name: str,
         long_name: str,
-        cmake_flag: str | None = None,
-        target_kind_enabled: str | None = None,
         compile_time_check=None,
-        target_kind_hardware: str | None = None,
         run_time_check=None,
         parent_features=None,
     ):
         self.name = name
         self.long_name = long_name
-        self.cmake_flag = cmake_flag
-        self.target_kind_enabled = target_kind_enabled
         self.compile_time_check = compile_time_check
-        self.target_kind_hardware = target_kind_hardware
         self.run_time_check = run_time_check
         if parent_features is None:
             self.parent_features: list[str] = []
@@ -62,8 +56,6 @@ class Feature:
         self._all_features[self.name] = self
 
     def _check_compile_time(self) -> tuple[bool, str | None]:
-        if self.target_kind_enabled is not None and not _tvm_testing_env._runtime_enabled(self.target_kind_enabled):
-            return False, f"{self.long_name} support is not enabled in this build"
         if self.compile_time_check is not None:
             res = self.compile_time_check()
             if isinstance(res, str):
@@ -73,8 +65,6 @@ class Feature:
         return True, None
 
     def _check_run_time(self) -> tuple[bool, str | None]:
-        if self.target_kind_hardware is not None and not _tvm_testing_env._device_exists(self.target_kind_hardware):
-            return False, f"{self.long_name} hardware is not available"
         if self.run_time_check is not None:
             res = self.run_time_check()
             if isinstance(res, str):
@@ -259,15 +249,10 @@ def _ascend_device_available() -> bool:
 
 
 # Registered on the same open registry as requires_cuda/requires_rocm: the
-# Feature constructor publishes itself into Feature._all_features, which is what
-# gives the `ascend` pytest marker, the compile/run split, and `-m ascend`.
-#
-# target_kind_enabled is deliberately unset. For CUDA/Metal/ROCm it gates on
-# TVM_TEST_TARGETS, whose default list has no ascend entry, so setting it would
-# skip every Ascend test unless that variable named ascend. target_kind_hardware
-# is unset too: it would call tvm.device("ascend").exist, and ascend is a
-# TileLang target kind, not a registered TVM runtime ("Unknown optional runtime
-# ascend"). Device availability is checked through torch_npu instead.
+# Feature constructor publishes itself into Feature._all_features, which gives
+# the `ascend` pytest marker, the compile/run split, and `-m ascend`.
+# Compile-time availability probes the Ascend pass-config registry, and runtime
+# device availability goes through torch_npu rather than TVM's runtime registry.
 requires_ascend = Feature(
     "ascend",
     "Ascend",

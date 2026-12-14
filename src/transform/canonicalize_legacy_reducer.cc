@@ -273,7 +273,7 @@ class LegacyReducerCanonicalizer : public StmtExprMutator {
         attrs.Set(attr::kReducerInfoV2, v2_info);
       }
       attrs.erase(tl::attr::kReducerInfo);
-      // Keep Scheme A dtype tags consistent if any legacy reducer carried one.
+      // Keep logical dtype tags consistent if any legacy reducer carried one.
       if (auto tags_raw = attrs.Get(kDtypeTagsAttr)) {
         if (auto tags = tags_raw.value().as<Map<Var, String>>()) {
           Map<Var, String> updated_tags = tags.value();

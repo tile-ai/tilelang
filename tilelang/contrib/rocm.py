@@ -28,11 +28,9 @@ import tvm_ffi
 import tvm_tirx as tvm
 from tvm_tirx.support import utils
 
+from .cc import _py_str
+
 logger = logging.getLogger(__name__)
-
-
-def _py_str(x):
-    return x.decode("utf-8", errors="replace") if isinstance(x, (bytes, bytearray)) else str(x)
 
 
 def find_lld(required=True):

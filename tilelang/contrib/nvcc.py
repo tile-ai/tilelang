@@ -20,11 +20,7 @@ from tvm_tirx.support import utils
 from tvm_tirx.target import Target
 
 from tilelang import logger
-from .cc import get_cplus_compiler
-
-
-def _py_str(x):
-    return x.decode("utf-8", errors="replace") if isinstance(x, (bytes, bytearray)) else str(x)
+from .cc import _py_str, get_cplus_compiler
 
 
 def get_nvcc_subprocess_env() -> dict[str, str] | None:

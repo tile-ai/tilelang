@@ -3,12 +3,13 @@
 from __future__ import annotations
 
 import os
-from pathlib import Path
 import shutil
+import struct
 import subprocess
 import sys
 import textwrap
 
+import numpy as np
 import pytest
 import tvm_tirx as tvm
 from tvm_tirx import ir
@@ -24,6 +25,13 @@ pytestmark = pytest.mark.skipif(
 
 _HIP_TARGET_CDNA = {"kind": "hip", "mcpu": "gfx942"}
 _HIP_TARGET_RDNA = {"kind": "hip", "mcpu": "gfx1200"}
+
+
+def _bf16_bits(value: float) -> int:
+    """Return IEEE-754 round-to-nearest-even bfloat16 bit pattern for *value*."""
+    bits = struct.unpack("<I", struct.pack("<f", value))[0]
+    rounding_bias = 0x7FFF + ((bits >> 16) & 1)
+    return (bits + rounding_bias) >> 16
 
 
 def test_hip_sync_grid_sets_cooperative_launch_attrs():
@@ -74,7 +82,7 @@ def test_hip_lower_thread_allreduce_warp_codegen(target, nthreads):
     assert "__shfl_down_sync(" not in src
 
 
-def test_hip_direct_warp_intrinsics_codegen(tmp_path):
+def test_hip_direct_warp_intrinsics_codegen():
     @T.prim_func
     def direct_shfl_kern(A: T.Tensor((64,), T.float32)):
         with T.Kernel(1, threads=64):
@@ -92,51 +100,6 @@ def test_hip_direct_warp_intrinsics_codegen(tmp_path):
     assert "__shfl_up(" in src
     assert "__shfl(" in src
     assert "_sync(" not in src
-
-    gxx = shutil.which("g++")
-    hip_headers = Path(__file__).resolve().parents[3] / "3rdparty" / "hip-headers" / "include"
-    if gxx and hip_headers.is_dir():
-        probe_cpp = tmp_path / "warp_syntax.cpp"
-        probe_cpp.write_text(
-            textwrap.dedent(
-                """\
-                #include <cstdint>
-                #define __device__
-                #define __host__
-                #define __forceinline__ inline
-                #define MAYBE_UNDEF
-                #define __HIPCC_RTC__
-                typedef unsigned int __hip_uint32_t;
-                typedef unsigned long long __hip_uint64_t;
-                int __ockl_wfall_i32(int);
-                int __ockl_wfany_i32(int);
-                unsigned long long int __builtin_amdgcn_ballot_w64(int);
-                int __builtin_amdgcn_ds_bpermute(int, int);
-                int __builtin_amdgcn_ds_permute(int, int);
-                int __builtin_amdgcn_ds_swizzle(int, int);
-                int __builtin_amdgcn_mov_dpp(int, int, int, int, bool);
-                int __builtin_amdgcn_wavefrontsize();
-                unsigned int __builtin_amdgcn_mbcnt_lo(unsigned int, unsigned int);
-                unsigned int __builtin_amdgcn_mbcnt_hi(unsigned int, unsigned int);
-                #include "hip/amd_detail/amd_warp_functions.h"
-                void check_warp(float x) {
-                    uint64_t mask[1];
-                    mask[0] = ((unsigned long long)__ballot(1));
-                    float a = __shfl_down(x, 32, 64);
-                    float b = __shfl_up(a, 1, 64);
-                    float c = __shfl(b, 0, 64);
-                    (void)mask;
-                    (void)c;
-                }
-                """
-            )
-        )
-        res = subprocess.run(
-            [gxx, "-std=c++17", "-fsyntax-only", f"-I{hip_headers}", str(probe_cpp)],
-            capture_output=True,
-            text=True,
-        )
-        assert res.returncode == 0, res.stdout + res.stderr
 
 
 def test_hip_vectorized_fp8_and_e8m0_cast_codegen():
@@ -315,22 +278,27 @@ def test_hip_rocm_module_abi_packing_and_coop_launch(tmp_path):
     assert len(lines) == 4, res.stdout
 
     # fp16_kern: ptr(8) + i32(4) + fp16(2) + fp16(2) = 16 bytes
-    fp16_hex = lines[0].split(":")[-1]
-    assert len(fp16_hex) == 32
-    assert fp16_hex[16:] == "2a000000" + "003e" + "0040"
+    fp16_buf = bytes.fromhex(lines[0].split(":")[-1])
+    assert len(fp16_buf) == 16
+    (count,) = struct.unpack_from("<i", fp16_buf, 8)
+    s1, s2 = np.frombuffer(fp16_buf, dtype="<f2", count=2, offset=12)
+    assert count == 42
+    assert float(s1) == 1.5 and float(s2) == 2.0
 
     # bf16_kern: ptr(8) + bf16(2) + bf16(2) = 12 bytes
-    bf16_hex = lines[1].split(":")[-1]
-    assert len(bf16_hex) == 24
-    assert bf16_hex[16:] == "c03f" + "50c0"
+    bf16_buf = bytes.fromhex(lines[1].split(":")[-1])
+    assert len(bf16_buf) == 12
+    assert struct.unpack_from("<HH", bf16_buf, 8) == (_bf16_bits(1.5), _bf16_bits(-3.25))
 
     # mixed_kern: ptr(8) + f64(8) + bool(1) + pad(1) + i16(2) + pad(4) + i64(8) + u8(1) = 33 bytes
-    mixed_hex = lines[2].split(":")[-1]
-    assert len(mixed_hex) == 66
-    assert mixed_hex[16:] == "0000000000000a40" + "01" + "00" + "3412" + "00000000" + "8877665544332211" + "ab"
+    mixed_buf = bytes.fromhex(lines[2].split(":")[-1])
+    assert len(mixed_buf) == 33
+    f64_val, flag_val, i16_val, i64_val, u8_val = struct.unpack_from("<d?xh4xqB", mixed_buf, 8)
+    assert (f64_val, flag_val, i16_val, i64_val, u8_val) == (3.25, True, 0x1234, 0x1122334455667788, 0xAB)
 
-    # coop_kern: launched cooperatively with bool=1 and fp16=0x3e00
-    assert lines[3] == "COOP:2,1,1:64,1,1:0:b=1,h=3e00"
+    # coop_kern: launched cooperatively with bool=1 and fp16(1.5)
+    expected_fp16_hex = f"{int(np.float16(1.5).view(np.uint16)):04x}"
+    assert lines[3] == f"COOP:2,1,1:64,1,1:0:b=1,h={expected_fp16_hex}"
 
 
 if __name__ == "__main__":

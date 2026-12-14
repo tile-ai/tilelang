@@ -117,17 +117,6 @@ def _disable_tvm_ffi_torch_c_dlpack(torch_module):
     if is_mps:
         # PyTorch's native exchange API queries a stream handle that MPS cannot provide.
         os.environ.setdefault("TVM_FFI_SKIP_DLPACK_C_EXCHANGE_API", "1")
-    try:
-        from tvm_ffi import _optional_torch_c_dlpack
-    except Exception:
-        return
-
-    # TVM Relax calls this loader directly while importing, bypassing the
-    # tvm-ffi module-level env guard.
-    def _disabled_torch_c_dlpack_extension(*_args, **_kwargs):
-        return None
-
-    _optional_torch_c_dlpack.load_torch_c_dlpack_extension = _disabled_torch_c_dlpack_extension
 
 
 @contextlib.contextmanager
@@ -167,11 +156,11 @@ if not env.is_light_import():
         )
         from . import libinfo
 
-        runtime_library_dirs = get_runtime_library_dirs()
         if sys.platform.startswith("win32"):
             # Make sibling-package DLLs (tvm_ffi, tvm_tirx) discoverable via PATH,
             # then register all native dependency dirs with the secure DLL
             # loader used by Python 3.8+ for absolute-path DLL loads.
+            runtime_library_dirs = get_runtime_library_dirs()
             prepend_dll_search_path(runtime_library_dirs)
             dll_dirs = dict.fromkeys([*libinfo.get_dll_directories(), *runtime_library_dirs])
             _dll_handles = [os.add_dll_directory(p) for p in dll_dirs]

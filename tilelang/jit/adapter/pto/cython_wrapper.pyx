@@ -5,7 +5,7 @@ import ctypes
 from libc.stdint cimport int64_t
 import tvm_ffi
 from tvm_tirx import ir, sym, tirx
-from tilelang.jit.adapter.utils import get_expr_dtype
+from tilelang.language.dtypes import expr_dtype
 
 
 def _substitute_vars(expr, substitutions):
@@ -196,7 +196,7 @@ cdef class PTOKernelWrapper:
                 if var is None or i >= len(tensor_list):
                     continue
                 value = tensor_list[i]
-                var_dtype = get_expr_dtype(var)
+                var_dtype = expr_dtype(var)
                 # ir.IntImm only accepts int/uint/bool dtypes (codes 0, 1, 6).
                 if isinstance(value, int) and var_dtype.type_code in (0, 1, 6):
                     values[var] = int(value)
@@ -208,7 +208,7 @@ cdef class PTOKernelWrapper:
             return
 
         substitutions = {
-            var: ir.IntImm(get_expr_dtype(var), value)
+            var: ir.IntImm(expr_dtype(var), value)
             for var, value in dynamic_values.items()
         }
         analyzer = sym.Analyzer()

@@ -1345,7 +1345,7 @@ void DecodeAscendCopyAnnotations(AscendCopyNode *node) {
 }
 
 // Mirrors ApplyCopyBlockAnnotations in src/op/copy.cc: resolve the annotated
-// source OOB fallback value and Scheme A dtype tags from the enclosing block.
+// source OOB fallback value and logical dtype tags from the enclosing block.
 TileOperator
 ApplyAscendCopyBlockAnnotations(TileOperator tile_op,
                                 BlockAnnotations block_annotations) {

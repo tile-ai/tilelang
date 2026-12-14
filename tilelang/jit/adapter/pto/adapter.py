@@ -16,8 +16,9 @@ from tilelang_pto_wrapper import PTOKernelWrapper
 from tilelang.backend.target import determine_target
 from tilelang.engine.param import KernelParam
 from tilelang.jit.adapter.base import BaseKernelAdapter, CachedTextSource
-from tilelang.jit.adapter.utils import get_output_scalar_dim_map, get_tensor_strides
+from tilelang.jit.adapter.utils import get_output_scalar_dim_map
 from tilelang.language.dtypes import dtype as tl_dtype
+from tilelang.language.utils import get_tensor_strides
 from tilelang.utils.language import prim_expr_equal, retrieve_func_from_module
 
 from .libgen import PTOLibraryGenerator

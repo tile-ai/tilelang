@@ -89,7 +89,7 @@ class GemmBase:
 
     @property
     def a_dtype(self):
-        """A operand dtype (resolving Scheme A dtype_tags if present)."""
+        """A operand dtype (resolving logical dtype tag dtype_tags if present)."""
         dtype_tags = getattr(self.gemm_node, "dtype_tags", None)
         if dtype_tags is not None and self.A in dtype_tags:
             return get_tvm_dtype(dtype_tags[self.A])
@@ -97,7 +97,7 @@ class GemmBase:
 
     @property
     def b_dtype(self):
-        """B operand dtype (resolving Scheme A dtype_tags if present)."""
+        """B operand dtype (resolving logical dtype tag dtype_tags if present)."""
         dtype_tags = getattr(self.gemm_node, "dtype_tags", None)
         if dtype_tags is not None and self.B in dtype_tags:
             return get_tvm_dtype(dtype_tags[self.B])

@@ -121,7 +121,7 @@ public:
   bool isTcgen05_ = false;
   mutable GemmWarpPolicy policy_;
   OpAnnotations annotations_;
-  // Scheme A dtype tags (e.g. "tfloat32", "float4_e2m1_unpacked") keyed by
+  // Logical dtype tags (e.g. "tfloat32", "float4_e2m1_unpacked") keyed by
   // TensorVar, propagated from block annotations or LowerArgs/LayoutInferArgs.
   Map<Var, String> dtype_tags_;
 
@@ -162,7 +162,7 @@ public:
 
   TileOperator Clone() const override;
 
-  // Query Scheme A dtype tag for an operand tensor.
+  // Query logical dtype tag for an operand tensor.
   Optional<String> GetDtypeTag(const tirx::TensorVar &buf) const {
     return GetTensorDtypeTag(dtype_tags_, buf);
   }

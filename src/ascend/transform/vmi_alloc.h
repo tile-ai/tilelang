@@ -156,7 +156,7 @@ inline Var DecodeAllocKindCarrier(const RegionStmtObj *op,
 /*!
  * \brief Check whether a dtype can back a mutable VMI data slot.
  * \param dtype The allocation (possibly vector) dtype.
- * \param dtype_tag Optional Scheme A dtype tag (e.g., "tfloat32").
+ * \param dtype_tag Optional logical dtype tag (e.g., "tfloat32").
  * \return true for numeric, non-bool element types supported by local.var.
  */
 inline bool IsDataElementType(
@@ -227,7 +227,7 @@ inline void ValidateDataSlot(const tirx::TensorVar &tensor,
 /*!
  * \brief Check whether a dtype can back a VMI register array.
  * \param dtype The allocation (vector) dtype.
- * \param dtype_tag Optional Scheme A dtype tag ("tfloat32", "float4_e2m1_unpacked").
+ * \param dtype_tag Optional logical dtype tag ("tfloat32", "float4_e2m1_unpacked").
  * \return true for numeric, non-bool, non-handle element types.
  *
  * Unlike IsDataElementType this keeps every numeric width and lane count the

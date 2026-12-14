@@ -10,8 +10,10 @@ import tvm_ffi
 from tvm_tirx import IRModule, ir, prim, tirx
 from tvm_tirx.target import Target
 
-from tilelang.jit.adapter.utils import get_expr_dtype, get_tensor_strides, pythonic_expr, unwrap_tensor_var
+from tilelang.jit.adapter.utils import pythonic_expr, unwrap_tensor_var
 from tilelang.jit.adapter.wrapper import PREDEF_INIT_FUNC, TLWrapper
+from tilelang.language.dtypes import expr_dtype
+from tilelang.language.utils import get_tensor_strides
 
 
 @dataclass(frozen=True)
@@ -186,7 +188,7 @@ class TLPTOSourceWrapper:
             return mod["main"]
         for _, function in mod.functions.items():
             attr = function.attrs
-            if attr and (attr.get("tirx.is_global_func") or attr.get("tir.is_global_func")):
+            if attr and attr.get("tirx.is_global_func"):
                 return function
         raise ValueError("Cannot find primary function in the module.")
 
@@ -238,7 +240,7 @@ class TLPTOSourceWrapper:
             if not isinstance(element_type, ir.PrimType):
                 raise RuntimeError(f"PTO kernel `{kernel_name}` parameter `{param.name}` has unsupported pointer type `{ty}`.")
             return self._gm_cast_type(element_type.dtype)
-        param_dtype = get_expr_dtype(param)
+        param_dtype = expr_dtype(param)
         if str(param_dtype) == "handle":
             raise RuntimeError(f"PTO kernel `{kernel_name}` parameter `{param.name}` has an unsupported opaque handle type.")
         return self._lookup_type(param_dtype)
@@ -389,14 +391,14 @@ class TLPTOSourceWrapper:
             if tirx.is_tensor_var(param):
                 for dim in param.shape:
                     if isinstance(dim, ir.Var):
-                        unique_push_back(dim.name, str(get_expr_dtype(dim)))
+                        unique_push_back(dim.name, str(expr_dtype(dim)))
 
         # Note: In tensor definitions, any dynamic symbols appearing in strides are listed after those in the shape.
         for param in prim_func.params:
             if tirx.is_tensor_var(param):
                 for stride in get_tensor_strides(param):
                     if isinstance(stride, ir.Var):
-                        unique_push_back(stride.name, str(get_expr_dtype(stride)))
+                        unique_push_back(stride.name, str(expr_dtype(stride)))
 
         return list(dynamic_symbolic_set.items())
 
@@ -422,7 +424,7 @@ class TLPTOSourceWrapper:
                 add_alias(name, info)
             elif isinstance(param, ir.Var):
                 name = param.name
-                c_type = self._lookup_type(get_expr_dtype(param))
+                c_type = self._lookup_type(expr_dtype(param))
                 info = {
                     "name": name,
                     "host_type": c_type,

@@ -10,8 +10,8 @@ from tvm_tirx import ir, tirx
 from tvm_tirx.target import Target
 
 from tilelang.engine.param import KernelParam
-from tilelang.jit.adapter.utils import get_tensor_strides
 from tilelang.jit.adapter.wrapper import TLPyWrapper
+from tilelang.language.utils import get_tensor_strides
 from tilelang.jit.adapter.cutedsl.checks import check_cutedsl_available, fp8_conversion_compile_hint
 from tilelang.jit.adapter.cutedsl.libgen import CuTeDSLLibraryGenerator
 from tilelang.utils.language import retrieve_func_from_module

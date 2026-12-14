@@ -1704,7 +1704,7 @@ void CodeGenTileLangCUDA::EmitCast_(
   PrimType from_ty = value.ty();
   ICHECK_EQ(target_ty.lanes(), from_ty.lanes());
 
-  // Decode optional Scheme A dtype tag and rounding/saturation/rbits hints
+  // Decode optional logical dtype tag and rounding/saturation/rbits hints
   // stashed in `tl.cast` Call attrs (replacing legacy CastNode::annotations).
   auto get_str_anno = [&](const char *key) -> std::string {
     if (auto opt = annos.Get(key)) {
@@ -1734,7 +1734,7 @@ void CodeGenTileLangCUDA::EmitCast_(
   ffi::Optional<PrimExpr> cast_rbits =
       rbits_arg.has_value() ? rbits_arg : get_expr_anno("rbits");
 
-  // Scheme A: explicit cast to tfloat32 via tl.cast(..., tl.cast_dtype="tfloat32")
+  // Explicit cast to tfloat32 via tl.cast(..., tl.cast_dtype="tfloat32")
   if (cast_dtype == tl::kTFloat32Tag) {
     if (cast_round == "rn" && IsFloat(from_ty) && from_ty.bits() == 32) {
       ICHECK(!cast_rbits.has_value())

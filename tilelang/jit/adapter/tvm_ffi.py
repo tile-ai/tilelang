@@ -21,7 +21,7 @@ from tvm_tirx.target import Target
 from tilelang.backend.target import determine_target
 from tilelang.jit.abi import CALLEE_ALLOCATED_OUTPUTS_ATTR
 from tilelang.jit.adapter.base import BaseKernelAdapter, CachedTextSource
-from tilelang.jit.adapter.utils import get_tensor_strides
+from tilelang.language.utils import get_tensor_strides
 from tilelang.utils.language import retrieve_func_from_module
 from tilelang.engine.param import KernelParam
 from tilelang.engine.host_mapped import get_host_mapped_params

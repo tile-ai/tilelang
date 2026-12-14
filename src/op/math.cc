@@ -45,7 +45,7 @@ PrimExpr infinity_op(PrimExpr args, Target) {
   ICHECK_EQ(dtype.lanes(), 1);
 
   // NOTE(wt): Codegen for PrintConst:Inf will handle this based on dtype.
-  // Under Scheme A, tfloat32 is lowered as float32 with a dtype tag, which is
+  // In TileLang, tfloat32 is lowered as float32 with a dtype tag, which is
   // handled by the kDLFloat / 32-bit branch below.
   if (dtype.MatchesCode(DLDataTypeCode::kDLFloat)) {
     if (dtype.bits() == 64 || dtype.bits() == 32 || dtype.bits() == 16) {

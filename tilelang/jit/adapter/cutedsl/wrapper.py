@@ -22,12 +22,12 @@ from tvm_tirx.target import Target
 from tilelang.jit.adapter.wrapper import TLCUDASourceWrapper
 from tilelang.jit.adapter.utils import (
     extract_python_func_declaration,
-    get_expr_dtype,
-    get_tensor_strides,
     parse_tma_descriptor_args,
     pythonic_expr,
     unwrap_tensor_var,
 )
+from tilelang.language.dtypes import expr_dtype
+from tilelang.language.utils import get_tensor_strides
 
 # =============================================================================
 # C++ LAUNCHER TEMPLATES (using named parameters for clarity)
@@ -1186,7 +1186,7 @@ class TLCuTeDSLSourceWrapper(TLCUDASourceWrapper):
                     self._TYPE_MAP.get(param.dtype) or self._TYPE_MAP.get(str(param.dtype)),
                 )
             elif isinstance(param, ir.Var):
-                append(param, self._TYPE_MAP[str(get_expr_dtype(param))])
+                append(param, self._TYPE_MAP[str(expr_dtype(param))])
             else:
                 raise ValueError(f"Unsupported parameter type in primary function: {param}")
 
@@ -1194,12 +1194,12 @@ class TLCuTeDSLSourceWrapper(TLCUDASourceWrapper):
             if tirx.is_tensor_var(param):
                 for value in param.shape:
                     if isinstance(value, ir.Var):
-                        append(value, self._TYPE_MAP.get(str(get_expr_dtype(value)), "int"))
+                        append(value, self._TYPE_MAP.get(str(expr_dtype(value)), "int"))
         for param in self.prim_func.params:
             if tirx.is_tensor_var(param):
                 for value in get_tensor_strides(param):
                     if isinstance(value, ir.Var):
-                        append(value, self._TYPE_MAP.get(str(get_expr_dtype(value)), "int"))
+                        append(value, self._TYPE_MAP.get(str(expr_dtype(value)), "int"))
 
         # T.alloc_global buffers are host allocations that the CUDA host codegen
         # turns into TVMBackendAllocWorkspace; here the Python host allocates them.

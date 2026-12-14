@@ -86,9 +86,6 @@ def host_codegen(
     host_mod = tirx.transform.LowerTVMBuiltin()(host_mod)
     host_mod = tirx.transform.LowerFFIABI()(host_mod)
     host_mod = tilelang.transform.LowerIntrin()(host_mod)
-    combine_context_call = getattr(tirx.transform, "CombineContextCall", None)
-    if combine_context_call is not None:
-        host_mod = combine_context_call()(host_mod)
     if target_host.kind.name == "llvm":
         host_mod = tilelang.transform.UnwrapLexicalAllocScope()(host_mod)
     host_mod = context.preprocess_host_codegen(host_mod)

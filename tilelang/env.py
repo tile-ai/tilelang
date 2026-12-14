@@ -67,7 +67,6 @@ CUTLASS_NOT_FOUND_MESSAGE = "CUTLASS is not installed or found in the expected p
 ", which may lead to compilation bugs when utilize tilelang backend."
 TL_TEMPLATE_NOT_FOUND_MESSAGE = "TileLang is not installed or found in the expected path"
 ", which may lead to compilation bugs when utilize tilelang backend."
-TVM_LIBRARY_NOT_FOUND_MESSAGE = "TVM is not installed or found in the expected path"
 
 TL_ROOT = os.path.dirname(os.path.abspath(__file__))
 # Only expose the internal lib directory to sys.path to avoid shadowing
@@ -112,15 +111,9 @@ def prepend_dll_search_path(paths: list[str]) -> None:
 
 prepend_dll_search_path(TL_LIBS)
 
-# TVM's Python loader (3rdparty/tvm/python/tvm/base.py) ORs ``os.RTLD_LAZY``
-# into ``ctypes.CDLL`` mode unconditionally. Windows has no lazy dlopen mode,
-# so we expose a 0 sentinel to keep ``LoadLibrary``'s default behavior.
-if sys.platform.startswith("win32") and not hasattr(os, "RTLD_LAZY"):
-    os.RTLD_LAZY = 0  # type: ignore[attr-defined]
-
+if sys.platform.startswith("win32"):
     # tvm-ffi's Cython layer defaults to ``Py_BEGIN_ALLOW_THREADS`` around every
-    # global function call (see ``TVM_FFI_RELEASE_GIL_BY_DEFAULT`` in
-    # ``3rdparty/tvm/3rdparty/tvm-ffi/python/tvm_ffi/cython/function.pxi``).
+    # global function call (controlled by ``TVM_FFI_RELEASE_GIL_BY_DEFAULT``).
     # That default contradicts tvm-ffi's own ``TypeTable``/``GlobalFunctionTable``
     # single-threaded contract: with the GIL released, two Python threads can
     # enter the unsynchronized C++ registries concurrently. POSIX hides the race
@@ -387,10 +380,6 @@ class Environment:
     # External library include paths
     CUTLASS_INCLUDE_DIR = EnvVar("TL_CUTLASS_PATH", None)
 
-    # TVM integration
-    TVM_PYTHON_PATH = EnvVar("TVM_IMPORT_PYTHON_PATH", None)
-    TVM_LIBRARY_PATH = EnvVar("TVM_LIBRARY_PATH", None)
-
     # TileLang resources
     TILELANG_TEMPLATE_PATH = EnvVar("TL_TEMPLATE_PATH", None)
     TILELANG_CACHE_DIR = EnvVar("TILELANG_CACHE_DIR", os.path.expanduser("~/.tilelang/cache"))
@@ -452,9 +441,8 @@ class Environment:
         "TILELANG_LAYOUT_COST_MODEL", None
     )  # default for the `tl.layout_cost_model` pass config; unset keeps the built-in default
 
-    # TVM integration
+    # Native library loading
     SKIP_LOADING_TILELANG_SO = EnvVar("SKIP_LOADING_TILELANG_SO", "0")
-    TVM_IMPORT_PYTHON_PATH = EnvVar("TVM_IMPORT_PYTHON_PATH", None)
 
     def _initialize_torch_cuda_arch_flags(self) -> None:
         """
@@ -665,19 +653,6 @@ def get_runtime_library_dirs() -> list[str]:
         pass
     return dirs
 
-
-def prepend_pythonpath(path):
-    if not os.environ.get("PYTHONPATH", None):
-        os.environ["PYTHONPATH"] = path
-    else:
-        os.environ["PYTHONPATH"] = path + os.pathsep + os.environ["PYTHONPATH"]
-
-    sys.path.insert(0, path)
-
-
-# Initialize optional user-supplied TVM path override (external apache-tvm-tirx is imported directly).
-if env.TVM_IMPORT_PYTHON_PATH is not None:
-    prepend_pythonpath(env.TVM_IMPORT_PYTHON_PATH)
 
 # Initialize CUTLASS paths
 if os.environ.get("TL_CUTLASS_PATH", None) is None:

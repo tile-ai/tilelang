@@ -34,13 +34,13 @@ from tvm_tirx.ir import (
 from tvm_tirx.ir._prim_expr_overload import EqualOp, NotEqualOp
 from tvm_tirx.script.ir_builder import AlreadyEmitted, IRBuilder, _ffi_api as _ib_ffi, frame as ib_frame, tirx
 from tvm_tirx.script.ir_builder.base import IRBuilderFrame
-from tvm_tirx.tirx import Function, TensorType, TileLayout, is_tensor_var
-from tvm_tirx.tirx.layout import Axis, Iter
+from tvm_tirx.tirx import Function, TensorType, is_tensor_var
 
 from tilelang import env
 from tilelang.jit.exceptions import EagerJITBuildError, JITNoBuilderError
 from tilelang.language.frame import clear_let_values, register_let_value
 from tilelang.language.kernel import KernelLaunchFrame
+from tilelang.language.utils import get_tensor_strides, make_tile_layout as _make_tile_layout
 from tilelang.utils import side_effect
 
 from .. import dtypes as dt
@@ -128,26 +128,6 @@ def _merge_attr_dicts(target: dict[str, Any], incoming: dict[str, Any]) -> dict[
         else:
             merged[key] = value
     return merged
-
-
-def _make_tile_layout(shape: Sequence[Any], strides: Sequence[Any] | None) -> TileLayout | None:
-    """Build a TIRx TileLayout from explicit shape and strides."""
-    if not strides or len(shape) == 0:
-        return None
-    if len(shape) != len(strides):
-        raise ValueError(f"shape length ({len(shape)}) must match strides length ({len(strides)})")
-    mem_axis = Axis.m
-    iters = [Iter(ext, st, mem_axis) for ext, st in zip(shape, strides)]
-    return TileLayout.from_iters(iters, [])
-
-
-def get_tensor_strides(tensor_var: Var) -> list[Any]:
-    """Extract strides from a TensorVar's TileLayout, or return [] if implicit."""
-    ty = getattr(tensor_var, "ty", None)
-    layout = getattr(ty, "layout", None) if ty is not None else None
-    if isinstance(layout, TileLayout) and len(layout.shard) == len(tensor_var.shape):
-        return [it.stride for it in layout.shard]
-    return []
 
 
 def unwrap_expr(expr) -> Expr | int | float:
@@ -370,7 +350,7 @@ class Builder(BaseBuilder):
         self._loc_token_stack: list[int] = []
         self._span_first_fileline: tuple[str, int] | None = None
         # Deferred RegionStmt attrs (keyed by pre-order tl.kernel_root index)
-        # and Scheme A function-level tl.dtype_tags.
+        # and function-level tl.dtype_tags.
         self._kernel_root_counter: int = 0
         self._region_frame_to_idx: dict[int, int] = {}
         self._pending_region_attrs: dict[int, dict[str, Any]] = {}
@@ -405,11 +385,11 @@ class Builder(BaseBuilder):
         self._pending_region_attrs[idx] = _merge_attr_dicts(existing, attrs)
 
     def record_func_dtype_tag(self, tensor_var: Var, tag: str) -> None:
-        """Record a Scheme A logical dtype tag for a function parameter or top-level tensor."""
+        """Record a logical dtype tag for a function parameter or top-level tensor."""
         self._func_dtype_tags[tensor_var] = tag
 
     def lookup_dtype_tag(self, tensor_var: Var) -> str | None:
-        """Look up a recorded Scheme A logical dtype tag for *tensor_var*."""
+        """Look up a recorded logical dtype tag for *tensor_var*."""
         for k, v in self._func_dtype_tags.items():
             if k.same_as(tensor_var):
                 return v

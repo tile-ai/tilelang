@@ -584,7 +584,7 @@ class OpaqueBlockLower : public StmtExprMutator {
   /*! \brief Local var initializers collected from region annotations. */
   Map<Var, PrimExpr> local_var_init_map_;
 
-  /*! \brief Scheme A dtype tags collected from region annotations. */
+  /*! \brief Logical dtype tags collected from region annotations. */
   Map<Var, String> dtype_tags_;
 
   /*! \brief Cluster dims collected from kernel_root annotations. */

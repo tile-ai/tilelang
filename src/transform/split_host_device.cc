@@ -977,7 +977,7 @@ tirx::Function SplitHostDevice(
   if (auto opt = func->GetAttr<Map<String, Any>>(tl::kSmemAlignmentMap)) {
     splitter->SetSmemAlignmentMap(opt.value());
   }
-  // Propagate Scheme A dtype tags onto the device kernel.
+  // Propagate logical dtype tags onto the device kernel.
   if (auto opt = func->GetAttr<Map<Var, String>>(tl::kDtypeTagsAttr)) {
     splitter->SetDtypeTags(opt.value());
   }

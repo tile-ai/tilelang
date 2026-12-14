@@ -557,21 +557,17 @@ class JITImpl(Generic[_P, _KP, _T, _Ret]):
         self._call_form_cache: _CallFormCache = _CallFormCache()
         self._tuner_cache: dict[tuple, Kernel] = {}
 
-    def _get_frontend_target_context(self):
-        return nullcontext()
-
     def get_tir(self, *args: _P.args, **kwargs: _P.kwargs) -> Function:
         """
         Retrieve a TIR (Tensor Intermediate Representation) Function from the stored callable or object.
         """
         self.initialize_jit_mode(*args, **kwargs)
-        with self._get_frontend_target_context():
-            if isinstance(self.func, Function):
-                tir = self.func
-            elif callable(self.func):
-                tir = self.func(*args, **kwargs)
-            else:
-                raise ValueError(f"Invalid function type: {type(self.func)}")
+        if isinstance(self.func, Function):
+            tir = self.func
+        elif callable(self.func):
+            tir = self.func(*args, **kwargs)
+        else:
+            raise ValueError(f"Invalid function type: {type(self.func)}")
         assert isinstance(tir, Function), f"target function must be a Function but got {type(tir)}"
         return tir
 
