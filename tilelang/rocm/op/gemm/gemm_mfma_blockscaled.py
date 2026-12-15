@@ -26,7 +26,8 @@ class GemmMFMABlockScaled(GemmBlockScaledMixin, GemmMFMA):
     row-major uint8 E8M0 scales, and one scale byte per 32 K elements.
     Each scale region is the physical staged window for the corresponding
     A/B tile; its K minimum locates the first staged scale.  ``sf_k_start``
-    remains the logical global K coordinate and only selects the ISA phase.
+    is the logical global K coordinate and may be symbolic (e.g. a pipelined
+    K-loop); it is only checked for 128 alignment.
     Unsupported targets or representations are rejected rather than falling
     back to an unscaled GEMM.
     """
@@ -65,16 +66,20 @@ class GemmMFMABlockScaled(GemmBlockScaledMixin, GemmMFMA):
                 raise ValueError(f"ROCm block-scaled MFMA requires {name} in shared memory")
             if str(buffer.dtype) != "uint8":
                 raise ValueError(f"ROCm block-scaled MFMA requires uint8 E8M0 {name}, got {buffer.dtype}")
-            if len(region.region) != 2:
-                raise ValueError(f"ROCm block-scaled MFMA requires 2D {name}[row, k/32]")
+            if len(region.region) < 2:
+                raise ValueError(f"ROCm block-scaled MFMA requires {name}[..., row, k/32]")
+            # Leading dimensions (e.g. pipeline stages) must select a single
+            # 2D slice; only reject extents provably different from 1.
+            if any(analyzer.can_prove(r.extent != 1) for r in region.region[:-2]):
+                raise ValueError(f"ROCm block-scaled MFMA requires unit extents in the leading {name} dimensions")
             row_extent = region.region[-2].extent
             if isinstance(row_extent, tirx.IntImm) and int(row_extent) < rows:
                 raise ValueError(f"ROCm block-scaled MFMA requires at least {rows} {name} rows")
             k_extent = region.region[-1].extent
             if analyzer.can_prove(k_extent < required_scale_cols):
                 raise ValueError(f"ROCm block-scaled MFMA requires at least {required_scale_cols} {name} scale columns")
-        if not isinstance(self.sf_k_start, tirx.IntImm) or int(self.sf_k_start) % 128 != 0:
-            raise ValueError("ROCm block-scaled MFMA currently requires a constant k_start aligned to 128")
+        if analyzer.can_prove(tirx.floormod(self.sf_k_start, 128) != 0):
+            raise ValueError("ROCm block-scaled MFMA requires k_start aligned to 128")
 
     def _make_emitter(self, target: Target, thread_nums: int, thread_var: tirx.Var | None = None):
         m_warp, n_warp = self.policy.compute_warp_partition(
@@ -156,8 +161,6 @@ class GemmMFMABlockScaled(GemmBlockScaledMixin, GemmMFMA):
                     C_buf,
                     SFA_local,
                     SFB_local,
-                    k_inner=ki,
-                    k_start=self.sf_k_start,
                 )
 
         return _Simplify(_gemm_ss_blockscaled, inline_let=True)
