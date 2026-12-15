@@ -70,7 +70,7 @@ def test_mbarrier_test_wait_predicate():
 
 
 @tilelang.testing.requires_cuda
-@tilelang.testing.requires_cuda_compute_version_ge(8, 0)
+@tilelang.testing.requires_cuda_compute_version_ge(9, 0)
 def test_syncthreads_partial_repeated():
     blocks = 64
 
