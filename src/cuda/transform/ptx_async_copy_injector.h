@@ -10,6 +10,11 @@ struct PTXAsyncCopyInjectResult {
   bool injected_ptx_async_copy{false};
 };
 
+struct AsyncCopyCandidateSummary {
+  bool may_use_cp_async{false};
+  bool has_sync_shared_write{false};
+};
+
 /*! \brief Inject PTX cp.async lowering patterns into a statement.
  *
  * This is the statement-level entrypoint used by other transforms to apply the
@@ -20,6 +25,17 @@ struct PTXAsyncCopyInjectResult {
 PTXAsyncCopyInjectResult
 InjectPTXAsyncCopy(const tvm::tirx::Stmt &body,
                    bool async_without_async_commit_wait = false);
+
+/*! \brief Classify shared-memory stores in a pre-lowering SIMT producer stmt.
+ *
+ * Uses the same zero-fill global-load matcher as PTXAsyncCopyInjector so warp
+ * specialization can tell when a SIMT producer contains stores that cannot
+ * lower to cp.async (e.g. type conversions or arithmetic) and therefore need a
+ * synchronous mbarrier release.
+ */
+AsyncCopyCandidateSummary
+AnalyzeAsyncCopyCandidates(const tvm::tirx::Stmt &stmt,
+                           bool enable_async_copy = true);
 
 } // namespace tl
 } // namespace tvm
