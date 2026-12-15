@@ -18,6 +18,7 @@ import tilelang.ascend.aicpu.language as T
 
 N = T.dynamic("n", "int64")
 
+
 @T.prim_func
 def prefix(lengths: T.Tensor((N,), T.int64), starts: T.Tensor((N,), T.int64)):
     with T.Kernel(1):
@@ -25,6 +26,7 @@ def prefix(lengths: T.Tensor((N,), T.int64), starts: T.Tensor((N,), T.int64)):
         for i in T.serial(N):
             starts[i] = offset
             offset += lengths[i]
+
 
 kernel = tilelang.compile(prefix, target="ascend_aicpu", out_idx=1)
 starts = kernel(lengths)  # lengths is an NPU tensor
