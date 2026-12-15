@@ -2121,11 +2121,12 @@ void CodeGenTileLangCuTeDSL::Dispatch_(const CallObj *op,
                         IsFloat16(dtype) || IsBFloat16(dtype) ||
                         dtype == PrimType::Float(32) ||
                         dtype == PrimType::Float(64);
-    ICHECK(has_overload) << "T.__ldg has no CUDA __ldg overload for " << dtype;
+    ICHECK(has_overload) << "T.__ldg has no CUDA __ldg overload for "
+                         << dtype->dtype;
     TensorVar buf = load->source.as_or_throw<TensorVar>();
     ICHECK(buf.dtype() == dtype)
         << "T.__ldg expects the load dtype to match the buffer dtype "
-        << buf.dtype() << ", but got " << dtype;
+        << buf.dtype()->dtype << ", but got " << dtype->dtype;
     os << "tl.__ldg("
        << GetBufferPtr_(buf, LinearizeBufferIndices_(buf, load->indices))
        << ", " << DTypeToString(dtype) << ")";
@@ -2156,7 +2157,7 @@ void CodeGenTileLangCuTeDSL::Dispatch_(const CallObj *op,
     PrimType op_ty = op->ty.as_or_throw<PrimType>();
     ICHECK(op_ty == PrimType::UInt(32, lanes))
         << "T." << name.substr(3) << " must return "
-        << PrimType::UInt(32, lanes) << ", but got " << op_ty;
+        << PrimType::UInt(32, lanes)->dtype << ", but got " << op_ty->dtype;
     if (is_global) {
       ICHECK(op->args.size() == 1U || op->args.size() == 2U)
           << "T." << name.substr(3)
@@ -2207,17 +2208,18 @@ void CodeGenTileLangCuTeDSL::Dispatch_(const CallObj *op,
               value_dtype == PrimType::Float(64)))
           << "T." << name.substr(3)
           << " expects a scalar value convertible to uint32, but got "
-          << value_dtype;
+          << value_dtype->dtype;
       if (value_dtype != PrimType::UInt(32)) {
         value = prim::Cast(PrimType::UInt(32), value);
       }
     } else if (bits == 256) {
       ICHECK_EQ(value_dtype.bits() * value_dtype.lanes(), 256)
-          << "T.stg256 expects a 256-bit value, but got " << value_dtype;
+          << "T.stg256 expects a 256-bit value, but got " << value_dtype->dtype;
     } else {
       ICHECK(value_dtype == PrimType::UInt(32, bits / 32))
           << "T." << name.substr(3) << " expects a "
-          << PrimType::UInt(32, bits / 32) << " value, but got " << value_dtype;
+          << PrimType::UInt(32, bits / 32)->dtype << " value, but got "
+          << value_dtype->dtype;
     }
     std::string ptr = PrintBytePointerExpr_(op->args[0]);
     std::string value_str = PrintExpr_(value);

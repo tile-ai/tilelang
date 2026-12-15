@@ -19,7 +19,9 @@ namespace {
 
 int GetCudaArchInt(Target target) {
   auto s = target->GetAttr<ffi::String>("arch");
-  ICHECK(s.has_value());
+  if (!s.has_value()) {
+    return 0;
+  }
   const std::string arch_str = s.value();
   ICHECK(arch_str.size() >= 3);
   ICHECK_EQ(arch_str.compare(0, 3, "sm_"), 0)

@@ -967,13 +967,17 @@ private:
   MakeAllocateAnnotations(const StorageEntry *entry,
                           const Var &buffer_var) const {
     ffi::Map<ffi::String, ffi::Any> annotations;
-    // Preserve kLocalVarInit / kVolatile from constituent allocs.
-    for (const BindObj *alloc : entry->allocs) {
+    // Preserve kLocalVarInit from the winning allocation (first constituent)
+    // and kVolatile from any constituent allocation.
+    for (size_t i = 0; i < entry->allocs.size(); ++i) {
+      const BindObj *alloc = entry->allocs[i];
       if (const auto *call = alloc->value.as<CallObj>();
           call && call->attrs.has_value()) {
         if (const auto *dict = call->attrs.value().as<DictAttrsObj>()) {
-          if (auto init_val = dict->dict.Get(tl::attr::kLocalVarInit)) {
-            annotations.Set(tl::attr::kLocalVarInit, *init_val);
+          if (i == 0) {
+            if (auto init_val = dict->dict.Get(tl::attr::kLocalVarInit)) {
+              annotations.Set(tl::attr::kLocalVarInit, *init_val);
+            }
           }
           if (dict->dict.count(tvm::tirx::attr::kVolatile.name)) {
             annotations.Set(tvm::tirx::attr::kVolatile.name, true);
@@ -1291,8 +1295,6 @@ private:
           StorageEntry *dst_entry = nullptr;
 
           if (detect_inplace && !RequiresExactAllocation(call) &&
-              GetMemoryAllocProperty(storage_scope) !=
-                  MemoryAllocProperty::kSeparateAllocations &&
               (GetMemoryAllocProperty(storage_scope) !=
                    MemoryAllocProperty::kSingleAllocation ||
                tensor_ty->ConstantAllocationSize().value_or(0) > 0)) {

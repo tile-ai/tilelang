@@ -1153,10 +1153,11 @@ std::string CodeGenTileLangHIP::CastFromTo(std::string value,
   if (from == target)
     return value;
   std::ostringstream os;
-  if (target.IsScalar() && IsFloat8(target) && !IsFloat8E8M0FNU(target)) {
+  if (target.IsScalar() && IsFloat8(target)) {
     this->PrintType(target, os);
     os << "(";
-    if (IsFloat(from) && from.bits() == 32) {
+    if (IsFloat(from) &&
+        (from.bits() == 32 || (from.bits() == 64 && IsFloat8E8M0FNU(target)))) {
       os << value;
     } else {
       os << "(float)(" << value << ")";

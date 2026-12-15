@@ -755,6 +755,39 @@ private:
     return expr;
   }
 
+  Expr MakeLinearTmaBasePtr(const TensorVar &old_buf, const TensorVar &new_buf,
+                            const Array<PrimExpr> &indices, const Type &ptr_ty,
+                            const Location &loc) {
+    PrimType idx_ty = old_buf.ty()->DefaultIndexType();
+    for (const PrimExpr &idx : indices) {
+      if (idx.ty().bits() > idx_ty.bits()) {
+        idx_ty = idx.ty();
+      }
+    }
+    auto cast_idx = [&](const PrimExpr &e) -> PrimExpr {
+      return e.ty() == idx_ty ? e : prim::cast(e, idx_ty);
+    };
+    PrimExpr elem_offset = MakeZero(idx_ty);
+    if (auto matched = tirx::MatchShapeStridePattern(old_buf.ty())) {
+      Array<PrimExpr> strides = matched.value().get<1>();
+      elem_offset = cast_idx(matched.value().get<2>());
+      for (size_t i = 0; i < indices.size(); ++i) {
+        elem_offset = elem_offset + cast_idx(indices[i]) * cast_idx(strides[i]);
+      }
+    } else {
+      Array<PrimExpr> old_shape = old_buf.shape();
+      PrimExpr stride = MakeConst(idx_ty, 1);
+      for (size_t i = indices.size(); i > 0; --i) {
+        elem_offset = elem_offset + cast_idx(indices[i - 1]) * stride;
+        stride = stride * cast_idx(old_shape[i - 1]);
+      }
+    }
+    PrimExpr byte_offset = analyzer_->Simplify(ElemOffsetToByteOffset(
+        analyzer_->Simplify(elem_offset), old_buf.dtype()));
+    return MakePtrByteOffset(ptr_ty, new_buf.data(), std::move(byte_offset),
+                             loc);
+  }
+
   AccessPtrResult
   HandleAccessPtrAndOffset(const Expr &access_ptr,
                            const Optional<PrimExpr> &offset = std::nullopt) {
@@ -801,14 +834,19 @@ private:
           RemapAccessPtrType(access_ptr_call->ty, remap_key, new_buffer);
 
       if (in_tma_context_) {
-        Array<Expr> new_args = {TensorLoad(new_buffer, indices, load->loc)};
         if (buffer_remap_.count(remap_key)) {
           layout_remap_.Set(new_buffer, layout.value());
         }
         result.rewritten = true;
-        result.expr = Call(new_ret_ty, access_ptr_call->op, std::move(new_args),
-                           access_ptr_call->attrs, access_ptr_call->ty_args,
-                           access_ptr_call->loc);
+        if (CanProveShapeEqual(old_shape, new_shape, analyzer_)) {
+          Array<Expr> new_args = {TensorLoad(new_buffer, indices, load->loc)};
+          result.expr = Call(new_ret_ty, access_ptr_call->op,
+                             std::move(new_args), access_ptr_call->attrs,
+                             access_ptr_call->ty_args, access_ptr_call->loc);
+        } else {
+          result.expr = MakeLinearTmaBasePtr(buf, new_buffer, indices,
+                                             new_ret_ty, load->loc);
+        }
         return result;
       }
 
@@ -873,8 +911,11 @@ private:
             RemapAccessPtrType(access_ptr_call->ty, remap_key, new_buffer);
 
         if (in_tma_context_) {
-          Array<Expr> new_args = {TensorLoad(new_buffer, indices, load->loc),
-                                  extent, rw_mask};
+          Expr new_base = CanProveShapeEqual(old_shape, new_shape, analyzer_)
+                              ? Expr(TensorLoad(new_buffer, indices, load->loc))
+                              : MakeLinearTmaBasePtr(buf, new_buffer, indices,
+                                                     new_ret_ty, load->loc);
+          Array<Expr> new_args = {std::move(new_base), extent, rw_mask};
           if (buffer_remap_.count(remap_key)) {
             layout_remap_.Set(new_buffer, layout.value());
           }

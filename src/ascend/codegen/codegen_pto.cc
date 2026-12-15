@@ -8541,6 +8541,7 @@ void CodeGenTileLangPTO::Dispatch_(const BindObj *op) {
   } else {
     vid = AllocVarID(op->var.get());
   }
+  PrintIndent();
   PrintSSAAssign(vid, PrintExpr_(op->value), op->var->ty);
 }
 

@@ -110,24 +110,32 @@ private:
           if (s_min < 0) {
             if (base_min == sym::ConstIntBound::kNegInf ||
                 s_min == sym::ConstIntBound::kNegInf ||
-                (lanes - 1 > 0 &&
-                 s_min <
-                     (sym::ConstIntBound::kNegInf - base_min) / (lanes - 1))) {
+                (lanes > 1 &&
+                 s_min < sym::ConstIntBound::kNegInf / (lanes - 1))) {
               lower = sym::ConstIntBound::kNegInf;
             } else {
-              lower += s_min * (lanes - 1);
+              int64_t delta = s_min * (lanes - 1);
+              if (base_min < sym::ConstIntBound::kNegInf - delta) {
+                lower = sym::ConstIntBound::kNegInf;
+              } else {
+                lower = base_min + delta;
+              }
             }
           }
           int64_t upper = base_max;
           if (s_max > 0) {
             if (base_max == sym::ConstIntBound::kPosInf ||
                 s_max == sym::ConstIntBound::kPosInf ||
-                (lanes - 1 > 0 &&
-                 s_max >
-                     (sym::ConstIntBound::kPosInf - base_max) / (lanes - 1))) {
+                (lanes > 1 &&
+                 s_max > sym::ConstIntBound::kPosInf / (lanes - 1))) {
               upper = sym::ConstIntBound::kPosInf;
             } else {
-              upper += s_max * (lanes - 1);
+              int64_t delta = s_max * (lanes - 1);
+              if (base_max > sym::ConstIntBound::kPosInf - delta) {
+                upper = sym::ConstIntBound::kPosInf;
+              } else {
+                upper = base_max + delta;
+              }
             }
           }
 

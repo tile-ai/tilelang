@@ -167,7 +167,7 @@ class Analyzer:
             self.loop_stack.clear()
 
             def _visit_region(stmt: ir.RegionStmt, visitor):
-                if isinstance(stmt.op, ir.Op) and stmt.op.name == "tirx.launch_thread" and len(stmt.args) >= 2:
+                if isinstance(stmt.op, ir.Op) and stmt.op.name in ("tirx.launch_thread", "tl.grid_launch") and len(stmt.args) >= 2:
                     tag_arg = stmt.args[0]
                     thread_tag = tag_arg.value if isinstance(tag_arg, ir.StringImm) else str(tag_arg)
                     if thread_tag in self.block_counts:
