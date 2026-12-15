@@ -1,4 +1,6 @@
+import tvm_ffi
 import tvm_tirx as tvm
+from tilelang.language.utils import make_tile_layout
 import tilelang.language as T
 import tilelang.testing
 import tilelang
@@ -23,13 +25,13 @@ def test_scalar_parameter_output_shapes(backend, rows, trailing_shape, cached, m
 
     size = tvm.tirx.Var("rows", "int64")
     other_size = tvm.tirx.Var("rows", "int64")
-    outputs = [tvm.tirx.decl_buffer((dim, *trailing_shape), "float32", name=name) for dim, name in ((size, "first"), (other_size, "last"))]
-    source = tvm.tirx.decl_buffer((16,), "float32", name="source")
-    buffers = [outputs[0], source, outputs[1]]
-    func = tvm.tirx.PrimFunc(
-        [outputs[0].data, size, source.data, outputs[1].data, other_size],
-        tvm.tirx.Evaluate(0),
-        buffer_map={buffer.data: buffer for buffer in buffers},
+    outputs = [
+        tvm.tirx.Var(name, tvm.tirx.TensorType((dim, *trailing_shape), "float32")) for dim, name in ((size, "first"), (other_size, "last"))
+    ]
+    source = tvm.tirx.Var("source", tvm.tirx.TensorType((16,), "float32"))
+    func = tvm.tirx.Function(
+        [outputs[0], size, source, outputs[1], other_size],
+        tvm.ir.Evaluate(0),
     )
     adapter = Adapter.__new__(Adapter)
     adapter.ir_module = tvm.IRModule({"main": func})
@@ -56,9 +58,7 @@ def test_scalar_parameter_output_shapes(backend, rows, trailing_shape, cached, m
     if cached:
         params = load_kernel_params(dump_kernel_params(params))
     adapter.params = params
-    devices = {
-        func.buffer_map[param].name: (index, torch.device("cpu")) for index, param in enumerate(func.params) if param in func.buffer_map
-    }
+    devices = {param.name: (index, torch.device("cpu")) for index, param in enumerate(func.params) if tvm.tirx.is_tensor_var(param)}
 
     if cached:
         # Exercise cached adapter initialization as well as the wrapper itself.
@@ -114,12 +114,11 @@ def test_scalar_parameter_output_shape_disk_cache(tmp_path, monkeypatch):
 
     monkeypatch.setattr(env, "TILELANG_CACHE_DIR", str(tmp_path / "cache"))
     rows = tvm.tirx.Var("rows", "int64")
-    output = tvm.tirx.decl_buffer((rows,), "float32", name="output")
-    source = tvm.tirx.decl_buffer((1,), "float32", name="source")
-    func = tvm.tirx.PrimFunc(
-        [rows, output.data, source.data],
-        tvm.tirx.Evaluate(0),
-        buffer_map={output.data: output, source.data: source},
+    output = tvm.tirx.Var("output", tvm.tirx.TensorType((rows,), "float32"))
+    source = tvm.tirx.Var("source", tvm.tirx.TensorType((1,), "float32"))
+    func = tvm.tirx.Function(
+        [rows, output, source],
+        tvm.ir.Evaluate(0),
     ).with_attr("global_symbol", "main")
     params = [KernelParam.from_var(rows), KernelParam.from_buffer(output), KernelParam.from_buffer(source)]
     lib_path = tmp_path / "kernel.so"
@@ -163,11 +162,9 @@ def test_cython_dynamic_symbol_shared_by_shape_and_stride(present):
     from tilelang.jit.adapter.cython.adapter import CythonKernelAdapter, CythonKernelWrapper
 
     size = tvm.tirx.Var("size", "int64")
-    a_buffer = tvm.tirx.decl_buffer((2, 3), "float32", name="A", strides=(size, 1))
-    b_buffer = tvm.tirx.decl_buffer((size,), "float32", name="B")
-    func = tvm.tirx.PrimFunc(
-        [a_buffer.data, b_buffer.data], tvm.tirx.Evaluate(0), buffer_map={a_buffer.data: a_buffer, b_buffer.data: b_buffer}
-    )
+    a_buffer = tvm.tirx.Var("A", tvm.tirx.TensorType((2, 3), "float32", layout=make_tile_layout((2, 3), strides=(size, 1))))
+    b_buffer = tvm.tirx.Var("B", tvm.tirx.TensorType((size,), "float32"))
+    func = tvm.tirx.Function([a_buffer, b_buffer], tvm.ir.Evaluate(0))
     adapter = CythonKernelAdapter.__new__(CythonKernelAdapter)
     adapter.ir_module = tvm.IRModule({"main": func})
     adapter.result_idx = []
@@ -206,10 +203,10 @@ def test_host_mapped_wrapper_keeps_default_cuda_resolver(monkeypatch):
     from tilelang.engine.param import KernelParam
     from tilelang.jit.adapter.cython.adapter import CythonKernelWrapper
 
-    buffer = tvm.tirx.decl_buffer((1,), "float32")
+    buffer = tvm.tirx.Var("buffer", tvm.tirx.TensorType((1,), "float32"))
     params = [KernelParam.from_buffer(buffer)]
     lookup = Mock(return_value=lambda pointer: ctypes.c_void_p(pointer.value + 128))
-    monkeypatch.setattr(tvm, "get_global_func", lookup)
+    monkeypatch.setattr(tvm_ffi, "get_global_func", lookup)
     lib = SimpleNamespace(call=Mock(return_value=0))
     wrapper = CythonKernelWrapper([], params, lib, host_mapped_indices=[0])
     wrapper.set_dynamic_symbolic_map({})

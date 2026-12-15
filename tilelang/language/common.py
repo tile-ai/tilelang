@@ -273,6 +273,7 @@ _LOCAL_EXPORTS = (
     "copy",
     "cummax",
     "cumsum",
+    "dp4a",
     "dynamic",
     "symbolic",
     "empty",

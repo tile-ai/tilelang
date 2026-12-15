@@ -17,7 +17,7 @@ from tilelang.autotuner.param import (
 )
 from tilelang.engine.param import KernelParam
 from tilelang.env import env
-import tvm_tirx as tvm
+import tvm_ffi
 
 
 class _FakeAdapter:
@@ -36,7 +36,7 @@ class _FakeKernel:
         self.execution_backend = execution_backend
         self.adapter = _FakeAdapter(libpath)
         self.kernel_source = "// device kernel"
-        self.params = [KernelParam(tvm.DataType("float32"), [4])]
+        self.params = [KernelParam(tvm_ffi.dtype("float32"), [4])]
 
 
 def _fake_func():

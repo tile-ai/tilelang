@@ -82,7 +82,7 @@ def _make_float_payload_kernel():
 
 
 def _lower_cuda_source(func, target=_SM90_TARGET) -> str:
-    with tvm.transform.PassContext(), tvm.target.Target(target):
+    with tvm.transform.PassContext():
         artifact = tilelang.lower(func, target=target)
     assert artifact.kernel_source is not None
     return artifact.kernel_source
@@ -98,17 +98,17 @@ def _cache_key(func) -> str:
     )
 
 
-def _iket_calls(func) -> list[tvm.tirx.Call]:
+def _iket_calls(func) -> list[tvm.ir.Call]:
     calls = []
 
     def collect(node):
-        if not isinstance(node, tvm.tirx.Call) or not node.args:
+        if not isinstance(node, tvm.ir.Call) or not node.args:
             return
         extern_name = node.args[0]
-        if isinstance(extern_name, tvm.tirx.StringImm) and extern_name.value.startswith("TL_IKET_EVENT"):
+        if isinstance(extern_name, tvm.ir.StringImm) and extern_name.value.startswith("TL_IKET_EVENT"):
             calls.append(node)
 
-    tvm.tirx.stmt_functor.post_order_visit(func.body, collect)
+    tvm_ffi.structural_walk(func.body, collect)
     return calls
 
 
@@ -134,7 +134,7 @@ def test_event_metadata_is_preserved_in_tir_and_injected_source():
 
     calls = _iket_calls(kernel)
     assert len(calls) == 3
-    assert sum(isinstance(arg, tvm.tirx.StringImm) for call in calls for arg in call.args[1:]) >= 2
+    assert sum(isinstance(arg, tvm.ir.StringImm) for call in calls for arg in call.args[1:]) >= 2
     assert _IKET_SOURCE_MARKER in source
     assert "__iket_meta_info" in source
     assert "__iket_evt_decl_compute_phase" in source
@@ -171,7 +171,7 @@ def test_prebuilt_payload_primfunc_enables_runtime_payloads_during_lowering():
     calls = _iket_calls(kernel)
     assert len(calls) == 1
     assert calls[0].args[0].value == "TL_IKET_EVENT_PAYLOAD_F32"
-    assert isinstance(calls[0].args[-1], tvm.tirx.StringImm)
+    assert isinstance(calls[0].args[-1], tvm.ir.StringImm)
 
     with iket.session(runtime_payloads=True):
         source = _lower_cuda_source(kernel)
@@ -203,7 +203,7 @@ def test_prebuilt_primfunc_keeps_metadata_when_session_resets_registry():
     kernel = _make_mark_kernel("parsed_before_session")
     calls = _iket_calls(kernel)
     assert len(calls) == 1
-    assert isinstance(calls[0].args[-1], tvm.tirx.StringImm)
+    assert isinstance(calls[0].args[-1], tvm.ir.StringImm)
 
     # session() resets process-local state by default. The generated source must
     # therefore recover its metadata from the already parsed PrimFunc.

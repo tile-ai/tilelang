@@ -2,6 +2,7 @@ import pytest
 
 import tilelang.testing
 import tilelang.language as T
+import tvm_ffi
 import tvm_tirx as tvm
 from examples.dequantize_gemm.quantize import _tir_u8_to_f4_to_bf16
 
@@ -30,13 +31,13 @@ def test_u8_to_f4_to_bf16_traces_symbolic_exponent_clamp(use_buffer_scale):
                 )
 
     min_nodes = []
-    tvm.tirx.stmt_functor.post_order_visit(
+    tvm_ffi.structural_walk(
         main.body,
-        lambda node: min_nodes.append(node) if isinstance(node, tvm.tirx.Min) else None,
+        lambda node: min_nodes.append(node) if isinstance(node, tvm.prim.Min) else None,
     )
 
     assert len(min_nodes) == 1
-    assert min_nodes[0].dtype == T.uint16
+    assert min_nodes[0].ty.dtype == T.uint16
 
 
 if __name__ == "__main__":

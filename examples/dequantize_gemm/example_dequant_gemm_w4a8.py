@@ -1,16 +1,16 @@
 import tilelang
 import tilelang.language as T
 from tilelang.autotuner import *
-from tvm import tirx
+from tvm_tirx import tirx
 import itertools
 import torch
 import argparse
 
 
-def _tir_u8_to_i4_to_i8(nbit: int, val: tirx.PrimExpr, pos: tirx.PrimExpr, dtype: str):
+def _tir_u8_to_i4_to_i8(nbit: int, val: T.PrimExpr, pos: T.PrimExpr, dtype: str):
     assert nbit == 4
     assert dtype == T.int8
-    assert val.dtype == T.uint8
+    assert val.ty.dtype == T.uint8
 
     mask = tirx.const((1 << nbit) - 1, T.uint8)
 

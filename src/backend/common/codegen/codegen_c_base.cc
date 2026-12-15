@@ -451,6 +451,9 @@ void CodeGenC::RegisterHandleTypeFromPointer(const tvm::Var &var,
   const auto *pointer_type = (*value)->ty.as<PtrTypeObj>();
   if (!pointer_type)
     return;
+  if (pointer_type->scope == runtime::MemoryScope::Get("grid_constant")) {
+    return;
+  }
   const auto *value_dtype = pointer_type->element_type.as<PrimTypeObj>();
   if (!value_dtype)
     return;
@@ -749,7 +752,9 @@ void CodeGenC::PrintCallExtern(Type ret_type, ffi::String global_symbol,
                                const ffi::Array<Expr> &args,
                                bool skip_first_arg,
                                std::ostream &os) { // NOLINT(*)
-  bool cast_pointer_return = ret_type.as<PtrTypeObj>();
+  const auto *ret_ptr = ret_type.as<PtrTypeObj>();
+  bool cast_pointer_return =
+      ret_ptr != nullptr && !IsVoidType(ret_ptr->element_type);
   if (cast_pointer_return) {
     os << "((";
     PrintType(ret_type, os);

@@ -36,7 +36,7 @@ def dp4a(A: BufferLikeType, B: BufferLikeType, C: BufferLikeType) -> Expr:
     if c_dtype != int32:
         raise ValueError(f"dp4a requires an int32 accumulator, got C.dtype='{c_dtype}'")
     return call_extern(
-        "handle",
+        "void",
         "DP4A",
         access_ptr(A, "r"),
         access_ptr(B, "r"),

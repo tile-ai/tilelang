@@ -106,7 +106,7 @@ def range_pop(name: str | None = None):
     started = stack.pop()
     if name is not None and name != started:
         raise RuntimeError(f"iket.range_pop({name!r}) does not match active range {started!r}")
-    return call_extern("handle", _EVENT_EXTERN, _RANGE_END_EVENT_ID)
+    return call_extern("void", _EVENT_EXTERN, _RANGE_END_EVENT_ID)
 
 
 def range_start(name: str, payload: Any = None):
@@ -196,9 +196,9 @@ def _validate_payload_compat(event: Event, payload_spec: PayloadSpec | None) -> 
 def _event_call(event: Event, payload_spec: PayloadSpec | None):
     token = encode_event(event)
     if payload_spec is None:
-        return call_extern("handle", _EVENT_EXTERN, event.event_id, token)
+        return call_extern("void", _EVENT_EXTERN, event.event_id, token)
     extern = _EVENT_PAYLOAD_F32_EXTERN if payload_spec.dtype == "float32" else _EVENT_PAYLOAD_U32_EXTERN
-    return call_extern("handle", extern, event.event_id, payload_spec.expr, token)
+    return call_extern("void", extern, event.event_id, payload_spec.expr, token)
 
 
 def _infer_payload_dtype(expr: Any) -> str:

@@ -646,7 +646,7 @@ def get_runtime_library_dirs() -> list[str]:
     try:
         from tvm_tirx import config as tvm_tirx_config
 
-        tirx_lib_dir = tvm_tirx_config.libdir()
+        tirx_lib_dir = tvm_tirx_config.configuration().get("library_dir")
         if tirx_lib_dir and os.path.isdir(tirx_lib_dir):
             dirs.append(tirx_lib_dir)
     except Exception:

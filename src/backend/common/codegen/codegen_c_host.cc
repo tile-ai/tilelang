@@ -263,6 +263,12 @@ void CodeGenCHost::PrintType(const Type &type, std::ostream &os) {
     os << "TVMFFIObjectHandle";
   } else if (type.as<AnyTypeObj>()) {
     os << "TVMFFIAny";
+  } else if (const auto *ptr = type.as<PtrTypeObj>();
+             ptr != nullptr &&
+             ptr->scope == runtime::MemoryScope::Get("grid_constant")) {
+    // Host C code treats grid_constant descriptors (e.g. CUtensorMap /
+    // uint8x128) as opaque pointers passed through TVMFFIAny / packed calls.
+    os << "void*";
   } else {
     tvm::tl::codegen::CodeGenC::PrintType(type, os);
   }

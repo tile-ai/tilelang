@@ -5,7 +5,6 @@ import torch
 import torch.backends
 import tilelang
 import tilelang.language as T
-from tvm import DataType
 from tilelang.cuda.intrinsics.layout.mma_layout import (
     make_mma_swizzle_layout as make_swizzle_layout,
 )
@@ -133,7 +132,7 @@ def bitnet_158_int8xint2_prefill(
 
     num_elems_per_byte = 4
     MAX_TRANSACTION_SIZE_IN_BITS = 128
-    local_size = MAX_TRANSACTION_SIZE_IN_BITS // DataType(in_dtype).bits
+    local_size = MAX_TRANSACTION_SIZE_IN_BITS // T.dtype(in_dtype).bits
     local_size_compressed = local_size // num_elems_per_byte
 
     shared_scope = "shared.dyn"

@@ -157,10 +157,10 @@ def test_cutedsl_host_wrapper_preserves_repeated_same_kernel_call_sites():
     _, wrapper = _lower_cutedsl(single_kernel_program(64))
     original_call_site = wrapper._collect_host_kernel_call_sites()[0]
     function_name = original_call_site["function_name"]
-    repeated_body = tvm_tirx.tirx.SeqStmt(
+    repeated_body = tvm_tirx.ir.SeqStmt(
         [
-            tvm_tirx.tirx.Evaluate(tvm_tirx.tirx.call_packed(function_name, *original_call_site["function_params"])),
-            tvm_tirx.tirx.Evaluate(tvm_tirx.tirx.call_packed(function_name, *original_call_site["function_params"])),
+            tvm_tirx.ir.Evaluate(tvm_tirx.tirx.call_packed(function_name, *original_call_site["function_params"])),
+            tvm_tirx.ir.Evaluate(tvm_tirx.tirx.call_packed(function_name, *original_call_site["function_params"])),
         ]
     )
 
@@ -194,9 +194,9 @@ def test_cutedsl_host_call_sites_ignore_dead_helper_funcs():
     function_name = call_sites[0]["function_name"]
 
     entry_gvar, entry_func = _host_entry_gvar_and_func(wrapper)
-    dead_helper = tvm_tirx.tirx.PrimFunc(
+    dead_helper = tvm_tirx.tirx.Function(
         [],
-        tvm_tirx.tirx.Evaluate(tvm_tirx.tirx.call_packed(function_name)),
+        tvm_tirx.ir.Evaluate(tvm_tirx.tirx.call_packed(function_name)),
     ).with_attr("global_symbol", "dead_helper")
     wrapper.host_mod = tvm_tirx.IRModule(
         {
@@ -330,7 +330,7 @@ def test_cutedsl_cache_restore_does_not_fallback_to_host_source(monkeypatch, tmp
 
     monkeypatch.setattr(cutedsl_adapter, "CuTeDSLLibraryGenerator", FakeLibraryGenerator)
 
-    prim_func = tvm_tirx.tirx.PrimFunc([], tvm_tirx.tirx.Evaluate(0)).with_attr("global_symbol", "main")
+    prim_func = tvm_tirx.tirx.Function([], tvm_tirx.ir.Evaluate(0)).with_attr("global_symbol", "main")
     missing_kernel_py = tmp_path / "missing_kernel.py"
     restored = CuTeDSLKernelAdapter.from_database(
         params=[],

@@ -55,7 +55,7 @@ def _tir_u8_to_f4_to_bf16(nbit: int, val: T.PrimExpr, pos: T.PrimExpr, scale: T.
         """
     assert nbit == 4
     assert dtype == T.bfloat16
-    assert val.dtype == T.uint8
+    assert val.ty.dtype == T.uint8
     mask = tvm.tirx.const((1 << nbit) - 1, T.uint16)
     f4 = (val >> (pos.astype(T.uint16) * tvm.tirx.const(nbit, T.uint16))) & mask
     s = f4 >> tvm.tirx.const(3, T.uint16)
@@ -108,7 +108,7 @@ def _tir_u32_to_bf16x2_to_f32x2(x: T.PrimExpr):
 
 
 def _tir_u32_to_int_to_float(nbit: int, val: T.PrimExpr, pos: T.PrimExpr, dtype: str):
-    assert val.dtype == T.uint32
+    assert val.ty.dtype == T.uint32
     mask = tvm.tirx.const((1 << nbit) - 1, T.uint32)
     unextended = (val >> (pos * nbit).astype(T.uint32)) & mask
     shift = tvm.tirx.const(32 - nbit, T.int32)
@@ -120,7 +120,7 @@ def _tir_packed_uint_to_uint_to_float(storage_nbit: int):
     storage_dtype = "uint" + str(storage_nbit)
 
     def f_convert(nbit: int, val: T.PrimExpr, pos: T.PrimExpr, dtype: str):
-        assert val.dtype == storage_dtype, f"{val.dtype} != {storage_dtype}"
+        assert val.ty.dtype == storage_dtype, f"{val.ty.dtype} != {storage_dtype}"
         max_int_value = (1 << (nbit - 1)) - 1
         return ((val >> (pos.astype(T.uint32) * tvm.tirx.const(nbit, T.uint32))) & tvm.tirx.const(
             (1 << nbit) - 1, "uint32")).astype(dtype) - tvm.tirx.const(max_int_value, dtype)
@@ -132,7 +132,7 @@ def _tir_packed_int_to_int_to_float(storage_nbit: int):
     storage_dtype = "int" + str(storage_nbit)
 
     def f_convert(nbit: int, val: T.PrimExpr, pos: T.PrimExpr, dtype: str):
-        assert val.dtype == storage_dtype, f"{val.dtype} != {storage_dtype}"
+        assert val.ty.dtype == storage_dtype, f"{val.ty.dtype} != {storage_dtype}"
         mask = tvm.tirx.const((1 << nbit) - 1, T.int32)
         unextended = (val >> (pos.astype(T.int32) * tvm.tirx.const(nbit, T.int32))) & mask
         return T.Cast(
@@ -142,7 +142,7 @@ def _tir_packed_int_to_int_to_float(storage_nbit: int):
 
 
 def _tir_f32_to_uint_to_f4(val: T.PrimExpr):
-    assert val.dtype == T.float32
+    assert val.ty.dtype == T.float32
     val_u32 = T.reinterpret(val, T.uint32)
     # e_f32 >  120 -> e_f4 = min(e_f32 - 120 + M_h, 7)
     # e_f32 == 120 -> e_f4 = 1
@@ -159,7 +159,7 @@ def _tir_f32_to_uint_to_f4(val: T.PrimExpr):
 
 
 def _tir_f16_to_uint_to_f4(val: T.PrimExpr):
-    assert val.dtype == T.float16
+    assert val.ty.dtype == T.float16
     val_u32 = T.Cast(T.uint32, T.reinterpret(val, T.uint16))
     m_h = (val_u32 >> tvm.tirx.const(9, T.uint32)) & tvm.tirx.const(1, T.uint32)
     e_f16 = (val_u32 >> tvm.tirx.const(10, T.uint32)) & tvm.tirx.const(31, T.uint32)
@@ -174,7 +174,7 @@ def _tir_f16_to_uint_to_f4(val: T.PrimExpr):
 def _tir_u32_to_f4_to_f32(nbit: int, val: T.PrimExpr, pos: T.PrimExpr, dtype: str):
     assert nbit == 4
     assert dtype == T.float32
-    assert val.dtype == T.uint32
+    assert val.ty.dtype == T.uint32
     # e_f4 == 0 -> e_f32 = 0
     # e_f4 != 0 -> e_f32 = e_f4 + 120 = e_f4 | (1111000)_2
     mask = tvm.tirx.const((1 << nbit) - 1, T.uint32)
@@ -190,7 +190,7 @@ def _tir_u32_to_f4_to_f32(nbit: int, val: T.PrimExpr, pos: T.PrimExpr, dtype: st
 def _tir_packed_to_fp4_to_f16(nbit: int, val: T.PrimExpr, pos: T.PrimExpr, dtype: str):
     assert nbit == 4
     assert dtype == T.float16
-    assert val.dtype == T.uint32
+    assert val.ty.dtype == T.uint32
     # e_f4 == 0 -> e_f16 = 0
     # e_f4 != 0 -> e_f16 = e_f4 + 8 = e_f4 | (1000)_2
     mask = tvm.tirx.const((1 << nbit) - 1, T.uint16)
@@ -206,7 +206,7 @@ def _tir_packed_to_fp4_to_f16(storage_type="uint", storage_nbit=8):
     storage_dtype = storage_type + str(storage_nbit)
 
     def f_convert(nbit: int, val: T.PrimExpr, pos: T.PrimExpr, dtype: str):
-        assert val.dtype == storage_dtype, f"{val.dtype} != {storage_dtype}"
+        assert val.ty.dtype == storage_dtype, f"{val.ty.dtype} != {storage_dtype}"
         mask = tvm.tirx.const((1 << nbit) - 1, storage_dtype)
         f4 = ((val >> (pos * nbit).astype(storage_dtype)) & mask).astype(storage_dtype)
         f4 = (val >> (pos.astype(storage_dtype) * tvm.tirx.const(nbit, storage_dtype))) & mask
@@ -298,7 +298,7 @@ def _tir_packed_to_signed_convert(storage_type="uint", storage_nbit=8):
     storage_dtype = storage_type + str(storage_nbit)
 
     def f_convert(nbit: int, val: T.PrimExpr, pos: T.PrimExpr, dtype: str):
-        assert val.dtype == storage_dtype, f"{val.dtype} != {storage_dtype}"
+        assert val.ty.dtype == storage_dtype, f"{val.ty.dtype} != {storage_dtype}"
         max_int_value = (1 << (nbit - 1))
         return ((val >> (pos.astype(T.uint32) * tvm.tirx.const(nbit, T.uint32))) & tvm.tirx.const(
             (1 << nbit) - 1, "uint32")).astype(dtype) - tvm.tirx.const(max_int_value, dtype)
@@ -310,7 +310,7 @@ def _tir_packed_to_unsigned_convert(storage_type="uint", storage_nbit=8):
     storage_dtype = storage_type + str(storage_nbit)
 
     def f_convert(nbit: int, val: T.PrimExpr, pos: T.PrimExpr, dtype: str):
-        assert val.dtype == storage_dtype, f"{val.dtype} != {storage_dtype}"
+        assert val.ty.dtype == storage_dtype, f"{val.ty.dtype} != {storage_dtype}"
         mask = tvm.tirx.const((1 << nbit) - 1, storage_dtype)
         return ((val >> (pos * nbit).astype(storage_dtype)) & mask).astype(dtype)
 
@@ -322,7 +322,7 @@ def _tir_packed_to_unsigned_convert_with_zeros(storage_type="uint", storage_nbit
 
     def f_convert(nbit: int, val: T.PrimExpr, pos: T.PrimExpr, zero: T.PrimExpr,
                   dtype: str):
-        assert val.dtype == storage_dtype, f"{val.dtype} != {storage_dtype}"
+        assert val.ty.dtype == storage_dtype, f"{val.ty.dtype} != {storage_dtype}"
         mask = tvm.tirx.const((1 << nbit) - 1, storage_dtype)
         return (((val >> (pos * nbit).astype(storage_dtype)) & mask).astype(dtype) - zero.astype(dtype))
 
@@ -333,7 +333,7 @@ def _tir_packed_int_to_int_convert(storage_type="uint", storage_nbit=8):
     storage_dtype = storage_type + str(storage_nbit)
 
     def f_convert(nbit: int, val: T.PrimExpr, pos: T.PrimExpr, dtype: str):
-        assert val.dtype == storage_dtype, f"{val.dtype} != {storage_dtype}"
+        assert val.ty.dtype == storage_dtype, f"{val.ty.dtype} != {storage_dtype}"
         mask = tvm.tirx.const((1 << nbit) - 1, T.int32)
         unextended = (val >> (pos.astype(T.int32) * tvm.tirx.const(nbit, T.int32))) & mask
         return T.Cast(

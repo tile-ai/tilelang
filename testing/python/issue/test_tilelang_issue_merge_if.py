@@ -2,7 +2,7 @@ import numpy as np
 
 import tilelang
 import tvm_tirx as tvm
-from tvm.ir import IRModule
+from tvm_tirx.ir import IRModule
 import tilelang.testing
 import tilelang.language as T
 

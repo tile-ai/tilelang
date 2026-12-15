@@ -2,7 +2,6 @@ import argparse
 import itertools
 import tilelang as tl
 import tilelang.language as T
-from tvm import DataType
 from tilelang.autotuner import autotune
 from tilelang import jit
 
@@ -126,7 +125,7 @@ def splitk_gemv_vectorized(
 ):
     N, K = T.const("N, K")
     MAX_TRANSACTION_SIZE_IN_BITS = 128
-    TILE_K = MAX_TRANSACTION_SIZE_IN_BITS // DataType(dtype).bits
+    TILE_K = MAX_TRANSACTION_SIZE_IN_BITS // T.dtype(dtype).bits
     BLOCK_K = reduce_threads * TILE_K
 
     A: T.Tensor((K,), dtype)
@@ -166,7 +165,7 @@ def splitk_gemv_vectorized_tvm(
 ):
     N, K = T.const("N, K")
     MAX_TRANSACTION_SIZE_IN_BITS = 128
-    TILE_K = MAX_TRANSACTION_SIZE_IN_BITS // DataType(dtype).bits
+    TILE_K = MAX_TRANSACTION_SIZE_IN_BITS // T.dtype(dtype).bits
     BLOCK_K = reduce_threads * TILE_K
 
     A: T.Tensor((K,), dtype)
@@ -188,21 +187,16 @@ def splitk_gemv_vectorized_tvm(
             for k in T.serial(TILE_K):
                 C_accum[0] += A_local[k].astype(accum_dtype) * B_local[k].astype(accum_dtype)
         C_reduced = T.alloc_local((1,), accum_dtype)
-        with T.attr(
-            T.comm_reducer(lambda x, y: x + y, [T.cast(0, accum_dtype)]),
-            "reduce_scope",
-            T.reinterpret(T.uint64(0), dtype="handle"),
-        ):
-            T.evaluate(
-                T.tvm_thread_allreduce(
-                    T.uint32(1),
-                    C_accum[0],
-                    True,
-                    C_reduced[0],
-                    tk,
-                    dtype="handle",
-                )
+        T.evaluate(
+            T.tvm_thread_allreduce(
+                T.Lambda([accum_dtype, accum_dtype], lambda x, y: (x + y,)),
+                (T.cast(0, accum_dtype),),
+                (C_accum[0],),
+                True,
+                (C_reduced[0],),
+                (tk,),
             )
+        )
 
         C[bn * BLOCK_N + tn] = C_reduced[0]
 
@@ -274,7 +268,7 @@ def get_autotuned_kernel(
     dtype = T.float16
     accum_dtype = T.float32
     MAX_TRANSACTION_SIZE_IN_BITS = 128
-    TILE_K = MAX_TRANSACTION_SIZE_IN_BITS // DataType(dtype).bits
+    TILE_K = MAX_TRANSACTION_SIZE_IN_BITS // T.dtype(dtype).bits
     BLOCK_K = reduce_threads * TILE_K
 
     A: T.Tensor((K,), dtype)
@@ -296,21 +290,16 @@ def get_autotuned_kernel(
             for k in T.serial(TILE_K):
                 C_accum[0] += A_local[k].astype(accum_dtype) * B_local[k].astype(accum_dtype)
         C_reduced = T.alloc_local((1,), accum_dtype)
-        with T.attr(
-            T.comm_reducer(lambda x, y: x + y, [T.cast(0, accum_dtype)]),
-            "reduce_scope",
-            T.reinterpret(T.uint64(0), dtype="handle"),
-        ):
-            T.evaluate(
-                T.tvm_thread_allreduce(
-                    T.uint32(1),
-                    C_accum[0],
-                    True,
-                    C_reduced[0],
-                    tk,
-                    dtype="handle",
-                )
+        T.evaluate(
+            T.tvm_thread_allreduce(
+                T.Lambda([accum_dtype, accum_dtype], lambda x, y: (x + y,)),
+                (T.cast(0, accum_dtype),),
+                (C_accum[0],),
+                True,
+                (C_reduced[0],),
+                (tk,),
             )
+        )
 
         C[bn * BLOCK_N + tn] = C_reduced[0]
 

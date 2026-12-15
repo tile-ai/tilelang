@@ -8,7 +8,7 @@ from pathlib import Path
 import pytest
 
 from tilelang import env
-import tvm_tirx as tvm
+import tvm_ffi
 from tilelang.cache.kernel_cache import KernelCache
 from tilelang.engine.param import KernelParam
 
@@ -19,7 +19,7 @@ class _FakeKernel:
     def __init__(self, libpath):
         self.adapter = type("_Adapter", (), {"libpath": libpath, "get_kernel_source": lambda self: "// host"})()
         self.kernel_source = "// device kernel"
-        self.params = [KernelParam(tvm.DataType("float32"), [4])]
+        self.params = [KernelParam(tvm_ffi.dtype("float32"), [4])]
 
 
 @contextlib.contextmanager

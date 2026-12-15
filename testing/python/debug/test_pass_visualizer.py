@@ -88,14 +88,14 @@ def test_structure_tree_instrument_records_real_passes():
     mod, target = _build_small_module()
     instrument = StructureTreePassInstrument()
 
-    with tvm.transform.PassContext(instruments=[instrument]), target:
+    with tvm.transform.PassContext(instruments=[instrument]):
         mod = tvm.tirx.transform.BindTarget(target)(mod)
         tilelang.transform.MaterializeKernelLaunch()(mod)
 
     records = instrument.ordered_records()
     assert [record.name for record in records] == ["tirx.BindTarget", "tl.MaterializeKernelLaunch"]
     assert instrument.input_lines
-    assert any("PrimFunc" in line for line in instrument.input_lines)
+    assert any("Function" in line for line in instrument.input_lines)
 
 
 def test_structure_tree_instrument_ignores_nested_passes():
@@ -105,7 +105,7 @@ def test_structure_tree_instrument_ignores_nested_passes():
 
     @tvm.transform.module_pass(opt_level=0, name="test.Outer")
     def outer_pass(mod, _ctx):
-        return tvm.tirx.transform.Simplify()(mod)
+        return tilelang.transform.Simplify()(mod)
 
     with tvm.transform.PassContext(instruments=[instrument]):
         outer_pass(mod)
@@ -150,8 +150,8 @@ def test_structure_tree_instrument_cleans_up_after_failure():
 
     # Entering a new context resets the incomplete frame and records normally.
     with tvm.transform.PassContext(instruments=[instrument]):
-        tvm.tirx.transform.Simplify()(mod)
-    assert [record.name for record in instrument.ordered_records()] == ["tirx.Simplify"]
+        tilelang.transform.Simplify()(mod)
+    assert [record.name for record in instrument.ordered_records()] == ["tl.Simplify"]
     assert instrument.incomplete_passes == []
 
 
@@ -162,8 +162,8 @@ def test_inspect_structure_renders_tree(capsys):
     inspect_structure(mod)
     out = capsys.readouterr().out
 
-    assert "PrimFunc" in out
-    assert "SBlock" in out
+    assert "Function" in out
+    assert "RegionStmt" in out
     # gemm is expanded by field name, not printed as one positional line.
     assert "T.gemm" in out
     assert "a_region" in out
@@ -177,7 +177,7 @@ def test_capture_structure_returns_lines():
 
     assert isinstance(lines, list)
     assert len(lines) > 0
-    assert any("PrimFunc" in ln for ln in lines)
+    assert any("Function" in ln for ln in lines)
 
 
 # ---------------------------------------------------------------------------

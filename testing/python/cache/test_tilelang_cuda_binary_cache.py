@@ -11,8 +11,8 @@ from hashlib import sha256
 from pathlib import Path
 
 import pytest
+import tvm_ffi
 import tilelang
-import tvm_tirx as tvm
 import tilelang.cache.binary_cache as binary_cache_mod
 import tilelang.cache.kernel_cache as kernel_cache_mod
 from tilelang.backend import create_backend_context
@@ -20,7 +20,7 @@ from tilelang.cache.cuda_binary_cache import CUDABinaryCache
 from tilelang.cache.kernel_cache import KernelCache
 from tilelang.engine.param import KernelParam, dump_kernel_params
 from tilelang.env import env
-from tvm.target import Target
+from tvm_tirx.target import Target
 
 
 def _set_cache_dirs(monkeypatch, tmp_path):
@@ -396,7 +396,7 @@ def test_disk_cache_load_failure_propagates(monkeypatch, tmp_path):
     (cache_path / cache.device_kernel_path).write_text("// device")
     (cache_path / cache.host_kernel_path).write_text("// host")
     (cache_path / cache.kernel_lib_path).write_bytes(b"not-loadable")
-    (cache_path / cache.params_path).write_text(dump_kernel_params([KernelParam(tvm.DataType("float32"), [4])]))
+    (cache_path / cache.params_path).write_text(dump_kernel_params([KernelParam(tvm_ffi.dtype("float32"), [4])]))
     cache._write_manifest(str(cache_path))
 
     def fail_from_database(*args, **kwargs):

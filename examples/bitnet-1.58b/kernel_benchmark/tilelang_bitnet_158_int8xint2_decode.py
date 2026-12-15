@@ -5,7 +5,6 @@ import torch
 import torch.backends
 import tilelang
 import tilelang.language as T
-from tvm import DataType
 import numpy as np
 
 from tilelang.transform import simplify_prim_func
@@ -91,7 +90,7 @@ def bitnet_158_int8xint2_decode(
 
     num_elems_per_byte = 4
     MAX_TRANSACTION_SIZE_IN_BITS = 128
-    micro_size_k = MAX_TRANSACTION_SIZE_IN_BITS // DataType(in_dtype).bits
+    micro_size_k = MAX_TRANSACTION_SIZE_IN_BITS // T.dtype(in_dtype).bits
     micro_size_k_compressed = micro_size_k // num_elems_per_byte
     storage_dtype = T.int8
     block_K = reduce_thread * micro_size_k
@@ -153,21 +152,16 @@ def bitnet_158_int8xint2_decode(
                     for ki in T.serial(micro_size_k):
                         accum_res[0] += A_local[ki] * B_dequantize_local[ki]
 
-            with T.attr(
-                T.comm_reducer(lambda x, y: x + y, [T.cast(0, accum_dtype)]),
-                "reduce_scope",
-                T.reinterpret(T.uint64(0), dtype="handle"),
-            ):
-                T.evaluate(
-                    T.tvm_thread_allreduce(
-                        T.uint32(1),
-                        accum_res[0],
-                        True,
-                        reduced_accum_res[0],
-                        kr,
-                        dtype="handle",
-                    )
+            T.evaluate(
+                T.tvm_thread_allreduce(
+                    T.Lambda([accum_dtype, accum_dtype], lambda x, y: (x + y,)),
+                    (T.cast(0, accum_dtype),),
+                    (accum_res[0],),
+                    True,
+                    (reduced_accum_res[0],),
+                    (kr,),
                 )
+            )
             if kr == 0:
                 C[by, bx * n_partition + ni] = reduced_accum_res[0]
 

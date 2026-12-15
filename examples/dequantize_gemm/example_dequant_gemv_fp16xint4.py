@@ -134,21 +134,16 @@ def dequantize_gemv(
                     for ki in T.serial(micro_size_k):
                         accum_res[0] += A_local[ki] * B_dequantize_local[ki]
 
-            with T.attr(
-                T.comm_reducer(lambda x, y: x + y, [T.cast(0, accum_dtype)]),
-                "reduce_scope",
-                T.reinterpret(T.uint64(0), dtype="handle"),
-            ):
-                T.evaluate(
-                    T.tvm_thread_allreduce(
-                        T.uint32(1),
-                        accum_res[0],
-                        True,
-                        reduced_accum_res[0],
-                        kr,
-                        dtype="handle",
-                    )
+            T.evaluate(
+                T.tvm_thread_allreduce(
+                    T.Lambda([accum_dtype, accum_dtype], lambda x, y: (x + y,)),
+                    (T.cast(0, accum_dtype),),
+                    (accum_res[0],),
+                    True,
+                    (reduced_accum_res[0],),
+                    (kr,),
                 )
+            )
             if kr == 0:
                 C[by, bx * n_partition + ni] = reduced_accum_res[0]
 

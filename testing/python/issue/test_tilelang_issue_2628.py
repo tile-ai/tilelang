@@ -24,8 +24,16 @@ def make_kernel(reduce_threads, dtype, reduce_op, reduce_id):
             v = T.alloc_local((1,), dtype)
             v[0] = A[tk]
             Cr = T.alloc_local((1,), dtype)
-            with T.attr(T.comm_reducer(reduce_op, [T.cast(reduce_id, dtype)]), "reduce_scope", T.reinterpret(T.uint64(0), dtype="handle")):
-                T.evaluate(T.tvm_thread_allreduce(T.uint32(1), v[0], True, Cr[0], tk, dtype="handle"))
+            T.evaluate(
+                T.tvm_thread_allreduce(
+                    T.Lambda([dtype, dtype], lambda x, y: (reduce_op(x, y),)),
+                    (T.cast(reduce_id, dtype),),
+                    (v[0],),
+                    True,
+                    (Cr[0],),
+                    (tk,),
+                )
+            )
             C[0] = Cr[0]
         return C
 

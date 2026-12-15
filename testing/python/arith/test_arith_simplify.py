@@ -15,28 +15,33 @@
 # specific language governing permissions and limitations
 # under the License.
 
-import tvm_tirx as tvm
+import pytest
+
+import tvm_tirx
+import tvm_tirx.ir
 import tilelang.testing
-from tvm import tirx
-import tvm.ir
+from tvm_tirx import tirx
 
 
 def test_simplify_reshape_flattened_index():
-    ana = tvm.arith.Analyzer()
+    ana = tvm_tirx.sym.Analyzer()
+    ana_context = tvm_tirx.sym.ConstraintContext()
 
     i0 = tirx.Var("i0", "int64")
     i1 = tirx.Var("i1", "int64")
-    ana.bind(i0, tvm.ir.Range(0, 8))
-    ana.bind(i1, tvm.ir.Range(0, 3))
+    ana_context.append(tvm_tirx.sym.RangeConstraint(i0, tvm_tirx.ir.Range(0, 8)))
+    ana.sync_constraint_context(ana_context)
+    ana_context.append(tvm_tirx.sym.RangeConstraint(i1, tvm_tirx.ir.Range(0, 3)))
+    ana.sync_constraint_context(ana_context)
 
     i_flattened = i0 * 3 + i1
-    tvm.ir.assert_structural_equal(
+    tvm_tirx.ir.assert_structural_equal(
         ana.simplify((i_flattened) // 12 * 12 + (i_flattened) % 12 // 4 * 4 + (i_flattened) % 4),
         i_flattened,
     )
 
 
-dtype = tvm.testing.parameter(
+_dtype_params = (
     "uint8",
     "uint16",
     "uint32",
@@ -51,31 +56,51 @@ dtype = tvm.testing.parameter(
 )
 
 
+@pytest.fixture(params=_dtype_params, scope="session")
+def dtype(request):
+    return request.param
+
+
 def test_can_prove_self_identity(dtype):
-    ana = tvm.arith.Analyzer()
+    ana = tvm_tirx.sym.Analyzer()
 
     n = tirx.Var("n", dtype)
     assert ana.can_prove(n == n)
 
 
 def test_can_prove_self_equal_to_self(dtype):
-    ana = tvm.arith.Analyzer()
+    ana = tvm_tirx.sym.Analyzer()
 
     n = tirx.Var("n", dtype)
     assert ana.can_prove_equal(n, n)
 
 
 def test_simplify_symbolic_comparison():
-    ana = tvm.arith.Analyzer()
+    ana = tvm_tirx.sym.Analyzer()
+    ana_context = tvm_tirx.sym.ConstraintContext()
 
     i0 = tirx.Var("i0", "int64")
     i1 = tirx.Var("i1", "int64")
-    n, m = tvm.tirx.SizeVar("n", "int64"), tvm.tirx.SizeVar("m", "int64")
+    n, m = tvm_tirx.tirx.Var("n", "int64"), tvm_tirx.tirx.Var("m", "int64")
     outer = (n + 31) // 32
-    ana.bind(i0, tvm.ir.Range(0, outer))
-    ana.bind(i1, tvm.ir.Range(0, 32))
-    PS = tvm.arith.ProofStrength
+    PS = tvm_tirx.sym.ProofStrength
 
+    non_negative = tvm_tirx.sym.ConstIntBound(0, tvm_tirx.sym.ConstIntBound.POS_INF)
+    if non_negative.min_value != tvm_tirx.sym.ConstIntBound.NEG_INF:
+        ana_context.append(tvm_tirx.sym.PredicateConstraint(n >= non_negative.min_value))
+    if non_negative.max_value != tvm_tirx.sym.ConstIntBound.POS_INF:
+        ana_context.append(tvm_tirx.sym.PredicateConstraint(n <= non_negative.max_value))
+    ana.sync_constraint_context(ana_context)
+    if non_negative.min_value != tvm_tirx.sym.ConstIntBound.NEG_INF:
+        ana_context.append(tvm_tirx.sym.PredicateConstraint(m >= non_negative.min_value))
+    if non_negative.max_value != tvm_tirx.sym.ConstIntBound.POS_INF:
+        ana_context.append(tvm_tirx.sym.PredicateConstraint(m <= non_negative.max_value))
+    ana.sync_constraint_context(ana_context)
+    ana_context.append(tvm_tirx.sym.RangeConstraint(i0, tvm_tirx.ir.Range(0, outer)))
+    ana.sync_constraint_context(ana_context)
+    ana_context.append(tvm_tirx.sym.RangeConstraint(i1, tvm_tirx.ir.Range(0, 32)))
+    ana.sync_constraint_context(ana_context)
+    assert not ana.can_prove(i0 * 32 + i1 < (n + 31) // 32 * 32, PS.DEFAULT)
     assert ana.can_prove(i0 * 32 + i1 < (n + 31) // 32 * 32, PS.SYMBOLIC_BOUND)
     assert ana.can_prove(i0 * 32 + i1 < (n + 31) // 32 * 32 + m, PS.SYMBOLIC_BOUND)
     assert ana.can_prove(i0 * 32 + i1 + 1 <= (n + 31) // 32 * 32, PS.SYMBOLIC_BOUND)
@@ -84,37 +109,80 @@ def test_simplify_symbolic_comparison():
 
 
 def test_regression_simplify_inf_recursion():
-    ana = tvm.arith.Analyzer()
+    ana = tvm_tirx.sym.Analyzer()
     cond = tirx.Var("cond", "int32")
 
-    res = (tvm.tirx.NE(cond, 0).astype("int8") - tvm.tirx.NE(cond, 0).astype("int8")).astype("int32") == 0
+    res = (tvm_tirx.tirx.NE(cond, 0).astype("int8") - tvm_tirx.tirx.NE(cond, 0).astype("int8")).astype("int32") == 0
     # regression in a previous case
     # try compare and int set recursive call can cause infinite loop
     ana.rewrite_simplify(res)
+
+
+def test_context_replacement_and_conflicting_binding():
+    ana = tvm_tirx.sym.Analyzer()
+    ana_context = tvm_tirx.sym.ConstraintContext()
+    x = tirx.Var("x", "int64")
+
+    ana_context.append(tvm_tirx.sym.RangeConstraint(x, tvm_tirx.ir.Range(0, 10)))
+    ana.sync_constraint_context(ana_context)
+    ana_context = tvm_tirx.sym.ConstraintContext()
+    ana_context.append(tvm_tirx.sym.RangeConstraint(x, tvm_tirx.ir.Range(0, 5)))
+    ana.sync_constraint_context(ana_context)
+    assert ana.can_prove(x < 5)
+
+    with pytest.raises(
+        ValueError,
+        match="cannot redefine variable",
+    ):
+        ana_context.append(tvm_tirx.sym.RangeConstraint(x, tvm_tirx.ir.Range(0, 3)))
+        ana.sync_constraint_context(ana_context)
 
 
 def test_simplify_floor_mod_with_linear_offset():
     """
     Test that the floor_mod is simplified correctly when the offset is linear.
     """
-    ana = tvm.arith.Analyzer()
+    ana = tvm_tirx.sym.Analyzer()
     past_decoder_sequence_length = tirx.Var("past_decoder_sequence_length", "int64")
     expr1 = (past_decoder_sequence_length + 1) * 64
     divisor1 = (past_decoder_sequence_length + 1) * 32
-    assert ana.can_prove_equal(tvm.tirx.floormod(expr1, divisor1), 0)
+    assert ana.can_prove_equal(tvm_tirx.tirx.floormod(expr1, divisor1), 0)
     divisor2 = 32 * (past_decoder_sequence_length + 1)
-    assert ana.can_prove_equal(tvm.tirx.floormod(expr1, divisor2), 0)
+    assert ana.can_prove_equal(tvm_tirx.tirx.floormod(expr1, divisor2), 0)
+
+
+def test_simplify_uint_floormod_const_scale_divisible():
+    """uint32 floormod(x * c1, c2) -> 0 when c1 % c2 == 0 (overflow-free)."""
+    ana = tvm_tirx.sym.Analyzer()
+    q = tirx.Var("q_stage_idx", "uint32")
+    expr = q * tirx.Cast("uint32", 128)
+    mod = expr % tirx.const(4, "uint32")
+    assert ana.can_prove_equal(mod, tirx.const(0, "uint32"))
+    tvm_tirx.ir.assert_structural_equal(ana.rewrite_simplify(mod), tirx.const(0, "uint32"))
 
 
 def test_simplify_float_division():
     # Test for the discussion:
     # https://discuss.tvm.apache.org/t/discuss-is-constant-division-to-multiplication-rewrite-in-tvm-necessary/18615
-    ana = tvm.arith.Analyzer()
+    ana = tvm_tirx.sym.Analyzer()
     x = tirx.Var("x", "float32")
     ry = x / 27
     # in old version, the division will be rewritten into x * T.float32(1 / 27)
     sy = ana.rewrite_simplify(ry)
-    tvm.ir.assert_structural_equal(ry, sy)
+    tvm_tirx.ir.assert_structural_equal(ry, sy)
+
+
+def test_can_prove_structured_boolean_reasoning():
+    ana = tvm_tirx.sym.Analyzer()
+    ctx = tvm_tirx.sym.ConstraintContext()
+    x = tirx.Var("x", "int32")
+    y = tirx.Var("y", "int32")
+    ctx.append(tvm_tirx.sym.RangeConstraint(x, tvm_tirx.ir.Range(0, 16)))
+    ctx.append(tvm_tirx.sym.RangeConstraint(y, tvm_tirx.ir.Range(0, 8)))
+    ana.sync_constraint_context(ctx)
+    assert ana.can_prove(tirx.Not((x >= 16) | (y >= 8)))
+    assert ana.can_prove((x < 16) & (y < 8))
+    assert ana.can_prove((x < 16) | (y < 0))
 
 
 if __name__ == "__main__":

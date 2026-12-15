@@ -5,7 +5,7 @@ from types import SimpleNamespace
 
 import pytest
 
-import tvm_tirx as tvm
+import tvm_ffi
 
 import tilelang.cache.kernel_cache as kernel_cache_mod
 from tilelang.backend import create_backend_context
@@ -29,7 +29,7 @@ class _FakeKernel:
     def __init__(self, libpath: str):
         self.adapter = _FakeAdapter(libpath)
         self.kernel_source = "// device kernel"
-        self.params = [KernelParam(tvm.DataType("float32"), [4])]
+        self.params = [KernelParam(tvm_ffi.dtype("float32"), [4])]
 
 
 @pytest.fixture
@@ -61,7 +61,7 @@ def _write_complete_kernel_cache_entry(
     params: list[KernelParam] | None = None,
 ) -> Path:
     if params is None:
-        params = [KernelParam(tvm.DataType("float32"), [4])]
+        params = [KernelParam(tvm_ffi.dtype("float32"), [4])]
     cache_path = Path(cache._get_write_cache_path(key))
     cache_path.mkdir(parents=True)
     (cache_path / cache.device_kernel_path).write_text(device_source)
@@ -72,7 +72,7 @@ def _write_complete_kernel_cache_entry(
     return cache_path
 
 
-@pytest.mark.parametrize("params", [[], [KernelParam(tvm.DataType("float32"), [4])]], ids=["no-params", "tensor-param"])
+@pytest.mark.parametrize("params", [[], [KernelParam(tvm_ffi.dtype("float32"), [4])]], ids=["no-params", "tensor-param"])
 def test_kernel_cache_disk_hit_defers_source_loading(cache_dirs, monkeypatch, params):
     cache = KernelCache()
     key = "lazy-source-load"
@@ -227,7 +227,7 @@ def test_kernel_cache_disk_hit_rejects_entries_missing_sources(cache_dirs, monke
     cache_path = Path(cache._get_write_cache_path(key))
     cache_path.mkdir(parents=True)
     (cache_path / cache.kernel_lib_path).write_bytes(b"fake-so")
-    (cache_path / cache.params_path).write_text(dump_kernel_params([KernelParam(tvm.DataType("float32"), [4])]))
+    (cache_path / cache.params_path).write_text(dump_kernel_params([KernelParam(tvm_ffi.dtype("float32"), [4])]))
 
     def fail_from_database(cls, **kwargs):
         raise AssertionError("incomplete cache entries should miss before rebuilding from database")

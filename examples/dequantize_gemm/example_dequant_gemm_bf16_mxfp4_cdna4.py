@@ -15,19 +15,18 @@ import itertools
 import tilelang
 import tilelang.language as T
 import tvm_tirx as tvm
-from tvm import DataType
-from tvm import tirx
+from tvm_tirx import tirx
 import torch
 
 from quantize import get_mxfp_intrin_group
 from dequantize_utils import torch_convert_bit_twiddling, torch_convert
 
 
-def _tir_u8_to_f4_to_bf16(nbit: int, val: tirx.PrimExpr, pos: tirx.PrimExpr, scale: tirx.PrimExpr, dtype: str):
+def _tir_u8_to_f4_to_bf16(nbit: int, val: T.PrimExpr, pos: T.PrimExpr, scale: T.PrimExpr, dtype: str):
     """Convert a packed 4-bit FP4 field to bfloat16 (mirrors Hopper example, ignoring overflow clamp)."""
     assert nbit == 4
     assert dtype == T.bfloat16
-    assert val.dtype == T.uint8
+    assert val.ty.dtype == T.uint8
     mask = tirx.const((1 << nbit) - 1, T.uint16)
     f4 = (val >> (pos.astype(T.uint16) * tirx.const(nbit, T.uint16))) & mask
     s = f4 >> tirx.const(3, T.uint16)
@@ -126,7 +125,7 @@ def matmul(
         assert out_dtype in [T.bfloat16]
 
         MAX_TRANSACTION_SIZE_BITS = 128
-        local_size = MAX_TRANSACTION_SIZE_BITS // DataType(out_dtype).bits
+        local_size = MAX_TRANSACTION_SIZE_BITS // T.dtype(out_dtype).bits
         local_compress_size = local_size // num_elems_per_byte
 
         @T.macro

@@ -62,7 +62,9 @@ inline void VisitAnnotationAnyWith(const ffi::Any &v, FVisitExpr &&visit_expr,
       VisitAnnotationAnyWith(elem, visit_expr, visit_var);
     }
   } else if (auto any_map = v.as<ffi::Map<ffi::Any, ffi::Any>>()) {
-    for (const auto &[mk, mv] : any_map.value()) {
+    for (const auto &kv : any_map.value()) {
+      const ffi::Any &mk = kv.first;
+      const ffi::Any &mv = kv.second;
       if (auto var = mk.as<Var>()) {
         visit_var(var.value());
       } else {
@@ -157,7 +159,9 @@ MutateAnnotationAnyWith(const ffi::Any &v, FMutateExpr &&mutate_expr,
   if (auto any_map = v.as<ffi::Map<ffi::Any, ffi::Any>>()) {
     bool map_changed = false;
     ffi::Map<ffi::Any, ffi::Any> new_map;
-    for (const auto &[mk, mv] : any_map.value()) {
+    for (const auto &kv : any_map.value()) {
+      const ffi::Any &mk = kv.first;
+      const ffi::Any &mv = kv.second;
       ffi::Any new_mk = mk;
       if (auto var = mk.as<Var>()) {
         if (ffi::Optional<Var> repl = lookup_var(var.value())) {

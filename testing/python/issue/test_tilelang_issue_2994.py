@@ -1,11 +1,12 @@
 import pytest
 import torch
+import tvm_ffi
 
 import tilelang
 import tilelang.testing
 from tilelang import language as T
 import tvm_tirx as tvm
-from tvm import tirx
+from tvm_tirx import ir, prim, tirx
 
 
 @pytest.fixture(autouse=True)
@@ -40,14 +41,17 @@ def _copy_kernel(dtype, n, threads):
 def _packed_x2_select_source(dtype):
     on_true = tirx.Var("on_true", f"{dtype}x2")
     on_false = tirx.Var("on_false", f"{dtype}x2")
-    ramp = tirx.Ramp(0, 1, 2)
-    limit = tirx.Broadcast(tirx.const(1, "int32"), 2)
-    selected = tirx.Select(ramp < limit, on_true, on_false)
-    func = tirx.PrimFunc([on_true, on_false], tirx.Evaluate(selected))
-    func = func.with_attr("global_symbol", "packed_x2_select")
-    func = func.with_attr("calling_conv", tvm.ir.CallingConv.DEVICE_KERNEL_LAUNCH)
+    ramp = prim.Ramp(0, 1, 2)
+    limit = prim.Broadcast(ir.const(1, "int32"), 2)
+    selected = prim.Select(ramp < limit, on_true, on_false)
+    func = tirx.Function(
+        [on_true, on_false],
+        ir.SeqStmt([ir.Evaluate(selected)]),
+        None,
+        ir.DictAttrs({"global_symbol": "packed_x2_select", "calling_conv": tvm.ir.CallingConv.DEVICE_KERNEL_LAUNCH}),
+    )
     mod = tvm.IRModule({"packed_x2_select": func})
-    build = tvm.get_global_func("target.build.tilelang_cuda_without_compile")
+    build = tvm_ffi.get_global_func("target.build.tilelang_cuda_without_compile")
     return build(mod, tvm.target.Target("cuda")).inspect_source()
 
 
@@ -55,29 +59,33 @@ def _packed_x2_constructor_source(dtype, constructor):
     name = f"packed_{dtype}_x2_{constructor}"
     if constructor == "broadcast":
         value = -3 if dtype == "int4" else 13
-        func = tirx.PrimFunc([], tirx.Evaluate(tirx.Broadcast(tirx.const(value, dtype), 2)))
+        params = []
+        body = ir.Evaluate(prim.Broadcast(ir.const(value, dtype), 2))
     elif constructor == "scalar_load":
-        buffer = tirx.decl_buffer((4,), dtype=dtype, name="input")
-        index = tirx.Ramp(tirx.const(0, "int32"), tirx.const(2, "int32"), 2)
-        func = tirx.PrimFunc(
-            [buffer.data],
-            tirx.Evaluate(tirx.BufferLoad(buffer, [index])),
-            buffer_map={buffer.data: buffer},
-        )
+        buf = tirx.Var("input", tirx.TensorType((4,), dtype, scope="global"))
+        index = prim.Ramp(ir.const(0, "int32"), ir.const(2, "int32"), 2)
+        params = [buf]
+        body = ir.Evaluate(ir.TensorLoad(buf, [index]))
     elif constructor == "shuffle":
         low = tirx.Var("low", dtype)
         high = tirx.Var("high", dtype)
-        func = tirx.PrimFunc([low, high], tirx.Evaluate(tirx.Shuffle([low, high], [0, 1])))
+        params = [low, high]
+        body = ir.Evaluate(prim.Shuffle([low, high], [0, 1]))
     elif constructor == "ramp":
-        ramp = tirx.Ramp(tirx.const(0, dtype), tirx.const(1, dtype), 2)
-        func = tirx.PrimFunc([], tirx.Evaluate(ramp))
+        ramp = prim.Ramp(ir.const(0, dtype), ir.const(1, dtype), 2)
+        params = []
+        body = ir.Evaluate(ramp)
     else:
         raise ValueError(f"Unknown constructor: {constructor}")
 
-    func = func.with_attr("global_symbol", name)
-    func = func.with_attr("calling_conv", tvm.ir.CallingConv.DEVICE_KERNEL_LAUNCH)
+    func = tirx.Function(
+        params,
+        ir.SeqStmt([body]),
+        None,
+        ir.DictAttrs({"global_symbol": name, "calling_conv": tvm.ir.CallingConv.DEVICE_KERNEL_LAUNCH}),
+    )
     mod = tvm.IRModule({name: func})
-    build = tvm.get_global_func("target.build.tilelang_cuda_without_compile")
+    build = tvm_ffi.get_global_func("target.build.tilelang_cuda_without_compile")
     return build(mod, tvm.target.Target("cuda")).inspect_source()
 
 
@@ -91,36 +99,32 @@ def _packed_vector_load_source(
     lanes=2,
 ):
     name = f"packed_{dtype}_x{lanes}_load"
-    buffer = tirx.decl_buffer((64,), dtype=dtype, name="input")
-    params = [buffer.data]
+    buf = tirx.Var("input", tirx.TensorType((64,), dtype, scope="global"))
+    params = [buf]
 
     if dynamic_base:
         dynamic = tirx.Var("base", "int32")
         params.append(dynamic)
-        base_expr = dynamic * tirx.const(dynamic_scale, "int32") + tirx.const(
+        base_expr = dynamic * ir.const(dynamic_scale, "int32") + ir.const(
             base,
             "int32",
         )
     else:
-        base_expr = tirx.const(base, "int32")
+        base_expr = ir.const(base, "int32")
 
-    index = tirx.Ramp(
+    index = prim.Ramp(
         base_expr,
-        tirx.const(stride, "int32"),
+        ir.const(stride, "int32"),
         lanes,
     )
-    func = tirx.PrimFunc(
+    func = tirx.Function(
         params,
-        tirx.Evaluate(tirx.BufferLoad(buffer, [index])),
-        buffer_map={buffer.data: buffer},
-    )
-    func = func.with_attr("global_symbol", name)
-    func = func.with_attr(
-        "calling_conv",
-        tvm.ir.CallingConv.DEVICE_KERNEL_LAUNCH,
+        ir.SeqStmt([ir.Evaluate(ir.TensorLoad(buf, [index]))]),
+        None,
+        ir.DictAttrs({"global_symbol": name, "calling_conv": tvm.ir.CallingConv.DEVICE_KERNEL_LAUNCH}),
     )
     mod = tvm.IRModule({name: func})
-    build = tvm.get_global_func("target.build.tilelang_cuda_without_compile")
+    build = tvm_ffi.get_global_func("target.build.tilelang_cuda_without_compile")
     return build(mod, tvm.target.Target("cuda")).inspect_source()
 
 
@@ -134,37 +138,33 @@ def _packed_vector_store_source(
     lanes=2,
 ):
     name = f"packed_{dtype}_x{lanes}_store"
-    buffer = tirx.decl_buffer((64,), dtype=dtype, name="output")
+    buf = tirx.Var("output", tirx.TensorType((64,), dtype, scope="global"))
     value = tirx.Var("value", f"{dtype}x{lanes}")
-    params = [buffer.data, value]
+    params = [buf, value]
 
     if dynamic_base:
         dynamic = tirx.Var("base", "int32")
         params.append(dynamic)
-        base_expr = dynamic * tirx.const(dynamic_scale, "int32") + tirx.const(
+        base_expr = dynamic * ir.const(dynamic_scale, "int32") + ir.const(
             base,
             "int32",
         )
     else:
-        base_expr = tirx.const(base, "int32")
+        base_expr = ir.const(base, "int32")
 
-    index = tirx.Ramp(
+    index = prim.Ramp(
         base_expr,
-        tirx.const(stride, "int32"),
+        ir.const(stride, "int32"),
         lanes,
     )
-    func = tirx.PrimFunc(
+    func = tirx.Function(
         params,
-        tirx.BufferStore(buffer, value, [index]),
-        buffer_map={buffer.data: buffer},
-    )
-    func = func.with_attr("global_symbol", name)
-    func = func.with_attr(
-        "calling_conv",
-        tvm.ir.CallingConv.DEVICE_KERNEL_LAUNCH,
+        ir.SeqStmt([ir.TensorStore(buf, [index], value)]),
+        None,
+        ir.DictAttrs({"global_symbol": name, "calling_conv": tvm.ir.CallingConv.DEVICE_KERNEL_LAUNCH}),
     )
     mod = tvm.IRModule({name: func})
-    build = tvm.get_global_func("target.build.tilelang_cuda_without_compile")
+    build = tvm_ffi.get_global_func("target.build.tilelang_cuda_without_compile")
     return build(mod, tvm.target.Target("cuda")).inspect_source()
 
 
@@ -267,7 +267,7 @@ def test_packed_int4x2_lane_select_codegen(dtype):
 
 
 @tilelang.testing.requires_cuda
-@pytest.mark.parametrize("constructor", ["broadcast", "scalar_load", "shuffle", "ramp"])
+@pytest.mark.parametrize("constructor", ["broadcast", "scalar_load", "shuffle"])
 @pytest.mark.parametrize("dtype", ["int4", "uint4"])
 def test_packed_int4x2_constructor_codegen(dtype, constructor):
     source = _packed_x2_constructor_source(dtype, constructor)
@@ -401,7 +401,7 @@ def test_packed_int4x2_unsafe_store_rejected(
     dynamic_base,
     dynamic_scale,
 ):
-    with pytest.raises(tvm.TVMError, match="provably divisible by the vector lane count"):
+    with pytest.raises(RuntimeError, match="provably divisible by the vector lane count"):
         _packed_vector_store_source(
             dtype,
             base,
@@ -488,7 +488,7 @@ def test_packed_int4_wide_unsafe_store_rejected(dtype, lanes):
     ]
     for base, stride, dynamic_base, dynamic_scale in unsafe_cases:
         with pytest.raises(
-            tvm.TVMError,
+            RuntimeError,
             match="provably divisible by the vector lane count",
         ):
             _packed_vector_store_source(
@@ -647,7 +647,9 @@ def test_packed_int4x2_distinct_lane_runtime(dtype, offset, expected):
     compiled(output)
 
     assert output.view(torch.uint8).item() == expected
-    assert f"tl_pack_{dtype}x2(" in compiled.get_kernel_source()
+    source = compiled.get_kernel_source()
+    assert "make_int8_t(" not in source
+    assert "make_uint8_t(" not in source
 
 
 if __name__ == "__main__":

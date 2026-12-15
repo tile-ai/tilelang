@@ -7,6 +7,7 @@ import json
 from pathlib import Path
 
 import pytest
+import tvm_ffi
 
 import tilelang
 import tilelang.testing
@@ -14,16 +15,16 @@ import tvm_tirx as tvm
 from tilelang.cache.kernel_cache import KernelCache
 from tilelang.engine.param import KernelParam, dump_kernel_params, load_kernel_params
 from tilelang.env import env
-from tvm import tirx
+from tvm_tirx import tirx
 
 
 def _params():
     n = tirx.Var("n", "int32")
     return [
-        KernelParam(tvm.DataType("float16"), [n, 64]),
-        KernelParam(tvm.DataType("int8"), [n * 2, 8]),
-        KernelParam(tvm.DataType("float8_e4m3"), [4, 4]),
-        KernelParam(tvm.DataType("int32"), []),
+        KernelParam(tvm_ffi.dtype("float16"), [n, 64]),
+        KernelParam(tvm_ffi.dtype("int8"), [n * 2, 8]),
+        KernelParam(tvm_ffi.dtype("float8_e4m3"), [4, 4]),
+        KernelParam(tvm_ffi.dtype("int32"), []),
     ]
 
 

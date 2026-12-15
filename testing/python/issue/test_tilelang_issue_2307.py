@@ -1,7 +1,7 @@
 import tilelang
 import tilelang.language as T
 import tilelang.testing
-from tvm.target import Target
+from tvm_tirx.target import Target
 
 
 def _get_issue_2307_source() -> str:
@@ -19,8 +19,7 @@ def _get_issue_2307_source() -> str:
                     T.device_assert(T.isfinite(score_fragment[i]))
 
     target = Target("cuda")
-    with target:
-        artifact = tilelang.lower(main, target=target)
+    artifact = tilelang.lower(main, target=target)
     return artifact.kernel_source
 
 

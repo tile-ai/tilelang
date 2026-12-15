@@ -94,12 +94,16 @@ def test_cutedsl_codegen_thread_allreduce_tree_masks():
             v = T.alloc_local((1,), "int16")
             v[0] = A[tk]
             Cr = T.alloc_local((1,), "int16")
-            with T.attr(
-                T.comm_reducer(lambda x, y: x + y, [T.cast(0, "int16")]),
-                "reduce_scope",
-                T.reinterpret(T.uint64(0), dtype="handle"),
-            ):
-                T.evaluate(T.tvm_thread_allreduce(T.uint32(1), v[0], True, Cr[0], tk, dtype="handle"))
+            T.evaluate(
+                T.tvm_thread_allreduce(
+                    T.Lambda(["int16", "int16"], lambda x, y: (x + y,)),
+                    (T.cast(0, "int16"),),
+                    (v[0],),
+                    True,
+                    (Cr[0],),
+                    (tk,),
+                )
+            )
             C[0] = Cr[0]
 
     source = _lower_cutedsl(prog).kernel_source

@@ -1,11 +1,12 @@
 import pytest
 import torch
+import tvm_ffi
 
 import tilelang
 import tilelang.cpu.language as T
 import tilelang.testing
 import tvm_tirx as tvm
-from tvm import tirx
+from tvm_tirx import ir
 
 M = N = K = 256
 BLOCK_M = BLOCK_N = 64
@@ -19,9 +20,9 @@ def gemm(
     C: T.Tensor((M, N), dtype=T.float32),
 ):
     with T.Kernel(T.ceildiv(N, BLOCK_N), T.ceildiv(M, BLOCK_M)) as (bx, by):
-        A_shared = T.alloc_buffer((BLOCK_M, BLOCK_K), dtype=T.float32, scope="shared")
-        B_shared = T.alloc_buffer((BLOCK_K, BLOCK_N), dtype=T.float32, scope="shared")
-        C_local = T.alloc_buffer((BLOCK_M, BLOCK_N), dtype=T.float32, scope="local")
+        A_shared = T.alloc_shared((BLOCK_M, BLOCK_K), dtype=T.float32, scope="shared")
+        B_shared = T.alloc_shared((BLOCK_K, BLOCK_N), dtype=T.float32, scope="shared")
+        C_local = T.alloc_local((BLOCK_M, BLOCK_N), dtype=T.float32)
         T.clear(C_local)
         for ko in T.Pipelined(K // BLOCK_K, num_stages=1):
             T.copy(A[by * BLOCK_M, ko * BLOCK_K], A_shared)
@@ -31,13 +32,14 @@ def gemm(
 
 
 def _parallel_loop_count(func, pass_configs):
-    with tvm.target.Target("llvm"), tvm.transform.PassContext(config=pass_configs):
+    with tvm.transform.PassContext(config=pass_configs):
         lowered = tilelang.lower(func, target="llvm")
     loops = []
     for mod in (lowered.host_mod, lowered.device_mod):
-        for func in mod.functions.values():
-            tirx.stmt_functor.post_order_visit(
-                func.body, lambda node: loops.append(node) if isinstance(node, tirx.For) and node.kind == tirx.ForKind.PARALLEL else None
+        for fn in mod.functions.values():
+            tvm_ffi.structural_walk(
+                fn.body,
+                (ir.For, lambda node: loops.append(node) if node.kind == ir.ForKind.PARALLEL else None),
             )
     return len(loops)
 

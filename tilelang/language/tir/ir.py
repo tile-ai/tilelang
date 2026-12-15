@@ -64,6 +64,7 @@ def _dtype_forward(func):
 
 
 Shuffle = _tir_op.Shuffle
+While = _ir.while_
 cdiv = _ir.ceildiv
 
 
@@ -156,6 +157,7 @@ __all__ = (
     "PrimExpr",
     "Shuffle",
     "TVMBackendAllocWorkspace",
+    "While",
     "align_up",
     "call_extern",
     "call_intrin",
