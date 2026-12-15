@@ -222,11 +222,18 @@ elif case in ("launch","record"):
     fails(entry,"aclrtLaunchKernelWithHostArgs" if case=="launch" else "aclrtRecordEvent")
     assert api.fake_live()==1
     fails(entry,"AI CPU device has failed")
-    api.fake_complete()
     del entry,host
     gc.collect()
-    time.sleep(0.05)
-    assert api.fake_live()==1 and api.fake_stat(3)==0
+    # Queued after the failed module, this healthy module proves that the
+    # retainer has visited the failed module before retiring the sentinel.
+    sentinel=_load(_payload(device_library()))
+    sentinel_entry=sentinel.get_function("kernel")
+    sentinel_entry()
+    api.fake_complete()
+    del sentinel_entry,sentinel
+    gc.collect()
+    wait(lambda: api.fake_stat(5)==1 and api.fake_stat(3)==1)
+    assert api.fake_live()==1 and api.fake_stat(4)==0
 elif case=="retire":
     host=make_host()
     entry=host.get_function("invoke")

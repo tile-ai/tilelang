@@ -270,7 +270,7 @@ Runtime 按 Device ID 管理 `AicpuDeviceModule`，显式设置 `cpuKernelMode=2
 
 包含自动 Workspace 的标准 Host 模块由私有 `ascend_aicpu_workspace` Runtime Module 包装整个 Packed 调用。Host Tensor 所有权在成功和异常退出时均释放，设备 Ticket 的引用独立保留到对应任务完成。嵌套调用继承外层 Workspace 引用，并在退出时恢复外层 Host 所有权，使内层提交也能安全引用外层工作区。包装模块随标准导入图序列化，JIT 与 AOT 直接加载共用清理逻辑；没有自动 Workspace 的内核不增加该包装。旧 AOT 产物使用的尾部释放回调继续保留；要获得整次 Host 调用的异常清理能力，需要重新导出旧 Workspace AOT 产物。
 
-每个已加载设备最多保留 256 个在途任务。达到上限时报告背压，调用方同步相关 Stream 后重试；正常提交不插入 Host 同步。事件创建失败发生在启动调用之前，回滚当前 Ticket 及引用并允许重试；启动调用开始后发生失败或完成状态不明时标记 `poisoned`，隔离保留资源。进程退出先停止后台轮询，后续析构跳过迟到卸载，避免重入已开始清理的 CANN。
+每个 AI CPU Runtime Module 在每个 Device 上的待回收队列最多保留 256 条任务记录，同一模块在同一 Device 上使用的不同 Stream 共享该队列；不同模块的上限相互独立。达到上限时报告背压，调用方同步该模块在该 Device 上仍有在途任务的相关 Stream 后重试。仅同步没有在途任务的调用方 Stream 不保证释放队列槽位；正常提交不插入 Host 同步。事件创建失败发生在启动调用之前，回滚当前 Ticket 及引用并允许重试；启动调用开始后发生失败或完成状态不明时标记 `poisoned`，隔离保留资源。进程退出先停止后台轮询，后续析构跳过迟到卸载，避免重入已开始清理的 CANN。
 
 已完成任务由提交路径和 `AicpuRetainer` 后台轮询自动回收。调用方通过 Stream 同步或 Event 依赖管理设备执行，无需调用显式回收接口。Stream 同步保证设备任务完成，事件销毁和资源退役由既有异步机制完成，不要求在同步返回前完成。设备库不导出 Host submit/collect/close 接口。
 

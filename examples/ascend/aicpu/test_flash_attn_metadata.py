@@ -4,7 +4,10 @@ import numpy as np
 import pytest
 
 import tilelang
-from examples.ascend.aicpu import flash_attn_metadata as example
+import tilelang.testing
+import flash_attn_metadata as example
+
+pytestmark = tilelang.testing.requires_ascend.marks("compile-only")
 
 CONFIG = dict(num_heads_q=4, num_heads_kv=2, aic_num=4, m_base=4, s2_base=4)
 Q = [0, 3, 3, 8]

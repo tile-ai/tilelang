@@ -411,8 +411,9 @@ public:
         << "AI CPU device has failed; recreate the execution context";
     CollectCompleted_();
     TVM_FFI_CHECK(pending_.size() < 256, RuntimeError)
-        << "AI CPU has 256 in-flight tasks; synchronize the caller stream "
-           "before retrying";
+        << "AI CPU module has 256 in-flight tasks on this device; synchronize "
+           "streams with outstanding work for this module/device before "
+           "retrying";
     void *context = nullptr;
     CheckAcl(aclrtGetCurrentContext(&context), "aclrtGetCurrentContext");
     Ticket ticket{context, nullptr, {}};

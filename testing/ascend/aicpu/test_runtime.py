@@ -359,7 +359,7 @@ def automatic_workspace(a: T.Tensor((N,), T.int64), b: T.Tensor((N,), T.int64)):
 def test_runtime_allocated_gm_workspace(automatic_output):
     kernel = compile_cpu(automatic_workspace, out_idx=1 if automatic_output else None)
     assert "tl_aicpu_kernel_entry" in kernel.get_kernel_source(kernel_only=True)
-    assert "tl_aicpu_alloc_workspace" in kernel.get_host_source()
+    assert "tl.aicpu.alloc_workspace" in kernel.get_host_source()
     source = torch.arange(13, dtype=torch.int64, device="npu")
     if automatic_output:
         result = kernel(source)
