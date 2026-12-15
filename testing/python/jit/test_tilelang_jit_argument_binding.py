@@ -126,10 +126,10 @@ def test_lazy_jit_varargs_are_forwarded_to_factory():
         return kernel
 
     first = make_kernel.get_tir(1, 2)
-    assert first.body.value.value == 3
+    assert first.body.seq[0].value.value == 3
     assert make_kernel.get_tir(1, 2, scale=1) is first
-    assert make_kernel.get_tir(1, 2, scale=3).body.value.value == 9
-    assert make_kernel.get_tir().body.value.value == 0
+    assert make_kernel.get_tir(1, 2, scale=3).body.seq[0].value.value == 9
+    assert len(make_kernel.get_tir().body.seq) == 0
 
 
 def test_lazy_jit_varargs_and_kwargs_preserve_specializations():
@@ -144,9 +144,9 @@ def test_lazy_jit_varargs_and_kwargs_preserve_specializations():
         return kernel
 
     first = make_kernel.get_tir(1, 2, scale=3, offset=4)
-    assert first.body.value.value == 21
+    assert first.body.seq[0].value.value == 21
     second = make_kernel.get_tir(1, 2, 3, scale=2, offset=4)
-    assert second.body.value.value == 20
+    assert second.body.seq[0].value.value == 20
     assert make_kernel.get_tir(1, 2, scale=3, offset=4) is first
 
 
@@ -308,12 +308,12 @@ def test_lazy_jit_hashable_defaults_reuse_specializations(monkeypatch, config_ty
     # Skip backend compilation to keep this test portable.
     monkeypatch.setattr(make_kernel, "compile", make_kernel.get_tir)
     first = make_kernel()
-    assert first.body.value.value == 1
+    assert first.body.seq[0].value.value == 1
     assert make_kernel(first_options) is first
     assert make_kernel(options=first_options) is first
 
     second = make_kernel(second_options)
-    assert second.body.value.value == 2
+    assert second.body.seq[0].value.value == 2
     assert make_kernel(options=second_options) is second
     assert make_kernel() is first
 
@@ -411,7 +411,7 @@ def test_eager_jit_fast_path_skips_parse_args_across_call_forms(monkeypatch):
 
     def fake_compile(*args, **kwargs):
         tir = interleaved_copy.get_tir(*args, **kwargs)
-        tag = tuple(int(d) for d in tir.buffer_map[tir.params[0]].shape)
+        tag = tuple(int(d) for d in tir.params[0].shape)
         compiled_tir[id(tir)] = tag
         return lambda *runtime_args: (tag, runtime_args)
 
@@ -452,9 +452,11 @@ def test_eager_jit_fast_path_handles_strides_subbyte_and_const_overrides(monkeyp
             T.evaluate(0)
 
     def compile_strided(*args, **kwargs):
+        from tilelang.language.utils import get_tensor_strides
+
         tir = strided_kernel.get_tir(*args, **kwargs)
-        buf = tir.buffer_map[tir.params[0]]
-        spec = (tuple(int(d) for d in buf.shape), tuple(int(s) for s in buf.strides))
+        buf = tir.params[0]
+        spec = (tuple(int(d) for d in buf.shape), tuple(int(s) for s in get_tensor_strides(buf)))
         return lambda x: (spec, x.data_ptr())
 
     monkeypatch.setattr(strided_kernel, "compile", compile_strided)
@@ -477,7 +479,7 @@ def test_eager_jit_fast_path_handles_strides_subbyte_and_const_overrides(monkeyp
 
     def compile_subbyte(*args, **kwargs):
         tir = subbyte_kernel.get_tir(*args, **kwargs)
-        shape = tuple(int(d) for d in tir.buffer_map[tir.params[0]].shape)
+        shape = tuple(int(d) for d in tir.params[0].shape)
         return lambda x: shape
 
     monkeypatch.setattr(subbyte_kernel, "compile", compile_subbyte)
@@ -500,7 +502,7 @@ def test_eager_jit_fast_path_handles_strides_subbyte_and_const_overrides(monkeyp
 
     def compile_output_const(*args, **kwargs):
         tir = output_const_kernel.get_tir(*args, **kwargs)
-        out_buf = tir.buffer_map[tir.params[-1]]
+        out_buf = tir.params[-1]
         out_shape = tuple(int(d) for d in out_buf.shape)
         return lambda x: out_shape
 
@@ -529,7 +531,7 @@ def test_eager_jit_fast_path_no_tensor_args_and_default_tensors(monkeypatch):
 
     def compile_zero_tensor(*args, **kwargs):
         tir = zero_tensor_eager.get_tir(*args, **kwargs)
-        length = int(tir.buffer_map[tir.params[0]].shape[0])
+        length = int(tir.params[0].shape[0])
 
         def runner():
             nonlocal calls
@@ -555,7 +557,7 @@ def test_eager_jit_fast_path_no_tensor_args_and_default_tensors(monkeypatch):
 
     def compile_default_tensor(*args, **kwargs):
         tir = default_tensor_eager.get_tir(*args, **kwargs)
-        shape = tuple(int(d) for d in tir.buffer_map[tir.params[0]].shape)
+        shape = tuple(int(d) for d in tir.params[0].shape)
         return lambda x: (shape, x)
 
     monkeypatch.setattr(default_tensor_eager, "compile", compile_default_tensor)

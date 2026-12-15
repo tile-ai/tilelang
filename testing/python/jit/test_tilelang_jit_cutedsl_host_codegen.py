@@ -16,8 +16,7 @@ def _lower_cutedsl(program):
     from tilelang.backend.target import determine_target
 
     target = determine_target(CUTEDSL_SM90_TARGET)
-    with target:
-        artifact = tilelang.lower(program, target=target)
+    artifact = tilelang.lower(program, target=target)
     mod = tvm_tirx.IRModule({program.attrs["global_symbol"]: program})
     wrapper = TLCuTeDSLSourceWrapper(mod, artifact.kernel_source, target, artifact.device_mod, artifact.host_mod)
     return artifact, wrapper

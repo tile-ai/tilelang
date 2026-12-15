@@ -475,15 +475,20 @@ def test_fp4_nonzero_logical_start_raw_bytes(npu, explicit_pointer):
     kernel, source = _compile(_fp4_view_kernel(explicit_pointer))
     if explicit_pointer:
         # Logical extra offset 64 is packed once to 32 bytes.  The pointer
-        # variable name is not assumed: resolve the actual definition/use.
+        # variable name is not assumed: resolve the actual definition/use
+        # (following a simple alias if the typed buffer cast was bound earlier).
         import re
 
         match = re.search(r"v = pto\.vmi\.vload\((\w+), 32, size=\(128 // 2\)\)", source)
         assert match is not None, source
         pointer_name = match.group(1)
-        assert re.search(rf"\b{pointer_name} = pto\.(?:addptr|castptr)\(", source), source
+        alias_match = re.search(rf"\b{pointer_name} = (\w+)\s*$", source, re.MULTILINE)
+        resolved_name = alias_match.group(1) if alias_match is not None else pointer_name
+        assert re.search(rf"\b{resolved_name} = pto\.(?:addptr|castptr)\(", source), source
     else:
-        assert "addptr" in source and "), 32)" in source, source
+        import re
+
+        assert re.search(r"pto\.addptr\([^)]+, 32\)", source), source
 
     def make_case(trial):
         generator = torch.Generator().manual_seed(2000 + trial)
@@ -629,7 +634,7 @@ def test_padded_group_negative_stride_20_trials(npu):
     _assert_mte2_to_v_then_load(
         lines,
         lambda line: "mte_gm_ub" in line and "addptr" not in line,
-        "), 256, group=2, size=128, stride=-256)",
+        ", 256, group=2, size=128, stride=-256)",
     )
     vload_line = next(line for line in lines if "vmi.vload" in line)
     assert "addptr" not in vload_line, vload_line
@@ -901,7 +906,7 @@ def test_dtype_view_gather_versioned_numeric(npu):
     kernel, source = _compile(_dtype_view_gather_versioned_kernel())
     lines = source.splitlines()
     line = next(line for line in lines if "vmi.vgather" in line)
-    assert 'pto.ptr(pto.ui16, "ub")' in line and ", 11)" in line
+    assert 'pto.ptr(pto.ui16, "ub")' in source and ", 11)" in line
     assert "w * 128" in line, line
     _assert_mte2_to_v_then_indexed(
         lines,
@@ -949,7 +954,7 @@ def test_dtype_view_scatter_versioned_numeric_and_canary(npu):
     kernel, source = _compile(_dtype_view_scatter_versioned_kernel())
     lines = source.splitlines()
     line = next(line for line in lines if "vmi.vscatter" in line)
-    assert 'pto.ptr(pto.ui16, "ub")' in line and ", 11)" in line
+    assert 'pto.ptr(pto.ui16, "ub")' in source and ", 11)" in line
     assert "w * 128" in line, line
     _assert_indexed_then_v_to_mte3(
         lines,

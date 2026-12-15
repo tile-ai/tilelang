@@ -4,6 +4,7 @@
 #include "codegen_metal.h"
 #include "config.h"
 
+#include <tvm/ffi/extra/json.h>
 #include <tvm/ffi/reflection/registry.h>
 #include <tvm/ir/expr.h>
 #include <tvm/ir/function.h>
@@ -22,6 +23,7 @@
 #include <algorithm>
 #include <cmath>
 #include <cstdint>
+#include <cstdlib>
 #include <functional>
 #include <sstream>
 #include <string>
@@ -1977,12 +1979,75 @@ void CodeGenTileLangMetal::Dispatch_(const FloatImmObj *op,
 
 namespace {
 
-std::string GenerateMetalSource(IRModule mod, const Target &target,
-                                bool run_postproc) {
+bool ForceMetalFallback() {
+  for (const char *env_name :
+       {"TVM_TIRX_COMPILE_FORCE_FALLBACK", "TVM_COMPILE_FORCE_FALLBACK"}) {
+    if (const char *val = std::getenv(env_name); val != nullptr) {
+      std::string s(val);
+      if (!s.empty() && s != "0" && s != "false" && s != "False") {
+        return true;
+      }
+    }
+  }
+  return false;
+}
+
+ffi::String BuildMetalMetadataJSON(const IRModule &mod) {
+  namespace json = tvm::ffi::json;
+  json::Object func_info_obj;
+  for (auto [gvar, base_func] : mod->functions) {
+    (void)gvar;
+    auto f = base_func.as_or_throw<tirx::Function>();
+    if (f->GetAttr(tvm::attr::kDeclaration).value_or(false)) {
+      continue;
+    }
+    auto global_symbol = f->GetAttr(tvm::attr::kGlobalSymbol);
+    if (!global_symbol.has_value()) {
+      continue;
+    }
+    json::Object info;
+    info.Set("name", global_symbol.value());
+
+    json::Array arg_types;
+    json::Array arg_extra_tags;
+    for (const Var &param : f->params) {
+      DLDataType dt;
+      if (auto prim_type = param->ty.as<PrimType>()) {
+        dt = prim_type.value()->dtype;
+      } else if (param->ty.as<PtrTypeObj>()) {
+        dt = DLDataType{kDLOpaqueHandle, 64, 1};
+      } else {
+        TVM_FFI_THROW(InternalError)
+            << "Unsupported Metal Function parameter type " << param->ty;
+      }
+      arg_types.push_back(ffi::String(ffi::DLDataTypeToString(dt)));
+      arg_extra_tags.push_back(static_cast<int64_t>(0));
+    }
+    info.Set("arg_types", std::move(arg_types));
+
+    json::Array launch_param_tags;
+    if (auto opt = f->GetAttr(tvm::tirx::attr::kKernelLaunchParams)) {
+      for (const auto &tag : opt.value()) {
+        launch_param_tags.push_back(tag);
+      }
+    }
+    info.Set("launch_param_tags", std::move(launch_param_tags));
+    info.Set("arg_extra_tags", std::move(arg_extra_tags));
+    func_info_obj.Set(global_symbol.value(), std::move(info));
+  }
+
+  json::Object root;
+  root.Set("func_info", std::move(func_info_obj));
+  return json::Stringify(root);
+}
+
+ffi::Module BuildMetalModule(IRModule mod, const Target &target,
+                             bool run_postproc) {
   bool output_ssa = false;
   mod = tirx::transform::PointerValueTypeRewrite()(std::move(mod));
 
   std::ostringstream source_maker;
+  ffi::Map<ffi::String, ffi::Bytes> smap;
   const auto fmetal_postproc =
       run_postproc
           ? tvm::ffi::Function::GetGlobal("tilelang_callback_metal_postproc")
@@ -2009,27 +2074,37 @@ std::string GenerateMetalSource(IRModule mod, const Target &target,
     cg.AddFunction(gvar, f);
 
     std::string fsource = cg.Finish();
+    source_maker << fsource << "\n";
     if (fmetal_postproc.has_value()) {
       fsource = (*fmetal_postproc)(fsource, target).cast<std::string>();
     }
-    source_maker << fsource << "\n";
+    smap.Set(func_name, ffi::Bytes(std::move(fsource)));
   }
 
-  return source_maker.str();
+  std::string combined_source = source_maker.str();
+  if (!ForceMetalFallback()) {
+    auto fcreate = ffi::Function::GetGlobal("ffi.Module.create.metal");
+    auto fload_meta = ffi::Function::GetGlobal("runtime.LoadMetaDataFromJSON");
+    if (fcreate.has_value() && fload_meta.has_value()) {
+      ffi::Any fmap = (*fload_meta)(BuildMetalMetadataJSON(mod));
+      ffi::Map<ffi::String, ffi::String> source_map;
+      source_map.Set("metal", combined_source);
+      return (*fcreate)(std::move(smap), ffi::String("metal"), std::move(fmap),
+                        std::move(source_map))
+          .cast<ffi::Module>();
+    }
+  }
+  return tl::codegen::SourceModuleCreate(std::move(combined_source), "metal");
 }
 
 } // namespace
 
 ffi::Module BuildTileLangMetal(IRModule mod, Target target) {
-  std::string source = GenerateMetalSource(std::move(mod), target,
-                                           /*run_postproc=*/true);
-  return tl::codegen::SourceModuleCreate(std::move(source), "metal");
+  return BuildMetalModule(std::move(mod), target, /*run_postproc=*/true);
 }
 
 ffi::Module BuildTileLangMetalWithoutCompile(IRModule mod, Target target) {
-  std::string source = GenerateMetalSource(std::move(mod), target,
-                                           /*run_postproc=*/false);
-  return tl::codegen::SourceModuleCreate(std::move(source), "metal");
+  return BuildMetalModule(std::move(mod), target, /*run_postproc=*/false);
 }
 
 TVM_FFI_STATIC_INIT_BLOCK() {

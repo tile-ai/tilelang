@@ -23,121 +23,13 @@ from tvm_tirx.target import Target
 
 from tilelang.jit.adapter.wrapper import TLCUDASourceWrapper
 from tilelang.jit.adapter.utils import (
+    collect_host_var_aliases,
     parse_tma_descriptor_args,
     pythonic_expr,
     unwrap_tensor_var,
 )
 from tilelang.language.dtypes import expr_dtype
 from tilelang.language.utils import get_tensor_strides
-
-# Field indices from tvm::tirx::TVMStructFieldKind (tvm/tirx/op/abi.h).
-_DLTENSOR_DATA = 1
-_DLTENSOR_SHAPE = 2
-_DLTENSOR_STRIDES = 3
-_TVM_FFI_ANY_UNION_VALUE = 15
-_INT64_ARRAY_ELEM = 17
-
-
-def _collect_host_var_aliases(host_func: tirx.Function | None, prim_func: tirx.Function) -> dict[ir.Var, ir.Var]:
-    """Map host-lowered Bind alias Vars back to canonical ``prim_func`` Vars."""
-    if host_func is None or len(host_func.params) < 2:
-        return {}
-
-    args_var = host_func.params[1]
-    callee_out_indices = {int(x) for x in (prim_func.attrs.get("tilelang_callee_allocated_outputs", []) if prim_func.attrs else [])}
-    packed_idx_to_param: dict[int, ir.Var] = {}
-    packed_idx = 0
-    canon_set: set[ir.Var] = set(prim_func.params)
-    for i, param in enumerate(prim_func.params):
-        if i not in callee_out_indices:
-            packed_idx_to_param[packed_idx] = param
-            packed_idx += 1
-        if tirx.is_tensor_var(param):
-            for dim in param.shape:
-                if isinstance(dim, ir.Var):
-                    canon_set.add(dim)
-            for stride in get_tensor_strides(param):
-                if isinstance(stride, ir.Var):
-                    canon_set.add(stride)
-
-    abi_field_get_op = ir.Op.get("tirx.abi_field_get")
-    decl_tensor_op = ir.Op.get("tirx.decl_tensor")
-    reinterpret_op = ir.Op.get("tirx.reinterpret")
-    tensor_data_ptr_op = ir.Op.get("tirx.tensor_data_ptr")
-    call_packed_op = ir.Op.get("tirx.call_packed")
-
-    def _unwrap_alias_source(expr: ir.Expr) -> ir.Var | None:
-        while isinstance(expr, ir.Call):
-            if expr.op in (tensor_data_ptr_op, decl_tensor_op, reinterpret_op) and expr.args:
-                expr = expr.args[0]
-            elif (
-                expr.op == call_packed_op
-                and len(expr.args) >= 2
-                and isinstance(expr.args[0], ir.StringImm)
-                and expr.args[0].value in ("tl.cuda.get_host_mapped_pointer", "tl.ascend.get_host_mapped_pointer")
-            ):
-                expr = expr.args[1]
-            else:
-                return None
-        return expr if isinstance(expr, ir.Var) else None
-
-    var_to_canon: dict[ir.Var, ir.Var] = {}
-    shape_ptr_to_tensor: dict[ir.Var, ir.Var] = {}
-    strides_ptr_to_tensor: dict[ir.Var, ir.Var] = {}
-
-    def _on_bind(node: Any) -> None:
-        if not isinstance(node, ir.Bind):
-            return
-        var = node.var
-        val = node.value
-
-        src = _unwrap_alias_source(val)
-        if src is not None:
-            canon = var_to_canon.get(src, src)
-            if canon in canon_set:
-                var_to_canon[var] = canon
-                return
-
-        abi_calls: list[tuple[ir.Var, int, int]] = []
-
-        def _find_abi(sub: Any) -> None:
-            if isinstance(sub, ir.Call) and sub.op == abi_field_get_op and len(sub.args) == 3:
-                base, idx, field = sub.args
-                if isinstance(base, ir.Var) and isinstance(idx, ir.IntImm) and isinstance(field, ir.IntImm):
-                    abi_calls.append((base, int(idx.value), int(field.value)))
-
-        tvm_ffi.structural_walk(val, _find_abi)
-
-        for base, idx, field in abi_calls:
-            if base == args_var and field == _TVM_FFI_ANY_UNION_VALUE and idx in packed_idx_to_param:
-                var_to_canon[var] = packed_idx_to_param[idx]
-                return
-            if base in var_to_canon and tirx.is_tensor_var(var_to_canon[base]):
-                tensor_param = var_to_canon[base]
-                if field == _DLTENSOR_SHAPE:
-                    shape_ptr_to_tensor[var] = tensor_param
-                    return
-                if field == _DLTENSOR_STRIDES:
-                    strides_ptr_to_tensor[var] = tensor_param
-                    return
-                if field == _DLTENSOR_DATA:
-                    var_to_canon[var] = tensor_param
-                    return
-            if field == _INT64_ARRAY_ELEM:
-                if base in shape_ptr_to_tensor:
-                    tensor_param = shape_ptr_to_tensor[base]
-                    if 0 <= idx < len(tensor_param.shape) and isinstance(tensor_param.shape[idx], ir.Var):
-                        var_to_canon[var] = tensor_param.shape[idx]
-                        return
-                if base in strides_ptr_to_tensor:
-                    tensor_param = strides_ptr_to_tensor[base]
-                    strides = get_tensor_strides(tensor_param)
-                    if 0 <= idx < len(strides) and isinstance(strides[idx], ir.Var):
-                        var_to_canon[var] = strides[idx]
-                        return
-
-    tvm_ffi.structural_walk(host_func.body, _on_bind)
-    return var_to_canon
 
 
 PREDEF_HOST_FUNC_PY = """
@@ -495,7 +387,7 @@ class TLNVRTCSourceWrapper(TLCUDASourceWrapper):
             4. Resets L2 cache policies (if needed)
         """
         function_args = self._collect_function_args()
-        self._host_var_aliases = _collect_host_var_aliases(self.host_func, self.prim_func)
+        self._host_var_aliases = collect_host_var_aliases(self.host_func, self.prim_func)
         for alias_var, canon_var in self._host_var_aliases.items():
             if alias_var not in self._argument_names and canon_var in self._argument_names:
                 self._argument_names[alias_var] = self._argument_names[canon_var]

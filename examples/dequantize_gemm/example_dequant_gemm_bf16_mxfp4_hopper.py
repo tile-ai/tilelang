@@ -40,7 +40,7 @@ def _tir_u8_to_f4_to_bf16(nbit: int, val: T.PrimExpr, pos: T.PrimExpr, scale: T.
     # To handle the overflow, we may use the min function to limit the exponential part to 8 bits
     # e_bf16 = T.min(e_bf16 + scale, tirx.const((1 << 8) - 1, "uint16"))
     m_f4 = f4 & tirx.const(1, T.uint16)
-    val_bf16 = tirx.reinterpret(
+    val_bf16 = T.reinterpret(
         T.bfloat16,
         ((((s << tirx.const(8, T.uint16)) | e_bf16) << tirx.const(7, T.uint16)) | (m_f4 << tirx.const(6, T.uint16))).astype(T.uint16),
     )

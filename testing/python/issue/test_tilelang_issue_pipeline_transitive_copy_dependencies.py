@@ -25,8 +25,7 @@ def _producer_bind_kernel(
 @tilelang.testing.requires_cuda
 def test_pipeline_planning_tracks_transitive_copy_index_producer():
     target = tvm_tirx.target.Target({"kind": "cuda", "arch": "sm_80"})
-    with target:
-        tilelang.lower(_producer_bind_kernel, target=target)
+    tilelang.lower(_producer_bind_kernel, target=target)
 
 
 @tilelang.testing.requires_cuda

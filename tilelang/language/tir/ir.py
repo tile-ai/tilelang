@@ -73,14 +73,21 @@ def align_up(x, y):
 
 
 extract_lane = _tir_op.extract_lane
+ceil = prim.ceil
+clz = prim.clz
+floor = prim.floor
+if_then_else = prim.if_then_else
 infinity = _tir_op.infinity
 isfinite = _tir_op.isfinite
+likely = prim.likely
 max_value = _tir_op.max_value
 min_value = _tir_op.min_value
+nearbyint = prim.nearbyint
 pow = _tir_op.pow  # pylint: disable=redefined-builtin
 reinterpret = _tir_op.reinterpret
 ret = _tir_op.ret
 round = _tir_op.round  # pylint: disable=redefined-builtin
+trunc = prim.trunc
 tvm_storage_sync = _tir_op.tvm_storage_sync
 tvm_thread_allreduce = _tir_op.tvm_thread_allreduce
 ptx_wait_group = _tir_op.ptx_wait_group
@@ -166,12 +173,18 @@ __all__ = (
     "call_pure_extern",
     "cast",
     "cdiv",
+    "ceil",
+    "clz",
     "create_barriers",
     "extract_lane",
+    "floor",
+    "if_then_else",
     "infinity",
     "isfinite",
+    "likely",
     "max_value",
     "min_value",
+    "nearbyint",
     "pow",
     "ptx_arrive_barrier",
     "ptx_arrive_barrier_expect_tx",
@@ -184,6 +197,7 @@ __all__ = (
     "ret",
     "round",
     "thread_binding",
+    "trunc",
     "tvm_storage_sync",
     "tvm_thread_allreduce",
 )

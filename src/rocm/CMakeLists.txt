@@ -111,6 +111,7 @@ if(TILELANG_USE_HIP_STUBS)
 endif()
 
 file(GLOB TILE_LANG_ROCM_ACTIVE_SRCS
+  src/rocm/rocm_device_api.cc
   src/rocm/runtime_module.cc
   src/rocm/codegen/codegen_hip.cc
   src/rocm/codegen/rt_mod_hip.cc

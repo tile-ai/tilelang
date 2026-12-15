@@ -21,7 +21,7 @@ def _tir_u8_to_f4_to_f16(nbit: int, val: T.PrimExpr, pos: T.PrimExpr, dtype: str
     e_f16 = e_f4 + tirx.const(14, T.uint16)
     m_f4 = f4 & tirx.const(1, T.uint16)
     m_f16 = m_f4
-    val_f16 = tirx.reinterpret(
+    val_f16 = T.reinterpret(
         T.float16,
         ((e_f16 | (s << tirx.const(5, T.uint16))) << tirx.const(10, T.uint16) | m_f16 << tirx.const(9, T.uint16)).astype(T.uint16),
     )

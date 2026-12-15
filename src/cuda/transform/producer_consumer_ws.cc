@@ -1320,9 +1320,24 @@ private:
 
     buffer_data_to_buffer_ =
         BufferDataToBufferCollector::Collect(orig_region->body);
+    Array<Stmt> hoisted_shared_allocs;
     Array<Stmt> consumer_compute_stmts;
     for (size_t i = 0; i < flat_stmts.size(); ++i) {
       if (!IsProducer(kinds[i])) {
+        if (const auto *bind = flat_stmts[i].as<BindObj>()) {
+          if (const auto *call = bind->value.as<CallObj>()) {
+            if (call->op.same_as(tirx::alloc_tensor_op())) {
+              if (auto tv = bind->var.as<TensorVar>()) {
+                const String &scope = tv.value().scope().name();
+                if (scope == "shared" || scope == "shared.dyn" ||
+                    scope == "shared.tmem" || scope == "shared.barrier") {
+                  hoisted_shared_allocs.push_back(flat_stmts[i]);
+                  continue;
+                }
+              }
+            }
+          }
+        }
         consumer_compute_stmts.push_back(flat_stmts[i]);
       }
     }
@@ -1983,9 +1998,13 @@ private:
     Stmt new_block_body =
         SinkGuardedConsumerPostlude::Rewrite(replaced_stmt, tx, typed_prod_ext);
 
-    // Prepend newly allocated TensorVar declarations at the top of the
-    // kernel_root region so they strictly dominate all uses.
+    // Prepend hoisted loop-body shared allocations and newly allocated
+    // TensorVar declarations at the top of the kernel_root region so they
+    // strictly dominate both producer and consumer branches.
     Array<Stmt> final_region_stmts;
+    for (const Stmt &alloc_stmt : hoisted_shared_allocs) {
+      final_region_stmts.push_back(alloc_stmt);
+    }
     for (const TensorVar &buffer : producer_private_buffers) {
       final_region_stmts.push_back(MakeAllocTensorStmt(buffer));
     }

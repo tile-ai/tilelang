@@ -297,8 +297,7 @@ public:
       in_thread_env_ = false;
       return result;
     }
-    if (op->op.same_as(tl::region_op::lexical_alloc_scope()) ||
-        op->op.same_as(tl::region_op::code_block())) {
+    if (op->op.same_as(tl::region_op::lexical_alloc_scope())) {
       return VisitNewScope(op);
     }
     return StmtExprVisitor::Visit_(op);
@@ -444,7 +443,9 @@ public:
   }
 
   ffi::Optional<VisitInterrupt> Visit_(const RegionStmtObj *op) final {
-    if (op->op.same_as(tl::region_op::code_block())) {
+    if (op->op.same_as(tl::region_op::code_block()) && op->attrs.defined() &&
+        (op->attrs->dict.count("extern_scope") ||
+         op->attrs->dict.count(tvm::tirx::attr::kVolatile.name))) {
       result_ = false;
       return std::nullopt;
     }

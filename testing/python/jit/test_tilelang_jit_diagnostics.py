@@ -174,8 +174,8 @@ def test_nvcc_compile_cuda_honors_target_code(monkeypatch):
     monkeypatch.setattr(nvcc.subprocess, "Popen", fake_popen)
 
     target = determine_target({"kind": "cuda", "arch": "sm_100f", "code": ["sm_100a", "sm_103a"]}, return_object=True)
-    with target, pytest.warns(RuntimeWarning, match="using '--fatbin' instead"):
-        nvcc.compile_cuda("__global__ void kernel() {}", target_format="cubin", verbose=False)
+    with pytest.warns(RuntimeWarning, match="using '--fatbin' instead"):
+        nvcc.compile_cuda("__global__ void kernel() {}", target_format="cubin", verbose=False, target=target)
 
     assert "--fatbin" in captured["cmd"]
     assert "--cubin" not in captured["cmd"]
@@ -320,7 +320,7 @@ def test_explicit_cuda_arch_source_generation_probe():
     from tilelang.engine.lower import lower as tilelang_lower
 
     target = tvm.target.Target({"kind": "cuda", "arch": "sm_120"})
-    with tilelang.testing.without_kernel_cache(), target:
+    with tilelang.testing.without_kernel_cache():
         artifact = tilelang_lower(
             _make_cuda_compile_probe(),
             target=target,

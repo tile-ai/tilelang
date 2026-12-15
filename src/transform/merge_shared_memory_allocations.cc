@@ -332,10 +332,6 @@ public:
     if (IsWarpSpecializationRegion(op)) {
       return VisitWarpSpecializationBody(op->body);
     }
-    if (op->op.same_as(tl::region_op::code_block()) ||
-        op->op.same_as(tl::region_op::lexical_alloc_scope())) {
-      return VisitNewScope(op);
-    }
     return StmtExprVisitor::Visit_(op);
   }
 
@@ -344,8 +340,14 @@ public:
   }
 
   static bool ContainsSeqStmt(const Stmt &stmt) {
-    if (stmt->IsInstance<SeqStmtObj>()) {
-      return true;
+    if (const auto *seq = stmt.as<SeqStmtObj>()) {
+      if (seq->seq.size() > 1) {
+        return true;
+      }
+      if (seq->seq.size() == 1) {
+        return ContainsSeqStmt(seq->seq[0]);
+      }
+      return false;
     }
     if (const auto *if_node = stmt.as<IfObj>()) {
       return ContainsSeqStmt(if_node->then_case) ||

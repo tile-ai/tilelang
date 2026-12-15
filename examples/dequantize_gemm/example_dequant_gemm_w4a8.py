@@ -16,7 +16,7 @@ def _tir_u8_to_i4_to_i8(nbit: int, val: T.PrimExpr, pos: T.PrimExpr, dtype: str)
 
     i4 = (val >> (pos.astype(T.uint8) * tirx.const(nbit, T.uint8))) & mask
 
-    i8_shifted = tirx.reinterpret(T.int8, i4 << tirx.const(4, T.uint8))
+    i8_shifted = T.reinterpret(T.int8, i4 << tirx.const(4, T.uint8))
     i8 = i8_shifted >> tirx.const(4, T.int8)
     return i8
 

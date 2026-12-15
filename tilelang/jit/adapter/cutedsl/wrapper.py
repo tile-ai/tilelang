@@ -21,6 +21,7 @@ from tvm_tirx.target import Target
 
 from tilelang.jit.adapter.wrapper import TLCUDASourceWrapper
 from tilelang.jit.adapter.utils import (
+    collect_host_var_aliases,
     extract_python_func_declaration,
     parse_tma_descriptor_args,
     pythonic_expr,
@@ -1349,6 +1350,7 @@ class TLCuTeDSLSourceWrapper(TLCUDASourceWrapper):
         by_var = {arg["var"]: arg for arg in function_args}
         for param_name, raw_param in zip(param_names, function_params, strict=True):
             param = unwrap_tensor_var(raw_param)
+            param = getattr(self, "_host_var_aliases", {}).get(param, param)
             if param in by_var:
                 arg = by_var[param]
                 call_args.append((arg["name"], arg["type"]))
@@ -2012,6 +2014,19 @@ class TLCuTeDSLSourceWrapper(TLCUDASourceWrapper):
     def create_dispatch_func_cpp_launcher(self, code, function_informations):
         """Create dispatch function using C++ launcher."""
         function_args, buffer_args = self._collect_function_args()
+        workspace_vars = [arg["workspace"] for arg in function_args if "workspace" in arg]
+        host_var_aliases = dict(getattr(self, "_host_var_aliases", {}))
+        host_var_aliases.update(
+            collect_host_var_aliases(
+                self._host_entry_func(),
+                self.prim_func,
+                extra_canon_vars=workspace_vars,
+            )
+        )
+        self._host_var_aliases = host_var_aliases
+        for alias_var, canon_var in self._host_var_aliases.items():
+            if alias_var not in self._argument_names and canon_var in self._argument_names:
+                self._argument_names[alias_var] = self._argument_names[canon_var]
 
         # Process each kernel and collect metadata
         kernel_metadata = []

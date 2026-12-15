@@ -100,10 +100,8 @@ def test_host_only_cuda_call_preserves_torch_stream_context(monkeypatch, raise_o
     import tvm_ffi
 
     adapter, _ = _make_adapter()
-    buffer = tirx.decl_buffer((1,), "float32")
-    adapter._test_prim_func = tirx.PrimFunc([buffer.data], tirx.Evaluate(0), buffer_map={buffer.data: buffer}).with_attr(
-        "tl.host_mapped_params", [0]
-    )
+    tensor_param = tvm.ir.Var("a", tirx.TensorType((1,), "float32"))
+    adapter._test_prim_func = tirx.Function([tensor_param], tvm.ir.Evaluate(0)).with_attr("tl.host_mapped_params", [0])
     adapter.target = SimpleNamespace(kind=SimpleNamespace(name="cuda"))
     tensor = torch.empty(1)
     device = tvm_ffi.device("cuda:1")
@@ -216,8 +214,8 @@ def test_subbyte_output_uses_callee_allocated_abi():
     adapter, _ = _make_adapter()
     adapter.params = [SimpleNamespace(dtype=SimpleNamespace(bits=4))]
     adapter.result_idx = [0]
-    output_param = tirx.Var("output", "handle")
-    source = tirx.PrimFunc([output_param], tirx.Evaluate(0))
+    output_param = tvm.ir.Var("output", tirx.TensorType((1,), "float32"))
+    source = tirx.Function([output_param], tvm.ir.Evaluate(0))
     adapter._test_prim_func, _ = prepare_tvm_ffi_callee_allocated_outputs(source, 0, supports_callee_allocated_outputs=True)
 
     assert adapter._uses_ffi_callee_allocated_output_abi()
@@ -226,17 +224,17 @@ def test_subbyte_output_uses_callee_allocated_abi():
 def test_unsupported_backend_keeps_preallocated_output_abi():
     adapter, _ = _make_adapter()
     adapter.result_idx = [0]
-    output_param = tirx.Var("output", "handle")
-    source = tirx.PrimFunc([output_param], tirx.Evaluate(0))
+    output_param = tvm.ir.Var("output", tirx.TensorType((1,), "float32"))
+    source = tirx.Function([output_param], tvm.ir.Evaluate(0))
     adapter._test_prim_func, _ = prepare_tvm_ffi_callee_allocated_outputs(source, 0, supports_callee_allocated_outputs=False)
 
     assert not adapter._uses_ffi_callee_allocated_output_abi()
 
 
 def test_capability_flag_gates_callee_allocated_attr():
-    input_param = tirx.Var("input", "handle")
-    output_param = tirx.Var("output", "handle")
-    source = tirx.PrimFunc([input_param, output_param], tirx.Evaluate(0))
+    input_param = tvm.ir.Var("input", tirx.TensorType((1,), "float32"))
+    output_param = tvm.ir.Var("output", tirx.TensorType((1,), "float32"))
+    source = tirx.Function([input_param, output_param], tvm.ir.Evaluate(0))
 
     prepared, _ = prepare_tvm_ffi_callee_allocated_outputs(source, -1)
     assert "tilelang_callee_allocated_outputs" not in prepared.attrs
@@ -254,9 +252,9 @@ def test_capability_flag_gates_callee_allocated_attr():
 
 
 def test_manual_out_idx_is_exposed_to_tvm_ffi_lowering_without_mutating_source():
-    input_param = tirx.Var("input", "handle")
-    output_param = tirx.Var("output", "handle")
-    source = tirx.PrimFunc([input_param, output_param], tirx.Evaluate(0))
+    input_param = tvm.ir.Var("input", tirx.TensorType((1,), "float32"))
+    output_param = tvm.ir.Var("output", tirx.TensorType((1,), "float32"))
+    source = tirx.Function([input_param, output_param], tvm.ir.Evaluate(0))
 
     prepared, output_indices = prepare_tvm_ffi_callee_allocated_outputs(source, -1)
 

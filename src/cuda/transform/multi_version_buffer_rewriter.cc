@@ -832,10 +832,21 @@ private:
     // Rewrite Bind(old_tv, alloc_tensor(old_ty)) -> Bind(new_tv,
     // alloc_tensor(new_ty)) for any tensor versioned by nested pipelined loops.
     Array<Stmt> final_seq;
-    final_seq.reserve(mutated_body->seq.size());
+    final_seq.reserve(mutated_body->seq.size() + hoisted_alloc_binds_.size());
     std::vector<std::pair<TensorVar, TensorVar>> remapped_allocs;
     Array<TensorVar> updated_local_allocs;
     bool seq_changed = false;
+
+    if (loop_stack_.empty() && !hoisted_alloc_binds_.empty()) {
+      for (const Bind &hoisted : hoisted_alloc_binds_) {
+        final_seq.push_back(hoisted);
+        if (auto tv = hoisted->var.as<TensorVar>()) {
+          updated_local_allocs.push_back(tv.value());
+        }
+      }
+      hoisted_alloc_binds_.clear();
+      seq_changed = true;
+    }
 
     for (const Stmt &s : mutated_body->seq) {
       if (auto tv_opt = MatchAllocTensorBind(s)) {
@@ -864,12 +875,16 @@ private:
         op->attrs.defined() ? op->attrs->dict : Map<String, Any>();
     bool attrs_changed = false;
 
-    if (!remapped_allocs.empty()) {
-      if (UpdateExpandedLayoutMapForRemappedAllocs(remapped_allocs,
-                                                   &new_attrs)) {
+    if (!buffer_remap_.empty()) {
+      std::vector<std::pair<TensorVar, TensorVar>> all_remapped;
+      all_remapped.reserve(buffer_remap_.size());
+      for (const auto &[old_tv, new_tv] : buffer_remap_) {
+        all_remapped.emplace_back(old_tv, new_tv);
+      }
+      if (UpdateExpandedLayoutMapForRemappedAllocs(all_remapped, &new_attrs)) {
         attrs_changed = true;
       }
-      if (UpdateDtypeTagsForRemappedAllocs(remapped_allocs, &new_attrs)) {
+      if (UpdateDtypeTagsForRemappedAllocs(all_remapped, &new_attrs)) {
         attrs_changed = true;
       }
     }
@@ -922,6 +937,44 @@ private:
         attrs_changed ? DictAttrs(std::move(new_attrs)) : op->attrs;
     return RegionStmt(op->op, op->args, op->body_params, std::move(out_attrs),
                       std::move(out_body), op->result_vars, op->loc);
+  }
+
+  UnchangedOr<Stmt> Mutate_(const SeqStmtObj *op,
+                            InplaceMode inplace_mode) final {
+    auto mutated = StmtExprMutator::Mutate_(op, inplace_mode);
+    if (loop_stack_.empty() || buffer_remap_.empty()) {
+      return mutated;
+    }
+    const bool is_unchanged = mutated.IsUnchanged();
+    SeqStmt seq = std::move(mutated)
+                      .ValueOrUnchanged(GetRef<Stmt>(op))
+                      .as_or_throw<SeqStmt>();
+    Array<Stmt> kept;
+    kept.reserve(seq->seq.size());
+    bool stripped = false;
+    for (const Stmt &s : seq->seq) {
+      if (auto tv_opt = MatchAllocTensorBind(s)) {
+        TensorVar old_tv = tv_opt.value();
+        auto remap_it = buffer_remap_.find(old_tv);
+        if (remap_it != buffer_remap_.end()) {
+          TensorVar new_tv = (*remap_it).second;
+          const auto *bind = s.as<BindObj>();
+          const auto *alloc_call = bind->value.as<CallObj>();
+          Call new_alloc(new_tv.ty(), tirx::alloc_tensor_op(), alloc_call->args,
+                         alloc_call->attrs, {new_tv.ty()}, alloc_call->loc);
+          hoisted_alloc_binds_.push_back(
+              Bind(new_tv, std::move(new_alloc), bind->loc));
+          stripped = true;
+          continue;
+        }
+      }
+      kept.push_back(s);
+    }
+    if (!stripped) {
+      return is_unchanged ? UnchangedOr<Stmt>(ffi::Unchanged())
+                          : UnchangedOr<Stmt>(std::move(seq));
+    }
+    return SeqStmt(std::move(kept), seq->loc);
   }
 
   UnchangedOr<Stmt> Mutate_(const ForObj *op, InplaceMode inplace_mode) final {
@@ -1252,6 +1305,7 @@ private:
   std::unordered_map<const VarObj *, const StmtObj *> tensor_lca_;
   Map<TensorVar, TensorVar> buffer_remap_;
   std::unordered_map<const StmtObj *, Array<TensorVar>> region_alloc_tensors_;
+  std::vector<Bind> hoisted_alloc_binds_;
 };
 
 } // namespace
