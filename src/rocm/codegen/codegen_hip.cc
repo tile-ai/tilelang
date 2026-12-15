@@ -1156,8 +1156,11 @@ std::string CodeGenTileLangHIP::CastFromTo(std::string value,
   if (target.IsScalar() && IsFloat8(target)) {
     this->PrintType(target, os);
     os << "(";
-    if (IsFloat(from) &&
-        (from.bits() == 32 || (from.bits() == 64 && IsFloat8E8M0FNU(target)))) {
+    bool direct_ctor = (IsFloat(from) && from.bits() == 32) ||
+                       (IsFloat8E8M0FNU(target) &&
+                        ((IsFloat(from) && from.bits() == 64) ||
+                         ((IsInt(from) || IsUInt(from)) && !IsBool(from))));
+    if (direct_ctor) {
       os << value;
     } else {
       os << "(float)(" << value << ")";
