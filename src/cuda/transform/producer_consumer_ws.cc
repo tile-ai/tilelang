@@ -591,17 +591,32 @@ static bool IsSkippableLocalStoreStmt(const Stmt &stmt) {
 }
 
 // True when two tracked local/fragment access summaries conflict: a write in
-// one against a read or write of the same buffer in the other. Read/read is
-// not a conflict.
+// one against a read or write of the same storage in the other. Read/read is
+// not a conflict. Storage is identified by the buffer's data Var, not the
+// Buffer handle: a T.view alias has a different handle but shares the data
+// Var, so handle comparison would miss a binding that reads through the
+// alias past a kept consumer store and let the producer read an unwritten
+// value.
 static bool LocalAccessConflicts(const LocalAccessSummary &a,
                                  const LocalAccessSummary &b) {
-  for (const auto &buf : a.write_buffers) {
-    if (b.read_buffers.count(buf) || b.write_buffers.count(buf)) {
+  auto data_vars = [](const BufferSet &buffers) {
+    VarSet vars;
+    for (const auto &buf : buffers) {
+      vars.insert(buf->data);
+    }
+    return vars;
+  };
+  const VarSet a_write = data_vars(a.write_buffers);
+  const VarSet a_read = data_vars(a.read_buffers);
+  const VarSet b_write = data_vars(b.write_buffers);
+  const VarSet b_read = data_vars(b.read_buffers);
+  for (const auto &var : a_write) {
+    if (b_read.count(var) || b_write.count(var)) {
       return true;
     }
   }
-  for (const auto &buf : b.write_buffers) {
-    if (a.read_buffers.count(buf)) {
+  for (const auto &var : b_write) {
+    if (a_read.count(var)) {
       return true;
     }
   }

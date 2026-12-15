@@ -887,6 +887,72 @@ def test_tiled_ws_guarded_page_table_binding_after_local_store():
         assert "tl::tma_load(" in source
         assert "table[" in source
 
+    # Independent case: the skipped store stays only in the consumer while
+    # the page binding moves to the producer.
+    script = _producer_consumer_ws_script(guarded_page_table_gather(True))
+    consumer_branch = _find_after(script, "else:")
+    page_bind = _find_after(script, "page: T.int32 = table[idx]")
+    valid_store = _find_after(script, "valid[0] = 1")
+    assert script.count("valid[0] = 1") == 1
+    assert page_bind < consumer_branch < valid_store
+
+
+def _producer_consumer_ws_script(func):
+    func = func.with_attr("global_symbol", "main")
+    mod = tvm.IRModule.from_expr(func)
+    target = determine_target({"kind": "cuda", "arch": "sm_90"}, return_object=True)
+    mod = tvm.tirx.transform.BindTarget(target)(mod)
+    mod = tilelang.transform.MaterializeKernelLaunch()(mod)
+    mod = tilelang.cuda.transform.ProducerConsumerWarpSpecialized()(mod)
+    return mod["main"].script()
+
+
+def guarded_page_table_gather_from_local(aliased):
+    """Guarded gather whose page binding reads the local store's buffer."""
+
+    @T.prim_func
+    def main(
+        pages: T.Tensor((8, 64, 64), T.float16),
+        ids: T.Tensor((4,), T.int32),
+        table: T.Tensor((8,), T.int32),
+        out: T.Tensor((4, 64, 64), T.float16),
+    ):
+        with T.Kernel(1, threads=128):
+            tile = T.alloc_shared((64, 64), T.float16)
+            state = T.alloc_local((2,), T.int32)
+            state_view = T.view(state, (2,))
+            for k in T.Pipelined(4, num_stages=2):
+                idx = ids[k]
+                if idx >= 0:
+                    state[0] = table[idx]
+                    if aliased:
+                        page = state_view[0]
+                    else:
+                        page = state[0]
+                    T.copy(pages[page, :, :], tile)
+                    T.copy(tile, out[k, :, :])
+
+    return main
+
+
+@tilelang.testing.requires_cuda
+def test_tiled_ws_local_store_skip_conflict_fallback():
+    """A binding reading the kept store's buffer must not move past it.
+
+    The producer-needed `page` binding reads the buffer the skipped local
+    store writes, directly or through a `T.view` alias sharing the same
+    data Var. Moving it into the producer would read the unwritten value,
+    so prefix movement must be refused and the binding stays in the
+    consumer, after the store.
+    """
+    for aliased in (False, True):
+        script = _producer_consumer_ws_script(guarded_page_table_gather_from_local(aliased))
+        consumer_branch = _find_after(script, "else:")
+        state_store = _find_after(script, "state[0] = table[idx]", consumer_branch)
+        page_bind = _find_after(script, "page = state", consumer_branch)
+        assert consumer_branch < state_store < page_bind
+        assert "page: T.int32 = state" not in script
+
 
 def _wide_linear_reduce_kernel(rows, mids, width, batches, rows_per_batch, dtype, num_stages=2):
     """A grad_w-style batched reduction: each pipelined iteration TMA-loads a
