@@ -6,7 +6,9 @@ The `ascend_aicpu` target (alias `aicpu`) compiles finite metadata computations 
 
 The validated configuration is Linux x86_64, Ascend950DT_9574/`dav-3510`, and the native ASC/AICPU SDK installation at `/usr/local/Ascend/cann-9.3.0`. Its `compiler/version.info` reports `Version=9.2.0` with timestamp `20260930_000324083`; Bisheng reports build time `2026-09-29T23:53:43+08:00`. The directory name does not identify every component version. Qualification applies to that installation.
 
-The validation baseline is maintained in documentation. Toolchain identity remains part of binary and outer JIT cache keys; it is not duplicated in serialized module metadata. After upgrading CANN or changing backend compilation inputs, start a fresh process to refresh the process-cached toolchain identity. Rerun compilation, launch ABI, device execution and AOT loading checks before adding an SDK build to the validated configurations.
+The validation baseline is maintained in documentation. Toolchain identity remains part of binary and outer JIT cache keys; it is not duplicated in serialized module metadata. After upgrading CANN or changing SDK or backend source files, start a fresh process to refresh the process-cached toolchain identity. Rerun compilation, launch ABI, device execution and AOT loading checks before adding an SDK build to the validated configurations.
+
+Device compile flags contribute their option text to cache keys; the contents of files referenced by those flags are not fingerprinted. After changing such a file, for example an `-include` header, set `TILELANG_CACHE_DIR` to a new directory before starting a fresh process. Both the device binary cache and the outer JIT cache use this directory.
 
 ## Build and use
 

@@ -465,13 +465,13 @@ def test_large_index_constant_keeps_64_bits():
 def test_aicpu_aibin_cache_hit_skips_device_build(monkeypatch, tmp_path):
     import subprocess
     import tilelang.ascend.aicpu.toolchain as toolchain
-    from tilelang.env import env
+    from tilelang.env import CacheState, env
     from testing.ascend.aicpu.test_module import device_library
 
     monkeypatch.setattr(env, "TILELANG_CACHE_DIR", str(tmp_path / "cache"))
     monkeypatch.setattr(env, "TILELANG_DISABLE_CACHE", "0")
     monkeypatch.setattr(env, "TILELANG_KERNEL_CACHE_USE_LIB_STAMP", "0")
-    tilelang.enable_cache()
+    monkeypatch.setattr(CacheState, "_enabled", True)
     root = tmp_path / "cann"
     (root / "toolkit/toolchain/hcc/aarch64-target-linux-gnu/include/c++").mkdir(parents=True)
     monkeypatch.setattr(toolchain, "_cann_root", lambda: root)

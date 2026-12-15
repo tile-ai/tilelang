@@ -308,7 +308,9 @@ AI CPU 入口正常结束返回 `0`；其返回值不作为 Python 同步返回�
 
 独立使用 `aicpu-binaries` 缓存空间。`AicpuBinaryCache` 与现有 Ascend/PTO 缓存类一同位于缓存层，通过 `make_key()` 统一组织 TileLang 版本、源码哈希、Target kind/架构、产物格式、参数区大小、编译选项和工具链身份。工具链身份包含 `acl_host_args`、ACL 加载路径、Bisheng/HCC、SDK、sysroot、设备库及后端编译输入。编译回调只调用缓存的查询、编译和保存接口。编译产物是设备 ELF，不绑定 Host 指令集。
 
-外层 JIT 缓存通过后端 `toolchain_stamp` 在查询前纳入工具链、ABI、产物和加载路径身份。SDK 或后端编译输入变化后使用新进程刷新进程内工具链指纹。原生库开发重编译时使用 `TILELANG_KERNEL_CACHE_USE_LIB_STAMP=1`，将原生库内容加入缓存键。
+外层 JIT 缓存通过后端 `toolchain_stamp` 在查询前纳入工具链、ABI、产物和加载路径身份。已纳入指纹的 SDK 文件或后端源码变化后，使用新进程刷新进程内工具链指纹。
+
+设备编译选项以文本参与缓存键，`-include` 等选项引用的外部文件内容不在指纹中。此类文件变更后，先将 `TILELANG_CACHE_DIR` 设为新目录，再启动新进程；设备二进制缓存与外层 JIT 缓存共同使用该目录。原生库开发重编译时使用 `TILELANG_KERNEL_CACHE_USE_LIB_STAMP=1`，将原生库内容加入缓存键。
 
 AOT 沿用现有 Runtime Module 的标准序列化方式，依次保存：
 
