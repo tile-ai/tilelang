@@ -36,7 +36,9 @@ Each operand of `T.copy(src, dst)` is one of two kinds:
 
 - **Explicit-shape operand**: a bare buffer (`A`, `B`) defines its full
   shape; a sliced buffer (`A[0:6]`, `A[by * BM, ko * BK : ko * BK + BK]`)
-  defines the extent of each slice.
+  defines the extent of each slice. A fixed index drops its axis from the
+  logical shape, while a slice keeps it even when its length is one:
+  `A[0, :8]` has logical shape `[8]`, and `A[0:1, :8]` has `[1, 8]`.
 - **Start-only operand (point address)**: a single element address such as
   `A[0, 0]`, which doesn't carry its own shape.
 
