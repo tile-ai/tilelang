@@ -13,17 +13,19 @@
 namespace tvm {
 namespace tl {
 
+inline ffi::Optional<tvm::script::printer::ExprDoc>
+MetadataDocTranslateImpl(tvm::script::printer::DocTranslatorObj *d,
+                         ffi::AnyView value, const ffi::Object *) {
+  return tvm::script::printer::AddMetadata(d, ffi::Any(value));
+}
+
 /*! \brief Register kDocTranslate metadata printing for a TileLang Object type.
  */
 template <typename ObjType> void RegisterMetadataDocTranslate() {
   namespace printer = tvm::script::printer;
   ffi::reflection::TypeAttrDef<ObjType>().attr(
       printer::type_attr::kDocTranslate.name,
-      printer::FDocTranslate::FromNative<
-          +[](printer::DocTranslatorObj *d, ffi::AnyView value,
-              const ffi::Object *) -> ffi::Optional<printer::ExprDoc> {
-            return printer::AddMetadata(d, ffi::Any(value));
-          }>());
+      printer::FDocTranslate::FromNative<MetadataDocTranslateImpl>());
 }
 
 } // namespace tl

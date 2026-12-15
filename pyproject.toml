@@ -27,7 +27,7 @@ classifiers = [
 dynamic = ["version"]
 dependencies = [
     "apache-tvm-ffi>=0.1.16",
-    "apache-tvm-tirx",
+    "apache-tvm-tirx>=0.1.1.dev0",
     # torch-c-dlpack-ext provides prebuilt torch extensions.
     # Without it, TVM FFI may require JIT compilation on first import.
     # No prebuilt Windows ARM64 wheels are available for this optional extension.
@@ -79,7 +79,7 @@ torch = [
 [build-system]
 requires = [
     "apache-tvm-ffi>=0.1.16",
-    "apache-tvm-tirx",
+    "apache-tvm-tirx>=0.1.1.dev0",
     "cython>=3.1.0",
     "scikit-build-core",
     "patchelf>=0.17.2; platform_system == 'Linux'",
@@ -266,6 +266,8 @@ environment-pass = [
     "CMAKE_BUILD_PARALLEL_LEVEL",
     "FORCE_COLOR",
     "CLICOLOR_FORCE",
+    # TODO(upstream-tirx): remove once apache-tvm-tirx>=0.1.1 is published on PyPI.
+    "PIP_FIND_LINKS",
 ]
 before-build = "env -0 | sort -z | tr '\\0' '\\n'"
 windows.before-build = "set"
