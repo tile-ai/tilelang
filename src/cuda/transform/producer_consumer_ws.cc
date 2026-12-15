@@ -1206,6 +1206,35 @@ private:
                         loop_body_condition, pipeline_under_outer_for);
   }
 
+  // Decline warp specialization for this loop, returning the original
+  // block with the loop's num_stages annotation stripped. The whole-
+  // function strip fallback only runs when no loop in the PrimFunc
+  // specialized; if another loop does specialize, a declined loop that
+  // keeps num_stages would reach pipeline planning as a non-WS TMA
+  // pipeline and can generate broken code.
+  Stmt DeclineWSBlock(const SBlockRealizeNode *orig_realize,
+                      const For &pipeline_loop) {
+    class NumStagesStripper : public StmtExprMutator {
+    public:
+      explicit NumStagesStripper(For target) : target_(std::move(target)) {}
+      Stmt VisitStmt_(const ForNode *op) final {
+        if (GetRef<For>(op).same_as(target_) &&
+            op->annotations.count("num_stages")) {
+          For new_for = GetRef<For>(op);
+          new_for.CopyOnWrite()->annotations.erase("num_stages");
+          return new_for;
+        }
+        return StmtExprMutator::VisitStmt_(op);
+      }
+
+    private:
+      For target_;
+    };
+    Stmt stripped =
+        NumStagesStripper(pipeline_loop)(GetRef<SBlockRealize>(orig_realize));
+    return StmtExprMutator::VisitStmt_(stripped.as<SBlockRealizeNode>());
+  }
+
   Stmt BuildWSBlock(
       const SBlockRealizeNode *orig_realize, const SBlock &orig_block,
       const For &pipeline_loop, int num_stages, const Array<Stmt> &flat_stmts,
@@ -1492,7 +1521,7 @@ private:
         break;
       }
       if (!all_movable && producer_needs_prefix_def) {
-        return StmtExprMutator::VisitStmt_(orig_realize);
+        return DeclineWSBlock(orig_realize, pipeline_loop);
       }
       if (all_movable) {
         std::vector<bool> add_to_producer(consumer_compute_stmts.size(), false);
@@ -1572,6 +1601,17 @@ private:
           if (moved_compute_stmts[ci]) {
             continue;
           }
+          // The suffix write must also be checked against everything
+          // duplicated into the producer (peeled bindings and the loop
+          // guard live in producer_body_summary, not in the selected
+          // prefix): a suffix increment of `state` never reaches the
+          // producer copy of a peeled `idx = state[0]`, so the producer
+          // would select the same page every iteration.
+          if (LocalAccessConflicts(consumer_compute_summaries[ci],
+                                   producer_body_summary)) {
+            suffix_write_conflicts = true;
+            break;
+          }
           for (int cj = compute_cursor; cj < wait_pos; ++cj) {
             if (add_to_producer[cj] &&
                 LocalAccessConflicts(consumer_compute_summaries[ci],
@@ -1592,7 +1632,7 @@ private:
             any_add_to_producer |= add_to_producer[ci];
           }
           if (any_add_to_producer || producer_needs_prefix_def) {
-            return StmtExprMutator::VisitStmt_(orig_realize);
+            return DeclineWSBlock(orig_realize, pipeline_loop);
           }
         }
         if (!kept_store_conflicts && !suffix_write_conflicts) {

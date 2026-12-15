@@ -895,6 +895,12 @@ def test_tiled_ws_guarded_page_table_binding_after_local_store():
     valid_store = _find_after(script, "valid[0] = 1")
     assert script.count("valid[0] = 1") == 1
     assert page_bind < consumer_branch < valid_store
+    # The producer's page lookup and TMA copy must stay inside the
+    # validity guard: ids[k] = -1 must not trigger a table lookup the
+    # original kernel skips.
+    producer_guard = _find_after(script, "if idx >= 0:")
+    producer_tma = _find_after(script, "T.tma_copy(")
+    assert producer_guard < page_bind < producer_tma < consumer_branch
 
 
 def _producer_consumer_ws_script(func):
@@ -1097,7 +1103,141 @@ def test_tiled_ws_suffix_write_conflict_skips_ws():
     script = _producer_consumer_ws_script(guarded_page_table_gather_suffix_state(independent=True))
     consumer_branch = _find_after(script, "else:")
     page_bind = _find_after(script, "page: T.int32 = table[idx]")
-    assert page_bind < consumer_branch
+    producer_guard = _find_after(script, "if idx >= 0:")
+    producer_tma = _find_after(script, "T.tma_copy(")
+    assert producer_guard < page_bind < producer_tma < consumer_branch
+
+
+def guarded_page_table_gather_peeled_suffix_state(variant):
+    """Guarded gather whose peeled binding/guard reads suffix-updated state.
+
+    The moved `page` binding reads only `idx`, but the peeled
+    `idx = state[0]` (outer/inner) or the loop guard itself (`condition`)
+    reads local `state` that the consumer suffix increments each
+    iteration.
+    """
+
+    @T.prim_func
+    def main(
+        pages: T.Tensor((8, 64, 64), T.float16),
+        ids: T.Tensor((4,), T.int32),
+        table: T.Tensor((8,), T.int32),
+        out: T.Tensor((4, 64, 64), T.float16),
+        seen: T.Tensor((1,), T.int32),
+    ):
+        with T.Kernel(1, threads=128):
+            tile = T.alloc_shared((64, 64), T.float16)
+            state = T.alloc_local((2,), T.int32)
+            valid = T.alloc_var(T.int32)
+            state[0] = 0
+            valid = 0
+            for k in T.Pipelined(4, num_stages=2):
+                if variant == "outer":
+                    idx = state[0]
+                    if idx >= 0:
+                        valid = 1
+                        page = table[idx]
+                        T.copy(pages[page, :, :], tile)
+                        T.copy(tile, out[k, :, :])
+                        state[0] = state[0] + 1
+                elif variant == "inner":
+                    if ids[k] >= 0:
+                        idx = state[0]
+                        valid = 1
+                        page = table[idx]
+                        T.copy(pages[page, :, :], tile)
+                        T.copy(tile, out[k, :, :])
+                        state[0] = state[0] + 1
+                else:  # condition
+                    if state[0] >= 0:
+                        valid = 1
+                        page = table[ids[k]]
+                        T.copy(pages[page, :, :], tile)
+                        T.copy(tile, out[k, :, :])
+                        state[0] = state[0] + 1
+            if T.get_thread_binding() == 0:
+                seen[0] = valid
+
+    return main
+
+
+@tilelang.testing.requires_cuda
+def test_tiled_ws_suffix_write_conflicts_with_peeled_binding():
+    """Suffix writes must be checked against peeled bindings and the guard.
+
+    Comparing suffix writes only against the selected prefix misses a
+    peeled `idx = state[0]` (or a state-dependent guard): the producer
+    copy of `state` never observes the consumer suffix increment, so it
+    would select the same page every iteration. Warp specialization
+    must be skipped for the loop and the module must still lower.
+    """
+    target = tvm.target.Target({"kind": "cuda", "arch": "sm_100a"})
+    for variant in ("outer", "inner", "condition"):
+        func = guarded_page_table_gather_peeled_suffix_state(variant)
+        script = _producer_consumer_ws_script(func)
+        assert "else:" not in script
+        assert "num_stages" not in script
+        with target:
+            tilelang.lower(func, target=target)
+
+
+def declined_and_specialized_gather_loops():
+    """One declined pipelined loop and one specialized loop in one PrimFunc."""
+
+    @T.prim_func
+    def main(
+        pages: T.Tensor((8, 64, 64), T.float16),
+        ids: T.Tensor((4,), T.int32),
+        table: T.Tensor((8,), T.int32),
+        out: T.Tensor((4, 64, 64), T.float16),
+        out2: T.Tensor((4, 64, 64), T.float16),
+        seen: T.Tensor((1,), T.int32),
+    ):
+        with T.Kernel(1, threads=128):
+            tile = T.alloc_shared((64, 64), T.float16)
+            state = T.alloc_local((2,), T.int32)
+            valid = T.alloc_var(T.int32)
+            state[0] = 0
+            valid = 0
+            with T.sblock("declined"):
+                for k in T.Pipelined(4, num_stages=2):
+                    idx = ids[k]
+                    if idx >= 0:
+                        valid = 1
+                        page = table[state[0]]
+                        T.copy(pages[page, :, :], tile)
+                        T.copy(tile, out[k, :, :])
+                        state[0] = state[0] + 1
+            with T.sblock("specialized"):
+                for k in T.Pipelined(4, num_stages=2):
+                    idx2 = ids[k]
+                    if idx2 >= 0:
+                        page2 = table[idx2]
+                        T.copy(pages[page2, :, :], tile)
+                        T.copy(tile, out2[k, :, :])
+            if T.get_thread_binding() == 0:
+                seen[0] = valid
+
+    return main
+
+
+@tilelang.testing.requires_cuda
+def test_tiled_ws_declined_loop_strips_num_stages():
+    """A declined loop must not keep num_stages when another loop specializes.
+
+    The whole-function strip fallback only runs when no loop specialized,
+    so a declined loop retaining `num_stages` would reach pipeline
+    planning as a non-WS TMA pipeline. The declined loop's annotation
+    must be stripped while the other loop still warp-specializes, and
+    the module must still lower.
+    """
+    func = declined_and_specialized_gather_loops()
+    script = _producer_consumer_ws_script(func)
+    assert "else:" in script
+    assert "num_stages" not in script
+    target = tvm.target.Target({"kind": "cuda", "arch": "sm_100a"})
+    with target:
+        tilelang.lower(func, target=target)
 
 
 def _wide_linear_reduce_kernel(rows, mids, width, batches, rows_per_batch, dtype, num_stages=2):
