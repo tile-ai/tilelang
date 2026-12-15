@@ -325,8 +325,10 @@ tvm::transform::Pass LowerIntrin() {
     (void)m;
     auto target = f->GetAttr(tvm::attr::kTarget);
     ICHECK(target.has_value()) << "LowerIntrin: Require the target attribute";
+    // TileLang's tl.enable_fast_math controls backend compiler flags (e.g.
+    // nvcc --use_fast_math) rather than rewriting standard math ops like T.pow
+    // to __powf in IR; explicit fast-math ops use tl.__exp / tl.__sin / etc.
     bool enable_fast_math =
-        ctx->GetConfig<bool>("tl.enable_fast_math").value_or(false) ||
         ctx->GetConfig<bool>("tirx.enable_fast_math").value_or(false);
     auto mutator = ffi::make_object<IntrinInjecter>(
         sym::ConstraintContext(), target.value(), enable_fast_math);
