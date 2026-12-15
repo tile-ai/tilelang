@@ -266,6 +266,31 @@ private:
     return IsFragmentBuffer(buffer) || IsLocalBuffer(buffer, true);
   }
 
+  // A T.view alias has a different Buffer handle but shares the base
+  // allocation's data Var. Track accesses under the allocated buffer so
+  // liveness and initialization placement match a read through the view
+  // (e.g. `page = table[V[0]]`) to the base buffer's initializer
+  // (`B[0] = 1`); handle identity would leave the producer reading
+  // uninitialized storage while the initializer goes only to the consumer.
+  Buffer CanonicalBuffer(const Buffer &buffer) const {
+    auto it = buffer_data_to_buffer_.find(buffer->data);
+    return it != buffer_data_to_buffer_.end() ? it->second : buffer;
+  }
+
+  void TrackRead(const Buffer &buffer) {
+    Buffer canonical = CanonicalBuffer(buffer);
+    if (IsBranchPrivateBuffer(canonical) || IsBranchPrivateBuffer(buffer)) {
+      summary_.read_buffers.insert(canonical);
+    }
+  }
+
+  void TrackWrite(const Buffer &buffer) {
+    Buffer canonical = CanonicalBuffer(buffer);
+    if (IsBranchPrivateBuffer(canonical) || IsBranchPrivateBuffer(buffer)) {
+      summary_.write_buffers.insert(canonical);
+    }
+  }
+
   void VisitStmt_(const BindNode *op) final {
     VisitExpr(op->value);
     summary_.def_vars.insert(op->var);
@@ -281,16 +306,12 @@ private:
   }
 
   void VisitExpr_(const BufferLoadNode *op) final {
-    if (IsBranchPrivateBuffer(op->buffer)) {
-      summary_.read_buffers.insert(op->buffer);
-    }
+    TrackRead(op->buffer);
     StmtExprVisitor::VisitExpr_(op);
   }
 
   void VisitStmt_(const BufferStoreNode *op) final {
-    if (IsBranchPrivateBuffer(op->buffer)) {
-      summary_.write_buffers.insert(op->buffer);
-    }
+    TrackWrite(op->buffer);
     StmtExprVisitor::VisitStmt_(op);
   }
 
@@ -305,12 +326,8 @@ private:
   void VisitExpr_(const CallNode *op) final {
     if (auto tile_op = ParseOperator(GetRef<Call>(op)); tile_op.defined()) {
       if (const auto *copy = tile_op.as<CopyNode>()) {
-        if (IsBranchPrivateBuffer(copy->src)) {
-          summary_.read_buffers.insert(copy->src);
-        }
-        if (IsBranchPrivateBuffer(copy->dst)) {
-          summary_.write_buffers.insert(copy->dst);
-        }
+        TrackRead(copy->src);
+        TrackWrite(copy->dst);
         for (const auto &range : copy->src_range) {
           VisitExpr(range->min);
           VisitExpr(range->extent);
@@ -322,9 +339,7 @@ private:
         return;
       }
       if (const auto *fill = tile_op.as<FillNode>()) {
-        if (IsBranchPrivateBuffer(fill->dst)) {
-          summary_.write_buffers.insert(fill->dst);
-        }
+        TrackWrite(fill->dst);
         VisitExpr(fill->value);
         for (const auto &range : fill->region) {
           VisitExpr(range->min);
@@ -339,41 +354,31 @@ private:
         // revisited (rather than just offsetA_/offsetB_/cCoords_) so any
         // loop-variable dependency in a sliced operand or accumulator
         // sub-block is still captured after the early return below.
-        if (IsBranchPrivateBuffer(gemm->aRegion_->buffer)) {
-          summary_.read_buffers.insert(gemm->aRegion_->buffer);
-        }
+        TrackRead(gemm->aRegion_->buffer);
         for (const auto &range : gemm->aRegion_->region) {
           VisitExpr(range->min);
           VisitExpr(range->extent);
         }
-        if (IsBranchPrivateBuffer(gemm->bRegion_->buffer)) {
-          summary_.read_buffers.insert(gemm->bRegion_->buffer);
-        }
+        TrackRead(gemm->bRegion_->buffer);
         for (const auto &range : gemm->bRegion_->region) {
           VisitExpr(range->min);
           VisitExpr(range->extent);
         }
-        if (IsBranchPrivateBuffer(gemm->cRegion_->buffer)) {
-          summary_.write_buffers.insert(gemm->cRegion_->buffer);
-          if (!is_one(gemm->clearAccum_)) {
-            summary_.read_buffers.insert(gemm->cRegion_->buffer);
-          }
+        TrackWrite(gemm->cRegion_->buffer);
+        if (!is_one(gemm->clearAccum_)) {
+          TrackRead(gemm->cRegion_->buffer);
         }
         for (const auto &range : gemm->cRegion_->region) {
           VisitExpr(range->min);
           VisitExpr(range->extent);
         }
         if (const auto *bs = AsGemmBlockScaled(*gemm)) {
-          if (IsBranchPrivateBuffer(bs->sfaRegion_->buffer)) {
-            summary_.read_buffers.insert(bs->sfaRegion_->buffer);
-          }
+          TrackRead(bs->sfaRegion_->buffer);
           for (const auto &range : bs->sfaRegion_->region) {
             VisitExpr(range->min);
             VisitExpr(range->extent);
           }
-          if (IsBranchPrivateBuffer(bs->sfbRegion_->buffer)) {
-            summary_.read_buffers.insert(bs->sfbRegion_->buffer);
-          }
+          TrackRead(bs->sfbRegion_->buffer);
           for (const auto &range : bs->sfbRegion_->region) {
             VisitExpr(range->min);
             VisitExpr(range->extent);
@@ -1059,7 +1064,23 @@ public:
 
     ProducerConsumerWSRewriter T;
     T.target_ = target.value();
+    PrimFunc orig = f;
     f.CopyOnWrite()->body = T(f->body);
+    if (T.ws_transformed_ && T.declined_loops_ > 0) {
+      // A declined loop cannot safely coexist with a specialized sibling:
+      // specializing widens the thread extent (128 -> 128+128), so the
+      // declined loop's unguarded statements would also run for the
+      // producer partition (e.g. `touched[threadIdx.x] = 1` writing
+      // 128-255), and the sibling producer would run concurrently with
+      // the declined loop over shared buffers. Fall back at function
+      // level: decline every pipelined loop, keeping the original
+      // thread extent and synchronization contract.
+      ProducerConsumerWSRewriter fallback;
+      fallback.target_ = target.value();
+      fallback.decline_all_ = true;
+      orig.CopyOnWrite()->body = fallback(orig->body);
+      return orig;
+    }
 
     if (T.ws_transformed_) {
       f = WithAttr(std::move(f), kTiledWSApplied, IntImm(DataType::Int(32), 1));
@@ -1207,13 +1228,14 @@ private:
   }
 
   // Decline warp specialization for this loop, returning the original
-  // block with the loop's num_stages annotation stripped. The whole-
-  // function strip fallback only runs when no loop in the PrimFunc
-  // specialized; if another loop does specialize, a declined loop that
-  // keeps num_stages would reach pipeline planning as a non-WS TMA
-  // pipeline and can generate broken code.
+  // block with the loop's num_stages annotation stripped, so it cannot
+  // reach pipeline planning as a non-WS TMA pipeline. If another loop
+  // in the same PrimFunc specializes, Substitute falls back at function
+  // level (see there), so a declined loop never runs under a widened
+  // thread extent.
   Stmt DeclineWSBlock(const SBlockRealizeNode *orig_realize,
                       const For &pipeline_loop) {
+    ++declined_loops_;
     class NumStagesStripper : public StmtExprMutator {
     public:
       explicit NumStagesStripper(For target) : target_(std::move(target)) {}
@@ -1243,6 +1265,9 @@ private:
       const std::vector<std::pair<Var, PrimExpr>> &inner_leading_bindings,
       Optional<PrimExpr> loop_body_condition = Optional<PrimExpr>(),
       bool pipeline_under_outer_for = false) {
+    if (decline_all_) {
+      return DeclineWSBlock(orig_realize, pipeline_loop);
+    }
     Var loop_var = pipeline_loop->loop_var;
     PrimExpr loop_min = pipeline_loop->min;
     PrimExpr loop_extent = pipeline_loop->extent;
@@ -1312,6 +1337,13 @@ private:
 
     buffer_data_to_buffer_ =
         BufferDataToBufferCollector::Collect(orig_block->body);
+    // The collector only sees nested blocks in the body; the pipeline
+    // block's own allocations (the common case) must be registered too,
+    // or a T.view alias of one of them cannot be canonicalized to the
+    // allocated buffer.
+    for (const auto &buffer : orig_block->alloc_buffers) {
+      buffer_data_to_buffer_.emplace(buffer->data, buffer);
+    }
     Array<Stmt> consumer_compute_stmts;
     for (size_t i = 0; i < flat_stmts.size(); ++i) {
       if (!IsProducer(kinds[i])) {
@@ -2069,6 +2101,72 @@ private:
       for (const auto &buffer : producer_access.write_buffers) {
         maybe_clone(buffer);
       }
+      // T.view aliases of a cloned buffer have a different handle but
+      // share its data Var; remapping only the allocated handle would
+      // leave producer reads through the view pointing at the original
+      // (consumer) storage while the producer initializer writes the
+      // clone. Map every alias handle in the producer branch to a view
+      // of the clone with the alias's shape/strides/scope.
+      if (!producer_buffer_remap.empty()) {
+        std::unordered_map<Var, Buffer, ObjectPtrHash, ObjectPtrEqual>
+            clone_by_data;
+        for (const auto &[orig, cloned] : producer_buffer_remap) {
+          clone_by_data.emplace(orig->data, cloned);
+        }
+        struct AliasBufferCollector : public StmtExprVisitor {
+          std::vector<Buffer> buffers;
+          void VisitExpr_(const BufferLoadNode *op) final {
+            buffers.push_back(op->buffer);
+            StmtExprVisitor::VisitExpr_(op);
+          }
+          void VisitStmt_(const BufferStoreNode *op) final {
+            buffers.push_back(op->buffer);
+            StmtExprVisitor::VisitStmt_(op);
+          }
+          void VisitExpr_(const CallNode *op) final {
+            if (auto tile_op = ParseOperator(GetRef<Call>(op));
+                tile_op.defined()) {
+              if (const auto *copy = tile_op.as<CopyNode>()) {
+                buffers.push_back(copy->src);
+                buffers.push_back(copy->dst);
+              } else if (const auto *fill = tile_op.as<FillNode>()) {
+                buffers.push_back(fill->dst);
+              } else if (const auto *gemm = tile_op.as<GemmNode>()) {
+                buffers.push_back(gemm->aRegion_->buffer);
+                buffers.push_back(gemm->bRegion_->buffer);
+                buffers.push_back(gemm->cRegion_->buffer);
+              }
+            }
+            StmtExprVisitor::VisitExpr_(op);
+          }
+        };
+        auto collect_aliases = [&](const Stmt &stmt) {
+          AliasBufferCollector collector;
+          collector(stmt);
+          for (const Buffer &alias : collector.buffers) {
+            if (producer_buffer_remap.count(alias)) {
+              continue;
+            }
+            auto it = clone_by_data.find(alias->data);
+            if (it == clone_by_data.end()) {
+              continue;
+            }
+            const Buffer &cloned = it->second;
+            producer_buffer_remap.emplace(
+                alias,
+                Buffer(cloned->data, alias->dtype, alias->shape, alias->strides,
+                       alias->elem_offset, alias->name, alias->data_alignment,
+                       alias->offset_factor, alias->buffer_type));
+          }
+        };
+        collect_aliases(rewritten_producer);
+        for (const auto &stmt : extracted_producer_init_) {
+          collect_aliases(stmt);
+        }
+        for (const auto &guard : guarded_producer_prelude_) {
+          collect_aliases(guard->then_case);
+        }
+      }
     }
     if (!producer_buffer_remap.empty()) {
       rewritten_producer =
@@ -2748,6 +2846,8 @@ private:
   IterVar thread_iv_;
   Optional<PrimExpr> num_threads_; // total (consumer + producer)
   bool ws_transformed_{false};
+  bool decline_all_{false};
+  int declined_loops_{0};
   BufferDataToBufferMap buffer_data_to_buffer_;
   StmtRewriteMap common_prelude_rewrites_;
   LocalLiveSet shared_prelude_live_seed_;

@@ -1192,6 +1192,7 @@ def declined_and_specialized_gather_loops():
         out: T.Tensor((4, 64, 64), T.float16),
         out2: T.Tensor((4, 64, 64), T.float16),
         seen: T.Tensor((1,), T.int32),
+        touched: T.Tensor((256,), T.int32),
     ):
         with T.Kernel(1, threads=128):
             tile = T.alloc_shared((64, 64), T.float16)
@@ -1200,6 +1201,7 @@ def declined_and_specialized_gather_loops():
             state[0] = 0
             valid = 0
             with T.sblock("declined"):
+                touched[T.get_thread_binding()] = 1
                 for k in T.Pipelined(4, num_stages=2):
                     idx = ids[k]
                     if idx >= 0:
@@ -1223,18 +1225,77 @@ def declined_and_specialized_gather_loops():
 
 @tilelang.testing.requires_cuda
 def test_tiled_ws_declined_loop_strips_num_stages():
-    """A declined loop must not keep num_stages when another loop specializes.
+    """A declined loop cannot coexist with a specialized sibling loop.
 
-    The whole-function strip fallback only runs when no loop specialized,
-    so a declined loop retaining `num_stages` would reach pipeline
-    planning as a non-WS TMA pipeline. The declined loop's annotation
-    must be stripped while the other loop still warp-specializes, and
-    the module must still lower.
+    Specializing the sibling widens the thread extent to 128+128, so the
+    declined loop's unguarded `touched[threadIdx.x] = 1` would also write
+    entries 128-255, and the sibling producer would run concurrently with
+    the declined loop over the shared tile. The pass must fall back at
+    function level: no warp specialization, the original 128-thread
+    extent, and no `num_stages` left for pipeline planning. The module
+    must still lower.
     """
     func = declined_and_specialized_gather_loops()
     script = _producer_consumer_ws_script(func)
-    assert "else:" in script
+    assert "else:" not in script
     assert "num_stages" not in script
+    assert 'tx = T.launch_thread("threadIdx.x", 128)' in script
+    assert "touched[tx] = 1" in script
+    target = tvm.target.Target({"kind": "cuda", "arch": "sm_100a"})
+    with target:
+        tilelang.lower(func, target=target)
+
+
+def guarded_page_table_gather_view_init():
+    """Page binding reads local storage through a view; init is pre-loop."""
+
+    @T.prim_func
+    def main(
+        pages: T.Tensor((8, 64, 64), T.float16),
+        ids: T.Tensor((4,), T.int32),
+        table: T.Tensor((8,), T.int32),
+        out: T.Tensor((4, 64, 64), T.float16),
+        seen: T.Tensor((1,), T.int32),
+    ):
+        with T.Kernel(1, threads=128):
+            tile = T.alloc_shared((64, 64), T.float16)
+            B = T.alloc_local((2,), T.int32)
+            V = T.view(B, (2,))
+            valid = T.alloc_var(T.int32)
+            B[0] = 1
+            valid = 0
+            for k in T.Pipelined(4, num_stages=2):
+                idx = ids[k]
+                if idx >= 0:
+                    valid = B[0]
+                    page = table[V[0]]
+                    T.copy(pages[page, :, :], tile)
+                    T.copy(tile, out[k, :, :])
+            if T.get_thread_binding() == 0:
+                seen[0] = valid
+
+    return main
+
+
+@tilelang.testing.requires_cuda
+def test_tiled_ws_view_alias_read_gets_producer_init():
+    """A producer read through a T.view alias needs the base initializer.
+
+    `valid = B[0]` stays in the consumer while `page = table[V[0]]` moves
+    to the producer. Matching the view read to `B`'s storage by data Var
+    must duplicate `B[0] = 1` into the producer (on its cloned buffer,
+    with the view remapped to the clone); handle identity left the
+    initializer only in the consumer and the producer reading
+    uninitialized storage.
+    """
+    func = guarded_page_table_gather_view_init()
+    script = _producer_consumer_ws_script(func)
+    consumer_branch = _find_after(script, "else:")
+    producer_init = _find_after(script, "B_producer_ws[0] = 1")
+    page_bind = _find_after(script, "page: T.int32 = table[V[0]]")
+    assert producer_init < page_bind < consumer_branch
+    assert "data=B_producer_ws.data" in script
+    assert script.count("B[0] = 1") == 1
     target = tvm.target.Target({"kind": "cuda", "arch": "sm_100a"})
     with target:
         tilelang.lower(func, target=target)
