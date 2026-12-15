@@ -16,6 +16,7 @@ from tilelang.language.math_intrinsics import (
 from tilelang.rocm.intrinsics import (
     MatrixCoreIntrinEmitter,
     MatrixCorePreshuffleIntrinEmitter,
+    MatrixCoreScaledIntrinEmitter,
     WMMAIntrinEmitter,
     get_mma_micro_size,
     make_mfma_swizzle_layout,
@@ -23,9 +24,10 @@ from tilelang.rocm.intrinsics import (
     mfma_store_index_map_32x32,
 )
 
-from .tir import tvm_mfma, tvm_mfma_store, tvm_rdna_wmma, tvm_rdna_wmma_store
+from .tir import tvm_mfma, tvm_mfma_scale, tvm_mfma_store, tvm_rdna_wmma, tvm_rdna_wmma_store
 
 mfma = tvm_mfma
+mfma_scale = tvm_mfma_scale
 mfma_store = tvm_mfma_store
 rdna_wmma = tvm_rdna_wmma
 rdna_wmma_store = tvm_rdna_wmma_store
@@ -33,6 +35,7 @@ rdna_wmma_store = tvm_rdna_wmma_store
 __all__ = [
     "MatrixCoreIntrinEmitter",
     "MatrixCorePreshuffleIntrinEmitter",
+    "MatrixCoreScaledIntrinEmitter",
     "WMMAIntrinEmitter",
     "__cos",
     "__exp",
@@ -47,12 +50,14 @@ __all__ = [
     "get_mma_micro_size",
     "make_mfma_swizzle_layout",
     "mfma",
+    "mfma_scale",
     "mfma_store",
     "mfma_store_index_map",
     "mfma_store_index_map_32x32",
     "rdna_wmma",
     "rdna_wmma_store",
     "tvm_mfma",
+    "tvm_mfma_scale",
     "tvm_mfma_store",
     "tvm_rdna_wmma",
     "tvm_rdna_wmma_store",
