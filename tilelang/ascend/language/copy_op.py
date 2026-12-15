@@ -256,7 +256,7 @@ def copy(  # noqa: A001
     Whole buffers must have equal element counts, but their shapes may differ
     for Ascend format conversion and transpose paths (for example, copying
     ``[K, M]`` into ``[M, K]``). The extra keywords steer how the Ascend backend
-    lowers the copy (GM↔L1 L2 cache control, ND/NZ transpose, MTE pad handling,
+    lowers the copy (GM→L1 L2 cache control, ND/NZ transpose, MTE pad handling,
     Cube unit-flag control for the following MAD, sub-block routing).
 
     A UB-to-UB copy from a dense source into a destination annotated with
@@ -284,7 +284,7 @@ def copy(  # noqa: A001
             ``ceildiv(N, 16)`` for B, including MajorMN transposed loads.
             May vary at runtime. ``None`` keeps the compact region pitch.
         l2_cache_ctrl (Optional[Union[int, str]], keyword-only): L2 cache
-            control for the GM↔L1 and UB↔GM DMA paths. Accepts the raw integer
+            control for the GM→L1 and GM↔UB DMA paths. Accepts the raw integer
             or a cache-policy name (case-insensitive, suffix-matched), e.g.
             ``"NOTALLOC_KEEP"``.
         unit_flag_ctrl (Optional[Union[int, PrimExpr]], keyword-only): Unit flag
@@ -349,7 +349,7 @@ def copy(  # noqa: A001
     if transpose and "transpose" not in ann:
         ann["transpose"] = tirx.IntImm("int32", 1)
 
-    # Ascend DMA: L2 cache control for GM↔L1 and UB↔GM paths.
+    # Ascend DMA: L2 cache control for GM→L1 and UB↔GM paths.
     if l2_cache_ctrl is not None and "l2_cache_ctrl" not in ann:
         ann["l2_cache_ctrl"] = l2_cache_ctrl
     if "l2_cache_ctrl" in ann:
