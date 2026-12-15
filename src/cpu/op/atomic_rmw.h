@@ -1,28 +1,19 @@
 /*!
  * \file tl/cpu/op/atomic_rmw.h
- * \brief Shared serial read-modify-write lowering for CPU atomic tile ops.
- *
- * CPU execution is serial, so an atomic update degenerates to a plain
- * read-modify-write on the destination buffer. This helper builds a kSerial
- * loop nest over the destination region whose body is a plain
- * BufferLoad/combine/BufferStore, mirroring the src/cpu/op/reduce.cc
- * conventions (no SIMD, no thread-level parallelism; correctness first).
- *
- * `memory_order` annotations are accepted but ignored: without concurrency
- * there is no memory ordering semantics. When CPU gains thread-level
- * parallelism this helper (and tl.transform.LowerCPUAtomics for the scalar
- * path) is the single place to switch to `__atomic_*` / `std::atomic_ref`.
+ * \brief Lower CPU atomic tile ops over serial region loops.
  */
 
 #ifndef TVM_TL_CPU_OP_ATOMIC_RMW_H_
 #define TVM_TL_CPU_OP_ATOMIC_RMW_H_
 
+#include <tvm/ffi/function.h>
 #include <tvm/runtime/logging.h>
 #include <tvm/tirx/op.h>
 
 #include <string>
 
 #include "op/atomic_reduce.h"
+#include "op/builtin.h"
 #include "op/utils.h"
 #include "support/check.h"
 #include "transform/loop_partition.h"
@@ -32,6 +23,71 @@ namespace tl {
 namespace cpu {
 
 using namespace tirx;
+
+inline bool TargetSupportsLLVMAtomicAdd(const Target &target) {
+  if (target->kind->name != "llvm") {
+    return false;
+  }
+  std::string triple = target->GetAttr<ffi::String>("mtriple", "").value();
+  if (triple.empty() || triple == "default") {
+    auto host_triple =
+        ffi::Function::GetGlobal("target.llvm_get_system_triple");
+    if (!host_triple) {
+      return false;
+    }
+    triple = (*host_triple)().cast<std::string>();
+  }
+  std::string arch = triple.substr(0, triple.find('-'));
+  return arch == "x86" || arch == "x86_64" || arch == "x86_64h" ||
+         arch == "amd64" || arch == "i386" || arch == "i486" ||
+         arch == "i586" || arch == "i686" || arch == "arm" || arch == "armeb" ||
+         arch.rfind("armv", 0) == 0 || arch == "thumb" || arch == "thumbeb" ||
+         arch.rfind("thumbv", 0) == 0 || arch == "aarch64" ||
+         arch == "aarch64_be" || arch == "aarch64_32" || arch == "arm64" ||
+         arch == "arm64e" || arch == "arm64_32";
+}
+
+// Buffer indices, strides and elem_offset are in elements, so only the
+// base alignment needs to be checked for a naturally aligned scalar access.
+inline bool SupportsLLVMAtomicAdd(const Buffer &buffer) {
+  DataType dtype = buffer->dtype;
+  int bits = dtype.bits();
+  bool supported = ((dtype.is_int() || dtype.is_uint()) &&
+                    (bits == 8 || bits == 16 || bits == 32 || bits == 64)) ||
+                   (dtype.is_float() && (bits == 32 || bits == 64));
+  return supported && dtype.is_scalar() &&
+         buffer->data_alignment % (bits / 8) == 0;
+}
+
+inline bool SupportsLLVMAtomicAdd(const BufferLoad &load) {
+  return load.dtype() == load->buffer->dtype && !load->predicate.defined() &&
+         SupportsLLVMAtomicAdd(load->buffer);
+}
+
+inline Optional<BufferLoad> MatchLLVMAtomicAdd(const CallNode &call) {
+  if (!(call.op.same_as(atomic_add_elem_op()) ||
+        call.op.same_as(atomic_add_ret_elem_op())) ||
+      !(call.args.size() == 2 ||
+        (call.args.size() == 3 && is_zero(call.args[2])))) {
+    return std::nullopt;
+  }
+  const auto *ptr = call.args[0].as<CallNode>();
+  if (ptr && ptr->op.same_as(tl::access_ptr()) && !ptr->args.empty()) {
+    if (auto load = ptr->args[0].as<BufferLoad>();
+        load && SupportsLLVMAtomicAdd(load.value())) {
+      return load;
+    }
+  }
+  return std::nullopt;
+}
+
+inline bool SupportsLLVMRegionAtomicAdd(const AtomicOpBaseNode &op,
+                                        const Buffer &dst) {
+  auto order = op.annotations.Get("memory_order");
+  return (!order ||
+          (order->as<IntImmNode>() && order->as<IntImmNode>()->value == 0)) &&
+         SupportsLLVMAtomicAdd(dst);
+}
 
 /// Combine operator of an atomic update: `dst = dst <combine> value`.
 enum class AtomicCombine { kAdd, kMax, kMin };
@@ -133,11 +189,19 @@ inline Stmt LowerAtomicRMW(const AtomicOpBaseNode &op, AtomicCombine combine,
     value = Cast(dst_buffer->dtype, value);
   }
 
-  // Serial read-modify-write: plain BufferStore, no atomic intrinsic.
-  Stmt body = BufferStore(
-      dst_buffer,
-      MakeAtomicCombine(combine, BufferLoad(dst_buffer, dst_indices), value),
-      dst_indices);
+  BufferLoad dst(dst_buffer, dst_indices);
+  Stmt body;
+  if (combine == AtomicCombine::kAdd &&
+      TargetSupportsLLVMAtomicAdd(lower_args.target) &&
+      SupportsLLVMRegionAtomicAdd(op, dst_buffer)) {
+    // Keep the element address visible to LegalizeSafeMemoryAccess.
+    PrimExpr ptr = Call(DataType::Handle(), tl::access_ptr(), {dst, 1, 3});
+    body =
+        Evaluate(Call(DataType::Handle(), atomic_add_elem_op(), {ptr, value}));
+  } else {
+    body = BufferStore(dst_buffer, MakeAtomicCombine(combine, dst, value),
+                       dst_indices);
+  }
 
   // kSerial loops wrapped with PragmaUnrollLoop, matching the fill.cc /
   // reduce.cc CPU op convention (transpose.cc does not use it); under the

@@ -6,6 +6,7 @@ import tilelang.cpu.language as T
 import tilelang.testing
 from tilelang import tvm
 from tvm import tirx
+from test_tilelang_llvm_atomic import _host_supports_atomicrmw
 
 M = N = K = 256
 BLOCK_M = BLOCK_N = 64
@@ -55,9 +56,67 @@ def test_llvm_cpu_parallel_gemm_correctness(parallel):
 
 
 @tilelang.testing.requires_llvm
-def test_llvm_cpu_parallel_region_atomic_stays_serial():
-    # Region-form atomics (tl.tileop.atomic*) lower to serial RMW loops;
-    # marking them must keep the grid serial on the llvm path too.
+def test_llvm_cpu_parallel_atomic_add_return_prev():
+    n = 4096
+
+    @T.prim_func
+    def main(B: T.Tensor((1,), T.int32), P: T.Tensor((n,), T.int32)):
+        with T.Kernel(n) as i:
+            P[i] = T.atomic_add(B[0], 1, return_prev=True)
+
+    configs = {"tl.cpu_parallel": True}
+    assert (_parallel_loop_count(main, configs) > 0) == _host_supports_atomicrmw()
+    kernel = tilelang.compile(main, target="llvm", out_idx=[1], pass_configs=configs)
+    b = torch.zeros(1, dtype=torch.int32)
+    prev = kernel(b)
+    assert b.item() == n
+    torch.testing.assert_close(prev.sort().values, torch.arange(n, dtype=torch.int32))
+
+
+@tilelang.testing.requires_llvm
+def test_llvm_cpu_parallel_atomic_ticket_store_index_stays_serial():
+    @T.prim_func
+    def main(counter: T.Tensor((1,), T.int32), out: T.Tensor((64,), T.int32)):
+        with T.Kernel(32) as i:
+            ticket = T.atomic_add(counter[0], 1, return_prev=True)
+            out[i + ticket] = i
+
+    assert _parallel_loop_count(main, {"tl.cpu_parallel": True}) == 0
+
+
+@tilelang.testing.requires_llvm
+def test_llvm_cpu_parallel_outer_grid_extent_reads_atomic_destination():
+    @T.prim_func
+    def main(B: T.Tensor((1,), T.int32)):
+        with T.Kernel(B[0]):
+            T.atomic_add(B[0], 1)
+
+    assert _parallel_loop_count(main, {"tl.cpu_parallel": True}) == 0
+
+
+@tilelang.testing.requires_llvm
+def test_llvm_cpu_parallel_inner_grid_extent_reads_atomic_destination():
+    @T.prim_func
+    def main(B: T.Tensor((1,), T.int32)):
+        with T.Kernel(32, B[0]):
+            T.atomic_add(B[0], 1)
+
+    assert _parallel_loop_count(main, {"tl.cpu_parallel": True}) == 0
+
+
+@tilelang.testing.requires_llvm
+def test_llvm_cpu_parallel_atomic_add_plain_read_stays_serial():
+    @T.prim_func
+    def main(B: T.Tensor((1,), T.int32)):
+        with T.Kernel(32):
+            T.atomic_add(B[0], B[0])
+
+    assert _parallel_loop_count(main, {"tl.cpu_parallel": True}) == 0
+
+
+@tilelang.testing.requires_llvm
+@pytest.mark.parametrize("order", ["relaxed", "seq_cst"])
+def test_llvm_cpu_parallel_region_atomic(order):
     N_ATOMIC = 256
 
     @T.prim_func
@@ -65,10 +124,10 @@ def test_llvm_cpu_parallel_region_atomic_stays_serial():
         for i in T.serial(N_ATOMIC):
             B[i] = 0.0
         with T.Kernel(N_ATOMIC):
-            T.atomic_add(B, A)
+            T.atomic_add(B, A, memory_order=order)
 
     pass_configs = {"tl.cpu_parallel": True}
-    assert _parallel_loop_count(region_atomic, pass_configs) == 0
+    assert (_parallel_loop_count(region_atomic, pass_configs) > 0) == (order == "relaxed" and _host_supports_atomicrmw())
     kernel = tilelang.compile(region_atomic, target="llvm", out_idx=-1, pass_configs=pass_configs)
     torch.manual_seed(0)
     A = torch.randn(N_ATOMIC, dtype=torch.float32)

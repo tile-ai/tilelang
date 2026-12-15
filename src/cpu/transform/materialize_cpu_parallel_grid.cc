@@ -9,6 +9,7 @@
  * All grid markers are removed before codegen.
  */
 
+#include "cpu/op/atomic_rmw.h"
 #include "cpu/op/builtin.h"
 #include "support/check.h"
 #include "transform/common/attr.h"
@@ -55,6 +56,23 @@ StripGridAnnotation(const Map<ffi::String, ffi::Any> &annotations) {
   return out;
 }
 
+Optional<BufferLoad> NativeAtomicAddDestination(const CallNode &call) {
+  if (!call.op.same_as(builtin::atomic_add()) || call.args.size() != 2) {
+    return std::nullopt;
+  }
+  const auto *address = call.args[0].as<CallNode>();
+  if (address && address->op.same_as(builtin::address_of()) &&
+      address->args.size() == 1) {
+    if (auto load = address->args[0].as<BufferLoad>();
+        load && cpu::SupportsLLVMAtomicAdd(load.value()) &&
+        call.dtype == load.value().dtype() &&
+        call.args[1].dtype() == call.dtype) {
+      return load;
+    }
+  }
+  return std::nullopt;
+}
+
 /*! \brief Per-buffer access census: shallowest in-nest depth of plain
  * loads/stores, owning annotated nest(s), and outside/opaque/store flags. */
 class GridAccessAnalysis : public StmtExprVisitor {
@@ -91,6 +109,7 @@ public:
     bool outside = false;       // plain load/store outside every nest
     bool opaque = false;        // data var in a Call argument, anywhere
     bool opaque_inside = false; // opaque use inside a nest
+    bool atomic_inside = false; // native RMW inside a nest
     bool store_inside = false;  // plain store inside a nest
     std::unordered_set<const ForNode *> nests;
   };
@@ -164,6 +183,18 @@ private:
     StmtExprVisitor::VisitExpr_(op);
   }
   void VisitExpr_(const CallNode *op) override {
+    if (auto dst = NativeAtomicAddDestination(*op)) {
+      const BufferLoad &load = dst.value();
+      Touch(load->buffer);
+      if (grid_depth_ > 0) {
+        info_[load->buffer->data].atomic_inside = true;
+      }
+      for (const PrimExpr &index : load->indices) {
+        VisitExpr(index);
+      }
+      VisitExpr(op->args[1]);
+      return;
+    }
     // address_of wraps its BufferLoad argument, hiding the buffer from the
     // bare-Var check above.
     if (op->op.same_as(builtin::address_of()) && !op->args.empty()) {
@@ -509,7 +540,7 @@ private:
 /*! \brief Find calls whose effects cannot be proven safe to parallelize.
  * No pointer arguments does not imply purity: an extern may mutate its own
  * static state. Unknown callees/effects take the same conservative path. */
-Optional<Call> FindUnsafeCall(const Stmt &body) {
+Optional<Call> FindUnsafeCall(const Stmt &body, bool supports_llvm_add) {
   static const auto effect_map =
       Op::GetAttrMap<TCallEffectKind>("TCallEffectKind");
   Optional<Call> unsafe_call;
@@ -518,6 +549,10 @@ Optional<Call> FindUnsafeCall(const Stmt &body) {
       return;
     }
     if (auto call = node.as<Call>()) {
+      if (supports_llvm_add &&
+          NativeAtomicAddDestination(*call.value().get())) {
+        return;
+      }
       auto op = call.value()->op.as<Op>();
       if (!op || !effect_map.count(op.value()) ||
           effect_map[op.value()]->value >
@@ -574,6 +609,12 @@ public:
           }
         }
       }
+      // Naturally aligned, same-width atomic RMWs may contend. Mixed
+      // accesses still require the usual cross-iteration disjointness proof.
+      if (!acc.stores.empty() && acc.only_atomic_writes &&
+          acc.load_indices.empty()) {
+        continue;
+      }
       bool fail = false;
       PrimExpr uniform;
       for (const StoreRec &rec : acc.stores) {
@@ -624,8 +665,9 @@ private:
   };
   struct BufAccess {
     std::string name;
-    std::vector<StoreRec> stores; // plain BufferStore addresses
+    std::vector<StoreRec> stores; // ordinary stores and native atomic RMWs
     std::vector<PrimExpr> load_indices;
+    bool only_atomic_writes = true;
     int element_bits = 0;
     bool mixed_element_bits = false;
     bool opaque_unanalyzable = false;
@@ -665,24 +707,73 @@ private:
     StmtExprVisitor::VisitStmt_(op);
     serial_scope_.pop_back();
   }
+  static PrimExpr PhysicalIndex(const Buffer &buffer,
+                                const Array<PrimExpr> &indices) {
+    if (indices.size() == 1 && buffer->strides.empty() &&
+        is_zero(buffer->elem_offset)) {
+      return indices[0];
+    }
+    auto offsets = buffer.OffsetOf(indices);
+    return offsets.size() == 1 ? offsets[0] : PrimExpr();
+  }
+  // A value read from mutable state inside the parallel body may differ
+  // between iterations. An affine proof would treat its bound Var as fixed.
+  bool DependsOnState_(const PrimExpr &expr) const {
+    return SideEffect(expr) > CallEffectKind::kPure ||
+           UsesVar(expr, [&](const VarNode *var) {
+             return state_dependent_vars_.count(GetRef<Var>(var)) != 0;
+           });
+  }
+  void VisitStmt_(const BindNode *op) override {
+    if (DependsOnState_(op->value)) {
+      state_dependent_vars_.insert(op->var);
+    }
+    StmtExprVisitor::VisitStmt_(op);
+  }
+  void VisitExpr_(const LetNode *op) override {
+    VisitExpr(op->value);
+    bool inserted = DependsOnState_(op->value) &&
+                    state_dependent_vars_.insert(op->var).second;
+    VisitExpr(op->body);
+    if (inserted) {
+      state_dependent_vars_.erase(op->var);
+    }
+  }
+  StoreRec RecordStore_(const Buffer &buffer, const Array<PrimExpr> &indices) {
+    PrimExpr index = PhysicalIndex(buffer, indices);
+    if (index.defined() && DependsOnState_(index)) {
+      index = PrimExpr();
+    }
+    return {index, CurrentRanges()};
+  }
   void VisitStmt_(const BufferStoreNode *op) override {
     if (!analysis_.HasAllocation(op->buffer->data)) {
       BufAccess &acc = RecordAccess_(op->buffer);
-      acc.stores.push_back(
-          {op->indices.size() == 1 ? op->indices[0] : PrimExpr(),
-           CurrentRanges()});
+      acc.only_atomic_writes = false;
+      acc.stores.push_back(RecordStore_(op->buffer, op->indices));
     }
     StmtExprVisitor::VisitStmt_(op);
   }
   void VisitExpr_(const BufferLoadNode *op) override {
     if (!analysis_.HasAllocation(op->buffer->data)) {
       BufAccess &acc = RecordAccess_(op->buffer);
-      acc.load_indices.push_back(op->indices.size() == 1 ? op->indices[0]
-                                                         : PrimExpr());
+      acc.load_indices.push_back(PhysicalIndex(op->buffer, op->indices));
     }
     StmtExprVisitor::VisitExpr_(op);
   }
   void VisitExpr_(const CallNode *op) override {
+    if (auto dst = NativeAtomicAddDestination(*op)) {
+      const BufferLoad &load = dst.value();
+      if (!analysis_.HasAllocation(load->buffer->data)) {
+        BufAccess &acc = RecordAccess_(load->buffer);
+        acc.stores.push_back(RecordStore_(load->buffer, load->indices));
+      }
+      for (const PrimExpr &index : load->indices) {
+        VisitExpr(index);
+      }
+      VisitExpr(op->args[1]);
+      return;
+    }
     // address_of hands the callee a raw pointer into the buffer; the write
     // range through that pointer is unanalyzable (the callee may store past
     // the addressed element), so it takes the same conservative path as
@@ -717,6 +808,7 @@ private:
   std::vector<std::pair<Var, Range>> outer_serial_scope_;
   std::vector<std::pair<Var, Range>> serial_scope_;
   std::unordered_map<Var, BufAccess, ObjectPtrHash, ObjectPtrEqual> access_;
+  std::unordered_set<Var, ObjectPtrHash, ObjectPtrEqual> state_dependent_vars_;
   int in_call_ = 0;
   bool found_ = false;
   std::string buffer_name_;
@@ -725,9 +817,11 @@ private:
 
 struct GridRewriter : public StmtMutator {
   GridRewriter(bool collapse_all_dims, int64_t min_trip,
-               const GridAccessAnalysis &analysis, bool force_serial = false)
+               const GridAccessAnalysis &analysis, bool force_serial,
+               bool supports_llvm_add)
       : collapse_all_dims_(collapse_all_dims), min_trip_(min_trip),
-        analysis_(analysis), force_serial_(force_serial) {}
+        analysis_(analysis), force_serial_(force_serial),
+        supports_llvm_add_(supports_llvm_add) {}
 
   //! The annotated chain head reachable through transparent wrappers, if any.
   static const ForNode *TransparentNestHead(const Stmt &stmt) {
@@ -828,8 +922,8 @@ struct GridRewriter : public StmtMutator {
   //! True when every use is a plain load/store inside the `head` nest.
   static bool FullyOwnedBy(const GridAccessAnalysis::AccessInfo &info,
                            const ForNode *head) {
-    return !info.opaque && !info.outside && info.inside &&
-           info.nests.size() == 1 && *info.nests.begin() == head;
+    return !info.atomic_inside && !info.opaque && !info.outside &&
+           info.inside && info.nests.size() == 1 && *info.nests.begin() == head;
   }
 
   //! True when the buffer may be sunk into the `head` nest.
@@ -971,7 +1065,8 @@ struct GridRewriter : public StmtMutator {
       }
     }
 
-    if (auto call = FindUnsafeCall(loops.back()->body)) {
+    const Stmt &parallel_body = loops[parallel_idx]->body;
+    if (auto call = FindUnsafeCall(parallel_body, supports_llvm_add_)) {
       LOG(WARNING) << "tl.cpu_parallel: call `" << call.value()->op
                    << "` has effects that cannot be proven safe across grid "
                       "iterations; grid loop `"
@@ -983,7 +1078,7 @@ struct GridRewriter : public StmtMutator {
     // race-free across grid iterations.
     {
       std::vector<std::pair<Var, Range>> parallel_scope, outer_serial;
-      for (size_t i = 0; i < loops.size(); ++i) {
+      for (size_t i = 0; i <= parallel_idx; ++i) {
         bool parallel_dim =
             collapse_all_dims_ || static_cast<size_t>(i) == parallel_idx;
         (parallel_dim ? parallel_scope : outer_serial)
@@ -993,7 +1088,14 @@ struct GridRewriter : public StmtMutator {
       }
       OverlapStoreChecker overlap(analysis_, std::move(parallel_scope),
                                   std::move(outer_serial));
-      overlap(loops.back()->body);
+      // LLVM workers evaluate the parallel loop bounds inside the closure.
+      const ForNode *loop = loops[parallel_idx];
+      overlap(loop->min);
+      overlap(loop->extent);
+      if (loop->step.defined()) {
+        overlap(loop->step.value());
+      }
+      overlap(parallel_body);
       overlap.Finish();
       if (overlap.found()) {
         LOG(WARNING) << "tl.cpu_parallel: buffer `" << overlap.buffer_name()
@@ -1035,9 +1137,10 @@ struct GridRewriter : public StmtMutator {
         }
         continue;
       }
-      if (info.store_inside || info.opaque_inside) {
+      if (info.store_inside || info.opaque_inside || info.atomic_inside) {
         const char *reason =
-            Privacy(head).ReadsPrevious(data)
+            info.atomic_inside ? "it is an atomic accumulator"
+            : Privacy(head).ReadsPrevious(data)
                 ? "it carries state across grid iterations"
             : info.opaque_inside
                 ? "it is referenced through opaque accesses (call_extern / "
@@ -1086,6 +1189,7 @@ struct GridRewriter : public StmtMutator {
   std::unordered_map<const ForNode *, IterationPrivacyChecker> privacy_cache_;
   // Strip annotations without converting (kernels marked tl.cpu_had_atomics).
   bool force_serial_;
+  bool supports_llvm_add_;
   // True while visiting the body of a successfully parallelized nest:
   // annotated nests found there must stay serial.
   bool in_parallel_ = false;
@@ -1124,12 +1228,13 @@ tvm::transform::Pass MaterializeCPUParallelGrid() {
     bool force_serial =
         func->GetAttr<Bool>(attr::kCPUHadAtomics).value_or(Bool(false))->value;
     if (force_serial) {
-      LOG(WARNING) << "tl.cpu_parallel: the kernel calls atomic ops, which "
+      LOG(WARNING) << "tl.cpu_parallel: the kernel contains atomic ops that "
                       "are lowered to serial read-modify-write on CPU; the "
                       "grid nest stays serial to avoid a data race";
     }
 
-    GridRewriter rewriter(collapse_all_dims, min_trip, analysis, force_serial);
+    GridRewriter rewriter(collapse_all_dims, min_trip, analysis, force_serial,
+                          cpu::TargetSupportsLLVMAtomicAdd(opt_target.value()));
     func.CopyOnWrite()->body = rewriter(func->body);
     return func;
   };
