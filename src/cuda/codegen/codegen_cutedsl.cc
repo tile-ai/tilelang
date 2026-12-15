@@ -2731,16 +2731,18 @@ void CodeGenTileLangCuTeDSL::Dispatch_(const TensorLoadObj *op,
       const int aligned_bytes = aligned_lanes * value_dtype.bits() / 8;
       const int byte_lanes = 8 / value_dtype.bits();
 
+      std::string base_ptr =
+          raw_pointer_vars_.count(buffer_var) ? vid : (vid + ".iterator");
       std::string ptr_str;
       if (scope == "local" || scope == "shared" || scope == "shared.dyn") {
-        ptr_str = vid + ".iterator";
+        ptr_str = base_ptr;
       } else {
         bool is_handle_match = HandleTypeMatch_(buffer_var, element_dtype);
         if (is_handle_match) {
-          ptr_str = vid + ".iterator";
+          ptr_str = base_ptr;
         } else {
           std::ostringstream ptr_os;
-          ptr_os << "tl.recast_ptr(" << vid << ".iterator, dtype=";
+          ptr_os << "tl.recast_ptr(" << base_ptr << ", dtype=";
           PrintType(tl::ElementOf(value_dtype), ptr_os);
           ptr_os << ")";
           ptr_str = ptr_os.str();
@@ -2779,6 +2781,8 @@ void CodeGenTileLangCuTeDSL::Dispatch_(const TensorLoadObj *op,
       return;
     }
 
+    std::string base_ptr =
+        raw_pointer_vars_.count(buffer_var) ? vid : (vid + ".iterator");
     if (scope == "local" || scope == "shared" || scope == "shared.dyn") {
       // For rmem/smem: load aligned_lanes elements without cute.assume.
       // cute.assume(offset, divby=N) silently truncates offsets that
@@ -2792,9 +2796,9 @@ void CodeGenTileLangCuTeDSL::Dispatch_(const TensorLoadObj *op,
              << DTypeToString(tl::ElementOf(value_dtype), is_fp4_unpacked)
              << ")\n";
       PrintIndent();
-      stream << aligned_rmem << ".store(tl.make_tensor_at_offset(" << vid
-             << ".iterator, " << PrintExpr_(scalar_base) << ", ("
-             << aligned_lanes << ",)"
+      stream << aligned_rmem << ".store(tl.make_tensor_at_offset(" << base_ptr
+             << ", " << PrintExpr_(scalar_base) << ", (" << aligned_lanes
+             << ",)"
              << UnsignedViewDType(tl::ElementOf(value_dtype), is_fp4_unpacked)
              << ").load())\n";
     } else {
@@ -2805,9 +2809,9 @@ void CodeGenTileLangCuTeDSL::Dispatch_(const TensorLoadObj *op,
       bool is_handle_match = HandleTypeMatch_(buffer_var, element_dtype);
       std::string ptr_str;
       if (is_handle_match) {
-        ptr_str = vid + ".iterator";
+        ptr_str = base_ptr;
       } else {
-        ptr_str = "tl.recast_ptr(" + vid + ".iterator, dtype=" +
+        ptr_str = "tl.recast_ptr(" + base_ptr + ", dtype=" +
                   DTypeToString(tl::ElementOf(value_dtype), is_fp4_unpacked) +
                   ")";
       }
@@ -3249,10 +3253,12 @@ void CodeGenTileLangCuTeDSL::Dispatch_(const TensorStoreObj *op) {
         PrintIndent();
         stream << src_bytes << " = cute.recast_tensor(" << value_str
                << ", cutlass.Uint8)\n";
+        std::string base_ptr =
+            raw_pointer_vars_.count(buffer_var) ? vid : (vid + ".iterator");
         PrintIndent();
-        stream << dst_view << " = tl.make_tensor_at_offset(" << vid
-               << ".iterator, " << PrintExpr_(scalar_base) << ", ("
-               << value_lanes << ",), div_by=" << byte_lanes << ")\n";
+        stream << dst_view << " = tl.make_tensor_at_offset(" << base_ptr << ", "
+               << PrintExpr_(scalar_base) << ", (" << value_lanes
+               << ",), div_by=" << byte_lanes << ")\n";
         PrintIndent();
         stream << dst_bytes << " = cute.recast_tensor(" << dst_view
                << ", cutlass.Uint8)\n";
@@ -3282,12 +3288,14 @@ void CodeGenTileLangCuTeDSL::Dispatch_(const TensorStoreObj *op) {
         scalar_base = ramp_base.Eval() * element_dtype.lanes();
       }
 
+      std::string base_ptr =
+          raw_pointer_vars_.count(buffer_var) ? vid : (vid + ".iterator");
       bool is_handle_match = HandleTypeMatch_(buffer_var, element_dtype);
       std::string ptr_str;
       if (is_handle_match) {
-        ptr_str = vid + ".iterator";
+        ptr_str = base_ptr;
       } else {
-        ptr_str = "tl.recast_ptr(" + vid + ".iterator, dtype=" +
+        ptr_str = "tl.recast_ptr(" + base_ptr + ", dtype=" +
                   DTypeToString(tl::ElementOf(value_dtype), is_fp4_unpacked) +
                   ")";
       }
@@ -4522,11 +4530,12 @@ std::string CodeGenTileLangCuTeDSL::GetBufferRef_(const PrimType &t,
       return "(" + vid + " + " + index_str + ")";
     } else if (scalarized_local_vector_buffer) {
       std::ostringstream os;
-      os << "tl.make_tensor_at_offset(" << vid << ".iterator, "
+      os << "tl.make_tensor_at_offset(" << ptr_str << ", "
          << scalarized_index_str << ", (" << buffer_element_dtype.lanes()
          << ",), div_by=" << scalarized_div_by << view_dtype << ")";
       return os.str();
     } else if (is_handle_type_match && buffer_element_dtype.IsScalar() &&
+               !raw_pointer_vars_.count(buffer_var) &&
                (scope == "local" || scope == "shared")) {
       // Tensors in these scopes are allocated as one-dimensional, so can be
       // accessed via "[]" correctly. Other tensors may be multi-dimensional,
@@ -4548,10 +4557,10 @@ std::string CodeGenTileLangCuTeDSL::GetBufferRef_(const PrimType &t,
     }
   } else if (scalarized_local_vector_buffer &&
              t == tl::ElementOf(buffer_element_dtype)) {
-    if (scope == "shared.dyn") {
+    if (scope == "shared.dyn" || raw_pointer_vars_.count(buffer_var)) {
       // shared.dyn tensors are declared with shape (1,), so subscripting them
       // would read out of bounds; take the pointer path instead.
-      return "tl.make_tensor_at_offset(" + vid + ".iterator, " +
+      return "tl.make_tensor_at_offset(" + ptr_str + ", " +
              scalarized_index_str + ", (1,), div_by=1" + view_dtype + ")[0]";
     }
     return vid + "[" + index_str + "]";
