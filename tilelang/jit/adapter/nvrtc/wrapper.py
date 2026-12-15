@@ -435,8 +435,9 @@ class TLNVRTCSourceWrapper(TLCUDASourceWrapper):
             call_args = kernel_info["call_args"]
             device_index = kernel_info["device_index"]
 
-            arg_names = ", ".join([arg[0] for arg in call_args])
-            arg_types = ", ".join([arg[1] for arg in call_args])
+            # Tuples, also for a kernel with a single argument.
+            arg_names = "(" + "".join(f"{arg[0]}, " for arg in call_args) + ")"
+            arg_types = "(" + "".join(f"{arg[1]}, " for arg in call_args) + ")"
             smem_str = 0 if dynamic_smem_buf is None else dynamic_smem_buf
 
             # Generate L2 persistent map initialization for this function
@@ -491,7 +492,7 @@ class TLNVRTCSourceWrapper(TLCUDASourceWrapper):
                 raise ValueError(f"Ambiguous L2 persistent buffer name: {buffer_name}")
             buffer_name = self._argument_names[matches[0]]
             # Get persisting_l2_cache_max_size
-            from tilelang.carver.arch.driver import get_persisting_l2_cache_max_size
+            from tilelang.cuda.driver import get_persisting_l2_cache_max_size
 
             persisting_l2_cache_max_size = get_persisting_l2_cache_max_size()
             try:

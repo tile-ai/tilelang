@@ -1,4 +1,6 @@
 from dataclasses import dataclass
+import gc
+import weakref
 
 import pytest
 import torch
@@ -229,6 +231,13 @@ def test_lazy_jit_call_form_cache_checks_hashability_before_equality(monkeypatch
     class UnhashableInt(int):
         __hash__ = None
 
+    class FailingEq:
+        def __hash__(self):
+            return hash(1)
+
+        def __eq__(self, other):
+            raise TypeError("comparison failed")
+
     @tilelang.jit
     def make_kernel(value):
         @T.prim_func
@@ -241,6 +250,39 @@ def test_lazy_jit_call_form_cache_checks_hashability_before_equality(monkeypatch
     make_kernel(1)
     with pytest.raises(TypeError, match="JIT compile-time arguments must be hashable"):
         make_kernel(UnhashableInt(1))
+    with pytest.raises(TypeError, match="comparison failed"):
+        make_kernel(FailingEq())
+
+
+def test_lazy_jit_call_form_cache_lookup_survives_interleaved_call(monkeypatch):
+    class ReentrantKey:
+        def __init__(self, value, trigger=None):
+            self.value = value
+            self.trigger = trigger
+
+        def __hash__(self):
+            return hash(self.value)
+
+        def __eq__(self, other):
+            trigger, self.trigger = self.trigger, None
+            if trigger is not None:
+                trigger()
+            return isinstance(other, ReentrantKey) and self.value == other.value
+
+    @tilelang.jit
+    def make_kernel(cfg):
+        val = cfg.value
+
+        @T.prim_func
+        def kernel():
+            T.evaluate(val)
+
+        return kernel
+
+    monkeypatch.setattr(make_kernel, "compile", make_kernel.get_tir)
+    first = make_kernel(ReentrantKey(1))
+    reentrant = ReentrantKey(1, trigger=lambda: make_kernel(ReentrantKey(2)))
+    assert make_kernel(reentrant) is first
 
 
 @dataclass(frozen=True)
@@ -354,3 +396,217 @@ def test_eager_jit_excludes_unhashable_runtime_tensor_defaults():
     explicit_key, tensor_args, _ = kernel.func._parse_phase1_key(explicit)
     assert explicit_key == p1_key
     assert tensor_args["A"] is explicit
+
+
+def test_eager_jit_fast_path_skips_parse_args_across_call_forms(monkeypatch):
+    @tilelang.jit
+    def interleaved_copy(scale: int, A, B, block: int = 64):
+        M, N = T.const("M N")
+        A: T.Tensor[[M, N], T.float32]
+        B: T.Tensor[[M, N], T.float32]
+        with T.Kernel(1) as _:
+            B[0, 0] = A[0, 0] * scale + block
+
+    compiled_tir = {}
+
+    def fake_compile(*args, **kwargs):
+        tir = interleaved_copy.get_tir(*args, **kwargs)
+        tag = tuple(int(d) for d in tir.buffer_map[tir.params[0]].shape)
+        compiled_tir[id(tir)] = tag
+        return lambda *runtime_args: (tag, runtime_args)
+
+    monkeypatch.setattr(interleaved_copy, "compile", fake_compile)
+
+    a1 = torch.empty(8, 16)
+    b1 = torch.empty(8, 16)
+    assert interleaved_copy(2, a1, b1) == ((8, 16), (a1, b1))
+
+    real_parse_args = interleaved_copy.func.parse_args
+
+    def fail_parse_args(*args, **kwargs):
+        raise AssertionError("warm eager fast path should skip parse_args")
+
+    monkeypatch.setattr(interleaved_copy.func, "parse_args", fail_parse_args)
+    assert interleaved_copy(2, a1, b1) == ((8, 16), (a1, b1))
+    assert interleaved_copy(2, a1, b1, 64) == ((8, 16), (a1, b1))
+    assert interleaved_copy(2, a1, B=b1, block=64) == ((8, 16), (a1, b1))
+    assert interleaved_copy(block=64, B=b1, A=a1, scale=2) == ((8, 16), (a1, b1))
+
+    # A new tensor shape must miss cleanly and compile a distinct specialization.
+    monkeypatch.setattr(interleaved_copy.func, "parse_args", real_parse_args)
+    a2 = torch.empty(16, 32)
+    b2 = torch.empty(16, 32)
+    assert interleaved_copy(2, a2, b2) == ((16, 32), (a2, b2))
+
+    monkeypatch.setattr(interleaved_copy.func, "parse_args", fail_parse_args)
+    assert interleaved_copy(2, a2, b2) == ((16, 32), (a2, b2))
+    assert interleaved_copy(2, a1, b1) == ((8, 16), (a1, b1))
+
+
+def test_eager_jit_fast_path_handles_strides_subbyte_and_const_overrides(monkeypatch):
+    @tilelang.jit
+    def strided_kernel(A):
+        M, N, S0, S1 = T.const("M N S0 S1")
+        A: T.StridedTensor[[M, N], [S0, S1], T.float32]
+        with T.Kernel(1) as _:
+            T.evaluate(0)
+
+    def compile_strided(*args, **kwargs):
+        tir = strided_kernel.get_tir(*args, **kwargs)
+        buf = tir.buffer_map[tir.params[0]]
+        spec = (tuple(int(d) for d in buf.shape), tuple(int(s) for s in buf.strides))
+        return lambda x: (spec, x.data_ptr())
+
+    monkeypatch.setattr(strided_kernel, "compile", compile_strided)
+
+    base1 = torch.empty(8, 16)
+    view1 = base1[:, :8]  # shape (8, 8), stride (16, 1)
+    view2 = torch.empty(8, 8)  # shape (8, 8), stride (8, 1)
+    assert strided_kernel(view1)[0] == ((8, 8), (16, 1))
+    assert strided_kernel(view2)[0] == ((8, 8), (8, 1))
+    # Warm hits distinguish static strides of identical shape.
+    assert strided_kernel(view1)[0] == ((8, 8), (16, 1))
+    assert strided_kernel(view2)[0] == ((8, 8), (8, 1))
+
+    @tilelang.jit
+    def subbyte_kernel(A):
+        M, K = T.const("M K")
+        A: T.Tensor[[M, K], T.float4_e2m1fn]
+        with T.Kernel(1) as _:
+            T.evaluate(0)
+
+    def compile_subbyte(*args, **kwargs):
+        tir = subbyte_kernel.get_tir(*args, **kwargs)
+        shape = tuple(int(d) for d in tir.buffer_map[tir.params[0]].shape)
+        return lambda x: shape
+
+    monkeypatch.setattr(subbyte_kernel, "compile", compile_subbyte)
+
+    packed16 = torch.empty((8, 16), dtype=torch.int8)
+    packed32 = torch.empty((8, 32), dtype=torch.int8)
+    assert subbyte_kernel(packed16) == (8, 32)
+    assert subbyte_kernel(packed32) == (8, 64)
+    assert subbyte_kernel(packed16) == (8, 32)
+    assert subbyte_kernel(A=packed32) == (8, 64)
+
+    @tilelang.jit
+    def output_const_kernel(A):
+        M, N = T.const("M N")
+        A: T.Tensor[[M], T.float32]
+        out = T.empty((M, N), T.float32)
+        with T.Kernel(1) as _:
+            out[0, 0] = A[0]
+        return out
+
+    def compile_output_const(*args, **kwargs):
+        tir = output_const_kernel.get_tir(*args, **kwargs)
+        out_buf = tir.buffer_map[tir.params[-1]]
+        out_shape = tuple(int(d) for d in out_buf.shape)
+        return lambda x: out_shape
+
+    monkeypatch.setattr(output_const_kernel, "compile", compile_output_const)
+
+    vec = torch.empty(8)
+    assert output_const_kernel(vec, N=32) == (8, 32)
+    assert output_const_kernel(vec, N=64) == (8, 64)
+    assert output_const_kernel(vec, N=32) == (8, 32)
+    with pytest.raises(ValueError, match="Cannot find value for constexpr variable `N`"):
+        output_const_kernel(vec)
+
+
+_DEFAULT_EAGER_TENSOR = torch.empty(4, 8)
+
+
+def test_eager_jit_fast_path_no_tensor_args_and_default_tensors(monkeypatch):
+    @tilelang.jit
+    def zero_tensor_eager(N: int = 8):
+        out = T.empty((N,), T.float32)
+        with T.Kernel(1) as _:
+            out[0] = 1.0
+        return out
+
+    calls = 0
+
+    def compile_zero_tensor(*args, **kwargs):
+        tir = zero_tensor_eager.get_tir(*args, **kwargs)
+        length = int(tir.buffer_map[tir.params[0]].shape[0])
+
+        def runner():
+            nonlocal calls
+            calls += 1
+            return (calls, length)
+
+        return runner
+
+    monkeypatch.setattr(zero_tensor_eager, "compile", compile_zero_tensor)
+    assert zero_tensor_eager() == (1, 8)
+    assert zero_tensor_eager() == (2, 8)
+    assert zero_tensor_eager(8) == (3, 8)
+    assert zero_tensor_eager(N=8) == (4, 8)
+    assert zero_tensor_eager(16) == (5, 16)
+    assert zero_tensor_eager(N=16) == (6, 16)
+
+    @tilelang.jit
+    def default_tensor_eager(A=_DEFAULT_EAGER_TENSOR, block: int = 64):
+        M, N = T.const("M N")
+        A: T.Tensor[[M, N], T.float32]
+        with T.Kernel(1) as _:
+            T.evaluate(block)
+
+    def compile_default_tensor(*args, **kwargs):
+        tir = default_tensor_eager.get_tir(*args, **kwargs)
+        shape = tuple(int(d) for d in tir.buffer_map[tir.params[0]].shape)
+        return lambda x: (shape, x)
+
+    monkeypatch.setattr(default_tensor_eager, "compile", compile_default_tensor)
+    assert default_tensor_eager() == ((4, 8), _DEFAULT_EAGER_TENSOR)
+    assert default_tensor_eager() == ((4, 8), _DEFAULT_EAGER_TENSOR)
+    assert default_tensor_eager(block=64) == ((4, 8), _DEFAULT_EAGER_TENSOR)
+
+    other = torch.empty(4, 8)
+    assert default_tensor_eager(other) == ((4, 8), other)
+
+
+def test_eager_jit_fast_path_checks_hashability_and_retains_no_tensors(monkeypatch):
+    class UnhashableInt(int):
+        __hash__ = None
+
+    @tilelang.jit
+    def copy_eager(A, B, block: int = 64):
+        M, N = T.const("M N")
+        A: T.Tensor[[M, N], T.float32]
+        B: T.Tensor[[M, N], T.float32]
+        with T.Kernel(1) as _:
+            T.evaluate(block)
+
+    monkeypatch.setattr(copy_eager, "compile", lambda *a, **kw: lambda x, y: (x.shape, y.shape))
+
+    a = torch.empty(8, 8)
+    b = torch.empty(8, 8)
+    assert copy_eager(a, b, 64) == (a.shape, b.shape)
+    assert copy_eager(a, b, __tune_params={"block": 128}) == (a.shape, b.shape)
+    assert copy_eager(__return_compile_arguments=True)["out_idx"] is None
+
+    with pytest.raises(TypeError, match="JIT compile-time arguments must be hashable"):
+        copy_eager(a, b, UnhashableInt(64))
+    with pytest.raises(TypeError, match="JIT compile-time arguments must be hashable"):
+        copy_eager(a, b, block=UnhashableInt(64))
+    with pytest.raises(TypeError, match="JIT compile-time arguments must be hashable"):
+        copy_eager(a, b, M=[1, 2])
+
+    def invoke_with_ephemeral_tensors():
+        tmp_a = torch.randn(8, 8)
+        tmp_b = torch.randn(8, 8)
+        ref_a = weakref.ref(tmp_a)
+        ref_b = weakref.ref(tmp_b)
+        copy_eager(tmp_a, tmp_b)
+        copy_eager(tmp_a, B=tmp_b, block=64)
+        return ref_a, ref_b
+
+    gc.disable()
+    try:
+        ref_a, ref_b = invoke_with_ephemeral_tensors()
+        assert ref_a() is None
+        assert ref_b() is None
+    finally:
+        gc.enable()

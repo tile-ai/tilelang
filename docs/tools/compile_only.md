@@ -45,11 +45,14 @@ Compile it to CPU C source:
 python -I -m tilelang.tools.compile_only --output_file out.c example.py
 ```
 
-`out.c` then contains the generated kernel source:
+`out.c` then contains the generated kernel source. `TL_ENABLE_FP16`, which
+turns on the `half` types of `common.h`, is only defined for kernels that use
+float16:
 
 ```c
 // tilelang target: {"kind":"c","tag":"","keys":["cpu"],"host":{"kind":"c","tag":"","keys":["cpu"]}}
-#include <tl_templates/cpp/common.h>
+#define TL_ENABLE_FP16 1
+#include <tl_templates/cpu/common.h>
 
 #ifdef __cplusplus
 extern "C"

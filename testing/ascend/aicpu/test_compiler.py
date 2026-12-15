@@ -168,12 +168,21 @@ def test_reject_interface_abi(flags):
         validate_options(flags)
 
 
+def test_reject_interface_compile_flags(monkeypatch):
+    import tilelang.ascend.aicpu.toolchain as toolchain
+    from tilelang.testing import without_kernel_cache
+
+    monkeypatch.setattr(toolchain, "toolchain_identity", lambda: {})
+    with without_kernel_cache(), pytest.raises(ValueError, match="acl_host_args"):
+        tilelang.compile(sequence, target="aicpu", compile_flags=["--cce-aicpu-launch-with-interface"])
+
+
 def test_reject_interface_before_outer_cache_hit(monkeypatch):
     import tilelang.ascend.aicpu.toolchain as toolchain
 
     monkeypatch.setattr(toolchain, "toolchain_identity", lambda: {})
     with pytest.raises(ValueError, match="acl_host_args"):
-        toolchain.cache_fingerprint(compile_flags=["--cce-aicpu-launch-with-interface"])
+        toolchain.toolchain_stamp("tvm_ffi", {tilelang.PassConfigKey.TL_DEVICE_COMPILE_FLAGS: ["--cce-aicpu-launch-with-interface"]})
 
 
 @pytest.mark.parametrize(
@@ -191,12 +200,12 @@ def test_toolchain_identity_changes_outer_cache(monkeypatch, field, first_value,
 
     cache = KernelCache()
     monkeypatch.setattr(toolchain, "toolchain_identity", lambda: {field: first_value})
-    first = toolchain.cache_fingerprint()
+    first = toolchain.toolchain_stamp("tvm_ffi", {})
     monkeypatch.setattr(toolchain, "toolchain_identity", lambda: {field: second_value})
-    second = toolchain.cache_fingerprint()
+    second = toolchain.toolchain_stamp("tvm_ffi", {})
     assert first != second
     kwargs = dict(func=sequence, out_idx=[], args=(), target="ascend_aicpu")
-    assert cache._generate_key(**kwargs, backend_fingerprint=first) != cache._generate_key(**kwargs, backend_fingerprint=second)
+    assert cache._generate_key(**kwargs, toolchain=first) != cache._generate_key(**kwargs, toolchain=second)
 
 
 def test_aot_rejects_invalid_launch_contract():
@@ -205,16 +214,15 @@ def test_aot_rejects_invalid_launch_contract():
         loader(bytearray(b"not an AI CPU artifact"))
 
 
-def test_cache_hook_runs_before_memory_hits(monkeypatch):
-    from dataclasses import replace
+def test_toolchain_stamp_runs_before_memory_hits(monkeypatch):
     from types import SimpleNamespace
+    import tilelang.ascend.aicpu.toolchain as toolchain
     import tilelang.cache.kernel_cache as kc
 
     identity = {"value": "first"}
     calls = []
+    monkeypatch.setattr(toolchain, "toolchain_identity", lambda: {"compiler": identity["value"]})
     context = create_backend_context("aicpu")
-    backend = replace(context.module, cache_fingerprint=lambda *args: identity["value"])
-    context = replace(context, module=backend)
     cache = kc.KernelCache()
     monkeypatch.setattr(cache, "_memory_cache", {})
     monkeypatch.setattr(cache, "_load_kernel_from_disk", lambda *args: None)

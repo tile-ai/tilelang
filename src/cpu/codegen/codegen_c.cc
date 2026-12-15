@@ -37,9 +37,17 @@ void CodeGenTileLangC::Init(bool output_ssa, bool emit_asserts,
   emit_fwd_func_decl_ = emit_fwd_func_decl;
   declared_globals_.clear();
   preamble_stream_ << "// tilelang target: " << target_str << "\n";
-  preamble_stream_ << "#include <tl_templates/cpp/common.h>\n";
-  preamble_stream_ << "\n";
   CodeGenC::Init(output_ssa);
+}
+
+// half.hpp costs most of the JIT compile time of a CPU kernel, so common.h
+// provides the `half` types only under TL_ENABLE_FP16. Define it for code that
+// prints a `half` type or imports C source, which may depend on one.
+void CodeGenTileLangC::EmitPreamble_(std::ostream &os) const {
+  if (uses_half_ || HasImportedC()) {
+    os << "#define TL_ENABLE_FP16 1\n";
+  }
+  os << "#include <tl_templates/cpu/common.h>\n\n";
 }
 
 void CodeGenTileLangC::InitGlobalContext() {
@@ -99,6 +107,7 @@ void CodeGenTileLangC::PrintType(DataType t, std::ostream &os) { // NOLINT(*)
   if (t.is_float()) {
     switch (t.bits()) {
     case 16:
+      uses_half_ = true;
       os << "half";
       break;
     case 32:

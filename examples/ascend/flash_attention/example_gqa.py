@@ -10,7 +10,7 @@ import tilelang
 
 from tilelang.profiler import do_bench
 
-from core import flash_attention_fwd
+from core import flash_attention_fwd, max_relative_error
 
 
 def gqa(
@@ -111,8 +111,7 @@ if __name__ == "__main__":
     O = kernel(Q, K, V)
     torch.npu.synchronize()
     expected = ref_program(Q, K, V, S1=S1, G=G)
-    diff = (O.cpu().float() - expected.cpu().float()).abs().max().item()
-    rel = diff / expected.cpu().float().abs().max().item()
+    rel = max_relative_error(O.cpu().float(), expected.cpu().float())
     print(f"  rel={rel:.4f} {'PASS' if rel < 0.05 else 'FAIL'}")
 
     print("\n--- Performance comparison ---")

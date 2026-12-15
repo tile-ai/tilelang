@@ -38,8 +38,18 @@ jobs:
     name: Quick Lint
     runs-on: ubuntu-latest
     timeout-minutes: 30
+    permissions:
+      contents: read
+      pull-requests: read
     outputs:
       run_tests: ${{ steps.changes.outputs.run_tests }}
+      run_cuda: ${{ steps.changes.outputs.run_cuda }}
+      run_cutedsl: ${{ steps.changes.outputs.run_cutedsl }}
+      run_rocm: ${{ steps.changes.outputs.run_rocm }}
+      run_metal: ${{ steps.changes.outputs.run_metal }}
+      run_ascend: ${{ steps.changes.outputs.run_ascend }}
+      run_tests_matrix: ${{ steps.changes.outputs.run_tests_matrix }}
+      tests_matrix: ${{ steps.changes.outputs.tests_matrix }}
     steps:
       - name: Checkout repository
         uses: actions/checkout@v7
@@ -47,29 +57,164 @@ jobs:
           fetch-depth: 0
           submodules: recursive
 
-      - name: Detect documentation-only changes
+      - name: Filter backend test paths
+        id: paths
+        if: github.event_name == 'pull_request' && !contains(github.event.pull_request.labels.*.name, 'ci:run-all')
+        uses: dorny/paths-filter@v4
+        continue-on-error: true
+        with:
+          predicate-quantifier: some-with-excludes
+          filters: |
+            run-tests: &default
+              - '**'
+              - '!**/*.md'
+              - '!**/*.rst'
+              - '!docs/**'
+              - '!images/**'
+              - '!.agents/**'
+              - '!.github/ISSUE_TEMPLATE/**'
+              - '!.github/PULL_REQUEST_TEMPLATE.md'
+              - '!.github/dependabot.yml'
+              - '!.github/scripts/**'
+              - '!.github/workflows/dist.yml'
+              - '!.github/workflows/pr-regression-test-bot.yml'
+              - '!.github/workflows/pr-reminder-bot.yml'
+              - '!.github/workflows/publish-docs.yml'
+              - '!LICENSE'
+              - '!THIRDPARTYNOTICES.txt'
+            run-cuda:
+              - *default
+              - '!examples/ascend/**'
+              - '!examples/amd/example_*.py'
+              - '!testing/ascend/**'
+              - '!testing/python/amd/**'
+              - '!testing/python/metal/**'
+              - '!src/tl_templates/ascend/**'
+              - '!src/tl_templates/hip/**'
+              - '!requirements-test-cutedsl.txt'
+              - '!requirements-test-rocm.txt'
+              - '!requirements-test-metal.txt'
+            run-cutedsl:
+              - *default
+              - '!examples/ascend/**'
+              - '!examples/amd/example_*.py'
+              - '!testing/ascend/**'
+              - '!testing/python/amd/**'
+              - '!testing/python/metal/**'
+              - '!src/tl_templates/ascend/**'
+              - '!src/tl_templates/cuda/**'
+              - '!src/tl_templates/hip/**'
+              # requirements-test-cutedsl.txt includes requirements-test-cuda.txt,
+              # so keep requirements-test-cuda.txt enabled for CuTeDSL.
+              - '!requirements-test-rocm.txt'
+              - '!requirements-test-metal.txt'
+            run-rocm:
+              - *default
+              - '!examples/!(amd|common|conftest.py|deepseek_v32|grouped_gemm|pytest.ini|seer_attention|topk)/**'
+              - '!testing/ascend/**'
+              - '!testing/python/cuda/**'
+              - '!testing/python/metal/**'
+              - '!src/tl_templates/ascend/**'
+              - '!src/tl_templates/cuda/**'
+              - '!requirements-test-cuda.txt'
+              - '!requirements-test-cutedsl.txt'
+              - '!requirements-test-metal.txt'
+            run-metal:
+              - *default
+              - '!examples/**'
+              - '!testing/ascend/**'
+              - '!testing/python/amd/**'
+              - '!testing/python/cuda/**'
+              - '!src/tl_templates/ascend/**'
+              - '!src/tl_templates/cuda/**'
+              - '!src/tl_templates/hip/**'
+              - '!requirements-test-cuda.txt'
+              - '!requirements-test-cutedsl.txt'
+              - '!requirements-test-rocm.txt'
+            run-ascend:
+              - *default
+              - '!examples/!(ascend|conftest.py|pytest.ini)/**'
+              - '!testing/python/**'
+              - '!src/tl_templates/cuda/**'
+              - '!src/tl_templates/hip/**'
+              - '!requirements-test-cuda.txt'
+              - '!requirements-test-cutedsl.txt'
+              - '!requirements-test-rocm.txt'
+              - '!requirements-test-metal.txt'
+
+      - name: Build test runner matrix
         id: changes
         env:
-          BASE_SHA: ${{ github.event.pull_request.base.sha }}
-          HEAD_SHA: ${{ github.event.pull_request.head.sha }}
+          PATHS_OUTCOME: ${{ steps.paths.outcome }}
+          RAW_RUN_TESTS: ${{ steps.paths.outputs.run-tests }}
+          RAW_RUN_CUDA: ${{ steps.paths.outputs.run-cuda }}
+          RAW_RUN_CUTEDSL: ${{ steps.paths.outputs.run-cutedsl }}
+          RAW_RUN_ROCM: ${{ steps.paths.outputs.run-rocm }}
+          RAW_RUN_METAL: ${{ steps.paths.outputs.run-metal }}
+          RAW_RUN_ASCEND: ${{ steps.paths.outputs.run-ascend }}
         run: |
-          # Keep tests enabled for manual runs and if the diff cannot be resolved.
-          run_tests=true
-          if [[ "${GITHUB_EVENT_NAME}" == "pull_request" ]] &&
-            git diff --quiet --no-renames "${BASE_SHA}...${HEAD_SHA}" -- \
-              . \
-              ':(exclude,glob)**/*.md' \
-              ':(exclude,glob)**/*.rst' \
-              ':(exclude,glob)docs/_static/**'; then
-            run_tests=false
-          fi
-          echo "run_tests=${run_tests}" >> "${GITHUB_OUTPUT}"
+          # Fail open when paths-filter is skipped (workflow_dispatch, ci:run-all) or errors.
+          resolve_flag() {
+            if [[ "${PATHS_OUTCOME}" == "success" && "$1" == "false" ]]; then
+              echo "false"
+            else
+              echo "true"
+            fi
+          }
 
-      - name: Setup Python 3.10
+          RUN_TESTS="$(resolve_flag "${RAW_RUN_TESTS}")"
+          RUN_CUDA="$(resolve_flag "${RAW_RUN_CUDA}")"
+          RUN_CUTEDSL="$(resolve_flag "${RAW_RUN_CUTEDSL}")"
+          RUN_ROCM="$(resolve_flag "${RAW_RUN_ROCM}")"
+          RUN_METAL="$(resolve_flag "${RAW_RUN_METAL}")"
+          RUN_ASCEND="$(resolve_flag "${RAW_RUN_ASCEND}")"
+
+          # Toolkit format:
+          # - CUDA: CUDA-auto or [Nightly-]CUDA-<major>.<minor>[.<patch>]
+          # - ROCm: [Nightly-]ROCm-<major>.<minor>[.<patch>]
+          # - Metal: Metal or Nightly-Metal
+          TESTS_MATRIX="$(jq -cn \
+            --arg cuda "${RUN_CUDA}" \
+            --arg rocm "${RUN_ROCM}" \
+            --arg metal "${RUN_METAL}" \
+            '[
+              (if $cuda == "true" then {"tags":["self-hosted","nvidia"],"name":"self-hosted-nvidia","toolkit":"CUDA-auto"} else empty end),
+              (if $rocm == "true" then {"tags":["self-hosted","amd","gfx942"],"name":"self-hosted-amd-gfx942","toolkit":"ROCm-7.2"} else empty end),
+              (if $metal == "true" then {"tags":["macos-latest"],"name":"macos-latest","toolkit":"Metal"} else empty end)
+            ]')"
+          RUN_TESTS_MATRIX=false
+          if [[ "${TESTS_MATRIX}" != "[]" ]]; then
+            RUN_TESTS_MATRIX=true
+          fi
+
+          {
+            echo "run_tests=${RUN_TESTS}"
+            echo "run_cuda=${RUN_CUDA}"
+            echo "run_cutedsl=${RUN_CUTEDSL}"
+            echo "run_rocm=${RUN_ROCM}"
+            echo "run_metal=${RUN_METAL}"
+            echo "run_ascend=${RUN_ASCEND}"
+            echo "run_tests_matrix=${RUN_TESTS_MATRIX}"
+            echo "tests_matrix=${TESTS_MATRIX}"
+          } >> "${GITHUB_OUTPUT}"
+
+          {
+            echo "### CI Backend Job Selection"
+            echo ""
+            echo "| Backend | Enabled |"
+            echo "| --- | --- |"
+            echo "| \`cuda\` | ${RUN_CUDA} |"
+            echo "| \`cutedsl\` | ${RUN_CUTEDSL} |"
+            echo "| \`rocm\` | ${RUN_ROCM} |"
+            echo "| \`metal\` | ${RUN_METAL} |"
+            echo "| \`ascend\` | ${RUN_ASCEND} |"
+          } >> "${GITHUB_STEP_SUMMARY}"
+
+      - name: Setup Python 3.11
         id: setup-pylowest
         uses: actions/setup-python@v7
         with:
-          python-version: "3.10"
+          python-version: "3.11"
           update-environment: true
           cache: pip
           cache-dependency-path: |
@@ -77,7 +222,7 @@ jobs:
             requirements*.txt
             .pre-commit-config.yaml
 
-      - name: Check AST with Python 3.10
+      - name: Check AST with Python 3.11
         run: |
           "${{ steps.setup-pylowest.outputs.python-path }}" -m compileall -q -f tilelang
 
@@ -94,31 +239,75 @@ jobs:
             exit 1
           fi
 
+  build-wheel:
+    name: Build Linux ${{ matrix.arch }} wheel
+    needs: [lint]
+    if: |
+      github.repository_owner == 'tile-ai' &&
+      needs.lint.outputs.run_tests == 'true' &&
+      (github.event_name != 'pull_request' || !github.event.pull_request.draft)
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - { arch: x86_64, runner: ubuntu-latest }
+          - { arch: aarch64, runner: ubuntu-24.04-arm }
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 120
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v7
+        with:
+          submodules: recursive
+
+      - name: Setup ccache
+        uses: hendrikmuhs/ccache-action@v1
+        with:
+          save: false
+          max-size: "2GB"
+          append-timestamp: false
+          key: wheel-${{ runner.os }}-${{ runner.arch }}-3.11-${{ github.sha }}
+          restore-keys: |
+            wheel-${{ runner.os }}-${{ runner.arch }}-3.11
+
+      - name: Use host ccache in the manylinux build
+        run: |
+          HOST_CCACHE_DIR="$(ccache --get-config cache_dir)"
+          echo "CIBW_BEFORE_BUILD_LINUX=dnf install -y ccache && ccache -o cache_dir=/host${HOST_CCACHE_DIR}" >> "${GITHUB_ENV}"
+
+      - name: Build wheel
+        uses: pypa/cibuildwheel@v4.4
+        env:
+          # Use the same multi-backend Linux wheel configuration as Dist.
+          CIBW_BUILD: cp311-manylinux_${{ matrix.arch }}
+          CIBW_TEST_SKIP: "*"
+          CUDA_VERSION: "13.0"
+        with:
+          output-dir: wheelhouse
+          config-file: "{package}/pyproject.toml"
+
+      - name: Upload wheel
+        uses: actions/upload-artifact@v7
+        with:
+          name: tilelang-wheel-linux-${{ matrix.arch }}
+          path: wheelhouse/*.whl
+          if-no-files-found: error
+          retention-days: 7
+          overwrite: true
+
   tests:
     name: Test for Python ${{ matrix.python-version }} with ${{ matrix.runner.toolkit }} (on ${{ matrix.runner.name }})
     if: |
       github.repository_owner == 'tile-ai' &&
-      needs.lint.outputs.run_tests == 'true' &&
+      needs.lint.outputs.run_tests_matrix == 'true' &&
+      needs.lint.outputs.tests_matrix != '[]' &&
+      needs.lint.outputs.tests_matrix != '' &&
       (github.event_name != 'pull_request' || !github.event.pull_request.draft)
     needs: [lint]
     runs-on: ${{ matrix.runner.tags }}
     strategy:
       matrix:
-        runner:
-          - tags: [self-hosted, nvidia]
-            name: self-hosted-nvidia
-            # Format: CUDA-auto or [Nightly-]CUDA-<major>.<minor>[.<patch>].
-            # E.g., "CUDA-auto", "CUDA-13.0", or "Nightly-CUDA-13.0".
-            # Use "Nightly-" prefix to use torch nightly builds.
-            toolkit: CUDA-auto
-          - tags: [self-hosted, amd, gfx942]
-            name: self-hosted-amd-gfx942
-            # Format: [Nightly-]ROCm-<major>.<minor>[.<patch>]. E.g., "ROCm-6.4" or "Nightly-ROCm-7.0".
-            # Use "Nightly-" prefix to use torch nightly builds.
-            toolkit: ROCm-7.2
-          - tags: [macos-latest]
-            name: macos-latest
-            toolkit: Metal # or Nightly-Metal
+        runner: ${{ fromJSON(needs.lint.outputs.tests_matrix) }}
         python-version:
           - "3.12"
       fail-fast: false
@@ -150,6 +339,22 @@ jobs:
           echo "PIP_CACHE_DIR=${XDG_CACHE_HOME}/pip" | tee -a "${GITHUB_ENV}"
           echo "UV_CACHE_DIR=${XDG_CACHE_HOME}/uv" | tee -a "${GITHUB_ENV}"
           echo "PRE_COMMIT_HOME=${XDG_CACHE_HOME}/pip/.pre-commit" | tee -a "${GITHUB_ENV}"
+
+          # Isolate JIT temporary artifacts and per-job kernel caches under RUNNER_TEMP
+          # so jobs never collide or fill the runner's root filesystem (~/.tilelang/cache,
+          # ~/.triton/cache, /tmp/torchinductor_*), and GitHub Actions cleans them up
+          # automatically when the job finishes.
+          export TMPDIR="${RUNNER_TEMP}/tmp"
+          export TILELANG_CACHE_DIR="${RUNNER_TEMP}/tilelang-cache"
+          export TRITON_CACHE_DIR="${RUNNER_TEMP}/triton-cache"
+          export TORCHINDUCTOR_CACHE_DIR="${RUNNER_TEMP}/torchinductor-cache"
+          mkdir -p "${TMPDIR}" "${TILELANG_CACHE_DIR}" "${TRITON_CACHE_DIR}" "${TORCHINDUCTOR_CACHE_DIR}"
+          {
+            echo "TMPDIR=${TMPDIR}"
+            echo "TILELANG_CACHE_DIR=${TILELANG_CACHE_DIR}"
+            echo "TRITON_CACHE_DIR=${TRITON_CACHE_DIR}"
+            echo "TORCHINDUCTOR_CACHE_DIR=${TORCHINDUCTOR_CACHE_DIR}"
+          } | tee -a "${GITHUB_ENV}"
 
       # Use the ccache action only on GitHub-hosted runners, where it manages
       # remote cache restore/save. Self-hosted runners use a local cache below.
@@ -407,12 +612,6 @@ jobs:
             ccache -s || true
           fi
 
-      - name: Clean up stale /tmp files (self-hosted runners)
-        if: startsWith(matrix.runner.name, 'self-hosted')
-        run: |
-          rm -f /tmp/tmp*.so /tmp/tmp*.cu /tmp/tmp*.cubin /tmp/tmp*.cpp
-          rm -rf /tmp/tvm-debug-mode-tempdirs /tmp/tilelang_cutedsl_*
-
       - name: Run examples with Python ${{ matrix.python-version }} (${{ matrix.runner.toolkit }})
         if: contains(matrix.runner.toolkit, 'CUDA')
         run: |
@@ -421,7 +620,7 @@ jobs:
             uv run --no-project -m --
             pytest --verbose --color=yes --durations=0 --showlocals --cache-clear
           )
-          "${PYTEST[@]}" --maxfail=3 --numprocesses=8 \
+          "${PYTEST[@]}" --maxfail=3 --numprocesses=8 --dist worksteal \
             --ignore=../examples/grouped_gemm/test_example_grouped_gemm.py \
             --ignore=../examples/ascend \
             ../examples
@@ -437,6 +636,7 @@ jobs:
             pytest --verbose --color=yes --durations=0 --showlocals --cache-clear
           )
           "${PYTEST[@]}" --maxfail=3 --numprocesses=8 \
+            -m "not cutedsl" \
             ./python
 
       # AMD ROCm tests
@@ -493,7 +693,7 @@ jobs:
     name: Test for ${{ matrix.backend.name }}
     if: |
       github.repository_owner == 'tile-ai' &&
-      needs.lint.outputs.run_tests == 'true' &&
+      needs.lint.outputs.run_ascend == 'true' &&
       (github.event_name != 'pull_request' || !github.event.pull_request.draft)
     needs: [lint]
     strategy:
@@ -508,7 +708,7 @@ jobs:
             unit_markers: pto
     runs-on: linux-amd64-a5-4
     container:
-      image: swr.cn-southwest-2.myhuaweicloud.com/base_image/ascend-ci/tilelang/tilelang-ascend:cann9.3.0-weekly.20261021-ubuntu22.04-py3.12
+      image: swr.cn-southwest-2.myhuaweicloud.com/base_image/ascend-ci/tilelang/tilelang-ascend:cann9.2.0-ubuntu22.04-py3.12
     timeout-minutes: 120
     env:
       PIP_USER: "0"
@@ -576,9 +776,73 @@ jobs:
           python -m pip install -v -r requirements-test.txt pybind11==2.12.0
           python -m pip install -v .
 
+      - name: Replace CANN PTOAS with PyPI PTOAS
+        id: ptoas
+        if: ${{ matrix.backend.target == 'pto' && steps.ascend-build.outcome == 'success' }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          source .venv/bin/activate
+
+          python - <<'PY'
+          import platform
+          import sys
+
+          assert sys.version_info[:2] == (3, 12), sys.version
+          assert platform.machine() == "x86_64", platform.machine()
+          PY
+
+          CANN_HOME="${ASCEND_HOME_PATH:-${ASCEND_TOOLKIT_HOME:-}}"
+          PTOAS_UNINSTALL="${CANN_HOME}/share/info/pto_as/script/uninstall.sh"
+          if [[ ! -x "${PTOAS_UNINSTALL}" ]]; then
+            echo "Could not find the CANN PTOAS component uninstaller (ASCEND_HOME_PATH=${ASCEND_HOME_PATH:-unset}, ASCEND_TOOLKIT_HOME=${ASCEND_TOOLKIT_HOME:-unset})." >&2
+            exit 1
+          fi
+
+          echo "Removing only the CANN PTOAS component from ${CANN_HOME}."
+          "${PTOAS_UNINSTALL}" --quiet
+
+          # Use the configured package index and its latest compatible release.
+          python -m pip install --upgrade \
+            --no-deps \
+            --only-binary=:all: \
+            ptoas
+
+          python - <<'PY'
+          import importlib
+          import importlib.metadata
+          import pathlib
+          import shutil
+          import subprocess
+          import sys
+
+          prefix = pathlib.Path(sys.prefix).resolve()
+          executable_path = shutil.which("ptoas")
+          assert executable_path is not None, "ptoas executable was not installed"
+          executable = pathlib.Path(executable_path).resolve()
+          installed_version = importlib.metadata.version("ptoas")
+          print(f"ptoas package version: {installed_version}")
+          assert executable.is_relative_to(prefix), executable
+          print(f"ptoas executable: {executable}")
+          cli_version = subprocess.check_output([str(executable), "--version"], text=True).strip()
+          assert cli_version == f"ptoas {installed_version}", cli_version
+          print(cli_version)
+          for module_name in (
+              "ptoas",
+              "ptoas._core",
+              "ptodsl",
+              "ptoas.mlir.ir",
+              "ptoas.mlir._mlir_libs._mlir",
+          ):
+              module = importlib.import_module(module_name)
+              module_path = pathlib.Path(module.__file__).resolve()
+              assert module_path.is_relative_to(prefix), (module_name, module_path)
+              print(f"{module_name}: {module_path}")
+          PY
+
       - name: Run ${{ matrix.backend.name }} examples
         id: backend-examples
-        if: ${{ !cancelled() && steps.ascend-build.outcome == 'success' }}
+        if: ${{ !cancelled() && steps.ascend-build.outcome == 'success' && (matrix.backend.target != 'pto' || steps.ptoas.outcome == 'success') }}
         shell: bash
         env:
           TILELANG_DEFAULT_TARGET: ${{ matrix.backend.target }}
@@ -589,7 +853,7 @@ jobs:
 
       - name: Run ${{ matrix.backend.name }} unit tests
         id: backend-unit-tests
-        if: ${{ !cancelled() && steps.ascend-build.outcome == 'success' }}
+        if: ${{ !cancelled() && steps.ascend-build.outcome == 'success' && (matrix.backend.target != 'pto' || steps.ptoas.outcome == 'success') }}
         shell: bash
         env:
           TEST_MARKERS: ${{ matrix.backend.unit_markers }}
@@ -603,6 +867,7 @@ jobs:
         env:
           BACKEND_NAME: ${{ matrix.backend.name }}
           BUILD_RESULT: ${{ steps.ascend-build.outcome }}
+          PTOAS_RESULT: ${{ steps.ptoas.outcome }}
           EXAMPLES_RESULT: ${{ steps.backend-examples.outcome }}
           UNIT_RESULT: ${{ steps.backend-unit-tests.outcome }}
         run: |
@@ -612,16 +877,18 @@ jobs:
             echo "| Step | Result |"
             echo "| --- | --- |"
             echo "| Build | ${BUILD_RESULT} |"
+            echo "| PTOAS replacement | ${PTOAS_RESULT} |"
             echo "| ${BACKEND_NAME} examples | ${EXAMPLES_RESULT} |"
             echo "| Unit tests | ${UNIT_RESULT} |"
           } >> "${GITHUB_STEP_SUMMARY}"
 
   cutedsl:
-    name: CuTeDSL Examples for Python 3.12 with CUDA-auto (on self-hosted-nvidia)
+    name: Test for CuTeDSL with Python 3.12 and CUDA-auto (on self-hosted-nvidia)
     if: |
       github.repository_owner == 'tile-ai' &&
+      needs.lint.outputs.run_cutedsl == 'true' &&
       (github.event_name != 'pull_request' || !github.event.pull_request.draft)
-    needs: [tests]
+    needs: [lint]
     runs-on: [self-hosted, nvidia]
     timeout-minutes: 120
 
@@ -650,6 +917,22 @@ jobs:
           echo "PIP_CACHE_DIR=${XDG_CACHE_HOME}/pip" | tee -a "${GITHUB_ENV}"
           echo "UV_CACHE_DIR=${XDG_CACHE_HOME}/uv" | tee -a "${GITHUB_ENV}"
           echo "PRE_COMMIT_HOME=${XDG_CACHE_HOME}/pip/.pre-commit" | tee -a "${GITHUB_ENV}"
+
+          # Isolate JIT temporary artifacts and per-job kernel caches under RUNNER_TEMP
+          # so jobs never collide or fill the runner's root filesystem (~/.tilelang/cache,
+          # ~/.triton/cache, /tmp/torchinductor_*), and GitHub Actions cleans them up
+          # automatically when the job finishes.
+          export TMPDIR="${RUNNER_TEMP}/tmp"
+          export TILELANG_CACHE_DIR="${RUNNER_TEMP}/tilelang-cache"
+          export TRITON_CACHE_DIR="${RUNNER_TEMP}/triton-cache"
+          export TORCHINDUCTOR_CACHE_DIR="${RUNNER_TEMP}/torchinductor-cache"
+          mkdir -p "${TMPDIR}" "${TILELANG_CACHE_DIR}" "${TRITON_CACHE_DIR}" "${TORCHINDUCTOR_CACHE_DIR}"
+          {
+            echo "TMPDIR=${TMPDIR}"
+            echo "TILELANG_CACHE_DIR=${TILELANG_CACHE_DIR}"
+            echo "TRITON_CACHE_DIR=${TRITON_CACHE_DIR}"
+            echo "TORCHINDUCTOR_CACHE_DIR=${TORCHINDUCTOR_CACHE_DIR}"
+          } | tee -a "${GITHUB_ENV}"
 
       - name: Setup ccache (self-hosted runners)
         run: |
@@ -733,8 +1016,9 @@ jobs:
           uv pip install --upgrade pip setuptools wheel
           uv pip install -v -r requirements-test.txt
           echo "import torch; print(f'torch: {torch.__version__}')" | uv run --no-project --script -
-          uv pip install --no-build-isolation-package=flash-attn -v -r requirements-test-cuda.txt
+          uv pip install --no-build-isolation-package=flash-attn -v -r requirements-test-cutedsl.txt
           echo "import flash_attn; print(f'flash_attn: {flash_attn.__version__}')" | uv run --no-project --script -
+          echo "import importlib.metadata; print(f'nvidia-cutlass-dsl: {importlib.metadata.version(\"nvidia-cutlass-dsl\")}')" | uv run --no-project --script -
           echo "::group::torch.utils.collect_env"
           uv run --no-project -m -- torch.utils.collect_env
           echo "::endgroup::"
@@ -760,10 +1044,16 @@ jobs:
             ccache -s || true
           fi
 
-      - name: Clean up stale /tmp files (self-hosted runners)
+      - name: Run CuTeDSL unit tests with Python 3.12 (CUDA-auto)
         run: |
-          rm -f /tmp/tmp*.so /tmp/tmp*.cu /tmp/tmp*.cubin /tmp/tmp*.cpp
-          rm -rf /tmp/tvm-debug-mode-tempdirs /tmp/tilelang_cutedsl_*
+          cd testing
+          PYTEST=(
+            uv run --no-project -m --
+            pytest --verbose --color=yes --durations=0 --showlocals --cache-clear
+          )
+          "${PYTEST[@]}" --maxfail=3 --numprocesses=8 \
+            -m cutedsl \
+            ./python
 
       - name: Run CuTeDSL examples with Python 3.12 (CUDA-auto)
         env:

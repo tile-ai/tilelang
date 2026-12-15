@@ -126,7 +126,7 @@ The manifest currently declares:
 - optional host-codegen entries and pre-codegen hooks;
 - the compatible shared execution backends in `auto` preference order;
 - FFI callbacks used by backend validation or target-toolchain integration;
-- an optional `cache_fingerprint` hook for backend-owned toolchain/ABI identity before outer JIT cache lookup.
+- an optional toolchain-stamp callback used by kernel cache keys.
 
 `register_backend()` validates the complete declaration and publishes it once.
 Backend packages are initialized during TileLang import, so the registry does

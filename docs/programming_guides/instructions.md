@@ -170,7 +170,7 @@ Data movement
 Memory allocation and descriptors
 - `T.alloc_shared(shape, dtype, scope='shared.dyn')`: Allocate shared buffer.
 - `T.alloc_fragment(shape, dtype, scope='local.fragment')`: Allocate fragment.
-- `T.alloc_var(dtype, [init], scope='local.var')`: Scalar var buffer (1 elem).
+- `T.alloc_var(dtype, [init])`: Scalar var buffer (1 elem, `local.var` scope).
 - `T.alloc_barrier(arrive_count)`: Allocate and initialize one or more mbarriers.
 - `T.alloc_tmem(shape, dtype)`: Tensor memory (TMEM) buffer (Blackwell+).
 - `T.deallocate_tmem(buffer)`: Explicitly release a TMEM buffer at the current site.

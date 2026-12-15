@@ -9,11 +9,11 @@ import numpy as np
 import textwrap
 from pathlib import Path
 
+os.environ["TILELANG_DISABLE_CACHE"] = "1"
 try:
     import tilelang
 
     tilelang.disable_cache()
-    os.environ["TILELANG_DISABLE_CACHE"] = "1"
 except Exception:
     tilelang = None
 

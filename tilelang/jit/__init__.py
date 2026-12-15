@@ -7,8 +7,12 @@ kernel adapter using TVM.
 from __future__ import annotations
 
 from dataclasses import dataclass, field
+from functools import partial
 import inspect
+import multiprocessing
+import os
 import threading
+import traceback
 from typing import (
     Any,
     Generic,
@@ -54,45 +58,60 @@ class _CallFormCache:
     """Memoize lazy no-tensor kernel factories by raw Python call form."""
 
     entries: dict[_CallFormKey, Kernel] = field(default_factory=dict)
-    last_args: tuple[Any, ...] | None = None
-    last_kwargs: dict[str, Any] | None = None
-    last_kernel: Kernel | object = _CALL_FORM_CACHE_MISS
 
     def clear(self) -> None:
         self.entries.clear()
-        self.last_args = None
-        self.last_kwargs = None
-        self.last_kernel = _CALL_FORM_CACHE_MISS
 
     def __len__(self) -> int:
         return len(self.entries)
 
-    def _matches_last(self, args: tuple[Any, ...], kwargs: dict[str, Any]) -> bool:
-        if self.last_args is None or self.last_kwargs is None:
-            return False
-        return args == self.last_args and kwargs == self.last_kwargs
-
-    def _remember(self, call_form_key: _CallFormKey, kernel: Kernel) -> None:
-        args, kwargs_items = call_form_key
-        self.last_args = args
-        self.last_kwargs = dict(kwargs_items)
-        self.last_kernel = kernel
-
     def lookup(self, args: tuple[Any, ...], kwargs: dict[str, Any]) -> tuple[Kernel | object, _CallFormKey | None]:
-        # Validate even on a last-call hit: an unhashable value can compare equal
-        # to a previously cached hashable argument.
-        call_form_key = _make_jit_key((args, tuple(kwargs.items())))
-        if self._matches_last(args, kwargs):
-            return self.last_kernel, None
-
-        kernel = self.entries.get(call_form_key, _CALL_FORM_CACHE_MISS)
+        # Let dict.get() hash the call-form key once; on TypeError, validate
+        # hashability so unhashable arguments report the standard error while
+        # preserving TypeErrors raised by a hashable key's __eq__.
+        call_form_key = (args, tuple(kwargs.items())) if kwargs else (args, ())
+        try:
+            kernel = self.entries.get(call_form_key, _CALL_FORM_CACHE_MISS)
+        except TypeError:
+            _make_jit_key(call_form_key)
+            raise
         if kernel is not _CALL_FORM_CACHE_MISS:
-            self._remember(call_form_key, kernel)
-        return kernel, call_form_key
+            return kernel, None
+        return _CALL_FORM_CACHE_MISS, call_form_key
 
     def store(self, call_form_key: _CallFormKey, kernel: Kernel) -> None:
         self.entries[call_form_key] = kernel
-        self._remember(call_form_key, kernel)
+
+
+def _merge_func_compile_args(
+    func: PrimFunc[_KP, _T],
+    out_idx: list[int] | int | None,
+    pass_configs: dict[str, Any] | None,
+    compile_flags: list[str] | str | None,
+) -> tuple[list[int] | int | None, dict[str, Any] | None, list[str] | str | None]:
+    assert isinstance(func, PrimFunc), f"target function must be a PrimFunc but got {type(func)}"
+
+    func_attrs = func.attrs
+    if func_attrs and "tilelang_out_idx" in func_attrs:
+        func_out_idx = list(func_attrs["tilelang_out_idx"])
+        if out_idx is not None:
+            raise ValueError("Out index conflict: out_idx is specified and prim_func have returned `T.empty` tensors")
+        out_idx = func_out_idx
+    if func_attrs and "tilelang_pass_configs" in func_attrs:
+        func_pc = dict(func_attrs["tilelang_pass_configs"])
+        if pass_configs is not None:
+            # External pass_configs override function-level ones
+            func_pc.update(pass_configs)
+        pass_configs = func_pc
+    if func_attrs and "tilelang_compile_flags" in func_attrs:
+        func_cf = list(func_attrs["tilelang_compile_flags"])
+        if compile_flags is not None:
+            if isinstance(compile_flags, str):
+                func_cf.append(compile_flags)
+            else:
+                func_cf.extend(compile_flags)
+        compile_flags = func_cf
+    return out_idx, pass_configs, compile_flags
 
 
 def compile(
@@ -141,29 +160,7 @@ def compile(
         Set to "1", "true", "yes", or "on" to enable verbose compilation by default.
     """
 
-    assert isinstance(func, PrimFunc), f"target function must be a PrimFunc but got {type(func)}"
-
-    # Merge function-level attrs from PrimFunc
-    func_attrs = func.attrs
-    if func_attrs and "tilelang_out_idx" in func_attrs:
-        func_out_idx = list(func_attrs["tilelang_out_idx"])
-        if out_idx is not None:
-            raise ValueError("Out index conflict: out_idx is specified and prim_func have returned `T.empty` tensors")
-        out_idx = func_out_idx
-    if func_attrs and "tilelang_pass_configs" in func_attrs:
-        func_pc = dict(func_attrs["tilelang_pass_configs"])
-        if pass_configs is not None:
-            # External pass_configs override function-level ones
-            func_pc.update(pass_configs)
-        pass_configs = func_pc
-    if func_attrs and "tilelang_compile_flags" in func_attrs:
-        func_cf = list(func_attrs["tilelang_compile_flags"])
-        if compile_flags is not None:
-            if isinstance(compile_flags, str):
-                func_cf.append(compile_flags)
-            else:
-                func_cf.extend(compile_flags)
-        compile_flags = func_cf
+    out_idx, pass_configs, compile_flags = _merge_func_compile_args(func, out_idx, pass_configs, compile_flags)
 
     return cached(
         func=func,
@@ -177,6 +174,169 @@ def compile(
     )
 
 
+@dataclass(frozen=True)
+class _ProcessCompileConfig:
+    target: Target
+    target_host: Target
+    execution_backend: str
+    verbose: bool
+    cache_dir: str
+
+
+@dataclass(frozen=True)
+class _ProcessCompileTask:
+    key: str
+    func: PrimFunc[Any, Any]
+    out_idx: list[int] | int | None
+    pass_configs: dict[str, Any]
+    compile_flags: list[str] | str | None
+
+
+def _compile_in_process(config: _ProcessCompileConfig, task: _ProcessCompileTask) -> str:
+    try:
+        from tilelang import env
+        from tilelang.cache import _resolve_cache_dispatch
+
+        env.TILELANG_CACHE_DIR = config.cache_dir
+        cache, backend_context, _ = _resolve_cache_dispatch(
+            config.target,
+            config.target_host,
+            config.execution_backend,
+            config.verbose,
+        )
+        return cache.compile_to_disk(
+            task.func,
+            key=task.key,
+            out_idx=task.out_idx,
+            backend_context=backend_context,
+            pass_configs=task.pass_configs,
+            compile_flags=task.compile_flags,
+            verbose=config.verbose,
+        )
+    except Exception as e:
+        # TVM exceptions can contain FFI objects that cannot be pickled across processes.
+        raise RuntimeError(f"{type(e).__name__}: {e}\n{traceback.format_exc()}") from None
+
+
+def _par_compile_process(
+    funcs: list[PrimFunc[_KP, _T]],
+    out_idx: list[int] | int | None,
+    execution_backend: Literal["auto", "tvm_ffi", "cython", "nvrtc", "torch", "cutedsl", "pto"] | None,
+    target: TargetLike | None,
+    target_host: TargetLike | None,
+    verbose: bool | None,
+    pass_configs: dict[str, Any] | None,
+    compile_flags: list[str] | str | None,
+    num_workers: int | None,
+    ignore_error: bool,
+) -> list[JITKernel[_KP, _T]]:
+    from tilelang import env
+    from tilelang.cache import _resolve_cache_dispatch
+    from tilelang.transform.pass_config import normalize_pass_configs
+
+    if not env.is_cache_enabled():
+        raise ValueError('executor="process" requires disk caching to be enabled')
+    if num_workers is not None and num_workers <= 0:
+        raise ValueError("num_workers must be greater than 0")
+    if not funcs:
+        return []
+
+    cache_dir = os.pathsep.join(env.get_cache_read_dirs())
+    cache, backend_context, resolved_verbose = _resolve_cache_dispatch(target, target_host, execution_backend, verbose)
+    if not cache.supports_disk_cache:
+        raise ValueError(
+            f'executor="process" does not support execution_backend="{backend_context.execution_backend.name}" '
+            "because it does not persist kernels to the disk cache"
+        )
+
+    results: list[Any] = [None] * len(funcs)
+    miss_tasks: dict[str, _ProcessCompileTask] = {}
+    miss_waiters: dict[str, list[int]] = {}
+
+    for idx, func in enumerate(funcs):
+        try:
+            fn_out_idx, fn_pass_configs, fn_compile_flags = _merge_func_compile_args(func, out_idx, pass_configs, compile_flags)
+            normalized_pc = normalize_pass_configs(fn_pass_configs)
+            key, cached_kernel = cache.lookup(
+                func=func,
+                out_idx=fn_out_idx,
+                backend_context=backend_context,
+                pass_configs=normalized_pc,
+                compile_flags=fn_compile_flags,
+                verbose=resolved_verbose,
+            )
+            if cached_kernel is not None:
+                results[idx] = cached_kernel
+            else:
+                if key not in miss_tasks:
+                    miss_tasks[key] = _ProcessCompileTask(
+                        key=key,
+                        func=func,
+                        out_idx=fn_out_idx,
+                        pass_configs=normalized_pc,
+                        compile_flags=fn_compile_flags,
+                    )
+                    miss_waiters[key] = [idx]
+                else:
+                    miss_waiters[key].append(idx)
+        except Exception as e:
+            if not ignore_error:
+                raise
+            logger.warning(f"Error compiling function at index {idx}: {e}")
+            results[idx] = None
+
+    if not miss_tasks:
+        return results
+
+    max_workers = min(len(miss_tasks), num_workers) if num_workers is not None else min(len(miss_tasks), get_available_cpu_count())
+    config = _ProcessCompileConfig(
+        target=backend_context.target,
+        target_host=backend_context.target_host,
+        execution_backend=backend_context.execution_backend.name,
+        verbose=resolved_verbose,
+        cache_dir=cache_dir,
+    )
+    worker = partial(_compile_in_process, config)
+    pool = concurrent.futures.ProcessPoolExecutor(max_workers, mp_context=multiprocessing.get_context("spawn"))
+    try:
+        future_to_key = {pool.submit(worker, task): key for key, task in miss_tasks.items()}
+        for future in tqdm(
+            concurrent.futures.as_completed(future_to_key),
+            total=len(future_to_key),
+            desc="Parallel Compiling",
+        ):
+            key = future_to_key[future]
+            indices = miss_waiters[key]
+            task = miss_tasks[key]
+            try:
+                cache_path = future.result()
+                kernel = cache.load_published_entry(
+                    key,
+                    cache_path,
+                    func=task.func,
+                    out_idx=task.out_idx,
+                    backend_context=backend_context,
+                    pass_configs=task.pass_configs,
+                    compile_flags=task.compile_flags,
+                    verbose=resolved_verbose,
+                )
+                for idx in indices:
+                    results[idx] = kernel
+            except Exception as e:
+                if not ignore_error:
+                    raise
+                for idx in indices:
+                    logger.warning(f"Error compiling function at index {idx}: {e}")
+                    results[idx] = None
+    except BaseException:
+        pool.shutdown(wait=True, cancel_futures=True)
+        raise
+    else:
+        pool.shutdown(wait=True)
+
+    return results
+
+
 def par_compile(
     funcs: Iterable[PrimFunc[_KP, _T]],
     out_idx: list[int] | int | None = None,
@@ -188,6 +348,7 @@ def par_compile(
     compile_flags: list[str] | str | None = None,
     num_workers: int | None = None,
     ignore_error: bool = False,
+    executor: Literal["thread", "process"] = "thread",
 ) -> list[JITKernel[_KP, _T]]:
     """
     Parallel compile multiple TileLang PrimFunc with TVM and build JITKernels.
@@ -213,6 +374,13 @@ def par_compile(
     pass_configs : dict, optional
         Additional keyword arguments to pass to the Compiler PassContext.
         Refer to `tilelang.transform.PassConfigKey` for supported options.
+    executor : Literal["thread", "process"], optional
+        Defaults to threads. Processes use ``spawn`` and require disk caching:
+        cache hits are resolved in the calling process, misses are compiled into
+        the disk cache by worker processes, and the parent loads each published
+        cache entry directly. Script callers must use
+        ``if __name__ == "__main__":``. Parent-only FFI registrations are not
+        inherited by spawned workers.
 
     Environment Variables
     ---------------------
@@ -225,8 +393,24 @@ def par_compile(
         Set to "1", "true", "yes", or "on" to enable verbose compilation by default.
     """
 
+    if executor not in ("thread", "process"):
+        raise ValueError(f"Invalid executor: {executor!r}")
     # funcs may be a one-shot iterable; materialize to size the pool and reuse below.
     funcs = list(funcs)
+
+    if executor == "process":
+        return _par_compile_process(
+            funcs=funcs,
+            out_idx=out_idx,
+            execution_backend=execution_backend,
+            target=target,
+            target_host=target_host,
+            verbose=verbose,
+            pass_configs=pass_configs,
+            compile_flags=compile_flags,
+            num_workers=num_workers,
+            ignore_error=ignore_error,
+        )
 
     if num_workers is None and funcs:
         # Scale to available cores (affinity-aware), capped at #kernels; the stdlib
@@ -234,39 +418,44 @@ def par_compile(
         # nvcc is a subprocess, so threads parallelize.
         num_workers = min(len(funcs), get_available_cpu_count())
 
-    with concurrent.futures.ThreadPoolExecutor(num_workers, "tl-par-comp") as executor:
+    compile_func = partial(
+        compile,
+        out_idx=out_idx,
+        execution_backend=execution_backend,
+        target=target,
+        target_host=target_host,
+        verbose=verbose,
+        pass_configs=pass_configs,
+        compile_flags=compile_flags,
+    )
+    pool = concurrent.futures.ThreadPoolExecutor(num_workers, "tl-par-comp")
+    try:
         futures = []
         future_map = {}
         for i, func in enumerate(funcs):
-            future = executor.submit(
-                compile,
-                func=func,
-                out_idx=out_idx,
-                execution_backend=execution_backend,
-                target=target,
-                target_host=target_host,
-                verbose=verbose,
-                pass_configs=pass_configs,
-                compile_flags=compile_flags,
-            )
+            future = pool.submit(compile_func, func)
             future_map[future] = i
             futures.append(future)
-        results = [... for _ in futures]
+        results: list[Any] = [None] * len(futures)
         for future in tqdm(
             concurrent.futures.as_completed(futures),
             total=len(futures),
             desc="Parallel Compiling",
         ):
             idx = future_map[future]
-            if ignore_error:
-                try:
-                    results[idx] = future.result()
-                except Exception as e:
-                    logger.warning(f"Error compiling function at index {idx}: {e}")
-                    results[idx] = None
-            else:
+            try:
                 results[idx] = future.result()
-        return results
+            except Exception as e:
+                if not ignore_error:
+                    raise
+                logger.warning(f"Error compiling function at index {idx}: {e}")
+                results[idx] = None
+    except BaseException:
+        pool.shutdown(wait=True, cancel_futures=True)
+        raise
+    else:
+        pool.shutdown(wait=True)
+
     return results
 
 
@@ -423,6 +612,7 @@ class JITImpl(Generic[_P, _KP, _T, _Ret]):
         configs: Iterable[dict[str, Any] | tuple[str, Any]],
         num_workers: int = None,
         ignore_error: bool = False,
+        executor: Literal["thread", "process"] = "thread",
     ) -> list[JITKernel[_KP, _T]]:
         """
         Parallel compile multiple TileLang PrimFunc with TVM and build JITKernels.
@@ -439,6 +629,9 @@ class JITImpl(Generic[_P, _KP, _T, _Ret]):
             If True, compilation errors for individual configs will be logged
             as warnings and the corresponding result will be None. If False,
             any compilation error will raise an exception. Defaults to False.
+        executor : Literal["thread", "process"], optional
+            Compilation workers; see :func:`tilelang.par_compile`. IR construction
+            remains serial in the calling process.
         Returns
         -------
         List[JITKernel]
@@ -465,6 +658,7 @@ class JITImpl(Generic[_P, _KP, _T, _Ret]):
             compile_flags=self.compile_flags,
             num_workers=num_workers,
             ignore_error=ignore_error,
+            executor=executor,
         )
 
     def compile(self, *args: _P.args, **kwargs: _P.kwargs) -> _Ret:
@@ -530,26 +724,26 @@ class JITImpl(Generic[_P, _KP, _T, _Ret]):
         return not has_tune_params and isinstance(self.func, JITFunc) and not self.func.tensor_args
 
     def __call__(self, *args: _P.args, **kwargs: _P.kwargs) -> _Ret:
-        # Separate out the tuning parameters from the user's kwargs
-        # Whether to return the compile arguments (out_idx, target, target_host, etc.) for autotuner cache
-        return_compile_arguments = kwargs.pop("__return_compile_arguments", False)
-        if return_compile_arguments:
-            logger.warning("`__return_compile_arguments` is deprecated and will be removed in future versions.")
-            compile_args = {
-                "out_idx": self.out_idx,
-                "execution_backend": self.execution_backend,
-                "target": self.target,
-                "target_host": self.target_host,
-                "verbose": self.verbose,
-                "pass_configs": self.pass_configs,
-                "compile_flags": self.compile_flags,
-            }
-            return compile_args
+        has_tune_params = False
+        if kwargs:
+            # Separate out the tuning parameters from the user's kwargs
+            # Whether to return the compile arguments (out_idx, target, target_host, etc.) for autotuner cache
+            if "__return_compile_arguments" in kwargs and kwargs.pop("__return_compile_arguments"):
+                logger.warning("`__return_compile_arguments` is deprecated and will be removed in future versions.")
+                return {
+                    "out_idx": self.out_idx,
+                    "execution_backend": self.execution_backend,
+                    "target": self.target,
+                    "target_host": self.target_host,
+                    "verbose": self.verbose,
+                    "pass_configs": self.pass_configs,
+                    "compile_flags": self.compile_flags,
+                }
+            if "__tune_params" in kwargs:
+                has_tune_params = True
+                kwargs.update(kwargs.pop("__tune_params"))
 
-        has_tune_params = "__tune_params" in kwargs
-        kwargs.update(kwargs.pop("__tune_params", {}))
-
-        # infer mode early, before parse_args needs it
+        # infer mode early, before argument resolution needs it
         if self.mode == "auto":
             self.mode = self._infer_jit_mode(*args, **kwargs)
             self.func.set_mode(self.mode)
@@ -560,19 +754,24 @@ class JITImpl(Generic[_P, _KP, _T, _Ret]):
             if kernel is not _CALL_FORM_CACHE_MISS:
                 return kernel
 
-        key, kernel_args = self.func.parse_args(*args, **kwargs)
-        kernel = self._kernel_cache.get(key, None)
+        if isinstance(self.func, JITFunc):
+            key, runtime_args = self.func.resolve_call(args, kwargs)
+        else:
+            key, kernel_args = self.func.parse_args(*args, **kwargs)
+            runtime_args = tuple(kernel_args.values())
+
+        kernel = self._kernel_cache.get(key)
         if kernel is None:
             kernel = self.compile(*args, **kwargs)
             self._kernel_cache[key] = kernel
 
-        if call_form_key is not None and self.is_lazy_mode() and not kernel_args:
+        if call_form_key is not None and self.is_lazy_mode() and not runtime_args:
             self._call_form_cache.store(call_form_key, kernel)
 
         # eager mode: execute kernel immediately and return result
         # lazy mode: return kernel object for manual invocation
         if self.mode == "eager":
-            return kernel(*kernel_args.values())
+            return kernel(*runtime_args)
         else:
             return kernel
 

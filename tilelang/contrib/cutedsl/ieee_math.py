@@ -23,7 +23,7 @@ from cutlass.base_dsl.typing import Float32, Float64, Numeric
 from cutlass.experimental import primitives as prims
 
 
-class FPRound(str, enum.Enum):
+class FPRound(enum.StrEnum):
     RN = "rn"
     RZ = "rz"
     RM = "rm"

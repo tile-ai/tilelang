@@ -83,12 +83,10 @@ def toolchain_identity():
     }
 
 
-def cache_fingerprint(target=None, pass_config=None, compile_flags=None):
-    """Contribution to the outer JIT key, before it can skip device Build."""
-    config = pass_config or {}
-    validate_options(config.get(PassConfigKey.TL_DEVICE_COMPILE_FLAGS))
-    validate_options(compile_flags)
-    return sha256(json.dumps(toolchain_identity(), sort_keys=True).encode()).hexdigest()
+def toolchain_stamp(execution_backend, pass_configs):
+    """AI CPU compiler/ABI identity for the standard backend cache hook."""
+    validate_options((pass_configs or {}).get(PassConfigKey.TL_DEVICE_COMPILE_FLAGS))
+    return {"aicpu": sha256(json.dumps(toolchain_identity(), sort_keys=True).encode()).hexdigest()}
 
 
 def compile_aicpu(code, arg_bytes, target, pass_config=None):

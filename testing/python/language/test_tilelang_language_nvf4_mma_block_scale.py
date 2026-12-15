@@ -163,6 +163,7 @@ def _make_nvf4_matmul_codegen_kernel(
     K,
     num_stages=2,
     *,
+    chunk=None,
     block_row_warps=2,
     block_col_warps=2,
     warp_row_tiles=32,
@@ -173,14 +174,14 @@ def _make_nvf4_matmul_codegen_kernel(
     transpose_a=False,
     policy=T.GemmWarpPolicy.Square,
 ):
-    assert K % 64 == 0
+    chunk = K if chunk is None else chunk
+    assert chunk % 64 == 0 and K % chunk == 0
     in_dtype = T.float4_e2m1fn
     out_dtype = T.float32
     accum_dtype = T.float32
 
     micro_size_k = 64
 
-    chunk = K
     shared_scope = "shared.dyn"
 
     block_M = block_row_warps * warp_row_tiles
@@ -253,7 +254,7 @@ def _make_nvf4_matmul_codegen_kernel(
                     transpose_A=transpose_a,
                     transpose_B=True,
                     policy=policy,
-                    clear_accum=True,
+                    clear_accum=ko == 0,
                     k_start=ko * block_K,
                     sf_a_granularity_k=16,
                     sf_b_granularity_k=16,
@@ -662,10 +663,9 @@ def test_nvf4_mma_block_scale_codegen(K):
     assert f"void* SFB_shared = ((void*)((char*)buf_dyn_shmem + {2 * fp4_tile_bytes + sf_tile_bytes}));" in src
 
 
+@tilelang.testing.requires_cutedsl(support_required="compile-only")
 @pytest.mark.parametrize("K", [64, 256])
 def test_nvf4_mma_block_scale_cutedsl_codegen(K):
-    if tvm.ffi.get_global_func("target.build.tilelang_cutedsl_without_compile", allow_missing=True) is None:
-        pytest.skip("TileLang CuTeDSL backend is not enabled in this build.")
     target = normalize_cutedsl_target({"kind": "cutedsl", "arch": "sm_120a"})
     with target:
         src = tilelang.lower(_make_nvf4_matmul_codegen_kernel(128, 128, K), target=target).kernel_source
@@ -807,14 +807,23 @@ def test_nvf4_mma_block_scale_constant_scale_correctness(K, input_mode):
 @tilelang.testing.requires_cuda
 @tilelang.testing.requires_cuda_compute_version_ge(12, 0)
 @tilelang.testing.requires_cuda_compute_version_lt(13, 0)
-def test_nvf4_mma_block_scale_varying_scale_correctness():
+@pytest.mark.parametrize(
+    "K, chunk",
+    [
+        (128, 128),
+        # Two K tiles: per-tile scales with k_start=ko * block_K, via the mma
+        # (block_K=128) and the four-atom ldscale (block_K=256) paths.
+        (256, 128),
+        (512, 256),
+    ],
+)
+def test_nvf4_mma_block_scale_varying_scale_correctness(K, chunk):
     import torch
 
     torch.manual_seed(0)
     M = N = 128
-    K = 128
     kernel = tilelang.compile(
-        _make_nvf4_matmul_codegen_kernel(M, N, K),
+        _make_nvf4_matmul_codegen_kernel(M, N, K, chunk=chunk),
         target="cuda",
         out_idx=[4],
     )

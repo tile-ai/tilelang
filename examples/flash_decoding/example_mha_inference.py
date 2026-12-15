@@ -2,7 +2,6 @@ import torch
 import torch.nn.functional as F
 import tilelang
 from tilelang.autotuner import *
-from tilelang.carver.arch import get_arch
 import tilelang.language as T
 from functools import partial
 
@@ -164,15 +163,30 @@ def _max_dynamic_shared_memory(kernel):
     return max((int(size) for size in allocations if size is not None), default=0)
 
 
+def _hip_device_limits(target):
+    """Return (smem_cap, reg_cap) in bytes/VGPRs for HIP device 0."""
+    device = tilelang.tvm.runtime.rocm(0)
+    if not device.exist:
+        raise RuntimeError("Cannot find HIP device 0.")
+    mcpu = str(target.attrs.get("mcpu", ""))
+    reported = device.max_shared_memory_per_block
+    gfx950_lds_size = 160 * 1024
+    if "gfx950" in mcpu and reported < gfx950_lds_size:
+        smem_cap = gfx950_lds_size
+    else:
+        smem_cap = reported if reported > 0 else 64 * 1024
+    return smem_cap, 32768
+
+
 def _fits_current_hip_device(kernel):
     """Check generated HIP resources before attempting a potentially invalid launch."""
-    arch = get_arch(kernel.target)
+    smem_cap, reg_cap = _hip_device_limits(kernel.target)
     dynamic_smem = _max_dynamic_shared_memory(kernel)
-    if dynamic_smem > arch.smem_cap:
-        return False, f"dynamic shared memory {dynamic_smem} exceeds device limit {arch.smem_cap}"
+    if dynamic_smem > smem_cap:
+        return False, f"dynamic shared memory {dynamic_smem} exceeds device limit {smem_cap}"
 
     for name, usage in kernel.resource_usage.items():
-        if usage.n_regs and usage.n_regs * _KERNEL_THREADS >= arch.reg_cap:
+        if usage.n_regs and usage.n_regs * _KERNEL_THREADS >= reg_cap:
             return False, f"{name} uses {usage.n_regs} VGPRs per thread at the device register-file limit"
 
     return True, ""

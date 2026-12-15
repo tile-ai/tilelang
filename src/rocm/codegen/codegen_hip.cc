@@ -7,6 +7,7 @@
 #include <tvm/arith/analyzer.h>
 #include <tvm/ir/cast.h>
 #include <tvm/runtime/logging.h>
+#include <tvm/tirx/analysis.h>
 #include <tvm/tirx/index_map.h>
 #include <tvm/tirx/op.h>
 #include <tvm/tirx/stmt_functor.h>
@@ -1822,8 +1823,10 @@ void CodeGenTileLangHIP::VisitExpr_(const CallNode *op, std::ostream &os) {
         {"bfloat16x4", "bfloat16x4_vec"},
         {"bfloat16x8", "bfloat16x8_vec"},
         {"float32x4", "float32x4"},
+        {"float8_e4m3x4", "fp8_e4_4_t"},
         {"float8_e4m3fnuzx4", "fp8_e4_4_t"},
         {"float8_e4m3fnx4", "fp8_e4_4_t"},
+        {"float8_e4m3x8", "long"},
         {"float8_e4m3fnuzx8", "long"},
         {"float8_e4m3fnx8", "long"},
         {"float8_e5m2fnuzx4", "fp8_e5_4_t"},
@@ -2243,7 +2246,14 @@ void CodeGenTileLangHIP::VisitExpr_(const BroadcastNode *op,
       lanes == 4) {
     // make_int8x4
     const int64_t *p = as_const_int(op->value);
-    ICHECK(p);
+    if (!p) {
+      ICHECK(tirx::SideEffect(op->value) <= tirx::CallEffectKind::kReadState)
+          << "Cannot broadcast an effectful 8-bit value";
+      std::string value = SSAGetID(PrintExpr(op->value), op->value.dtype());
+      // Replicate the low byte in an unsigned carrier without signed shifts.
+      os << "(int)((((unsigned int)(" << value << ")) & 255u) * 0x01010101u)";
+      return;
+    }
     int64_t v = *p & 0xFF;
     v = (v << 24) | (v << 16) | (v << 8) | v;
     if (op->dtype.is_uint()) {
@@ -2397,6 +2407,12 @@ inline void PrintConst(const FloatImmNode *op, std::ostream &os,
   } else if (op->dtype.is_float8_e4m3fnuz() || op->dtype.is_float8_e4m3() ||
              op->dtype.is_float8_e4m3fn()) {
     os << "fp8_e4_t(";
+    FloatImm const_f32 = FloatImm(DataType::Float(32), op->value);
+    PrintConst(const_f32.get(), os, p);
+    os << ')';
+    return;
+  } else if (op->dtype.is_float8_e5m2fnuz() || op->dtype.is_float8_e5m2()) {
+    os << "fp8_e5_t(";
     FloatImm const_f32 = FloatImm(DataType::Float(32), op->value);
     PrintConst(const_f32.get(), os, p);
     os << ')';

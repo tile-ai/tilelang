@@ -6,7 +6,7 @@ from tilelang import tvm
 from tilelang.backend.host_codegen import HostCodegen, STANDARD_HOST_CODEGENS
 from tilelang.backend.module import BackendModule, register_backend
 from .pipeline import PIPELINE
-from .toolchain import cache_fingerprint
+from .toolchain import toolchain_stamp
 
 
 def tilelang_callback_aicpu_compile(code, arg_bytes, target, pass_config=None):
@@ -47,6 +47,6 @@ BACKEND = register_backend(
             ),
         ),
         callbacks={"tilelang_callback_aicpu_compile": tilelang_callback_aicpu_compile},
-        cache_fingerprint=cache_fingerprint,
+        toolchain_stamp=toolchain_stamp,
     )
 )
