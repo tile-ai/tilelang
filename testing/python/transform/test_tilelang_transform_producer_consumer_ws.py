@@ -942,16 +942,20 @@ def test_tiled_ws_local_store_skip_conflict_fallback():
     The producer-needed `page` binding reads the buffer the skipped local
     store writes, directly or through a `T.view` alias sharing the same
     data Var. Moving it into the producer would read the unwritten value,
-    so prefix movement must be refused and the binding stays in the
-    consumer, after the store.
+    and merely refusing movement would leave the producer's TMA copy
+    reading an unbound `page`, so warp specialization must be skipped for
+    the loop and the module must still lower.
     """
+    target = tvm.target.Target({"kind": "cuda", "arch": "sm_100a"})
     for aliased in (False, True):
-        script = _producer_consumer_ws_script(guarded_page_table_gather_from_local(aliased))
-        consumer_branch = _find_after(script, "else:")
-        state_store = _find_after(script, "state[0] = table[idx]", consumer_branch)
-        page_bind = _find_after(script, "page = state", consumer_branch)
-        assert consumer_branch < state_store < page_bind
-        assert "page: T.int32 = state" not in script
+        func = guarded_page_table_gather_from_local(aliased)
+        script = _producer_consumer_ws_script(func)
+        assert "else:" not in script
+        state_store = _find_after(script, "state[0] = table[idx]")
+        page_bind = _find_after(script, "page: T.int32 = state")
+        assert state_store < page_bind
+        with target:
+            tilelang.lower(func, target=target)
 
 
 def guarded_page_table_gather_stateful(variant):
@@ -1005,18 +1009,95 @@ def test_tiled_ws_local_store_skip_peeled_state_conflict():
     The peeled leading bindings and the loop-body guard are duplicated
     into the producer, so if a kept consumer store updates the local state
     they read, moving the page binding into the producer would leave the
-    producer's copy of that state stale (never incremented). Prefix
-    movement must be refused and the page binding stays in the consumer,
-    after the store. The independent-flag case that should still move is
+    producer's copy of that state stale (never incremented). Refusing
+    movement alone would leave the producer reading an unbound `page`, so
+    warp specialization must be skipped for the loop and the module must
+    still lower. The independent-flag case that should still move is
     covered by test_tiled_ws_guarded_page_table_binding_after_local_store.
     """
+    target = tvm.target.Target({"kind": "cuda", "arch": "sm_100a"})
     for variant in ("outer", "inner", "condition"):
-        script = _producer_consumer_ws_script(guarded_page_table_gather_stateful(variant))
-        consumer_branch = _find_after(script, "else:")
-        state_store = _find_after(script, "state[0] = state[0] + 1", consumer_branch)
-        page_bind = _find_after(script, "page = table[", consumer_branch)
-        assert consumer_branch < state_store < page_bind
-        assert "page: T.int32 = table[" not in script
+        func = guarded_page_table_gather_stateful(variant)
+        script = _producer_consumer_ws_script(func)
+        assert "else:" not in script
+        state_store = _find_after(script, "state[0] = state[0] + 1")
+        page_bind = _find_after(script, "page: T.int32 = table[")
+        assert state_store < page_bind
+        with target:
+            tilelang.lower(func, target=target)
+
+
+def guarded_page_table_gather_suffix_state(aliased=False, independent=False):
+    """Guarded gather with a consumer suffix write after the wait.
+
+    The moved `page` binding reads local `state` (directly or through a
+    `T.view` alias) that the consumer suffix increments each iteration, or
+    reads only the page table while the suffix writes an independent flag.
+    """
+
+    @T.prim_func
+    def main(
+        pages: T.Tensor((8, 64, 64), T.float16),
+        ids: T.Tensor((4,), T.int32),
+        table: T.Tensor((8,), T.int32),
+        out: T.Tensor((4, 64, 64), T.float16),
+        seen: T.Tensor((1,), T.int32),
+    ):
+        with T.Kernel(1, threads=128):
+            tile = T.alloc_shared((64, 64), T.float16)
+            state = T.alloc_local((2,), T.int32)
+            state_view = T.view(state, (2,))
+            valid = T.alloc_var(T.int32)
+            state[0] = 0
+            valid = 0
+            for k in T.Pipelined(4, num_stages=2):
+                idx = ids[k]
+                if idx >= 0:
+                    valid = 1
+                    if independent:
+                        page = table[idx]
+                    elif aliased:
+                        page = table[state_view[0]]
+                    else:
+                        page = table[state[0]]
+                    T.copy(pages[page, :, :], tile)
+                    T.copy(tile, out[k, :, :])
+                    if independent:
+                        valid = 0
+                    else:
+                        state[0] = state[0] + 1
+            if T.get_thread_binding() == 0:
+                seen[0] = valid
+
+    return main
+
+
+@tilelang.testing.requires_cuda
+def test_tiled_ws_suffix_write_conflict_skips_ws():
+    """A suffix write to state read by a moved binding is loop-carried.
+
+    `page = table[state[0]]` moved into the producer would read stale
+    state every iteration because the consumer suffix increment never
+    reaches the producer copy, so warp specialization must be skipped
+    for the loop (direct and `T.view`-aliased reads alike) and the module
+    must still lower. An independent suffix flag write must not block
+    movement.
+    """
+    target = tvm.target.Target({"kind": "cuda", "arch": "sm_100a"})
+    for aliased in (False, True):
+        func = guarded_page_table_gather_suffix_state(aliased=aliased)
+        script = _producer_consumer_ws_script(func)
+        assert "else:" not in script
+        page_bind = _find_after(script, "page: T.int32 = table[")
+        state_store = _find_after(script, "state[0] = state[0] + 1")
+        assert page_bind < state_store
+        with target:
+            tilelang.lower(func, target=target)
+
+    script = _producer_consumer_ws_script(guarded_page_table_gather_suffix_state(independent=True))
+    consumer_branch = _find_after(script, "else:")
+    page_bind = _find_after(script, "page: T.int32 = table[idx]")
+    assert page_bind < consumer_branch
 
 
 def _wide_linear_reduce_kernel(rows, mids, width, batches, rows_per_batch, dtype, num_stages=2):

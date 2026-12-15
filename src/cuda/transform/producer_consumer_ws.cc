@@ -1449,6 +1449,21 @@ private:
         compute_cursor = std::max(compute_cursor, wait_pos);
         continue;
       }
+      // Does the producer body need a definition from this prefix segment?
+      // If so, refusing prefix movement is not a valid fallback: warp
+      // specialization would still run and the producer would read the
+      // value unbound. Such loops must skip warp specialization entirely.
+      bool producer_needs_prefix_def = false;
+      {
+        LocalLiveSet needed_live = producer_body_live;
+        for (int ci = wait_pos - 1; ci >= compute_cursor; --ci) {
+          const LocalAccessSummary &summary = consumer_compute_summaries[ci];
+          if (needed_live.NeedsAnyDef(summary)) {
+            producer_needs_prefix_def = true;
+            needed_live.AddUses(summary);
+          }
+        }
+      }
       bool all_movable = true;
       // Simple local/fragment stores in the prefix stay in the consumer
       // instead of blocking movement of the bindings behind them.
@@ -1475,6 +1490,9 @@ private:
         }
         all_movable = false;
         break;
+      }
+      if (!all_movable && producer_needs_prefix_def) {
+        return StmtExprMutator::VisitStmt_(orig_realize);
       }
       if (all_movable) {
         std::vector<bool> add_to_producer(consumer_compute_stmts.size(), false);
@@ -1518,11 +1536,15 @@ private:
           }
         }
         // A kept store now runs concurrently with the producer branch, so
-        // refuse the whole movement if it conflicts on tracked
-        // local/fragment buffers with the producer body or with any
-        // statement moved into the producer prefix (e.g. a binding that
-        // reads the buffer the store writes). Refusing preserves the
-        // previous behavior for such prefixes.
+        // movement is unsafe if it conflicts on tracked local/fragment
+        // buffers with the producer body or with any statement moved into
+        // the producer prefix (e.g. a binding that reads the buffer the
+        // store writes). The same holds for consumer writes after the
+        // wait: a suffix store updating local state read by a moved
+        // binding (e.g. `state[0] += 1` after `page = table[state[0]]`)
+        // is loop-carried state the producer copy never observes, so the
+        // producer would read stale state every iteration. Storage is
+        // identified by data Var, so T.view aliases are covered.
         bool kept_store_conflicts = false;
         for (int ci = compute_cursor; ci < wait_pos && !kept_store_conflicts;
              ++ci) {
@@ -1542,7 +1564,38 @@ private:
             }
           }
         }
-        if (!kept_store_conflicts) {
+        bool suffix_write_conflicts = false;
+        for (int ci = wait_pos;
+             ci < static_cast<int>(consumer_compute_stmts.size()) &&
+             !suffix_write_conflicts;
+             ++ci) {
+          if (moved_compute_stmts[ci]) {
+            continue;
+          }
+          for (int cj = compute_cursor; cj < wait_pos; ++cj) {
+            if (add_to_producer[cj] &&
+                LocalAccessConflicts(consumer_compute_summaries[ci],
+                                     consumer_compute_summaries[cj])) {
+              suffix_write_conflicts = true;
+              break;
+            }
+          }
+        }
+        if (kept_store_conflicts || suffix_write_conflicts) {
+          // Refusing movement alone would leave the producer reading a
+          // prefix definition unbound, so skip warp specialization for
+          // this loop instead of emitting an invalid module. Independent
+          // kept/suffix stores (e.g. a flag) do not conflict and still
+          // move as before.
+          bool any_add_to_producer = false;
+          for (int ci = compute_cursor; ci < wait_pos; ++ci) {
+            any_add_to_producer |= add_to_producer[ci];
+          }
+          if (any_add_to_producer || producer_needs_prefix_def) {
+            return StmtExprMutator::VisitStmt_(orig_realize);
+          }
+        }
+        if (!kept_store_conflicts && !suffix_write_conflicts) {
           for (int ci = compute_cursor; ci < wait_pos; ++ci) {
             if (move_from_consumer[ci]) {
               moved_compute_stmts[ci] = true;
