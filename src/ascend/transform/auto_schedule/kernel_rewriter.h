@@ -120,9 +120,7 @@ public:
       const std::vector<TilelangKernelContext> &kernel_contexts)
       : rewrite_(rewrite), kernel_contexts_(kernel_contexts) {}
 
-  Stmt Rewrite(const Stmt &stmt) {
-    return Mutate(stmt).ValueOrUnchanged(stmt);
-  }
+  Stmt Rewrite(const Stmt &stmt) { return Mutate(stmt).ValueOrUnchanged(stmt); }
   int NumRewrittenKernels() const { return num_rewritten_kernels_; }
 
   ffi::UnchangedOr<Stmt> Mutate_(const RegionStmtObj *op,
@@ -150,15 +148,16 @@ private:
 
 } // namespace kernel_rewriter_detail
 
-inline tirx::Function RewriteTilelangKernels(tirx::Function func,
-                                             const char *pass_name,
-                                             const TilelangKernelRewrite &rewrite,
-                                             bool require_kernel) {
+inline tirx::Function
+RewriteTilelangKernels(tirx::Function func, const char *pass_name,
+                       const TilelangKernelRewrite &rewrite,
+                       bool require_kernel) {
   std::vector<TilelangKernelContext> kernel_contexts =
       kernel_rewriter_detail::TilelangKernelContextCollector::Collect(
           func->body);
-  auto rewriter = ffi::make_object<kernel_rewriter_detail::TilelangKernelRewriter>(
-      rewrite, kernel_contexts);
+  auto rewriter =
+      ffi::make_object<kernel_rewriter_detail::TilelangKernelRewriter>(
+          rewrite, kernel_contexts);
   Stmt body = rewriter->Rewrite(func->body);
   ICHECK_EQ(static_cast<size_t>(rewriter->NumRewrittenKernels()),
             kernel_contexts.size())

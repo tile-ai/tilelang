@@ -197,10 +197,9 @@ private:
                                    ffi::InplaceMode inplace_mode) final {
       if (op->op.same_as(prim::if_then_else_op()) && op->args.size() == 3 &&
           op->ty.as<PrimTypeObj>() != nullptr) {
-        PrimExpr cond =
-            Mutate(op->args[0], inplace_mode)
-                .ValueOrUnchanged(op->args[0])
-                .as_or_throw<PrimExpr>();
+        PrimExpr cond = Mutate(op->args[0], inplace_mode)
+                            .ValueOrUnchanged(op->args[0])
+                            .as_or_throw<PrimExpr>();
         PrimExpr t = Mutate(op->args[1], inplace_mode)
                          .ValueOrUnchanged(op->args[1])
                          .as_or_throw<PrimExpr>();
@@ -232,13 +231,14 @@ private:
       if (op->op.same_as(prim::clz_op()) && op->args.size() == 1 &&
           op->ty.as<PrimTypeObj>() != nullptr) {
         PrimExpr orig_arg = op->args[0].as_or_throw<PrimExpr>();
-        PrimExpr new_arg = Mutate(orig_arg, inplace_mode).ValueOrUnchanged(orig_arg);
+        PrimExpr new_arg =
+            Mutate(orig_arg, inplace_mode).ValueOrUnchanged(orig_arg);
         if (new_arg.same_as(orig_arg)) {
           return ffi::Unchanged();
         }
-        PrimExpr res =
-            Call(new_arg.ty(), op->op, {new_arg}, op->attrs, op->ty_args, op->loc)
-                .as_or_throw<PrimExpr>();
+        PrimExpr res = Call(new_arg.ty(), op->op, {new_arg}, op->attrs,
+                            op->ty_args, op->loc)
+                           .as_or_throw<PrimExpr>();
         if (new_arg.ty().bits() != orig_arg.ty().bits()) {
           res = res - new_arg.ty().bits() + orig_arg.ty().bits();
         }
@@ -335,19 +335,19 @@ private:
       return Bind(std::move(var), std::move(new_val), op->loc);
     }
 
-#define TL_INT64_PROMOTER_BINARY(NodeObj, RebuildFn)                          \
-  ffi::UnchangedOr<PrimExpr> Mutate_(const NodeObj *op,                       \
-                                     ffi::InplaceMode inplace_mode) final {   \
-    auto a_res = Mutate(op->a, inplace_mode);                                 \
-    bool a_unchanged = a_res.UnchangedOrSameAs(op->a);                        \
-    PrimExpr a = std::move(a_res).ValueOrUnchanged(op->a);                    \
-    auto b_res = Mutate(op->b, inplace_mode);                                 \
-    bool b_unchanged = b_res.UnchangedOrSameAs(op->b);                        \
-    PrimExpr b = std::move(b_res).ValueOrUnchanged(op->b);                    \
-    if (a_unchanged && b_unchanged && a.ty() == b.ty()) {                     \
-      return ffi::Unchanged();                                                \
-    }                                                                         \
-    return RebuildFn(std::move(a), std::move(b));                             \
+#define TL_INT64_PROMOTER_BINARY(NodeObj, RebuildFn)                           \
+  ffi::UnchangedOr<PrimExpr> Mutate_(const NodeObj *op,                        \
+                                     ffi::InplaceMode inplace_mode) final {    \
+    auto a_res = Mutate(op->a, inplace_mode);                                  \
+    bool a_unchanged = a_res.UnchangedOrSameAs(op->a);                         \
+    PrimExpr a = std::move(a_res).ValueOrUnchanged(op->a);                     \
+    auto b_res = Mutate(op->b, inplace_mode);                                  \
+    bool b_unchanged = b_res.UnchangedOrSameAs(op->b);                         \
+    PrimExpr b = std::move(b_res).ValueOrUnchanged(op->b);                     \
+    if (a_unchanged && b_unchanged && a.ty() == b.ty()) {                      \
+      return ffi::Unchanged();                                                 \
+    }                                                                          \
+    return RebuildFn(std::move(a), std::move(b));                              \
   }
 
     TL_INT64_PROMOTER_BINARY(prim::AddObj, tvm::operator+)

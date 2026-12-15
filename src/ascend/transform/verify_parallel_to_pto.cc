@@ -52,9 +52,9 @@
 #include "../../transform/common/attr.h"
 #include "../../transform/common/stmt_attr_utils.h"
 #include "ascend/transform/vf_regions.h"
+#include "op/tl_ops.h"
 #include "parallel_to_pto_utils.h"
 #include "support/analyzer_context.h"
-#include "op/tl_ops.h"
 #include "support/prim_expr_utils.h"
 
 namespace tvm {
@@ -69,7 +69,7 @@ namespace {
 bool ContainsVar(const Expr &expr, const VarObj *target) {
   bool found = false;
   class Finder : public StmtExprVisitor {
-   public:
+  public:
     using StmtExprVisitor::Visit;
     using StmtExprVisitor::Visit_;
     Finder(const VarObj *target, bool *found)
@@ -90,7 +90,7 @@ bool ContainsVar(const Expr &expr, const VarObj *target) {
 }
 
 class VerifyParallelToPTOImpl : public StmtExprVisitor {
- public:
+public:
   using StmtExprVisitor::Visit;
   using StmtExprVisitor::Visit_;
 
@@ -102,17 +102,18 @@ class VerifyParallelToPTOImpl : public StmtExprVisitor {
     Visit(f->body);
   }
 
- private:
+private:
   void CollectVolatileAllocs(const Stmt &body) {
     class VolatileCollector : public StmtExprVisitor {
-     public:
+    public:
       using StmtExprVisitor::Visit;
       using StmtExprVisitor::Visit_;
       explicit VolatileCollector(std::set<const VarObj *> *out) : out_(out) {}
       Optional<VisitInterrupt> Visit_(const BindObj *op) final {
         if (const auto *call = op->value.as<CallObj>()) {
           if (call->op.same_as(tirx::alloc_tensor_op())) {
-            if (GetCallAnnotations(call).count(tvm::tirx::attr::kVolatile.name)) {
+            if (GetCallAnnotations(call).count(
+                    tvm::tirx::attr::kVolatile.name)) {
               out_->insert(op->var.get());
             }
           } else if (call->op.same_as(tirx::decl_tensor_op()) &&
@@ -127,7 +128,7 @@ class VerifyParallelToPTOImpl : public StmtExprVisitor {
         return std::nullopt;
       }
 
-     private:
+    private:
       bool ContainsVolatileRoot(const Expr &ptr) const {
         Expr cur = ptr;
         while (true) {
@@ -213,7 +214,7 @@ class VerifyParallelToPTOImpl : public StmtExprVisitor {
   // Region-level checks
   // ------------------------------------------------------------------
   class RegionVisitor : public StmtExprVisitor {
-   public:
+  public:
     using StmtExprVisitor::Visit;
     using StmtExprVisitor::Visit_;
 
@@ -274,13 +275,12 @@ class VerifyParallelToPTOImpl : public StmtExprVisitor {
       // TensorLoad in metadata reaches CheckScope.
       if (op->attrs.defined()) {
         VisitCallAttrsWith(
-            op->attrs, [this](const Expr &e) { Visit(e); },
-            [](const Var &) {});
+            op->attrs, [this](const Expr &e) { Visit(e); }, [](const Var &) {});
       }
       return StmtExprVisitor::Visit_(op);
     }
 
-   private:
+  private:
     void CheckScope(const TensorVar &buffer) {
       if (parent_->volatile_allocs_.count(buffer.get()) != 0) {
         std::ostringstream oss;
@@ -319,16 +319,14 @@ class VerifyParallelToPTOImpl : public StmtExprVisitor {
   // Unit-level checks
   // ------------------------------------------------------------------
   class UnitVisitor : public StmtExprVisitor {
-   public:
+  public:
     using StmtExprVisitor::Visit;
     using StmtExprVisitor::Visit_;
 
     UnitVisitor(VerifyParallelToPTOImpl *parent, const PrimVar &loop_var,
                 const pto_analysis::PtoInverseMapping &mapping,
                 const std::set<const VarObj *> &external_defs)
-        : parent_(parent),
-          loop_var_(loop_var),
-          mapping_(mapping),
+        : parent_(parent), loop_var_(loop_var), mapping_(mapping),
           external_defs_(external_defs) {
       if (mapping.is_2d) {
         serial_var_ =
@@ -500,7 +498,7 @@ class VerifyParallelToPTOImpl : public StmtExprVisitor {
       return StmtExprVisitor::Visit_(op);
     }
 
-   private:
+  private:
     pto_analysis::LaneUseContext MakeLaneUseContext() {
       pto_analysis::LaneUseContext ctx;
       ctx.loop_var = loop_var_;
@@ -514,7 +512,7 @@ class VerifyParallelToPTOImpl : public StmtExprVisitor {
     }
 
     class RefCheck : public StmtExprVisitor {
-     public:
+    public:
       using StmtExprVisitor::Visit;
       using StmtExprVisitor::Visit_;
 
@@ -558,7 +556,7 @@ class VerifyParallelToPTOImpl : public StmtExprVisitor {
         parent_->parent_->Fail("expression", oss.str());
       }
 
-     private:
+    private:
       UnitVisitor *parent_;
       bool metadata_;
     };
@@ -737,10 +735,10 @@ class VerifyParallelToPTOImpl : public StmtExprVisitor {
       }
     }
 
-   public:
+  public:
     void CheckValueCasts(const PrimExpr &expr) {
       class CastCheck : public StmtExprVisitor {
-       public:
+      public:
         using StmtExprVisitor::Visit;
         using StmtExprVisitor::Visit_;
 
@@ -762,8 +760,8 @@ class VerifyParallelToPTOImpl : public StmtExprVisitor {
             }
             PrimExpr src = op->args[0].as_or_throw<PrimExpr>();
             PrimType dst_ty = op->ty.as_or_throw<PrimType>();
-            CheckCastInputAndPlan(GetRef<Expr>(op).as_or_throw<PrimExpr>(),
-                                  src, dst_ty);
+            CheckCastInputAndPlan(GetRef<Expr>(op).as_or_throw<PrimExpr>(), src,
+                                  dst_ty);
             return Visit(src);
           }
           return StmtExprVisitor::Visit_(op);
@@ -774,7 +772,7 @@ class VerifyParallelToPTOImpl : public StmtExprVisitor {
           return std::nullopt;
         }
 
-       private:
+      private:
         void CheckCastInputAndPlan(const PrimExpr &cast_expr,
                                    const PrimExpr &src, PrimType dst_ty) {
           pto_analysis::LaneUseContext ctx = parent_->MakeLaneUseContext();
@@ -974,8 +972,7 @@ class VerifyParallelToPTOImpl : public StmtExprVisitor {
   // Per-unit checks
   // ------------------------------------------------------------------
   void VerifyUnit(const For &unit, int64_t lanes, size_t unit_index) {
-    PrimExpr unit_extent =
-        Range::GetExtentFromBeginEnd(unit->begin, unit->end);
+    PrimExpr unit_extent = Range::GetExtentFromBeginEnd(unit->begin, unit->end);
     {
       std::ostringstream oss;
       oss << "region #" << current_region_ << ", unit #" << unit_index
@@ -1080,7 +1077,7 @@ class VerifyParallelToPTOImpl : public StmtExprVisitor {
 
   void CheckRegionExprDefined(const Expr &expr, const char *what) {
     class DefChecker : public StmtExprVisitor {
-     public:
+    public:
       using StmtExprVisitor::Visit;
       using StmtExprVisitor::Visit_;
 
@@ -1098,7 +1095,7 @@ class VerifyParallelToPTOImpl : public StmtExprVisitor {
         return std::nullopt;
       }
 
-     private:
+    private:
       VerifyParallelToPTOImpl *parent_;
       const char *what_;
     };

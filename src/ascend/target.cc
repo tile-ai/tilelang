@@ -41,8 +41,7 @@ TVM_FFI_STATIC_INIT_BLOCK() {
                         refl::DefaultValue(false))
       // AscendC emits lane-wise vector predicates, so vectorized Select does
       // not require a uniform condition.
-      .def_option<bool>("supports_vector_predicate",
-                        refl::DefaultValue(true))
+      .def_option<bool>("supports_vector_predicate", refl::DefaultValue(true))
       // Widest vector load/store issued by the vectorizer, in bits.
       .def_option<int64_t>("max_vector_bits", refl::DefaultValue(64))
       // Kernels are launched as a grid of AI cores only; threadIdx domains

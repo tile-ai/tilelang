@@ -24,8 +24,8 @@
 
 #include "ascend/op/builtin.h"
 #include "op/builtin.h"
-#include "support/check.h"
 #include "op/tl_ops.h"
+#include "support/check.h"
 #include "transform/common/attr.h"
 
 namespace tvm {
@@ -168,7 +168,8 @@ public:
       // No global buffers have writes -> nothing to do.
       return f;
     }
-    auto rewriter = ffi::make_object<ScalarDcacheBypassRewriter>(std::move(info));
+    auto rewriter =
+        ffi::make_object<ScalarDcacheBypassRewriter>(std::move(info));
     auto res = rewriter->Mutate(f->body, ffi::InplaceMode::kDisallow);
     if (!res.UnchangedOrSameAs(f->body)) {
       f.CopyOnWrite()->body = std::move(res).ValueUnchecked();
@@ -260,7 +261,8 @@ private:
                                      ffi::InplaceMode mode) final {
     auto tv = op->source.as<TensorVar>();
     if (tv.has_value() && op->indices.size() == 1U &&
-        op->ty.as<PrimTypeObj>() && op->ty.as<PrimTypeObj>()->dtype.lanes == 1 &&
+        op->ty.as<PrimTypeObj>() &&
+        op->ty.as<PrimTypeObj>()->dtype.lanes == 1 &&
         ShouldBypass(tv.value())) {
       auto mutated = StmtExprMutator::Mutate_(op, mode);
       TensorLoad load = std::move(mutated)

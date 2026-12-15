@@ -91,9 +91,8 @@ private:
 
   UnchangedOr<PrimExpr> Mutate_(const TensorLoadObj *op,
                                 InplaceMode inplace_mode) final {
-    PrimExpr base =
-        StmtExprMutator::Mutate_(op, inplace_mode)
-            .ValueOrUnchanged(GetRef<PrimExpr>(op));
+    PrimExpr base = StmtExprMutator::Mutate_(op, inplace_mode)
+                        .ValueOrUnchanged(GetRef<PrimExpr>(op));
     if (auto load_opt = base.as<TensorLoad>()) {
       const TensorLoad &load = load_opt.value();
       if (auto tv = load->source.as<tirx::TensorVar>()) {
@@ -117,9 +116,8 @@ private:
 
   UnchangedOr<Stmt> Mutate_(const TensorStoreObj *op,
                             InplaceMode inplace_mode) final {
-    Stmt base =
-        StmtExprMutator::Mutate_(op, inplace_mode)
-            .ValueOrUnchanged(GetRef<Stmt>(op));
+    Stmt base = StmtExprMutator::Mutate_(op, inplace_mode)
+                    .ValueOrUnchanged(GetRef<Stmt>(op));
     if (auto store_opt = base.as<TensorStore>()) {
       const TensorStore &store = store_opt.value();
       if (auto tv = store->dest.as<tirx::TensorVar>()) {
@@ -314,10 +312,9 @@ int SelectMinPaddingVectorSize(int max_vector_size, PrimExpr loop_total_size,
 
 class CrossThreadAccessCollector : public StmtExprVisitor {
 public:
-  CrossThreadAccessCollector(
-      bool *has_cross_thread,
-      std::vector<tirx::TensorVar> *store_shared_global,
-      std::vector<tirx::TensorVar> *store_fragment)
+  CrossThreadAccessCollector(bool *has_cross_thread,
+                             std::vector<tirx::TensorVar> *store_shared_global,
+                             std::vector<tirx::TensorVar> *store_fragment)
       : has_cross_thread_(has_cross_thread),
         store_shared_global_(store_shared_global),
         store_fragment_(store_fragment) {}
@@ -360,7 +357,8 @@ Stmt FuseParallelLoops(const Stmt &stmt) {
 }
 
 Optional<VisitInterrupt> ParallelLoopNestVisitor::Visit_(const ForObj *op) {
-  Range dom = Range::FromMinExtent(op->begin, p->analyzer_.Simplify(op->end - op->begin));
+  Range dom = Range::FromMinExtent(op->begin,
+                                   p->analyzer_.Simplify(op->end - op->begin));
   if (op->kind == ForKind::kParallel)
     p->loop_vars_.emplace_back(op->var, dom);
   else
@@ -727,9 +725,9 @@ LayoutMap ParallelOpNode::InferLayout(const LayoutInferArgs &layout_args,
   }
 
   if (!analyzer_.CanProveEqual(loop_thread_extent, block_size)) {
-    AddPredicate(prim::LT(predicate_thread_var_,
-                          loop_thread_extent +
-                              layout_args.thread_bounds->begin));
+    AddPredicate(
+        prim::LT(predicate_thread_var_,
+                 loop_thread_extent + layout_args.thread_bounds->begin));
   }
 
   // Step 2: Check that the loop's partition can correctly align with all source
@@ -934,10 +932,9 @@ ParallelOpNode::CompleteBufferFragment(const tirx::TensorVar &buffer) const {
   // Prefer a simple path: if original indices form a bijective map, invert
   // them directly and avoid introducing a synthetic replicate dimension.
   {
-    auto res2d = sym::DetectIterMap(GetAccessInfo(buffer).indices,
-                                    ToVMap(loop_vars_), IntImm::Bool(true),
-                                    sym::IterMapLevel::Bijective,
-                                    analyzer_.RawAnalyzer());
+    auto res2d = sym::DetectIterMap(
+        GetAccessInfo(buffer).indices, ToVMap(loop_vars_), IntImm::Bool(true),
+        sym::IterMapLevel::Bijective, analyzer_.RawAnalyzer());
     if (res2d->errors.empty()) {
       Layout ind_inv2d =
           Layout(input_size, forward_vars, GetAccessInfo(buffer).indices)
@@ -989,8 +986,8 @@ ParallelOpNode::CompleteBufferFragment(const tirx::TensorVar &buffer) const {
     PrimExpr thread_extent = loop_layout_->ThreadExtent();
     auto extent_opt = AsConstInt(thread_extent);
     if (extent_opt.has_value()) {
-      Fragment replicated = Fragment::FullyReplicated(
-          buffer.shape(), IntImm::Int32(*extent_opt));
+      Fragment replicated =
+          Fragment::FullyReplicated(buffer.shape(), IntImm::Int32(*extent_opt));
       if (auto tr = loop_layout_->ThreadRange()) {
         replicated = replicated->BindThreadRange(tr);
       }
@@ -1134,10 +1131,9 @@ Fragment
 ParallelOpNode::ComputePlanCandidate(const LayoutInferArgs &layout_args) const {
   auto maybe_remapped_root_ = IfBufferRemapLoopGenerator::run(
       root_, layout_args.buffer_remap, layout_args.layout_map);
-  int vector_size =
-      GetVectorizeSize(maybe_remapped_root_, layout_args.analyzer,
-                       layout_args.layout_map, /*defer_cast_constraints=*/true,
-                       layout_args.target);
+  int vector_size = GetVectorizeSize(
+      maybe_remapped_root_, layout_args.analyzer, layout_args.layout_map,
+      /*defer_cast_constraints=*/true, layout_args.target);
   if (layout_args.candidate_vector_size_limit > 0) {
     vector_size =
         std::min(vector_size, layout_args.candidate_vector_size_limit);
@@ -1147,18 +1143,16 @@ ParallelOpNode::ComputePlanCandidate(const LayoutInferArgs &layout_args) const {
   PrimExpr loop_total_size = IntImm::Int32(1);
   for (Optional<For> cur = root_; cur.has_value();
        cur = UnwrapSingleFor(cur.value()->body)) {
-    loop_total_size =
-        loop_total_size * (cur.value()->end - cur.value()->begin);
+    loop_total_size = loop_total_size * (cur.value()->end - cur.value()->begin);
   }
   DLOG(INFO) << "[PlanLoopPartition] loop_total_size = " << loop_total_size
              << '\n';
   bool has_fragment_access = !indice_map_.empty();
   if (has_fragment_access) {
-    while (!analyzer_.CanProve(
-               tvm::floormod(loop_total_size,
-                             layout_args.thread_bounds->extent *
-                                 IntImm::Int32(vector_size)) ==
-               IntImm::Int32(0)) &&
+    while (!analyzer_.CanProve(tvm::floormod(loop_total_size,
+                                             layout_args.thread_bounds->extent *
+                                                 IntImm::Int32(vector_size)) ==
+                               IntImm::Int32(0)) &&
            vector_size > 1) {
       vector_size /= 2;
     }

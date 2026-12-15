@@ -3,7 +3,7 @@
 import pytest
 import tvm_ffi
 import tvm_tirx as tvm
-from tvm_tirx import ir, tirx
+from tvm_tirx import ir
 
 import tilelang
 import tilelang.ascend.language as T
@@ -161,8 +161,10 @@ def test_dynamic_fixpipe_padding_survives_full_lowering():
     analyzer = tvm.sym.Analyzer()
     for value in range(5):
         substitute = {n: ir.IntImm("int32", value)}
-        assert int(analyzer.simplify(tvm_ffi.structural_map(copy.args[3], (ir.Var, lambda v: substitute.get(v, v))))) == (8 if value else 0)
-        assert bool(analyzer.simplify(tvm_ffi.structural_map(guard, (ir.Var, lambda v: substitute.get(v, v))))) == (value > 0)
+        assert int(analyzer.simplify(tvm_ffi.structural_map(copy.args[3], (ir.Var, lambda v, sub=substitute: sub.get(v, v))))) == (
+            8 if value else 0
+        )
+        assert bool(analyzer.simplify(tvm_ffi.structural_map(guard, (ir.Var, lambda v, sub=substitute: sub.get(v, v))))) == (value > 0)
 
 
 @tilelang.testing.requires_ascend

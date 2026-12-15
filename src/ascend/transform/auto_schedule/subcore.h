@@ -40,10 +40,10 @@
 
 #include "ascend/transform/buffer_addresses.h"
 #include "layout/layout.h"
+#include "op/tl_ops.h"
 #include "scheduled_tir.h"
 #include "support/analyzer_context.h"
 #include "support/check.h"
-#include "op/tl_ops.h"
 #include "task_analysis.h"
 #include "task_annotations.h"
 #include "transform/common/assume.h"
@@ -139,8 +139,7 @@ public:
         root, [&](const BindObj *bind) -> ffi::Expected<ffi::WalkResult> {
           if (const auto *call = bind->value.as<CallObj>()) {
             if (call->op.same_as(tirx::decl_tensor_op())) {
-              projector.decl_calls_.emplace(bind->var,
-                                            ffi::GetRef<Call>(call));
+              projector.decl_calls_.emplace(bind->var, ffi::GetRef<Call>(call));
             }
           }
           return ffi::WalkResult::Advance();
@@ -164,25 +163,23 @@ public:
 
         ffi::Optional<ffi::VisitInterrupt> Visit_(const CallObj *op) final {
           tl::VisitCallAttrsWith(
-              op->attrs,
-              [this](const Expr &e) { Visit(e); },
+              op->attrs, [this](const Expr &e) { Visit(e); },
               [this](const Var &v) { used_->insert(v); });
           return StmtExprVisitor::Visit_(op);
         }
 
         ffi::Optional<ffi::VisitInterrupt> Visit_(const ForObj *op) final {
           tl::VisitAnnotationsMapWith(
-              op->annotations,
-              [this](const Expr &e) { Visit(e); },
+              op->annotations, [this](const Expr &e) { Visit(e); },
               [this](const Var &v) { used_->insert(v); });
           return StmtExprVisitor::Visit_(op);
         }
 
-        ffi::Optional<ffi::VisitInterrupt> Visit_(const RegionStmtObj *op) final {
+        ffi::Optional<ffi::VisitInterrupt>
+        Visit_(const RegionStmtObj *op) final {
           if (op->attrs.defined()) {
             tl::VisitAnnotationsMapWith(
-                op->attrs->dict,
-                [this](const Expr &e) { Visit(e); },
+                op->attrs->dict, [this](const Expr &e) { Visit(e); },
                 [this](const Var &v) { used_->insert(v); });
           }
           return StmtExprVisitor::Visit_(op);
@@ -336,8 +333,8 @@ private:
          {task->GetReadRegions(), task->GetWriteRegions()})
       for (const TensorRegion &region : regions) {
         if (auto tv = region->source.as<TensorVar>()) {
-          if (Varies(*tv) || (IsSharedBuffer(*tv) &&
-                              !task->UsesPipe(ResourcePipe::kFixpipe)))
+          if (Varies(*tv) ||
+              (IsSharedBuffer(*tv) && !task->UsesPipe(ResourcePipe::kFixpipe)))
             return true;
         }
       }
@@ -664,9 +661,9 @@ private:
         ffi::Map<tirx::Axis, PrimExpr> new_offset;
         for (const auto &[axis, offset_expr] : tile.value()->offset)
           new_offset.Set(axis, rewrite(offset_expr));
-        new_layout = tirx::TileLayout(std::move(new_shard),
-                                      std::move(new_replica),
-                                      std::move(new_offset));
+        new_layout =
+            tirx::TileLayout(std::move(new_shard), std::move(new_replica),
+                             std::move(new_offset));
       }
     }
     TensorType new_ty(std::move(new_shape), tt->dtype, tt->scope,
@@ -693,9 +690,9 @@ private:
     public:
       bool external_effect{false};
 
-      ffi::Optional<ffi::VisitInterrupt> Visit_(const TensorStoreObj *op) final {
-        if (!IsRegisterRegion(
-                TensorRegion(op->dest, {}, TensorRegionType()))) {
+      ffi::Optional<ffi::VisitInterrupt>
+      Visit_(const TensorStoreObj *op) final {
+        if (!IsRegisterRegion(TensorRegion(op->dest, {}, TensorRegionType()))) {
           external_effect = true;
           return ffi::VisitInterrupt{};
         }
@@ -745,8 +742,7 @@ private:
                 task_metadata_detail::RequireConstantTaskMetadataInt(
                     origin.value(), "subcore_origin"));
             if (replay_origins_.count(origin_id)) {
-              (*projections_)[origin_id].push_back(
-                  ffi::GetRef<RegionStmt>(op));
+              (*projections_)[origin_id].push_back(ffi::GetRef<RegionStmt>(op));
             }
           }
         }
@@ -875,8 +871,7 @@ private:
       };
 
       PrimExpr MutatePrim(const PrimExpr &expr) {
-        return Mutate(expr, ffi::InplaceMode::kDisallow)
-            .ValueOrUnchanged(expr);
+        return Mutate(expr, ffi::InplaceMode::kDisallow).ValueOrUnchanged(expr);
       }
 
       Stmt MutateStmtRec(const Stmt &stmt, ffi::InplaceMode inplace_mode) {
@@ -902,8 +897,8 @@ private:
             locals_->insert(op->var);
             if (auto pe = op->value.as<PrimExpr>()) {
               PrimExpr value = tl::SubstituteMap(pe.value(), *bindings_);
-              bool immutable = SideEffect(Expr(value)) <=
-                               CallEffectKind::kReadState;
+              bool immutable =
+                  SideEffect(Expr(value)) <= CallEffectKind::kReadState;
               class LoadChecker : public StmtExprVisitor {
               public:
                 bool has_load{false};
@@ -932,8 +927,7 @@ private:
         // bindings when exposing the selected candidates to outer
         // synchronization.
         active = analyzer_.Simplify(tl::SubstituteMap(active, bindings));
-        bool available =
-            SideEffect(Expr(active)) <= CallEffectKind::kReadState;
+        bool available = SideEffect(Expr(active)) <= CallEffectKind::kReadState;
         class AvailabilityChecker : public StmtExprVisitor {
         public:
           explicit AvailabilityChecker(const VarSet &locals)
@@ -1064,7 +1058,8 @@ private:
                    "sub_blockid before T.PerCoreTask using subcore-uniform "
                    "values";
             if (routing.routed)
-              active_ = active_ && GetPerCoreActiveGuard(region, routing.active);
+              active_ =
+                  active_ && GetPerCoreActiveGuard(region, routing.active);
           } else {
             region = StmtExprMutator::Mutate_(op, inplace_mode)
                          .ValueOrUnchanged(ffi::GetRef<Stmt>(op))
@@ -1184,16 +1179,16 @@ private:
              subcore_detail::IsEffectivelyEmptyStmt(else_case.value())))
           return Stmt(Evaluate(0));
         if (subcore_detail::IsEffectivelyEmptyStmt(then_case))
-          return Stmt(
-              If(!condition, SeqStmt(else_case.value()), std::nullopt, op->loc));
+          return Stmt(If(!condition, SeqStmt(else_case.value()), std::nullopt,
+                         op->loc));
         if (else_case.has_value() &&
             subcore_detail::IsEffectivelyEmptyStmt(else_case.value()))
           else_case = std::nullopt;
-        return Stmt(If(
-            condition, SeqStmt(then_case),
-            else_case.has_value() ? ffi::Optional<SeqStmt>(SeqStmt(*else_case))
-                                  : std::nullopt,
-            op->loc));
+        return Stmt(If(condition, SeqStmt(then_case),
+                       else_case.has_value()
+                           ? ffi::Optional<SeqStmt>(SeqStmt(*else_case))
+                           : std::nullopt,
+                       op->loc));
       }
 
       ffi::UnchangedOr<Expr> Mutate_(const CallObj *op,
@@ -1286,8 +1281,7 @@ private:
         // also stay at the copy site so earlier task writes remain visible.
         if (task_local) {
           has_local_copy_guard_ = true;
-          return Stmt(
-              If(condition, SeqStmt(statement), std::nullopt, op->loc));
+          return Stmt(If(condition, SeqStmt(statement), std::nullopt, op->loc));
         }
         active_ = active_ && condition;
         return Stmt(std::move(statement));
@@ -1401,9 +1395,9 @@ private:
           For loop = control->control;
           if (project)
             varying_.insert(loop->var);
-          Stmt child_body = RewriteList(
-              control->children, project ? p : -1,
-              conditional_parent || node->HasConditions());
+          Stmt child_body =
+              RewriteList(control->children, project ? p : -1,
+                          conditional_parent || node->HasConditions());
           loop.CopyOnWrite()->body = SeqStmt(std::move(child_body));
           if (!project) {
             ffi::Map<ffi::String, ffi::Any> annotations;
@@ -1429,11 +1423,10 @@ private:
         if (subcore_detail::IsEffectivelyEmptyStmt(body))
           continue;
         ffi::Map<ffi::String, ffi::Any> unit_attrs;
-        unit_attrs.Set(
-            attr::kScheduleUnit,
-            ScheduleUnitMetadata{
-                {kScheduleUnitStage,
-                 IntImm(PrimType::Int(32), node->GetStage())}});
+        unit_attrs.Set(attr::kScheduleUnit,
+                       ScheduleUnitMetadata{
+                           {kScheduleUnitStage,
+                            IntImm(PrimType::Int(32), node->GetStage())}});
         result.push_back(RegionStmt(tl::region_op::code_block(), {}, {},
                                     DictAttrs(std::move(unit_attrs)),
                                     SeqStmt(std::move(body))));

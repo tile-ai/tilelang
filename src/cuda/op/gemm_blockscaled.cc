@@ -16,9 +16,9 @@
 
 #include "cuda/target_utils.h"
 #include "op/tcgen5_meta.h"
+#include "op/tl_ops.h"
 #include "op/utils.h"
 #include "span_utils.h"
-#include "op/tl_ops.h"
 
 namespace tvm {
 namespace tl {

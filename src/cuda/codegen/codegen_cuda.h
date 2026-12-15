@@ -34,7 +34,7 @@ namespace tvm {
 namespace codegen {
 
 class CodeGenTileLangCUDA final : public tl::codegen::CodeGenTileLangCBase {
- public:
+public:
   CodeGenTileLangCUDA();
 
   void SetTarget(Target target) { default_target_ = std::move(target); }
@@ -43,101 +43,122 @@ class CodeGenTileLangCUDA final : public tl::codegen::CodeGenTileLangCBase {
   using CodeGenSourceBase::PrintType;
 
   // Override behavior
-  void InitFuncState(const tirx::Function& f) final;
-  void PrintFuncPrefix(std::ostream& os) final;
-  void PrintExtraAttrs(const tirx::Function& f, std::ostream& os) final;
-  void PrintStorageSync(const CallObj* op) final;
-  void PrintStorageScope(const runtime::MemoryScope& scope, std::ostream& os) final;  // NOLINT(*)
-  void PrintVecBinaryOp(const std::string& op, const PrimType& t, PrimExpr lhs, PrimExpr rhs,
-                        std::ostream& os) final;                                      // NOLINT(*)
-  void PrintType(const PrimType& t, std::ostream& os) final;                          // NOLINT(*)
-  void PrintType(const Type& t, std::ostream& os) final;                              // NOLINT(*)
-  void PrintVecConstructor(const PrimType& t, std::ostream& os) final;                // NOLINT(*)
-  void PrintVecElemLoad(const std::string& vec, const PrimType& t, int i,
-                        std::ostream& os) final;  // NOLINT(*)
-  void PrintVecElemStore(const std::string& vec, const PrimType& t, int i,
-                         const std::string& value) final;
-  std::string GetVecLoad(const PrimType& t, const VarObj* buffer, PrimExpr base) final;
-  void PrintVecStore(const VarObj* buffer, const PrimType& t, PrimExpr base,
-                     const std::string& value) final;
-  void BindThreadIndex(const PrimVar& var, const ffi::String& thread_tag) final;  // NOLINT(*)
-  void PrintVecElemLoadExpr(const PrimType& t, int i, const std::string& value,
-                            std::ostream& os) final;
-  std::string CastFromTo(std::string value, const PrimType& from, const PrimType& target) final;
+  void InitFuncState(const tirx::Function &f) final;
+  void PrintFuncPrefix(std::ostream &os) final;
+  void PrintExtraAttrs(const tirx::Function &f, std::ostream &os) final;
+  void PrintStorageSync(const CallObj *op) final;
+  void PrintStorageScope(const runtime::MemoryScope &scope,
+                         std::ostream &os) final; // NOLINT(*)
+  void PrintVecBinaryOp(const std::string &op, const PrimType &t, PrimExpr lhs,
+                        PrimExpr rhs,
+                        std::ostream &os) final;             // NOLINT(*)
+  void PrintType(const PrimType &t, std::ostream &os) final; // NOLINT(*)
+  void PrintType(const Type &t, std::ostream &os) final;     // NOLINT(*)
+  void PrintVecConstructor(const PrimType &t,
+                           std::ostream &os) final; // NOLINT(*)
+  void PrintVecElemLoad(const std::string &vec, const PrimType &t, int i,
+                        std::ostream &os) final; // NOLINT(*)
+  void PrintVecElemStore(const std::string &vec, const PrimType &t, int i,
+                         const std::string &value) final;
+  std::string GetVecLoad(const PrimType &t, const VarObj *buffer,
+                         PrimExpr base) final;
+  void PrintVecStore(const VarObj *buffer, const PrimType &t, PrimExpr base,
+                     const std::string &value) final;
+  void BindThreadIndex(const PrimVar &var,
+                       const ffi::String &thread_tag) final; // NOLINT(*)
+  void PrintVecElemLoadExpr(const PrimType &t, int i, const std::string &value,
+                            std::ostream &os) final;
+  std::string CastFromTo(std::string value, const PrimType &from,
+                         const PrimType &target) final;
 
   // Expression visitors
-  void Dispatch_(const prim::RampObj* op, std::ostream& os) final;        // NOLINT(*)
-  void Dispatch_(const prim::BroadcastObj* op, std::ostream& os) final;   // NOLINT(*)
-  void Dispatch_(const FloatImmObj* op, std::ostream& os) final;          // NOLINT(*)
-  void Dispatch_(const CallObj* op, std::ostream& os) final;              // NOLINT(*)
-  void Dispatch_(const prim::CastObj* op, std::ostream& os) final;        // NOLINT(*)
-  void Dispatch_(const prim::ShuffleObj* op, std::ostream& os) final;     // NOLINT(*)
-  void Dispatch_(const prim::MinObj* op, std::ostream& os) final;         // NOLINT(*)
-  void Dispatch_(const prim::MaxObj* op, std::ostream& os) final;         // NOLINT(*)
-  void Dispatch_(const prim::NotObj* op, std::ostream& os) final;         // NOLINT(*)
-  void Dispatch_(const prim::BitwiseNotObj* op, std::ostream& os) final;  // NOLINT(*)
-  void Dispatch_(const TensorLoadObj* op, std::ostream& os) final;        // NOLINT(*)
-  void Dispatch_(const prim::SelectObj* op, std::ostream& os) final;      // NOLINT(*)
+  void Dispatch_(const prim::RampObj *op, std::ostream &os) final; // NOLINT(*)
+  void Dispatch_(const prim::BroadcastObj *op,
+                 std::ostream &os) final;                          // NOLINT(*)
+  void Dispatch_(const FloatImmObj *op, std::ostream &os) final;   // NOLINT(*)
+  void Dispatch_(const CallObj *op, std::ostream &os) final;       // NOLINT(*)
+  void Dispatch_(const prim::CastObj *op, std::ostream &os) final; // NOLINT(*)
+  void Dispatch_(const prim::ShuffleObj *op,
+                 std::ostream &os) final;                         // NOLINT(*)
+  void Dispatch_(const prim::MinObj *op, std::ostream &os) final; // NOLINT(*)
+  void Dispatch_(const prim::MaxObj *op, std::ostream &os) final; // NOLINT(*)
+  void Dispatch_(const prim::NotObj *op, std::ostream &os) final; // NOLINT(*)
+  void Dispatch_(const prim::BitwiseNotObj *op,
+                 std::ostream &os) final;                          // NOLINT(*)
+  void Dispatch_(const TensorLoadObj *op, std::ostream &os) final; // NOLINT(*)
+  void Dispatch_(const prim::SelectObj *op,
+                 std::ostream &os) final; // NOLINT(*)
 
   // Statement visitors
-  void Dispatch_(const ForObj* op) final;
-  void Dispatch_(const AssertStmtObj* op) final;
-  void Dispatch_(const EvaluateObj* op) final;
-  void Dispatch_(const BindObj* op) final;
-  void Dispatch_(const RegionStmtObj* op) final;
-  void Dispatch_(const TensorStoreObj* op) final;
+  void Dispatch_(const ForObj *op) final;
+  void Dispatch_(const AssertStmtObj *op) final;
+  void Dispatch_(const EvaluateObj *op) final;
+  void Dispatch_(const BindObj *op) final;
+  void Dispatch_(const RegionStmtObj *op) final;
+  void Dispatch_(const TensorStoreObj *op) final;
 
   // Override function emission for __grid_constant__, PDL, non-restrict, etc.
-  void AddFunction(const GlobalVar& gvar, const tirx::Function& f) final;
-  void PrintFunctionSignature(const ffi::String& function_name, const tirx::Function& func,
-                              std::ostream& os) final;
+  void AddFunction(const GlobalVar &gvar, const tirx::Function &f) final;
+  void PrintFunctionSignature(const ffi::String &function_name,
+                              const tirx::Function &func,
+                              std::ostream &os) final;
 
- protected:
-  void EmitPreamble_(std::ostream& os) const final;
+protected:
+  void EmitPreamble_(std::ostream &os) const final;
   void ReserveKeywordsAsUnique_();
-  std::string GetBufferRef(const PrimType& t, const VarObj* buffer, PrimExpr index) final;
-  void PrintCallExtern(Type ret_type, ffi::String global_symbol, const ffi::Array<Expr>& args,
-                       bool skip_first_arg, std::ostream& os) final;  // NOLINT(*)
+  std::string GetBufferRef(const PrimType &t, const VarObj *buffer,
+                           PrimExpr index) final;
+  void PrintCallExtern(Type ret_type, ffi::String global_symbol,
+                       const ffi::Array<Expr> &args, bool skip_first_arg,
+                       std::ostream &os) final; // NOLINT(*)
 
- private:
-  void HandleVolatileLoads(const std::string& value, const TensorLoadObj* op,
-                           std::ostream& os) final;
-  void DispatchAllocTensorCUDA_(const BindObj* op, const CallObj* buffer_call);
-  void DispatchDeclTensorCUDA_(const BindObj* op, const CallObj* buffer_call);
-  void EmitCast_(const PrimExpr& value, const PrimType& target_ty,
-                 const ffi::Map<ffi::String, ffi::Any>& annos,
-                 ffi::Optional<PrimExpr> rbits_arg, std::ostream& os);
-  bool HandleLateIntrinsicCall(const CallObj* op, std::ostream& os);
-  bool TryEmitPackedBinaryOp_(const std::string& op, const PrimType& result_type,
-                              const PrimExpr& lhs, const PrimExpr& rhs, std::ostream& os);
-  bool TryEmitPackedComparison_(const std::string& op, const PrimType& result_type,
-                                const PrimType& lhs_type, const PrimType& rhs_type,
-                                const std::string& lhs, const std::string& rhs,
-                                const std::string& result);
-  void EmitScalarizedBinaryOp_(const std::string& op, const PrimType& result_type,
-                               const PrimType& lhs_type, const PrimType& rhs_type,
-                               const std::string& lhs, const std::string& rhs,
-                               const std::string& result);
-  bool TryEmitFastMathCall_(const Call& call, std::ostream& os);
-  bool TryEmitIEEEMathCall_(const Call& call, std::ostream& os);
-  bool TryEmitPackedMathCall_(const Call& call, std::ostream& os);
+private:
+  void HandleVolatileLoads(const std::string &value, const TensorLoadObj *op,
+                           std::ostream &os) final;
+  void DispatchAllocTensorCUDA_(const BindObj *op, const CallObj *buffer_call);
+  void DispatchDeclTensorCUDA_(const BindObj *op, const CallObj *buffer_call);
+  void EmitCast_(const PrimExpr &value, const PrimType &target_ty,
+                 const ffi::Map<ffi::String, ffi::Any> &annos,
+                 ffi::Optional<PrimExpr> rbits_arg, std::ostream &os);
+  bool HandleLateIntrinsicCall(const CallObj *op, std::ostream &os);
+  bool TryEmitPackedBinaryOp_(const std::string &op,
+                              const PrimType &result_type, const PrimExpr &lhs,
+                              const PrimExpr &rhs, std::ostream &os);
+  bool TryEmitPackedComparison_(const std::string &op,
+                                const PrimType &result_type,
+                                const PrimType &lhs_type,
+                                const PrimType &rhs_type,
+                                const std::string &lhs, const std::string &rhs,
+                                const std::string &result);
+  void EmitScalarizedBinaryOp_(const std::string &op,
+                               const PrimType &result_type,
+                               const PrimType &lhs_type,
+                               const PrimType &rhs_type, const std::string &lhs,
+                               const std::string &rhs,
+                               const std::string &result);
+  bool TryEmitFastMathCall_(const Call &call, std::ostream &os);
+  bool TryEmitIEEEMathCall_(const Call &call, std::ostream &os);
+  bool TryEmitPackedMathCall_(const Call &call, std::ostream &os);
   // Emit a vector op of dtype t as lanes/2 packed x2 calls (tl::mul2,
   // tl::fma2, ...). All args must already have dtype t; requires
   // CanEmitPackedX2Math(t).
-  void EmitPackedX2Call(const std::string& tl_func, const PrimType& t,
-                        const std::vector<PrimExpr>& args, std::ostream& os);
+  void EmitPackedX2Call(const std::string &tl_func, const PrimType &t,
+                        const std::vector<PrimExpr> &args, std::ostream &os);
   // Emit a vector op of dtype t as one scalar call per lane.
-  void EmitPerLaneScalarCall(const std::string& func_name, const PrimType& t,
-                             const std::vector<PrimExpr>& args, std::ostream& os);
+  void EmitPerLaneScalarCall(const std::string &func_name, const PrimType &t,
+                             const std::vector<PrimExpr> &args,
+                             std::ostream &os);
 
   // Whether scope such as "__shared__" or "__constant__" is part of type.
   bool IsScopePartOfType() const final { return false; }
 
-  friend void PrintConst(const FloatImmObj* op, std::ostream& os, CodeGenTileLangCUDA* p);
+  friend void PrintConst(const FloatImmObj *op, std::ostream &os,
+                         CodeGenTileLangCUDA *p);
 
-  void PrintWmmaScope(const std::string& scope, const PrimType& t, const VarObj* variable,
-                      std::ostream& os);
-  int32_t GetWmmaFragmentSize(const std::string& scope, const VarObj* variable, int32_t size);
+  void PrintWmmaScope(const std::string &scope, const PrimType &t,
+                      const VarObj *variable, std::ostream &os);
+  int32_t GetWmmaFragmentSize(const std::string &scope, const VarObj *variable,
+                              int32_t size);
 
   // Global curand state
   std::string curand_random_generator_state;
@@ -147,7 +168,7 @@ class CodeGenTileLangCUDA final : public tl::codegen::CodeGenTileLangCBase {
   // sync-insertion passes may split the block containing rng_init across
   // __syncthreads(), which would put a call-site declaration out of scope
   // for later rng_rand / rng_rand_float uses.
-  std::unordered_map<const CallObj*, std::string> rng_state_name_map_;
+  std::unordered_map<const CallObj *, std::string> rng_state_name_map_;
 
   // Feature / header flags
   bool enable_fp16_{false};
@@ -193,15 +214,16 @@ class CodeGenTileLangCUDA final : public tl::codegen::CodeGenTileLangCBase {
   // Set to 16 to maintain minimum alignment requirements for async bulk copy
   const int barrier_alignment_bytes_ = 16;
 
-  std::unordered_map<const VarObj*, std::string> fragment_shapes;
-  std::unordered_map<const VarObj*, std::string> fragment_layouts;
-  std::unordered_map<const VarObj*, int64_t> unroll_factor;
+  std::unordered_map<const VarObj *, std::string> fragment_shapes;
+  std::unordered_map<const VarObj *, std::string> fragment_layouts;
+  std::unordered_map<const VarObj *, int64_t> unroll_factor;
   ffi::Optional<Target> default_target_;
   ffi::Optional<Target> current_target_;
   std::optional<std::tuple<int64_t, int64_t, int64_t>> cluster_dims;
   // logical dtype tags (tfloat32 / float4_e2m1_unpacked) per Var.
   ffi::Map<Var, ffi::String> dtype_tags_;
-  // Per-buffer explicit shared memory byte alignment (from tl.smem_alignment_map).
+  // Per-buffer explicit shared memory byte alignment (from
+  // tl.smem_alignment_map).
   std::unordered_map<std::string, int> smem_alignment_map_;
   // Function-level local.var initializer fallback (from tl.local_var_init).
   ffi::Map<Var, PrimExpr> local_var_init_map_;
@@ -215,7 +237,7 @@ class CodeGenTileLangCUDA final : public tl::codegen::CodeGenTileLangCBase {
       "bf1622float2", "bf1622int16", "float22bf162", "bf162bf162"};
 };
 
-}  // namespace codegen
-}  // namespace tvm
+} // namespace codegen
+} // namespace tvm
 
-#endif  // TVM_TL_TARGET_CODEGEN_CUDA_H_
+#endif // TVM_TL_TARGET_CODEGEN_CUDA_H_

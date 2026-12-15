@@ -35,12 +35,13 @@ using namespace ffi;
 namespace {
 
 class IntrinInjecter : public StmtExprMutatorWithConstraintContext {
- public:
+public:
   using StmtExprMutatorWithConstraintContext::Mutate;
   using StmtExprMutatorWithConstraintContext::Mutate_;
   using FLowerGeneral = tirx::FLowerIntrinsic;
 
-  IntrinInjecter(const sym::ConstraintContext& context, Target tgt, bool enable_fast_math)
+  IntrinInjecter(const sym::ConstraintContext &context, Target tgt,
+                 bool enable_fast_math)
       : StmtExprMutatorWithConstraintContext(context), target_(std::move(tgt)) {
     std::string target_name = target_->kind->name;
     ffi::String mtriple = target_->GetAttr<ffi::String>("mtriple").value_or("");
@@ -53,7 +54,8 @@ class IntrinInjecter : public StmtExprMutatorWithConstraintContext {
     patterns.push_back(target_name + ".FLowerIntrinsic");
     patterns.push_back(target_name + ".FLegalize");
 
-    bool is_llvm_aarch64 = (std::string(mtriple).find("aarch64") != std::string::npos);
+    bool is_llvm_aarch64 =
+        (std::string(mtriple).find("aarch64") != std::string::npos);
     if (is_llvm_aarch64) {
       patterns.push_back(target_name + ".aarch64.FLowerIntrinsic");
       patterns.push_back(target_name + ".aarch64.FLegalize");
@@ -61,7 +63,7 @@ class IntrinInjecter : public StmtExprMutatorWithConstraintContext {
     patterns.push_back("default.FLowerIntrinsic");
     patterns.push_back("default.FLegalize");
 
-    for (const std::string& pattern : patterns) {
+    for (const std::string &pattern : patterns) {
       if (Op::HasAttrMap(pattern)) {
         attr_maps_.push_back(Op::GetAttrMap<FLowerGeneral>(pattern));
         if (fma_ == nullptr) {
@@ -71,16 +73,17 @@ class IntrinInjecter : public StmtExprMutatorWithConstraintContext {
     }
   }
 
-  UnchangedOr<Expr> Mutate_(const CallObj* op, InplaceMode inplace_mode) final {
-    if (const auto* ptr_op = op->op.as<OpObj>()) {
+  UnchangedOr<Expr> Mutate_(const CallObj *op, InplaceMode inplace_mode) final {
+    if (const auto *ptr_op = op->op.as<OpObj>()) {
       Op op_ref = GetRef<Op>(ptr_op);
       Expr e = GetRef<Call>(op);
       if (auto prim_e = e.as<PrimExpr>()) {
-        for (const auto& f_attr_map : attr_maps_) {
+        for (const auto &f_attr_map : attr_maps_) {
           FLowerGeneral f = f_attr_map.get(op_ref, nullptr);
           if (f != nullptr) {
             PrimExpr r = f(prim_e.value(), target_);
-            ICHECK(r.defined()) << "intrinsic rule must always return valid Expr";
+            ICHECK(r.defined())
+                << "intrinsic rule must always return valid Expr";
             if (!r.same_as(prim_e.value())) {
               r = this->Mutate(r, inplace_mode).ValueOrUnchanged(r);
               if (r.defined()) {
@@ -96,10 +99,11 @@ class IntrinInjecter : public StmtExprMutatorWithConstraintContext {
     return StmtExprMutatorWithConstraintContext::Mutate_(op, inplace_mode);
   }
 
-  UnchangedOr<PrimExpr> Mutate_(const prim::AddObj* op, InplaceMode inplace_mode) final {
-    if (const auto* mb = op->b.as<prim::MulObj>()) {
+  UnchangedOr<PrimExpr> Mutate_(const prim::AddObj *op,
+                                InplaceMode inplace_mode) final {
+    if (const auto *mb = op->b.as<prim::MulObj>()) {
       return MakeFMA(mb->a, mb->b, op->a, op, inplace_mode);
-    } else if (const auto* ma = op->a.as<prim::MulObj>()) {
+    } else if (const auto *ma = op->a.as<prim::MulObj>()) {
       return MakeFMA(ma->a, ma->b, op->b, op, inplace_mode);
     }
     return StmtExprMutatorWithConstraintContext::Mutate_(op, inplace_mode);
@@ -107,12 +111,15 @@ class IntrinInjecter : public StmtExprMutatorWithConstraintContext {
 
   // We use floordiv for integer analysis,
   // but lower it to native truncdiv instructions.
-  UnchangedOr<PrimExpr> Mutate_(const prim::FloorDivObj* op, InplaceMode inplace_mode) final {
+  UnchangedOr<PrimExpr> Mutate_(const prim::FloorDivObj *op,
+                                InplaceMode inplace_mode) final {
     PrimExpr e = GetRef<PrimExpr>(op);
     PrimExpr ret =
-        StmtExprMutatorWithConstraintContext::Mutate_(op, inplace_mode).ValueOrUnchanged(e);
+        StmtExprMutatorWithConstraintContext::Mutate_(op, inplace_mode)
+            .ValueOrUnchanged(e);
     op = ret.as<prim::FloorDivObj>();
-    if (op == nullptr) return ret;
+    if (op == nullptr)
+      return ret;
 
     int shift = 0;
     PrimType dtype = op->ty.as_or_throw<PrimType>();
@@ -123,10 +130,11 @@ class IntrinInjecter : public StmtExprMutatorWithConstraintContext {
       return op->a >> prim::MakeConst(dtype, shift);
     }
 
-    sym::AnalyzerObj* ana = GetSyncedAnalyzer();
+    sym::AnalyzerObj *ana = GetSyncedAnalyzer();
     if (ana->CanProveGreaterEqual(op->b, 0)) {
       // Common path, positive divisor.
-      if (ana->CanProveGreaterEqual(op->a, 0) || ana->CanProveGreaterEqual(e, 0)) {
+      if (ana->CanProveGreaterEqual(op->a, 0) ||
+          ana->CanProveGreaterEqual(e, 0)) {
         return truncdiv(op->a, op->b);
       }
 
@@ -135,7 +143,8 @@ class IntrinInjecter : public StmtExprMutatorWithConstraintContext {
       DLOG(INFO) << "LowerFloorDiv: Cannot decide the sign of dividend";
       PrimExpr rdiv = truncdiv(op->a, op->b);
       PrimExpr rmod = truncmod(op->a, op->b);
-      if ((dtype == PrimType::Int(32) || dtype == PrimType::Int(64)) && support_bitwise_op_) {
+      if ((dtype == PrimType::Int(32) || dtype == PrimType::Int(64)) &&
+          support_bitwise_op_) {
         // equivalent to rdiv + (rmod >= 0 ? 0 : -1)
         return rdiv + (rmod >> prim::MakeConst(dtype, dtype.bits() - 1));
       } else {
@@ -149,21 +158,24 @@ class IntrinInjecter : public StmtExprMutatorWithConstraintContext {
         DLOG(INFO) << "LowerFloorDiv: Cannot decide the sign of divisor";
         PrimVar rmod("rmod", dtype);
         PrimVar rdiv("rdiv", dtype);
-        PrimExpr let_rdiv =
-            prim::Let(rdiv, truncdiv(op->a, op->b),
-                      prim::Select((op->b >= 0 && rmod >= 0) || (op->b < 0 && rmod <= 0), rdiv,
-                                   rdiv - prim::MakeConst(dtype, 1)));
+        PrimExpr let_rdiv = prim::Let(
+            rdiv, truncdiv(op->a, op->b),
+            prim::Select((op->b >= 0 && rmod >= 0) || (op->b < 0 && rmod <= 0),
+                         rdiv, rdiv - prim::MakeConst(dtype, 1)));
         return prim::Let(rmod, truncmod(op->a, op->b), let_rdiv);
       }
     }
   }
 
-  UnchangedOr<PrimExpr> Mutate_(const prim::FloorModObj* op, InplaceMode inplace_mode) final {
+  UnchangedOr<PrimExpr> Mutate_(const prim::FloorModObj *op,
+                                InplaceMode inplace_mode) final {
     PrimExpr e = GetRef<PrimExpr>(op);
     PrimExpr ret =
-        StmtExprMutatorWithConstraintContext::Mutate_(op, inplace_mode).ValueOrUnchanged(e);
+        StmtExprMutatorWithConstraintContext::Mutate_(op, inplace_mode)
+            .ValueOrUnchanged(e);
     op = ret.as<prim::FloorModObj>();
-    if (op == nullptr) return ret;
+    if (op == nullptr)
+      return ret;
 
     int shift = 0;
     PrimType dtype = op->ty.as_or_throw<PrimType>();
@@ -174,7 +186,7 @@ class IntrinInjecter : public StmtExprMutatorWithConstraintContext {
       return op->a & prim::MakeConst(dtype, mask);
     }
 
-    sym::AnalyzerObj* ana = GetSyncedAnalyzer();
+    sym::AnalyzerObj *ana = GetSyncedAnalyzer();
     if (ana->CanProveGreaterEqual(op->b, 0)) {
       if (ana->CanProveGreaterEqual(op->a, 0)) {
         return truncmod(op->a, op->b);
@@ -182,26 +194,33 @@ class IntrinInjecter : public StmtExprMutatorWithConstraintContext {
 
       DLOG(INFO) << "LowerFloorMod: Cannot decide the sign of dividend";
       PrimExpr rmod = truncmod(op->a, op->b);
-      if ((dtype == PrimType::Int(32) || dtype == PrimType::Int(64)) && support_bitwise_op_) {
-        return rmod + (op->b & (rmod >> prim::MakeConst(dtype, dtype.bits() - 1)));
+      if ((dtype == PrimType::Int(32) || dtype == PrimType::Int(64)) &&
+          support_bitwise_op_) {
+        return rmod +
+               (op->b & (rmod >> prim::MakeConst(dtype, dtype.bits() - 1)));
       } else {
         return prim::Select(rmod >= 0, rmod, rmod + op->b);
       }
     } else {
       if (IsFloatType(dtype)) {
         PrimExpr lowered = prim::floor(div(op->a, op->b));
-        return op->a - (Mutate(lowered, inplace_mode).ValueOrUnchanged(lowered) * op->b);
+        return op->a -
+               (Mutate(lowered, inplace_mode).ValueOrUnchanged(lowered) *
+                op->b);
       } else {
-        DLOG(INFO) << "LowerFloorMod: Cannot decide the sign of divisor and dividend";
+        DLOG(INFO)
+            << "LowerFloorMod: Cannot decide the sign of divisor and dividend";
         PrimVar rmod("rmod", dtype);
-        return prim::Let(rmod, truncmod(op->a, op->b),
-                         prim::Select((op->b >= 0 && rmod >= 0) || (op->b < 0 && rmod <= 0), rmod,
-                                      rmod + op->b));
+        return prim::Let(
+            rmod, truncmod(op->a, op->b),
+            prim::Select((op->b >= 0 && rmod >= 0) || (op->b < 0 && rmod <= 0),
+                         rmod, rmod + op->b));
       }
     }
   }
 
-  UnchangedOr<PrimExpr> Mutate_(const prim::MaxObj* op, InplaceMode inplace_mode) final {
+  UnchangedOr<PrimExpr> Mutate_(const prim::MaxObj *op,
+                                InplaceMode inplace_mode) final {
     PVar<PrimExpr> x, y;
     PVar<IntImm> c;
     PrimExpr e = GetRef<PrimExpr>(op);
@@ -213,7 +232,8 @@ class IntrinInjecter : public StmtExprMutatorWithConstraintContext {
     return StmtExprMutatorWithConstraintContext::Mutate_(op, inplace_mode);
   }
 
-  UnchangedOr<PrimExpr> Mutate_(const prim::EQObj* op, InplaceMode inplace_mode) final {
+  UnchangedOr<PrimExpr> Mutate_(const prim::EQObj *op,
+                                InplaceMode inplace_mode) final {
     PVar<PrimExpr> x, y;
     PrimExpr e = GetRef<PrimExpr>(op);
     if ((floormod(x, y) == 0).Match(e)) {
@@ -223,7 +243,8 @@ class IntrinInjecter : public StmtExprMutatorWithConstraintContext {
     return StmtExprMutatorWithConstraintContext::Mutate_(op, inplace_mode);
   }
 
-  UnchangedOr<PrimExpr> Mutate_(const prim::NEObj* op, InplaceMode inplace_mode) final {
+  UnchangedOr<PrimExpr> Mutate_(const prim::NEObj *op,
+                                InplaceMode inplace_mode) final {
     PVar<PrimExpr> x, y;
     PrimExpr e = GetRef<PrimExpr>(op);
     if ((floormod(x, y) != 0).Match(e)) {
@@ -233,11 +254,11 @@ class IntrinInjecter : public StmtExprMutatorWithConstraintContext {
     return StmtExprMutatorWithConstraintContext::Mutate_(op, inplace_mode);
   }
 
- private:
-  PrimExpr SwapBroadcastCast(const PrimExpr& e) {
+private:
+  PrimExpr SwapBroadcastCast(const PrimExpr &e) {
     // Try to change broadcast(cast(x)) to cast(broadcast(x)).
-    if (const auto* bcast = e.as<prim::BroadcastObj>()) {
-      if (const auto* cast_node = bcast->value.as<prim::CastObj>()) {
+    if (const auto *bcast = e.as<prim::BroadcastObj>()) {
+      if (const auto *cast_node = bcast->value.as<prim::CastObj>()) {
         auto should_swap = [&]() {
           PrimType cast_ty = cast_node->ty.as_or_throw<PrimType>();
           PrimType value_ty = cast_node->value.ty();
@@ -262,8 +283,9 @@ class IntrinInjecter : public StmtExprMutatorWithConstraintContext {
     return e;
   }
 
-  UnchangedOr<PrimExpr> MakeFMA(const PrimExpr& a, const PrimExpr& b, const PrimExpr& c,
-                                const prim::AddObj* op, InplaceMode inplace_mode) {
+  UnchangedOr<PrimExpr> MakeFMA(const PrimExpr &a, const PrimExpr &b,
+                                const PrimExpr &c, const prim::AddObj *op,
+                                InplaceMode inplace_mode) {
     // Emit FMA instruction: a * b + c
     PrimExpr lhs = SwapBroadcastCast(a);
     PrimExpr rhs = SwapBroadcastCast(b);
@@ -278,8 +300,10 @@ class IntrinInjecter : public StmtExprMutatorWithConstraintContext {
       }
     } else if (!lhs.same_as(a) || !rhs.same_as(b)) {
       PrimExpr mul_expr = prim::Mul(lhs, rhs);
-      PrimExpr mul = this->Mutate(mul_expr, InplaceMode::kDisallow).ValueOrUnchanged(mul_expr);
-      PrimExpr c_mut = this->Mutate(c, InplaceMode::kDisallow).ValueOrUnchanged(c);
+      PrimExpr mul = this->Mutate(mul_expr, InplaceMode::kDisallow)
+                         .ValueOrUnchanged(mul_expr);
+      PrimExpr c_mut =
+          this->Mutate(c, InplaceMode::kDisallow).ValueOrUnchanged(c);
       return prim::Add(mul, c_mut);
     }
     return StmtExprMutatorWithConstraintContext::Mutate_(op, inplace_mode);
@@ -291,7 +315,7 @@ class IntrinInjecter : public StmtExprMutatorWithConstraintContext {
   bool support_bitwise_op_{true};
 };
 
-}  // namespace
+} // namespace
 
 namespace transform {
 
@@ -301,10 +325,11 @@ tvm::transform::Pass LowerIntrin() {
     (void)m;
     auto target = f->GetAttr(tvm::attr::kTarget);
     ICHECK(target.has_value()) << "LowerIntrin: Require the target attribute";
-    bool enable_fast_math = ctx->GetConfig<bool>("tl.enable_fast_math").value_or(false) ||
-                            ctx->GetConfig<bool>("tirx.enable_fast_math").value_or(false);
-    auto mutator = ffi::make_object<IntrinInjecter>(sym::ConstraintContext(), target.value(),
-                                                    enable_fast_math);
+    bool enable_fast_math =
+        ctx->GetConfig<bool>("tl.enable_fast_math").value_or(false) ||
+        ctx->GetConfig<bool>("tirx.enable_fast_math").value_or(false);
+    auto mutator = ffi::make_object<IntrinInjecter>(
+        sym::ConstraintContext(), target.value(), enable_fast_math);
     auto body_res = mutator->Mutate(
         f->body, f.unique() ? InplaceMode::kAllow : InplaceMode::kDisallow);
     if (!body_res.UnchangedOrSameAs(f->body)) {
@@ -320,6 +345,6 @@ TVM_FFI_STATIC_INIT_BLOCK() {
   refl::GlobalDef().def("tl.transform.LowerIntrin", LowerIntrin);
 }
 
-}  // namespace transform
-}  // namespace tl
-}  // namespace tvm
+} // namespace transform
+} // namespace tl
+} // namespace tvm

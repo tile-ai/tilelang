@@ -27,9 +27,9 @@
 #include "ascend/op/builtin.h"
 #include "ascend/op/copy.h"
 #include "ascend/transform/vf_regions.h"
+#include "op/tl_ops.h"
 #include "op/utils.h"
 #include "support/analyzer_context.h"
-#include "op/tl_ops.h"
 #include "support/prim_expr_utils.h"
 
 #include <functional>
@@ -45,7 +45,7 @@ using ffi::GetRef;
 using ffi::Optional;
 
 class AscendSimdVFLowerParallel : public StmtExprMutator {
- public:
+public:
   using StmtExprMutator::Mutate;
   using StmtExprMutator::Mutate_;
 
@@ -53,12 +53,12 @@ class AscendSimdVFLowerParallel : public StmtExprMutator {
     auto substituter = ffi::make_object<AscendSimdVFLowerParallel>();
     auto *fptr = f.CopyOnWrite();
     Stmt body = fptr->body;
-    fptr->body =
-        substituter->Mutate(body, InplaceMode::kDisallow).ValueOrUnchanged(body);
+    fptr->body = substituter->Mutate(body, InplaceMode::kDisallow)
+                     .ValueOrUnchanged(body);
     return f;
   }
 
- private:
+private:
   bool inside_simdvf_{false};
 
   const VarObj *parallel_var_{nullptr};
@@ -200,8 +200,9 @@ class AscendSimdVFLowerParallel : public StmtExprMutator {
     }
   }
 
-  static bool CanLowerFillRegion(const TensorVar &buf, const Array<Range> &ranges,
-                                 int64_t vreg_size, int64_t *total,
+  static bool CanLowerFillRegion(const TensorVar &buf,
+                                 const Array<Range> &ranges, int64_t vreg_size,
+                                 int64_t *total,
                                  std::vector<int64_t> *extents) {
     if (ranges.empty() || static_cast<int>(ranges.size()) !=
                               static_cast<int>(buf.shape().size())) {
@@ -353,7 +354,7 @@ class AscendSimdVFLowerParallel : public StmtExprMutator {
       const VarObj *ov_;
       PrimExpr or_;
 
-     public:
+    public:
       using StmtExprMutator::Mutate;
       using StmtExprMutator::Mutate_;
 
@@ -378,9 +379,8 @@ class AscendSimdVFLowerParallel : public StmtExprMutator {
     };
 
     PrimExpr par_repl = chunk_var_ * IntImm::Int32(vreg_size_);
-    PrimExpr outer_repl = outer_parallel_var_
-                              ? PrimExpr(outer_serial_var_)
-                              : PrimExpr(IntImm::Int32(0));
+    PrimExpr outer_repl = outer_parallel_var_ ? PrimExpr(outer_serial_var_)
+                                              : PrimExpr(IntImm::Int32(0));
     auto replacer = ffi::make_object<Replacer>(parallel_var_, par_repl,
                                                outer_parallel_var_, outer_repl);
     return replacer->Mutate(Expr(index), InplaceMode::kDisallow)
@@ -388,11 +388,11 @@ class AscendSimdVFLowerParallel : public StmtExprMutator {
         .as_or_throw<PrimExpr>();
   }
 
-  static Expr MakeAccessPtr(const TensorVar &buffer,
-                            const Array<PrimExpr> &idx, int rw_mask) {
-    return Call(buffer.ty()->DataPtrType(), tl::access_ptr(),
-                {TensorLoad(buffer, idx), IntImm::Int32(1),
-                 IntImm::Int32(rw_mask)});
+  static Expr MakeAccessPtr(const TensorVar &buffer, const Array<PrimExpr> &idx,
+                            int rw_mask) {
+    return Call(
+        buffer.ty()->DataPtrType(), tl::access_ptr(),
+        {TensorLoad(buffer, idx), IntImm::Int32(1), IntImm::Int32(rw_mask)});
   }
 
   Expr MakeAddressOf(const TensorVar &buffer,
@@ -509,10 +509,10 @@ class AscendSimdVFLowerParallel : public StmtExprMutator {
     Array<Stmt> stmts;
     PrimVar result = DecomposeExpr(store->value, dtype, &stmts);
     TensorVar dest = store->dest.as_or_throw<TensorVar>();
-    Stmt vsts_stmt = Evaluate(
-        Call(PrimType::Void(), simd_vsts(),
-             {MakeAddressOf(dest, store->indices, /*rw_mask=*/2), result,
-              mask_var_, StringImm("NORM_B32")}));
+    Stmt vsts_stmt =
+        Evaluate(Call(PrimType::Void(), simd_vsts(),
+                      {MakeAddressOf(dest, store->indices, /*rw_mask=*/2),
+                       result, mask_var_, StringImm("NORM_B32")}));
     return AppendStmt(stmts, vsts_stmt);
   }
 
@@ -608,8 +608,7 @@ class AscendSimdVFLowerParallel : public StmtExprMutator {
       }
 
       int64_t outer_stride = GetStrideInStore(inner->body, op->var.get());
-      int64_t inner_stride =
-          GetStrideInStore(inner->body, inner->var.get());
+      int64_t inner_stride = GetStrideInStore(inner->body, inner->var.get());
 
       if (inner_stride == 1) {
         return LowerParallel(inner, op);
@@ -700,9 +699,9 @@ class AscendSimdVFLowerParallel : public StmtExprMutator {
                                {addr, frag, mask, StringImm("NORM_B32")}));
     Stmt loop = For(chunk, IntImm::Int32(0), IntImm::Int32(nchunks),
                     IntImm::Int32(1), ForKind::kDefault, AsSeqStmt(store));
-    PrimExpr vdup_call = Call(frag.ty(), simd_vdup(),
-                              {value, mask, StringImm("MODE_ZEROING")})
-                             .as_or_throw<PrimExpr>();
+    PrimExpr vdup_call =
+        Call(frag.ty(), simd_vdup(), {value, mask, StringImm("MODE_ZEROING")})
+            .as_or_throw<PrimExpr>();
 
     Stmt result =
         MakeSeq({Bind(mask, mask_value), Bind(frag, vdup_call), loop});
@@ -819,8 +818,9 @@ class AscendSimdVFLowerParallel : public StmtExprMutator {
                {dst_addr, load_frag, mask_var_, StringImm("NORM_B32")})));
     }
 
-    Stmt loop = For(chunk, IntImm::Int32(0), IntImm::Int32(nchunks),
-                    IntImm::Int32(1), ForKind::kDefault, AsSeqStmt(MakeSeq(body)));
+    Stmt loop =
+        For(chunk, IntImm::Int32(0), IntImm::Int32(nchunks), IntImm::Int32(1),
+            ForKind::kDefault, AsSeqStmt(MakeSeq(body)));
     Stmt result = MakeSeq({Bind(mask_var_, mask_value), loop});
     frag_counter_ = saved_frag_counter;
     return result;
@@ -916,30 +916,28 @@ class AscendSimdVFLowerParallel : public StmtExprMutator {
     if (dim == 1) {
       Array<Stmt> row;
       PrimVar acc = MakeReg(dtype);
-      row.push_back(Bind(
-          acc, Call(acc.ty(), simd_vdup(),
-                    {init_value, mask_var_, StringImm("MODE_ZEROING")})
-                   .as_or_throw<PrimExpr>()));
+      row.push_back(
+          Bind(acc, Call(acc.ty(), simd_vdup(),
+                         {init_value, mask_var_, StringImm("MODE_ZEROING")})
+                        .as_or_throw<PrimExpr>()));
 
       for (int64_t ck = 0; ck < nchunks; ++ck) {
         PrimExpr col = i32(ck * vreg_size_);
         PrimVar loaded = MakeReg(dtype);
         PrimVar reduced = MakeReg(dtype);
         PrimVar next_acc = MakeReg(dtype);
-        row.push_back(Bind(
-            loaded,
-            Call(loaded.ty(), simd_vld(),
-                 {addr2d(src, rep, col, /*rw_mask=*/1), StringImm("NORM")})
-                .as_or_throw<PrimExpr>()));
+        row.push_back(Bind(loaded, Call(loaded.ty(), simd_vld(),
+                                        {addr2d(src, rep, col, /*rw_mask=*/1),
+                                         StringImm("NORM")})
+                                       .as_or_throw<PrimExpr>()));
         row.push_back(
             Bind(reduced, Call(reduced.ty(), reduce_op,
                                {loaded, mask_var_, StringImm("MODE_ZEROING")})
                               .as_or_throw<PrimExpr>()));
-        row.push_back(
-            Bind(next_acc, Call(next_acc.ty(), element_op,
-                                {acc, reduced, mask_var_,
-                                 StringImm("MODE_ZEROING")})
-                               .as_or_throw<PrimExpr>()));
+        row.push_back(Bind(
+            next_acc, Call(next_acc.ty(), element_op,
+                           {acc, reduced, mask_var_, StringImm("MODE_ZEROING")})
+                          .as_or_throw<PrimExpr>()));
         acc = next_acc;
       }
 
@@ -962,8 +960,8 @@ class AscendSimdVFLowerParallel : public StmtExprMutator {
                                    mask_var_, StringImm("ONEPT_B32")})));
 
       Stmt row_body = MakeSeq({Bind(mask_var_, mask_value), MakeSeq(row)});
-      Stmt result = For(rep, i32(0), i32(outer_extent), i32(1), ForKind::kDefault,
-                        AsSeqStmt(row_body));
+      Stmt result = For(rep, i32(0), i32(outer_extent), i32(1),
+                        ForKind::kDefault, AsSeqStmt(row_body));
       frag_counter_ = saved_frag_counter;
       return result;
     }
@@ -973,19 +971,18 @@ class AscendSimdVFLowerParallel : public StmtExprMutator {
     Array<Stmt> chunk_body;
     PrimVar acc = MakeReg(dtype);
     chunk_body.push_back(Bind(
-        acc,
-        Call(acc.ty(), simd_vld(),
-             {addr2d(src, i32(0), col, /*rw_mask=*/1), StringImm("NORM")})
-            .as_or_throw<PrimExpr>()));
+        acc, Call(acc.ty(), simd_vld(),
+                  {addr2d(src, i32(0), col, /*rw_mask=*/1), StringImm("NORM")})
+                 .as_or_throw<PrimExpr>()));
 
     for (int64_t row_idx = 1; row_idx < outer_extent; ++row_idx) {
       PrimVar loaded = MakeReg(dtype);
       PrimVar next_acc = MakeReg(dtype);
-      chunk_body.push_back(Bind(
-          loaded, Call(loaded.ty(), simd_vld(),
-                       {addr2d(src, i32(row_idx), col, /*rw_mask=*/1),
-                        StringImm("NORM")})
-                      .as_or_throw<PrimExpr>()));
+      chunk_body.push_back(
+          Bind(loaded, Call(loaded.ty(), simd_vld(),
+                            {addr2d(src, i32(row_idx), col, /*rw_mask=*/1),
+                             StringImm("NORM")})
+                           .as_or_throw<PrimExpr>()));
       chunk_body.push_back(Bind(
           next_acc, Call(next_acc.ty(), element_op,
                          {acc, loaded, mask_var_, StringImm("MODE_ZEROING")})
@@ -996,14 +993,14 @@ class AscendSimdVFLowerParallel : public StmtExprMutator {
     if (!clear) {
       PrimVar old = MakeReg(dtype);
       PrimVar merged = MakeReg(dtype);
-      chunk_body.push_back(
-          Bind(old, Call(old.ty(), simd_vld(),
-                         {addr1d(dst, col, /*rw_mask=*/1), StringImm("BRC_B32")})
-                        .as_or_throw<PrimExpr>()));
       chunk_body.push_back(Bind(
-          merged, Call(merged.ty(), element_op,
-                       {acc, old, mask_var_, StringImm("MODE_ZEROING")})
-                      .as_or_throw<PrimExpr>()));
+          old, Call(old.ty(), simd_vld(),
+                    {addr1d(dst, col, /*rw_mask=*/1), StringImm("BRC_B32")})
+                   .as_or_throw<PrimExpr>()));
+      chunk_body.push_back(
+          Bind(merged, Call(merged.ty(), element_op,
+                            {acc, old, mask_var_, StringImm("MODE_ZEROING")})
+                           .as_or_throw<PrimExpr>()));
       acc = merged;
     }
     chunk_body.push_back(Evaluate(Call(PrimType::Void(), simd_vsts(),
@@ -1069,9 +1066,9 @@ class AscendSimdVFLowerParallel : public StmtExprMutator {
 
     Stmt body = LowerParallelBody(vreg_for->body, dtype);
     Stmt masked_body = BindStmt(mask_var_, mask_value, body);
-    Stmt inner_loop = For(chunk_var_, IntImm::Int32(0), IntImm::Int32(nchunks),
-                          IntImm::Int32(1), ForKind::kDefault,
-                          AsSeqStmt(masked_body));
+    Stmt inner_loop =
+        For(chunk_var_, IntImm::Int32(0), IntImm::Int32(nchunks),
+            IntImm::Int32(1), ForKind::kDefault, AsSeqStmt(masked_body));
 
     Stmt per_iter_body = inner_loop;
     if (!scalar_loads_.empty()) {
@@ -1086,9 +1083,9 @@ class AscendSimdVFLowerParallel : public StmtExprMutator {
 
     Stmt result{ffi::UnsafeInit{}};
     if (serial_for) {
-      result = For(outer_serial_var_, IntImm::Int32(0),
-                   IntImm::Int32(serial_ext), IntImm::Int32(1),
-                   ForKind::kDefault, AsSeqStmt(per_iter_body));
+      result =
+          For(outer_serial_var_, IntImm::Int32(0), IntImm::Int32(serial_ext),
+              IntImm::Int32(1), ForKind::kDefault, AsSeqStmt(per_iter_body));
     } else {
       result = per_iter_body;
     }

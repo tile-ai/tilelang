@@ -396,9 +396,7 @@ def test_sync_let_stmt():
                         A_shared_1_1 = T.decl_tensor(A_shared_1.data, ty_args=[T.Tensor((512,), "float32", scope="shared")])
                         for ax0 in range(512):
                             A_shared_1_1[ax0] = A[blockIdx_x * 512 + ax0]
-                        in_thread_A_temp_1_1 = T.decl_tensor(
-                            in_thread_A_temp_1.data, ty_args=[T.Tensor((1,), "float32", scope="local")]
-                        )
+                        in_thread_A_temp_1_1 = T.decl_tensor(in_thread_A_temp_1.data, ty_args=[T.Tensor((1,), "float32", scope="local")])
                         in_thread_A_temp_1_1[0] = T.float32(0)
                         T.gpu_storage_sync("shared")
                         A_temp_0 = in_thread_A_temp_1_1[0] + A_shared_1_1[threadIdx_x]
@@ -565,6 +563,7 @@ def test_loop_carry_respects_loop_step(start, stop, step, expected_syncs, canoni
     step_val = 1 if step is None else step
 
     if canonicalize:
+
         @T.function(private=True)
         def func():
             temp_shared = T.alloc_tensor(ty_args=[T.Tensor((4, 32), dtype="float32", scope="shared")])
@@ -582,6 +581,7 @@ def test_loop_carry_respects_loop_step(start, stop, step, expected_syncs, canoni
                             temp_shared[(start + k * step_val) % 4, tx] = T.Cast("float32", start + k * step_val)
                             result_local[0] = result_local[0] + temp_shared[((start + k * step_val) + 2) % 4, (tx + 1) % 32]
     else:
+
         @T.function(private=True)
         def func():
             temp_shared = T.alloc_tensor(ty_args=[T.Tensor((4, 32), dtype="float32", scope="shared")])
@@ -619,6 +619,7 @@ def test_loop_carry_respects_loop_step(start, stop, step, expected_syncs, canoni
 def test_loop_carry_non_unit_step_last_pair(canonicalize):
     """The final valid pair must remain in the loop-carried dependency domain."""
     if canonicalize:
+
         @T.function(private=True)
         def func():
             temp_shared = T.alloc_tensor(ty_args=[T.Tensor((24, 32), dtype="float32", scope="shared")])
@@ -635,6 +636,7 @@ def test_loop_carry_non_unit_step_last_pair(canonicalize):
                             # Only i=9 -> i=12 aliases across neighboring threads.
                             result_local[0] = result_local[0] + temp_shared[21 - (3 + k * 3), (tx + 1) % 32]
     else:
+
         @T.function(private=True)
         def func():
             temp_shared = T.alloc_tensor(ty_args=[T.Tensor((24, 32), dtype="float32", scope="shared")])
@@ -1238,9 +1240,7 @@ def test_partial_sync_distinct_sparse_groups_not_merged(predicate_form):
         if predicate_form == "bind":
             condition = ir.Var("condition", "bool")
             alias = ir.Var("alias", "bool")
-            body = ir.SeqStmt(
-                [ir.Bind(condition, mutated.condition), ir.Bind(alias, condition), ir.If(alias, mutated.then_case, None)]
-            )
+            body = ir.SeqStmt([ir.Bind(condition, mutated.condition), ir.Bind(alias, condition), ir.If(alias, mutated.then_case, None)])
             # Keep the bounding range explicit: this case checks whether the
             # density proof follows aliases for the holes inside that range.
             return ir.If(tx < 160, body, None)
@@ -2015,6 +2015,7 @@ def test_partial_sync_assertion_checks_id_and_participant_count(barrier_id, thre
 @pytest.mark.parametrize("shift", [0, 1])
 def test_waw_uses_all_thread_axes(axis, shift):
     if axis == "y":
+
         @T.function(private=True)
         def func():
             s = T.alloc_tensor(ty_args=[T.Tensor((64,), dtype="float32", scope="shared")])
@@ -2025,6 +2026,7 @@ def test_waw_uses_all_thread_axes(axis, shift):
                             s[tx + 4 * ty + 16 * tz] = T.float32(1)
                             s[tx + 4 * ((ty + shift) % 4) + 16 * tz] = T.float32(2)
     else:
+
         @T.function(private=True)
         def func():
             s = T.alloc_tensor(ty_args=[T.Tensor((64,), dtype="float32", scope="shared")])

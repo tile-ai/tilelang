@@ -44,13 +44,12 @@ void ValidateL0SFGemm(const GemmBlockScaled &gemm, const L0SFBindings &bindings,
     ICHECK_EQ(sf->region.size(), rank)
         << "L0 SF and data must have matching leading dimensions";
     for (size_t i = 0; i + 2 < rank; ++i) {
-      ICHECK(
-          analyzer->CanProveEqual(data->region[i]->begin,
-                                  sf->region[i]->begin) &&
-          analyzer->CanProveEqual(data->region[i]->extent,
-                                  MakeOne(data->region[i]->extent.ty())) &&
-          analyzer->CanProveEqual(sf->region[i]->extent,
-                                  MakeOne(sf->region[i]->extent.ty())))
+      ICHECK(analyzer->CanProveEqual(data->region[i]->begin,
+                                     sf->region[i]->begin) &&
+             analyzer->CanProveEqual(data->region[i]->extent,
+                                     MakeOne(data->region[i]->extent.ty())) &&
+             analyzer->CanProveEqual(sf->region[i]->extent,
+                                     MakeOne(sf->region[i]->extent.ty())))
           << "L0 SF " << sf_tv->name
           << " and data must select the same leading index on axis " << i;
     }

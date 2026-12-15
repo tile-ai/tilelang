@@ -70,7 +70,8 @@ ffi::Module BuildTileLangPTOWithoutCompile(IRModule mod, Target target) {
   // Source-only module used by the cython adapter / inspect_source. The "pto"
   // launcher runs the ptodsl -> ptoas -> bisheng pipeline itself, so no
   // runnable module is needed here.
-  return tl::codegen::CSourceModuleCreate(code, "py", ffi::Array<ffi::String>());
+  return tl::codegen::CSourceModuleCreate(code, "py",
+                                          ffi::Array<ffi::String>());
 }
 
 TVM_FFI_STATIC_INIT_BLOCK() {

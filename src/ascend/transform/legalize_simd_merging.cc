@@ -139,9 +139,8 @@ private:
     TensorVar dst_tv = store->dest.as_or_throw<TensorVar>();
     // Inactive lanes read the old value from the assignment destination.
     const TensorLoad destination(dst_tv, store->indices, store->loc);
-    const PrimType index_dtype = store->indices.empty()
-                                     ? PrimType::Int(32)
-                                     : store->indices[0].ty();
+    const PrimType index_dtype =
+        store->indices.empty() ? PrimType::Int(32) : store->indices[0].ty();
     const Expr destination_ptr =
         Call(dst_tv.ty()->DataPtrType(), tl::access_ptr(),
              {destination, IntImm(index_dtype, 1),
@@ -155,10 +154,9 @@ private:
       args.push_back(arg);
     }
 
-    return Stmt(Evaluate(
-        Call(VoidType(), call->op, std::move(args), call->attrs, call->ty_args,
-             call->loc),
-        store->loc));
+    return Stmt(Evaluate(Call(VoidType(), call->op, std::move(args),
+                              call->attrs, call->ty_args, call->loc),
+                         store->loc));
   }
 };
 

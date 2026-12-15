@@ -1,5 +1,6 @@
 /*
- * Hoist tl.non_restrict_params region annotation(s) to tirx::Function attribute.
+ * Hoist tl.non_restrict_params region annotation(s) to tirx::Function
+ * attribute.
  *
  * Recursively scans all RegionStmt nodes, unions any tl.non_restrict_params
  * entries it finds, merges with any existing Function-level attribute, then
@@ -32,31 +33,31 @@ using namespace tvm::tirx;
 namespace {
 
 class NonRestrictCollector : public StmtExprVisitor {
- public:
+public:
   using StmtExprVisitor::Visit;
   using StmtExprVisitor::Visit_;
 
-  static Array<Var> Collect(const Stmt& stmt) {
+  static Array<Var> Collect(const Stmt &stmt) {
     auto collector = ffi::make_object<NonRestrictCollector>();
     collector->Visit(stmt);
     return collector->Result();
   }
 
- private:
+private:
   Array<Var> Result() const {
     Array<Var> out;
     out.reserve(collected_.size());
-    for (const Var& v : collected_) {
+    for (const Var &v : collected_) {
       out.push_back(v);
     }
     return out;
   }
 
-  void MaybeInsert(const Var& v) {
+  void MaybeInsert(const Var &v) {
     if (!v.defined()) {
       return;
     }
-    const VarObj* p = v.get();
+    const VarObj *p = v.get();
     if (seen_ptr_.count(p)) {
       return;
     }
@@ -71,12 +72,12 @@ class NonRestrictCollector : public StmtExprVisitor {
     collected_.push_back(v);
   }
 
-  ffi::Optional<ffi::VisitInterrupt> Visit_(const RegionStmtObj* op) final {
+  ffi::Optional<ffi::VisitInterrupt> Visit_(const RegionStmtObj *op) final {
     if (op->attrs.defined()) {
       auto it = op->attrs->dict.find(attr::kNonRestrictParams);
       if (it != op->attrs->dict.end()) {
         if (auto vars = (*it).second.try_cast<Array<Var>>()) {
-          for (const Var& v : vars.value()) {
+          for (const Var &v : vars.value()) {
             MaybeInsert(v);
           }
         }
@@ -86,7 +87,7 @@ class NonRestrictCollector : public StmtExprVisitor {
   }
 
   std::vector<Var> collected_;
-  std::unordered_set<const VarObj*> seen_ptr_;
+  std::unordered_set<const VarObj *> seen_ptr_;
   std::unordered_set<std::string> seen_name_;
 };
 
@@ -99,9 +100,9 @@ tirx::Function HoistNonRestrictParams(tirx::Function f) {
 
   // Merge with any existing Function-level attribute if present.
   if (auto opt_existing = f->GetAttr<Array<Var>>(attr::kNonRestrictParams)) {
-    for (const Var& v : opt_existing.value()) {
+    for (const Var &v : opt_existing.value()) {
       bool exists = false;
-      for (const Var& cur : from_blocks) {
+      for (const Var &cur : from_blocks) {
         if (cur.get() == v.get() || cur->name == v->name) {
           exists = true;
           break;
@@ -117,26 +118,29 @@ tirx::Function HoistNonRestrictParams(tirx::Function f) {
     return f;
   }
 
-  return WithAttr(std::move(f), attr::kNonRestrictParams, std::move(from_blocks));
+  return WithAttr(std::move(f), attr::kNonRestrictParams,
+                  std::move(from_blocks));
 }
 
-}  // namespace
+} // namespace
 
 namespace transform {
 
 tvm::transform::Pass HoistNonRestrictParams() {
-  auto pass_func = [](tirx::Function f, IRModule m, tvm::transform::PassContext ctx) {
+  auto pass_func = [](tirx::Function f, IRModule m,
+                      tvm::transform::PassContext ctx) {
     (void)m;
     (void)ctx;
     return tvm::tl::HoistNonRestrictParams(std::move(f));
   };
-  return tvm::tirx::transform::CreateFunctionPass(pass_func, 0, "tl.HoistNonRestrictParams");
+  return tvm::tirx::transform::CreateFunctionPass(pass_func, 0,
+                                                  "tl.HoistNonRestrictParams");
 }
 
-}  // namespace transform
+} // namespace transform
 
-}  // namespace tl
-}  // namespace tvm
+} // namespace tl
+} // namespace tvm
 
 TVM_FFI_STATIC_INIT_BLOCK() {
   namespace refl = tvm::ffi::reflection;

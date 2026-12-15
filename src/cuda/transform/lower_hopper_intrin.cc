@@ -232,8 +232,8 @@ public:
       Array<Expr> init_desc_args =
           MakeInitDescArgs(call_ref, var, base_var.value());
       init_desc_arg_map_.Set(var, init_desc_args);
-      desc_inits_.push_back(
-          {base_var.value().get(), MakeInitDescStmt(var, init_desc_args), false});
+      desc_inits_.push_back({base_var.value().get(),
+                             MakeInitDescStmt(var, init_desc_args), false});
       prefetch_calls_.push_back(
           Evaluate(Call(PrimType::Void(), prefetch_tma_descriptor(), {var})));
       return var;
@@ -378,8 +378,8 @@ private:
     Call alloc_desc(var->ty, tirx::stack_alloca_op(),
                     {StringImm("tensormap"), IntImm::Int32(1)});
     Call init_desc(PrimType::Int(32), tirx::call_packed_op(), init_desc_args);
-    return SeqStmt({Bind(var, std::move(alloc_desc)),
-                    Evaluate(std::move(init_desc))});
+    return SeqStmt(
+        {Bind(var, std::move(alloc_desc)), Evaluate(std::move(init_desc))});
   }
 
   Array<Stmt> prefetch_calls_;

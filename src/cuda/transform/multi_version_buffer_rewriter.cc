@@ -24,14 +24,14 @@
 #include "layout/layout.h"
 #include "op/builtin.h"
 #include "op/operator.h"
+#include "op/tl_ops.h"
 #include "op/utils.h"
 #include "support/analyzer_context.h"
 #include "support/check.h"
-#include "op/tl_ops.h"
 #include "support/prim_expr_utils.h"
 #include "transform/common/access_ptr_utils.h"
-#include "transform/common/tensor_access_lca.h"
 #include "transform/common/pipeline_utils.h"
+#include "transform/common/tensor_access_lca.h"
 
 namespace tvm {
 namespace tl {
@@ -54,9 +54,10 @@ bool ShapesEqual(const Array<PrimExpr> &lhs, const Array<PrimExpr> &rhs,
   return true;
 }
 
-Layout ExpandAnnotatedLayoutForMultiVersionedBuffer(
-    const Layout &layout, const TensorVar &old_buffer,
-    const TensorVar &new_buffer) {
+Layout
+ExpandAnnotatedLayoutForMultiVersionedBuffer(const Layout &layout,
+                                             const TensorVar &old_buffer,
+                                             const TensorVar &new_buffer) {
   if (!layout.defined() ||
       new_buffer.shape().size() <= old_buffer.shape().size()) {
     return Layout();
@@ -149,8 +150,7 @@ bool UpdateDtypeTagsForRemappedAllocs(
   if (remapped_allocs.empty() || !annotations->count(kDtypeTagsAttr)) {
     return false;
   }
-  auto tags_opt =
-      annotations->at(kDtypeTagsAttr).try_cast<Map<Var, String>>();
+  auto tags_opt = annotations->at(kDtypeTagsAttr).try_cast<Map<Var, String>>();
   if (!tags_opt.has_value()) {
     return false;
   }
@@ -557,9 +557,8 @@ public:
   }
 
 private:
-  Array<TensorVar>
-  GetVersionedBuffers(const Array<Stmt> &seq_stmt,
-                      const Array<TensorVar> &scoped_buffers) {
+  Array<TensorVar> GetVersionedBuffers(const Array<Stmt> &seq_stmt,
+                                       const Array<TensorVar> &scoped_buffers) {
     Array<Stmt> pipeline_stmts;
     std::function<void(const Stmt &)> collect_stmts = [&](const Stmt &stmt) {
       if (const auto *seq = stmt.as<SeqStmtObj>()) {
@@ -688,8 +687,8 @@ private:
       new_shape = old_ty->shape;
       new_shape.Set(0, MakeConst(shape_dtype, num_versions) * old_ty->shape[0]);
     } else {
-      PrimType lead_dtype = old_ty->shape.empty() ? PrimType::Int(32)
-                                                  : old_ty->shape[0].ty();
+      PrimType lead_dtype =
+          old_ty->shape.empty() ? PrimType::Int(32) : old_ty->shape[0].ty();
       new_shape.reserve(old_ty->shape.size() + 1);
       new_shape.push_back(MakeConst(lead_dtype, num_versions));
       for (const PrimExpr &dim : old_ty->shape) {
@@ -878,9 +877,8 @@ private:
     // Update barrier_init annotation: rekey old_tv -> new_tv and replicate
     // arrive counts for versioned barrier tensors.
     if (new_attrs.count("barrier_init")) {
-      if (auto barrier_init_opt =
-              new_attrs.at("barrier_init")
-                  .try_cast<Map<Var, Array<PrimExpr>>>()) {
+      if (auto barrier_init_opt = new_attrs.at("barrier_init")
+                                      .try_cast<Map<Var, Array<PrimExpr>>>()) {
         Map<Var, Array<PrimExpr>> new_init;
         bool binit_changed = false;
         for (const auto &[data_var, counts] : barrier_init_opt.value()) {
@@ -917,9 +915,9 @@ private:
       return ffi::Unchanged();
     }
 
-    SeqStmt out_body =
-        seq_changed ? SeqStmt(std::move(final_seq), mutated_body->loc)
-                    : mutated_body;
+    SeqStmt out_body = seq_changed
+                           ? SeqStmt(std::move(final_seq), mutated_body->loc)
+                           : mutated_body;
     DictAttrs out_attrs =
         attrs_changed ? DictAttrs(std::move(new_attrs)) : op->attrs;
     return RegionStmt(op->op, op->args, op->body_params, std::move(out_attrs),
@@ -949,10 +947,10 @@ private:
             ? PrimExpr(loop_stack_[0].first)
             : prim::cast(loop_stack_[0].first, pipeline_iter_dtype);
     for (size_t i = 1; i < loop_stack_.size(); ++i) {
-      PrimExpr ext = loop_stack_[i].second.ty() == pipeline_iter_dtype
-                         ? loop_stack_[i].second
-                         : prim::cast(loop_stack_[i].second,
-                                      pipeline_iter_dtype);
+      PrimExpr ext =
+          loop_stack_[i].second.ty() == pipeline_iter_dtype
+              ? loop_stack_[i].second
+              : prim::cast(loop_stack_[i].second, pipeline_iter_dtype);
       PrimExpr lvar =
           loop_stack_[i].first.ty() == pipeline_iter_dtype
               ? PrimExpr(loop_stack_[i].first)
@@ -974,8 +972,7 @@ private:
                          .as_or_throw<PrimExpr>();
 
     PrimExpr two = MakeConst(linear_index.ty(), 2);
-    PrimExpr cycle =
-        prim::FloorMod(prim::FloorDiv(linear_index, stages), two);
+    PrimExpr cycle = prim::FloorMod(prim::FloorDiv(linear_index, stages), two);
     parity_cycle_ = cycle.ty() == PrimType::Int(32)
                         ? cycle
                         : prim::cast(cycle, PrimType::Int(32));
@@ -1134,7 +1131,8 @@ private:
     Call call = e.as_or_throw<Call>();
 
     // Rewrite Form 2 tl.access_ptr Calls for versioned tensors by shifting the
-    // byte offset. Form 1 (TensorLoad) is already handled by Mutate_(TensorLoadObj).
+    // byte offset. Form 1 (TensorLoad) is already handled by
+    // Mutate_(TensorLoadObj).
     if (call->op.same_as(tl::access_ptr()) && call->args.size() >= 3U &&
         call->args[0].as<TensorLoadObj>() == nullptr) {
       UnpackedPointerExpr unpacked = UnpackPointerExpr(call->args[0]);
@@ -1168,9 +1166,8 @@ private:
             Type ptr_ty = call->ty.as<PtrTypeObj>() != nullptr
                               ? call->ty
                               : Type(new_tv.ty()->DataPtrType());
-            Expr new_base = MakePtrByteOffset(ptr_ty, new_tv.data(),
-                                              std::move(new_byte_off),
-                                              call->loc);
+            Expr new_base = MakePtrByteOffset(
+                ptr_ty, new_tv.data(), std::move(new_byte_off), call->loc);
             Array<Expr> new_args = call->args;
             new_args.Set(0, std::move(new_base));
             return Call(ptr_ty, call->op, std::move(new_args), call->attrs,
@@ -1219,10 +1216,9 @@ private:
               init_cycle = analyzer.Simplify(SubstituteMap(init_cycle, sub));
             }
             PrimType offset_dtype = init_orig.ty();
-            PrimExpr typed_cycle =
-                init_cycle.ty() == offset_dtype
-                    ? init_cycle
-                    : prim::cast(init_cycle, offset_dtype);
+            PrimExpr typed_cycle = init_cycle.ty() == offset_dtype
+                                       ? init_cycle
+                                       : prim::cast(init_cycle, offset_dtype);
             PrimExpr init_delta = init_orig - typed_cycle;
             PrimExpr offset = analyzer.Simplify(
                 prim::FloorMod(init_delta, MakeConst(init_delta.ty(), 2)));

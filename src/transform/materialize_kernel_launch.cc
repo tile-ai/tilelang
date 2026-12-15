@@ -9,7 +9,8 @@
  *     tx = tl.launch_thread_idx(0)                    # x, y, z placeholders
  *     ty = tl.launch_thread_idx(1)
  *     tz = tl.launch_thread_idx(2)
- *     region tl.kernel_root { tl.block_name: "tilelang_root", tl.launch_threads?, ... }
+ *     region tl.kernel_root { tl.block_name: "tilelang_root",
+ * tl.launch_threads?, ... }
  *
  * The grid regions are the program-index space every backend shares. The
  * thread placeholders only reserve Var identities the body may reference;
@@ -55,8 +56,8 @@
 #include "../op/builtin.h"
 #include "../op/utils.h"
 #include "common/attr.h"
-#include "support/check.h"
 #include "op/tl_ops.h"
+#include "support/check.h"
 #include "support/prim_expr_utils.h"
 
 namespace tvm {
@@ -159,7 +160,7 @@ Optional<Array<PrimExpr>> GetLaunchThreads(const Stmt &body) {
 }
 
 class KernelLaunchMaterializer : public StmtExprMutator {
- public:
+public:
   using StmtExprMutator::Mutate;
   using StmtExprMutator::Mutate_;
 
@@ -176,7 +177,8 @@ class KernelLaunchMaterializer : public StmtExprMutator {
 
   ffi::UnchangedOr<ffi::Any> Mutate(ffi::AnyView input,
                                     ffi::InplaceMode inplace_mode) override {
-    if (input.as<ExprObj>()) return ffi::Unchanged();
+    if (input.as<ExprObj>())
+      return ffi::Unchanged();
     return StmtExprMutator::Mutate(input, inplace_mode);
   }
 
@@ -197,7 +199,7 @@ class KernelLaunchMaterializer : public StmtExprMutator {
     return StmtExprMutator::Mutate_(op, inplace_mode);
   }
 
- private:
+private:
   // A launch dimension: the blockIdx.* grid axes every target shares, plus the
   // tags this backend declared in `launch_dim_tags` (e.g. Ascend's `cthread`).
   bool IsLaunchDimRegion(const RegionStmtObj *op) const {
@@ -248,16 +250,16 @@ class KernelLaunchMaterializer : public StmtExprMutator {
         extent = prim::cast(extent, grid_var.ty());
       }
       if (lower_grid_binding_) {
-        body = RegionStmt(tirx::launch_thread_op(),
-                          {StringImm(tag), extent}, {grid_var}, DictAttrs(),
-                          SeqStmt(std::move(body)), {}, region->loc);
+        body = RegionStmt(tirx::launch_thread_op(), {StringImm(tag), extent},
+                          {grid_var}, DictAttrs(), SeqStmt(std::move(body)), {},
+                          region->loc);
       } else {
         Map<String, Any> loop_annos = region->attrs->dict;
         loop_annos.erase("thread_tag");
-        body = For(grid_var, MakeZero(grid_var.ty()), extent,
-                   MakeOne(grid_var.ty()), ForKind::kDefault,
-                   SeqStmt(std::move(body)), std::move(loop_annos),
-                   region->loc);
+        body =
+            For(grid_var, MakeZero(grid_var.ty()), extent,
+                MakeOne(grid_var.ty()), ForKind::kDefault,
+                SeqStmt(std::move(body)), std::move(loop_annos), region->loc);
       }
     }
     return body;
@@ -378,16 +380,15 @@ class KernelLaunchMaterializer : public StmtExprMutator {
   String target_name_;
 };
 
-}  // namespace
+} // namespace
 
-tvm::transform::Pass MaterializeKernelLaunch(
-    bool lower_grid_binding, bool lower_thread_binding,
-    Optional<Array<PrimExpr>> default_threads,
-    Optional<Array<String>> unsupported_annotations,
-    Optional<Array<String>> launch_dim_tags) {
+tvm::transform::Pass
+MaterializeKernelLaunch(bool lower_grid_binding, bool lower_thread_binding,
+                        Optional<Array<PrimExpr>> default_threads,
+                        Optional<Array<String>> unsupported_annotations,
+                        Optional<Array<String>> launch_dim_tags) {
   using namespace tirx::transform;
-  Array<String> unsupported =
-      unsupported_annotations.value_or(Array<String>());
+  Array<String> unsupported = unsupported_annotations.value_or(Array<String>());
   Array<String> dim_tags = launch_dim_tags.value_or(Array<String>());
   auto pass_func =
       [lower_grid_binding, lower_thread_binding, default_threads, unsupported,
@@ -403,10 +404,11 @@ tvm::transform::Pass MaterializeKernelLaunch(
         lower_grid_binding, lower_thread_binding, default_threads, unsupported,
         dim_tags, target_name);
     auto body_result = mutator->Mutate(
-        func->body, func.unique() ? ffi::InplaceMode::kAllow
-                                  : ffi::InplaceMode::kDisallow);
+        func->body,
+        func.unique() ? ffi::InplaceMode::kAllow : ffi::InplaceMode::kDisallow);
     if (!body_result.UnchangedOrSameAs(func->body)) {
-      func.CopyOnWrite()->body = SeqStmt(std::move(body_result).ValueUnchecked());
+      func.CopyOnWrite()->body =
+          SeqStmt(std::move(body_result).ValueUnchecked());
     }
     return func;
   };
@@ -419,5 +421,5 @@ TVM_FFI_STATIC_INIT_BLOCK() {
                         MaterializeKernelLaunch);
 }
 
-}  // namespace tl
-}  // namespace tvm
+} // namespace tl
+} // namespace tvm

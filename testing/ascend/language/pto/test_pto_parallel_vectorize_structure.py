@@ -35,7 +35,6 @@ from tilelang.ascend import transform as ascend_transform
 from tilelang.ascend.target import normalize_pto_target
 from tilelang.engine.lower import lower as _lower
 import tvm_ffi
-import tvm_tirx as tvm
 from tvm_tirx import ir
 
 _REMAINING = "remaining"

@@ -40,14 +40,14 @@ Module BuildTileLangC(IRModule mod, Target target) {
     funcs.push_back({gvar, base_func.as_or_throw<tirx::Function>()});
   }
 
-  std::sort(funcs.begin(), funcs.end(), [](const auto& kv_a, const auto& kv_b) {
+  std::sort(funcs.begin(), funcs.end(), [](const auto &kv_a, const auto &kv_b) {
     return kv_a.first->name_hint < kv_b.first->name_hint;
   });
 
-  for (const auto& [gvar, prim_func] : funcs) {
+  for (const auto &[gvar, prim_func] : funcs) {
     cg.DeclareFunction(gvar, prim_func);
   }
-  for (const auto& [gvar, prim_func] : funcs) {
+  for (const auto &[gvar, prim_func] : funcs) {
     cg.AddFunction(gvar, prim_func);
   }
 
@@ -60,5 +60,5 @@ TVM_FFI_STATIC_INIT_BLOCK() {
   refl::GlobalDef().def("target.build.tilelang_c", BuildTileLangC);
 }
 
-}  // namespace codegen
-}  // namespace tvm
+} // namespace codegen
+} // namespace tvm

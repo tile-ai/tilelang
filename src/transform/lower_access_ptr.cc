@@ -128,8 +128,8 @@ private:
     }
 
     // Form 2: tl.access_ptr(native_ptr_expr, extent, rw_mask)
-    Expr base = this->Mutate(op->args[0], inplace_mode)
-                    .ValueOrUnchanged(op->args[0]);
+    Expr base =
+        this->Mutate(op->args[0], inplace_mode).ValueOrUnchanged(op->args[0]);
     Type ret_ty = op->ty.as<PtrTypeObj>() != nullptr ? op->ty : base->ty;
     return MakePtrByteOffset(ret_ty, std::move(base), IntImm::Int64(0),
                              op->loc);

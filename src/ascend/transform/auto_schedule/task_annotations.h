@@ -30,8 +30,8 @@
 
 #include "../attr.h"
 #include "../core_mask.h"
-#include "support/check.h"
 #include "op/tl_ops.h"
+#include "support/check.h"
 #include "support/prim_expr_utils.h"
 
 namespace tvm {
@@ -68,9 +68,8 @@ CopyTaskMetadata(const ffi::Any &existing) {
   return result;
 }
 
-inline int64_t
-RequireConstantTaskMetadataInt(const ffi::Any &value_any,
-                               const ffi::String &key) {
+inline int64_t RequireConstantTaskMetadataInt(const ffi::Any &value_any,
+                                              const ffi::String &key) {
   if (const auto *imm = value_any.as<IntImmObj>()) {
     return tl::IntImmVal(imm);
   }
@@ -104,9 +103,9 @@ inline std::optional<int> GetTaskSubcore(const Stmt &stmt) {
   auto metadata =
       task_metadata_detail::CopyTaskMetadata(GetTaskMarkerPayload(marker));
   if (auto value = metadata.Get("subcore")) {
-    int sid = static_cast<int>(
-        task_metadata_detail::RequireConstantTaskMetadataInt(value.value(),
-                                                             "subcore"));
+    int sid =
+        static_cast<int>(task_metadata_detail::RequireConstantTaskMetadataInt(
+            value.value(), "subcore"));
     ICHECK(sid == 0 || sid == 1);
     return sid;
   }

@@ -120,9 +120,7 @@ def test_lower_tile_op_async_copy_with_partitioned_layout(cols, vector_size, dty
     _assert_no_unexpected_free_vars(func)
     assert_call_count(func, op="tl.ptx_cp_async", count=1)
     async_vector_loops = [
-        loop
-        for loop in collect_nodes(func, ir.For)
-        if loop.kind == ir.ForKind.VECTORIZED and collect_calls(loop, op="tl.ptx_cp_async")
+        loop for loop in collect_nodes(func, ir.For) if loop.kind == ir.ForKind.VECTORIZED and collect_calls(loop, op="tl.ptx_cp_async")
     ]
     assert len(async_vector_loops) == 1
     assert int(async_vector_loops[0].end - async_vector_loops[0].begin) == vector_size

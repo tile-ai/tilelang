@@ -9,9 +9,9 @@
 
 #include <utility>
 
+#include "op/tl_ops.h"
 #include "operator.h"
 #include "support/check.h"
-#include "op/tl_ops.h"
 
 namespace tvm {
 

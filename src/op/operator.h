@@ -61,7 +61,8 @@ using LoopVarRange = std::pair<PrimVar, Range>;
 using LoopVarRanges = std::vector<LoopVarRange>;
 
 // ---------------------------------------------------------------------------
-// Call annotation & construction helpers (replacing legacy CallNode::annotations)
+// Call annotation & construction helpers (replacing legacy
+// CallNode::annotations)
 // ---------------------------------------------------------------------------
 
 inline ffi::Map<ffi::String, ffi::Any> GetCallAnnotations(const CallObj *call) {

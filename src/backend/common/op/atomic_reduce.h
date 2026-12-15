@@ -43,8 +43,7 @@ inline For MakeSIMTLoop(const AtomicOpBaseNode &op, AnalyzerContext *analyzer) {
   Optional<TensorRegion> src_region;
   if (!op.src_value.has_value()) {
     ICHECK(op.src.has_value());
-    src_region =
-        TensorRegion(op.src.value(), op.src_range, TensorRegionType());
+    src_region = TensorRegion(op.src.value(), op.src_range, TensorRegionType());
   }
   backend::AtomicSIMTIndexMap index_map = backend::MakeAtomicSIMTIndexMap(
       op.GetElemOp(), TensorRegion(op.dst, op.dst_range, TensorRegionType()),
@@ -73,8 +72,8 @@ inline For MakeSIMTLoop(const AtomicOpBaseNode &op, AnalyzerContext *analyzer) {
   Array<Expr> new_args = {dst_ptr, src_value_arg,
                           IntImm::Int32(op.GetMemoryOrder())};
 
-  Call atomic_call = MakePrimCall(op.dst.dtype(), op.GetElemOp(), new_args,
-                                  op.annotations);
+  Call atomic_call =
+      MakePrimCall(op.dst.dtype(), op.GetElemOp(), new_args, op.annotations);
 
   Stmt body = Evaluate(atomic_call);
 

@@ -10,8 +10,8 @@
 #include <tvm/ir/type.h>
 #include <tvm/runtime/logging.h>
 
-#include "support/check.h"
 #include "op/tl_ops.h"
+#include "support/check.h"
 #include "support/prim_expr_utils.h"
 
 namespace tvm {
@@ -214,11 +214,12 @@ GetTCGEN5MMAMeta(int M, int N, int K, PrimType ab_dtype, PrimType c_dtype,
 #undef SUCCESS
 }
 
-inline uint32_t GetTCGEN5InstrDesc(
-    int atom_m, int atom_n, int atom_k, PrimType a_dtype, PrimType b_dtype,
-    PrimType c_dtype, bool a_is_k_major, bool b_is_k_major, int scale_in_a,
-    int scale_in_b, const ffi::Optional<ffi::String> &a_tag = std::nullopt,
-    const ffi::Optional<ffi::String> &b_tag = std::nullopt) {
+inline uint32_t
+GetTCGEN5InstrDesc(int atom_m, int atom_n, int atom_k, PrimType a_dtype,
+                   PrimType b_dtype, PrimType c_dtype, bool a_is_k_major,
+                   bool b_is_k_major, int scale_in_a, int scale_in_b,
+                   const ffi::Optional<ffi::String> &a_tag = std::nullopt,
+                   const ffi::Optional<ffi::String> &b_tag = std::nullopt) {
   ICHECK(atom_m % 16 == 0) << "atom_m must be divisible by 16";
   ICHECK(atom_n % 8 == 0) << "atom_n must be divisible by 8";
   ICHECK(atom_k == 16 || atom_k == 32)
@@ -323,8 +324,8 @@ inline uint32_t GetTCGEN5BlockScaledInstrDesc(
   ICHECK(scale_in_b == 1 || scale_in_b == -1);
 
   // a_format / b_format for MXF8F6F4: E4M3=0, E5M2=1
-  auto encode_mxfp_dtype = [&](PrimType dtype,
-                               const ffi::Optional<ffi::String> &tag) -> uint32_t {
+  auto encode_mxfp_dtype =
+      [&](PrimType dtype, const ffi::Optional<ffi::String> &tag) -> uint32_t {
     if (detail::IsTcgen5Float4(dtype, tag)) {
       return 5u; // E2M1 (packed or f8f6f4/mxf8f6f4 unpacked storage)
     } else if (dtype.MatchesCode(DLDataTypeCode::kDLFloat8_e4m3fn,

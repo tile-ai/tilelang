@@ -61,9 +61,7 @@ def _generate_source(codegen, target, imports):
     target = tvm.target.Target(target)
     body = ir.SeqStmt([ir.Evaluate(tirx.call_extern("call_helper", 1, ty="int32"))])
     for source in reversed(imports):
-        body = ir.SeqStmt(
-            [ir.RegionStmt(ir.Op.get("tl.code_block"), [], [], ir.DictAttrs({"pragma_import_c": source}), body, [])]
-        )
+        body = ir.SeqStmt([ir.RegionStmt(ir.Op.get("tl.code_block"), [], [], ir.DictAttrs({"pragma_import_c": source}), body, [])])
     attrs = {"global_symbol": "import_kernel"}
     if target.kind.name != "c":
         attrs["calling_conv"] = int(ir.CallingConv.DEVICE_KERNEL_LAUNCH)

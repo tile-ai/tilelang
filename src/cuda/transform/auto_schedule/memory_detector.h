@@ -160,9 +160,9 @@ private:
           NormalizeToAccessRegion(arg, is_read ? kAccessRead : kAccessWrite));
     }
 
-    std::vector<TensorRegion> CollectRegions(
-        const std::vector<TensorVar> &buffers,
-        const std::vector<std::vector<sym::IntSet>> &regions) const {
+    std::vector<TensorRegion>
+    CollectRegions(const std::vector<TensorVar> &buffers,
+                   const std::vector<std::vector<sym::IntSet>> &regions) const {
       std::vector<TensorRegion> result;
       result.reserve(buffers.size());
       for (size_t i = 0; i < buffers.size(); ++i) {
@@ -171,9 +171,8 @@ private:
         Array<Range> region;
         size_t ndim = buffer.shape().size();
         size_t region_ndim = int_sets.size();
-        ICHECK_EQ(region_ndim, ndim)
-            << "Region dimension " << region_ndim
-            << " must equal tensor dimension " << ndim;
+        ICHECK_EQ(region_ndim, ndim) << "Region dimension " << region_ndim
+                                     << " must equal tensor dimension " << ndim;
 
         region.reserve(ndim);
         for (size_t j = 0; j < ndim; ++j) {
@@ -182,7 +181,8 @@ private:
                                             buffer.shape()[j]);
           region.push_back(int_set.CoverRange(full).value_or(full));
         }
-        result.push_back(TensorRegion(buffer, std::move(region), TensorRegionType()));
+        result.push_back(
+            TensorRegion(buffer, std::move(region), TensorRegionType()));
       }
       return result;
     }
@@ -204,7 +204,8 @@ private:
                                  PrimExpr extent = IntImm::Int32(1)) const {
       PrimExpr base = ResolveLets(index);
       sym::IntSet lo_set = sym::EvalSet(sym::IntSet::Vector(base), dom_map_);
-      if (auto ext_val = AsConstInt(extent); ext_val.has_value() && *ext_val <= 1) {
+      if (auto ext_val = AsConstInt(extent);
+          ext_val.has_value() && *ext_val <= 1) {
         return lo_set;
       }
       PrimExpr ext = ResolveLets(extent);

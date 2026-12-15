@@ -43,9 +43,9 @@ struct Fill {
       For thread_loop = PartitionLoop(
           par_op->GetRoot(), lower_args.thread_index, analyzer,
           par_op->GetLoopLayout(), /*require_padding_guard=*/false);
-      For vectorized_loop = VectorizeLoop(
-          thread_loop, analyzer, lower_args.layout_map, /*vectorize_hint=*/-1,
-          lower_args.target);
+      For vectorized_loop =
+          VectorizeLoop(thread_loop, analyzer, lower_args.layout_map,
+                        /*vectorize_hint=*/-1, lower_args.target);
       For unrolled_loop = PragmaUnrollLoop(vectorized_loop);
 
       if (auto pred = par_op->GetPredicate(lower_args.thread_index)) {
@@ -56,9 +56,9 @@ struct Fill {
 
     if (IsLocalBuffer(op.dst) || IsLocalVarBuffer(op.dst)) {
       For init_loop = op.MakeSIMTLoop(analyzer);
-      For vectorized_loop = VectorizeLoop(
-          init_loop, analyzer, lower_args.layout_map, /*vectorize_hint=*/-1,
-          lower_args.target);
+      For vectorized_loop =
+          VectorizeLoop(init_loop, analyzer, lower_args.layout_map,
+                        /*vectorize_hint=*/-1, lower_args.target);
       return PragmaUnrollLoop(vectorized_loop);
     }
 
@@ -74,9 +74,9 @@ struct Fill {
       For thread_loop = PartitionLoop(
           par_op->GetRoot(), lower_args.thread_index, analyzer,
           par_op->GetLoopLayout(), /*require_padding_guard=*/false);
-      For vectorized_loop = VectorizeLoop(
-          thread_loop, analyzer, lower_args.layout_map, /*vectorize_hint=*/-1,
-          lower_args.target);
+      For vectorized_loop =
+          VectorizeLoop(thread_loop, analyzer, lower_args.layout_map,
+                        /*vectorize_hint=*/-1, lower_args.target);
       For unrolled_loop = PragmaUnrollLoop(vectorized_loop);
       if (auto pred = par_op->GetPredicate(lower_args.thread_index)) {
         return If(pred.value(), SeqStmt({unrolled_loop}));

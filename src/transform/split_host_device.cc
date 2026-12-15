@@ -66,8 +66,8 @@
 #include "common/assume.h"
 #include "common/attr.h"
 #include "common/stmt_attr_utils.h"
-#include "support/check.h"
 #include "op/tl_ops.h"
+#include "support/check.h"
 #include "support/prim_expr_utils.h"
 
 namespace tvm {
@@ -86,7 +86,8 @@ const Op &DeviceScopeOp() {
 bool IsNoOpStmt(const Stmt &stmt) {
   if (const auto *seq = stmt.as<SeqStmtObj>()) {
     for (const Stmt &s : seq->seq) {
-      if (!IsNoOpStmt(s)) return false;
+      if (!IsNoOpStmt(s))
+        return false;
     }
     return true;
   }
@@ -113,7 +114,7 @@ Optional<String> TryExtractString(const Any &val) {
  *        scalar kernel parameters.
  */
 class HostEvaluableConditionChecker : public StmtExprVisitor {
- public:
+public:
   using StmtExprVisitor::Visit;
   using StmtExprVisitor::Visit_;
 
@@ -133,7 +134,7 @@ class HostEvaluableConditionChecker : public StmtExprVisitor {
     return is_host_evaluable_;
   }
 
- private:
+private:
   Optional<VisitInterrupt> Visit_(const VarObj *op) final {
     if (def_region_kind() == kTVMFFIDefRegionKindNone &&
         !params_.count(GetRef<Var>(op))) {
@@ -172,10 +173,11 @@ struct HostAssumeInfo {
 };
 
 /*!
- * \brief Collect unconditional host-evaluable runtime checks from a device body.
+ * \brief Collect unconditional host-evaluable runtime checks from a device
+ * body.
  */
 class DeviceRuntimeCheckCollector : public StmtExprVisitor {
- public:
+public:
   using StmtExprVisitor::Visit;
   using StmtExprVisitor::Visit_;
 
@@ -189,9 +191,10 @@ class DeviceRuntimeCheckCollector : public StmtExprVisitor {
   explicit DeviceRuntimeCheckCollector(const Array<Var> &params)
       : params_(params) {}
 
- private:
+private:
   Optional<VisitInterrupt> Visit(AnyView value) override {
-    if (value.as<ExprObj>()) return std::nullopt;
+    if (value.as<ExprObj>())
+      return std::nullopt;
     return StmtExprVisitor::Visit(value);
   }
 
@@ -250,7 +253,7 @@ class DeviceRuntimeCheckCollector : public StmtExprVisitor {
  *        keeping them as pure optimizer assumptions.
  */
 class RuntimeCheckMarkerRemover : public StmtExprMutator {
- public:
+public:
   using StmtExprMutator::Mutate;
   using StmtExprMutator::Mutate_;
 
@@ -260,7 +263,8 @@ class RuntimeCheckMarkerRemover : public StmtExprMutator {
   }
 
   UnchangedOr<Any> Mutate(AnyView input, InplaceMode inplace_mode) override {
-    if (input.as<ExprObj>()) return ffi::Unchanged();
+    if (input.as<ExprObj>())
+      return ffi::Unchanged();
     return StmtExprMutator::Mutate(input, inplace_mode);
   }
 
@@ -287,7 +291,7 @@ class RuntimeCheckMarkerRemover : public StmtExprMutator {
  *        and strip nested `tirx.device_scope` regions.
  */
 class DeviceKernelAttrExtractor : public StmtExprMutator {
- public:
+public:
   using StmtExprMutator::Mutate;
   using StmtExprMutator::Mutate_;
 
@@ -308,7 +312,8 @@ class DeviceKernelAttrExtractor : public StmtExprMutator {
         kernel_name_(kernel_name) {}
 
   UnchangedOr<Any> Mutate(AnyView input, InplaceMode inplace_mode) override {
-    if (input.as<ExprObj>()) return ffi::Unchanged();
+    if (input.as<ExprObj>())
+      return ffi::Unchanged();
     return StmtExprMutator::Mutate(input, inplace_mode);
   }
 
@@ -366,7 +371,7 @@ class DeviceKernelAttrExtractor : public StmtExprMutator {
                       std::move(new_body), op->result_vars, op->loc);
   }
 
- private:
+private:
   Optional<String> *code_block_source_;
   Optional<String> *code_block_entry_name_;
   Optional<String> *kernel_name_;
@@ -374,12 +379,11 @@ class DeviceKernelAttrExtractor : public StmtExprMutator {
 
 // Rewrite variable uses across an IR subtree using an explicit Var -> Var map.
 class DeviceVarRemapper : public StmtExprMutator {
- public:
+public:
   using StmtExprMutator::Mutate;
   using StmtExprMutator::Mutate_;
 
-  explicit DeviceVarRemapper(
-      std::unordered_map<const VarObj *, Var> var_remap)
+  explicit DeviceVarRemapper(std::unordered_map<const VarObj *, Var> var_remap)
       : var_remap_(std::move(var_remap)) {}
 
   UnchangedOr<Expr> Mutate_(const VarObj *op, InplaceMode inplace_mode) final {
@@ -418,7 +422,7 @@ class DeviceVarRemapper : public StmtExprMutator {
         [this](const Var &v) { return LookupVarRemap(v); });
   }
 
- private:
+private:
   std::unordered_map<const VarObj *, Var> var_remap_;
 };
 
@@ -445,7 +449,7 @@ void FlattenAppendStmt(const Stmt &stmt, Array<Stmt> *out) {
 }
 
 class HostDeviceSplitter : public StmtExprMutator {
- public:
+public:
   using StmtExprMutator::Mutate;
   using StmtExprMutator::Mutate_;
 
@@ -453,8 +457,7 @@ class HostDeviceSplitter : public StmtExprMutator {
       IRModule *device_mod,
       std::function<GlobalVar(Optional<String>)> var_supply,
       tirx::Function cur_func)
-      : device_mod_(device_mod),
-        var_supply_(std::move(var_supply)),
+      : device_mod_(device_mod), var_supply_(std::move(var_supply)),
         cur_func_(std::move(cur_func)) {}
 
   void SetNonRestrictParams(Array<Var> params) {
@@ -496,7 +499,8 @@ class HostDeviceSplitter : public StmtExprMutator {
   }
 
   UnchangedOr<Any> Mutate(AnyView input, InplaceMode inplace_mode) override {
-    if (input.as<ExprObj>()) return ffi::Unchanged();
+    if (input.as<ExprObj>())
+      return ffi::Unchanged();
     return StmtExprMutator::Mutate(input, inplace_mode);
   }
 
@@ -552,9 +556,9 @@ class HostDeviceSplitter : public StmtExprMutator {
 
   bool found_device_region() const { return found_device_region_; }
 
- private:
-  std::tuple<Array<Var>, Array<TensorVar>> CollectSourceKernelSignature()
-      const {
+private:
+  std::tuple<Array<Var>, Array<TensorVar>>
+  CollectSourceKernelSignature() const {
     std::vector<Var> params;
     Array<TensorVar> tensors;
     std::unordered_set<const VarObj *> seen;
@@ -595,9 +599,8 @@ class HostDeviceSplitter : public StmtExprMutator {
     };
 
     for (const HostAssumeInfo &info : host_assumes_) {
-      PrimExpr substituted =
-          tirx::SubstituteWithDataTypeLegalization(info.condition,
-                                                   substitute_func);
+      PrimExpr substituted = tirx::SubstituteWithDataTypeLegalization(
+          info.condition, substitute_func);
       // Only include host assumes whose free vars are all defined in device
       // kernel parameters.
       bool all_defined = true;
@@ -709,10 +712,11 @@ class HostDeviceSplitter : public StmtExprMutator {
         TensorVar old_tv = tv_opt.value();
         TensorType new_ty = old_tv.ty();
         if (!scalar_prim_remap.empty()) {
-          auto f_sub = [&scalar_prim_remap](
-                           const Var &v, TVMFFIDefRegionKind kind)
+          auto f_sub = [&scalar_prim_remap](const Var &v,
+                                            TVMFFIDefRegionKind kind)
               -> ffi::Expected<ffi::UnchangedOr<Any>> {
-            if (kind != kTVMFFIDefRegionKindNone) return ffi::Unchanged();
+            if (kind != kTVMFFIDefRegionKindNone)
+              return ffi::Unchanged();
             if (auto repl = scalar_prim_remap.Get(v)) {
               return Any(*std::move(repl));
             }
@@ -742,8 +746,8 @@ class HostDeviceSplitter : public StmtExprMutator {
     // Substitute captured vars in the device body.
     {
       auto remapper = ffi::make_object<DeviceVarRemapper>(full_var_remap);
-      body = remapper->Mutate(body, InplaceMode::kDisallow)
-                 .ValueOrUnchanged(body);
+      body =
+          remapper->Mutate(body, InplaceMode::kDisallow).ValueOrUnchanged(body);
     }
 
     bool can_propagate_errors = [&]() {
@@ -845,7 +849,8 @@ class HostDeviceSplitter : public StmtExprMutator {
       for (const auto &[k, v] : ascend_buffer_addresses_) {
         remapped_addrs.Set(remap_device_var(k), v);
       }
-      device_attrs.Set(tl::attr::kAscendBufferAddresses, std::move(remapped_addrs));
+      device_attrs.Set(tl::attr::kAscendBufferAddresses,
+                       std::move(remapped_addrs));
     }
     if (has_aiv_storage_map_ || !aiv_storage_map_.empty()) {
       Map<Var, IntImm> remapped_aiv;
@@ -869,11 +874,12 @@ class HostDeviceSplitter : public StmtExprMutator {
     if (auto has_tma = cur_func_->attrs->dict.Get(tl::kHasTMA)) {
       device_attrs.Set(tl::kHasTMA, has_tma.value());
     }
-    if (auto min_blocks = cur_func_->attrs->dict.Get(tl::attr::kMinBlocksPerSM)) {
+    if (auto min_blocks =
+            cur_func_->attrs->dict.Get(tl::attr::kMinBlocksPerSM)) {
       device_attrs.Set(tl::attr::kMinBlocksPerSM, min_blocks.value());
     }
-    if (auto launch_params = cur_func_->attrs->dict.Get(
-            tirx::attr::kKernelLaunchParams.name)) {
+    if (auto launch_params =
+            cur_func_->attrs->dict.Get(tirx::attr::kKernelLaunchParams.name)) {
       device_attrs.Set(tirx::attr::kKernelLaunchParams.name,
                        launch_params.value());
     }
@@ -915,8 +921,7 @@ class HostDeviceSplitter : public StmtExprMutator {
             {StringImm("Error executing compute kernel")});
         return SeqStmt({Bind(kernel_error_code, kernel_call), assert_success});
       }
-      return Evaluate(
-          Call(PrimType::Void(), kernel_symbol_global, call_args));
+      return Evaluate(Call(PrimType::Void(), kernel_symbol_global, call_args));
     }();
     return WrapHostCallWithRuntimeChecks(std::move(host_call),
                                          host_runtime_checks);
@@ -940,13 +945,13 @@ class HostDeviceSplitter : public StmtExprMutator {
   std::vector<HostAssumeInfo> host_assumes_;
 };
 
-}  // namespace
+} // namespace
 
-tirx::Function SplitHostDevice(
-    tirx::Function func, IRModule *device_mod,
-    std::function<GlobalVar(Optional<String>)> var_supply) {
-  auto splitter =
-      ffi::make_object<HostDeviceSplitter>(device_mod, std::move(var_supply), func);
+tirx::Function
+SplitHostDevice(tirx::Function func, IRModule *device_mod,
+                std::function<GlobalVar(Optional<String>)> var_supply) {
+  auto splitter = ffi::make_object<HostDeviceSplitter>(
+      device_mod, std::move(var_supply), func);
 
   // Propagate non-restrict parameter list from host func to device kernels.
   if (auto opt = func->GetAttr<Array<Var>>(tl::attr::kNonRestrictParams)) {
@@ -973,13 +978,15 @@ tirx::Function SplitHostDevice(
   }
   // Propagate Ascend on-chip buffer contracts onto the device kernel and strip
   // them from the host wrapper once a device split actually occurs.
-  if (auto opt = func->GetAttr<Map<Var, IntImm>>(tl::attr::kAscendBufferAddresses)) {
+  if (auto opt =
+          func->GetAttr<Map<Var, IntImm>>(tl::attr::kAscendBufferAddresses)) {
     splitter->SetAscendBufferAddresses(opt.value());
   }
   if (auto opt = func->GetAttr<Map<Var, IntImm>>(tl::attr::kAivStorageMap)) {
     splitter->SetAivStorageMap(opt.value());
   }
-  if (auto opt = func->GetAttr<Map<Var, Array<Var>>>(tl::attr::kBufferAliasMap)) {
+  if (auto opt =
+          func->GetAttr<Map<Var, Array<Var>>>(tl::attr::kBufferAliasMap)) {
     splitter->SetBufferAliasMap(opt.value());
   }
 
@@ -999,12 +1006,13 @@ tirx::Function SplitHostDevice(
     func.CopyOnWrite()->body = SeqStmt(std::move(split_body));
     did_split = true;
   } else {
-    auto body_result = splitter->Mutate(
-        func->body,
-        func.unique() ? InplaceMode::kAllow : InplaceMode::kDisallow);
+    auto body_result =
+        splitter->Mutate(func->body, func.unique() ? InplaceMode::kAllow
+                                                   : InplaceMode::kDisallow);
     did_split = splitter->found_device_region();
     if (!body_result.UnchangedOrSameAs(func->body)) {
-      func.CopyOnWrite()->body = SeqStmt(std::move(body_result).ValueUnchecked());
+      func.CopyOnWrite()->body =
+          SeqStmt(std::move(body_result).ValueUnchecked());
     } else if (!splitter->found_device_region() &&
                default_device_target.has_value()) {
       if (func->GetAttr(tirx::attr::kIsEntryFunc).value_or(false) &&
@@ -1019,11 +1027,10 @@ tirx::Function SplitHostDevice(
     }
   }
   if (did_split && func->attrs.defined()) {
-    for (const char *key : {tl::attr::kNonRestrictParams, "cluster_dims",
-                            tl::kSmemAlignmentMap,
-                            tl::attr::kAscendBufferAddresses,
-                            tl::attr::kAivStorageMap,
-                            tl::attr::kBufferAliasMap}) {
+    for (const char *key :
+         {tl::attr::kNonRestrictParams, "cluster_dims", tl::kSmemAlignmentMap,
+          tl::attr::kAscendBufferAddresses, tl::attr::kAivStorageMap,
+          tl::attr::kBufferAliasMap}) {
       if (func->attrs->dict.count(key) > 0) {
         func = tvm::WithoutAttr(std::move(func), key);
       }
@@ -1047,7 +1054,8 @@ tvm::transform::Pass SplitHostDevice() {
     for (const auto &[gvar, base_func] : mod->functions) {
       if (auto opt = base_func.as<tirx::Function>()) {
         tirx::Function func = opt.value();
-        if (func->GetAttr(tvm::attr::kDeclaration).value_or(false)) continue;
+        if (func->GetAttr(tvm::attr::kDeclaration).value_or(false))
+          continue;
 
         auto global_symbol = func->GetAttr(tvm::attr::kGlobalSymbol);
         String name_prefix = global_symbol.value_or(gvar->name_hint);
@@ -1078,6 +1086,6 @@ TVM_FFI_STATIC_INIT_BLOCK() {
   refl::GlobalDef().def("tl.transform.SplitHostDevice", SplitHostDevice);
 }
 
-}  // namespace transform
-}  // namespace tl
-}  // namespace tvm
+} // namespace transform
+} // namespace tl
+} // namespace tvm

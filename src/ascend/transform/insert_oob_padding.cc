@@ -51,9 +51,9 @@
 #include "op/gemm.h"
 #include "op/gemm_blockscaled.h"
 #include "op/operator.h"
+#include "op/tl_ops.h"
 #include "op/utils.h"
 #include "support/analyzer_context.h"
-#include "op/tl_ops.h"
 #include "support/prim_expr_utils.h"
 
 namespace tvm {
@@ -155,9 +155,8 @@ std::vector<Stmt> MakeL1PaddingStmts(const AscendCopyNode *copy,
   return stmts;
 }
 
-using VarAxisMap =
-    std::unordered_map<Var, LogicalAxis, ffi::ObjectPtrHash,
-                       ffi::ObjectPtrEqual>;
+using VarAxisMap = std::unordered_map<Var, LogicalAxis, ffi::ObjectPtrHash,
+                                      ffi::ObjectPtrEqual>;
 
 void SetKAxis(VarAxisMap *axes, const TensorVar &buffer, LogicalAxis axis) {
   auto [it, inserted] = axes->emplace(buffer, axis);
@@ -310,7 +309,8 @@ ffi::Optional<Stmt> MakeMxKTailFill(const Copy &copy,
       << "Ascend MX K-tail fill requires the L1 K allocation extent to "
          "be divisible by 64, got "
       << shape_k << " for buffer " << copy->dst->name << " with shape "
-      << copy->dst.shape() << " and layout kind " << static_cast<int>(info.kind);
+      << copy->dst.shape() << " and layout kind "
+      << static_cast<int>(info.kind);
 
   bool is_k_major = semantic_k_axis == info.c0_axis;
 
@@ -318,8 +318,8 @@ ffi::Optional<Stmt> MakeMxKTailFill(const Copy &copy,
   PrimExpr needs_fill{ffi::UnsafeInit{}};
   if (is_k_major) {
     int64_t c0 = 256 / dst_dtype.bits();
-    PrimExpr padded_k = analyzer->Simplify(
-        tvm::floordiv(actual_k + C(c0 - 1), C(c0)) * C(c0));
+    PrimExpr padded_k =
+        analyzer->Simplify(tvm::floordiv(actual_k + C(c0 - 1), C(c0)) * C(c0));
     needs_fill = analyzer->Simplify(padded_k < k64);
     fill_region.Set(k_axis, Range::FromMinExtent(
                                 padded_k, analyzer->Simplify(k64 - padded_k)));
@@ -341,8 +341,7 @@ ffi::Optional<Stmt> MakeMxKTailFill(const Copy &copy,
   if (prim::IsZero(needs_fill) || analyzer->CanProve(prim::Not(needs_fill)))
     return std::nullopt;
 
-  Stmt fill =
-      ascend::MakeL1Fill(copy->dst, fill_region, MakeZero(dst_dtype));
+  Stmt fill = ascend::MakeL1Fill(copy->dst, fill_region, MakeZero(dst_dtype));
   if (!analyzer->CanProve(needs_fill))
     fill = If(needs_fill, SeqStmt(std::move(fill)));
   return fill;
@@ -381,9 +380,9 @@ private:
 
   ffi::UnchangedOr<Stmt> Mutate_(const RegionStmtObj *op,
                                  ffi::InplaceMode mode) final {
-    const bool is_task =
-        op->op.same_as(region_op::code_block()) && op->attrs.defined() &&
-        op->attrs->dict.Get(attr::kAscendTask).has_value();
+    const bool is_task = op->op.same_as(region_op::code_block()) &&
+                         op->attrs.defined() &&
+                         op->attrs->dict.Get(attr::kAscendTask).has_value();
     LayoutMap saved = layout_map_;
     VarAxisMap saved_mx_l1_k_axes = mx_l1_k_axes_;
     if (op->attrs.defined()) {
@@ -443,10 +442,9 @@ private:
           0, MakeRegionExpr(call->args[0], copy->src, bounded.src, src_mask));
       new_args.Set(
           1, MakeRegionExpr(call->args[1], copy->dst, bounded.dst, dst_mask));
-      copy_stmt = Evaluate(
-          Call(call->ty, call->op, std::move(new_args), call->attrs,
-               call->ty_args, call->loc),
-          op->loc);
+      copy_stmt = Evaluate(Call(call->ty, call->op, std::move(new_args),
+                                call->attrs, call->ty_args, call->loc),
+                           op->loc);
     }
 
     std::vector<Stmt> fills =

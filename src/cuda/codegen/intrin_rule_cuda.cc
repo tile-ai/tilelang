@@ -22,24 +22,24 @@ using tirx::FLowerIntrinsic;
 using namespace ffi;
 
 struct CUDAMath {
-  std::string operator()(const PrimType& t, std::string name) const {
+  std::string operator()(const PrimType &t, std::string name) const {
     if (t.MatchesCode(DLDataTypeCode::kDLFloat)) {
       switch (t.bits()) {
-        case 64:
-          return name;
-        case 32:
-          return name + 'f';
-        case 16: {
-          if (name == "fabs") {
-            return "__habs";
-          } else if (name == "round") {
-            return "hrint";
-          } else {
-            return "h" + name;
-          }
+      case 64:
+        return name;
+      case 32:
+        return name + 'f';
+      case 16: {
+        if (name == "fabs") {
+          return "__habs";
+        } else if (name == "round") {
+          return "hrint";
+        } else {
+          return "h" + name;
         }
-        default:
-          return "";
+      }
+      default:
+        return "";
       }
     } else if (t.MatchesCode(DLDataTypeCode::kDLBfloat) && t.bits() == 16) {
       if (name == "fabs") {
@@ -49,29 +49,31 @@ struct CUDAMath {
       } else {
         return "h" + name;
       }
-    } else if (t.MatchesCode(DLDataTypeCode::kDLInt) || t.MatchesCode(DLDataTypeCode::kDLUInt)) {
+    } else if (t.MatchesCode(DLDataTypeCode::kDLInt) ||
+               t.MatchesCode(DLDataTypeCode::kDLUInt)) {
       switch (t.bits()) {
-        case 32:
-          return "__" + name;
-        case 64:
-          return "__" + name + "ll";
-        default:
-          return "";
+      case 32:
+        return "__" + name;
+      case 64:
+        return "__" + name + "ll";
+      default:
+        return "";
       }
     }
     return "";
   }
 };
 
-static PrimExpr DispatchCUDAPopcount(const PrimExpr& e, const Target& target) {
+static PrimExpr DispatchCUDAPopcount(const PrimExpr &e, const Target &target) {
   (void)target;
-  const auto* call = e.as<CallObj>();
+  const auto *call = e.as<CallObj>();
   ICHECK(call != nullptr);
   ICHECK_EQ(call->args.size(), 1U);
   PrimExpr orig_arg = call->args[0].as_or_throw<PrimExpr>();
   PrimType dtype = orig_arg.ty();
   const int bits = dtype.bits();
-  if ((!dtype.MatchesCode(DLDataTypeCode::kDLInt) && !dtype.MatchesCode(DLDataTypeCode::kDLUInt)) ||
+  if ((!dtype.MatchesCode(DLDataTypeCode::kDLInt) &&
+       !dtype.MatchesCode(DLDataTypeCode::kDLUInt)) ||
       (bits != 8 && bits != 16 && bits != 32 && bits != 64)) {
     return e;
   }
@@ -90,19 +92,21 @@ static PrimExpr DispatchCUDAPopcount(const PrimExpr& e, const Target& target) {
 
 TVM_FFI_STATIC_INIT_BLOCK() {
   OpDef("prim.popcount")
-      .set_attr<FLowerIntrinsic>("cuda.FLowerIntrinsic", DispatchCUDAPopcount, /*override=*/true);
+      .set_attr<FLowerIntrinsic>("cuda.FLowerIntrinsic", DispatchCUDAPopcount,
+                                 /*override=*/true);
 
-  const char* kMathOps[] = {
-      "prim.asin",   "prim.acos",  "prim.asinh",  "prim.acosh",
-      "prim.atanh",  "prim.log1p", "prim.atan2",  "prim.hypot",
+  const char *kMathOps[] = {
+      "prim.asin",     "prim.acos",  "prim.asinh",     "prim.acosh",
+      "prim.atanh",    "prim.log1p", "prim.atan2",     "prim.hypot",
       "prim.copysign", "prim.ldexp", "prim.nextafter",
   };
-  for (const char* op_name : kMathOps) {
-    OpDef(op_name).set_attr<FLowerIntrinsic>(
-        "cuda.FLowerIntrinsic", DispatchPureExtern<CUDAMath>, /*override=*/true);
+  for (const char *op_name : kMathOps) {
+    OpDef(op_name).set_attr<FLowerIntrinsic>("cuda.FLowerIntrinsic",
+                                             DispatchPureExtern<CUDAMath>,
+                                             /*override=*/true);
   }
 }
 
-}  // namespace intrin
-}  // namespace codegen
-}  // namespace tvm
+} // namespace intrin
+} // namespace codegen
+} // namespace tvm

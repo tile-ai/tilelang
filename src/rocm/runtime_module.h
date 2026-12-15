@@ -25,11 +25,12 @@ namespace tl {
  * \brief Construct a runnable ROCm Module backed by libstub_hip (or direct
  *        libamdhip64 when stubs are disabled).
  */
-TL_DLL ffi::Module CreateTLROCmModule(ffi::Bytes code, ffi::String fmt,
-                                      std::vector<TLKernelMeta> kernels,
-                                      ffi::Map<ffi::String, ffi::String> source);
+TL_DLL ffi::Module
+CreateTLROCmModule(ffi::Bytes code, ffi::String fmt,
+                   std::vector<TLKernelMeta> kernels,
+                   ffi::Map<ffi::String, ffi::String> source);
 
-}  // namespace tl
-}  // namespace tvm
+} // namespace tl
+} // namespace tvm
 
-#endif  // TILELANG_ROCM_RUNTIME_MODULE_H_
+#endif // TILELANG_ROCM_RUNTIME_MODULE_H_

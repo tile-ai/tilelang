@@ -49,8 +49,7 @@ For MakeSIMTLoop(const AtomicAddNode &op, AnalyzerContext *analyzer) {
   Optional<TensorRegion> src_region;
   if (!op.src_value.has_value()) {
     ICHECK(op.src.has_value());
-    src_region =
-        TensorRegion(op.src.value(), op.src_range, TensorRegionType());
+    src_region = TensorRegion(op.src.value(), op.src_range, TensorRegionType());
   }
   backend::AtomicSIMTIndexMap index_map = backend::MakeAtomicSIMTIndexMap(
       op.GetElemOp(), TensorRegion(op.dst, op.dst_range, TensorRegionType()),

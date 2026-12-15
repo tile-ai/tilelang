@@ -81,8 +81,9 @@ private:
 
     if (has_layout) {
       // This is the outermost parallel loop with layout annotation
-      auto loop_layout =
-          op->annotations.Get(attr::kParallelLoopLayout).value().cast<Fragment>();
+      auto loop_layout = op->annotations.Get(attr::kParallelLoopLayout)
+                             .value()
+                             .cast<Fragment>();
 
       // Validate that layout's InputDim matches the number of nested parallel
       // loops

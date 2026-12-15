@@ -13,10 +13,10 @@
 #include "backend/common/target_utils.h"
 #include "layout/layout.h"
 #include "oob_padding.h"
+#include "op/tl_ops.h"
 #include "op/utils.h"
 #include "support/analyzer_context.h"
 #include "support/check.h"
-#include "op/tl_ops.h"
 #include "support/prim_expr_utils.h"
 #include "support/printer_utils.h"
 #include "transform/common/access_ptr_utils.h"
@@ -260,11 +260,10 @@ L0CopyRegions GetL1ToL0CopyRegions(const AscendCopyNode &op,
            "capacity";
     auto require_multiple = [&](const PrimExpr &value, int multiple,
                                 const char *parameter) {
-      TVM_FFI_CHECK(
-          analyzer->CanProveEqual(
-              tvm::floormod(value, MakeConst(value.ty(), multiple)),
-              MakeZero(value.ty())),
-          ValueError)
+      TVM_FFI_CHECK(analyzer->CanProveEqual(
+                        tvm::floormod(value, MakeConst(value.ty(), multiple)),
+                        MakeZero(value.ty())),
+                    ValueError)
           << "Ascend L1->L0 copy of " << op.src->name << " (" << op.src.dtype()
           << ") requires " << parameter << " to be divisible by " << multiple
           << ", got " << value
@@ -338,10 +337,10 @@ L0CopyRegions GetL1ToL0CopyRegions(const AscendCopyNode &op,
       int c0 = AscendC0(op.src.dtype().bits());
       require_multiple(m_step, c0 > 16 ? c0 / 16 : 1, "m_step");
       require_multiple(k_step, c0 < 16 ? 16 / c0 : 1, "k_step");
-      written_outer0 = tvm::floordiv(
-          m_step * MakeConst(m_step.ty(), 16), MakeConst(m_step.ty(), c0));
-      written_outer1 = tvm::floordiv(
-          k_step * MakeConst(k_step.ty(), c0), MakeConst(k_step.ty(), 16));
+      written_outer0 = tvm::floordiv(m_step * MakeConst(m_step.ty(), 16),
+                                     MakeConst(m_step.ty(), c0));
+      written_outer1 = tvm::floordiv(k_step * MakeConst(k_step.ty(), c0),
+                                     MakeConst(k_step.ty(), 16));
     }
     TVM_FFI_CHECK(
         analyzer->CanProve(written_outer0 <= dst_region.outer0->extent) &&
@@ -556,11 +555,11 @@ Stmt LowerDMACopy(const AscendCopyNode &op, const LowerArgs &T,
                                 l2_cache_ctrl, plan_src_stride_bytes,
                                 plan_dst_stride_bytes});
       } else if (plan_single_row) {
-        call = Call(PrimType::Void(), ascend_copy_gm_to_ubuf(),
-                    Array<Expr>{plan_dst_ptr, plan_src_ptr, sid, I(1),
-                                plan_total_bytes, zero, zero, zero,
-                                l2_cache_ctrl, plan_total_bytes,
-                                plan_total_bytes});
+        call =
+            Call(PrimType::Void(), ascend_copy_gm_to_ubuf(),
+                 Array<Expr>{plan_dst_ptr, plan_src_ptr, sid, I(1),
+                             plan_total_bytes, zero, zero, zero, l2_cache_ctrl,
+                             plan_total_bytes, plan_total_bytes});
       } else {
         call = Call(PrimType::Void(), ascend_copy_gm_to_ubuf(),
                     Array<Expr>{plan_dst_ptr, plan_src_ptr, sid, plan.n_rows,
@@ -652,9 +651,9 @@ Stmt LowerDMACopy(const AscendCopyNode &op, const LowerArgs &T,
       physical_inner_elems =
           Float4StorageBytes(valid_inner_elems, op.src.dtype());
       physical_dtype = "int8_t";
-      src_ptr = NormalizeFloat4ByteViewPtr(op.src, src_ptr, src_region.offset,
-                                           src_region_elements,
-                                           op.src_storage_dtype);
+      src_ptr =
+          NormalizeFloat4ByteViewPtr(op.src, src_ptr, src_region.offset,
+                                     src_region_elements, op.src_storage_dtype);
     }
 
     PrimExpr transpose_flag = I(needs_transpose ? 1 : 0);
@@ -693,8 +692,10 @@ Stmt LowerDMACopy(const AscendCopyNode &op, const LowerArgs &T,
 
   } else if (dma_path == DMAPath::kL1ToL0A || dma_path == DMAPath::kL1ToL0B) {
     L0CopyRegions regions = GetL1ToL0CopyRegions(op, T.layout_map, analyzer);
-    ffi::Optional<Layout> src_layout = FindLayoutForBuffer(T.layout_map, op.src);
-    ffi::Optional<Layout> dst_layout = FindLayoutForBuffer(T.layout_map, op.dst);
+    ffi::Optional<Layout> src_layout =
+        FindLayoutForBuffer(T.layout_map, op.src);
+    ffi::Optional<Layout> dst_layout =
+        FindLayoutForBuffer(T.layout_map, op.dst);
     AscendFractalLayoutInfo src_info, dst_info;
     ICHECK(
         TryExtractAscendFractalLayout(src_layout.value(), op.src, &src_info));
@@ -765,12 +766,11 @@ Stmt LowerDMACopy(const AscendCopyNode &op, const LowerArgs &T,
     if (op.l0_pitch.has_value()) {
       PrimExpr compact_pitch = op.l0_pitch.value();
       auto nonempty_copy = analyzer->WithConstraint(has_data);
-      TVM_FFI_CHECK(
-          analyzer->CanProve(compact_src_region.outer1->extent <=
-                             compact_pitch) &&
-              analyzer->CanProve(compact_pitch <= info.outer1,
-                                 sym::ProofStrength::kSymbolicBound),
-          ValueError)
+      TVM_FFI_CHECK(analyzer->CanProve(compact_src_region.outer1->extent <=
+                                       compact_pitch) &&
+                        analyzer->CanProve(compact_pitch <= info.outer1,
+                                           sym::ProofStrength::kSymbolicBound),
+                    ValueError)
           << "Ascend L0C copy l0_pitch must cover the source region and fit "
              "capacity";
       loop_src_stride = compact_pitch * info.row_frac;
@@ -797,8 +797,8 @@ Stmt LowerDMACopy(const AscendCopyNode &op, const LowerArgs &T,
           TryExtractAscendFractalLayout(ub_layout.value(), op.dst, &dst_info));
       TVM_FFI_CHECK(dst_info.c0_axis == LogicalAxis::kCol &&
                         dst_info.row16_axis == LogicalAxis::kRow &&
-                        analyzer->CanProveEqual(dst_info.c0,
-                                                MakeConst(dst_info.c0.ty(), 16)),
+                        analyzer->CanProveEqual(
+                            dst_info.c0, MakeConst(dst_info.c0.ty(), 16)),
                     ValueError)
           << "Ascend NZ L0C->UB requires 16-column NZ panels on "
           << op.dst->name << "; use make_ascend_l0c_layout.";
@@ -812,11 +812,10 @@ Stmt LowerDMACopy(const AscendCopyNode &op, const LowerArgs &T,
         PrimExpr stride = MakeOne(
             dst_strides.empty() ? PrimType::Int(32) : dst_strides.back().ty());
         for (int i = static_cast<int>(dst_shape.size()) - 1; i >= 0; --i) {
-          TVM_FFI_CHECK(
-              analyzer->CanProveEqual(dst_shape[i],
-                                      MakeOne(dst_shape[i].ty())) ||
-                  analyzer->CanProveEqual(dst_strides[i], stride),
-              ValueError)
+          TVM_FFI_CHECK(analyzer->CanProveEqual(dst_shape[i],
+                                                MakeOne(dst_shape[i].ty())) ||
+                            analyzer->CanProveEqual(dst_strides[i], stride),
+                        ValueError)
               << "Ascend NZ L0C->UB requires dense logical strides; express "
                  "padding in the UB buffer shape instead of explicit strides.";
           stride = stride * prim::cast(dst_shape[i], stride.ty());
@@ -826,8 +825,7 @@ Stmt LowerDMACopy(const AscendCopyNode &op, const LowerArgs &T,
       PrimExpr dst_back_begin = dst_range.back()->begin;
       TVM_FFI_CHECK(
           analyzer->CanProveEqual(
-              tvm::floormod(dst_back_begin,
-                            MakeConst(dst_back_begin.ty(), 16)),
+              tvm::floormod(dst_back_begin, MakeConst(dst_back_begin.ty(), 16)),
               MakeZero(dst_back_begin.ty())) &&
               analyzer->CanProveEqual(
                   tvm::floormod(dst_inner.size,
@@ -849,36 +847,37 @@ Stmt LowerDMACopy(const AscendCopyNode &op, const LowerArgs &T,
             dst_row_stride * prim::cast(physical_shape[i], dst_row_stride.ty());
     }
     PrimExpr dual_dst_ctl_val = I(dual_dst_ctl);
-    PrimExpr unit_flag_ctl_val = prim::cast(op.unit_flag_ctl, PrimType::Int(32));
+    PrimExpr unit_flag_ctl_val =
+        prim::cast(op.unit_flag_ctl, PrimType::Int(32));
     PrimExpr sub_blockid_val = prim::cast(op.sub_blockid, PrimType::Int(32));
     call = Call(PrimType::Void(), ascend_copy_matrix_cc_to_ub(),
-                Array<Expr>{
-                    dst_ptr,
-                    src_ptr,
-                    sid,
-                    copy_inner,
-                    copy_rows,
-                    dst_row_stride,
-                    loop_src_stride,
-                    dual_dst_ctl_val,
-                    sub_blockid_val,   // sub_blockid
-                    zero,              // clip_relu_pre
-                    unit_flag_ctl_val, // unit_flag_ctl
-                    I(GetCCQuantPre(op.src.dtype(), op.dst.dtype())), // quant_pre
-                    zero,                                             // relu_pre
-                    zero,                                             // split_en
-                    I(nz_output ? 0 : 1),                             // NZ2ND_en
-                    zero,                                             // quant_post
-                    zero,                                             // relu_post
-                    zero,   // clip_relu_post
-                    zero,   // loop_enhance_en
-                    zero,   // eltwise_op
-                    zero,   // eltwise_antq_en
-                    zero,   // loop_enhance_merge_en
-                    zero,   // C0_pad_en
-                    zero,   // wino_post_en
-                    zero,   // broadcast_en
-                    zero}); // NZ2DN_en
+                Array<Expr>{dst_ptr,
+                            src_ptr,
+                            sid,
+                            copy_inner,
+                            copy_rows,
+                            dst_row_stride,
+                            loop_src_stride,
+                            dual_dst_ctl_val,
+                            sub_blockid_val,   // sub_blockid
+                            zero,              // clip_relu_pre
+                            unit_flag_ctl_val, // unit_flag_ctl
+                            I(GetCCQuantPre(op.src.dtype(),
+                                            op.dst.dtype())), // quant_pre
+                            zero,                             // relu_pre
+                            zero,                             // split_en
+                            I(nz_output ? 0 : 1),             // NZ2ND_en
+                            zero,                             // quant_post
+                            zero,                             // relu_post
+                            zero,                             // clip_relu_post
+                            zero,                             // loop_enhance_en
+                            zero,                             // eltwise_op
+                            zero,                             // eltwise_antq_en
+                            zero,   // loop_enhance_merge_en
+                            zero,   // C0_pad_en
+                            zero,   // wino_post_en
+                            zero,   // broadcast_en
+                            zero}); // NZ2DN_en
   } else if (dma_path == DMAPath::kUBToL1) {
     ICHECK(!op.nd2nz)
         << "Ascend nd2nz UB->L1 copy must be emitted directly from the Python "
@@ -925,9 +924,9 @@ Stmt LowerDMACopy(const AscendCopyNode &op, const LowerArgs &T,
         << " ranges " << src_range << ".";
     PrimExpr n_burst_val =
         tvm::floordiv(raw_total_bytes, MakeConst(raw_total_bytes.ty(), 32));
-    call = Call(PrimType::Void(), ascend_copy_ubuf_to_cbuf(),
-                Array<Expr>{dst_ptr, src_ptr, zero, n_burst_val, I(1), zero,
-                            zero});
+    call = Call(
+        PrimType::Void(), ascend_copy_ubuf_to_cbuf(),
+        Array<Expr>{dst_ptr, src_ptr, zero, n_burst_val, I(1), zero, zero});
   } else if (dma_path == DMAPath::kL0CToGM) {
     StridedLayout src_layout = NormalizeTrailingMTE2DLayout(
         op.src, src_range, analyzer, "Ascend L0C->GM source");
@@ -958,12 +957,11 @@ Stmt LowerDMACopy(const AscendCopyNode &op, const LowerArgs &T,
     if (op.l0_pitch.has_value()) {
       PrimExpr compact_pitch = op.l0_pitch.value();
       auto nonempty_copy = analyzer->WithConstraint(has_data);
-      TVM_FFI_CHECK(
-          analyzer->CanProve(compact_src_region.outer1->extent <=
-                             compact_pitch) &&
-              analyzer->CanProve(compact_pitch <= info.outer1,
-                                 sym::ProofStrength::kSymbolicBound),
-          ValueError)
+      TVM_FFI_CHECK(analyzer->CanProve(compact_src_region.outer1->extent <=
+                                       compact_pitch) &&
+                        analyzer->CanProve(compact_pitch <= info.outer1,
+                                           sym::ProofStrength::kSymbolicBound),
+                    ValueError)
           << "Ascend L0C copy l0_pitch must cover the source region and fit "
              "capacity";
       loop_src_stride = compact_pitch * info.row_frac;
@@ -980,35 +978,35 @@ Stmt LowerDMACopy(const AscendCopyNode &op, const LowerArgs &T,
         << src_row.size << "x" << src_inner.size << " and destination "
         << dst_row.size << "x" << dst_inner.size << ".";
     PrimExpr dst_row_stride = prim::cast(dst_row.stride, PrimType::Int(32));
-    PrimExpr unit_flag_ctl_val = prim::cast(op.unit_flag_ctl, PrimType::Int(32));
-    call =
-        Call(PrimType::Void(), ascend_copy_matrix_cc_to_gm(),
-             Array<Expr>{
-                 dst_ptr,
-                 src_ptr,
-                 sid,
-                 dst_inner.size,
-                 dst_row.size,
-                 dst_row_stride,
-                 loop_src_stride,
-                 I(op.L2CacheCtrlOr(0)), // [7] l2_cache_ctl
-                 zero,                   // [8] clip_relu_pre
-                 unit_flag_ctl_val,      // [9] unit_flag_ctl
-                 I(GetCCQuantPre(op.src.dtype(), op.dst.dtype())), // [10] quant_pre
-                 zero,                                             // [11] relu_pre
-                 zero,                                             // [12] split_en
-                 I(1),                                             // [13] NZ2ND_en
-                 zero,                                             // [14] quant_post
-                 zero,                                             // [15] relu_post
-                 zero,   // [16] clip_relu_post
-                 zero,   // [17] loop_enhance_en
-                 zero,   // [18] eltwise_op
-                 zero,   // [19] eltwise_antq_en
-                 zero,   // [20] loop_enhance_merge_en
-                 zero,   // [21] C0_pad_en
-                 zero,   // [22] wino_post_en
-                 zero,   // [23] broadcast_en
-                 zero}); // [24] NZ2DN_en
+    PrimExpr unit_flag_ctl_val =
+        prim::cast(op.unit_flag_ctl, PrimType::Int(32));
+    call = Call(PrimType::Void(), ascend_copy_matrix_cc_to_gm(),
+                Array<Expr>{dst_ptr,
+                            src_ptr,
+                            sid,
+                            dst_inner.size,
+                            dst_row.size,
+                            dst_row_stride,
+                            loop_src_stride,
+                            I(op.L2CacheCtrlOr(0)), // [7] l2_cache_ctl
+                            zero,                   // [8] clip_relu_pre
+                            unit_flag_ctl_val,      // [9] unit_flag_ctl
+                            I(GetCCQuantPre(op.src.dtype(),
+                                            op.dst.dtype())), // [10] quant_pre
+                            zero,                             // [11] relu_pre
+                            zero,                             // [12] split_en
+                            I(1),                             // [13] NZ2ND_en
+                            zero,                             // [14] quant_post
+                            zero,                             // [15] relu_post
+                            zero,   // [16] clip_relu_post
+                            zero,   // [17] loop_enhance_en
+                            zero,   // [18] eltwise_op
+                            zero,   // [19] eltwise_antq_en
+                            zero,   // [20] loop_enhance_merge_en
+                            zero,   // [21] C0_pad_en
+                            zero,   // [22] wino_post_en
+                            zero,   // [23] broadcast_en
+                            zero}); // [24] NZ2DN_en
   } else {
     LOG(FATAL) << "Unknown Ascend DMA path";
   }
@@ -1058,7 +1056,8 @@ Stmt LowerMxSfLoad(const AscendCopyNode &op, const LowerArgs &T,
   ICHECK_EQ(data_shape.size(), ndim)
       << "L0 SF and bound data allocation must preserve the same leading axes";
   AscendFractalLayoutInfo data_info;
-  ffi::Optional<Layout> data_layout = FindLayoutForBuffer(T.layout_map, data_buf);
+  ffi::Optional<Layout> data_layout =
+      FindLayoutForBuffer(T.layout_map, data_buf);
   ICHECK(
       data_layout.has_value() &&
       TryExtractAscendFractalLayout(data_layout.value(), data_buf, &data_info))
@@ -1071,9 +1070,9 @@ Stmt LowerMxSfLoad(const AscendCopyNode &op, const LowerArgs &T,
     data_ranges.push_back(dst_range[i]);
   }
   PrimExpr mn = dst_range[ndim - 2]->extent;
-  PrimExpr k = dst_range[ndim - 1]->extent *
-               MakeConst(dst_range[ndim - 1]->extent.ty(),
-                         4 * handle.dtype().bits());
+  PrimExpr k =
+      dst_range[ndim - 1]->extent *
+      MakeConst(dst_range[ndim - 1]->extent.ty(), 4 * handle.dtype().bits());
   data_ranges.push_back(Range::FromMinExtent(
       I(0), data_info.c0_axis == LogicalAxis::kCol ? mn : k));
   data_ranges.push_back(Range::FromMinExtent(
@@ -1108,27 +1107,25 @@ Stmt LowerMxSfLoad(const AscendCopyNode &op, const LowerArgs &T,
   PrimExpr sf_src_stride = sf_info.outer1;
   PrimExpr sf_dst_ext = dst_range[ndim - 1]->extent;
   PrimExpr sf_c0 = prim::cast(sf_info.c0, sf_dst_ext.ty());
-  PrimExpr sf_dst_stride = tvm::floordiv(
-      sf_dst_ext + sf_c0 - MakeOne(sf_dst_ext.ty()), sf_c0);
+  PrimExpr sf_dst_stride =
+      tvm::floordiv(sf_dst_ext + sf_c0 - MakeOne(sf_dst_ext.ty()), sf_c0);
   {
     auto nonempty_copy = analyzer->WithConstraint(has_data);
     size_t src_ndim = src_range.size();
     PrimExpr src_row_begin = src_range[src_ndim - 2]->begin;
     PrimExpr src_col_begin = src_range[src_ndim - 1]->begin;
-    ICHECK(
-        analyzer->CanProveEqual(
-            tvm::floormod(src_row_begin, MakeConst(src_row_begin.ty(), 16)),
-            MakeZero(src_row_begin.ty())) &&
-        analyzer->CanProveEqual(
-            tvm::floormod(src_col_begin,
-                          prim::cast(sf_info.c0, src_col_begin.ty())),
-            MakeZero(src_col_begin.ty())))
+    ICHECK(analyzer->CanProveEqual(
+               tvm::floormod(src_row_begin, MakeConst(src_row_begin.ty(), 16)),
+               MakeZero(src_row_begin.ty())) &&
+           analyzer->CanProveEqual(
+               tvm::floormod(src_col_begin,
+                             prim::cast(sf_info.c0, src_col_begin.ty())),
+               MakeZero(src_col_begin.ty())))
         << "L0 SF source origin must align to 16 MN rows and a scale pair";
-    ICHECK(
-        analyzer->CanProveEqual(
-            sf_m_step, tvm::floordiv(mn + MakeConst(mn.ty(), 15),
-                                     MakeConst(mn.ty(), 16))) &&
-        analyzer->CanProveEqual(sf_k_step, sf_dst_stride))
+    ICHECK(analyzer->CanProveEqual(sf_m_step,
+                                   tvm::floordiv(mn + MakeConst(mn.ty(), 15),
+                                                 MakeConst(mn.ty(), 16))) &&
+           analyzer->CanProveEqual(sf_k_step, sf_dst_stride))
         << "L0 SF source and compact destination region must cover the same "
            "physical scale groups";
     for (size_t i = ndim - 2; i < ndim; ++i) {
@@ -1137,10 +1134,10 @@ Stmt LowerMxSfLoad(const AscendCopyNode &op, const LowerArgs &T,
     }
   }
 
-  Stmt stmt = Evaluate(Call(
-      PrimType::Void(), is_l0a ? ascend_load_ca_sf() : ascend_load_cb_sf(),
-      Array<Expr>{dst_ptr, sf_ptr, sf_m_start, sf_k_start, sf_m_step, sf_k_step,
-                  sf_src_stride, sf_dst_stride}));
+  Stmt stmt = Evaluate(
+      Call(PrimType::Void(), is_l0a ? ascend_load_ca_sf() : ascend_load_cb_sf(),
+           Array<Expr>{dst_ptr, sf_ptr, sf_m_start, sf_k_start, sf_m_step,
+                       sf_k_step, sf_src_stride, sf_dst_stride}));
   if (!prim::IsOne(has_data) && !analyzer->CanProve(has_data)) {
     stmt = If(has_data, SeqStmt({stmt}));
   }
@@ -1160,18 +1157,25 @@ Stmt LowerAscendNormalCopy(const CopyNode &op, const LowerArgs &T,
   std::vector<InferLevel> levels = {InferLevel::kCommon, InferLevel::kStrict,
                                     InferLevel::kFree};
   for (auto level : levels) {
-    par_op->InferLayout({T.target, T.thread_bounds, T.layout_map, analyzer,
-                         T.buffer_remap, T.bind_var_to_expr, false, {}, 0,
+    par_op->InferLayout({T.target,
+                         T.thread_bounds,
+                         T.layout_map,
+                         analyzer,
+                         T.buffer_remap,
+                         T.bind_var_to_expr,
+                         false,
+                         {},
+                         0,
                          T.dtype_tags},
                         level);
   }
 
   auto loop_layout = par_op->GetLoopLayout();
-  return LowerParallelLoop(
-      par_op->GetRoot(), loop_layout, T.thread_index, analyzer, T.layout_map,
-      par_op->GetPredicate(T.thread_index),
-      /*parallel_loop=*/true, par_op->LoopLayoutRequiresPaddingGuard(),
-      T.target);
+  return LowerParallelLoop(par_op->GetRoot(), loop_layout, T.thread_index,
+                           analyzer, T.layout_map,
+                           par_op->GetPredicate(T.thread_index),
+                           /*parallel_loop=*/true,
+                           par_op->LoopLayoutRequiresPaddingGuard(), T.target);
 }
 
 } // namespace
@@ -1280,8 +1284,8 @@ struct AscendCopyImpl {
 
 namespace {
 
-std::optional<PrimExpr>
-TryGetPrimExprAnnotation(const OpAnnotations &annos, const ffi::String &key) {
+std::optional<PrimExpr> TryGetPrimExprAnnotation(const OpAnnotations &annos,
+                                                 const ffi::String &key) {
   if (auto opt = annos.Get(key)) {
     const ffi::Any &val = opt.value();
     if (auto expr = val.try_cast<PrimExpr>()) {
@@ -1323,9 +1327,8 @@ void DecodeAscendCopyAnnotations(AscendCopyNode *node) {
   node->unit_flag_ctl =
       TryGetPrimExprAnnotation(node->annotations, "unit_flag_ctrl")
           .value_or(IntImm::Int32(0));
-  node->sub_blockid =
-      TryGetPrimExprAnnotation(node->annotations, "sub_blockid")
-          .value_or(IntImm::Int32(0));
+  node->sub_blockid = TryGetPrimExprAnnotation(node->annotations, "sub_blockid")
+                          .value_or(IntImm::Int32(0));
   node->l0_pitch = TryGetPrimExprAnnotation(node->annotations, "l0_pitch");
   if (node->l0_pitch.has_value()) {
     PrimType ty = node->l0_pitch.value().ty();
@@ -1432,7 +1435,8 @@ AscendCopy::AscendCopy(Array<Expr> args, OpAnnotations annotations) {
   node->dst_range = dst_access.region->region;
   node->SetAccessRegions({src_access, dst_access});
   node->annotations = std::move(annotations);
-  if (auto dst_block_int = TryGetIntAnnotation(node->annotations, "dst_block")) {
+  if (auto dst_block_int =
+          TryGetIntAnnotation(node->annotations, "dst_block")) {
     if (*dst_block_int != -1) {
       node->dst_block = IntImm::Int32(*dst_block_int);
     }
@@ -1476,8 +1480,7 @@ Stmt AscendCopyNode::Lower(const LowerArgs &lower_args,
 L0SFBindings CollectL0SFBindings(const Stmt &body) {
   L0SFBindings bindings, data_to_sf;
   ffi::StructuralWalk<ffi::WalkOrder::kPostOrder>(
-      body,
-      [&](const RegionStmtObj *region) -> ffi::Expected<ffi::WalkResult> {
+      body, [&](const RegionStmtObj *region) -> ffi::Expected<ffi::WalkResult> {
         if (auto annotation = region->attrs->dict.Get(kL0SFBindings)) {
           for (const auto &[sf, data] :
                annotation.value().cast<L0SFBindings>()) {

@@ -19,9 +19,8 @@
  *       -L../tvm-tirx/.venv/lib/python3.12/site-packages/tvm_ffi/lib \
  *       -ltilelang -ltvm_tirx_compiler -ltvm_ffi -ltvm_runtime \
  *       -Wl,-rpath,$PWD/build/lib -Wl,-rpath,$PWD/../tvm-tirx/build/lib \
- *       -Wl,-rpath,$PWD/../tvm-tirx/.venv/lib/python3.12/site-packages/tvm_ffi/lib \
- *       -o /tmp/cast_plan_probe
- *   /tmp/cast_plan_probe
+ *       -Wl,-rpath,$PWD/../tvm-tirx/.venv/lib/python3.12/site-packages/tvm_ffi/lib
+ * \ -o /tmp/cast_plan_probe /tmp/cast_plan_probe
  */
 #include <iostream>
 #include <string>

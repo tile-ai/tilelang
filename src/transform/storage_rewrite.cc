@@ -48,8 +48,8 @@
 #include "common/attr.h"
 #include "metal/op/utils.h"
 #include "op/builtin.h"
-#include "support/check.h"
 #include "op/tl_ops.h"
+#include "support/check.h"
 #include "support/prim_expr_utils.h"
 
 namespace tvm {
@@ -152,7 +152,7 @@ struct PrimTypeEqual {
 // Composite scopes (For/launch_thread/If/lexical_alloc_scope) are represented
 // by two points: before_scope -> scope_body -> after_scope.
 class LinearAccessPatternFinder final : public StmtExprVisitor {
- public:
+public:
   using StmtExprVisitor::Visit_;
 
   explicit LinearAccessPatternFinder(const ffi::Array<Var> &params) {
@@ -350,7 +350,8 @@ class LinearAccessPatternFinder final : public StmtExprVisitor {
   }
 
   void RecordAccess(const TensorVar &tensor) {
-    const VarObj *tensor_var = tensor_aliases_.Get(tensor).value_or(tensor).get();
+    const VarObj *tensor_var =
+        tensor_aliases_.Get(tensor).value_or(tensor).get();
     auto it = alloc_info_.find(tensor_var);
     if (it == alloc_info_.end() || !it->second.alloc || scope_.empty()) {
       return;
@@ -364,7 +365,7 @@ class LinearAccessPatternFinder final : public StmtExprVisitor {
   std::unordered_map<const VarObj *, AllocEntry> alloc_info_;
   ffi::Map<Var, Var> tensor_aliases_;
 
- private:
+private:
   void RegisterTensorAlias(const TensorVar &tensor, const Expr &data) {
     Var root = tensor;
     if (auto source = GetBufferDataVar(data);
@@ -385,7 +386,7 @@ class LinearAccessPatternFinder final : public StmtExprVisitor {
 // Verify if the statement can be run safely via inplace fashion:
 // Detect pattern: dst[index] = f(src[index])
 class InplaceOpVerifier : public StmtExprVisitor {
- public:
+public:
   using StmtExprVisitor::Visit_;
 
   bool Check(const ffi::Object *stmt, const VarObj *dst, const VarObj *src) {
@@ -498,7 +499,7 @@ class InplaceOpVerifier : public StmtExprVisitor {
     return std::nullopt;
   }
 
- private:
+private:
   bool result_{true};
   const VarObj *dst_{nullptr};
   const VarObj *src_{nullptr};
@@ -507,7 +508,7 @@ class InplaceOpVerifier : public StmtExprVisitor {
 };
 
 class StoragePlanRewriter : public StmtExprMutator {
- public:
+public:
   using StmtExprMutator::Mutate;
   using StmtExprMutator::Mutate_;
   using StmtEntry = LinearAccessPatternFinder::StmtEntry;
@@ -605,9 +606,8 @@ class StoragePlanRewriter : public StmtExprMutator {
   ffi::UnchangedOr<Stmt> Mutate_(const TensorStoreObj *op,
                                  InplaceMode inplace_mode) final {
     auto value = Mutate(op->value, inplace_mode);
-    auto indices =
-        Mutate(op->indices, inplace_mode)
-            .as_or_throw<ffi::UnchangedOr<ffi::Array<PrimExpr>>>();
+    auto indices = Mutate(op->indices, inplace_mode)
+                       .as_or_throw<ffi::UnchangedOr<ffi::Array<PrimExpr>>>();
     TensorStore node =
         value.UnchangedOrSameAs(op->value) &&
                 indices.UnchangedOrSameAs(op->indices)
@@ -621,9 +621,8 @@ class StoragePlanRewriter : public StmtExprMutator {
 
   ffi::UnchangedOr<PrimExpr> Mutate_(const TensorLoadObj *op,
                                      InplaceMode inplace_mode) final {
-    auto indices =
-        Mutate(op->indices, inplace_mode)
-            .as_or_throw<ffi::UnchangedOr<ffi::Array<PrimExpr>>>();
+    auto indices = Mutate(op->indices, inplace_mode)
+                       .as_or_throw<ffi::UnchangedOr<ffi::Array<PrimExpr>>>();
     TensorLoad node =
         indices.UnchangedOrSameAs(op->indices)
             ? ffi::GetRef<TensorLoad>(op)
@@ -723,8 +722,8 @@ class StoragePlanRewriter : public StmtExprMutator {
           args.push_back(index);
         }
         args.push_back(std::move(mask));
-        return Call(access->ty, op->op, std::move(args), op->attrs,
-                    op->ty_args, op->loc);
+        return Call(access->ty, op->op, std::move(args), op->attrs, op->ty_args,
+                    op->loc);
       } else {
         TensorStore access = VisitTensorAccess(
             TensorStore(tensor, indices, value.value(), op->loc));
@@ -821,7 +820,7 @@ class StoragePlanRewriter : public StmtExprMutator {
     return StmtExprMutator::Mutate_(op, inplace_mode);
   }
 
- private:
+private:
   struct StorageEntry {
     const ffi::Object *attach_scope_{nullptr};
     uint64_t const_nbits{0};
@@ -862,8 +861,10 @@ class StoragePlanRewriter : public StmtExprMutator {
 
   static bool HasCompatibleAlignment(const StorageEntry *entry,
                                      const CallObj *call) {
-    TensorType first =
-        entry->allocs[0]->value.as<CallObj>()->ty_args[0].as_or_throw<TensorType>();
+    TensorType first = entry->allocs[0]
+                           ->value.as<CallObj>()
+                           ->ty_args[0]
+                           .as_or_throw<TensorType>();
     TensorType type = call->ty_args[0].as_or_throw<TensorType>();
     return first->data_alignment == type->data_alignment;
   }
@@ -885,8 +886,9 @@ class StoragePlanRewriter : public StmtExprMutator {
     return true;
   }
 
-  static ffi::Optional<uint64_t> PackingAlignment(
-      const std::vector<StorageEntry *> &entries, const MemoryScope &scope) {
+  static ffi::Optional<uint64_t>
+  PackingAlignment(const std::vector<StorageEntry *> &entries,
+                   const MemoryScope &scope) {
     uint64_t alignment = 32;
     auto include_alignment = [&](uint64_t value) {
       uint64_t factor = value / std::gcd(alignment, value);
@@ -960,8 +962,9 @@ class StoragePlanRewriter : public StmtExprMutator {
     return SeqStmt(prefix, body->loc);
   }
 
-  ffi::Map<ffi::String, ffi::Any> MakeAllocateAnnotations(
-      const StorageEntry *entry, const Var &buffer_var) const {
+  ffi::Map<ffi::String, ffi::Any>
+  MakeAllocateAnnotations(const StorageEntry *entry,
+                          const Var &buffer_var) const {
     ffi::Map<ffi::String, ffi::Any> annotations;
     // Preserve kLocalVarInit / kVolatile from constituent allocs.
     for (const BindObj *alloc : entry->allocs) {
@@ -1122,7 +1125,8 @@ class StoragePlanRewriter : public StmtExprMutator {
           int64_t type_bits =
               static_cast<int64_t>(alloc_type.bits()) * alloc_type.lanes();
           bool divided = analyzer_->CanProve(
-              tvm::indexmod(combo_size, MakeConst(combo_size.ty(), type_bits)) ==
+              tvm::indexmod(combo_size,
+                            MakeConst(combo_size.ty(), type_bits)) ==
               MakeConst(combo_size.ty(), 0));
           combo_size =
               tvm::indexdiv(combo_size, MakeConst(combo_size.ty(), type_bits));
@@ -1193,9 +1197,9 @@ class StoragePlanRewriter : public StmtExprMutator {
     if (any_volatile) {
       annotations.Set(tvm::tirx::attr::kVolatile.name, true);
     }
-    e->alloc_nest.push_back(Bind(buf, Call(buf.ty(), tirx::alloc_tensor_op(),
-                                           {}, DictAttrs(annotations),
-                                           {buf.ty()})));
+    e->alloc_nest.push_back(
+        Bind(buf, Call(buf.ty(), tirx::alloc_tensor_op(), {},
+                       DictAttrs(annotations), {buf.ty()})));
   }
 
   void LivenessAnalysis(const std::vector<StmtEntry> &seq) {
@@ -1263,10 +1267,10 @@ class StoragePlanRewriter : public StmtExprMutator {
     return thread_scope_;
   }
 
-  void PlanMemory(
-      const std::vector<StmtEntry> &seq,
-      const std::unordered_map<const VarObj *, AllocEntry> &alloc_info,
-      bool enable_reuse, bool reuse_require_exact_matched_dtype) {
+  void
+  PlanMemory(const std::vector<StmtEntry> &seq,
+             const std::unordered_map<const VarObj *, AllocEntry> &alloc_info,
+             bool enable_reuse, bool reuse_require_exact_matched_dtype) {
     std::unordered_set<const VarObj *> inplace_flag;
 
     for (size_t i = 0; i < seq.size(); ++i) {
@@ -1307,9 +1311,9 @@ class StoragePlanRewriter : public StmtExprMutator {
                     visitor->Check(s.stmt, var, src)) {
                   int64_t const_size =
                       tensor_ty->ConstantAllocationSize().value_or(0);
-                  uint64_t const_nbits =
-                      static_cast<uint64_t>(const_size) * element_type.bits() *
-                      element_type.lanes();
+                  uint64_t const_nbits = static_cast<uint64_t>(const_size) *
+                                         element_type.bits() *
+                                         element_type.lanes();
                   if (src_entry->const_nbits == const_nbits && !inplace_found) {
                     dst_entry = src_entry;
                     inplace_flag.insert(src);
@@ -1321,10 +1325,10 @@ class StoragePlanRewriter : public StmtExprMutator {
           }
 
           if (dst_entry == nullptr) {
-            dst_entry = FindAlloc(alloc, effective_scope(storage_scope),
-                                  storage_scope, entry.num_physical_dimensions,
-                                  enable_reuse,
-                                  reuse_require_exact_matched_dtype);
+            dst_entry =
+                FindAlloc(alloc, effective_scope(storage_scope), storage_scope,
+                          entry.num_physical_dimensions, enable_reuse,
+                          reuse_require_exact_matched_dtype);
           }
           dst_entry->allocs.emplace_back(alloc);
           if (call->attrs.has_value()) {
@@ -1406,7 +1410,8 @@ class StoragePlanRewriter : public StmtExprMutator {
             : static_cast<uint64_t>(element_type.bits()) * element_type.lanes();
     int64_t const_size = tensor_ty->ConstantAllocationSize().value_or(0);
     uint64_t const_nbits =
-        is_scalable_vector ? 0 : static_cast<uint64_t>(const_size) * op_elem_bits;
+        is_scalable_vector ? 0
+                           : static_cast<uint64_t>(const_size) * op_elem_bits;
 
     bool is_known_size = (const_nbits != 0);
     bool is_flat_memory_space = (num_physical_dimensions == 1U);
@@ -1430,10 +1435,14 @@ class StoragePlanRewriter : public StmtExprMutator {
       auto end = const_free_map_.upper_bound(const_nbits * match_range);
       for (auto it = mid; it != end; ++it) {
         StorageEntry *e = it->second;
-        if (e->attach_scope_ != attach_scope) continue;
-        if (e->scope != scope || !HasCompatibleAlignment(e, call)) continue;
-        if (e->bits_offset % op_elem_bits != 0) continue;
-        if (e->elem_type != element_type.WithLanes(1)) continue;
+        if (e->attach_scope_ != attach_scope)
+          continue;
+        if (e->scope != scope || !HasCompatibleAlignment(e, call))
+          continue;
+        if (e->bits_offset % op_elem_bits != 0)
+          continue;
+        if (e->elem_type != element_type.WithLanes(1))
+          continue;
         if (reuse_require_exact_matched_dtype && e->elem_type != element_type) {
           continue;
         }
@@ -1444,9 +1453,12 @@ class StoragePlanRewriter : public StmtExprMutator {
       for (auto it = mid; it != begin;) {
         --it;
         StorageEntry *e = it->second;
-        if (e->attach_scope_ != attach_scope) continue;
-        if (e->scope != scope || !HasCompatibleAlignment(e, call)) continue;
-        if (e->elem_type != element_type.WithLanes(1)) continue;
+        if (e->attach_scope_ != attach_scope)
+          continue;
+        if (e->scope != scope || !HasCompatibleAlignment(e, call))
+          continue;
+        if (e->elem_type != element_type.WithLanes(1))
+          continue;
         if (reuse_require_exact_matched_dtype && e->elem_type != element_type) {
           continue;
         }
@@ -1457,9 +1469,12 @@ class StoragePlanRewriter : public StmtExprMutator {
     } else {
       for (auto it = sym_free_list_.begin(); it != sym_free_list_.end(); ++it) {
         StorageEntry *e = *it;
-        if (e->attach_scope_ != attach_scope) continue;
-        if (e->scope != scope || !HasCompatibleAlignment(e, call)) continue;
-        if (e->elem_type != element_type.WithLanes(1)) continue;
+        if (e->attach_scope_ != attach_scope)
+          continue;
+        if (e->scope != scope || !HasCompatibleAlignment(e, call))
+          continue;
+        if (e->elem_type != element_type.WithLanes(1))
+          continue;
         sym_free_list_.erase(it);
         return e;
       }
@@ -1480,8 +1495,7 @@ class StoragePlanRewriter : public StmtExprMutator {
       return;
     }
     const auto *call = e->allocs[0]->value.as<CallObj>();
-    PrimType element_type =
-        call->ty_args[0].as_or_throw<TensorType>()->dtype;
+    PrimType element_type = call->ty_args[0].as_or_throw<TensorType>()->dtype;
     if (element_type.IsScalableVector()) {
       return;
     }
@@ -1518,7 +1532,7 @@ class StoragePlanRewriter : public StmtExprMutator {
   sym::Analyzer analyzer_;
 };
 
-}  // namespace
+} // namespace
 
 namespace transform {
 
@@ -1542,10 +1556,10 @@ tvm::transform::Pass StorageRewrite() {
     }
     auto *n = f.CopyOnWrite();
     auto plan_rewriter = ffi::make_object<StoragePlanRewriter>();
-    n->body = plan_rewriter->Rewrite(std::move(n->body), n->params,
-                                     detect_inplace, enable_reuse,
-                                     /*reuse_require_exact_matched_dtype=*/false,
-                                     std::move(local_var_init_map));
+    n->body = plan_rewriter->Rewrite(
+        std::move(n->body), n->params, detect_inplace, enable_reuse,
+        /*reuse_require_exact_matched_dtype=*/false,
+        std::move(local_var_init_map));
     return f;
   };
   return tirx::transform::CreateFunctionPass(pass_func, 0, "tl.StorageRewrite");
@@ -1556,6 +1570,6 @@ TVM_FFI_STATIC_INIT_BLOCK() {
   refl::GlobalDef().def("tl.transform.StorageRewrite", StorageRewrite);
 }
 
-}  // namespace transform
-}  // namespace tl
-}  // namespace tvm
+} // namespace transform
+} // namespace tl
+} // namespace tvm

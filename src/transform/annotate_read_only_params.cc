@@ -31,8 +31,9 @@ using namespace ffi;
 
 namespace {
 
-bool IsPointerOrTensorParam(const Var& param) {
-  return param->ty.as<TensorTypeObj>() != nullptr || param->ty.as<PtrTypeObj>() != nullptr;
+bool IsPointerOrTensorParam(const Var &param) {
+  return param->ty.as<TensorTypeObj>() != nullptr ||
+         param->ty.as<PtrTypeObj>() != nullptr;
 }
 
 /*!
@@ -41,30 +42,33 @@ bool IsPointerOrTensorParam(const Var& param) {
  *        write-flagged access_ptr, address_of(TensorLoad), or call_extern.
  */
 class ReadWriteMarker : public StmtExprVisitor {
- public:
+public:
   using StmtExprVisitor::Visit;
   using StmtExprVisitor::Visit_;
 
-  explicit ReadWriteMarker(const std::unordered_set<const VarObj*>& tracked_params) {
-    for (const VarObj* v : tracked_params) {
+  explicit ReadWriteMarker(
+      const std::unordered_set<const VarObj *> &tracked_params) {
+    for (const VarObj *v : tracked_params) {
       alias_root_[v] = v;
     }
   }
 
-  const std::unordered_set<const VarObj*>& written() const { return written_; }
+  const std::unordered_set<const VarObj *> &written() const { return written_; }
 
-  const VarObj* ResolveRootVar(const Expr& expr) const {
-    if (const auto* var = expr.as<VarObj>()) {
+  const VarObj *ResolveRootVar(const Expr &expr) const {
+    if (const auto *var = expr.as<VarObj>()) {
       auto it = alias_root_.find(var);
       return it != alias_root_.end() ? it->second : nullptr;
     }
-    if (const auto* load = expr.as<TensorLoadObj>()) {
+    if (const auto *load = expr.as<TensorLoadObj>()) {
       return ResolveRootVar(load->source);
     }
-    if (const auto* call = expr.as<CallObj>()) {
+    if (const auto *call = expr.as<CallObj>()) {
       if ((call->op.same_as(tirx::tensor_data_ptr_op()) ||
-           call->op.same_as(tirx::decl_tensor_op()) || call->op.same_as(tirx::address_of_op()) ||
-           call->op.same_as(tl::access_ptr()) || call->op.same_as(tirx::reinterpret_op()) ||
+           call->op.same_as(tirx::decl_tensor_op()) ||
+           call->op.same_as(tirx::address_of_op()) ||
+           call->op.same_as(tl::access_ptr()) ||
+           call->op.same_as(tirx::reinterpret_op()) ||
            call->op.same_as(tirx::ptr_byte_offset_op()) ||
            call->op.same_as(tirx::handle_add_byte_offset_op())) &&
           !call->args.empty()) {
@@ -74,35 +78,35 @@ class ReadWriteMarker : public StmtExprVisitor {
     return nullptr;
   }
 
-  void MarkWritten(const Expr& expr) {
-    if (const VarObj* root = ResolveRootVar(expr)) {
+  void MarkWritten(const Expr &expr) {
+    if (const VarObj *root = ResolveRootVar(expr)) {
       written_.insert(root);
     }
   }
 
-  ffi::Optional<ffi::VisitInterrupt> Visit_(const BindObj* op) final {
-    if (const VarObj* root = ResolveRootVar(op->value)) {
+  ffi::Optional<ffi::VisitInterrupt> Visit_(const BindObj *op) final {
+    if (const VarObj *root = ResolveRootVar(op->value)) {
       alias_root_[op->var.get()] = root;
     }
     return StmtExprVisitor::Visit_(op);
   }
 
-  ffi::Optional<ffi::VisitInterrupt> Visit_(const TensorStoreObj* op) final {
+  ffi::Optional<ffi::VisitInterrupt> Visit_(const TensorStoreObj *op) final {
     MarkWritten(op->dest);
     return StmtExprVisitor::Visit_(op);
   }
 
-  ffi::Optional<ffi::VisitInterrupt> Visit_(const CallObj* op) final {
+  ffi::Optional<ffi::VisitInterrupt> Visit_(const CallObj *op) final {
     if (op->op.same_as(tirx::masked_store_op()) && !op->args.empty()) {
       MarkWritten(op->args[0]);
     } else if (op->op.same_as(tirx::atomic_add_op()) && !op->args.empty()) {
       MarkWritten(op->args[0]);
-    } else if (const auto* op_node = op->op.as<OpObj>()) {
-      const ffi::String& name = op_node->name;
+    } else if (const auto *op_node = op->op.as<OpObj>()) {
+      const ffi::String &name = op_node->name;
       if (name == "tl.access_ptr" && op->args.size() >= 3U) {
         // tl.access_ptr(base, extent, rw_mask) - Form 1 or Form 2
         bool maybe_write = true;
-        if (const auto* flag = op->args[2].as<IntImmObj>()) {
+        if (const auto *flag = op->args[2].as<IntImmObj>()) {
           maybe_write = (IntImmVal(flag) & 2) != 0;
         }
         if (maybe_write) {
@@ -116,17 +120,19 @@ class ReadWriteMarker : public StmtExprVisitor {
                  !op->op.same_as(tirx::ptr_byte_offset_op()) &&
                  !op->op.same_as(tirx::handle_add_byte_offset_op()) &&
                  !op->op.same_as(tirx::assume_aligned_op())) {
-        // Generic fallback: mark buffers appearing as address_of(TensorLoad(...))
-        // in call arguments as written. For call_extern, conservatively mark
-        // bare pointers/tensor_data_ptr arguments as written too.
+        // Generic fallback: mark buffers appearing as
+        // address_of(TensorLoad(...)) in call arguments as written. For
+        // call_extern, conservatively mark bare pointers/tensor_data_ptr
+        // arguments as written too.
         const bool is_call_extern = op->op.same_as(tirx::call_extern_op());
-        for (const Expr& a : op->args) {
-          if (const auto* c = a.as<CallObj>()) {
+        for (const Expr &a : op->args) {
+          if (const auto *c = a.as<CallObj>()) {
             if (c->op.same_as(tirx::address_of_op()) && c->args.size() == 1U) {
-              if (const auto* tl = c->args[0].as<TensorLoadObj>()) {
+              if (const auto *tl = c->args[0].as<TensorLoadObj>()) {
                 MarkWritten(tl->source);
               }
-            } else if (is_call_extern && c->op.same_as(tirx::tensor_data_ptr_op())) {
+            } else if (is_call_extern &&
+                       c->op.same_as(tirx::tensor_data_ptr_op())) {
               MarkWritten(a);
             }
           } else if (is_call_extern) {
@@ -140,9 +146,9 @@ class ReadWriteMarker : public StmtExprVisitor {
     return StmtExprVisitor::Visit_(op);
   }
 
- private:
-  std::unordered_map<const VarObj*, const VarObj*> alias_root_;
-  std::unordered_set<const VarObj*> written_;
+private:
+  std::unordered_map<const VarObj *, const VarObj *> alias_root_;
+  std::unordered_set<const VarObj *> written_;
 };
 
 /*!
@@ -153,21 +159,23 @@ class ReadWriteMarker : public StmtExprVisitor {
  * in the function body.
  */
 tirx::Function MarkReadOnlyParams(tirx::Function f) {
-  std::unordered_set<const VarObj*> tracked_params;
-  for (const Var& p : f->params) {
+  std::unordered_set<const VarObj *> tracked_params;
+  for (const Var &p : f->params) {
     if (IsPointerOrTensorParam(p)) {
       tracked_params.insert(p.get());
     }
   }
-  if (tracked_params.empty()) return f;
+  if (tracked_params.empty())
+    return f;
 
   auto marker = ffi::make_object<ReadWriteMarker>(tracked_params);
   marker->Visit(f->body);
 
   Array<IntImm> readonly_indices;
   for (size_t i = 0; i < f->params.size(); ++i) {
-    const Var& v = f->params[i];
-    if (!IsPointerOrTensorParam(v)) continue;
+    const Var &v = f->params[i];
+    if (!IsPointerOrTensorParam(v))
+      continue;
     if (!marker->written().count(v.get())) {
       readonly_indices.push_back(IntImm::Int32(static_cast<int>(i)));
     }
@@ -179,7 +187,7 @@ tirx::Function MarkReadOnlyParams(tirx::Function f) {
   return f;
 }
 
-}  // namespace
+} // namespace
 
 namespace transform {
 using namespace tirx::transform;
@@ -195,9 +203,10 @@ Pass AnnotateReadOnlyParams() {
 
 TVM_FFI_STATIC_INIT_BLOCK() {
   namespace refl = reflection;
-  refl::GlobalDef().def("tl.transform.AnnotateReadOnlyParams", AnnotateReadOnlyParams);
+  refl::GlobalDef().def("tl.transform.AnnotateReadOnlyParams",
+                        AnnotateReadOnlyParams);
 }
 
-}  // namespace transform
-}  // namespace tl
-}  // namespace tvm
+} // namespace transform
+} // namespace tl
+} // namespace tvm

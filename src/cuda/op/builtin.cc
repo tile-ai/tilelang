@@ -18,16 +18,23 @@ using namespace tirx;
 PrimType CuTensorMapType() { return PrimType::UInt(8, 128); }
 
 TVM_FFI_STATIC_INIT_BLOCK() {
-  ::tvm::transform::PassContext::RegisterConfigOption<bool>(kDisableWarpSpecialized);
-  ::tvm::transform::PassContext::RegisterConfigOption<ffi::String>(kEnableAutoWarpSpecialization);
+  ::tvm::transform::PassContext::RegisterConfigOption<bool>(
+      kDisableWarpSpecialized);
+  ::tvm::transform::PassContext::RegisterConfigOption<ffi::String>(
+      kEnableAutoWarpSpecialization);
   ::tvm::transform::PassContext::RegisterConfigOption<bool>(kDisableTMALower);
-  ::tvm::transform::PassContext::RegisterConfigOption<int64_t>(kPtxasRegisterUsageLevel);
-  ::tvm::transform::PassContext::RegisterConfigOption<bool>(kDisableVectorize256);
-  ::tvm::transform::PassContext::RegisterConfigOption<bool>(kEnableFP32x2Reduction);
+  ::tvm::transform::PassContext::RegisterConfigOption<int64_t>(
+      kPtxasRegisterUsageLevel);
+  ::tvm::transform::PassContext::RegisterConfigOption<bool>(
+      kDisableVectorize256);
+  ::tvm::transform::PassContext::RegisterConfigOption<bool>(
+      kEnableFP32x2Reduction);
   ::tvm::transform::PassContext::RegisterConfigOption<bool>(kDisableWGMMA);
-  ::tvm::transform::PassContext::RegisterConfigOption<bool>(kDisableShuffleElect);
+  ::tvm::transform::PassContext::RegisterConfigOption<bool>(
+      kDisableShuffleElect);
   ::tvm::transform::PassContext::RegisterConfigOption<bool>(kEnableLowerLDGSTG);
-  ::tvm::transform::PassContext::RegisterConfigOption<bool>(kEnableLowerLDGSTGPredicated);
+  ::tvm::transform::PassContext::RegisterConfigOption<bool>(
+      kEnableLowerLDGSTGPredicated);
 }
 
 TIR_DEFINE_TL_BUILTIN(clamp_symmetric, CallEffectKind::kPure)
@@ -141,12 +148,15 @@ TIR_DEFINE_TL_BUILTIN(tma_store_cluster, CallEffectKind::kOpaque)
 TIR_DEFINE_TL_BUILTIN(mvb_stage_index, CallEffectKind::kPure)
 
 TVM_FFI_STATIC_INIT_BLOCK() {
-  OpDef("tl.clamp_symmetric").set_attr(tirx::op_attr::kVectorizable, true, /*override=*/true);
-  OpDef("tl.fma").set_attr(tirx::op_attr::kVectorizable, true, /*override=*/true);
-  OpDef("tl.fmul").set_attr(tirx::op_attr::kVectorizable, true, /*override=*/true);
+  OpDef("tl.clamp_symmetric")
+      .set_attr(tirx::op_attr::kVectorizable, true, /*override=*/true);
+  OpDef("tl.fma").set_attr(tirx::op_attr::kVectorizable, true,
+                           /*override=*/true);
+  OpDef("tl.fmul").set_attr(tirx::op_attr::kVectorizable, true,
+                            /*override=*/true);
 }
 
-}  // namespace tl
-}  // namespace tvm
+} // namespace tl
+} // namespace tvm
 
 #undef TIR_DEFINE_TL_BUILTIN

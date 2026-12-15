@@ -21,8 +21,8 @@
 
 #include "../../layout/utils.h"
 #include "../../op/utils.h"
-#include "support/analyzer_context.h"
 #include "op/tl_ops.h"
+#include "support/analyzer_context.h"
 #include "support/prim_expr_utils.h"
 
 #include <functional>
@@ -256,9 +256,8 @@ PtoInverseMapping InvertPtoLaneLayout(const For &loop) {
     probe.Bind(chunk_var,
                Range::FromMinExtent(tl::MakeZero(frag_dt),
                                     IntImm(frag_dt, padded / lanes)));
-    probe.Bind(lane_var,
-               Range::FromMinExtent(tl::MakeZero(frag_dt),
-                                    IntImm(frag_dt, lanes)));
+    probe.Bind(lane_var, Range::FromMinExtent(tl::MakeZero(frag_dt),
+                                              IntImm(frag_dt, lanes)));
     PrimExpr canonical = chunk_var * IntImm(frag_dt, lanes) + lane_var;
     if (!probe.CanProveEqual(logical[0], canonical)) {
       std::ostringstream oss;
@@ -279,12 +278,10 @@ PtoInverseMapping InvertPtoLaneLayout(const For &loop) {
   const int64_t M = outer_extent;
   const int64_t N = inner_extent;
   const auto bind_probe = [&](AnalyzerContext *probe, int64_t chunk_bound) {
-    probe->Bind(chunk_var,
-                Range::FromMinExtent(tl::MakeZero(frag_dt),
-                                     IntImm(frag_dt, chunk_bound)));
-    probe->Bind(lane_var,
-                Range::FromMinExtent(tl::MakeZero(frag_dt),
-                                     IntImm(frag_dt, lanes)));
+    probe->Bind(chunk_var, Range::FromMinExtent(tl::MakeZero(frag_dt),
+                                                IntImm(frag_dt, chunk_bound)));
+    probe->Bind(lane_var, Range::FromMinExtent(tl::MakeZero(frag_dt),
+                                               IntImm(frag_dt, lanes)));
   };
   PrimExpr t = chunk_var * IntImm(frag_dt, lanes) + lane_var;
   const auto matches = [&](bool select_inner) -> bool {
@@ -373,10 +370,9 @@ MemoryAccess AnalyzeBufferAccess(const TensorVar &buffer,
     }
   }
 
-  PrimExpr loop_subst =
-      (mapping.index_expr.ty() == loop_var.ty())
-          ? mapping.index_expr
-          : prim::cast(mapping.index_expr, loop_var.ty());
+  PrimExpr loop_subst = (mapping.index_expr.ty() == loop_var.ty())
+                            ? mapping.index_expr
+                            : prim::cast(mapping.index_expr, loop_var.ty());
   Array<PrimExpr> indices_after_inverse;
   for (const auto &idx : resolved) {
     PrimExpr subst = SubstituteVar(idx, loop_var.get(), loop_subst);
@@ -389,8 +385,8 @@ MemoryAccess AnalyzeBufferAccess(const TensorVar &buffer,
   Array<PrimExpr> start_indices;
   for (const auto &idx : indices_after_inverse) {
     PrimExpr subst = SubstituteVar(idx, mapping.lane_var.get(), zero_lane);
-    start_indices.push_back(
-        analyzer != nullptr ? analyzer->Simplify(subst) : subst);
+    start_indices.push_back(analyzer != nullptr ? analyzer->Simplify(subst)
+                                                : subst);
   }
   access.start_indices = start_indices;
 
@@ -402,14 +398,14 @@ MemoryAccess AnalyzeBufferAccess(const TensorVar &buffer,
         << elem_offsets.size();
     throw PtoAnalysisError(oss.str());
   }
-  access.data_offset =
-      analyzer != nullptr ? analyzer->Simplify(elem_offsets[0]) : elem_offsets[0];
+  access.data_offset = analyzer != nullptr ? analyzer->Simplify(elem_offsets[0])
+                                           : elem_offsets[0];
 
   Array<PrimExpr> start_elem_offsets = buffer.ty()->ElemOffset(start_indices);
   ICHECK_EQ(start_elem_offsets.size(), 1u);
-  access.start_offset =
-      analyzer != nullptr ? analyzer->Simplify(start_elem_offsets[0])
-                          : start_elem_offsets[0];
+  access.start_offset = analyzer != nullptr
+                            ? analyzer->Simplify(start_elem_offsets[0])
+                            : start_elem_offsets[0];
 
   AnalyzerContext proof;
   const PrimType lane_dt = mapping.lane_var.ty();
@@ -434,8 +430,7 @@ MemoryAccess AnalyzeBufferAccess(const TensorVar &buffer,
         (access.data_offset.ty() == mapping.lane_var.ty())
             ? PrimExpr(mapping.lane_var)
             : prim::cast(mapping.lane_var, access.data_offset.ty());
-    PrimExpr identity =
-        access.data_offset - (access.start_offset + lane_expr);
+    PrimExpr identity = access.data_offset - (access.start_offset + lane_expr);
     if (proof.CanProveEqual(identity, tl::MakeZero(identity.ty()))) {
       access.pattern = AccessPattern::kContinuous;
       return access;
@@ -443,8 +438,8 @@ MemoryAccess AnalyzeBufferAccess(const TensorVar &buffer,
   }
 
   {
-    PrimExpr at_zero = proof.Simplify(SubstituteVar(
-        access.data_offset, mapping.lane_var.get(), zero_lane));
+    PrimExpr at_zero = proof.Simplify(
+        SubstituteVar(access.data_offset, mapping.lane_var.get(), zero_lane));
     if (proof.CanProveEqual(access.data_offset, at_zero)) {
       access.pattern = AccessPattern::kLaneUniform;
       return access;
@@ -483,7 +478,7 @@ namespace {
 // address analysis, not value lowering. The value whitelist does not descend
 // into indices.
 class WhitelistVisitor : public StmtExprVisitor {
- public:
+public:
   using StmtExprVisitor::Visit;
   using StmtExprVisitor::Visit_;
 
@@ -492,9 +487,7 @@ class WhitelistVisitor : public StmtExprVisitor {
   Optional<VisitInterrupt> Visit_(const TensorLoadObj *) final {
     return std::nullopt;
   }
-  Optional<VisitInterrupt> Visit_(const VarObj *) final {
-    return std::nullopt;
-  }
+  Optional<VisitInterrupt> Visit_(const VarObj *) final { return std::nullopt; }
   Optional<VisitInterrupt> Visit_(const IntImmObj *) final {
     return std::nullopt;
   }
@@ -700,7 +693,7 @@ class WhitelistVisitor : public StmtExprVisitor {
 };
 
 class ExplicitSimdDetector : public StmtExprVisitor {
- public:
+public:
   using StmtExprVisitor::Visit;
   using StmtExprVisitor::Visit_;
 
@@ -718,7 +711,7 @@ class ExplicitSimdDetector : public StmtExprVisitor {
 };
 
 class RuntimeValueDetector : public StmtExprVisitor {
- public:
+public:
   using StmtExprVisitor::Visit;
   using StmtExprVisitor::Visit_;
 
@@ -799,9 +792,8 @@ void DiscoverUnitsShared(const Stmt &stmt, PtoRegionScan *scan) {
       auto body_for = tl::UnwrapSingleFor(for_node->body);
       const ForObj *adjacent_inner =
           body_for.has_value() ? body_for.value().get() : nullptr;
-      const bool inner_is_parallel =
-          adjacent_inner != nullptr &&
-          adjacent_inner->kind == ForKind::kParallel;
+      const bool inner_is_parallel = adjacent_inner != nullptr &&
+                                     adjacent_inner->kind == ForKind::kParallel;
       std::vector<const ForObj *> deeper;
       CollectAllParallelDeep(
           inner_is_parallel ? adjacent_inner->body : for_node->body, deeper);
@@ -962,8 +954,7 @@ LaneUse AnalyzeLaneUseImpl(const PrimExpr &expr, LaneUseContext *ctx,
         if (pt->dtype.lanes != 1) {
           if (reason != nullptr) {
             std::ostringstream oss;
-            oss << "variable `" << var->name << "` has vector dtype "
-                << var->ty
+            oss << "variable `" << var->name << "` has vector dtype " << var->ty
                 << "; only scalar inputs are supported as computation values";
             *reason = oss.str();
           }
@@ -1636,8 +1627,8 @@ Optional<CastPlan> PlanValueCast(const PrimExpr &expr,
     return PlanValueCast(call, context, reason);
   }
   if (reason != nullptr) {
-    *reason = std::string("expected Cast or tl.cast call, got ") +
-              expr->GetTypeKey();
+    *reason =
+        std::string("expected Cast or tl.cast call, got ") + expr->GetTypeKey();
   }
   return Optional<CastPlan>();
 }

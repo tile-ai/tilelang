@@ -17,8 +17,8 @@
 
 #include "backend/common/target_utils.h"
 #include "builtin.h"
-#include "support/check.h"
 #include "op/tl_ops.h"
+#include "support/check.h"
 #include "support/prim_expr_utils.h"
 #include "support/printer_utils.h"
 #include "utils.h"
@@ -185,10 +185,9 @@ Stmt GemmSPNode::Lower(const LowerArgs &lower_args,
           lower_args.dtype_tags;
       op = cloned.as_or_throw<GemmSP>();
     }
-    auto prim_func =
-        (*f)(op, lower_args.target, lower_args.layout_map,
-             lower_args.thread_bounds, lower_args.thread_index)
-            .cast<tirx::Function>();
+    auto prim_func = (*f)(op, lower_args.target, lower_args.layout_map,
+                          lower_args.thread_bounds, lower_args.thread_index)
+                         .cast<tirx::Function>();
     auto global_symbol = prim_func->GetAttr(tvm::attr::kGlobalSymbol);
     ICHECK(global_symbol.has_value());
     if (prim_func->body->size() == 1) {
@@ -198,12 +197,11 @@ Stmt GemmSPNode::Lower(const LowerArgs &lower_args,
           Map<String, Any> merged = region_stmt.value()->attrs->dict;
           merged.Set("name_hint", global_symbol.value());
           merged.Set(tl::attr::kLexicalAllocScope, IntImm::Int32(1));
-          return RegionStmt(region_op::lexical_alloc_scope(),
-                            region_stmt.value()->args,
-                            region_stmt.value()->body_params, DictAttrs(merged),
-                            region_stmt.value()->body,
-                            region_stmt.value()->result_vars,
-                            region_stmt.value()->loc);
+          return RegionStmt(
+              region_op::lexical_alloc_scope(), region_stmt.value()->args,
+              region_stmt.value()->body_params, DictAttrs(merged),
+              region_stmt.value()->body, region_stmt.value()->result_vars,
+              region_stmt.value()->loc);
         }
       }
     }

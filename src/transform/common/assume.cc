@@ -14,11 +14,13 @@
 namespace tvm {
 namespace tl {
 
-std::optional<PrimExpr> GetAssumeExprInEvaluateForm(const Stmt& stmt) {
-  const auto* eval = stmt.as<EvaluateObj>();
-  if (eval == nullptr) return std::nullopt;
-  const auto* call = eval->value.as<CallObj>();
-  if (call == nullptr) return std::nullopt;
+std::optional<PrimExpr> GetAssumeExprInEvaluateForm(const Stmt &stmt) {
+  const auto *eval = stmt.as<EvaluateObj>();
+  if (eval == nullptr)
+    return std::nullopt;
+  const auto *call = eval->value.as<CallObj>();
+  if (call == nullptr)
+    return std::nullopt;
   if (!call->op.same_as(prim::assume_op()) || call->args.empty()) {
     return std::nullopt;
   }
@@ -28,15 +30,17 @@ std::optional<PrimExpr> GetAssumeExprInEvaluateForm(const Stmt& stmt) {
   return std::nullopt;
 }
 
-bool IsAssumeInEvaluateForm(const Stmt& stmt) {
+bool IsAssumeInEvaluateForm(const Stmt &stmt) {
   return GetAssumeExprInEvaluateForm(stmt).has_value();
 }
 
-std::optional<PrimExpr> GetAssumeAlwaysExpr(const Stmt& stmt) {
-  const auto* eval = stmt.as<EvaluateObj>();
-  if (eval == nullptr) return std::nullopt;
-  const auto* call = eval->value.as<CallObj>();
-  if (call == nullptr) return std::nullopt;
+std::optional<PrimExpr> GetAssumeAlwaysExpr(const Stmt &stmt) {
+  const auto *eval = stmt.as<EvaluateObj>();
+  if (eval == nullptr)
+    return std::nullopt;
+  const auto *call = eval->value.as<CallObj>();
+  if (call == nullptr)
+    return std::nullopt;
   if (!call->op.same_as(tirx::assume_always_op()) || call->args.empty()) {
     return std::nullopt;
   }
@@ -46,7 +50,9 @@ std::optional<PrimExpr> GetAssumeAlwaysExpr(const Stmt& stmt) {
   return std::nullopt;
 }
 
-bool IsAssumeAlwaysStmt(const Stmt& stmt) { return GetAssumeAlwaysExpr(stmt).has_value(); }
+bool IsAssumeAlwaysStmt(const Stmt &stmt) {
+  return GetAssumeAlwaysExpr(stmt).has_value();
+}
 
 Stmt MakeAssumeAlwaysStmt(PrimExpr cond, bool requires_runtime_check,
                           ffi::Optional<ffi::String> message, Location loc) {
@@ -61,14 +67,15 @@ Stmt MakeAssumeAlwaysStmt(PrimExpr cond, bool requires_runtime_check,
     }
     call_attrs = DictAttrs(std::move(dict));
   }
-  return Evaluate(
-      Call(PrimType::Void(), tirx::assume_always_op(), {std::move(cond)}, call_attrs, {}, loc),
-      loc);
+  return Evaluate(Call(PrimType::Void(), tirx::assume_always_op(),
+                       {std::move(cond)}, call_attrs, {}, loc),
+                  loc);
 }
 
-bool AssumeRequiresRuntimeCheck(const CallObj* call) {
-  if (call == nullptr || !call->attrs.has_value()) return false;
-  if (const auto* dict = call->attrs.as<DictAttrsObj>()) {
+bool AssumeRequiresRuntimeCheck(const CallObj *call) {
+  if (call == nullptr || !call->attrs.has_value())
+    return false;
+  if (const auto *dict = call->attrs.as<DictAttrsObj>()) {
     if (auto val = dict->dict.Get(tl::attr::kAssumeRequiresRuntimeCheck)) {
       if (auto b = val.value().try_cast<bool>()) {
         return *b;
@@ -81,14 +88,15 @@ bool AssumeRequiresRuntimeCheck(const CallObj* call) {
   return false;
 }
 
-ffi::Optional<ffi::String> GetAssumeMessage(const CallObj* call) {
-  if (call == nullptr || !call->attrs.has_value()) return std::nullopt;
-  if (const auto* dict = call->attrs.as<DictAttrsObj>()) {
+ffi::Optional<ffi::String> GetAssumeMessage(const CallObj *call) {
+  if (call == nullptr || !call->attrs.has_value())
+    return std::nullopt;
+  if (const auto *dict = call->attrs.as<DictAttrsObj>()) {
     if (auto val = dict->dict.Get("message")) {
       if (auto s = val.value().try_cast<ffi::String>()) {
         return *s;
       }
-      if (const auto* simm = val.value().as<StringImmObj>()) {
+      if (const auto *simm = val.value().as<StringImmObj>()) {
         return simm->value;
       }
     }
@@ -96,5 +104,5 @@ ffi::Optional<ffi::String> GetAssumeMessage(const CallObj* call) {
   return std::nullopt;
 }
 
-}  // namespace tl
-}  // namespace tvm
+} // namespace tl
+} // namespace tvm

@@ -77,8 +77,7 @@ private:
   static bool MatchExpectTx(const Stmt &stmt, Optional<Expr> *barrier,
                             Optional<Expr> *bytes) {
     Optional<Call> call = GetEvaluateCall(stmt);
-    if (!call.has_value() ||
-        !call.value()->op.same_as(mbarrier_expect_tx())) {
+    if (!call.has_value() || !call.value()->op.same_as(mbarrier_expect_tx())) {
       return false;
     }
     *barrier = call.value()->args[0];
@@ -151,8 +150,7 @@ private:
                             InplaceMode inplace_mode) final {
     Array<Stmt> flat_seq;
     for (const Stmt &stmt : op->seq) {
-      Stmt visited =
-          this->Mutate(stmt, inplace_mode).ValueOrUnchanged(stmt);
+      Stmt visited = this->Mutate(stmt, inplace_mode).ValueOrUnchanged(stmt);
       FlattenAppend(visited, &flat_seq);
     }
 
@@ -178,9 +176,9 @@ private:
         continue;
       }
 
-      new_seq.push_back(Evaluate(Call(PrimType::Void(),
-                                      tl::ptx_arrive_barrier_expect_tx(),
-                                      {barrier.value(), bytes.value()})));
+      new_seq.push_back(
+          Evaluate(Call(PrimType::Void(), tl::ptx_arrive_barrier_expect_tx(),
+                        {barrier.value(), bytes.value()})));
       for (int k = i + 1; k < j; ++k) {
         new_seq.push_back(flat_seq[k]);
       }
@@ -198,8 +196,8 @@ tvm::transform::Pass FuseMBarrierArriveExpectTx() {
                       const tvm::transform::PassContext &) {
     return MBarrierArriveExpectTxFuser::Rewrite(std::move(f));
   };
-  return tirx::transform::CreateFunctionPass(
-      pass_func, 0, "tl.FuseMBarrierArriveExpectTx");
+  return tirx::transform::CreateFunctionPass(pass_func, 0,
+                                             "tl.FuseMBarrierArriveExpectTx");
 }
 
 TVM_FFI_STATIC_INIT_BLOCK() {

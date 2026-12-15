@@ -50,7 +50,7 @@ public:
                          std::ostream &os) final; // NOLINT(*)
   void PrintVecBinaryOp(const std::string &op, const PrimType &t, PrimExpr lhs,
                         PrimExpr rhs,
-                        std::ostream &os) final;           // NOLINT(*)
+                        std::ostream &os) final;             // NOLINT(*)
   void PrintType(const PrimType &t, std::ostream &os) final; // NOLINT(*)
   void PrintVecElemLoad(const std::string &vec, const PrimType &t, int i,
                         std::ostream &os) final; // NOLINT(*)
@@ -64,15 +64,17 @@ public:
                          const PrimType &target) final;
 
   // Expression visitors
-  void Dispatch_(const prim::RampObj *op, std::ostream &os) final;      // NOLINT(*)
-  void Dispatch_(const prim::BroadcastObj *op, std::ostream &os) final; // NOLINT(*)
+  void Dispatch_(const prim::RampObj *op, std::ostream &os) final; // NOLINT(*)
+  void Dispatch_(const prim::BroadcastObj *op,
+                 std::ostream &os) final; // NOLINT(*)
   void Dispatch_(const FloatImmObj *op, std::ostream &os) final;
   void Dispatch_(const CallObj *op, std::ostream &os) final;
   void Dispatch_(const prim::CastObj *op, std::ostream &os) final;
   void Dispatch_(const prim::NotObj *op, std::ostream &os) final;
   void Dispatch_(const prim::SelectObj *op, std::ostream &os) final;
-  void Dispatch_(const prim::ShuffleObj *op, std::ostream &os) final; // NOLINT(*)
-  void Dispatch_(const TensorLoadObj *op, std::ostream &os) final;    // NOLINT(*)
+  void Dispatch_(const prim::ShuffleObj *op,
+                 std::ostream &os) final;                          // NOLINT(*)
+  void Dispatch_(const TensorLoadObj *op, std::ostream &os) final; // NOLINT(*)
 
   // Statement visitors
   void Dispatch_(const ForObj *op) final;

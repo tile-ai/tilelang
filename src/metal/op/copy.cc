@@ -61,8 +61,7 @@ Stmt LowerSIMDGroupCopy(const CopyNode &op, const LowerArgs &lower_args,
   PrimExpr dst_stride = op.dst.shape()[op.dst.shape().size() - 1];
 
   int warp_size = TargetMetalGetWarpSize(lower_args.target);
-  const auto *block_size_imm =
-      lower_args.thread_bounds->extent.as<IntImmObj>();
+  const auto *block_size_imm = lower_args.thread_bounds->extent.as<IntImmObj>();
   TVM_FFI_ICHECK(block_size_imm)
       << "simdgroup copy requires constant thread bounds";
   int block_size = static_cast<int>(IntImmVal(block_size_imm));
@@ -98,19 +97,19 @@ Stmt LowerSIMDGroupCopy(const CopyNode &op, const LowerArgs &lower_args,
   for (int i = 0; i < warp_row_tiles; i++) {
     for (int j = 0; j < warp_col_tiles; j++) {
       int tile_idx = i * warp_col_tiles + j;
-      PrimExpr row =
-          dst_row_base + warp_m * MakeConst(tid_ty, warp_row_tiles * kMPerWarp) +
-          MakeConst(tid_ty, i * kMPerWarp);
-      PrimExpr col =
-          dst_col_base + warp_n * MakeConst(tid_ty, warp_col_tiles * kNPerWarp) +
-          MakeConst(tid_ty, j * kNPerWarp);
+      PrimExpr row = dst_row_base +
+                     warp_m * MakeConst(tid_ty, warp_row_tiles * kMPerWarp) +
+                     MakeConst(tid_ty, i * kMPerWarp);
+      PrimExpr col = dst_col_base +
+                     warp_n * MakeConst(tid_ty, warp_col_tiles * kNPerWarp) +
+                     MakeConst(tid_ty, j * kNPerWarp);
       Expr ptr = Call(op.dst.ty()->DataPtrType(), tirx::address_of_op(),
                       {TensorLoad(op.dst, {row, col})});
-      stmts.push_back(Evaluate(
-          Call(PrimType::Void(), tl::simdgroup_store(),
-               {op.src.data(), IntImm::Int32(tile_idx), ptr, dst_stride,
-                IntImm::Int32(kMPerWarp), IntImm::Int32(kNPerWarp),
-                IntImm::Bool(false)})));
+      stmts.push_back(
+          Evaluate(Call(PrimType::Void(), tl::simdgroup_store(),
+                        {op.src.data(), IntImm::Int32(tile_idx), ptr,
+                         dst_stride, IntImm::Int32(kMPerWarp),
+                         IntImm::Int32(kNPerWarp), IntImm::Bool(false)})));
     }
   }
   if (stmts.size() == 1) {
@@ -143,8 +142,7 @@ Stmt LowerCooperativeTensorCopy(const CopyNode &op, const LowerArgs &lower_args,
   PrimExpr dst_stride = op.dst.shape()[op.dst.shape().size() - 1];
 
   int warp_size = TargetMetalGetWarpSize(lower_args.target);
-  const auto *block_size_imm =
-      lower_args.thread_bounds->extent.as<IntImmObj>();
+  const auto *block_size_imm = lower_args.thread_bounds->extent.as<IntImmObj>();
   TVM_FFI_ICHECK(block_size_imm)
       << "cooperative_tensor copy requires constant thread bounds";
   int block_size = static_cast<int>(IntImmVal(block_size_imm));

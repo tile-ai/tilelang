@@ -41,8 +41,8 @@ static constexpr const char *kLaunchThreads = "tl.launch_threads";
 
 } // namespace attr
 
-inline ffi::Optional<PrimExpr> GetAnnotatedMbarPhaseExpr(
-    const ffi::Map<ffi::String, ffi::Any> &annotations) {
+inline ffi::Optional<PrimExpr>
+GetAnnotatedMbarPhaseExpr(const ffi::Map<ffi::String, ffi::Any> &annotations) {
   if (auto val = annotations.Get(attr::kPipelineMbarPhaseExpr)) {
     if (auto expr = val.value().try_cast<PrimExpr>()) {
       return expr.value();
@@ -89,10 +89,10 @@ static constexpr const char *kLayoutVisualizationFormats =
     "tl.layout_visualization_formats";
 static constexpr const char *kDeviceCompileFlags = "tl.device_compile_flags";
 static constexpr const char *kCUDACompiler = "tl.cuda_compiler";
-/*! \brief Emit #line directives in generated C-family source from TIR locations,
- * mapping generated statements back to their Python source lines. The value is
- * a level: 0 = off (default), 1 = one directive per spanned statement, and
- * 2 or more = every emitted line is re-anchored. */
+/*! \brief Emit #line directives in generated C-family source from TIR
+ * locations, mapping generated statements back to their Python source lines.
+ * The value is a level: 0 = off (default), 1 = one directive per spanned
+ * statement, and 2 or more = every emitted line is re-anchored. */
 static constexpr const char *kEmitLineDirectives = "tl.emit_line_directives";
 static constexpr const char *kDisableDataRaceCheck =
     "tl.disable_data_race_check";

@@ -71,10 +71,10 @@
 #include "ascend/transform/buffer_version.h"
 #include "ascend/transform/onchip_memory_limits.h"
 #include "backend/common/target_utils.h"
+#include "op/tl_ops.h"
 #include "op/utils.h"
 #include "support/analyzer_context.h"
 #include "support/check.h"
-#include "op/tl_ops.h"
 #include "support/prim_expr_utils.h"
 #include "transform/common/attr.h"
 #include "transform/common/constr_visitor.h"
@@ -433,14 +433,13 @@ bool HasUnknownConfigurationEffects(const IRStructure *node) {
     bool found{false};
 
     ffi::Optional<ffi::VisitInterrupt> Visit_(const CallObj *call) final {
-      bool is_opaque =
-          !call->op.as<OpObj>() ||
-          call->op.same_as(tirx::call_extern_op()) ||
-          call->op.same_as(tirx::call_packed_op()) ||
-          call->op.same_as(tirx::call_packed_lowered_op()) ||
-          call->op.same_as(tirx::call_cpacked_op()) ||
-          call->op.same_as(tirx::call_cpacked_lowered_op()) ||
-          call->op.same_as(tirx::call_llvm_intrin_op());
+      bool is_opaque = !call->op.as<OpObj>() ||
+                       call->op.same_as(tirx::call_extern_op()) ||
+                       call->op.same_as(tirx::call_packed_op()) ||
+                       call->op.same_as(tirx::call_packed_lowered_op()) ||
+                       call->op.same_as(tirx::call_cpacked_op()) ||
+                       call->op.same_as(tirx::call_cpacked_lowered_op()) ||
+                       call->op.same_as(tirx::call_llvm_intrin_op());
       if (is_opaque) {
         found = true;
         return ffi::VisitInterrupt{};
@@ -1040,10 +1039,9 @@ void ScheduleBuilder::Z3SchedulePythonLoop(ControlNode *ctrl,
     for (const auto &dim : buffer.shape()) {
       elems *= dim;
     }
-    PrimExpr size = tvm::floordiv(
-        elems * IntImm(PrimType::Int(64), elem_bits) +
-            IntImm(PrimType::Int(64), 7),
-        IntImm(PrimType::Int(64), 8));
+    PrimExpr size = tvm::floordiv(elems * IntImm(PrimType::Int(64), elem_bits) +
+                                      IntImm(PrimType::Int(64), 7),
+                                  IntImm(PrimType::Int(64), 8));
     AnalyzerContext analyzer;
     auto size_val = analyzer.Simplify(size);
     if (const auto *int_imm = size_val.as<IntImmObj>()) {

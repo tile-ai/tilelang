@@ -39,46 +39,53 @@ using namespace ffi;
 
 namespace {
 
-constexpr const char* kUseDynamicSharedMemoryTag = "tirx.use_dyn_shared_memory";
-constexpr const char* kUseProgramaticDependentLaunch = "tirx.use_programtic_dependent_launch";
-constexpr const char* kUseCooperativeLaunch = "tirx.use_cooperative_launch";
-constexpr const char* kUseRequiredBlockDimension = "tirx.use_required_block_dimension";
-constexpr const char* kClusterDimX = "clusterCtaIdx.x";
-constexpr const char* kClusterDimY = "clusterCtaIdx.y";
-constexpr const char* kClusterDimZ = "clusterCtaIdx.z";
+constexpr const char *kUseDynamicSharedMemoryTag = "tirx.use_dyn_shared_memory";
+constexpr const char *kUseProgramaticDependentLaunch =
+    "tirx.use_programtic_dependent_launch";
+constexpr const char *kUseCooperativeLaunch = "tirx.use_cooperative_launch";
+constexpr const char *kUseRequiredBlockDimension =
+    "tirx.use_required_block_dimension";
+constexpr const char *kClusterDimX = "clusterCtaIdx.x";
+constexpr const char *kClusterDimY = "clusterCtaIdx.y";
+constexpr const char *kClusterDimZ = "clusterCtaIdx.z";
 
 // Whether the target launches only a grid: thread domains stay local to
 // device-side regions and must not become runtime launch dimensions.
-bool LaunchGridOnly(const Target& target) {
+bool LaunchGridOnly(const Target &target) {
   return target->GetAttr<bool>("launch_grid_only", false).value_or(false);
 }
 
-PrimExpr ComputeTensorStorageSizeBytes(const TensorType& tensor_ty) {
+PrimExpr ComputeTensorStorageSizeBytes(const TensorType &tensor_ty) {
   PrimType index_ty = tensor_ty->DefaultIndexType();
   if (!IsIntType(index_ty) && !IsUIntType(index_ty)) {
     index_ty = PrimType::Int(32);
   }
   PrimExpr num_elements = MakeConst(index_ty, 1);
-  for (const PrimExpr& extent : tensor_ty->shape) {
-    PrimExpr typed = extent.ty() == index_ty ? extent : prim::Cast(index_ty, extent);
+  for (const PrimExpr &extent : tensor_ty->shape) {
+    PrimExpr typed =
+        extent.ty() == index_ty ? extent : prim::Cast(index_ty, extent);
     num_elements = num_elements * typed;
   }
   PrimType dtype = tensor_ty->dtype;
   int64_t total_elem_bits = static_cast<int64_t>(dtype.bits()) * dtype.lanes();
   if (total_elem_bits < 8) {
-    return ceildiv(num_elements * MakeConst(index_ty, total_elem_bits), MakeConst(index_ty, 8));
+    return ceildiv(num_elements * MakeConst(index_ty, total_elem_bits),
+                   MakeConst(index_ty, 8));
   }
-  return num_elements * MakeConst(index_ty, static_cast<int64_t>(dtype.StorageBytes()));
+  return num_elements *
+         MakeConst(index_ty, static_cast<int64_t>(dtype.StorageBytes()));
 }
 
-Optional<Array<IntImm>> ExtractClusterDims(const tirx::Function& func) {
+Optional<Array<IntImm>> ExtractClusterDims(const tirx::Function &func) {
   auto raw_opt = func->attrs->dict.Get("cluster_dims");
-  if (!raw_opt.has_value()) return std::nullopt;
+  if (!raw_opt.has_value())
+    return std::nullopt;
   auto arr = raw_opt.value().try_cast<Array<Any>>();
-  if (!arr.has_value()) return std::nullopt;
+  if (!arr.has_value())
+    return std::nullopt;
   Array<IntImm> result;
-  for (const Any& elem : arr.value()) {
-    if (const auto* imm = elem.as<IntImmObj>()) {
+  for (const Any &elem : arr.value()) {
+    if (const auto *imm = elem.as<IntImmObj>()) {
       result.push_back(GetRef<IntImm>(imm));
     } else if (auto v = elem.try_cast<int64_t>()) {
       result.push_back(IntImm::Int32(v.value()));
@@ -128,22 +135,25 @@ struct KernelInfo {
  * \brief Visitor class to collect device-side program information.
  */
 class DeviceInfoCollector : public StmtExprVisitor {
- public:
+public:
   using StmtExprVisitor::Visit;
   using StmtExprVisitor::Visit_;
 
   explicit DeviceInfoCollector(Target target) : info_(std::move(target)) {}
 
   Optional<VisitInterrupt> Visit(AnyView value) override {
-    if (value.as<ExprObj>()) return std::nullopt;
+    if (value.as<ExprObj>())
+      return std::nullopt;
     return StmtExprVisitor::Visit(value);
   }
 
-  static KernelInfo Collect(const GlobalVar& gvar, const tirx::Function& func) {
+  static KernelInfo Collect(const GlobalVar &gvar, const tirx::Function &func) {
     auto opt_target = func->GetAttr(tvm::attr::kTarget);
-    ICHECK(opt_target.has_value()) << "LowerDeviceKernelLaunch: Function " << gvar->name_hint
-                                   << " is missing target attribute";
-    auto collector = ffi::make_object<DeviceInfoCollector>(opt_target.value().WithoutHost());
+    ICHECK(opt_target.has_value())
+        << "LowerDeviceKernelLaunch: Function " << gvar->name_hint
+        << " is missing target attribute";
+    auto collector =
+        ffi::make_object<DeviceInfoCollector>(opt_target.value().WithoutHost());
     collector->info_.params = func->params;
 
     if (func->HasNonzeroAttr("use_cooperative_groups")) {
@@ -151,7 +161,7 @@ class DeviceInfoCollector : public StmtExprVisitor {
     }
 
     if (auto requested = func->GetAttr(tvm::tirx::attr::kKernelLaunchParams)) {
-      for (const String& tag : requested.value()) {
+      for (const String &tag : requested.value()) {
         if (tag == kUseProgramaticDependentLaunch) {
           collector->use_programmatic_dependent_launch_ = true;
         } else if (tag == kUseCooperativeLaunch) {
@@ -169,25 +179,29 @@ class DeviceInfoCollector : public StmtExprVisitor {
     }
 
     if (collector->use_programmatic_dependent_launch_) {
-      collector->info_.launch_params.push_back(String(kUseProgramaticDependentLaunch));
+      collector->info_.launch_params.push_back(
+          String(kUseProgramaticDependentLaunch));
     }
     if (collector->use_cooperative_launch_) {
       collector->info_.launch_params.push_back(String(kUseCooperativeLaunch));
     }
     if (collector->use_required_block_dimension_) {
-      collector->info_.launch_params.push_back(String(kUseRequiredBlockDimension));
+      collector->info_.launch_params.push_back(
+          String(kUseRequiredBlockDimension));
     }
 
     // Dynamic shared memory is required to be the last launch parameter.
     if (collector->dyn_shmem_size.has_value()) {
-      collector->info_.launch_params.push_back(String(kUseDynamicSharedMemoryTag));
+      collector->info_.launch_params.push_back(
+          String(kUseDynamicSharedMemoryTag));
     }
 
     collector->info_.global_symbol =
         func->GetAttr(tvm::attr::kGlobalSymbol).value_or(gvar->name_hint);
 
-    for (const String& param : collector->info_.launch_params) {
-      if (param == kUseProgramaticDependentLaunch || param == kUseCooperativeLaunch ||
+    for (const String &param : collector->info_.launch_params) {
+      if (param == kUseProgramaticDependentLaunch ||
+          param == kUseCooperativeLaunch ||
           param == kUseRequiredBlockDimension) {
         continue;
       }
@@ -195,22 +209,24 @@ class DeviceInfoCollector : public StmtExprVisitor {
     }
     collector->info_.dyn_shmem_size = collector->dyn_shmem_size;
     collector->info_.thread_extent = collector->thread_extent;
-    collector->info_.use_cooperative_launch = collector->use_cooperative_launch_;
+    collector->info_.use_cooperative_launch =
+        collector->use_cooperative_launch_;
 
     // Prepend cluster dim tags and static values so the runtime can read them
     // from packed-function args at launch time.
     if (collector->info_.cluster_dims.has_value()) {
       auto dims = collector->info_.cluster_dims.value();
       ICHECK_EQ(dims.size(), 3U) << "cluster_dims must have 3 entries";
-      Array<PrimExpr> new_launch_args = {PrimExpr(dims[0]), PrimExpr(dims[1]), PrimExpr(dims[2])};
-      for (const PrimExpr& arg : collector->info_.launch_args) {
+      Array<PrimExpr> new_launch_args = {PrimExpr(dims[0]), PrimExpr(dims[1]),
+                                         PrimExpr(dims[2])};
+      for (const PrimExpr &arg : collector->info_.launch_args) {
         new_launch_args.push_back(arg);
       }
       collector->info_.launch_args = std::move(new_launch_args);
 
-      Array<String> new_launch_params = {String(kClusterDimX), String(kClusterDimY),
-                                         String(kClusterDimZ)};
-      for (const String& param : collector->info_.launch_params) {
+      Array<String> new_launch_params = {
+          String(kClusterDimX), String(kClusterDimY), String(kClusterDimZ)};
+      for (const String &param : collector->info_.launch_params) {
         new_launch_params.push_back(param);
       }
       collector->info_.launch_params = std::move(new_launch_params);
@@ -219,17 +235,20 @@ class DeviceInfoCollector : public StmtExprVisitor {
     return collector->info_;
   }
 
- private:
-  PrimExpr SubstituteBoundVars(const PrimExpr& expr) const {
-    if (bind_map_.empty()) return expr;
-    auto f_sub = [this](const Var& var) -> Expected<UnchangedOr<Any>> {
-      if (auto repl = bind_map_.Get(var)) return Any(*std::move(repl));
+private:
+  PrimExpr SubstituteBoundVars(const PrimExpr &expr) const {
+    if (bind_map_.empty())
+      return expr;
+    auto f_sub = [this](const Var &var) -> Expected<UnchangedOr<Any>> {
+      if (auto repl = bind_map_.Get(var))
+        return Any(*std::move(repl));
       return Unchanged();
     };
-    return StructuralMap<WalkOrder::kPostOrder>(expr, f_sub).as_or_throw<PrimExpr>();
+    return StructuralMap<WalkOrder::kPostOrder>(expr, f_sub)
+        .as_or_throw<PrimExpr>();
   }
 
-  PrimExpr GetArgument(const String& launch_param) const {
+  PrimExpr GetArgument(const String &launch_param) const {
     if (launch_param == kUseDynamicSharedMemoryTag) {
       ICHECK(dyn_shmem_size.has_value())
           << "Compute kernel requires launch parameter \"" << launch_param
@@ -240,12 +259,13 @@ class DeviceInfoCollector : public StmtExprVisitor {
     auto extent = thread_extent.Get(launch_param);
     ICHECK(extent.has_value())
         << "Compute kernel requires launch parameter \"" << launch_param
-        << "\", but Function does not contain a tirx.launch_thread region defining this extent";
+        << "\", but Function does not contain a tirx.launch_thread region "
+           "defining this extent";
     return extent.value();
   }
 
-  Optional<VisitInterrupt> Visit_(const EvaluateObj* op) final {
-    if (const auto* call = op->value.as<CallObj>()) {
+  Optional<VisitInterrupt> Visit_(const EvaluateObj *op) final {
+    if (const auto *call = op->value.as<CallObj>()) {
       if (call->op.same_as(tl::sync_grid())) {
         use_cooperative_launch_ = true;
       }
@@ -253,17 +273,20 @@ class DeviceInfoCollector : public StmtExprVisitor {
     return StmtExprVisitor::Visit_(op);
   }
 
-  Optional<VisitInterrupt> Visit_(const BindObj* op) final {
-    if (const auto* call = op->value.as<CallObj>();
-        call != nullptr && call->op.same_as(tirx::alloc_tensor_op()) && !call->ty_args.empty()) {
+  Optional<VisitInterrupt> Visit_(const BindObj *op) final {
+    if (const auto *call = op->value.as<CallObj>();
+        call != nullptr && call->op.same_as(tirx::alloc_tensor_op()) &&
+        !call->ty_args.empty()) {
       TensorType tensor_ty = call->ty_args[0].as_or_throw<TensorType>();
       if (tensor_ty->scope.name() != "metal.cooperative_tensor") {
-        static const auto scope_shared_dyn = runtime::MemoryScope::Get("shared.dyn");
+        static const auto scope_shared_dyn =
+            runtime::MemoryScope::Get("shared.dyn");
         if (tensor_ty->scope == scope_shared_dyn) {
           ICHECK(!dyn_shmem_size.has_value())
               << "Only one dynamic shared memory allocation is allowed.";
           ICHECK_GT(tensor_ty->shape.size(), 0U);
-          dyn_shmem_size = SubstituteBoundVars(ComputeTensorStorageSizeBytes(tensor_ty));
+          dyn_shmem_size =
+              SubstituteBoundVars(ComputeTensorStorageSizeBytes(tensor_ty));
         }
       }
       return StmtExprVisitor::Visit_(op);
@@ -275,18 +298,20 @@ class DeviceInfoCollector : public StmtExprVisitor {
     return StmtExprVisitor::Visit_(op);
   }
 
-  Optional<VisitInterrupt> Visit_(const RegionStmtObj* op) final {
+  Optional<VisitInterrupt> Visit_(const RegionStmtObj *op) final {
     if (op->op.same_as(tirx::launch_thread_op()) && op->args.size() >= 2U) {
       String thread_tag = op->args[0].as_or_throw<StringImm>()->value;
       std::string tag_str(thread_tag);
       ICHECK_NE(tag_str.length(), 0U);
       if (tag_str.rfind("vthread", 0) != 0) {
-        PrimExpr extent = SubstituteBoundVars(op->args[1].as_or_throw<PrimExpr>());
+        PrimExpr extent =
+            SubstituteBoundVars(op->args[1].as_or_throw<PrimExpr>());
         if (!thread_extent.count(thread_tag)) {
           thread_extent.Set(thread_tag, extent);
           // Grid-only launch targets keep thread domains local to device-side
           // regions; only the blockIdx.* grid axes are runtime launch dims.
-          if (!LaunchGridOnly(info_.target) || tag_str.rfind("blockIdx.", 0) == 0) {
+          if (!LaunchGridOnly(info_.target) ||
+              tag_str.rfind("blockIdx.", 0) == 0) {
             info_.launch_params.push_back(thread_tag);
           }
         }
@@ -308,19 +333,20 @@ class DeviceInfoCollector : public StmtExprVisitor {
 };
 
 class ReturnRemover : public StmtExprMutator {
- public:
+public:
   using StmtExprMutator::Mutate;
   using StmtExprMutator::Mutate_;
 
-  static SeqStmt Apply(const SeqStmt& stmt) {
+  static SeqStmt Apply(const SeqStmt &stmt) {
     auto mutator = ffi::make_object<ReturnRemover>();
     return mutator->Mutate(stmt, InplaceMode::kAllow).ValueOrUnchanged(stmt);
   }
 
- private:
-  UnchangedOr<Stmt> Mutate_(const ReturnObj* op, InplaceMode inplace_mode) override {
+private:
+  UnchangedOr<Stmt> Mutate_(const ReturnObj *op,
+                            InplaceMode inplace_mode) override {
     (void)inplace_mode;
-    const auto* as_int = op->value.as<IntImmObj>();
+    const auto *as_int = op->value.as<IntImmObj>();
     ICHECK(as_int != nullptr && as_int->value == 0)
         << "Device kernel may only contain successful return, return 0";
     return Evaluate(0);
@@ -328,15 +354,17 @@ class ReturnRemover : public StmtExprMutator {
 };
 
 class DeviceKernelMutator : public StmtExprMutator {
- public:
+public:
   using Parent = StmtExprMutator;
   using Parent::Mutate;
   using Parent::Mutate_;
 
-  explicit DeviceKernelMutator(std::unordered_map<const GlobalVarObj*, KernelInfo> device_info_map)
+  explicit DeviceKernelMutator(
+      std::unordered_map<const GlobalVarObj *, KernelInfo> device_info_map)
       : device_info_map_(std::move(device_info_map)) {}
 
-  tirx::Function RewriteKernelLaunchSite(const GlobalVar& gvar, tirx::Function func) {
+  tirx::Function RewriteKernelLaunchSite(const GlobalVar &gvar,
+                                         tirx::Function func) {
     ICHECK(!current_target_.has_value());
     auto full_target = func->GetAttr(tvm::attr::kTarget).value();
     current_target_ = full_target.WithoutHost();
@@ -356,33 +384,38 @@ class DeviceKernelMutator : public StmtExprMutator {
     return func;
   }
 
-  tirx::Function UpdateKernelAttributes(const GlobalVar& gvar, tirx::Function func) const {
+  tirx::Function UpdateKernelAttributes(const GlobalVar &gvar,
+                                        tirx::Function func) const {
     bool is_kernel_launch = device_kernel_launch_.count(gvar.get()) != 0;
     bool is_call_extern = extern_function_call_.count(gvar.get()) != 0;
     ICHECK(!is_kernel_launch || !is_call_extern)
         << "Function " << gvar << " has multiple callees, "
-        << "and would need to be lowered into a call_extern at some call sites, "
-        << "and a device kernel launch at others. This case is not yet supported.";
+        << "and would need to be lowered into a call_extern at some call "
+           "sites, "
+        << "and a device kernel launch at others. This case is not yet "
+           "supported.";
 
     if (is_kernel_launch || is_call_extern) {
       func = WithAttr(std::move(func), tvm::tirx::attr::kIsGlobalFunc, true);
     }
 
     if (is_kernel_launch) {
-      const auto& info = device_info_map_.at(gvar.get());
+      const auto &info = device_info_map_.at(gvar.get());
 
       // Kernel launches provide an int32 error code to the caller,
       // but do not accept any return type from the callee.
       {
-        auto* write_ptr = func.CopyOnWrite();
+        auto *write_ptr = func.CopyOnWrite();
         write_ptr->ret_type = VoidType();
         write_ptr->body = ReturnRemover::Apply(write_ptr->body);
       }
 
       func = WithAttr(std::move(func), tvm::attr::kCallingConv,
                       tvm::CallingConv::kDeviceKernelLaunch);
-      func = WithAttr(std::move(func), tvm::tirx::attr::kKernelLaunchParams, info.launch_params);
-      func = WithAttr(std::move(func), tvm::attr::kGlobalSymbol, info.global_symbol);
+      func = WithAttr(std::move(func), tvm::tirx::attr::kKernelLaunchParams,
+                      info.launch_params);
+      func = WithAttr(std::move(func), tvm::attr::kGlobalSymbol,
+                      info.global_symbol);
       if (info.use_cooperative_launch) {
         func = WithAttr(std::move(func), "use_cooperative_groups", true);
       }
@@ -390,16 +423,17 @@ class DeviceKernelMutator : public StmtExprMutator {
 
     // Preserve any global_symbol chosen earlier during device splitting.
     if (!func->GetAttr(tvm::attr::kGlobalSymbol).has_value()) {
-      func = WithAttr(std::move(func), tvm::attr::kGlobalSymbol, gvar->name_hint);
+      func =
+          WithAttr(std::move(func), tvm::attr::kGlobalSymbol, gvar->name_hint);
     }
 
-    const auto& info = device_info_map_.at(gvar.get());
+    const auto &info = device_info_map_.at(gvar.get());
     Target eff_target = func->GetAttr(tvm::attr::kTarget).value_or(info.target);
     if (LaunchGridOnly(eff_target)) {
       // Grid-only launch: keep blockIdx extents (grid shape) but drop
       // threadIdx extents, which are managed inside device-side regions.
       Map<String, PrimExpr> grid_extent;
-      for (const auto& [tag, ext] : info.thread_extent) {
+      for (const auto &[tag, ext] : info.thread_extent) {
         if (std::string(tag).find("blockIdx") != std::string::npos) {
           grid_extent.Set(tag, ext);
         }
@@ -411,38 +445,42 @@ class DeviceKernelMutator : public StmtExprMutator {
       func = WithAttr(std::move(func), "thread_extent", info.thread_extent);
     }
     if (info.dyn_shmem_size.has_value()) {
-      func = WithAttr(std::move(func), "dyn_shared_memory_buf", info.dyn_shmem_size.value());
+      func = WithAttr(std::move(func), "dyn_shared_memory_buf",
+                      info.dyn_shmem_size.value());
     }
     if (info.cluster_dims.has_value()) {
-      func = WithAttr(std::move(func), "cluster_dims", info.cluster_dims.value());
+      func =
+          WithAttr(std::move(func), "cluster_dims", info.cluster_dims.value());
     }
     return func;
   }
 
- private:
-  UnchangedOr<Expr> Mutate_(const CallObj* op, InplaceMode inplace_mode) override {
+private:
+  UnchangedOr<Expr> Mutate_(const CallObj *op,
+                            InplaceMode inplace_mode) override {
     auto res = Parent::Mutate_(op, inplace_mode);
     Call node = res.UnchangedOrSameAs(ffi::GetRef<Expr>(op))
                     ? ffi::GetRef<Call>(op)
                     : std::move(res).ValueUnchecked().as_or_throw<Call>();
 
-    const auto* gvar = op->op.as<GlobalVarObj>();
+    const auto *gvar = op->op.as<GlobalVarObj>();
     if (gvar == nullptr) {
-      return node.same_as(ffi::GetRef<Expr>(op)) ? UnchangedOr<Expr>(Unchanged())
-                                                 : UnchangedOr<Expr>(node);
+      return node.same_as(ffi::GetRef<Expr>(op))
+                 ? UnchangedOr<Expr>(Unchanged())
+                 : UnchangedOr<Expr>(node);
     }
 
     auto it = device_info_map_.find(gvar);
     ICHECK(it != device_info_map_.end())
-        << "CallObj attempted subroutine call to " << gvar->name_hint << ", but " << gvar->name_hint
-        << " did not appear within the IRModule";
-    const KernelInfo& dev_info = it->second;
+        << "CallObj attempted subroutine call to " << gvar->name_hint
+        << ", but " << gvar->name_hint << " did not appear within the IRModule";
+    const KernelInfo &dev_info = it->second;
 
     Target callee_target = dev_info.target;
     bool callee_is_kernel = !dev_info.launch_params.empty();
     bool caller_is_host = current_caller_host_target_.has_value();
-    Target caller_target =
-        caller_is_host ? current_caller_host_target_.value() : current_target_.value();
+    Target caller_target = caller_is_host ? current_caller_host_target_.value()
+                                          : current_target_.value();
 
     bool force_kernel_launch = callee_is_kernel && caller_is_host;
 
@@ -453,13 +491,13 @@ class DeviceKernelMutator : public StmtExprMutator {
         return node;
       }
 
-      bool same_device_type =
-          caller_target->GetTargetDeviceType() == callee_target->GetTargetDeviceType();
+      bool same_device_type = caller_target->GetTargetDeviceType() ==
+                              callee_target->GetTargetDeviceType();
       if (same_device_type) {
         extern_function_call_.insert(gvar);
         Array<Expr> args;
         args.push_back(StringImm(dev_info.global_symbol));
-        for (const Expr& arg : node->args) {
+        for (const Expr &arg : node->args) {
           args.push_back(arg);
         }
         Type ret_ty = IsVoidType(node->ty) ? PrimType::Void() : node->ty;
@@ -470,8 +508,9 @@ class DeviceKernelMutator : public StmtExprMutator {
     // Substitute callee parameters with caller arguments in launch_args.
     Map<Var, PrimExpr> param_map;
     ICHECK_EQ(node->args.size(), dev_info.params.size())
-        << "Function " << gvar->name_hint << " accepts " << dev_info.params.size()
-        << " arguments as input, but is called using " << node->args.size() << " arguments";
+        << "Function " << gvar->name_hint << " accepts "
+        << dev_info.params.size() << " arguments as input, but is called using "
+        << node->args.size() << " arguments";
     for (size_t i = 0; i < node->args.size(); ++i) {
       if (auto prim_arg = node->args[i].as<PrimExpr>()) {
         param_map.Set(dev_info.params[i], prim_arg.value());
@@ -482,16 +521,19 @@ class DeviceKernelMutator : public StmtExprMutator {
 
     Array<Expr> call_args;
     call_args.push_back(StringImm(dev_info.global_symbol));
-    for (const Expr& arg : node->args) {
+    for (const Expr &arg : node->args) {
       call_args.push_back(arg);
     }
-    auto f_substitute = [&param_map](const Var& var) -> Expected<UnchangedOr<Any>> {
-      if (auto repl = param_map.Get(var)) return Any(*std::move(repl));
+    auto f_substitute =
+        [&param_map](const Var &var) -> Expected<UnchangedOr<Any>> {
+      if (auto repl = param_map.Get(var))
+        return Any(*std::move(repl));
       return Unchanged();
     };
-    for (const PrimExpr& launch_arg : dev_info.launch_args) {
+    for (const PrimExpr &launch_arg : dev_info.launch_args) {
       call_args.push_back(
-          StructuralMap<WalkOrder::kPostOrder>(launch_arg, f_substitute).as_or_throw<PrimExpr>());
+          StructuralMap<WalkOrder::kPostOrder>(launch_arg, f_substitute)
+              .as_or_throw<PrimExpr>());
     }
 
     Type ret_ty = IsVoidType(node->ty) ? PrimType::Void() : node->ty;
@@ -500,23 +542,25 @@ class DeviceKernelMutator : public StmtExprMutator {
 
   Optional<Target> current_target_;
   Optional<Target> current_caller_host_target_;
-  std::unordered_map<const GlobalVarObj*, KernelInfo> device_info_map_;
-  std::unordered_set<const GlobalVarObj*> device_kernel_launch_;
-  std::unordered_set<const GlobalVarObj*> extern_function_call_;
+  std::unordered_map<const GlobalVarObj *, KernelInfo> device_info_map_;
+  std::unordered_set<const GlobalVarObj *> device_kernel_launch_;
+  std::unordered_set<const GlobalVarObj *> extern_function_call_;
 };
 
-}  // namespace
+} // namespace
 
 namespace transform {
 
 tvm::transform::Pass LowerDeviceKernelLaunch() {
-  auto pass_func = [](IRModule mod, tvm::transform::PassContext ctx) -> IRModule {
+  auto pass_func = [](IRModule mod,
+                      tvm::transform::PassContext ctx) -> IRModule {
     (void)ctx;
     auto mutator = [&mod]() {
-      std::unordered_map<const GlobalVarObj*, KernelInfo> device_info_map;
-      for (const auto& [gvar, base_func] : mod->functions) {
+      std::unordered_map<const GlobalVarObj *, KernelInfo> device_info_map;
+      for (const auto &[gvar, base_func] : mod->functions) {
         if (auto func = base_func.as<tirx::Function>()) {
-          device_info_map.emplace(gvar.get(), DeviceInfoCollector::Collect(gvar, func.value()));
+          device_info_map.emplace(
+              gvar.get(), DeviceInfoCollector::Collect(gvar, func.value()));
         }
       }
       return ffi::make_object<DeviceKernelMutator>(std::move(device_info_map));
@@ -524,10 +568,10 @@ tvm::transform::Pass LowerDeviceKernelLaunch() {
 
     {
       IRModule updates = IRModule(Map<GlobalVar, BaseFunc>({}));
-      for (const auto& [gvar, base_func] : mod->functions) {
-        if (const auto* ptr = base_func.as<tirx::FunctionObj>()) {
-          tirx::Function updated =
-              mutator->RewriteKernelLaunchSite(gvar, GetRef<tirx::Function>(ptr));
+      for (const auto &[gvar, base_func] : mod->functions) {
+        if (const auto *ptr = base_func.as<tirx::FunctionObj>()) {
+          tirx::Function updated = mutator->RewriteKernelLaunchSite(
+              gvar, GetRef<tirx::Function>(ptr));
           if (!updated.same_as(base_func)) {
             updates->Add(gvar, updated);
           }
@@ -540,10 +584,10 @@ tvm::transform::Pass LowerDeviceKernelLaunch() {
 
     {
       IRModule updates = IRModule(Map<GlobalVar, BaseFunc>({}));
-      for (const auto& [gvar, base_func] : mod->functions) {
-        if (const auto* ptr = base_func.as<tirx::FunctionObj>()) {
-          tirx::Function updated =
-              mutator->UpdateKernelAttributes(gvar, GetRef<tirx::Function>(ptr));
+      for (const auto &[gvar, base_func] : mod->functions) {
+        if (const auto *ptr = base_func.as<tirx::FunctionObj>()) {
+          tirx::Function updated = mutator->UpdateKernelAttributes(
+              gvar, GetRef<tirx::Function>(ptr));
           if (!updated.same_as(base_func)) {
             updates->Add(gvar, updated);
           }
@@ -557,14 +601,16 @@ tvm::transform::Pass LowerDeviceKernelLaunch() {
     return mod;
   };
 
-  return tvm::transform::CreateModulePass(pass_func, 0, "tl.LowerDeviceKernelLaunch");
+  return tvm::transform::CreateModulePass(pass_func, 0,
+                                          "tl.LowerDeviceKernelLaunch");
 }
 
 TVM_FFI_STATIC_INIT_BLOCK() {
   namespace refl = reflection;
-  refl::GlobalDef().def("tl.transform.LowerDeviceKernelLaunch", LowerDeviceKernelLaunch);
+  refl::GlobalDef().def("tl.transform.LowerDeviceKernelLaunch",
+                        LowerDeviceKernelLaunch);
 }
 
-}  // namespace transform
-}  // namespace tl
-}  // namespace tvm
+} // namespace transform
+} // namespace tl
+} // namespace tvm

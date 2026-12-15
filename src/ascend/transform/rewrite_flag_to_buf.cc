@@ -152,8 +152,8 @@ public:
 
   ffi::Optional<ffi::VisitInterrupt> Visit_(const CallObj *op) final {
     if (std::optional<std::string> he = GetFlagHardEvent(op)) {
-      EventIdBounds range =
-          EventIdRange(GetConstrSet(), *he, op->args[1].as_or_throw<PrimExpr>());
+      EventIdBounds range = EventIdRange(GetConstrSet(), *he,
+                                         op->args[1].as_or_throw<PrimExpr>());
       call_ranges[op].push_back(range);
       auto it = ranges.find(*he);
       if (it == ranges.end()) {
@@ -183,8 +183,7 @@ private:
         << "RewriteFlagToBuf: gemm_l1 call missing buf_offset arg";
     const auto *off = op->args[arg_idx].as<IntImmObj>();
     ICHECK(off) << "RewriteFlagToBuf: gemm_l1 buf_offset must be a constant";
-    reserved_hwm =
-        std::max(reserved_hwm, IntImmVal(off) + kGemmL1BufSlots);
+    reserved_hwm = std::max(reserved_hwm, IntImmVal(off) + kGemmL1BufSlots);
   }
 };
 
@@ -288,19 +287,18 @@ private:
     if (b->kept) {
       // Stay as a flag, only renumbered into [0,8).
       Op op_id = is_set ? ascend_set_flag() : ascend_wait_flag();
-      return Stmt(Evaluate(
-          Call(call->ty, op_id, {StringImm(he), new_id}, call->attrs,
-               call->ty_args, call->loc),
-          op->loc));
+      return Stmt(Evaluate(Call(call->ty, op_id, {StringImm(he), new_id},
+                                call->attrs, call->ty_args, call->loc),
+                           op->loc));
     }
     // Spill to the mutex pool as a back-to-back asc_lock/asc_unlock pair.
     auto pipes = SplitHardEvent(he);
     std::string pipe = is_set ? pipes.first : pipes.second;
     int mode_val = is_set ? 1 : 0;
-    return Stmt(SeqStmt(
-        {MakeBufOp(ascend_get_buf(), pipe, new_id, mode_val, op->loc),
-         MakeBufOp(ascend_rls_buf(), pipe, new_id, mode_val, op->loc)},
-        op->loc));
+    return Stmt(
+        SeqStmt({MakeBufOp(ascend_get_buf(), pipe, new_id, mode_val, op->loc),
+                 MakeBufOp(ascend_rls_buf(), pipe, new_id, mode_val, op->loc)},
+                op->loc));
   }
 
   static Stmt MakeBufOp(const Op &op, const std::string &pipe,

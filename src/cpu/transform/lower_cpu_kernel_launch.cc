@@ -4,8 +4,8 @@
  */
 
 #include "cpu/op/builtin.h"
-#include "support/check.h"
 #include "op/tl_ops.h"
+#include "support/check.h"
 #include "support/prim_expr_utils.h"
 #include "transform/common/attr.h"
 
@@ -50,7 +50,7 @@ bool IsGridLaunchRegion(const RegionStmtObj *op) {
 
 // Read only this launch's header, leaving nested launches independent.
 class CPULaunchAnnotationExtractor : public StmtExprMutator {
- public:
+public:
   using StmtExprMutator::Mutate;
   using StmtExprMutator::Mutate_;
 
@@ -63,7 +63,7 @@ class CPULaunchAnnotationExtractor : public StmtExprMutator {
     return StmtExprMutator::Mutate(input, inplace_mode);
   }
 
- private:
+private:
   UnchangedOr<Stmt> Mutate_(const ForObj *, InplaceMode) final {
     return ffi::Unchanged();
   }
@@ -102,7 +102,7 @@ class CPULaunchAnnotationExtractor : public StmtExprMutator {
 };
 
 class CPUKernelLaunchLowerer : public StmtExprMutator {
- public:
+public:
   using StmtExprMutator::Mutate;
   using StmtExprMutator::Mutate_;
 
@@ -115,7 +115,7 @@ class CPUKernelLaunchLowerer : public StmtExprMutator {
     return StmtExprMutator::Mutate(input, inplace_mode);
   }
 
- private:
+private:
   UnchangedOr<Stmt> Mutate_(const RegionStmtObj *op,
                             InplaceMode inplace_mode) final {
     if (IsGridLaunchRegion(op)) {
@@ -150,8 +150,7 @@ class CPUKernelLaunchLowerer : public StmtExprMutator {
         Map<String, Any> attrs =
             region->attrs.defined() ? region->attrs->dict : Map<String, Any>{};
         if (parallel_ && !attrs.count(attr::kCPUGridDim)) {
-          attrs.Set(attr::kCPUGridDim,
-                    IntImm::Int32(static_cast<int64_t>(i)));
+          attrs.Set(attr::kCPUGridDim, IntImm::Int32(static_cast<int64_t>(i)));
         }
         if (i == 0 && num_threads.has_value() &&
             !attrs.count(attr::kCPUNumThreads)) {

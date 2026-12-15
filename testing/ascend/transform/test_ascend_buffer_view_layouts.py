@@ -64,7 +64,9 @@ def test_unannotated_reshape_does_not_inherit_a_memory_layout(annotate_owner):
     view = tirx.Var("reshaped", tirx.TensorType((4, 32), owner.dtype, owner.ty.scope))
     annotations = {owner: layout} if annotate_owner else {view: layout.reshape(view.shape)}
     accessed = view if annotate_owner else owner
-    mod = kernel(ir.SeqStmt([_decl_view(view, owner), ir.Evaluate(accessed[1, 7])]), buffers=[owner], annotations={"layout_map": annotations})
+    mod = kernel(
+        ir.SeqStmt([_decl_view(view, owner), ir.Evaluate(accessed[1, 7])]), buffers=[owner], annotations={"layout_map": annotations}
+    )
     inferred = transform.AscendLayoutInference()(mod)
     layouts = _kernel_root(inferred).attrs["layout_map"]
     annotated = owner if annotate_owner else view
@@ -137,7 +139,9 @@ def test_unused_storage_owner_does_not_need_a_view_layout():
     second_view = tirx.Var("second", tirx.TensorType(owner.shape, owner.dtype, owner.ty.scope))
     first = Layout(first_view.shape, lambda i, j: (i, j))
     second = Layout(second_view.shape, lambda i, j: (j, i))
-    body = ir.SeqStmt([_decl_view(first_view, owner), _decl_view(second_view, owner), *[ir.Evaluate(buf[0, 0]) for buf in (first_view, second_view)]])
+    body = ir.SeqStmt(
+        [_decl_view(first_view, owner), _decl_view(second_view, owner), *[ir.Evaluate(buf[0, 0]) for buf in (first_view, second_view)]]
+    )
     mod = kernel(body, buffers=[owner], annotations={"layout_map": {first_view: first, second_view: second}})
     inferred = transform.AscendLayoutInference()(mod)
     layouts = _kernel_root(inferred).attrs["layout_map"]
@@ -148,7 +152,9 @@ def test_unused_storage_owner_does_not_need_a_view_layout():
 
 def test_layout_annotations_require_buffer_keys():
     owner, view, layout, _ = _views()
-    mod = kernel(ir.SeqStmt([_decl_view(view, owner), ir.Evaluate(view[0, 0])]), buffers=[owner], annotations={"layout_map": {owner.data: layout}})
+    mod = kernel(
+        ir.SeqStmt([_decl_view(view, owner), ir.Evaluate(view[0, 0])]), buffers=[owner], annotations={"layout_map": {owner.data: layout}}
+    )
     with pytest.raises(RuntimeError, match="TensorVar"):
         transform.AscendLayoutInference()(mod)
 
@@ -158,7 +164,11 @@ def test_fragment_aliases_reject_conflicting_thread_ownership():
     view = tirx.Var("view", tirx.TensorType(owner.shape, owner.dtype, owner.ty.scope))
     first = Fragment((256,), forward_thread_fn=lambda i: i % 32, forward_index_fn=lambda i: i // 32)
     second = Fragment((256,), forward_thread_fn=lambda i: (i + 1) % 32, forward_index_fn=lambda i: i // 32)
-    mod = kernel(ir.SeqStmt([_decl_view(view, owner), ir.Evaluate(view[0])]), buffers=[owner], annotations={"layout_map": {owner: first, view: second}})
+    mod = kernel(
+        ir.SeqStmt([_decl_view(view, owner), ir.Evaluate(view[0])]),
+        buffers=[owner],
+        annotations={"layout_map": {owner: first, view: second}},
+    )
     with pytest.raises(RuntimeError, match="Conflicting fragment layouts for aliases"):
         transform.AscendLayoutInference()(mod)
 

@@ -17,8 +17,8 @@
 #include "op/gemm.h"
 #include "op/gemm_sp.h"
 #include "op/operator.h"
-#include "op/utils.h"
 #include "op/tl_ops.h"
+#include "op/utils.h"
 #include "transform/common/stmt_attr_utils.h"
 #include "transform/common/warp_specialize.h"
 
@@ -400,8 +400,7 @@ void CollectAnnotatedLayouts(const RegionStmt &region,
       layout = l.value();
     }
     if (auto tv = key.try_cast<TensorVar>(); tv.has_value()) {
-      layouts.insert_or_assign(tv.value(),
-                               std::make_pair(tv.value(), layout));
+      layouts.insert_or_assign(tv.value(), std::make_pair(tv.value(), layout));
     } else if (auto var = key.try_cast<Var>(); var.has_value()) {
       auto it = local_tensors.find(var.value().get());
       if (it != local_tensors.end()) {

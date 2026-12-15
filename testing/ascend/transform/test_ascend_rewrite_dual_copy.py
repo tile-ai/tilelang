@@ -102,10 +102,7 @@ def test_automatic_copy_synthesizes_one_subcore_scope():
     scopes = [
         node
         for node in nodes(after, ir.RegionStmt)
-        if node.op.name == "tirx.launch_thread"
-        and node.args
-        and isinstance(node.args[0], ir.StringImm)
-        and node.args[0].value == "cthread"
+        if node.op.name == "tirx.launch_thread" and node.args and isinstance(node.args[0], ir.StringImm) and node.args[0].value == "cthread"
     ]
     assert len(scopes) == 1 and int(scopes[0].args[1]) == 2
     assert len(calls(scopes[0].body, "tl.tileop.ascend_copy")) == 2

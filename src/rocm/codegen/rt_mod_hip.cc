@@ -1,6 +1,7 @@
 /*!
  * \file rocm/codegen/rt_mod_hip.cc
- * \brief HIP/ROCm runtime module builder for TileLang on external apache/tvm-tirx.
+ * \brief HIP/ROCm runtime module builder for TileLang on external
+ * apache/tvm-tirx.
  */
 #include "codegen_hip.h"
 

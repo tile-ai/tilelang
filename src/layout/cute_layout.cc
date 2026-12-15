@@ -613,8 +613,7 @@ bool Compatible(const IntTuple &a, const IntTuple &b) {
   // CuTe compares integral terminals by value, not by expression identity.
   // Use the dynamic terminal's dtype for a constant peer and let Analyzer
   // prove algebraically equivalent expressions (for example n + n == 2*n).
-  PrimType dtype =
-      IsPrimExpr(a) ? AsPrimExpr(a).ty() : AsPrimExpr(b_size).ty();
+  PrimType dtype = IsPrimExpr(a) ? AsPrimExpr(a).ty() : AsPrimExpr(b_size).ty();
   if (IsPrimExpr(a) && IsPrimExpr(b_size) &&
       AsPrimExpr(a).ty() != AsPrimExpr(b_size).ty()) {
     return false;
@@ -1565,7 +1564,8 @@ public:
       vmap.Set(placeholders_[k], vars[k]);
     PrimExpr a = MakeI32(0);
     for (size_t d = 0; d < forward_index_.size(); ++d) {
-      a = a + SubstituteExpr(forward_index_[d], vmap) * MakeI32(out_strides_[d]);
+      a = a +
+          SubstituteExpr(forward_index_[d], vmap) * MakeI32(out_strides_[d]);
     }
     return a;
   }
@@ -1663,8 +1663,9 @@ public:
           1, 64 - CountLeadingZeros(static_cast<uint64_t>(mn) | 1));
       // wide = the operand whose high bits (>= width) pass through unchanged.
       PrimExpr wide = bx >= by ? x : y;
-      PrimExpr hi = prim::FloorDiv(wide, MakeI32(static_cast<int>(int64_t(1) << width))) *
-                    MakeI32(static_cast<int>(int64_t(1) << width));
+      PrimExpr hi =
+          prim::FloorDiv(wide, MakeI32(static_cast<int>(int64_t(1) << width))) *
+          MakeI32(static_cast<int>(int64_t(1) << width));
       PrimExpr out = hi;
       for (int k = 0; k < width; ++k)
         out = out + prim::FloorMod(Bit(x, k) + Bit(y, k), MakeI32(2)) *
@@ -1768,8 +1769,9 @@ private:
     PrimExpr visited = Mutate(x, mode).ValueOrUnchanged(x);
     PrimExpr key = ana_->Simplify(prim::FloorMod(visited, 2));
     if (const auto *km = key.as<prim::FloorModObj>()) {
-      if (is_two(km->b) && (km->a.as<prim::AddObj>() || km->a.as<prim::SubObj>() ||
-                            km->a.as<prim::MulObj>() || km->a.as<IntImmObj>())) {
+      if (is_two(km->b) &&
+          (km->a.as<prim::AddObj>() || km->a.as<prim::SubObj>() ||
+           km->a.as<prim::MulObj>() || km->a.as<IntImmObj>())) {
         flatten(km->a, terms, parity, mode);
         return;
       }
@@ -1859,8 +1861,9 @@ bool ProveEquivalent(const AddrProbe &probe, const Swizzle &swizzle,
     PrimExpr rem = coord;
     for (size_t i = 0; i < cl_shape.size(); ++i) {
       int64_t ext = cl_shape[i];
-      PrimExpr crd = ext > 0 ? prim::FloorMod(rem, MakeI32(static_cast<int>(ext)))
-                             : PrimExpr(rem);
+      PrimExpr crd = ext > 0
+                         ? prim::FloorMod(rem, MakeI32(static_cast<int>(ext)))
+                         : PrimExpr(rem);
       Q = Q + crd * MakeI32(cl_stride[i]);
       if (ext > 0)
         rem = prim::FloorDiv(rem, MakeI32(static_cast<int>(ext)));

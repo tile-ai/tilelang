@@ -13,11 +13,11 @@
 #include "backend/common/codegen/codegen_utils.h"
 #include "op/builtin.h"
 #include "op/operator.h"
+#include "op/tl_ops.h"
 #include "op/utils.h"
 #include "span_utils.h"
 #include "support/analyzer_context.h"
 #include "support/check.h"
-#include "op/tl_ops.h"
 #include "support/prim_expr_utils.h"
 #include "transform/common/access_ptr_utils.h"
 #include "transform/common/attr.h"
@@ -74,9 +74,7 @@ bool IsPtoVoidType(const Type &ty) {
   return false;
 }
 
-bool IsPrimHandle(const PrimType &t) {
-  return IsHandle(t);
-}
+bool IsPrimHandle(const PrimType &t) { return IsHandle(t); }
 
 PrimType PrimBFloat16(int lanes = 1) {
   return PrimType(DLDataTypeCode::kDLBfloat, 16, lanes);
@@ -291,8 +289,8 @@ std::string WrapTypedConst(const std::string &printed, const PrimType &dtype,
 
 std::string ScalarCastExpr(const std::string &expr, const PrimType &dtype,
                            const std::string &context) {
-  ICHECK(dtype.IsScalar())
-      << context << " expects a scalar dtype, got " << dtype;
+  ICHECK(dtype.IsScalar()) << context << " expects a scalar dtype, got "
+                           << dtype;
   return "pto.cast(" + expr + ", " + DataTypeName(dtype) + ")";
 }
 
@@ -312,8 +310,8 @@ PrimExpr PeelScalarCasts(const PrimExpr &value) {
                call->args.size() == 1U) {
       auto dst_ty = call->ty.as<PrimType>();
       auto src_ty = call->args[0]->ty.as<PrimType>();
-      if (!dst_ty.has_value() || !src_ty.has_value() ||
-          !dst_ty->IsScalar() || !src_ty->IsScalar()) {
+      if (!dst_ty.has_value() || !src_ty.has_value() || !dst_ty->IsScalar() ||
+          !src_ty->IsScalar()) {
         break;
       }
       cur = call->args[0].as_or_throw<PrimExpr>();
@@ -513,8 +511,7 @@ bool IsStorageDtypeCompatible(const PrimType &lhs, const PrimType &rhs) {
 bool IsSupportedFloatMinMaxType(const PrimType &t) {
   if (t.IsScalar())
     return IsFloat16(t) || IsFloat32(t) || IsBFloat16(t);
-  return t.lanes() == 2 &&
-         (IsFloat16(t) || IsFloat32Pair(t) || IsBFloat16(t));
+  return t.lanes() == 2 && (IsFloat16(t) || IsFloat32Pair(t) || IsBFloat16(t));
 }
 
 bool IsSupportedSIMTUnaryMathTypeImpl(const PrimType &t) {
@@ -533,19 +530,16 @@ bool IsSupportedScalarUnaryMathType(const PrimType &t) {
 }
 
 bool IsSupportedSIMTAllReduceType(const PrimType &t) {
-  return t.IsScalar() &&
-         (IsFloat16(t) || IsFloat32(t) || t == PrimType::Int(32) ||
-          t == PrimType::UInt(32));
+  return t.IsScalar() && (IsFloat16(t) || IsFloat32(t) ||
+                          t == PrimType::Int(32) || t == PrimType::UInt(32));
 }
 
 bool IsSupportedSIMTLocalScalarAccessType(const PrimType &t) {
-  return t.IsScalar() &&
-         (IsSimtLocalBufferDtype(t) || t == PrimType::Int(32));
+  return t.IsScalar() && (IsSimtLocalBufferDtype(t) || t == PrimType::Int(32));
 }
 
 bool IsSupportedSIMTLocalStorageType(const PrimType &t) {
-  return IsSimtLocalBufferDtype(t) ||
-         (t.IsScalar() && t == PrimType::Int(32));
+  return IsSimtLocalBufferDtype(t) || (t.IsScalar() && t == PrimType::Int(32));
 }
 
 bool IsSimtLocalIntegerStorageDtype(const PrimType &t) {
@@ -729,7 +723,8 @@ std::string PointerElementTypeName(const PrimType &dtype) {
   return DataTypeName(elem_dtype);
 }
 
-void CheckLocalVarBuffer(const tirx::TensorVar &buffer, bool is_handle = false) {
+void CheckLocalVarBuffer(const tirx::TensorVar &buffer,
+                         bool is_handle = false) {
   ICHECK_EQ(buffer.shape().size(), 1U)
       << "PTO local.var only supports scalar alloc_var buffers, got rank "
       << buffer.shape().size();
@@ -792,7 +787,8 @@ void ValidateKernelCapabilities(const tirx::Function &func) {
   bool has_supported_cube_mte = false;
 
   ffi::StructuralWalk<ffi::WalkOrder::kPostOrder>(
-      func->body, [&](const ffi::ObjectRef &node) -> ffi::Expected<ffi::WalkResult> {
+      func->body,
+      [&](const ffi::ObjectRef &node) -> ffi::Expected<ffi::WalkResult> {
         if (const auto *block = node.as<RegionStmtObj>()) {
           std::string block_name = GetCodeBlockName(block);
           if (block_name == "CUBE") {
@@ -882,8 +878,7 @@ bool IsSupportedGemmInputDtype(const PrimType &dtype) {
   return IsBFloat16(dtype) ||
          (dtype.MatchesCode(DLDataTypeCode::kDLFloat) &&
           (dtype.bits() == 16 || dtype.bits() == 32)) ||
-         IsFloat8E4M3FN(dtype) || IsFloat8E5M2(dtype) ||
-         IsFloat4E2M1FN(dtype);
+         IsFloat8E4M3FN(dtype) || IsFloat8E5M2(dtype) || IsFloat4E2M1FN(dtype);
 }
 
 bool IsSupportedBlockscaledGemmInputDtype(const PrimType &dtype) {
@@ -933,14 +928,12 @@ bool IsSupportedCubeMteDtype(const PrimType &dtype) {
   return IsBFloat16(dtype) || IsFloat8E4M3FN(dtype) || IsFloat8E5M2(dtype) ||
          IsFloat4E2M1FN(dtype) ||
          (dtype.MatchesCode(DLDataTypeCode::kDLFloat) &&
-          (dtype.bits() == 16 || dtype.bits() == 32) &&
-          dtype.lanes() == 1) ||
+          (dtype.bits() == 16 || dtype.bits() == 32) && dtype.lanes() == 1) ||
          (tl::IsIntType(dtype) && dtype.bits() == 8 && dtype.lanes() == 1);
 }
 
 bool IsSupportedFp8Dtype(const PrimType &dtype) {
-  return dtype.IsScalar() &&
-         (IsFloat8E4M3FN(dtype) || IsFloat8E5M2(dtype));
+  return dtype.IsScalar() && (IsFloat8E4M3FN(dtype) || IsFloat8E5M2(dtype));
 }
 
 bool IsSupportedMadDtypeTuple(const PrimType &lhs, const PrimType &rhs,
@@ -951,9 +944,8 @@ bool IsSupportedMadDtypeTuple(const PrimType &lhs, const PrimType &rhs,
 
   bool is_same_standard_float =
       lhs == rhs &&
-      (IsBFloat16(lhs) ||
-       (lhs.MatchesCode(DLDataTypeCode::kDLFloat) &&
-        (lhs.bits() == 16 || lhs.bits() == 32)));
+      (IsBFloat16(lhs) || (lhs.MatchesCode(DLDataTypeCode::kDLFloat) &&
+                           (lhs.bits() == 16 || lhs.bits() == 32)));
   bool is_fp8_pair = IsSupportedFp8Dtype(lhs) && IsSupportedFp8Dtype(rhs);
   if ((is_same_standard_float || is_fp8_pair) && IsFloat32(acc)) {
     return true;
@@ -1122,8 +1114,8 @@ bool GetAddressOfIndex(const Expr &expr, PrimExpr *index,
 
 class PTOHf32ModeAnalyzer : public StmtFunctor<uint8_t(const Stmt &, uint8_t)> {
 public:
-  using ModeMap =
-      std::unordered_map<Call, int64_t, ffi::ObjectPtrHash, ffi::ObjectPtrEqual>;
+  using ModeMap = std::unordered_map<Call, int64_t, ffi::ObjectPtrHash,
+                                     ffi::ObjectPtrEqual>;
 
   static ModeMap Analyze(const tirx::Function &func) {
     PTOHf32ModeAnalyzer analyzer;
@@ -1294,8 +1286,7 @@ public:
   static DirectionMap Analyze(const tirx::Function &func) {
     bool has_mad = false;
     ffi::StructuralWalk<ffi::WalkOrder::kPostOrder>(
-        func->body,
-        [&](const CallObj *call) -> ffi::Expected<ffi::WalkResult> {
+        func->body, [&](const CallObj *call) -> ffi::Expected<ffi::WalkResult> {
           has_mad |= IsMad(call);
           return ffi::WalkResult::Advance();
         });
@@ -1429,11 +1420,11 @@ private:
         return v.same_as(op->var) ? ffi::Optional<PrimExpr>(op->begin)
                                   : std::nullopt;
       };
-      return {{analyzer_.Simplify(
-                   SubstituteWithDataTypeLegalization(exits.m, sub)),
-               analyzer_.Simplify(
-                   SubstituteWithDataTypeLegalization(exits.n, sub))},
-              {}};
+      return {
+          {analyzer_.Simplify(SubstituteWithDataTypeLegalization(exits.m, sub)),
+           analyzer_.Simplify(
+               SubstituteWithDataTypeLegalization(exits.n, sub))},
+          {}};
     }
     return AnalyzeLoop(op->body, state, analyzer_.CanProve(extent > 0));
   }
@@ -1602,8 +1593,7 @@ struct MixedSectionVariableInfo {
 
 class MixedSectionLocalVarAnalyzer {
   using VarSet = MixedSectionVariableInfo::VarSet;
-  using OwnerMap =
-      std::unordered_map<const VarObj *, const RegionStmtObj *>;
+  using OwnerMap = std::unordered_map<const VarObj *, const RegionStmtObj *>;
 
   class StructureCollector final : public StmtExprVisitor {
   public:
@@ -1690,8 +1680,7 @@ class MixedSectionLocalVarAnalyzer {
 
     void AnalyzeExpr(const Expr &expr, const VarSet &defined) {
       ffi::StructuralWalk<ffi::WalkOrder::kPostOrder>(
-          expr,
-          [&](const TensorLoadObj *op) -> ffi::Expected<ffi::WalkResult> {
+          expr, [&](const TensorLoadObj *op) -> ffi::Expected<ffi::WalkResult> {
             if (auto tv = GetTensorAccessBuffer(op->source)) {
               RecordAccess(tv.value(), defined);
             }
@@ -2123,12 +2112,12 @@ bool CodeGenTileLangPTO::EmitSimdMergingCall_(const CallObj *op,
                                     "contain a destination, operands, "
                                     "mask, and mode";
   const auto *access_ptr = op->args[0].as<CallObj>();
-  const bool is_access_ptr =
-      access_ptr && access_ptr->op.same_as(tl::access_ptr()) &&
-      access_ptr->args.size() == 3U;
-  const bool is_address_of =
-      access_ptr && access_ptr->op.same_as(tirx::address_of_op()) &&
-      access_ptr->args.size() == 1U;
+  const bool is_access_ptr = access_ptr &&
+                             access_ptr->op.same_as(tl::access_ptr()) &&
+                             access_ptr->args.size() == 3U;
+  const bool is_address_of = access_ptr &&
+                             access_ptr->op.same_as(tirx::address_of_op()) &&
+                             access_ptr->args.size() == 1U;
   const bool is_ptr_byte_offset =
       access_ptr && access_ptr->op.same_as(tirx::ptr_byte_offset_op()) &&
       access_ptr->args.size() == 2U &&
@@ -2280,8 +2269,7 @@ bool CodeGenTileLangPTO::EmitSimdMergingCall_(const CallObj *op,
                      std::to_string(result_bits) + "\"))";
   }
 
-  if (tl::IsAscendVectorizableFP8(result_elem) ||
-      IsFloat4E2M1FN(result_elem)) {
+  if (tl::IsAscendVectorizableFP8(result_elem) || IsFloat4E2M1FN(result_elem)) {
     // pto.vsel intentionally rejects low-precision arithmetic payloads. Select
     // their byte representation, then restore the authored result element type.
     result = "pto.vbitcast(pto.vsel(pto.vbitcast(" + result +
@@ -2323,8 +2311,7 @@ Expr CodeGenTileLangPTO::UnwrapHandleCarrierReinterpret_(
       call != nullptr && call->op.same_as(tirx::reinterpret_op()) &&
       call->args.size() == 1U) {
     if (const auto *prim = call->ty.as<PrimTypeObj>();
-        prim != nullptr &&
-        ffi::GetRef<PrimType>(prim) == PrimType::UInt(64)) {
+        prim != nullptr && ffi::GetRef<PrimType>(prim) == PrimType::UInt(64)) {
       const Expr &src = call->args[0];
       if (src->ty.as<PtrTypeObj>() != nullptr) {
         return src;
@@ -2380,7 +2367,8 @@ void CodeGenTileLangPTO::AddFunction(const GlobalVar &gvar,
   current_function_name_ = GetFunctionName_(gvar);
   InitFuncState_(func);
   ResetFunctionState_();
-  if (auto opt = func->GetAttr<ffi::Map<Var, ffi::String>>(tl::kDtypeTagsAttr)) {
+  if (auto opt =
+          func->GetAttr<ffi::Map<Var, ffi::String>>(tl::kDtypeTagsAttr)) {
     dtype_tags_ = opt.value();
   }
   CollectVmiAllocations_(func->body);
@@ -2684,8 +2672,7 @@ bool CodeGenTileLangPTO::HasAscendMad(const tirx::Function &func) const {
   return found;
 }
 
-bool CodeGenTileLangPTO::IsAscendMixedKernel(
-    const tirx::Function &func) const {
+bool CodeGenTileLangPTO::IsAscendMixedKernel(const tirx::Function &func) const {
   bool has_cube = false;
   bool has_vector = false;
   ffi::StructuralWalk<ffi::WalkOrder::kPostOrder>(
@@ -2834,7 +2821,8 @@ std::string CodeGenTileLangPTO::GetPointerExpr(const VarObj *buffer_var,
          "support TensorLoad/TensorStore at index 0";
   std::string scope = "global";
   if (alloc_storage_scope_.count(buffer_var)) {
-    scope = static_cast<std::string>(alloc_storage_scope_.at(buffer_var).name());
+    scope =
+        static_cast<std::string>(alloc_storage_scope_.at(buffer_var).name());
   }
 
   std::string base = GetVarID(buffer_var);
@@ -2950,9 +2938,8 @@ CodeGenTileLangPTO::GetMutableVectorRef(const Expr &address,
 
 std::string CodeGenTileLangPTO::PrintCondition(const PrimExpr &condition) {
   PrimType dtype = condition.ty();
-  ICHECK(dtype.IsScalar() &&
-         (tl::IsBoolType(dtype) || tl::IsIntType(dtype) ||
-          tl::IsUIntType(dtype)))
+  ICHECK(dtype.IsScalar() && (tl::IsBoolType(dtype) || tl::IsIntType(dtype) ||
+                              tl::IsUIntType(dtype)))
       << "PTO control-flow condition must be a scalar integer predicate, got "
       << dtype;
   CheckPtoScalarOperand_(condition, "PTO control-flow condition");
@@ -2981,8 +2968,8 @@ std::string CodeGenTileLangPTO::ScalarLoad(const tirx::TensorVar &buffer,
     std::string value =
         "pto.load(" + GetVarID(buffer.get()) + ", " + index_str + ")";
     if (tl::IsAscendVectorizableFP8(dtype)) {
-      return "tl.fp8_byte_load(" + GetVarID(buffer.get()) + ", " +
-             index_str + ", " + FP8TypeName(dtype) + ")";
+      return "tl.fp8_byte_load(" + GetVarID(buffer.get()) + ", " + index_str +
+             ", " + FP8TypeName(dtype) + ")";
     }
     return SimtLocalLoadAdapter(value, dtype);
   }
@@ -3012,8 +2999,8 @@ std::string CodeGenTileLangPTO::LocalVarStoreValue(const PrimExpr &value,
     return RemoveOutermostParentheses(
         PrintExpr_(UnwrapHandleCarrierReinterpret_(value)));
   }
-  bool is_literal = value.as<IntImmObj>() != nullptr ||
-                    value.as<FloatImmObj>() != nullptr;
+  bool is_literal =
+      value.as<IntImmObj>() != nullptr || value.as<FloatImmObj>() != nullptr;
   if (dtype.IsScalar() && is_literal) {
     return "pto.const(" + RemoveOutermostParentheses(PrintExpr_(value)) +
            ", dtype=" + DataTypeName(dtype) + ")";
@@ -3129,8 +3116,7 @@ void CodeGenTileLangPTO::EmitLocalVarInitialization_(
   if (current_function_has_gemm_) {
     // Keep authored PTO surface values (not Python ints) so AST-rewritten
     // `if` / br.assign can merge tile indices across branches.
-    if (IsVectorLocalVarDtype(dtype) ||
-        IsHandleLocalVar(buffer.get(), dtype)) {
+    if (IsVectorLocalVarDtype(dtype) || IsHandleLocalVar(buffer.get(), dtype)) {
       stream << vid << " = None\n";
     } else {
       stream << vid << " = pto.const("
@@ -3254,8 +3240,7 @@ std::string CodeGenTileLangPTO::GetAscendCopyGmUbExpr_(const CallObj *op) {
   ICHECK_EQ(op->args.size(), 11U)
       << "tl.ascend_copy_gm_to_ubuf expects exactly 11 arguments";
   int64_t sid = 0;
-  ICHECK(TryGetConstInt(op->args[2].as_or_throw<PrimExpr>(), &sid) &&
-         sid == 0)
+  ICHECK(TryGetConstInt(op->args[2].as_or_throw<PrimExpr>(), &sid) && sid == 0)
       << "PTO GM->UB MTE requires sid == 0, got " << op->args[2];
 
   const VarObj *dst_var = nullptr;
@@ -3268,8 +3253,8 @@ std::string CodeGenTileLangPTO::GetAscendCopyGmUbExpr_(const CallObj *op) {
   std::string src_scope;
   GetCopyEndpoint_(op->args[0], "PTO GM->UB MTE destination", &dst_var,
                    &dst_index, &dst_dtype, &dst_scope);
-  GetCopyEndpoint_(op->args[1], "PTO GM->UB MTE source", &src_var,
-                   &src_index, &src_dtype, &src_scope);
+  GetCopyEndpoint_(op->args[1], "PTO GM->UB MTE source", &src_var, &src_index,
+                   &src_dtype, &src_scope);
   ICHECK(dst_scope == "shared" || dst_scope == "shared.dyn")
       << "PTO GM->UB MTE destination must use shared/shared.dyn (UB) "
          "storage, got scope `"
@@ -3306,10 +3291,9 @@ std::string CodeGenTileLangPTO::GetAscendCopyGmUbExpr_(const CallObj *op) {
       << "PTO GM->UB MTE l2_cache_ctl must be in [0, 15], got "
       << l2_cache_ctrl;
 
-  std::string dst =
-      current_function_is_cube_
-          ? GetLocalPtrExpr(op->args[0], "ub", dst_dtype)
-          : RemoveOutermostParentheses(PrintExpr_(op->args[0]));
+  std::string dst = current_function_is_cube_
+                        ? GetLocalPtrExpr(op->args[0], "ub", dst_dtype)
+                        : RemoveOutermostParentheses(PrintExpr_(op->args[0]));
   std::string src = RemoveOutermostParentheses(PrintExpr_(op->args[1]));
   // Match the Ascend target's no-padding GM->UB behavior, which emits uint8_t
   // pointers when no padding is requested
@@ -3356,8 +3340,7 @@ std::string CodeGenTileLangPTO::GetAscendCopyUbGmExpr_(const CallObj *op) {
   ICHECK_EQ(op->args.size(), 8U)
       << "tl.ascend_copy_ubuf_to_gm expects exactly 8 arguments";
   int64_t sid = 0;
-  ICHECK(TryGetConstInt(op->args[2].as_or_throw<PrimExpr>(), &sid) &&
-         sid == 0)
+  ICHECK(TryGetConstInt(op->args[2].as_or_throw<PrimExpr>(), &sid) && sid == 0)
       << "PTO UB->GM MTE requires sid == 0, got " << op->args[2];
 
   const VarObj *dst_var = nullptr;
@@ -3370,8 +3353,8 @@ std::string CodeGenTileLangPTO::GetAscendCopyUbGmExpr_(const CallObj *op) {
   std::string src_scope;
   GetCopyEndpoint_(op->args[0], "PTO UB->GM MTE destination", &dst_var,
                    &dst_index, &dst_dtype, &dst_scope);
-  GetCopyEndpoint_(op->args[1], "PTO UB->GM MTE source", &src_var,
-                   &src_index, &src_dtype, &src_scope);
+  GetCopyEndpoint_(op->args[1], "PTO UB->GM MTE source", &src_var, &src_index,
+                   &src_dtype, &src_scope);
   ICHECK(dst_scope.empty() || dst_scope == "global")
       << "PTO UB->GM MTE destination must use global (GM) storage, got scope `"
       << dst_scope << "`";
@@ -3382,22 +3365,18 @@ std::string CodeGenTileLangPTO::GetAscendCopyUbGmExpr_(const CallObj *op) {
   ICHECK(IsStorageDtypeCompatible(dst_dtype, src_dtype))
       << "PTO UB->GM MTE does not support dtype conversion: source is "
       << src_dtype << ", destination is " << dst_dtype;
-  ValidateUBCopyLayout_(src_index, src_dtype,
-                        op->args[3].as_or_throw<PrimExpr>(),
-                        op->args[4].as_or_throw<PrimExpr>(),
-                        op->args[7].as_or_throw<PrimExpr>(),
-                        tl::MakeZero(PrimType::Int(32)),
-                        tl::MakeZero(PrimType::Int(32)), false,
-                        "PTO UB->GM MTE source");
+  ValidateUBCopyLayout_(
+      src_index, src_dtype, op->args[3].as_or_throw<PrimExpr>(),
+      op->args[4].as_or_throw<PrimExpr>(), op->args[7].as_or_throw<PrimExpr>(),
+      tl::MakeZero(PrimType::Int(32)), tl::MakeZero(PrimType::Int(32)), false,
+      "PTO UB->GM MTE source");
   std::string dst = RemoveOutermostParentheses(PrintExpr_(op->args[0]));
-  std::string src =
-      current_function_is_cube_
-          ? GetLocalPtrExpr(op->args[1], "ub", src_dtype)
-          : RemoveOutermostParentheses(PrintExpr_(op->args[1]));
+  std::string src = current_function_is_cube_
+                        ? GetLocalPtrExpr(op->args[1], "ub", src_dtype)
+                        : RemoveOutermostParentheses(PrintExpr_(op->args[1]));
   std::string burst_num = RemoveOutermostParentheses(PrintExpr_(op->args[3]));
   std::string burst_len = RemoveOutermostParentheses(PrintExpr_(op->args[4]));
-  std::string l2_cache =
-      StoreL2CacheName(op->args[5].as_or_throw<PrimExpr>());
+  std::string l2_cache = StoreL2CacheName(op->args[5].as_or_throw<PrimExpr>());
   std::string dst_stride = RemoveOutermostParentheses(PrintExpr_(op->args[6]));
   std::string src_stride = RemoveOutermostParentheses(PrintExpr_(op->args[7]));
 
@@ -3414,12 +3393,11 @@ void CodeGenTileLangPTO::RecordAscendCopyPadValue_(const CallObj *op) {
   PrimType dtype = op->args[0]->ty.as_or_throw<PrimType>();
   int bits = dtype.bits();
   bool supported =
-      dtype.IsScalar() &&
-      (IsBFloat16(dtype) ||
-       (dtype.MatchesCode(DLDataTypeCode::kDLFloat) &&
-        (bits == 16 || bits == 32)) ||
-       ((tl::IsIntType(dtype) || tl::IsUIntType(dtype)) &&
-        (bits == 8 || bits == 16 || bits == 32)));
+      dtype.IsScalar() && (IsBFloat16(dtype) ||
+                           (dtype.MatchesCode(DLDataTypeCode::kDLFloat) &&
+                            (bits == 16 || bits == 32)) ||
+                           ((tl::IsIntType(dtype) || tl::IsUIntType(dtype)) &&
+                            (bits == 8 || bits == 16 || bits == 32)));
   ICHECK(supported)
       << "PTO tl.ascend_set_copy_pad_value supports scalar int/uint8/16/32, "
          "float16, bfloat16, and float32 values, got "
@@ -3490,14 +3468,13 @@ std::string CodeGenTileLangPTO::GetCopyPadValueExpr_(const PrimExpr &value) {
       literal << std::setprecision(std::numeric_limits<double>::max_digits10)
               << imm->value;
     }
-    return "pto.const(" + literal.str() +
-           ", dtype=" + ScalarType(value.ty()) + ")";
+    return "pto.const(" + literal.str() + ", dtype=" + ScalarType(value.ty()) +
+           ")";
   }
   return RemoveOutermostParentheses(PrintExpr_(value));
 }
 
-void CodeGenTileLangPTO::GetCopyEndpoint_(const Expr &expr,
-                                          const char *context,
+void CodeGenTileLangPTO::GetCopyEndpoint_(const Expr &expr, const char *context,
                                           const VarObj **buffer_var,
                                           PrimExpr *index, PrimType *dtype,
                                           std::string *scope) const {
@@ -3700,8 +3677,8 @@ void CodeGenTileLangPTO::EmitAscendCopyMatrixCcToUb(const CallObj *op) {
   std::string src_scope;
   GetCopyEndpoint_(op->args[0], "PTO L0C->UB MTE destination", &dst_var,
                    &dst_index, &dst_dtype, &dst_scope);
-  GetCopyEndpoint_(op->args[1], "PTO L0C->UB MTE source", &src_var,
-                   &src_index, &src_dtype, &src_scope);
+  GetCopyEndpoint_(op->args[1], "PTO L0C->UB MTE source", &src_var, &src_index,
+                   &src_dtype, &src_scope);
   ICHECK(dst_scope == "shared" || dst_scope == "shared.dyn")
       << "PTO L0C->UB MTE destination must use shared/shared.dyn (UB) "
          "storage, got scope `"
@@ -3739,9 +3716,10 @@ void CodeGenTileLangPTO::EmitAscendCopyMatrixCcToUb(const CallObj *op) {
   stream << ", layout=\"nz2nd\")\n";
 }
 
-std::string CodeGenTileLangPTO::GetLocalByteAddrExpr(
-    const PrimExpr &index, const PrimType &elem_dtype,
-    const std::string &context) {
+std::string
+CodeGenTileLangPTO::GetLocalByteAddrExpr(const PrimExpr &index,
+                                         const PrimType &elem_dtype,
+                                         const std::string &context) {
   PrimExpr elem_index = index;
   if (const auto *ramp = index.as<prim::RampObj>()) {
     CheckContiguousRampStride(index, "local pointer offset");
@@ -3784,13 +3762,14 @@ std::string CodeGenTileLangPTO::GetLocalByteAddrExpr(
          ", dtype=pto.i64))";
 }
 
-std::string CodeGenTileLangPTO::GetLocalPtrExpr(
-    const Expr &expr, const std::string &space,
-    const PrimType &fallback_dtype) {
+std::string
+CodeGenTileLangPTO::GetLocalPtrExpr(const Expr &expr, const std::string &space,
+                                    const PrimType &fallback_dtype) {
   PrimExpr index = 0;
   const VarObj *buffer_var = nullptr;
   ICHECK(GetAddressOfIndex(expr, &index, &buffer_var))
-      << "PTO local pointer expects address_of/ptr_byte_offset/tensor_data_ptr, "
+      << "PTO local pointer expects "
+         "address_of/ptr_byte_offset/tensor_data_ptr, "
          "got "
       << expr;
 
@@ -3798,7 +3777,8 @@ std::string CodeGenTileLangPTO::GetLocalPtrExpr(
 
   std::string scope;
   if (alloc_storage_scope_.count(buffer_var)) {
-    scope = static_cast<std::string>(alloc_storage_scope_.at(buffer_var).name());
+    scope =
+        static_cast<std::string>(alloc_storage_scope_.at(buffer_var).name());
   }
   ICHECK(scope == "shared" || scope == "shared.dyn" || scope == "shared.l1" ||
          scope == "shared.l1.dyn" || scope == "shared.l0a" ||
@@ -3814,11 +3794,12 @@ std::string CodeGenTileLangPTO::GetLocalPtrExpr(
       call != nullptr && call->op.same_as(tirx::ptr_byte_offset_op()) &&
       call->args.size() == 2U) {
     tl::UnpackedPointerExpr unpacked = tl::UnpackPointerExpr(expr);
-    PrimExpr total_bytes = unpacked.has_byte_offset ? unpacked.byte_offset
-                                                    : PrimExpr(IntImm::Int32(0));
-    byte_addr = GetLocalByteAddrExpr(tl::AnalyzerContext().Simplify(total_bytes),
-                                     PrimType::UInt(8),
-                                     "PTO local pointer offset");
+    PrimExpr total_bytes = unpacked.has_byte_offset
+                               ? unpacked.byte_offset
+                               : PrimExpr(IntImm::Int32(0));
+    byte_addr =
+        GetLocalByteAddrExpr(tl::AnalyzerContext().Simplify(total_bytes),
+                             PrimType::UInt(8), "PTO local pointer offset");
   } else {
     byte_addr =
         GetLocalByteAddrExpr(index, elem_dtype, "PTO local pointer offset");
@@ -3847,7 +3828,8 @@ std::string CodeGenTileLangPTO::GetE8M0ScalePtrExpr(const Expr &expr) {
 
   std::string scope;
   if (alloc_storage_scope_.count(buffer_var)) {
-    scope = static_cast<std::string>(alloc_storage_scope_.at(buffer_var).name());
+    scope =
+        static_cast<std::string>(alloc_storage_scope_.at(buffer_var).name());
   }
   ICHECK(scope == "shared.l1" || scope == "shared.l1.dyn")
       << "PTO E8M0 scale pointer must refer to an L1 allocation, got " << scope;
@@ -3857,11 +3839,12 @@ std::string CodeGenTileLangPTO::GetE8M0ScalePtrExpr(const Expr &expr) {
       call != nullptr && call->op.same_as(tirx::ptr_byte_offset_op()) &&
       call->args.size() == 2U) {
     tl::UnpackedPointerExpr unpacked = tl::UnpackPointerExpr(expr);
-    PrimExpr total_bytes = unpacked.has_byte_offset ? unpacked.byte_offset
-                                                    : PrimExpr(IntImm::Int32(0));
-    byte_addr = GetLocalByteAddrExpr(tl::AnalyzerContext().Simplify(total_bytes),
-                                     PrimType::UInt(8),
-                                     "PTO E8M0 scale pointer offset");
+    PrimExpr total_bytes = unpacked.has_byte_offset
+                               ? unpacked.byte_offset
+                               : PrimExpr(IntImm::Int32(0));
+    byte_addr = GetLocalByteAddrExpr(
+        tl::AnalyzerContext().Simplify(total_bytes), PrimType::UInt(8),
+        "PTO E8M0 scale pointer offset");
   } else {
     byte_addr = GetLocalByteAddrExpr(index, storage_dtype,
                                      "PTO E8M0 scale pointer offset");
@@ -4280,8 +4263,8 @@ void CodeGenTileLangPTO::EmitAscendCopyGmToCbuf(const CallObj *op) {
 
   int64_t sid = require_const(2, "sid");
   int64_t src_inner_stride = 0;
-  bool has_const_src_inner_stride = TryGetConstInt(
-      op->args[3].as_or_throw<PrimExpr>(), &src_inner_stride);
+  bool has_const_src_inner_stride =
+      TryGetConstInt(op->args[3].as_or_throw<PrimExpr>(), &src_inner_stride);
 
   int64_t l2_cache_ctrl = require_const(4, "l2_cache_ctrl");
 
@@ -4294,8 +4277,8 @@ void CodeGenTileLangPTO::EmitAscendCopyGmToCbuf(const CallObj *op) {
       TryGetConstInt(op->args[6].as_or_throw<PrimExpr>(), &d_value);
 
   int64_t src_outer_stride = 0;
-  bool has_const_src_outer_stride = TryGetConstInt(
-      op->args[7].as_or_throw<PrimExpr>(), &src_outer_stride);
+  bool has_const_src_outer_stride =
+      TryGetConstInt(op->args[7].as_or_throw<PrimExpr>(), &src_outer_stride);
 
   int64_t smallc0_en = require_const(8, "smallc0_en");
   int64_t transpose = require_const(9, "transpose");
@@ -4372,8 +4355,8 @@ void CodeGenTileLangPTO::EmitAscendCopyGmToCbuf(const CallObj *op) {
   std::string src_scope;
   GetCopyEndpoint_(op->args[0], "PTO GM->L1 MTE destination", &dst_var,
                    &dst_index, &dst_dtype, &dst_scope);
-  GetCopyEndpoint_(op->args[1], "PTO GM->L1 MTE source", &src_var,
-                   &src_index, &src_dtype, &src_scope);
+  GetCopyEndpoint_(op->args[1], "PTO GM->L1 MTE source", &src_var, &src_index,
+                   &src_dtype, &src_scope);
   ICHECK(dst_scope == "shared.l1" || dst_scope == "shared.l1.dyn")
       << "PTO GM->L1 MTE destination must use shared.l1 storage, got scope `"
       << dst_scope << "`";
@@ -4467,8 +4450,7 @@ void CodeGenTileLangPTO::EmitAscendFillL1(const CallObj *op) {
       << "PTO L1 fill requires fill_word_bits to be constant 16 or 32";
 
   PrintIndent();
-  stream << "pto.raw_fill_l1("
-         << GetLocalPtrExpr(op->args[0], "mat", dst_dtype)
+  stream << "pto.raw_fill_l1(" << GetLocalPtrExpr(op->args[0], "mat", dst_dtype)
          << ", byte_offset=" << PrintExpr_(op->args[1])
          << ", raw_value=" << PrintExpr_(op->args[2])
          << ", repeat_times=" << PrintExpr_(op->args[3])
@@ -4477,8 +4459,7 @@ void CodeGenTileLangPTO::EmitAscendFillL1(const CallObj *op) {
          << ", fill_word_bits=" << fill_word_bits << ")\n";
 }
 
-void CodeGenTileLangPTO::EmitAscendLoadCbufToL0(const CallObj *op,
-                                                bool is_ca) {
+void CodeGenTileLangPTO::EmitAscendLoadCbufToL0(const CallObj *op, bool is_ca) {
   const char *name =
       is_ca ? "tl.ascend_load_cbuf_to_ca" : "tl.ascend_load_cbuf_to_cb";
   ICHECK(op->args.size() == 9U || op->args.size() == 16U)
@@ -4538,8 +4519,8 @@ void CodeGenTileLangPTO::EmitAscendLoadCbufToL0(const CallObj *op,
   std::string src_scope;
   GetCopyEndpoint_(op->args[0], "PTO L1->L0 MTE destination", &dst_var,
                    &dst_index, &dst_dtype, &dst_scope);
-  GetCopyEndpoint_(op->args[1], "PTO L1->L0 MTE source", &src_var,
-                   &src_index, &src_dtype, &src_scope);
+  GetCopyEndpoint_(op->args[1], "PTO L1->L0 MTE source", &src_var, &src_index,
+                   &src_dtype, &src_scope);
   const char *expected_scope = is_ca ? "shared.l0a" : "shared.l0b";
   ICHECK(dst_scope == expected_scope ||
          dst_scope == expected_scope + std::string(".dyn"))
@@ -4972,9 +4953,8 @@ void CodeGenTileLangPTO::EmitAscendMad(const CallObj *op) {
   };
 
   tl::AnalyzerContext analyzer;
-  emit_for_unit_flag(
-      emit_for_unit_flag,
-      analyzer.Simplify(op->args[6].as_or_throw<PrimExpr>()));
+  emit_for_unit_flag(emit_for_unit_flag,
+                     analyzer.Simplify(op->args[6].as_or_throw<PrimExpr>()));
 }
 
 void CodeGenTileLangPTO::EmitAscendCopyMatrixCcToGm(const CallObj *op) {
@@ -5040,8 +5020,7 @@ void CodeGenTileLangPTO::EmitAscendCopyUbufToCbuf(const CallObj *op) {
   ICHECK_EQ(op->args.size(), 7U)
       << "tl.ascend_copy_ubuf_to_cbuf expects exactly 7 arguments";
   int64_t sid = 0;
-  ICHECK(TryGetConstInt(op->args[2].as_or_throw<PrimExpr>(), &sid) &&
-         sid == 0)
+  ICHECK(TryGetConstInt(op->args[2].as_or_throw<PrimExpr>(), &sid) && sid == 0)
       << "PTO UB->L1 copy currently only supports sub_blockid == 0, got "
       << op->args[2];
 
@@ -5214,9 +5193,8 @@ std::string CodeGenTileLangPTO::EmitAllReduceExpr_(const std::string &func_name,
   return os.str();
 }
 
-std::string
-CodeGenTileLangPTO::PrintVmiAnnotationValue(const std::string &key,
-                                            const ffi::Any &value) {
+std::string CodeGenTileLangPTO::PrintVmiAnnotationValue(const std::string &key,
+                                                        const ffi::Any &value) {
   auto get_str = [&]() -> std::optional<std::string> {
     if (const auto *s = value.as<StringImmObj>()) {
       return static_cast<std::string>(s->value);
@@ -5410,7 +5388,8 @@ bool IsVmiOpName(const std::string &name) {
 }
 
 // Grouped vbrc keeps accepting numeric local.var reads through pure aliases.
-// IsUIntType / IsBoolType preserves TIR uint1/bool, matching the original check.
+// IsUIntType / IsBoolType preserves TIR uint1/bool, matching the original
+// check.
 bool IsNumericVbrcCompatDtype(const PrimType &dtype) {
   return tl::IsIntType(dtype) || tl::IsUIntType(dtype) ||
          tl::IsBoolType(dtype) || dtype.MatchesCode(DLDataTypeCode::kDLFloat) ||
@@ -5669,9 +5648,8 @@ CodeGenTileLangPTO::ClassifyBufferLoad_(const TensorLoadObj *op) const {
     return {PtoValueKind::kOtherVector, is_local_var};
   }
   const VarObj *var = GetTensorAccessVar(op->source);
-  const bool is_local_var =
-      var != nullptr && alloc_storage_scope_.count(var) &&
-      alloc_storage_scope_.at(var).name() == "local.var";
+  const bool is_local_var = var != nullptr && alloc_storage_scope_.count(var) &&
+                            alloc_storage_scope_.at(var).name() == "local.var";
   if (IsHandleLocalVar(var, load_ty)) {
     return {PtoValueKind::kHandle, is_local_var};
   }
@@ -5782,8 +5760,7 @@ void CodeGenTileLangPTO::CheckPtoVmiBridgeOperand_(
   if (std::string(op_name) == "tl.vmi.vci") {
     if (source_kind == PtoValueKind::kVmiData) {
       LOG(FATAL) << "tl.vmi.vci base expects a scalar; got VMI data ("
-                 << source->ty << ", lanes=" << source_lanes
-                 << "): " << source;
+                 << source->ty << ", lanes=" << source_lanes << "): " << source;
     }
     if (source_kind != PtoValueKind::kScalar) {
       LOG(FATAL) << "tl.vmi.vci base expects a scalar; got "
@@ -5840,8 +5817,7 @@ void CodeGenTileLangPTO::CheckPtoVmiBridgeOperand_(
   }
 }
 
-void CodeGenTileLangPTO::PrintPtoVmiCall_(const CallObj *op,
-                                          std::ostream &os) {
+void CodeGenTileLangPTO::PrintPtoVmiCall_(const CallObj *op, std::ostream &os) {
   auto opt_call_op = op->op.as<Op>();
   ICHECK(opt_call_op.has_value());
   std::string op_name = opt_call_op.value()->name;
@@ -5904,8 +5880,7 @@ void CodeGenTileLangPTO::PrintPtoVmiCall_(const CallObj *op,
     ICHECK_EQ(op->args.size(), 1U)
         << "Packed FP4 vcvt expects exactly one BF16 source vector";
     const PrimType source_dtype = op->args[0]->ty.as_or_throw<PrimType>();
-    ICHECK(source_dtype.lanes() > 1 &&
-           IsBFloat16(tl::ElementOf(source_dtype)))
+    ICHECK(source_dtype.lanes() > 1 && IsBFloat16(tl::ElementOf(source_dtype)))
         << "Packed FP4 vcvt only supports bfloat16 source vectors, got "
         << source_dtype;
     ICHECK_EQ(source_dtype.lanes() % 2, 0)
@@ -5966,10 +5941,9 @@ void CodeGenTileLangPTO::PrintPtoVmiCall_(const CallObj *op,
       vmi_source_info.kind == PtoValueKind::kScalar && !op->args.empty() &&
       arg0_prim.has_value() && arg0_ty.IsScalar() &&
       (tl::IsIntType(arg0_ty) || tl::IsUIntType(arg0_ty));
-  const bool integer_data_result =
-      op_prim.has_value() && !op_ty.IsVoid() &&
-      (tl::IsIntType(tl::ElementOf(op_ty)) ||
-       tl::IsUIntType(tl::ElementOf(op_ty)));
+  const bool integer_data_result = op_prim.has_value() && !op_ty.IsVoid() &&
+                                   (tl::IsIntType(tl::ElementOf(op_ty)) ||
+                                    tl::IsUIntType(tl::ElementOf(op_ty)));
   const bool integer_source_literal =
       !op->args.empty() && op->args[0].as<IntImmObj>() != nullptr;
   const bool bridge_integer_source =
@@ -6104,8 +6078,7 @@ void CodeGenTileLangPTO::Dispatch_(const CallObj *op,
     return;
   }
   if (op->op.same_as(tl::tl_cast_op())) {
-    ICHECK_EQ(op->args.size(), 1U)
-        << "tl.cast expects 1 argument (value)";
+    ICHECK_EQ(op->args.size(), 1U) << "tl.cast expects 1 argument (value)";
     EmitCast_(op->args[0].as_or_throw<PrimExpr>(),
               op->ty.as_or_throw<PrimType>(), os);
     return;
@@ -6147,8 +6120,7 @@ void CodeGenTileLangPTO::Dispatch_(const CallObj *op,
       if (tl::IsBoolType(op_ty)) {
         return "tl.as_logical_bool(" + value + ")";
       }
-      if (op_ty.IsScalar() &&
-          (tl::IsIntType(op_ty) || tl::IsUIntType(op_ty))) {
+      if (op_ty.IsScalar() && (tl::IsIntType(op_ty) || tl::IsUIntType(op_ty))) {
         return ScalarCastExpr(value, op_ty, "PTO if_then_else branch");
       }
       return value;
@@ -6390,8 +6362,8 @@ void CodeGenTileLangPTO::Dispatch_(const CallObj *op,
     ICHECK(load && load->indices.size() == 1U)
         << "tl.ascend_read_gm_bypass_dcache expects a flat TensorLoad";
     auto opt_buf = GetTensorAccessBuffer(load->source);
-    ICHECK(opt_buf.has_value())
-        << "tl.ascend_read_gm_bypass_dcache expects TensorLoad from a TensorVar";
+    ICHECK(opt_buf.has_value()) << "tl.ascend_read_gm_bypass_dcache expects "
+                                   "TensorLoad from a TensorVar";
     const tirx::TensorVar &buf = opt_buf.value();
     PrimType value_dtype = load->ty.as_or_throw<PrimType>();
     ICHECK(value_dtype.IsScalar())
@@ -6500,8 +6472,7 @@ void CodeGenTileLangPTO::Dispatch_(const CallObj *op,
                    << src_any->ty << ", target " << op->ty << "): " << src_any;
       }
       if (const auto *elem_prim = ptr_ty->element_type.as<PrimTypeObj>();
-          elem_prim != nullptr &&
-          ffi::GetRef<PrimType>(elem_prim).IsVoid() &&
+          elem_prim != nullptr && ffi::GetRef<PrimType>(elem_prim).IsVoid() &&
           ptr_ty->scope.name() == "global" &&
           reinterpret_source_kind == PtoValueKind::kHandle) {
         os << RemoveOutermostParentheses(PrintExpr_(src_any));
@@ -6970,7 +6941,8 @@ void CodeGenTileLangPTO::Dispatch_(const CallObj *op,
                        : op->op.same_as(tl::simd_vneg())  ? "vneg"
                        : op->op.same_as(tl::simd_vrelu()) ? "vrelu"
                                                           : "vnot";
-    PrimType input_elem = tl::ElementOf(op->args[0]->ty.as_or_throw<PrimType>());
+    PrimType input_elem =
+        tl::ElementOf(op->args[0]->ty.as_or_throw<PrimType>());
     int input_bits = input_elem.bits();
     if (input_bits < 8) {
       input_bits = 8;
@@ -7155,7 +7127,8 @@ void CodeGenTileLangPTO::Dispatch_(const CallObj *op,
                        : op->op.same_as(tl::simd_vcgmax()) ? "vcgmax"
                        : op->op.same_as(tl::simd_vcgmin()) ? "vcgmin"
                                                            : "vsqz";
-    PrimType input_elem = tl::ElementOf(op->args[0]->ty.as_or_throw<PrimType>());
+    PrimType input_elem =
+        tl::ElementOf(op->args[0]->ty.as_or_throw<PrimType>());
     int input_bits = input_elem.bits();
     if (input_bits < 8) {
       input_bits = 8;
@@ -7411,7 +7384,8 @@ void CodeGenTileLangPTO::Dispatch_(const CallObj *op,
         LOG(FATAL) << "PTO codegen: unrecognized vcvt argument: " << val;
       }
     }
-    PrimType src_elem_dtype = tl::ElementOf(op->args[0]->ty.as_or_throw<PrimType>());
+    PrimType src_elem_dtype =
+        tl::ElementOf(op->args[0]->ty.as_or_throw<PrimType>());
     int src_bits = src_elem_dtype.bits();
     if (src_bits < 8) {
       src_bits = 8; // CCE has no pset_b4
@@ -7482,10 +7456,9 @@ void CodeGenTileLangPTO::Dispatch_(const CallObj *op,
         << "tl.simd.vsstb expects 4 or 5 arguments "
            "(src, base, packed_stride, mask[, POST_UPDATE])";
     const bool post_update = op->args.size() == 5U;
-    const bool ret_is_handle =
-        op->ty.as<PtrTypeObj>() != nullptr ||
-        (op->ty.as<PrimTypeObj>() != nullptr &&
-         IsPrimHandle(op->ty.as_or_throw<PrimType>()));
+    const bool ret_is_handle = op->ty.as<PtrTypeObj>() != nullptr ||
+                               (op->ty.as<PrimTypeObj>() != nullptr &&
+                                IsPrimHandle(op->ty.as_or_throw<PrimType>()));
     ICHECK_EQ(ret_is_handle, post_update)
         << "tl.simd.vsstb post-update form must return a handle";
     PrimType stride_dtype = op->args[2]->ty.as_or_throw<PrimType>();
@@ -7598,9 +7571,8 @@ void CodeGenTileLangPTO::Dispatch_(const CallObj *op,
     std::string mask =
         "pto.pbitcast(" + RemoveOutermostParentheses(PrintExpr_(op->args[2])) +
         ", pto.mask_type(\"b" + std::to_string(mask_bits) + "\"))";
-    std::string result_type = "pto.vreg_type(" +
-                              std::to_string(op_ty.lanes()) + ", " +
-                              ScalarType(elem_dtype) + ")";
+    std::string result_type = "pto.vreg_type(" + std::to_string(op_ty.lanes()) +
+                              ", " + ScalarType(elem_dtype) + ")";
     os << "pto.vgather2(" << base << ", " << index << ", " << mask << ", "
        << result_type << ")";
     return;
@@ -7629,8 +7601,8 @@ void CodeGenTileLangPTO::Dispatch_(const CallObj *op,
         << "tl.simd.pair_get expects a bound pair variable as arg0";
     auto it = simd_pair_vars_.find(var);
     ICHECK(it != simd_pair_vars_.end())
-        << "tl.simd.pair_get references an unknown pair variable "
-        << var->name << " in " << ffi::GetRef<Call>(op);
+        << "tl.simd.pair_get references an unknown pair variable " << var->name
+        << " in " << ffi::GetRef<Call>(op);
     int64_t index = tl::IntImmVal(op->args[1].as_or_throw<IntImm>());
     os << (index == 0 ? it->second.first : it->second.second);
     return;
@@ -7672,13 +7644,12 @@ void CodeGenTileLangPTO::Dispatch_(const CallObj *op,
             << PtoValueKindName(pair_kind) << " (" << pair_expr.ty()
             << "): " << pair_expr;
         const auto *pair_index = op->args[1].as<IntImmObj>();
-        ICHECK(pair_index != nullptr &&
-               (tl::IntImmVal(pair_index) == 0 ||
-                tl::IntImmVal(pair_index) == 1))
+        ICHECK(pair_index != nullptr && (tl::IntImmVal(pair_index) == 0 ||
+                                         tl::IntImmVal(pair_index) == 1))
             << "tl.vmi.pair_get index must be the constant 0 or 1, got "
             << op->args[1];
-        os << "(" << PrintExpr_(pair_expr) << ")["
-           << tl::IntImmVal(pair_index) << "]";
+        os << "(" << PrintExpr_(pair_expr) << ")[" << tl::IntImmVal(pair_index)
+           << "]";
         return;
       }
       PrintPtoVmiCall_(op, os);
@@ -7809,7 +7780,8 @@ void CodeGenTileLangPTO::EmitCast_(const PrimExpr &cast_value,
   }
   if (scalar_value && from_integer && to_integer && !tl::IsBoolType(from) &&
       !tl::IsBoolType(to) &&
-      (from.bits() != to.bits() || tl::IsUIntType(from) != tl::IsUIntType(to))) {
+      (from.bits() != to.bits() ||
+       tl::IsUIntType(from) != tl::IsUIntType(to))) {
     // Python int(runtime_value) tries to consume a device-side SSA value while
     // PTODSL is tracing. Use pto.cast for both width changes and same-width
     // signedness changes so later scalar ops see the authored int/uint type.
@@ -7895,8 +7867,7 @@ void CodeGenTileLangPTO::Dispatch_(const prim::LetObj *op,
   ICHECK(removed_def) << "PTO Let definition was not registered: "
                       << op->var->name;
   bool removed = var_idmap_.erase(op->var.get());
-  ICHECK(removed) << "PTO Let variable was not registered: "
-                  << op->var->name;
+  ICHECK(removed) << "PTO Let variable was not registered: " << op->var->name;
 
   os << "(lambda " << vid << ": " << body << ")(" << value << ")";
 }
@@ -7951,8 +7922,8 @@ void CodeGenTileLangPTO::Dispatch_(const prim::ShuffleObj *op,
         << "Shuffle indices must be constants at PTO codegen time, got "
         << index;
     int64_t idx_val = tl::IntImmVal(constant_index);
-    ICHECK_GE(idx_val, 0)
-        << "Shuffle index must be non-negative, got " << idx_val;
+    ICHECK_GE(idx_val, 0) << "Shuffle index must be non-negative, got "
+                          << idx_val;
     ICHECK_LT(idx_val, total_lanes)
         << "Shuffle index " << idx_val
         << " is outside the concatenated input with " << total_lanes
@@ -8140,8 +8111,7 @@ void CodeGenTileLangPTO::Dispatch_(const prim::SelectObj *op,
   const bool coerce_integer_branches =
       op_ty.IsScalar() && (tl::IsIntType(op_ty) || tl::IsUIntType(op_ty));
   auto print_select_value = [&](const PrimExpr &expr) {
-    if (expr.as<IntImmObj>() != nullptr ||
-        expr.as<FloatImmObj>() != nullptr) {
+    if (expr.as<IntImmObj>() != nullptr || expr.as<FloatImmObj>() != nullptr) {
       os << "pto.const(" << PrintExpr_(expr)
          << ", dtype=" << DataTypeName(op_ty) << ")";
       return;
@@ -8196,8 +8166,8 @@ void CodeGenTileLangPTO::PrintBinaryExpr_(const std::string &opstr,
   // Some lowering paths emit "%" via PrintBinaryExpr_ without going through
   // Dispatch_(prim::ModObj). Keep integer remainder as an authored runtime `%`
   // so PTODSL preserves signedness and width (RemSI vs RemUI).
-  if (dtype.IsScalar() &&
-      (tl::IsIntType(dtype) || tl::IsUIntType(dtype)) && opstr == "%") {
+  if (dtype.IsScalar() && (tl::IsIntType(dtype) || tl::IsUIntType(dtype)) &&
+      opstr == "%") {
     os << "(" << PrintExpr_(lhs) << " % " << PrintExpr_(rhs) << ")";
     return;
   }
@@ -8209,10 +8179,9 @@ void CodeGenTileLangPTO::PrintBinaryExpr_(const std::string &opstr,
     bool result_fp8 = tl::IsAscendVectorizableFP8(dtype);
     if (inside_simtvf_body_ && (lhs_fp8 || rhs_fp8 || result_fp8)) {
       bool supported_op = opstr == "+" || opstr == "-" || opstr == "*";
-      bool has_immediate = lhs.as<IntImmObj>() != nullptr ||
-                           lhs.as<FloatImmObj>() != nullptr ||
-                           rhs.as<IntImmObj>() != nullptr ||
-                           rhs.as<FloatImmObj>() != nullptr;
+      bool has_immediate =
+          lhs.as<IntImmObj>() != nullptr || lhs.as<FloatImmObj>() != nullptr ||
+          rhs.as<IntImmObj>() != nullptr || rhs.as<FloatImmObj>() != nullptr;
       if (supported_op && lhs_fp8 && rhs_fp8 && lhs_dtype == rhs_dtype &&
           result_fp8 && !has_immediate) {
         os << "tl.scalar_binary_fp8('" << opstr << "', " << PrintExpr_(lhs)
@@ -8602,8 +8571,7 @@ void CodeGenTileLangPTO::DispatchAllocTensor_(const BindObj *op,
       scope == "shared.l0b.dyn" || scope == "shared.l0c" ||
       scope == "shared.l0c.dyn") {
     PrintIndent();
-    stream << AllocVarID(buffer.get())
-           << " = pto.const(0, dtype=pto.int64)\n";
+    stream << AllocVarID(buffer.get()) << " = pto.const(0, dtype=pto.int64)\n";
     integer_address_vars_.insert(buffer);
   } else if (scope == "local.fragment") {
     AllocVarID(buffer.get());
@@ -8815,8 +8783,9 @@ void CodeGenTileLangPTO::Dispatch_(const SeqStmtObj *op) {
       const auto *first_if = stmt.as<IfObj>();
       const auto *second_if = op->seq[i + 1U].as<IfObj>();
       if (first_if != nullptr && second_if != nullptr &&
-          !first_if->else_case.has_value() && !second_if->else_case.has_value() &&
-          !ContainsLoopBreak(stmt) && !ContainsLoopBreak(op->seq[i + 1U]) &&
+          !first_if->else_case.has_value() &&
+          !second_if->else_case.has_value() && !ContainsLoopBreak(stmt) &&
+          !ContainsLoopBreak(op->seq[i + 1U]) &&
           AreComplementaryConditions(first_if->condition,
                                      second_if->condition)) {
         CopyPadState symbolic_entry{
@@ -8880,7 +8849,8 @@ void CodeGenTileLangPTO::Dispatch_(const ForObj *op) {
   bool explicit_unroll_requested = false;
   std::string range_vid;
   if (op->kind == ForKind::kUnrolled) {
-    auto opt_unroll = op->annotations.Get(tvm::tirx::attr::kUnrollExplicit.name);
+    auto opt_unroll =
+        op->annotations.Get(tvm::tirx::attr::kUnrollExplicit.name);
     if (opt_unroll.has_value()) {
       if (auto annotated = opt_unroll.value().try_cast<bool>()) {
         explicit_unroll_requested = annotated.value();
@@ -9393,8 +9363,8 @@ void CodeGenTileLangPTO::EmitScalarizedLoad(const TensorLoadObj *op,
     }
     if (scope == "local.fragment" || scope == "local") {
       std::string value = "pto.load(" + GetVarID(buffer.get()) + ", " +
-                          index_str +
-                          ", contiguous=" + std::to_string(lanes) + ")";
+                          index_str + ", contiguous=" + std::to_string(lanes) +
+                          ")";
       os << SimtLocalLoadAdapter(value, element_dtype);
       return;
     }
@@ -9737,7 +9707,8 @@ bool CodeGenTileLangPTO::TryEmitRngBroadcastStore(const TensorStoreObj *op,
   }
   bool contains_rng_draw = false;
   ffi::StructuralWalk<ffi::WalkOrder::kPostOrder>(
-      broadcast->value, [&](const CallObj *call) -> ffi::Expected<ffi::WalkResult> {
+      broadcast->value,
+      [&](const CallObj *call) -> ffi::Expected<ffi::WalkResult> {
         if (call->op.same_as(tl::rng_rand()) ||
             call->op.same_as(tl::rng_rand_float())) {
           contains_rng_draw = true;

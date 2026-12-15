@@ -60,9 +60,9 @@
 #include "common/access_ptr_utils.h"
 #include "common/int64_promoter.h"
 #include "common/loop_vectorization_utils.h"
+#include "op/tl_ops.h"
 #include "support/analyzer_context.h"
 #include "support/check.h"
-#include "op/tl_ops.h"
 #include "support/prim_expr_utils.h"
 
 namespace tvm {
@@ -264,16 +264,14 @@ bool ForBodyContainsSeqStmt(const For &loop) {
   // DecoupleTypeCast.
   bool has_seq_stmt = false;
   ffi::StructuralWalk<ffi::WalkOrder::kPostOrder>(
-      loop->body,
-      [&](const SeqStmtObj *seq) -> ffi::Expected<ffi::WalkResult> {
+      loop->body, [&](const SeqStmtObj *seq) -> ffi::Expected<ffi::WalkResult> {
         int num_real_stmts = 0;
         for (const Stmt &s : seq->seq) {
           if (const auto *bind = s.as<BindObj>()) {
             const auto *call = bind->value.as<CallObj>();
             bool is_tensor_decl =
-                call != nullptr &&
-                (call->op.same_as(tirx::alloc_tensor_op()) ||
-                 call->op.same_as(tirx::decl_tensor_op()));
+                call != nullptr && (call->op.same_as(tirx::alloc_tensor_op()) ||
+                                    call->op.same_as(tirx::decl_tensor_op()));
             if (!is_tensor_decl) {
               continue;
             }
@@ -444,8 +442,8 @@ private:
         summary.deferred_accesses.push_back(info);
         break;
       case VectorConstraintKind::kMemory:
-        summary.memory_min = static_cast<int>(
-            std::gcd(summary.memory_min, info.vector_size));
+        summary.memory_min =
+            static_cast<int>(std::gcd(summary.memory_min, info.vector_size));
         summary.has_memory_access = true;
         break;
       case VectorConstraintKind::kBroadcastLoad:
@@ -492,8 +490,7 @@ private:
                                analyzer_, /*allow_broadcast=*/true,
                                inner_for_.value()->begin)) {
         int old_vector_size = vector_size;
-        vector_size =
-            static_cast<int>(std::gcd(vector_size, info.vector_size));
+        vector_size = static_cast<int>(std::gcd(vector_size, info.vector_size));
         if (verbose) {
           std::cerr << "  [Re-validate] Local buffer '" << buffer->name
                     << "' not invariant at vector_size=" << old_vector_size
@@ -537,8 +534,7 @@ private:
       selected = RevalidateDeferredAccesses(selected, summary.deferred_accesses,
                                             verbose);
     } else {
-      selected =
-          static_cast<int>(std::gcd(deferred_min, summary.call_min));
+      selected = static_cast<int>(std::gcd(deferred_min, summary.call_min));
       if (verbose) {
         std::cerr << "  [Strategy] Only local/fragment buffers, using "
                      "GCD(local_fragment_min, call_node_min)="
@@ -710,9 +706,8 @@ private:
     }
     WithBranchCondition_(condition, [&]() { this->Visit(node->then_case); });
     if (node->else_case.has_value()) {
-      WithBranchCondition_(
-          analyzer_->RewriteSimplify(prim::Not(condition)),
-          [&]() { this->Visit(node->else_case.value()); });
+      WithBranchCondition_(analyzer_->RewriteSimplify(prim::Not(condition)),
+                           [&]() { this->Visit(node->else_case.value()); });
     }
     return std::nullopt;
   }
@@ -720,7 +715,9 @@ private:
   Optional<VisitInterrupt> Visit_(const prim::SelectObj *node) final {
     bool vector_predicate =
         target_.has_value() &&
-        target_.value()->GetAttr<bool>("supports_vector_predicate", false).value();
+        target_.value()
+            ->GetAttr<bool>("supports_vector_predicate", false)
+            .value();
     if (vector_predicate) {
       return StmtExprVisitor::Visit_(node);
     }
@@ -1045,18 +1042,17 @@ private:
           << "Cannot determine element dtype for atomic destination: "
           << destination;
       dtype = elem_dtype.value();
-      offset =
-          unpacked.has_byte_offset
-              ? analyzer_->Simplify(ByteOffsetToElemOffset(
-                    ExpandBoundVars_(unpacked.byte_offset), dtype))
-              : MakeZero(inner_for_.value()->var.ty());
+      offset = unpacked.has_byte_offset
+                   ? analyzer_->Simplify(ByteOffsetToElemOffset(
+                         ExpandBoundVars_(unpacked.byte_offset), dtype))
+                   : MakeZero(inner_for_.value()->var.ty());
     }
 
     offset = ExpandBoundVars_(offset);
-    int max_atomic = target_.has_value()
-                         ? GetMaxAtomicVectorSize(dtype, storage_scope,
-                                                  target_.value())
-                         : GetDefaultMaxAtomicVectorSize(dtype);
+    int max_atomic =
+        target_.has_value()
+            ? GetMaxAtomicVectorSize(dtype, storage_scope, target_.value())
+            : GetDefaultMaxAtomicVectorSize(dtype);
     int vector_size =
         static_cast<int>(std::gcd(loop_extent_vector_size_, max_atomic));
     while (vector_size > 1 &&
@@ -1132,11 +1128,10 @@ private:
       return;
     }
     PrimType dtype = dtype_opt.value();
-    PrimExpr offset =
-        unpacked.has_byte_offset
-            ? analyzer_->Simplify(ByteOffsetToElemOffset(
-                  ExpandBoundVars_(unpacked.byte_offset), dtype))
-            : MakeZero(inner_for_.value()->var.ty());
+    PrimExpr offset = unpacked.has_byte_offset
+                          ? analyzer_->Simplify(ByteOffsetToElemOffset(
+                                ExpandBoundVars_(unpacked.byte_offset), dtype))
+                          : MakeZero(inner_for_.value()->var.ty());
 
     int access_vec_size = loop_extent_vector_size_;
     int dtype_bits = dtype.bits() * dtype.lanes();
@@ -1199,7 +1194,8 @@ private:
         Array<PrimExpr> new_indices;
         new_indices.reserve(buffer.shape().size());
         for (int i = static_cast<int>(buffer.shape().size()) - 1; i >= 0; --i) {
-          new_indices.push_back(tvm::floormod(linear_offset, buffer.shape()[i]));
+          new_indices.push_back(
+              tvm::floormod(linear_offset, buffer.shape()[i]));
           linear_offset = tvm::floordiv(linear_offset, buffer.shape()[i]);
         }
         transformed_indices =
@@ -1232,8 +1228,9 @@ private:
     }
 
     int elem_bits = buffer.dtype().bits() * buffer.dtype().lanes();
-    int min_vec_size = static_cast<int>(std::gcd(
-        buffer_vec_size, elem_bits > 0 ? (vector_load_bits_max_ / elem_bits) : 1));
+    int min_vec_size = static_cast<int>(
+        std::gcd(buffer_vec_size,
+                 elem_bits > 0 ? (vector_load_bits_max_ / elem_bits) : 1));
     if (min_vec_size <= 0) {
       min_vec_size = 1;
     }
@@ -1353,8 +1350,8 @@ private:
       PrimExpr width = MakeConst(dtype, vector_size_);
       PrimVar inner_var("vec", dtype);
       if (extent == vector_size_) {
-        Stmt body = SubstituteMap(
-            fnode->body, {{Var(old_var), fnode->begin + inner_var}});
+        Stmt body = SubstituteMap(fnode->body,
+                                  {{Var(old_var), fnode->begin + inner_var}});
         return For(inner_var, zero, width, one, ForKind::kVectorized,
                    SeqStmt(std::move(body)), fnode->annotations, fnode->loc);
       } else {
@@ -1487,7 +1484,8 @@ bool IsExprInvariantInVectorBoundary(const PrimExpr &expr, const Var &var,
   analyzer->Bind(ordinal, Range::FromMinExtent(MakeZero(var_ty), extent));
   PrimExpr width = MakeConst(var_ty, target_vectorized_size);
   PrimExpr aligned = tvm::floordiv(ordinal, width) * width;
-  PrimExpr expr_aligned = SubstituteMap(analysis_expr, {{Var(ordinal), aligned}});
+  PrimExpr expr_aligned =
+      SubstituteMap(analysis_expr, {{Var(ordinal), aligned}});
   return analyzer->CanProveEqual(analysis_expr, expr_aligned);
 }
 
@@ -1624,9 +1622,9 @@ For VectorizeLoop(const For &loop, const AnalyzerContext *analyzer,
                   const LayoutMap &layout_map, int vectorize_hint,
                   Optional<Target> target) {
   if (vectorize_hint <= 0) {
-    vectorize_hint = GetVectorizeSize(loop, analyzer, layout_map,
-                                      /*defer_cast_constraints=*/true,
-                                      std::move(target));
+    vectorize_hint =
+        GetVectorizeSize(loop, analyzer, layout_map,
+                         /*defer_cast_constraints=*/true, std::move(target));
   }
   if (vectorize_hint == 1) {
     return ParallelToSerial(loop);

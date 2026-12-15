@@ -76,10 +76,10 @@
 
 #include "ascend/target_utils.h"
 #include "op/builtin.h"
+#include "op/tl_ops.h"
 #include "span_utils.h"
 #include "support/analyzer_context.h"
 #include "support/check.h"
-#include "op/tl_ops.h"
 #include "support/prim_expr_utils.h"
 #include "transform/common/stmt_attr_utils.h"
 
@@ -699,7 +699,7 @@ struct AccessAddress {
 
 bool IsStableExtentExpr(const PrimExpr &extent) {
   class StabilityChecker : public StmtExprVisitor {
-   public:
+  public:
     using StmtExprVisitor::Visit;
     bool stable{true};
     Optional<VisitInterrupt> Visit(AnyView value) final {
@@ -825,8 +825,8 @@ AccessAddress ParseAutoAddress(const Expr &operand, const std::string &op_name,
        loc);
 }
 
-std::optional<Expr> LookupBind(const std::vector<std::pair<Var, Expr>> &bindings,
-                               const Var &var) {
+std::optional<Expr>
+LookupBind(const std::vector<std::pair<Var, Expr>> &bindings, const Var &var) {
   for (auto it = bindings.rbegin(); it != bindings.rend(); ++it) {
     if (it->first.same_as(var)) {
       return it->second;
@@ -884,7 +884,8 @@ AccessAddress ParseAddress(const Expr &operand, bool is_load,
   }
   if (const auto *call = operand.as<CallObj>()) {
     if (!call->op.same_as(AccessPtrOp()) || !IsHandleExprOrType(call->ty)) {
-      Fail(op_name + " requires a TensorVar address or an explicit tl.access_ptr",
+      Fail(op_name +
+               " requires a TensorVar address or an explicit tl.access_ptr",
            loc);
     }
     return ParseAccessPtrCall(call, operand, is_load, op_name, loc);
@@ -1372,12 +1373,11 @@ PrimExpr OwnerExtent(AnalyzerContext *analyzer, const TensorVar &owner,
 }
 
 bool StableIndexedAddressNode(const PrimExpr &node) {
-  return IsNonTensorVar(node) ||
-         node.as<IntImmObj>() || node.as<prim::CastObj>() ||
-         node.as<prim::AddObj>() || node.as<prim::SubObj>() ||
-         node.as<prim::MulObj>() || node.as<prim::FloorDivObj>() ||
-         node.as<prim::FloorModObj>() || node.as<prim::MinObj>() ||
-         node.as<prim::MaxObj>();
+  return IsNonTensorVar(node) || node.as<IntImmObj>() ||
+         node.as<prim::CastObj>() || node.as<prim::AddObj>() ||
+         node.as<prim::SubObj>() || node.as<prim::MulObj>() ||
+         node.as<prim::FloorDivObj>() || node.as<prim::FloorModObj>() ||
+         node.as<prim::MinObj>() || node.as<prim::MaxObj>();
 }
 
 bool StableOwnerCapacityNode(const PrimExpr &node) {
@@ -1400,7 +1400,7 @@ ExpressionStabilityScan
 ScanExpressionStability(const PrimExpr &expr,
                         bool (*is_stable)(const PrimExpr &)) {
   class Scanner : public StmtExprVisitor {
-   public:
+  public:
     using StmtExprVisitor::Visit;
     Scanner(bool (*pred)(const PrimExpr &)) : pred_(pred) {}
     ExpressionStabilityScan scan;
@@ -1417,7 +1417,7 @@ ScanExpressionStability(const PrimExpr &expr,
       return StmtExprVisitor::Visit(value);
     }
 
-   private:
+  private:
     bool (*pred_)(const PrimExpr &);
   };
   auto scanner = ffi::make_object<Scanner>(is_stable);
@@ -1425,7 +1425,8 @@ ScanExpressionStability(const PrimExpr &expr,
   return scanner->scan;
 }
 
-std::optional<std::string> OwnerCapacityStabilityReason(const TensorVar &owner) {
+std::optional<std::string>
+OwnerCapacityStabilityReason(const TensorVar &owner) {
   Array<PrimExpr> shape_arr = owner.shape();
   for (size_t dim = 0; dim < shape_arr.size(); ++dim) {
     const PrimExpr &shape = shape_arr[dim];
@@ -1565,11 +1566,11 @@ std::pair<TensorVar, Stmt> MakeTypedOwnerView(const TensorVar &owner,
   TensorVar typed_owner(std::string(owner->name) + "_as_" +
                             std::to_string(access_dtype.bits()) + "bit",
                         std::move(typed_ty), owner->loc);
-  Stmt decl_stmt = Bind(
-      typed_owner,
-      Call(typed_owner.ty(), tirx::decl_tensor_op(), {owner.data()},
-           std::nullopt, {typed_owner.ty()}, owner->loc),
-      owner->loc);
+  Stmt decl_stmt =
+      Bind(typed_owner,
+           Call(typed_owner.ty(), tirx::decl_tensor_op(), {owner.data()},
+                std::nullopt, {typed_owner.ty()}, owner->loc),
+           owner->loc);
   return {std::move(typed_owner), std::move(decl_stmt)};
 }
 
@@ -1600,8 +1601,7 @@ void ValidateDtypeChangingView(AnalyzerContext *analyzer,
   }
   if (std::optional<std::string> tight =
           OwnerTightReason(analyzer, address.buffer)) {
-    Fail(op_name + " dtype-changing view is not usable: " + tight.value(),
-         loc);
+    Fail(op_name + " dtype-changing view is not usable: " + tight.value(), loc);
   }
 
   PrimExpr view_extent = OwnerExtent(analyzer, address.buffer, op_name, loc);
@@ -1681,7 +1681,8 @@ IndexedOwner ValidateIndexedOwner(
 // ---------------------------------------------------------------------------
 // Mutator
 // ---------------------------------------------------------------------------
-class VmiMemoryAccessLegalizer : public tirx::StmtExprMutatorWithConstraintContext {
+class VmiMemoryAccessLegalizer
+    : public tirx::StmtExprMutatorWithConstraintContext {
 public:
   using Parent = tirx::StmtExprMutatorWithConstraintContext;
   using Parent::Mutate;
@@ -1691,30 +1692,30 @@ public:
 
   static SeqStmt Apply(SeqStmt stmt) {
     auto legalizer = ffi::make_object<VmiMemoryAccessLegalizer>();
-    return legalizer->Mutate(stmt, InplaceMode::kDisallow).ValueOrUnchanged(stmt);
+    return legalizer->Mutate(stmt, InplaceMode::kDisallow)
+        .ValueOrUnchanged(stmt);
   }
 
 private:
-  AnalyzerContext SnapshotAnalyzer() const { return AnalyzerContext(constraints); }
+  AnalyzerContext SnapshotAnalyzer() const {
+    return AnalyzerContext(constraints);
+  }
 
   bool CanAnalyze(const PrimExpr &expr) {
     std::unordered_set<const VarObj *> active, checked;
     std::function<bool(const PrimExpr &)> check = [&](const PrimExpr &value) {
       bool safe = true;
       class CastSafetyVisitor : public StmtExprVisitor {
-       public:
+      public:
         using StmtExprVisitor::Visit;
-        CastSafetyVisitor(bool *safe_ptr,
-                          std::unordered_set<const VarObj *> *active_ptr,
-                          std::unordered_set<const VarObj *> *checked_ptr,
-                          const std::vector<std::pair<Var, Expr>> *bindings_ptr,
-                          const std::function<bool(const PrimExpr &)> *recur_ptr,
-                          AnalyzerContext *analyzer_ptr)
-            : safe_(safe_ptr),
-              active_(active_ptr),
-              checked_(checked_ptr),
-              bindings_(bindings_ptr),
-              recur_(recur_ptr),
+        CastSafetyVisitor(
+            bool *safe_ptr, std::unordered_set<const VarObj *> *active_ptr,
+            std::unordered_set<const VarObj *> *checked_ptr,
+            const std::vector<std::pair<Var, Expr>> *bindings_ptr,
+            const std::function<bool(const PrimExpr &)> *recur_ptr,
+            AnalyzerContext *analyzer_ptr)
+            : safe_(safe_ptr), active_(active_ptr), checked_(checked_ptr),
+              bindings_(bindings_ptr), recur_(recur_ptr),
               analyzer_(analyzer_ptr) {}
 
         Optional<VisitInterrupt> Visit(AnyView value_view) final {
@@ -1724,7 +1725,8 @@ private:
           if (auto var_opt = value_view.try_cast<Var>()) {
             const VarObj *var = var_opt.value().get();
             if (!checked_->count(var)) {
-              for (auto it = bindings_->rbegin(); it != bindings_->rend(); ++it) {
+              for (auto it = bindings_->rbegin(); it != bindings_->rend();
+                   ++it) {
                 if (it->first.get() == var) {
                   if (!active_->insert(var).second) {
                     *safe_ = false;
@@ -1761,7 +1763,7 @@ private:
           return StmtExprVisitor::Visit(value_view);
         }
 
-       private:
+      private:
         void CheckCast(const PrimExpr &src, const PrimType &to) {
           if (!to.IsScalar()) {
             return;
@@ -1783,8 +1785,7 @@ private:
             return;
           }
           sym::ConstIntBound bound = analyzer_->ConstIntBound(src);
-          __int128 lo =
-              IsUIntType(to) ? 0 : -(__int128(1) << (to.bits() - 1));
+          __int128 lo = IsUIntType(to) ? 0 : -(__int128(1) << (to.bits() - 1));
           __int128 hi =
               (__int128(1) << (to.bits() - (IsIntType(to) ? 1 : 0))) - 1;
           *safe_ = bound->min_value != sym::ConstIntBoundObj::kNegInf &&
@@ -1879,18 +1880,20 @@ private:
       return Parent::Mutate_(op, mode);
     }
     return WithConstraintScope([&]() -> Expected<UnchangedOr<Stmt>> {
-      PrimExpr begin = Mutate(op->begin, mode).ValueOrUnchanged(op->begin);
-      PrimExpr end = Mutate(op->end, mode).ValueOrUnchanged(op->end);
-      PrimExpr step = Mutate(op->step, mode).ValueOrUnchanged(op->step);
-      SeqStmt body = Mutate(op->body, mode).ValueOrUnchanged(op->body);
-      if (begin.same_as(op->begin) && end.same_as(op->end) &&
-          step.same_as(op->step) && body.same_as(op->body)) {
-        return UnchangedOr<Stmt>(Unchanged());
-      }
-      return UnchangedOr<Stmt>(For(op->var, std::move(begin), std::move(end),
-                                   std::move(step), op->kind, std::move(body),
-                                   op->annotations, op->loc));
-    }).value();
+             PrimExpr begin =
+                 Mutate(op->begin, mode).ValueOrUnchanged(op->begin);
+             PrimExpr end = Mutate(op->end, mode).ValueOrUnchanged(op->end);
+             PrimExpr step = Mutate(op->step, mode).ValueOrUnchanged(op->step);
+             SeqStmt body = Mutate(op->body, mode).ValueOrUnchanged(op->body);
+             if (begin.same_as(op->begin) && end.same_as(op->end) &&
+                 step.same_as(op->step) && body.same_as(op->body)) {
+               return UnchangedOr<Stmt>(Unchanged());
+             }
+             return UnchangedOr<Stmt>(
+                 For(op->var, std::move(begin), std::move(end), std::move(step),
+                     op->kind, std::move(body), op->annotations, op->loc));
+           })
+        .value();
   }
 
   UnchangedOr<Stmt> Mutate_(const WhileObj *op, InplaceMode mode) final {
@@ -1902,27 +1905,30 @@ private:
       return Parent::Mutate_(op, mode);
     }
     return WithConstraintScope([&]() -> Expected<UnchangedOr<Stmt>> {
-      PrimExpr condition =
-          Mutate(op->condition, mode).ValueOrUnchanged(op->condition);
-      SeqStmt then_case =
-          WithConstraintScope([&]() -> Expected<SeqStmt> {
-            return Mutate(op->then_case, mode).ValueOrUnchanged(op->then_case);
-          }).value();
-      Optional<SeqStmt> else_case;
-      if (op->else_case.has_value()) {
-        else_case =
-            WithConstraintScope([&]() -> Expected<SeqStmt> {
-              return Mutate(op->else_case.value(), mode)
-                  .ValueOrUnchanged(op->else_case.value());
-            }).value();
-      }
-      if (condition.same_as(op->condition) && then_case.same_as(op->then_case) &&
-          else_case.same_as(op->else_case)) {
-        return UnchangedOr<Stmt>(Unchanged());
-      }
-      return UnchangedOr<Stmt>(If(std::move(condition), std::move(then_case),
-                                  std::move(else_case), op->loc));
-    }).value();
+             PrimExpr condition =
+                 Mutate(op->condition, mode).ValueOrUnchanged(op->condition);
+             SeqStmt then_case =
+                 WithConstraintScope([&]() -> Expected<SeqStmt> {
+                   return Mutate(op->then_case, mode)
+                       .ValueOrUnchanged(op->then_case);
+                 }).value();
+             Optional<SeqStmt> else_case;
+             if (op->else_case.has_value()) {
+               else_case = WithConstraintScope([&]() -> Expected<SeqStmt> {
+                             return Mutate(op->else_case.value(), mode)
+                                 .ValueOrUnchanged(op->else_case.value());
+                           }).value();
+             }
+             if (condition.same_as(op->condition) &&
+                 then_case.same_as(op->then_case) &&
+                 else_case.same_as(op->else_case)) {
+               return UnchangedOr<Stmt>(Unchanged());
+             }
+             return UnchangedOr<Stmt>(If(std::move(condition),
+                                         std::move(then_case),
+                                         std::move(else_case), op->loc));
+           })
+        .value();
   }
 
   UnchangedOr<Stmt> Mutate_(const AssertStmtObj *op, InplaceMode mode) final {
@@ -1949,23 +1955,23 @@ private:
       return Parent::Mutate_(op, mode);
     }
     return WithConstraintScope([&]() -> Expected<UnchangedOr<Stmt>> {
-      Array<Expr> new_args;
-      new_args.reserve(op->args.size());
-      bool args_changed = false;
-      for (const Expr &arg : op->args) {
-        Expr mutated = Mutate(arg, mode).ValueOrUnchanged(arg);
-        args_changed = args_changed || !mutated.same_as(arg);
-        new_args.push_back(std::move(mutated));
-      }
-      SeqStmt body = Mutate(op->body, mode).ValueOrUnchanged(op->body);
-      if (!args_changed && body.same_as(op->body)) {
-        return UnchangedOr<Stmt>(Unchanged());
-      }
-      return UnchangedOr<Stmt>(RegionStmt(op->op, std::move(new_args),
-                                          op->body_params, op->attrs,
-                                          std::move(body), op->result_vars,
-                                          op->loc));
-    }).value();
+             Array<Expr> new_args;
+             new_args.reserve(op->args.size());
+             bool args_changed = false;
+             for (const Expr &arg : op->args) {
+               Expr mutated = Mutate(arg, mode).ValueOrUnchanged(arg);
+               args_changed = args_changed || !mutated.same_as(arg);
+               new_args.push_back(std::move(mutated));
+             }
+             SeqStmt body = Mutate(op->body, mode).ValueOrUnchanged(op->body);
+             if (!args_changed && body.same_as(op->body)) {
+               return UnchangedOr<Stmt>(Unchanged());
+             }
+             return UnchangedOr<Stmt>(RegionStmt(
+                 op->op, std::move(new_args), op->body_params, op->attrs,
+                 std::move(body), op->result_vars, op->loc));
+           })
+        .value();
   }
 
   UnchangedOr<PrimExpr> Mutate_(const prim::SelectObj *op,
@@ -1990,17 +1996,18 @@ private:
                                 InplaceMode mode) final {
     PrimExpr value = Mutate(op->value, mode).ValueOrUnchanged(op->value);
     return WithConstraintScope([&]() -> Expected<UnchangedOr<PrimExpr>> {
-      BindScalarFacts(op->var, value);
-      size_t mark = bindings_.size();
-      bindings_.emplace_back(op->var, value);
-      PrimExpr body = Mutate(op->body, mode).ValueOrUnchanged(op->body);
-      bindings_.erase(bindings_.begin() + mark, bindings_.end());
-      if (value.same_as(op->value) && body.same_as(op->body)) {
-        return UnchangedOr<PrimExpr>(Unchanged());
-      }
-      return UnchangedOr<PrimExpr>(
-          prim::Let(op->var, std::move(value), std::move(body), op->loc));
-    }).value();
+             BindScalarFacts(op->var, value);
+             size_t mark = bindings_.size();
+             bindings_.emplace_back(op->var, value);
+             PrimExpr body = Mutate(op->body, mode).ValueOrUnchanged(op->body);
+             bindings_.erase(bindings_.begin() + mark, bindings_.end());
+             if (value.same_as(op->value) && body.same_as(op->body)) {
+               return UnchangedOr<PrimExpr>(Unchanged());
+             }
+             return UnchangedOr<PrimExpr>(prim::Let(op->var, std::move(value),
+                                                    std::move(body), op->loc));
+           })
+        .value();
   }
 
   void CheckProofExpr(const PrimExpr &value, const std::string &op_name,
@@ -2041,46 +2048,48 @@ private:
 
   UnchangedOr<Stmt> Mutate_(const SeqStmtObj *op, InplaceMode mode) final {
     return WithConstraintScope([&]() -> Expected<UnchangedOr<Stmt>> {
-      size_t bind_mark = bindings_.size();
-      size_t allocation_mark = active_allocations_.size();
-      Array<Stmt> seq;
-      seq.reserve(op->seq.size());
-      bool changed = false;
-      for (const Stmt &stmt : op->seq) {
-        std::vector<Stmt> prev_prefix = std::move(pending_prefix_stmts_);
-        pending_prefix_stmts_.clear();
-        Stmt visited = Mutate(stmt, mode).ValueOrUnchanged(stmt);
-        for (Stmt &prefix_stmt : pending_prefix_stmts_) {
-          seq.push_back(std::move(prefix_stmt));
-          changed = true;
-        }
-        pending_prefix_stmts_ = std::move(prev_prefix);
+             size_t bind_mark = bindings_.size();
+             size_t allocation_mark = active_allocations_.size();
+             Array<Stmt> seq;
+             seq.reserve(op->seq.size());
+             bool changed = false;
+             for (const Stmt &stmt : op->seq) {
+               std::vector<Stmt> prev_prefix = std::move(pending_prefix_stmts_);
+               pending_prefix_stmts_.clear();
+               Stmt visited = Mutate(stmt, mode).ValueOrUnchanged(stmt);
+               for (Stmt &prefix_stmt : pending_prefix_stmts_) {
+                 seq.push_back(std::move(prefix_stmt));
+                 changed = true;
+               }
+               pending_prefix_stmts_ = std::move(prev_prefix);
 
-        if (const auto *original_bind = stmt.as<BindObj>()) {
-          const auto *visited_bind = visited.as<BindObj>();
-          Expr rhs = visited_bind != nullptr ? visited_bind->value
-                                             : original_bind->value;
-          bindings_.emplace_back(original_bind->var, rhs);
-          RecordBindStorageRoot(original_bind->var, rhs);
-          if (const auto *call = rhs.as<CallObj>()) {
-            if (call->op.same_as(tirx::alloc_tensor_op())) {
-              if (auto tv = original_bind->var.as<TensorVar>()) {
-                RegisterAllocation(tv.value());
-              }
-            }
-          }
-        }
-        changed = changed || !visited.same_as(stmt);
-        seq.push_back(std::move(visited));
-      }
-      bindings_.erase(bindings_.begin() + bind_mark, bindings_.end());
-      active_allocations_.erase(active_allocations_.begin() + allocation_mark,
-                                active_allocations_.end());
-      if (!changed) {
-        return UnchangedOr<Stmt>(Unchanged());
-      }
-      return UnchangedOr<Stmt>(SeqStmt(std::move(seq), op->loc));
-    }).value();
+               if (const auto *original_bind = stmt.as<BindObj>()) {
+                 const auto *visited_bind = visited.as<BindObj>();
+                 Expr rhs = visited_bind != nullptr ? visited_bind->value
+                                                    : original_bind->value;
+                 bindings_.emplace_back(original_bind->var, rhs);
+                 RecordBindStorageRoot(original_bind->var, rhs);
+                 if (const auto *call = rhs.as<CallObj>()) {
+                   if (call->op.same_as(tirx::alloc_tensor_op())) {
+                     if (auto tv = original_bind->var.as<TensorVar>()) {
+                       RegisterAllocation(tv.value());
+                     }
+                   }
+                 }
+               }
+               changed = changed || !visited.same_as(stmt);
+               seq.push_back(std::move(visited));
+             }
+             bindings_.erase(bindings_.begin() + bind_mark, bindings_.end());
+             active_allocations_.erase(active_allocations_.begin() +
+                                           allocation_mark,
+                                       active_allocations_.end());
+             if (!changed) {
+               return UnchangedOr<Stmt>(Unchanged());
+             }
+             return UnchangedOr<Stmt>(SeqStmt(std::move(seq), op->loc));
+           })
+        .value();
   }
 
   UnchangedOr<Expr> Mutate_(const CallObj *op, InplaceMode mode) final {
@@ -2119,8 +2128,8 @@ private:
       }
       return std::nullopt;
     };
-    UnchangedOr<Expr> visited_res = MutateCallWithAttrs(
-        std::move(base_res), op, mutate_expr, mutate_var);
+    UnchangedOr<Expr> visited_res =
+        MutateCallWithAttrs(std::move(base_res), op, mutate_expr, mutate_var);
 
     Expr visited = std::move(visited_res).ValueOrUnchanged(GetRef<Expr>(op));
     const auto *call = visited.as<CallObj>();
@@ -2192,7 +2201,8 @@ private:
       }
     }
 
-    PrimExpr input_offset = call->args[address_index + 1].as_or_throw<PrimExpr>();
+    PrimExpr input_offset =
+        call->args[address_index + 1].as_or_throw<PrimExpr>();
     AccessAddress address = ParseAddress(call->args[address_index], is_load,
                                          op_name, loc, bindings_);
     CheckProofInputs(address, input_offset, op_name, loc);
@@ -2253,9 +2263,8 @@ private:
     Expr pointer{ffi::UnsafeInit{}};
     PrimExpr new_offset{ffi::UnsafeInit{}};
     if (address.explicit_address) {
-      new_offset = ValidateExplicitDescriptor(&analyzer, address, low, high,
-                                              input_offset, is_load, op_name,
-                                              loc);
+      new_offset = ValidateExplicitDescriptor(
+          &analyzer, address, low, high, input_offset, is_load, op_name, loc);
       pointer = address.source_operand;
     } else {
       DescriptorPlan plan =
@@ -2302,7 +2311,8 @@ private:
     }
 
     AnalyzerContext analyzer = SnapshotAnalyzer();
-    PrimExpr input_offset = call->args[address_index + 1].as_or_throw<PrimExpr>();
+    PrimExpr input_offset =
+        call->args[address_index + 1].as_or_throw<PrimExpr>();
     if (!IsIntegerScalar(input_offset)) {
       Fail(op_name + " requires a scalar integer instruction offset", loc);
     }
@@ -2312,16 +2322,16 @@ private:
     CheckProofBuffer(FindAllocationOwner(active_allocations_, address.buffer,
                                          storage_roots_, op_name, loc),
                      op_name, loc);
-    IndexedOwner owner =
-        ValidateIndexedOwner(&analyzer, address, active_allocations_,
-                             storage_roots_, op_name, loc);
+    IndexedOwner owner = ValidateIndexedOwner(
+        &analyzer, address, active_allocations_, storage_roots_, op_name, loc);
 
     if (owner.buffer.dtype().MatchesCode(DLDataTypeCode::kDLFloat4_e2m1fn)) {
       Fail(op_name + " does not support packed FP4 source/destination buffers",
            loc);
     }
     if (!is_gather) {
-      PrimType value_elem = ElementOf(call->args[0].as_or_throw<PrimExpr>().ty());
+      PrimType value_elem =
+          ElementOf(call->args[0].as_or_throw<PrimExpr>().ty());
       if (value_elem != address.buffer.dtype()) {
         Fail(op_name +
                  " requires the destination element dtype to match the value "
@@ -2414,7 +2424,7 @@ private:
 
 void ScanResidualAutomaticAddresses(const Stmt &stmt) {
   class Scanner : public StmtExprVisitor {
-   public:
+  public:
     using StmtExprVisitor::Visit;
     using StmtExprVisitor::Visit_;
 
@@ -2455,7 +2465,7 @@ void ScanResidualAutomaticAddresses(const Stmt &stmt) {
 
 bool HasVmiMemoryAccess(const Stmt &stmt) {
   class Detector : public StmtExprVisitor {
-   public:
+  public:
     using StmtExprVisitor::Visit;
     using StmtExprVisitor::Visit_;
     bool found{false};

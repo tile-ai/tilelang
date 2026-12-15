@@ -24,9 +24,7 @@ def _count_attrs(func, attr_key):
     count = [0]
 
     def _visit(node):
-        if isinstance(node, ir.RegionStmt) and (
-            node.op.name == f"tl.{attr_key}" or (node.attrs is not None and attr_key in node.attrs)
-        ):
+        if isinstance(node, ir.RegionStmt) and (node.op.name == f"tl.{attr_key}" or (node.attrs is not None and attr_key in node.attrs)):
             count[0] += 1
 
     tvm_ffi.structural_walk(func.body, _visit)
@@ -42,9 +40,7 @@ def _count_allocate_inside_attr(func, attr_key):
             count[0] += 1
 
     def _visit(node):
-        if isinstance(node, ir.RegionStmt) and (
-            node.op.name == f"tl.{attr_key}" or (node.attrs is not None and attr_key in node.attrs)
-        ):
+        if isinstance(node, ir.RegionStmt) and (node.op.name == f"tl.{attr_key}" or (node.attrs is not None and attr_key in node.attrs)):
             tvm_ffi.structural_walk(node.body, _visit_inner)
 
     tvm_ffi.structural_walk(func.body, _visit)
@@ -308,10 +304,7 @@ def test_lower_opaque_block_skips_fragment_root_in_disable_ws_pipeline():
     def _has_direct_alloc(stmt, buf_name):
         stmts = stmt.seq if isinstance(stmt, ir.SeqStmt) else [stmt]
         return any(
-            isinstance(s, ir.Bind)
-            and s.var.name == buf_name
-            and isinstance(s.value, ir.Call)
-            and s.value.op.name == "tirx.alloc_tensor"
+            isinstance(s, ir.Bind) and s.var.name == buf_name and isinstance(s.value, ir.Call) and s.value.op.name == "tirx.alloc_tensor"
             for s in stmts
         )
 
@@ -323,9 +316,7 @@ def test_lower_opaque_block_skips_fragment_root_in_disable_ws_pipeline():
 
     tvm_ffi.structural_walk(lowered.body, _check_scope)
     assert not bad_scopes, "Unexpected top-level lexical_alloc_scope around fragment-backed C_local"
-    assert _count_attrs(lowered, "lexical_alloc_scope") >= 2, (
-        "Expected inner GEMM lexical scopes to remain in the disable-ws pipeline"
-    )
+    assert _count_attrs(lowered, "lexical_alloc_scope") >= 2, "Expected inner GEMM lexical scopes to remain in the disable-ws pipeline"
 
 
 # ---------------------------------------------------------------------------

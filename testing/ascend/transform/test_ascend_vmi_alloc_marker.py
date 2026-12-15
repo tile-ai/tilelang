@@ -110,11 +110,7 @@ def _carriers(ir_node):
 
 
 def _scope(ir_node):
-    scopes = [
-        node
-        for node in nodes(ir_node, ir.RegionStmt)
-        if node.op.name == "tl.code_block" and "tl.simdvf_scope" in node.attrs
-    ]
+    scopes = [node for node in nodes(ir_node, ir.RegionStmt) if node.op.name == "tl.code_block" and "tl.simdvf_scope" in node.attrs]
     assert len(scopes) == 1, scopes
     return scopes[0]
 
@@ -876,7 +872,12 @@ def test_late_unroll_clones_marked_array_allocation_and_marker():
     assert not any(isinstance(stmt, ir.For) for stmt in statements)
     segments = []
     for stmt in statements:
-        if isinstance(stmt, ir.Bind) and isinstance(stmt.value, ir.Call) and isinstance(stmt.value.op, ir.Op) and stmt.value.op.same_as(_ALLOC_OP):
+        if (
+            isinstance(stmt, ir.Bind)
+            and isinstance(stmt.value, ir.Call)
+            and isinstance(stmt.value.op, ir.Op)
+            and stmt.value.op.same_as(_ALLOC_OP)
+        ):
             segments.append((stmt, []))
         else:
             assert segments, "a cloned statement appeared before its allocation"
@@ -1048,12 +1049,13 @@ def test_lower_opaque_materializes_allocation_before_scope_marker():
     allocation_index = next(
         index
         for index, stmt in enumerate(statements)
-        if isinstance(stmt, ir.Bind) and isinstance(stmt.value, ir.Call) and isinstance(stmt.value.op, ir.Op) and stmt.value.op.same_as(_ALLOC_OP)
+        if isinstance(stmt, ir.Bind)
+        and isinstance(stmt.value, ir.Call)
+        and isinstance(stmt.value.op, ir.Op)
+        and stmt.value.op.same_as(_ALLOC_OP)
     )
     scope_index = next(
-        index
-        for index, stmt in enumerate(statements)
-        if any("tl.simdvf_scope" in node.attrs for node in nodes(stmt, ir.RegionStmt))
+        index for index, stmt in enumerate(statements) if any("tl.simdvf_scope" in node.attrs for node in nodes(stmt, ir.RegionStmt))
     )
     assert allocation_index < scope_index
 

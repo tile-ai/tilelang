@@ -177,9 +177,7 @@ def test_upstream_vendor_tir_exports_are_classified():
         return name.startswith("ptx_") or "simdgroup" in name or name in {"mma_fill", "mma_store"}
 
     vendor_exports = {
-        name
-        for name in upstream_tir_parser.__all__
-        if _is_vendor_name(name) and callable(getattr(upstream_tir_parser, name, None))
+        name for name in upstream_tir_parser.__all__ if _is_vendor_name(name) and callable(getattr(upstream_tir_parser, name, None))
     }
     for submod_name in ("metal", "cuda", "ptx", "ptx_legacy"):
         submod = getattr(upstream_tir_parser, submod_name, None)

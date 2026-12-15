@@ -42,8 +42,7 @@ TVM_FFI_STATIC_INIT_BLOCK() {
   PassContext::RegisterConfigOption<bool>(kDisableBufferInitCheck);
   PassContext::RegisterConfigOption<bool>(kDisableLoopUnswitching);
   PassContext::RegisterConfigOption<bool>(kLoopUnswitchingAllowNonTrivialElse);
-  PassContext::RegisterConfigOption<bool>(
-      kIfStmtBindingInlineReplayableBinds);
+  PassContext::RegisterConfigOption<bool>(kIfStmtBindingInlineReplayableBinds);
   PassContext::RegisterConfigOption<bool>(kDisableOutOfBoundWarning);
   PassContext::RegisterConfigOption<bool>(kEnableDumpIR);
   PassContext::RegisterConfigOption<ffi::String>(kDumpIRDir);

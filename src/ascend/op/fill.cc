@@ -41,7 +41,8 @@ Expr MakeL1BasePtr(const FillNode &op) {
     indices.push_back(i + 2 < ndim ? op.region[i]->begin
                                    : MakeZero(op.region[i]->begin.ty()));
   }
-  PrimExpr matrix_elements = op.dst.shape()[ndim - 2] * op.dst.shape()[ndim - 1];
+  PrimExpr matrix_elements =
+      op.dst.shape()[ndim - 2] * op.dst.shape()[ndim - 1];
   return Call(op.dst.ty()->DataPtrType(), tl::access_ptr(),
               {TensorLoad(op.dst, indices), matrix_elements, I(kAccessWrite)});
 }
@@ -102,7 +103,8 @@ Stmt LowerL1Fill(const FillNode &op, const LowerArgs &lower_args,
       << op.dst.dtype();
 
   PrimExpr dst_pitch_blocks = analyzer->Simplify(info.outer1 * info.row_frac);
-  PrimExpr c0_start = analyzer->Simplify(tvm::floordiv(c0_range->begin, info.c0));
+  PrimExpr c0_start =
+      analyzer->Simplify(tvm::floordiv(c0_range->begin, info.c0));
   PrimExpr repeat_times =
       analyzer->Simplify(tvm::floordiv(c0_range->extent, info.c0));
   PrimExpr row_start = row16_range->begin;

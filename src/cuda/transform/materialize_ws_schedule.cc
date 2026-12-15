@@ -92,10 +92,10 @@
 #include "op/gemm.h"
 #include "op/gemm_blockscaled.h"
 #include "op/operator.h"
+#include "op/tl_ops.h"
 #include "op/utils.h"
 #include "support/analyzer_context.h"
 #include "support/check.h"
-#include "op/tl_ops.h"
 #include "support/prim_expr_utils.h"
 #include "transform/common/attr.h"
 #include "transform/common/mbarrier.h"
@@ -1113,9 +1113,10 @@ private:
     }
     if (const auto *loop = stmt.as<ForObj>()) {
       if (loop->annotations.count(kWSOpIdKey)) {
-        Map<String, Any> filtered = FilterAnnotations(
-            loop->annotations,
-            [](const String &key) { return key != kWSOpIdKey; });
+        Map<String, Any> filtered =
+            FilterAnnotations(loop->annotations, [](const String &key) {
+              return key != kWSOpIdKey;
+            });
         return For(loop->var, loop->begin, loop->end, loop->step, loop->kind,
                    loop->body, std::move(filtered), loop->loc);
       }
@@ -1136,8 +1137,8 @@ private:
         << "'; every scheduled statement needs its own id";
     ICHECK_EQ(scope, op.sched_scope)
         << "ws_schedule: op '" << id << "' lives in scope '" << scope->id
-        << "' of the kernel but is scheduled by scope '"
-        << op.sched_scope->id << "'";
+        << "' of the kernel but is scheduled by scope '" << op.sched_scope->id
+        << "'";
     op.stmt = StripOpId(stmt);
     if (guard.has_value()) {
       op.guard = guard;
@@ -1241,8 +1242,8 @@ private:
     if (const auto *ite = stmt.as<IfObj>()) {
       ICHECK(!ite->else_case.has_value())
           << "ws_schedule: else branches are not supported yet";
-      PrimExpr cond =
-          guard.has_value() ? (guard.value() && ite->condition) : ite->condition;
+      PrimExpr cond = guard.has_value() ? (guard.value() && ite->condition)
+                                        : ite->condition;
       for (const Stmt &sub : ite->then_case->seq) {
         MatchOp(scope, sub, cond);
       }
@@ -1314,9 +1315,8 @@ private:
         Array<tirx::Iter> shard;
         shard.reserve(new_shape.size());
         for (size_t i = 0; i < new_shape.size(); ++i) {
-          shard.push_back(
-              tirx::Iter(new_shape[i], strides_rev[new_shape.size() - 1 - i],
-                         mem_axis));
+          shard.push_back(tirx::Iter(
+              new_shape[i], strides_rev[new_shape.size() - 1 - i], mem_axis));
         }
         Map<tirx::Axis, PrimExpr> offset_map;
         if (!IsConstInt(offset, 0)) {
@@ -2113,8 +2113,8 @@ private:
                          std::vector<Var> *uses) {
       ffi::StructuralWalk<ffi::WalkOrder::kPreOrder>(
           root,
-          [&](const VarObj *v, TVMFFIDefRegionKind kind)
-              -> ffi::Expected<ffi::WalkResult> {
+          [&](const VarObj *v,
+              TVMFFIDefRegionKind kind) -> ffi::Expected<ffi::WalkResult> {
             if (kind != kTVMFFIDefRegionKindNone) {
               return ffi::WalkResult::Advance();
             }
@@ -2367,9 +2367,8 @@ private:
             (phase.value().ty().bits() >= iter.ty().bits() &&
              phase.value().ty().bits() >= lvl.extent.ty().bits())
                 ? phase.value().ty()
-                : (lvl.extent.ty().bits() >= iter.ty().bits()
-                       ? lvl.extent.ty()
-                       : iter.ty());
+                : (lvl.extent.ty().bits() >= iter.ty().bits() ? lvl.extent.ty()
+                                                              : iter.ty());
         phase = CastLike(phase.value(), common_ty) *
                     CastLike(lvl.extent, common_ty) +
                 CastLike(iter, common_ty);
@@ -2415,16 +2414,17 @@ private:
   static Stmt MakeWait(const TensorVar &bar, PrimExpr idx, PrimExpr parity) {
     PrimExpr bar_idx = CastLike(std::move(idx), bar.ty()->DefaultIndexType());
     PrimExpr par_i32 = CastLike(std::move(parity), PrimType::Int(32));
-    return Evaluate(Call(PrimType::Void(), mbarrier_wait_parity(),
-                         {TensorLoad(bar, {std::move(bar_idx)}),
-                          std::move(par_i32)}));
+    return Evaluate(
+        Call(PrimType::Void(), mbarrier_wait_parity(),
+             {TensorLoad(bar, {std::move(bar_idx)}), std::move(par_i32)}));
   }
 
   // Arrivals for one commit/release entry — exactly plan.count arrivals
   // per phase.
   void MakeArrive(const PipelineSpec &pipeline, bool full, PrimExpr idx,
                   bool &proxy_fenced, Array<Stmt> *out) const {
-    const TensorVar &bar = full ? pipeline.full.value() : pipeline.empty.value();
+    const TensorVar &bar =
+        full ? pipeline.full.value() : pipeline.empty.value();
     const BarrierSidePlan &plan =
         full ? pipeline.full_plan : pipeline.empty_plan;
     PrimExpr bar_idx = CastLike(std::move(idx), bar.ty()->DefaultIndexType());
@@ -2446,9 +2446,9 @@ private:
       // the arrive fires once they complete.
       out->push_back(
           Evaluate(Call(PrimType::Void(), tl::ptx_commit_group(), {})));
-      out->push_back(Evaluate(Call(PrimType::Void(),
-                                   ptx_cp_async_barrier_noinc(),
-                                   {TensorLoad(bar, {bar_idx})})));
+      out->push_back(
+          Evaluate(Call(PrimType::Void(), ptx_cp_async_barrier_noinc(),
+                        {TensorLoad(bar, {bar_idx})})));
     }
     if (plan.has_thread_arrive) {
       out->push_back(Evaluate(Call(PrimType::Void(), tl::ptx_arrive_barrier(),
@@ -2467,9 +2467,9 @@ private:
 
     if (sync.kind.IsProducerAcquire()) {
       ctx.pipeline_phase.insert_or_assign(&pipeline, std::move(phase));
-      out->push_back(MakeWait(pipeline.empty.value(), std::move(idx),
-                              bitwise_xor(std::move(parity),
-                                          MakeConst(pty, 1))));
+      out->push_back(
+          MakeWait(pipeline.empty.value(), std::move(idx),
+                   bitwise_xor(std::move(parity), MakeConst(pty, 1))));
     } else if (sync.kind.IsConsumerWait()) {
       ctx.pipeline_phase.insert_or_assign(&pipeline, std::move(phase));
       out->push_back(
@@ -2536,8 +2536,8 @@ private:
            s != nullptr && s != sched_scope_; s = s->sched_scope) {
         std::optional<int64_t> extent;
         if (s->orig_loop.has_value()) {
-          extent = AsConstInt(
-              analyzer.Simplify(LoopExtent(s->orig_loop.value())));
+          extent =
+              AsConstInt(analyzer.Simplify(LoopExtent(s->orig_loop.value())));
         }
         ICHECK(extent.has_value())
             << "ws_schedule: an access to " << orig->name << " after pipeline '"
@@ -2599,8 +2599,7 @@ private:
     // the region's indices-per-extent invariant (the op touches exactly
     // the one acquired version of each binding).
     UnchangedOr<Expr> Mutate_(const CallObj *op, InplaceMode mode) final {
-      if (op->op.same_as(tirx::tensor_data_ptr_op()) &&
-          op->args.size() == 1U) {
+      if (op->op.same_as(tirx::tensor_data_ptr_op()) && op->args.size() == 1U) {
         if (auto tv_opt = op->args[0].as<TensorVar>()) {
           auto vit = self_.versioned_.find(tv_opt.value());
           if (vit != self_.versioned_.end()) {
@@ -2860,8 +2859,9 @@ private:
       // Span coverage verified: the pipeline was acquired.
       PrimExpr phase = ctx.pipeline_phase.at(&pipeline);
       const TensorVar &full_bar = pipeline.full.value();
-      PrimExpr idx = CastLike(floormod(phase, MakeConst(phase.ty(), pipeline.depth)),
-                              full_bar.ty()->DefaultIndexType());
+      PrimExpr idx =
+          CastLike(floormod(phase, MakeConst(phase.ty(), pipeline.depth)),
+                   full_bar.ty()->DefaultIndexType());
       ann.Set("barrier", TensorLoad(full_bar, {std::move(idx)}));
       ann.Set("is_tma_copy", IntImm::Int32(1));
       if (op.fused_arrive) {
@@ -2902,9 +2902,8 @@ private:
   // The op's source guard is NOT applied here: EmitScopeBody folds it
   // into the entry's guard.
   Stmt EmitOp(const RoleCtx &ctx, const Operation &op) const {
-    Stmt body =
-        RewriteOpStmt(ctx, SubstituteCtxStmt(ctx, op.stmt.value()),
-                      op.sched_scope);
+    Stmt body = RewriteOpStmt(ctx, SubstituteCtxStmt(ctx, op.stmt.value()),
+                              op.sched_scope);
     if (!ctx.post_var_subs.empty()) {
       body = VarExprSubstituter::Apply(std::move(body), ctx.post_var_subs);
     }
@@ -2917,8 +2916,8 @@ private:
   // Every emitted copy of an op renews all variable definitions inside it
   // (Bind vars, inner For vars, Let vars, RegionStmt params) so duplicated
   // role branches and unrolled pipeline steps obey strict SSA. Later ops
-  // of the same emitted slice see the fresh Bind vars through ctx substitutions,
-  // which EmitScopeBody scopes per slice.
+  // of the same emitted slice see the fresh Bind vars through ctx
+  // substitutions, which EmitScopeBody scopes per slice.
   Stmt FreshenOpDefs(RoleCtx &ctx, Stmt stmt) const {
     std::vector<Var> old_binds;
     ffi::StructuralWalk<ffi::WalkOrder::kPreOrder>(
@@ -2985,9 +2984,8 @@ private:
         ICHECK(orig_loop_var.has_value());
         int delta = plan.delta[i];
         PrimExpr iter =
-            delta == 0
-                ? base.value()
-                : (base.value() - MakeConst(base.value().ty(), delta));
+            delta == 0 ? base.value()
+                       : (base.value() - MakeConst(base.value().ty(), delta));
         ctx.prim_subs.Set(orig_loop_var.value(), iter);
         ctx.chain.back().iter = iter;
         // A prologue step (finite delta window) bounds every entry by
@@ -3025,7 +3023,8 @@ private:
     };
     auto close_src_guard = [&]() {
       if (cur_src_guard.has_value() && !src_guarded.empty()) {
-        Array<Stmt> *parent = cur_iter_guard.has_value() ? &iter_guarded : &stmts;
+        Array<Stmt> *parent =
+            cur_iter_guard.has_value() ? &iter_guarded : &stmts;
         parent->push_back(
             If(cur_src_guard.value(), SeqStmt(std::move(src_guarded))));
       }
@@ -3143,8 +3142,8 @@ private:
 
     Array<Stmt> result;
     for (int t = 0; t < plan.shift; ++t) {
-      Array<Stmt> step_stmts = EmitScopeBody(
-          ctx, scope, plan, MakeConst(vty, t), orig_var, 0, t);
+      Array<Stmt> step_stmts =
+          EmitScopeBody(ctx, scope, plan, MakeConst(vty, t), orig_var, 0, t);
       for (const Stmt &stmt : step_stmts) {
         result.push_back(stmt);
       }
@@ -3171,9 +3170,8 @@ private:
           ctx, scope, plan, CastLike(extent, vty) + MakeConst(vty, t - 1),
           orig_var, t, kMaxDelta);
       // The step runs iff extent > shift - t.
-      result.push_back(
-          If(MakeConst(extent.ty(), plan.shift - t) < extent,
-             SeqStmt(std::move(step_stmts))));
+      result.push_back(If(MakeConst(extent.ty(), plan.shift - t) < extent,
+                          SeqStmt(std::move(step_stmts))));
     }
     ctx.chain.pop_back();
     return SeqOrSingle(std::move(result));
@@ -3209,13 +3207,12 @@ private:
     }
     auto bump_trips = [&]() {
       const TensorVar &tv = trips.value();
-      return TensorStore(tv, {zero},
-                         TensorLoad(tv, {zero}) + IntImm::Int32(1));
+      return TensorStore(tv, {zero}, TensorLoad(tv, {zero}) + IntImm::Int32(1));
     };
 
     for (int t = 0; t < plan.shift; ++t) {
-      Array<Stmt> step_stmts = EmitScopeBody(ctx, scope, plan, std::nullopt,
-                                             std::nullopt, 0, t);
+      Array<Stmt> step_stmts =
+          EmitScopeBody(ctx, scope, plan, std::nullopt, std::nullopt, 0, t);
       step_stmts.push_back(bump_trips());
       result.push_back(If(cond(), SeqStmt(std::move(step_stmts))));
     }
@@ -3225,15 +3222,14 @@ private:
     if (plan.shift > 0) {
       body.push_back(bump_trips());
     }
-    result.push_back(While(cond(), SeqStmt(std::move(body)),
-                           scope.orig_while.value()->loc));
+    result.push_back(
+        While(cond(), SeqStmt(std::move(body)), scope.orig_while.value()->loc));
 
     for (int t = 1; t <= plan.shift; ++t) {
       Array<Stmt> step_stmts = EmitScopeBody(ctx, scope, plan, std::nullopt,
                                              std::nullopt, t, kMaxDelta);
-      result.push_back(
-          If(IntImm::Int32(t) <= TensorLoad(trips.value(), {zero}),
-             SeqStmt(std::move(step_stmts))));
+      result.push_back(If(IntImm::Int32(t) <= TensorLoad(trips.value(), {zero}),
+                          SeqStmt(std::move(step_stmts))));
     }
     return SeqOrSingle(std::move(result));
   }
@@ -3244,10 +3240,10 @@ private:
 
     Array<Stmt> stmts;
     if (role.nreg > 0) {
-      stmts.push_back(Evaluate(
-          Call(PrimType::Void(), set_max_nreg(),
-               {IntImm::Int32(role.nreg),
-                IntImm::Int32(role.NregAction(avg_nreg_))})));
+      stmts.push_back(
+          Evaluate(Call(PrimType::Void(), set_max_nreg(),
+                        {IntImm::Int32(role.nreg),
+                         IntImm::Int32(role.NregAction(avg_nreg_))})));
     }
 
     // Runtime phase counters where linearization is unsound.
@@ -3266,9 +3262,9 @@ private:
     ICHECK_EQ(plan.shift, 0)
         << "ws_schedule: stage offsets require a loop scope; role " << role.name
         << " has offset sync stages in its root body";
-    Array<Stmt> body = EmitScopeBody(ctx, *root_scope_, plan, std::nullopt,
-                                     std::nullopt, 0,
-                                     std::numeric_limits<int>::max());
+    Array<Stmt> body =
+        EmitScopeBody(ctx, *root_scope_, plan, std::nullopt, std::nullopt, 0,
+                      std::numeric_limits<int>::max());
     ICHECK(!body.empty()) << "ws_schedule: role " << role.name
                           << " has an empty root body";
     for (const Stmt &s : body) {
@@ -3283,9 +3279,9 @@ private:
     if (nreg == 0) {
       return Evaluate(IntImm::Int32(0));
     }
-    return Evaluate(Call(PrimType::Void(), set_max_nreg(),
-                         {IntImm::Int32(nreg),
-                          IntImm::Int32(nreg >= avg_nreg_ ? 1 : 0)}));
+    return Evaluate(
+        Call(PrimType::Void(), set_max_nreg(),
+             {IntImm::Int32(nreg), IntImm::Int32(nreg >= avg_nreg_ ? 1 : 0)}));
   }
 
   // Emit the `if (tx < ...)` role branches ordered by warp range,
@@ -3428,8 +3424,9 @@ private:
     root_seq.push_back(std::move(body));
 
     Map<String, Any> ann =
-        FilterAnnotations(root_region_->attrs->dict,
-                          [](const String &key) { return key != kWSScheduleKey; });
+        FilterAnnotations(root_region_->attrs->dict, [](const String &key) {
+          return key != kWSScheduleKey;
+        });
     if (auto existing = ann.Get("barrier_init")) {
       if (auto prev = existing.value().try_cast<Map<Var, Array<PrimExpr>>>()) {
         for (const auto &[var, counts] : prev.value()) {
@@ -3640,9 +3637,8 @@ private:
 tirx::Function MaterializeWSScheduleImpl(tirx::Function f) {
   auto rewriter = ffi::make_object<WSScheduleRewriter>(
       f->GetAttr<Target>(tvm::attr::kTarget));
-  auto body = rewriter->Mutate(
-      f->body,
-      f.unique() ? InplaceMode::kAllow : InplaceMode::kDisallow);
+  auto body = rewriter->Mutate(f->body, f.unique() ? InplaceMode::kAllow
+                                                   : InplaceMode::kDisallow);
   if (!body.UnchangedOrSameAs(f->body)) {
     f.CopyOnWrite()->body = std::move(body).ValueUnchecked();
     GlobalVar tmp_gvar("main");

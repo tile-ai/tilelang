@@ -52,8 +52,7 @@ class PartialFragment;
 class LayoutNode : public ffi::Object {
 public:
   LayoutNode() = default;
-  LayoutNode(ffi::Array<PrimExpr> input_size,
-             ffi::Array<PrimVar> forward_vars,
+  LayoutNode(ffi::Array<PrimExpr> input_size, ffi::Array<PrimVar> forward_vars,
              ffi::Array<PrimExpr> forward_index);
 
   size_t InputDim() const { return input_size_.size(); }

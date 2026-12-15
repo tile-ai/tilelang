@@ -714,9 +714,9 @@ private:
             varies = true;
           }
           visiting_->erase(var);
-          return varies ? ffi::Optional<ffi::VisitInterrupt>(
-                              ffi::VisitInterrupt{})
-                        : std::nullopt;
+          return varies
+                     ? ffi::Optional<ffi::VisitInterrupt>(ffi::VisitInterrupt{})
+                     : std::nullopt;
         }
         if (variant_vars_.count(var)) {
           varies = true;
@@ -1004,16 +1004,15 @@ private:
       const ForObj *loop = analysis_scope->control.get();
       PrimExpr step = loop->step;
       ffi::Map<Var, PrimExpr> substitution{
-          {loop->var,
-           loop->var + IntImm(loop->var.ty(), distance) * step}};
+          {loop->var, loop->var + IntImm(loop->var.ty(), distance) * step}};
       std::vector<TensorRegion> shifted;
       for (const TensorRegion &region : regions) {
         ffi::Array<Range> new_ranges;
         new_ranges.reserve(region->region.size());
         for (const Range &r : region->region) {
-          new_ranges.push_back(Range::FromMinExtent(
-              tl::SubstituteMap(r->begin, substitution),
-              tl::SubstituteMap(r->extent, substitution)));
+          new_ranges.push_back(
+              Range::FromMinExtent(tl::SubstituteMap(r->begin, substitution),
+                                   tl::SubstituteMap(r->extent, substitution)));
         }
         shifted.emplace_back(region->source, std::move(new_ranges), region->ty);
       }

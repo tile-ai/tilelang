@@ -66,9 +66,9 @@ struct UnrollLoopConfigObj : public ffi::Object {
             "explicit_unroll", &UnrollLoopConfigObj::explicit_unroll,
             "Whether to explicitly unroll the loop instead of setting a pragma",
             refl::DefaultValue(0))
-        .def_ro(
-            "unroll_local_access", &UnrollLoopConfigObj::unroll_local_access,
-            "Whether to always unroll local access", refl::DefaultValue(0));
+        .def_ro("unroll_local_access",
+                &UnrollLoopConfigObj::unroll_local_access,
+                "Whether to always unroll local access", refl::DefaultValue(0));
   }
 
   TVM_FFI_DECLARE_OBJECT_INFO_FINAL("tl.transform.UnrollLoopConfig",
@@ -76,7 +76,7 @@ struct UnrollLoopConfigObj : public ffi::Object {
 };
 
 class UnrollLoopConfig : public ffi::ObjectRef {
- public:
+public:
   TVM_FFI_DEFINE_OBJECT_REF_METHODS_NOTNULLABLE(UnrollLoopConfig,
                                                 ffi::ObjectRef,
                                                 UnrollLoopConfigObj);
@@ -91,7 +91,7 @@ TVM_FFI_STATIC_INIT_BLOCK() {
 namespace {
 
 class VarLocalAccessMarker : public StmtExprVisitor {
- public:
+public:
   using StmtExprVisitor::Visit;
   using StmtExprVisitor::Visit_;
 
@@ -103,12 +103,12 @@ class VarLocalAccessMarker : public StmtExprVisitor {
     return std::nullopt;
   }
 
- private:
+private:
   std::unordered_set<Var> *var_touched_local_;
 };
 
 class TargetedLoopBreakDetector : public StmtExprVisitor {
- public:
+public:
   using StmtExprVisitor::Visit;
   using StmtExprVisitor::Visit_;
 
@@ -118,7 +118,7 @@ class TargetedLoopBreakDetector : public StmtExprVisitor {
     return detector->found_;
   }
 
- private:
+private:
   Optional<VisitInterrupt> Visit_(const BreakObj *) final {
     found_ = true;
     return VisitInterrupt{};
@@ -144,21 +144,19 @@ bool IsLocalOrWarpScope(const runtime::MemoryScope &scope) {
 }
 
 class LoopUnroller : public StmtExprMutator {
- public:
+public:
   using StmtExprMutator::Mutate;
   using StmtExprMutator::Mutate_;
 
   explicit LoopUnroller(int auto_max_step, int auto_max_depth,
                         int auto_max_extent, bool explicit_unroll,
                         bool unroll_local_access)
-      : auto_max_depth_(auto_max_depth),
-        auto_max_extent_(auto_max_extent),
+      : auto_max_depth_(auto_max_depth), auto_max_extent_(auto_max_extent),
         unroll_local_access_(unroll_local_access) {
     unroll_policy_.Current() = {auto_max_step, explicit_unroll};
   }
 
-  UnchangedOr<Stmt> Mutate_(const ForObj *op,
-                            InplaceMode inplace_mode) final {
+  UnchangedOr<Stmt> Mutate_(const ForObj *op, InplaceMode inplace_mode) final {
     auto parent_policy = unroll_policy_.Current();
     return unroll_policy_.WithNewScope([&]() {
       auto &policy = unroll_policy_.Current();
@@ -194,9 +192,9 @@ class LoopUnroller : public StmtExprMutator {
         (op->kind == ForKind::kDefault && value >= 0 &&
          normal_loop_depth_ == 0 && unroll_depth_ <= auto_max_depth_);
 
-    auto_unroll = auto_unroll &&
-                  (value * step_count_ <= policy.auto_unroll_max_step ||
-                   value <= auto_max_extent_);
+    auto_unroll =
+        auto_unroll && (value * step_count_ <= policy.auto_unroll_max_step ||
+                        value <= auto_max_extent_);
 
     if (op->kind == ForKind::kUnrolled) {
       if (explicit_unroll) {
@@ -325,8 +323,8 @@ class LoopUnroller : public StmtExprMutator {
     Map<Var, PrimExpr> vmap;
     Array<Stmt> unrolled;
     for (int i = 0; i < value; ++i) {
-      vmap.Set(op->var,
-               op->begin + MakeConst(op->var.ty(), static_cast<int64_t>(i) * step));
+      vmap.Set(op->var, op->begin + MakeConst(op->var.ty(),
+                                              static_cast<int64_t>(i) * step));
       Stmt step_body = SubstituteStmtWithCallAttrs(body, vmap);
       step_body = RenewStmtDefs(step_body);
       FlattenSeqAppend(step_body, &unrolled);
@@ -334,7 +332,7 @@ class LoopUnroller : public StmtExprMutator {
     return SeqStmt(std::move(unrolled), op->loc);
   }
 
- private:
+private:
   // Returns the extent of the loop if it is a constant integer, else -1.
   int GetExtent(const ForObj *op) {
     PrimExpr extent =
@@ -385,7 +383,7 @@ class LoopUnroller : public StmtExprMutator {
   sym::Analyzer analyzer_;
 };
 
-}  // namespace
+} // namespace
 
 Stmt UnrollLoop(Stmt stmt, UnrollLoopConfig cfg) {
   auto unroller = ffi::make_object<LoopUnroller>(
@@ -424,7 +422,7 @@ TVM_FFI_STATIC_INIT_BLOCK() {
   refl::GlobalDef().def("tl.transform.UnrollLoop", UnrollLoop);
 }
 
-}  // namespace transform
+} // namespace transform
 
-}  // namespace tl
-}  // namespace tvm
+} // namespace tl
+} // namespace tvm

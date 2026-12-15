@@ -14,15 +14,15 @@
 #include <cctype>
 
 #include "backend/common/codegen/codegen_utils.h"
-#include "support/check.h"
 #include "op/tl_ops.h"
+#include "support/check.h"
 #include "support/prim_expr_utils.h"
 
 namespace tvm {
 namespace codegen {
 
-void CodeGenTileLangPY::AddFunction(const GlobalVar& gvar,
-                                    const tirx::Function& f) {
+void CodeGenTileLangPY::AddFunction(const GlobalVar &gvar,
+                                    const tirx::Function &f) {
   RegisterFunction_(gvar, f);
   auto function_name = GetFunctionName_(gvar);
 
@@ -46,7 +46,7 @@ std::string CodeGenTileLangPY::Finish() {
   return code.str();
 }
 
-ffi::String CodeGenTileLangPY::GetFunctionName_(const GlobalVar& gvar) {
+ffi::String CodeGenTileLangPY::GetFunctionName_(const GlobalVar &gvar) {
   auto it = internal_functions_.find(gvar);
   ICHECK(it != internal_functions_.end())
       << "Attempted to find name of " << gvar
@@ -54,8 +54,8 @@ ffi::String CodeGenTileLangPY::GetFunctionName_(const GlobalVar& gvar) {
   return it->second;
 }
 
-void CodeGenTileLangPY::RegisterFunction_(const GlobalVar& gvar,
-                                          const tirx::Function& func) {
+void CodeGenTileLangPY::RegisterFunction_(const GlobalVar &gvar,
+                                          const tirx::Function &func) {
   if (internal_functions_.count(gvar)) {
     return;
   }
@@ -79,7 +79,7 @@ void CodeGenTileLangPY::RegisterFunction_(const GlobalVar& gvar,
   internal_functions_.insert({gvar, function_name});
 }
 
-void CodeGenTileLangPY::InitFuncState_(const tirx::Function& f) {
+void CodeGenTileLangPY::InitFuncState_(const tirx::Function &f) {
   (void)f;
   alloc_storage_scope_.clear();
   handle_data_type_.clear();
@@ -88,8 +88,8 @@ void CodeGenTileLangPY::InitFuncState_(const tirx::Function& f) {
 }
 
 void CodeGenTileLangPY::PrintFunctionSignature_(
-    const ffi::String& function_name, const tirx::Function& func,
-    std::ostream& os) {  // NOLINT(*)
+    const ffi::String &function_name, const tirx::Function &func,
+    std::ostream &os) { // NOLINT(*)
   os << "def " << function_name << "(";
   for (size_t i = 0; i < func->params.size(); ++i) {
     tvm::Var v = func->params[i];
@@ -101,12 +101,12 @@ void CodeGenTileLangPY::PrintFunctionSignature_(
   os << ")";
 
   // Register handle data type and storage scope
-  for (const auto& param : func->params) {
-    if (const auto* tensor_ty = param->ty.as<TensorTypeObj>()) {
+  for (const auto &param : func->params) {
+    if (const auto *tensor_ty = param->ty.as<TensorTypeObj>()) {
       RegisterHandleType_(param.get(), tensor_ty->dtype);
       alloc_storage_scope_[param.get()] = tensor_ty->scope;
-    } else if (const auto* ptr = param->ty.as<PtrTypeObj>()) {
-      if (const auto* prim = ptr->element_type.as<PrimTypeObj>()) {
+    } else if (const auto *ptr = param->ty.as<PtrTypeObj>()) {
+      if (const auto *prim = ptr->element_type.as<PrimTypeObj>()) {
         RegisterHandleType_(param.get(), ffi::GetRef<PrimType>(prim));
       }
       alloc_storage_scope_[param.get()] = ptr->scope;
@@ -167,15 +167,15 @@ void CodeGenTileLangPY::ReserveKeywordsAsUnique_() {
   name_supply_->ReserveName("tl");
 }
 
-void CodeGenTileLangPY::PrintSSAAssign(const std::string& target,
-                                       const std::string& src, const Type& t) {
+void CodeGenTileLangPY::PrintSSAAssign(const std::string &target,
+                                       const std::string &src, const Type &t) {
   (void)t;
   PrintIndent();
   stream << target << " = " << RemoveOutermostParentheses(src) << "\n";
 }
 
-void CodeGenTileLangPY::PrintType(const PrimType& type,
-                                  std::ostream& os) {  // NOLINT(*)
+void CodeGenTileLangPY::PrintType(const PrimType &type,
+                                  std::ostream &os) { // NOLINT(*)
   if (type.MatchesCode(DLDataTypeCode::kDLBool)) {
     os << "bool";
   } else if (type.MatchesCode(DLDataTypeCode::kDLFloat)) {
@@ -187,33 +187,33 @@ void CodeGenTileLangPY::PrintType(const PrimType& type,
     }
   } else if (type.MatchesCode(DLDataTypeCode::kDLUInt)) {
     switch (type.bits()) {
-      case 8:
-      case 16:
-      case 32:
-      case 64:
-        os << "int";
-        break;
-      case 1:
-        os << "bool";
-        break;
-      default:
-        TVM_FFI_THROW(InternalError)
-            << "Cannot convert uint" << type.bits() << " to Python type";
+    case 8:
+    case 16:
+    case 32:
+    case 64:
+      os << "int";
+      break;
+    case 1:
+      os << "bool";
+      break;
+    default:
+      TVM_FFI_THROW(InternalError)
+          << "Cannot convert uint" << type.bits() << " to Python type";
     }
   } else if (type.MatchesCode(DLDataTypeCode::kDLInt)) {
     switch (type.bits()) {
-      case 8:
-      case 16:
-      case 32:
-      case 64:
-        os << "int";
-        break;
-      case 1:
-        os << "bool";
-        break;
-      default:
-        TVM_FFI_THROW(InternalError)
-            << "Cannot convert int" << type.bits() << " to Python type";
+    case 8:
+    case 16:
+    case 32:
+    case 64:
+      os << "int";
+      break;
+    case 1:
+      os << "bool";
+      break;
+    default:
+      TVM_FFI_THROW(InternalError)
+          << "Cannot convert int" << type.bits() << " to Python type";
     }
   } else {
     TVM_FFI_THROW(InternalError)
@@ -221,13 +221,13 @@ void CodeGenTileLangPY::PrintType(const PrimType& type,
   }
 }
 
-void CodeGenTileLangPY::Dispatch_(const VarObj* op,
-                                  std::ostream& os) {  // NOLINT(*)
+void CodeGenTileLangPY::Dispatch_(const VarObj *op,
+                                  std::ostream &os) { // NOLINT(*)
   os << GetVarID(op);
 }
 
-void CodeGenTileLangPY::Dispatch_(const IntImmObj* op,
-                                  std::ostream& os) {  // NOLINT(*)
+void CodeGenTileLangPY::Dispatch_(const IntImmObj *op,
+                                  std::ostream &os) { // NOLINT(*)
   PrimType dtype = op->ty.as_or_throw<PrimType>();
   if (dtype.MatchesCode(DLDataTypeCode::kDLBool)) {
     os << (op->value != 0 ? "True" : "False");
@@ -239,56 +239,56 @@ void CodeGenTileLangPY::Dispatch_(const IntImmObj* op,
   }
 }
 
-void CodeGenTileLangPY::Dispatch_(const FloatImmObj* op,
-                                  std::ostream& os) {  // NOLINT(*)
+void CodeGenTileLangPY::Dispatch_(const FloatImmObj *op,
+                                  std::ostream &os) { // NOLINT(*)
   PrimType dtype = op->ty.as_or_throw<PrimType>();
   switch (dtype.bits()) {
-    case 64:
-    case 32: {
-      std::ostringstream temp;
-      temp << "float.fromhex('" << FlexibleHexFormat(op->value) << "')";
-      MarkConst(temp.str());
-      os << temp.str();
-      break;
-    }
-    case 16: {
-      PrintType(dtype, os);
-      os << "(float.fromhex('" << FlexibleHexFormat(op->value) << "'))";
-      break;
-    }
-    default:
-      TVM_FFI_THROW(InternalError)
-          << "Bad bit-width for float: " << dtype << "\n";
+  case 64:
+  case 32: {
+    std::ostringstream temp;
+    temp << "float.fromhex('" << FlexibleHexFormat(op->value) << "')";
+    MarkConst(temp.str());
+    os << temp.str();
+    break;
+  }
+  case 16: {
+    PrintType(dtype, os);
+    os << "(float.fromhex('" << FlexibleHexFormat(op->value) << "'))";
+    break;
+  }
+  default:
+    TVM_FFI_THROW(InternalError)
+        << "Bad bit-width for float: " << dtype << "\n";
   }
 }
 
-void CodeGenTileLangPY::Dispatch_(const StringImmObj* op,
-                                  std::ostream& os) {  // NOLINT(*)
+void CodeGenTileLangPY::Dispatch_(const StringImmObj *op,
+                                  std::ostream &os) { // NOLINT(*)
   EscapeStringLiteral_(op->value, os);
 }
 
-void CodeGenTileLangPY::Dispatch_(const prim::CastObj* op,
-                                  std::ostream& os) {  // NOLINT(*)
+void CodeGenTileLangPY::Dispatch_(const prim::CastObj *op,
+                                  std::ostream &os) { // NOLINT(*)
   std::stringstream value;
   PrintExpr_(op->value, value);
   os << CastFromTo_(value.str(), op->value.ty(),
                     op->ty.as_or_throw<PrimType>());
 }
 
-void CodeGenTileLangPY::Dispatch_(const prim::AddObj* op,
-                                  std::ostream& os) {  // NOLINT(*)
+void CodeGenTileLangPY::Dispatch_(const prim::AddObj *op,
+                                  std::ostream &os) { // NOLINT(*)
   PrintBinaryExpr_("+", op->ty.as_or_throw<PrimType>(), op->a, op->b, os);
 }
-void CodeGenTileLangPY::Dispatch_(const prim::SubObj* op,
-                                  std::ostream& os) {  // NOLINT(*)
+void CodeGenTileLangPY::Dispatch_(const prim::SubObj *op,
+                                  std::ostream &os) { // NOLINT(*)
   PrintBinaryExpr_("-", op->ty.as_or_throw<PrimType>(), op->a, op->b, os);
 }
-void CodeGenTileLangPY::Dispatch_(const prim::MulObj* op,
-                                  std::ostream& os) {  // NOLINT(*)
+void CodeGenTileLangPY::Dispatch_(const prim::MulObj *op,
+                                  std::ostream &os) { // NOLINT(*)
   PrintBinaryExpr_("*", op->ty.as_or_throw<PrimType>(), op->a, op->b, os);
 }
-void CodeGenTileLangPY::Dispatch_(const prim::DivObj* op,
-                                  std::ostream& os) {  // NOLINT(*)
+void CodeGenTileLangPY::Dispatch_(const prim::DivObj *op,
+                                  std::ostream &os) { // NOLINT(*)
   PrimType dtype = op->ty.as_or_throw<PrimType>();
   if (dtype.MatchesCode(DLDataTypeCode::kDLInt, DLDataTypeCode::kDLUInt)) {
     PrintBinaryExpr_("//", dtype, op->a, op->b, os);
@@ -296,8 +296,8 @@ void CodeGenTileLangPY::Dispatch_(const prim::DivObj* op,
     PrintBinaryExpr_("/", dtype, op->a, op->b, os);
   }
 }
-void CodeGenTileLangPY::Dispatch_(const prim::ModObj* op,
-                                  std::ostream& os) {  // NOLINT(*)
+void CodeGenTileLangPY::Dispatch_(const prim::ModObj *op,
+                                  std::ostream &os) { // NOLINT(*)
   PrimType dtype = op->ty.as_or_throw<PrimType>();
   ICHECK(dtype.MatchesCode(DLDataTypeCode::kDLInt, DLDataTypeCode::kDLUInt,
                            DLDataTypeCode::kDLFloat))
@@ -305,80 +305,80 @@ void CodeGenTileLangPY::Dispatch_(const prim::ModObj* op,
   PrintBinaryExpr_("%", dtype, op->a, op->b, os);
 }
 
-void CodeGenTileLangPY::Dispatch_(const prim::MinObj* op,
-                                  std::ostream& os) {  // NOLINT(*)
+void CodeGenTileLangPY::Dispatch_(const prim::MinObj *op,
+                                  std::ostream &os) { // NOLINT(*)
   PrintBinaryExpr_("min", op->ty.as_or_throw<PrimType>(), op->a, op->b, os);
 }
-void CodeGenTileLangPY::Dispatch_(const prim::MaxObj* op,
-                                  std::ostream& os) {  // NOLINT(*)
+void CodeGenTileLangPY::Dispatch_(const prim::MaxObj *op,
+                                  std::ostream &os) { // NOLINT(*)
   PrintBinaryExpr_("max", op->ty.as_or_throw<PrimType>(), op->a, op->b, os);
 }
-void CodeGenTileLangPY::Dispatch_(const prim::EQObj* op,
-                                  std::ostream& os) {  // NOLINT(*)
+void CodeGenTileLangPY::Dispatch_(const prim::EQObj *op,
+                                  std::ostream &os) { // NOLINT(*)
   PrintBinaryExpr_("==", op->ty.as_or_throw<PrimType>(), op->a, op->b, os);
 }
-void CodeGenTileLangPY::Dispatch_(const prim::NEObj* op,
-                                  std::ostream& os) {  // NOLINT(*)
+void CodeGenTileLangPY::Dispatch_(const prim::NEObj *op,
+                                  std::ostream &os) { // NOLINT(*)
   PrintBinaryExpr_("!=", op->ty.as_or_throw<PrimType>(), op->a, op->b, os);
 }
-void CodeGenTileLangPY::Dispatch_(const prim::LTObj* op,
-                                  std::ostream& os) {  // NOLINT(*)
+void CodeGenTileLangPY::Dispatch_(const prim::LTObj *op,
+                                  std::ostream &os) { // NOLINT(*)
   PrintBinaryExpr_("<", op->ty.as_or_throw<PrimType>(), op->a, op->b, os);
 }
-void CodeGenTileLangPY::Dispatch_(const prim::LEObj* op,
-                                  std::ostream& os) {  // NOLINT(*)
+void CodeGenTileLangPY::Dispatch_(const prim::LEObj *op,
+                                  std::ostream &os) { // NOLINT(*)
   PrintBinaryExpr_("<=", op->ty.as_or_throw<PrimType>(), op->a, op->b, os);
 }
-void CodeGenTileLangPY::Dispatch_(const prim::GTObj* op,
-                                  std::ostream& os) {  // NOLINT(*)
+void CodeGenTileLangPY::Dispatch_(const prim::GTObj *op,
+                                  std::ostream &os) { // NOLINT(*)
   PrintBinaryExpr_(">", op->ty.as_or_throw<PrimType>(), op->a, op->b, os);
 }
-void CodeGenTileLangPY::Dispatch_(const prim::GEObj* op,
-                                  std::ostream& os) {  // NOLINT(*)
+void CodeGenTileLangPY::Dispatch_(const prim::GEObj *op,
+                                  std::ostream &os) { // NOLINT(*)
   PrintBinaryExpr_(">=", op->ty.as_or_throw<PrimType>(), op->a, op->b, os);
 }
-void CodeGenTileLangPY::Dispatch_(const prim::AndObj* op,
-                                  std::ostream& os) {  // NOLINT(*)
+void CodeGenTileLangPY::Dispatch_(const prim::AndObj *op,
+                                  std::ostream &os) { // NOLINT(*)
   PrintBinaryExpr_("and", op->ty.as_or_throw<PrimType>(), op->a, op->b, os);
 }
-void CodeGenTileLangPY::Dispatch_(const prim::OrObj* op,
-                                  std::ostream& os) {  // NOLINT(*)
+void CodeGenTileLangPY::Dispatch_(const prim::OrObj *op,
+                                  std::ostream &os) { // NOLINT(*)
   PrintBinaryExpr_("or", op->ty.as_or_throw<PrimType>(), op->a, op->b, os);
 }
-void CodeGenTileLangPY::Dispatch_(const prim::NotObj* op,
-                                  std::ostream& os) {  // NOLINT(*)
+void CodeGenTileLangPY::Dispatch_(const prim::NotObj *op,
+                                  std::ostream &os) { // NOLINT(*)
   os << "(not ";
   PrintExpr_(op->a, os);
   os << ")";
 }
-void CodeGenTileLangPY::Dispatch_(const prim::LShiftObj* op,
-                                  std::ostream& os) {  // NOLINT(*)
+void CodeGenTileLangPY::Dispatch_(const prim::LShiftObj *op,
+                                  std::ostream &os) { // NOLINT(*)
   PrintBinaryExpr_("<<", op->ty.as_or_throw<PrimType>(), op->a, op->b, os);
 }
-void CodeGenTileLangPY::Dispatch_(const prim::RShiftObj* op,
-                                  std::ostream& os) {  // NOLINT(*)
+void CodeGenTileLangPY::Dispatch_(const prim::RShiftObj *op,
+                                  std::ostream &os) { // NOLINT(*)
   PrintBinaryExpr_(">>", op->ty.as_or_throw<PrimType>(), op->a, op->b, os);
 }
-void CodeGenTileLangPY::Dispatch_(const prim::BitwiseAndObj* op,
-                                  std::ostream& os) {  // NOLINT(*)
+void CodeGenTileLangPY::Dispatch_(const prim::BitwiseAndObj *op,
+                                  std::ostream &os) { // NOLINT(*)
   PrintBinaryExpr_("&", op->ty.as_or_throw<PrimType>(), op->a, op->b, os);
 }
-void CodeGenTileLangPY::Dispatch_(const prim::BitwiseOrObj* op,
-                                  std::ostream& os) {  // NOLINT(*)
+void CodeGenTileLangPY::Dispatch_(const prim::BitwiseOrObj *op,
+                                  std::ostream &os) { // NOLINT(*)
   PrintBinaryExpr_("|", op->ty.as_or_throw<PrimType>(), op->a, op->b, os);
 }
-void CodeGenTileLangPY::Dispatch_(const prim::BitwiseXorObj* op,
-                                  std::ostream& os) {  // NOLINT(*)
+void CodeGenTileLangPY::Dispatch_(const prim::BitwiseXorObj *op,
+                                  std::ostream &os) { // NOLINT(*)
   PrintBinaryExpr_("^", op->ty.as_or_throw<PrimType>(), op->a, op->b, os);
 }
-void CodeGenTileLangPY::Dispatch_(const prim::BitwiseNotObj* op,
-                                  std::ostream& os) {  // NOLINT(*)
+void CodeGenTileLangPY::Dispatch_(const prim::BitwiseNotObj *op,
+                                  std::ostream &os) { // NOLINT(*)
   os << "~";
   PrintExpr_(op->a, os);
 }
 
-void CodeGenTileLangPY::Dispatch_(const prim::SelectObj* op,
-                                  std::ostream& os) {  // NOLINT(*)
+void CodeGenTileLangPY::Dispatch_(const prim::SelectObj *op,
+                                  std::ostream &os) { // NOLINT(*)
   os << "(";
   PrintExpr_(op->true_value, os);
   os << " if ";
@@ -388,26 +388,27 @@ void CodeGenTileLangPY::Dispatch_(const prim::SelectObj* op,
   os << ")";
 }
 
-void CodeGenTileLangPY::Dispatch_(const prim::RampObj* op,
-                                  std::ostream& os) {  // NOLINT(*)
+void CodeGenTileLangPY::Dispatch_(const prim::RampObj *op,
+                                  std::ostream &os) { // NOLINT(*)
   int lanes = op->ty.as_or_throw<PrimType>().lanes();
   os << "(";
   for (int i = 0; i < lanes; i++) {
     os << "(" << PrintExpr_(op->base) << ")"
        << "+(" << PrintExpr_(op->stride) << "*" << i << ")";
-    if (i != lanes - 1) os << ", ";
+    if (i != lanes - 1)
+      os << ", ";
   }
   os << ")";
 }
 
-void CodeGenTileLangPY::Dispatch_(const CallObj* op,
-                                  std::ostream& os) {  // NOLINT(*)
+void CodeGenTileLangPY::Dispatch_(const CallObj *op,
+                                  std::ostream &os) { // NOLINT(*)
   if (auto opt_call_op = op->op.as<Op>()) {
-    const auto& call_op = opt_call_op.value();
+    const auto &call_op = opt_call_op.value();
 
     if (op->op.same_as(tirx::tensor_data_ptr_op())) {
       ICHECK_EQ(op->args.size(), 1U);
-      const auto* buffer = op->args[0].as<VarObj>();
+      const auto *buffer = op->args[0].as<VarObj>();
       ICHECK(buffer && buffer->ty.as<TensorTypeObj>())
           << "tensor_data_ptr expects a Var with TensorType";
       os << GetVarID(buffer);
@@ -446,7 +447,7 @@ void CodeGenTileLangPY::Dispatch_(const CallObj* op,
       TVM_FFI_THROW(InternalError) << "Unresolved call " << op->op;
     }
   } else if (auto opt = op->op.as<GlobalVar>()) {
-    const auto& gvar = opt.value();
+    const auto &gvar = opt.value();
     auto callee_name = GetFunctionName_(gvar);
     PrintCallExtern_(op->ty, callee_name, op->args, false, os);
   } else {
@@ -457,8 +458,8 @@ void CodeGenTileLangPY::Dispatch_(const CallObj* op,
   }
 }
 
-void CodeGenTileLangPY::Dispatch_(const TensorLoadObj* op,
-                                  std::ostream& os) {  // NOLINT(*)
+void CodeGenTileLangPY::Dispatch_(const TensorLoadObj *op,
+                                  std::ostream &os) { // NOLINT(*)
   ICHECK_EQ(op->indices.size(), 1)
       << "Load from non-flat memory not supported.";
 
@@ -473,7 +474,7 @@ void CodeGenTileLangPY::Dispatch_(const TensorLoadObj* op,
   os << ref;
 }
 
-void CodeGenTileLangPY::Dispatch_(const TensorStoreObj* op) {
+void CodeGenTileLangPY::Dispatch_(const TensorStoreObj *op) {
   ICHECK_EQ(op->indices.size(), 1) << "Store to non-flat memory not supported.";
 
   PrimType value_dtype = op->value.ty();
@@ -489,8 +490,8 @@ void CodeGenTileLangPY::Dispatch_(const TensorStoreObj* op) {
   stream << ref << " = " << RemoveOutermostParentheses(value) << "\n";
 }
 
-void CodeGenTileLangPY::Dispatch_(const BindObj* op) {
-  if (const auto* call = op->value.as<CallObj>()) {
+void CodeGenTileLangPY::Dispatch_(const BindObj *op) {
+  if (const auto *call = op->value.as<CallObj>()) {
     if (call->op.same_as(tirx::alloc_tensor_op())) {
       DispatchAllocTensor_(op, call);
       return;
@@ -505,8 +506,8 @@ void CodeGenTileLangPY::Dispatch_(const BindObj* op) {
   stream << AllocVarID(op->var.get()) << " = " << value << "\n";
 }
 
-void CodeGenTileLangPY::DispatchAllocTensor_(const BindObj* op,
-                                             const CallObj* buffer_call) {
+void CodeGenTileLangPY::DispatchAllocTensor_(const BindObj *op,
+                                             const CallObj *buffer_call) {
   TensorType tensor_ty = buffer_call->ty_args[0].as_or_throw<TensorType>();
   TensorVar buffer = op->var.as_or_throw<TensorVar>();
   std::string vid = AllocVarID(buffer.get());
@@ -524,15 +525,15 @@ void CodeGenTileLangPY::DispatchAllocTensor_(const BindObj* op,
   RegisterHandleType_(buffer.get(), tensor_ty->dtype);
 }
 
-void CodeGenTileLangPY::DispatchDeclTensor_(const BindObj* op,
-                                            const CallObj* buffer_call) {
+void CodeGenTileLangPY::DispatchDeclTensor_(const BindObj *op,
+                                            const CallObj *buffer_call) {
   Expr data = buffer_call->args[0];
   TensorType tensor_ty = buffer_call->ty_args[0].as_or_throw<TensorType>();
   TensorVar buffer = op->var.as_or_throw<TensorVar>();
   runtime::MemoryScope scope = tensor_ty->scope;
 
-  const VarObj* source = data.as<VarObj>();
-  if (const auto* call = data.as<CallObj>();
+  const VarObj *source = data.as<VarObj>();
+  if (const auto *call = data.as<CallObj>();
       call && call->op.same_as(tirx::tensor_data_ptr_op()) &&
       call->args.size() == 1) {
     source = call->args[0].as<VarObj>();
@@ -556,11 +557,11 @@ void CodeGenTileLangPY::DispatchDeclTensor_(const BindObj* op,
   RegisterHandleType_(buffer.get(), tensor_ty->dtype);
 }
 
-void CodeGenTileLangPY::Dispatch_(const RegionStmtObj* op) {
+void CodeGenTileLangPY::Dispatch_(const RegionStmtObj *op) {
   PrintStmt_(op->body);
 }
 
-void CodeGenTileLangPY::Dispatch_(const ForObj* op) {
+void CodeGenTileLangPY::Dispatch_(const ForObj *op) {
   PrintIndent();
   std::string vid = AllocVarID(op->var.get());
   stream << "for " << vid << " in range(";
@@ -581,7 +582,7 @@ void CodeGenTileLangPY::Dispatch_(const ForObj* op) {
   EndScope(for_scope);
 }
 
-void CodeGenTileLangPY::Dispatch_(const WhileObj* op) {
+void CodeGenTileLangPY::Dispatch_(const WhileObj *op) {
   std::string cond = PrintExpr_(op->condition);
   PrintIndent();
   stream << "while " << RemoveOutermostParentheses(cond) << ":\n";
@@ -590,25 +591,25 @@ void CodeGenTileLangPY::Dispatch_(const WhileObj* op) {
   EndScope(while_scope);
 }
 
-void CodeGenTileLangPY::Dispatch_(const ReturnObj* op) {
+void CodeGenTileLangPY::Dispatch_(const ReturnObj *op) {
   PrintIndent();
   stream << "return " << RemoveOutermostParentheses(PrintExpr_(op->value))
          << "\n";
 }
 
-void CodeGenTileLangPY::Dispatch_(const BreakObj* op) {
+void CodeGenTileLangPY::Dispatch_(const BreakObj *op) {
   (void)op;
   PrintIndent();
   stream << "break\n";
 }
 
-void CodeGenTileLangPY::Dispatch_(const ContinueObj* op) {
+void CodeGenTileLangPY::Dispatch_(const ContinueObj *op) {
   (void)op;
   PrintIndent();
   stream << "continue\n";
 }
 
-void CodeGenTileLangPY::Dispatch_(const IfObj* op) {
+void CodeGenTileLangPY::Dispatch_(const IfObj *op) {
   std::string cond = PrintExpr_(op->condition);
   PrintIndent();
   stream << "if " << RemoveOutermostParentheses(cond) << ":\n";
@@ -625,18 +626,18 @@ void CodeGenTileLangPY::Dispatch_(const IfObj* op) {
   }
 }
 
-void CodeGenTileLangPY::Dispatch_(const SeqStmtObj* op) {
-  for (const Stmt& stmt : op->seq) {
+void CodeGenTileLangPY::Dispatch_(const SeqStmtObj *op) {
+  for (const Stmt &stmt : op->seq) {
     PrintStmt_(stmt);
   }
 }
 
-void CodeGenTileLangPY::Dispatch_(const EvaluateObj* op) {
+void CodeGenTileLangPY::Dispatch_(const EvaluateObj *op) {
   if (auto prim = op->value.as<PrimExpr>();
       prim && prim::IsConstInt(prim.value())) {
     return;
   }
-  if (const auto* call = op->value.as<CallObj>();
+  if (const auto *call = op->value.as<CallObj>();
       call != nullptr && (call->op.same_as(tirx::assume_aligned_op()) ||
                           call->op.same_as(tirx::assume_always_op()))) {
     return;
@@ -649,12 +650,12 @@ void CodeGenTileLangPY::Dispatch_(const EvaluateObj* op) {
   }
 }
 
-void CodeGenTileLangPY::Dispatch_(const AssertStmtObj* op) {
+void CodeGenTileLangPY::Dispatch_(const AssertStmtObj *op) {
   std::string cond = PrintExpr_(op->condition);
   PrintIndent();
   if (!op->message_parts.empty()) {
     std::string joined_msg;
-    for (const auto& part : op->message_parts) {
+    for (const auto &part : op->message_parts) {
       joined_msg += static_cast<std::string>(part->value);
     }
     stream << "assert " << cond << ", ";
@@ -665,20 +666,21 @@ void CodeGenTileLangPY::Dispatch_(const AssertStmtObj* op) {
   }
 }
 
-std::string CodeGenTileLangPY::CastFromTo_(const std::string& value,
-                                           const PrimType& from,
-                                           const PrimType& target) {
-  if (from == target) return value;
+std::string CodeGenTileLangPY::CastFromTo_(const std::string &value,
+                                           const PrimType &from,
+                                           const PrimType &target) {
+  if (from == target)
+    return value;
   std::ostringstream os;
   PrintType(target, os);
   os << "(" << value << ")";
   return os.str();
 }
 
-void CodeGenTileLangPY::PrintBinaryExpr_(const std::string& opstr,
-                                         const PrimType& dtype, PrimExpr lhs,
+void CodeGenTileLangPY::PrintBinaryExpr_(const std::string &opstr,
+                                         const PrimType &dtype, PrimExpr lhs,
                                          PrimExpr rhs,
-                                         std::ostream& os) {  // NOLINT(*)
+                                         std::ostream &os) { // NOLINT(*)
   ICHECK_EQ(dtype.lanes(), 1);
   if (isalpha(opstr[0]) && opstr != "and" && opstr != "or") {
     os << opstr << '(';
@@ -695,9 +697,9 @@ void CodeGenTileLangPY::PrintBinaryExpr_(const std::string& opstr,
   }
 }
 
-void CodeGenTileLangPY::PrintBinaryIntrinsic_(const CallObj* op,
-                                              const char* opstr,
-                                              std::ostream& os) {  // NOLINT(*)
+void CodeGenTileLangPY::PrintBinaryIntrinsic_(const CallObj *op,
+                                              const char *opstr,
+                                              std::ostream &os) { // NOLINT(*)
   ICHECK_EQ(op->ty.as_or_throw<PrimType>().lanes(), 1);
   ICHECK_EQ(op->args.size(), 2U);
   os << '(';
@@ -709,9 +711,9 @@ void CodeGenTileLangPY::PrintBinaryIntrinsic_(const CallObj* op,
 
 void CodeGenTileLangPY::PrintCallExtern_(Type ret_type,
                                          ffi::String global_symbol,
-                                         const ffi::Array<Expr>& args,
+                                         const ffi::Array<Expr> &args,
                                          bool skip_first_arg,
-                                         std::ostream& os) {  // NOLINT(*)
+                                         std::ostream &os) { // NOLINT(*)
   (void)ret_type;
   os << global_symbol << "(";
   for (size_t i = static_cast<size_t>(skip_first_arg); i < args.size(); ++i) {
@@ -724,8 +726,8 @@ void CodeGenTileLangPY::PrintCallExtern_(Type ret_type,
 }
 
 // Print a reference expression to a tensor buffer.
-std::string CodeGenTileLangPY::GetBufferRef_(const PrimType& t,
-                                             const VarObj* buffer,
+std::string CodeGenTileLangPY::GetBufferRef_(const PrimType &t,
+                                             const VarObj *buffer,
                                              PrimExpr index) {
   std::string vid = GetVarID(buffer);
   PrimType buffer_element_dtype =
@@ -738,8 +740,8 @@ std::string CodeGenTileLangPY::GetBufferRef_(const PrimType& t,
   return vid + "[" + index_str + "]";
 }
 
-void CodeGenTileLangPY::RegisterHandleType_(const VarObj* buf_var,
-                                            const PrimType& t) {
+void CodeGenTileLangPY::RegisterHandleType_(const VarObj *buf_var,
+                                            const PrimType &t) {
   auto it = handle_data_type_.find(buf_var);
   if (it == handle_data_type_.end()) {
     handle_data_type_.emplace(buf_var, t);
@@ -748,55 +750,56 @@ void CodeGenTileLangPY::RegisterHandleType_(const VarObj* buf_var,
   }
 }
 
-bool CodeGenTileLangPY::HandleTypeMatch_(const VarObj* buf_var,
-                                         const PrimType& t) const {
+bool CodeGenTileLangPY::HandleTypeMatch_(const VarObj *buf_var,
+                                         const PrimType &t) const {
   auto it = handle_data_type_.find(buf_var);
-  if (it == handle_data_type_.end()) return false;
+  if (it == handle_data_type_.end())
+    return false;
   return it->second == t;
 }
 
-void CodeGenTileLangPY::EscapeStringLiteral_(const std::string& s,
-                                             std::ostream& os) {
+void CodeGenTileLangPY::EscapeStringLiteral_(const std::string &s,
+                                             std::ostream &os) {
   os << '"';
   for (unsigned char c : s) {
     switch (c) {
-      case '\\':
-        os << "\\\\";
-        break;
-      case '"':
-        os << "\\\"";
-        break;
-      case '\n':
-        os << "\\n";
-        break;
-      case '\r':
-        os << "\\r";
-        break;
-      case '\t':
-        os << "\\t";
-        break;
-      case '\f':
-        os << "\\f";
-        break;
-      case '\b':
-        os << "\\b";
-        break;
-      default:
-        // Handle non-printable and non-ASCII characters
-        if (c < 32 || c == 127) {
-          // Output as \xHH
-          os << "\\x";
-          const char hex[] = "0123456789abcdef";
-          os << hex[(c >> 4) & 0xF];
-          os << hex[c & 0xF];
-        } else {
-          os << c;
-        }
-        break;
+    case '\\':
+      os << "\\\\";
+      break;
+    case '"':
+      os << "\\\"";
+      break;
+    case '\n':
+      os << "\\n";
+      break;
+    case '\r':
+      os << "\\r";
+      break;
+    case '\t':
+      os << "\\t";
+      break;
+    case '\f':
+      os << "\\f";
+      break;
+    case '\b':
+      os << "\\b";
+      break;
+    default:
+      // Handle non-printable and non-ASCII characters
+      if (c < 32 || c == 127) {
+        // Output as \xHH
+        os << "\\x";
+        const char hex[] = "0123456789abcdef";
+        os << hex[(c >> 4) & 0xF];
+        os << hex[c & 0xF];
+      } else {
+        os << c;
+      }
+      break;
     }
   }
   os << '"';
 }
 
-}  // namespace codegen
-}  // namespace tvm
+} // namespace codegen
+} // namespace tvm

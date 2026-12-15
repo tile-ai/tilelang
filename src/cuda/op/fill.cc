@@ -79,7 +79,8 @@ std::optional<Stmt> TryLowerSharedBulkZeroFill(const FillNode &op,
   if (bits % 8 != 0) {
     return std::nullopt;
   }
-  PrimExpr bytes = analyzer->Simplify(elements.value() * IntImm::Int64(bits / 8));
+  PrimExpr bytes =
+      analyzer->Simplify(elements.value() * IntImm::Int64(bits / 8));
   auto bytes_val = AsConstInt(bytes);
   if (!bytes_val.has_value() || (*bytes_val % 8) != 0) {
     return std::nullopt;
@@ -95,8 +96,9 @@ std::optional<Stmt> TryLowerSharedBulkZeroFill(const FillNode &op,
            {dst_access_ptr, bytes, MakeConst(PrimType::UInt(64), 0)});
   Stmt body = Evaluate(bulk_store);
   if (lower_args.thread_index.defined() && lower_args.thread_bounds.defined()) {
-    body = If(prim::EQ(lower_args.thread_index, lower_args.thread_bounds->begin),
-              SeqStmt({body}));
+    body =
+        If(prim::EQ(lower_args.thread_index, lower_args.thread_bounds->begin),
+           SeqStmt({body}));
   }
   return body;
 }

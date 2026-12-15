@@ -44,8 +44,8 @@
 #include "cuda/target_utils.h"
 #include "op/builtin.h"
 #include "op/operator.h"
-#include "support/check.h"
 #include "op/tl_ops.h"
+#include "support/check.h"
 #include "support/prim_expr_utils.h"
 #include "transform/common/access_ptr_utils.h"
 #include "transform/common/attr.h"
@@ -142,27 +142,27 @@ const char *GetPackedMathIntrinsicName(const Call &call) {
   return nullptr;
 }
 
-}  // namespace
+} // namespace
 
 struct CUDAMath {
   std::string operator()(const PrimType &t, std::string name) const {
     if (IsFloat(t)) {
       switch (t.bits()) {
-        case 64:
-          return name;
-        case 32:
-          return name + 'f';
-        case 16: {
-          if (name == "fabs") {
-            return "__habs";
-          } else if (name == "round") {
-            return "hrint";
-          } else {
-            return "h" + name;
-          }
+      case 64:
+        return name;
+      case 32:
+        return name + 'f';
+      case 16: {
+        if (name == "fabs") {
+          return "__habs";
+        } else if (name == "round") {
+          return "hrint";
+        } else {
+          return "h" + name;
         }
-        default:
-          return "";
+      }
+      default:
+        return "";
       }
     } else if (IsBFloat16(t)) {
       if (name == "fabs") {
@@ -174,12 +174,12 @@ struct CUDAMath {
       }
     } else if (IsInt(t) || IsUInt(t)) {
       switch (t.bits()) {
-        case 32:
-          return "__" + name;
-        case 64:
-          return "__" + name + "ll";
-        default:
-          return "";
+      case 32:
+        return "__" + name;
+      case 64:
+        return "__" + name + "ll";
+      default:
+        return "";
       }
     }
     return "";
@@ -201,16 +201,16 @@ struct CUDAFastMathTan : public CUDAMath {
   std::string operator()(const PrimType &t, std::string name) const {
     if (IsFloat(t)) {
       switch (t.bits()) {
-        case 64:
-          return name;
-        // `__tanf` seems to produce some values too deviant from numpy tan
-        // version. So, let's use just `tanf` instead.
-        case 32:
-          return name + 'f';
-        case 16:
-          return 'h' + name;
-        default:
-          return "";
+      case 64:
+        return name;
+      // `__tanf` seems to produce some values too deviant from numpy tan
+      // version. So, let's use just `tanf` instead.
+      case 32:
+        return name + 'f';
+      case 16:
+        return 'h' + name;
+      default:
+        return "";
       }
     }
     return "";
@@ -590,16 +590,15 @@ void CodeGenTileLangCUDA::InitFuncState(const tirx::Function &f) {
   if (auto opt = f->GetAttr<ffi::Map<Var, ffi::String>>(tl::kDtypeTagsAttr)) {
     dtype_tags_ = opt.value();
   }
-  if (auto opt = f->GetAttr<ffi::Map<ffi::String, ffi::Any>>(
-          tl::kSmemAlignmentMap)) {
+  if (auto opt =
+          f->GetAttr<ffi::Map<ffi::String, ffi::Any>>(tl::kSmemAlignmentMap)) {
     for (const auto &[name, val] : opt.value()) {
       if (auto align = TryExtractIntAny(val)) {
         smem_alignment_map_[std::string(name)] = static_cast<int>(*align);
       }
     }
   }
-  if (auto opt =
-          f->GetAttr<ffi::Map<Var, PrimExpr>>(tl::attr::kLocalVarInit)) {
+  if (auto opt = f->GetAttr<ffi::Map<Var, PrimExpr>>(tl::attr::kLocalVarInit)) {
     local_var_init_map_ = opt.value();
   }
 }
@@ -612,9 +611,8 @@ void CodeGenTileLangCUDA::PrintExtraAttrs(const tirx::Function &f,
                                           std::ostream &os) {
   LaunchConfigInfo launch = ExtractLaunchConfig(f);
   sym::Analyzer analyzer;
-  PrimExpr threadIdx_ext = analyzer->Simplify(launch.threadIdx_x_ext *
-                                              launch.threadIdx_y_ext *
-                                              launch.threadIdx_z_ext);
+  PrimExpr threadIdx_ext = analyzer->Simplify(
+      launch.threadIdx_x_ext * launch.threadIdx_y_ext * launch.threadIdx_z_ext);
   if (const IntImmObj *const threadIdx_ext_int =
           threadIdx_ext.as<IntImmObj>()) {
     int64_t ext_val = tl::IntImmVal(threadIdx_ext_int);
@@ -786,7 +784,7 @@ void CodeGenTileLangCUDA::PrintType(const Type &t, std::ostream &os) {
 }
 
 void CodeGenTileLangCUDA::PrintType(const PrimType &t,
-                                    std::ostream &os) {  // NOLINT(*)
+                                    std::ostream &os) { // NOLINT(*)
   if (t.IsVoid()) {
     os << "void";
     return;
@@ -807,57 +805,59 @@ void CodeGenTileLangCUDA::PrintType(const PrimType &t,
   bool fail = false;
   if (IsFloat(t)) {
     switch (t.bits()) {
-      case 16:
-        enable_fp16_ = true;
-        if (t.IsScalar()) {
-          os << "half_t";
-        } else if (lanes <= 8) {
-          // Emit CUDA code to access fp16 vector elements.
-          //
-          // half4 is stored as uint2
-          //
-          // h4.x is emitted as *(half2*)(&(u2.x)).x
-          // h4.y is emitted as *(half2*)(&(u2.x)).y
-          // h4.z is emitted as *(half2*)(&(u2.y)).x
-          // h4.w is emitted as *(half2*)(&(u2.y)).y
-          //
-          ICHECK_EQ(lanes % 2, 0) << "only support even lane for half type";
-          os << "uint" << lanes / 2;
-        } else if (lanes <= 16) {
-          ICHECK_EQ(lanes % 4, 0) << "only support (mod 4 = 0) lanes for half "
-                                     "type of more than 8 lanes";
-          os << "ulonglong" << lanes / 4;
-        } else {
-          fail = true;
-        }
-        break;
-      case 32:
-        if (lanes <= 4) {
-          os << "float";
-        } else if (lanes <= 8) {
-          // Emit CUDA code to access fp32 vector elements for 4 < lanes <= 8.
-          //
-          // float8 is stored as ulonglong4
-          //
-          // f8.v1 is emitted as *(float2*)(&(ul4.x)).x
-          // f8.v2 is emitted as *(float2*)(&(ul4.x)).y
-          //
-          ICHECK_EQ(lanes % 2, 0)
-              << "only support even lane for float type with lanes > 4";
-          os << "ulonglong" << lanes / 2;
-        } else {
-          fail = true;
-        }
-        break;
-      case 64:
-        os << "double";
-        break;
-      default:
+    case 16:
+      enable_fp16_ = true;
+      if (t.IsScalar()) {
+        os << "half_t";
+      } else if (lanes <= 8) {
+        // Emit CUDA code to access fp16 vector elements.
+        //
+        // half4 is stored as uint2
+        //
+        // h4.x is emitted as *(half2*)(&(u2.x)).x
+        // h4.y is emitted as *(half2*)(&(u2.x)).y
+        // h4.z is emitted as *(half2*)(&(u2.y)).x
+        // h4.w is emitted as *(half2*)(&(u2.y)).y
+        //
+        ICHECK_EQ(lanes % 2, 0) << "only support even lane for half type";
+        os << "uint" << lanes / 2;
+      } else if (lanes <= 16) {
+        ICHECK_EQ(lanes % 4, 0) << "only support (mod 4 = 0) lanes for half "
+                                   "type of more than 8 lanes";
+        os << "ulonglong" << lanes / 4;
+      } else {
         fail = true;
-        break;
+      }
+      break;
+    case 32:
+      if (lanes <= 4) {
+        os << "float";
+      } else if (lanes <= 8) {
+        // Emit CUDA code to access fp32 vector elements for 4 < lanes <= 8.
+        //
+        // float8 is stored as ulonglong4
+        //
+        // f8.v1 is emitted as *(float2*)(&(ul4.x)).x
+        // f8.v2 is emitted as *(float2*)(&(ul4.x)).y
+        //
+        ICHECK_EQ(lanes % 2, 0)
+            << "only support even lane for float type with lanes > 4";
+        os << "ulonglong" << lanes / 2;
+      } else {
+        fail = true;
+      }
+      break;
+    case 64:
+      os << "double";
+      break;
+    default:
+      fail = true;
+      break;
     }
-    if (!fail && (t.IsScalar() || t.bits() == 16)) return;
-    if (!fail && (lanes > 4 && lanes <= 8 && t.bits() == 32)) return;
+    if (!fail && (t.IsScalar() || t.bits() == 16))
+      return;
+    if (!fail && (lanes > 4 && lanes <= 8 && t.bits() == 32))
+      return;
     if (!fail && (lanes >= 2 && lanes <= 4)) {
       os << lanes;
       return;
@@ -876,7 +876,8 @@ void CodeGenTileLangCUDA::PrintType(const PrimType &t,
     } else {
       fail = true;
     }
-    if (!fail) return;
+    if (!fail)
+      return;
   } else if (IsFloat8(t)) {
     enable_fp8_ = true;
     os << GetTileLangFP8Type(t);
@@ -912,159 +913,159 @@ void CodeGenTileLangCUDA::PrintType(const PrimType &t,
       os << "u";
     }
     switch (t.bits()) {
-      case 1: {
-        if (t.IsScalar()) {
-          os << "int";
-          return;
-        } else if (t.lanes() == 8) {
-          os << "int8_t";
-          return;
-        } else if (t.lanes() == 16) {
-          os << "int16_t";
-          return;
-        } else if (t.lanes() == 32) {
-          os << "int";
-          return;
-        } else {
-          LOG(FATAL) << "Cannot convert type " << t << " to CUDA type!";
-        }
+    case 1: {
+      if (t.IsScalar()) {
+        os << "int";
+        return;
+      } else if (t.lanes() == 8) {
+        os << "int8_t";
+        return;
+      } else if (t.lanes() == 16) {
+        os << "int16_t";
+        return;
+      } else if (t.lanes() == 32) {
+        os << "int";
+        return;
+      } else {
+        LOG(FATAL) << "Cannot convert type " << t << " to CUDA type!";
       }
-      case 4: {
-        if (t.IsScalar()) {
-          enable_int8_ = true;
-          if (!IsUInt(t)) {
-            os << "signed char";
-          } else {
-            os << "char";
-          }
-          return;
-        } else if (t.lanes() == 2) {
-          // Two packed 4-bit lanes occupy exactly one byte.
-          enable_int8_ = true;
-          os << "int8_t";
-          return;
-        } else if (t.lanes() == 4) {
-          os << "int16_t";
-          return;
-        } else if (t.lanes() == 8) {
-          // directly 8 4-bit int in integer.
-          os << "int";
-          return;
-        } else if (t.lanes() == 16) {
-          os << "int2";
-          return;
-        } else if (t.lanes() == 32) {
-          os << "int4";
-          return;
-        } else if (t.lanes() == 64) {
-          // 256 bits; CUDA has no (u)int8 vector type, use (u)longlong4 like
-          // int8x32.
-          os << "longlong4";
-          return;
-        } else {
-          LOG(FATAL) << "Cannot convert type " << t << " to CUDA type!";
-        }
-      }
-      case 8: {
-        if (t.lanes() == 4) {
-          // directly 4 8 bit int in integer.
-          enable_int8_ = true;
-
-          // We use int for int8x4 instead of char4 because using char4 is
-          // likely to produce extra instructions to pack four int8 elements
-          // into 32-bit data.
-          os << "int";
-          return;
-        } else if (t.lanes() == 8) {
-          enable_int8_ = true;
-          os << "int2";
-          return;
-        } else if (t.lanes() == 16) {
-          enable_int8_ = true;
-          os << "int4";
-          return;
-        } else if (t.lanes() == 32) {
-          enable_int8_ = true;
-          os << "longlong4";
-          return;
-        } else if (!IsUInt(t) && t.IsScalar()) {
+    }
+    case 4: {
+      if (t.IsScalar()) {
+        enable_int8_ = true;
+        if (!IsUInt(t)) {
           os << "signed char";
-          break;
         } else {
           os << "char";
-          break;
         }
+        return;
+      } else if (t.lanes() == 2) {
+        // Two packed 4-bit lanes occupy exactly one byte.
+        enable_int8_ = true;
+        os << "int8_t";
+        return;
+      } else if (t.lanes() == 4) {
+        os << "int16_t";
+        return;
+      } else if (t.lanes() == 8) {
+        // directly 8 4-bit int in integer.
+        os << "int";
+        return;
+      } else if (t.lanes() == 16) {
+        os << "int2";
+        return;
+      } else if (t.lanes() == 32) {
+        os << "int4";
+        return;
+      } else if (t.lanes() == 64) {
+        // 256 bits; CUDA has no (u)int8 vector type, use (u)longlong4 like
+        // int8x32.
+        os << "longlong4";
+        return;
+      } else {
+        LOG(FATAL) << "Cannot convert type " << t << " to CUDA type!";
       }
-      case 16: {
-        if (t.IsScalar()) {
-          os << "short";
-        } else if (t.lanes() <= 4) {
-          os << "short" << lanes;
-        } else if (t.lanes() <= 8) {
-          // Emit CUDA code to access int16 vector elements.
-          //
-          // short4 is stored as int2
-          //
-          // s4.x is emitted as *(short2*)(&(i2.x)).x
-          // s4.y is emitted as *(short2*)(&(i2.x)).y
-          // s4.z is emitted as *(short2*)(&(i2.y)).x
-          // s4.w is emitted as *(short2*)(&(i2.y)).y
-          //
-          ICHECK_EQ(t.lanes() % 2, 0)
-              << "only support even lane for short type with lanes > 4";
-          os << "int" << t.lanes() / 2;
-        } else {
-          fail = true;
-        }
-        if (!fail) {
-          return;
-        }
+    }
+    case 8: {
+      if (t.lanes() == 4) {
+        // directly 4 8 bit int in integer.
+        enable_int8_ = true;
+
+        // We use int for int8x4 instead of char4 because using char4 is
+        // likely to produce extra instructions to pack four int8 elements
+        // into 32-bit data.
+        os << "int";
+        return;
+      } else if (t.lanes() == 8) {
+        enable_int8_ = true;
+        os << "int2";
+        return;
+      } else if (t.lanes() == 16) {
+        enable_int8_ = true;
+        os << "int4";
+        return;
+      } else if (t.lanes() == 32) {
+        enable_int8_ = true;
+        os << "longlong4";
+        return;
+      } else if (!IsUInt(t) && t.IsScalar()) {
+        os << "signed char";
+        break;
+      } else {
+        os << "char";
         break;
       }
-      case 32: {
-        if (t.IsScalar()) {
-          os << "int";
-        } else if (t.lanes() <= 4) {
-          os << "int" << t.lanes();
-        } else if (t.lanes() <= 8) {
-          // Emit CUDA code to access int32 vector elements for 4 < lanes <= 8.
-          //
-          // int8 is stored as longlong4
-          //
-          // i8.v1 is emitted as *(int2*)(&(l4.x)).x
-          // i8.v2 is emitted as *(int2*)(&(l4.x)).y
-          //
-          ICHECK_EQ(lanes % 2, 0)
-              << "only support even lane for int32 type with lanes > 4";
-          os << "longlong" << lanes / 2;
-        } else {
-          fail = true;
-        }
-        if (!fail) {
-          return;
-        }
-        break;
-      }
-      case 64: {
-        if (t.IsScalar()) {
-          os << "int64_t";
-        } else if (t.lanes() == 2) {
-          os << "longlong2";
-        } else if (t.lanes() == 3) {
-          os << "longlong3";
-        } else if (t.lanes() == 4) {
-          os << "longlong4";
-        } else {
-          fail = true;
-        }
-        if (!fail) {
-          return;
-        }
-        break;
-      }
-      default:
+    }
+    case 16: {
+      if (t.IsScalar()) {
+        os << "short";
+      } else if (t.lanes() <= 4) {
+        os << "short" << lanes;
+      } else if (t.lanes() <= 8) {
+        // Emit CUDA code to access int16 vector elements.
+        //
+        // short4 is stored as int2
+        //
+        // s4.x is emitted as *(short2*)(&(i2.x)).x
+        // s4.y is emitted as *(short2*)(&(i2.x)).y
+        // s4.z is emitted as *(short2*)(&(i2.y)).x
+        // s4.w is emitted as *(short2*)(&(i2.y)).y
+        //
+        ICHECK_EQ(t.lanes() % 2, 0)
+            << "only support even lane for short type with lanes > 4";
+        os << "int" << t.lanes() / 2;
+      } else {
         fail = true;
-        break;
+      }
+      if (!fail) {
+        return;
+      }
+      break;
+    }
+    case 32: {
+      if (t.IsScalar()) {
+        os << "int";
+      } else if (t.lanes() <= 4) {
+        os << "int" << t.lanes();
+      } else if (t.lanes() <= 8) {
+        // Emit CUDA code to access int32 vector elements for 4 < lanes <= 8.
+        //
+        // int8 is stored as longlong4
+        //
+        // i8.v1 is emitted as *(int2*)(&(l4.x)).x
+        // i8.v2 is emitted as *(int2*)(&(l4.x)).y
+        //
+        ICHECK_EQ(lanes % 2, 0)
+            << "only support even lane for int32 type with lanes > 4";
+        os << "longlong" << lanes / 2;
+      } else {
+        fail = true;
+      }
+      if (!fail) {
+        return;
+      }
+      break;
+    }
+    case 64: {
+      if (t.IsScalar()) {
+        os << "int64_t";
+      } else if (t.lanes() == 2) {
+        os << "longlong2";
+      } else if (t.lanes() == 3) {
+        os << "longlong3";
+      } else if (t.lanes() == 4) {
+        os << "longlong4";
+      } else {
+        fail = true;
+      }
+      if (!fail) {
+        return;
+      }
+      break;
+    }
+    default:
+      fail = true;
+      break;
     }
     if (!fail && lanes == 1) {
       return;
@@ -1078,7 +1079,7 @@ void CodeGenTileLangCUDA::PrintType(const PrimType &t,
 }
 
 void CodeGenTileLangCUDA::PrintVecConstructor(const PrimType &t,
-                                              std::ostream &os) {  // NOLINT(*)
+                                              std::ostream &os) { // NOLINT(*)
   if ((IsInt(t) || IsUInt(t)) && t.bits() == 4 && t.lanes() == 2) {
     os << (IsUInt(t) ? "tl_pack_uint4x2" : "tl_pack_int4x2");
     return;
@@ -1249,7 +1250,7 @@ void CodeGenTileLangCUDA::EmitPerLaneScalarCall(
 void CodeGenTileLangCUDA::PrintVecBinaryOp(const std::string &op,
                                            const PrimType &t, PrimExpr lhs,
                                            PrimExpr rhs,
-                                           std::ostream &os) {  // NOLINT(*)
+                                           std::ostream &os) { // NOLINT(*)
   if (TryEmitPackedBinaryOp_(op, t, lhs, rhs, os)) {
     return;
   }
@@ -1342,8 +1343,7 @@ bool CodeGenTileLangCUDA::TryEmitPackedComparison_(
   stream << "#if defined(__CUDA_ARCH__) && (__CUDA_ARCH__ >= "
          << (IsBFloat16(lhs_type) ? 900 : 530)
          << ") && defined(CUDART_VERSION) && (CUDART_VERSION >= 12000)\n";
-  std::string native_type =
-      IsBFloat16(lhs_type) ? "__nv_bfloat162" : "__half2";
+  std::string native_type = IsBFloat16(lhs_type) ? "__nv_bfloat162" : "__half2";
   for (int pair = 0; pair < lanes / 2; ++pair) {
     std::string field = pair == 0 ? ".x" : ".y";
     std::string mask = name_supply_->FreshName("cmp_mask");
@@ -1390,7 +1390,7 @@ void CodeGenTileLangCUDA::EmitScalarizedBinaryOp_(
 
 void CodeGenTileLangCUDA::PrintVecElemLoad(const std::string &vec,
                                            const PrimType &t, int i,
-                                           std::ostream &os) {  // NOLINT(*)
+                                           std::ostream &os) { // NOLINT(*)
   if (t.IsScalar()) {
     os << vec;
     return;
@@ -1444,25 +1444,33 @@ void CodeGenTileLangCUDA::PrintVecElemLoad(const std::string &vec,
   } else if (IsFloat8(t)) {
     os << vec;
     // fp8_e5_32_t
-    if (t.lanes() >= 32) os << "." << access[i / 16];
+    if (t.lanes() >= 32)
+      os << "." << access[i / 16];
     // fp8_e5_16_t
-    if (t.lanes() >= 16) os << "." << access[(i % 16) / 8];
+    if (t.lanes() >= 16)
+      os << "." << access[(i % 16) / 8];
     // fp8_e5_8_t
-    if (t.lanes() >= 8) os << "." << access[(i % 8) / 4];
+    if (t.lanes() >= 8)
+      os << "." << access[(i % 8) / 4];
     // fp8_e5_4_t or fp8_e5_2_t
     os << "." << access[i % 4];
   } else if (IsFloat4E2M1FN(t)) {
     os << vec;
     // fp4_e2_64_t
-    if (t.lanes() >= 64) os << "." << access[i / 32];
+    if (t.lanes() >= 64)
+      os << "." << access[i / 32];
     // fp4_e2_32_t
-    if (t.lanes() >= 32) os << "." << access[(i % 32) / 16];
+    if (t.lanes() >= 32)
+      os << "." << access[(i % 32) / 16];
     // fp4_e2_16_t
-    if (t.lanes() >= 16) os << "." << access[(i % 16) / 8];
+    if (t.lanes() >= 16)
+      os << "." << access[(i % 16) / 8];
     // fp4_e2_8_t
-    if (t.lanes() >= 8) os << "." << access[(i % 8) / 4];
+    if (t.lanes() >= 8)
+      os << "." << access[(i % 8) / 4];
     // fp4_e2_4_t -> fp4_e2_2_t member
-    if (t.lanes() >= 4) os << "." << access[(i % 4) / 2];
+    if (t.lanes() >= 4)
+      os << "." << access[(i % 4) / 2];
     // fp4_e2_2_t -> method call x() or y()
     os << "." << access[i % 2] << "()";
   } else if (t.lanes() > 4 && t.lanes() <= 8) {
@@ -1554,11 +1562,14 @@ void CodeGenTileLangCUDA::PrintVecElemStore(const std::string &vec,
   } else if (IsFloat8(t)) {
     stream << vec;
     // fp8_e5_32_t
-    if (t.lanes() >= 32) stream << "." << access[i / 16];
+    if (t.lanes() >= 32)
+      stream << "." << access[i / 16];
     // fp8_e5_16_t
-    if (t.lanes() >= 16) stream << "." << access[(i % 16) / 8];
+    if (t.lanes() >= 16)
+      stream << "." << access[(i % 16) / 8];
     // fp8_e5_8_t
-    if (t.lanes() >= 8) stream << "." << access[(i % 8) / 4];
+    if (t.lanes() >= 8)
+      stream << "." << access[(i % 8) / 4];
     // fp8_e5_4_t or fp8_e5_2_t
     stream << "." << access[i % 4] << " = " << value << ";\n";
   } else if (t.lanes() > 4 && t.lanes() <= 8) {
@@ -1584,15 +1595,20 @@ void CodeGenTileLangCUDA::PrintVecElemStore(const std::string &vec,
   } else if (IsFloat4E2M1FN(t)) {
     stream << vec;
     // fp4_e2_64_t
-    if (t.lanes() >= 64) stream << "." << access[i / 32];
+    if (t.lanes() >= 64)
+      stream << "." << access[i / 32];
     // fp4_e2_32_t
-    if (t.lanes() >= 32) stream << "." << access[(i % 32) / 16];
+    if (t.lanes() >= 32)
+      stream << "." << access[(i % 32) / 16];
     // fp4_e2_16_t
-    if (t.lanes() >= 16) stream << "." << access[(i % 16) / 8];
+    if (t.lanes() >= 16)
+      stream << "." << access[(i % 16) / 8];
     // fp4_e2_8_t
-    if (t.lanes() >= 8) stream << "." << access[(i % 8) / 4];
+    if (t.lanes() >= 8)
+      stream << "." << access[(i % 8) / 4];
     // fp4_e2_4_t -> fp4_e2_2_t member
-    if (t.lanes() >= 4) stream << "." << access[(i % 4) / 2];
+    if (t.lanes() >= 4)
+      stream << "." << access[(i % 4) / 2];
     // fp4_e2_2_t -> set_x() or set_y()
     stream << ".set_" << access[i % 2] << "(" << value << ");\n";
   } else {
@@ -1638,7 +1654,7 @@ void CodeGenTileLangCUDA::PrintStorageSync(const CallObj *op) {
 }
 
 void CodeGenTileLangCUDA::PrintStorageScope(const runtime::MemoryScope &scope,
-                                            std::ostream &os) {  // NOLINT(*)
+                                            std::ostream &os) { // NOLINT(*)
   std::string scope_name = std::string(scope.name());
   ICHECK_NE(scope_name, "global")
       << "Cannot allocate global memory when targeting CUDA. You must pass "
@@ -1654,7 +1670,8 @@ void CodeGenTileLangCUDA::PrintStorageScope(const runtime::MemoryScope &scope,
 std::string CodeGenTileLangCUDA::CastFromTo(std::string value,
                                             const PrimType &from,
                                             const PrimType &target) {
-  if (from == target) return value;
+  if (from == target)
+    return value;
   std::ostringstream os;
   os << "((";
   this->PrintType(target, os);
@@ -1783,10 +1800,10 @@ void CodeGenTileLangCUDA::EmitCast_(
       os << sret;
       return;
     }
-    LOG(FATAL)
-        << "round '" << cast_round << "' is not supported for a cast from "
-        << from_ty << " to tfloat32. Only round='rn' (from float32) or default "
-        << "rounding is supported.";
+    LOG(FATAL) << "round '" << cast_round
+               << "' is not supported for a cast from " << from_ty
+               << " to tfloat32. Only round='rn' (from float32) or default "
+               << "rounding is supported.";
   }
 
   // Scalar fp8 <-> half via the __tl_cvt helpers; the default cast detours
@@ -2352,9 +2369,11 @@ void CodeGenTileLangCUDA::EmitCast_(
     val << "(";
     PrintType(tl::ElementOf(target_ty), val);
     val << ")(";
-    if (cross_half) val << "(float)(";
+    if (cross_half)
+      val << "(float)(";
     PrintVecElemLoad(src, from_ty, i, val);
-    if (cross_half) val << ")";
+    if (cross_half)
+      val << ")";
     val << ")";
     PrintVecElemStore(sret, target_ty, i, val.str());
   }
@@ -2428,7 +2447,7 @@ void CodeGenTileLangCUDA::PrintCallExtern(Type ret_type,
                                           ffi::String global_symbol,
                                           const ffi::Array<Expr> &args,
                                           bool skip_first_arg,
-                                          std::ostream &os) {  // NOLINT(*)
+                                          std::ostream &os) { // NOLINT(*)
   if (const auto *ret_prim = ret_type.as<PrimTypeObj>()) {
     PrimType ret_dtype = GetRef<PrimType>(ret_prim);
     if (ret_dtype.IsFixedLengthVector()) {
@@ -2449,7 +2468,8 @@ void CodeGenTileLangCUDA::PrintCallExtern(Type ret_type,
           std::ostringstream scall;
           scall << global_symbol << "(";
           for (size_t j = 0; j < sargs.size(); ++j) {
-            if (j > 0) scall << ", ";
+            if (j > 0)
+              scall << ", ";
             PrintVecElemLoad(sargs[j],
                              args[arg_begin + j].as_or_throw<PrimExpr>().ty(),
                              i, scall);
@@ -2479,10 +2499,9 @@ std::string CodeGenTileLangCUDA::GetBufferRef(const PrimType &t,
   if (it != fp4_packed_buffers_.end()) {
     vid = it->second;
   }
-  runtime::MemoryScope mem_scope =
-      alloc_storage_scope_.count(buffer_var)
-          ? alloc_storage_scope_.at(buffer_var)
-          : tensor_var.ty()->scope;
+  runtime::MemoryScope mem_scope = alloc_storage_scope_.count(buffer_var)
+                                       ? alloc_storage_scope_.at(buffer_var)
+                                       : tensor_var.ty()->scope;
   std::string scope = std::string(mem_scope.name());
   bool is_float4_unpacked_shared =
       tl::IsFloat4E2M1UnpackedTag(
@@ -2491,8 +2510,8 @@ std::string CodeGenTileLangCUDA::GetBufferRef(const PrimType &t,
   // always false for tl cutlass backend.
   bool is_vol = false;
 
-  auto ptr_cast = [this, is_vol, mem_scope, is_float4_unpacked_shared](
-                      const PrimType &pointed_to) {
+  auto ptr_cast = [this, is_vol, mem_scope,
+                   is_float4_unpacked_shared](const PrimType &pointed_to) {
     std::ostringstream ptr_os;
     ptr_os << "(";
     if (is_vol) {
@@ -2657,8 +2676,9 @@ void CodeGenTileLangCUDA::Dispatch_(const CallObj *op, std::ostream &os) {
     if (op->args.size() >= 2U) {
       rbits_arg = op->args[1].as_or_throw<PrimExpr>();
     }
-    EmitCast_(op->args[0].as_or_throw<PrimExpr>(), op->ty.as_or_throw<PrimType>(),
-              tl::GetCallAnnotations(op), rbits_arg, os);
+    EmitCast_(op->args[0].as_or_throw<PrimExpr>(),
+              op->ty.as_or_throw<PrimType>(), tl::GetCallAnnotations(op),
+              rbits_arg, os);
     return;
   }
   if (op->op.same_as(tirx::tensor_data_ptr_op()) && op->args.size() == 1U) {
@@ -2686,15 +2706,18 @@ void CodeGenTileLangCUDA::Dispatch_(const CallObj *op, std::ostream &os) {
       const PrimExpr byte_off = op->args[1].as_or_throw<PrimExpr>();
       if (tl::IsConstInt(byte_off, 0)) {
         os << "((";
-        if (is_vol) os << "volatile ";
+        if (is_vol)
+          os << "volatile ";
         os << "fp4_e2_2_t*)";
         this->PrintExpr(op->args[0], os);
         os << ")";
       } else {
         os << "((";
-        if (is_vol) os << "volatile ";
+        if (is_vol)
+          os << "volatile ";
         os << "fp4_e2_2_t*)(((";
-        if (is_vol) os << "volatile ";
+        if (is_vol)
+          os << "volatile ";
         os << "char*)";
         this->PrintExpr(op->args[0], os);
         os << ") + ";
@@ -2729,10 +2752,9 @@ void CodeGenTileLangCUDA::Dispatch_(const CallObj *op, std::ostream &os) {
       PrimType dtype = tv.dtype();
       auto fp4_it = fp4_packed_buffers_.find(tv);
       bool is_fp4_packed = (fp4_it != fp4_packed_buffers_.end());
-      bool is_subbyte_4bit =
-          dtype.IsScalar() &&
-          (IsFloat4E2M1FN(dtype) || dtype == PrimType::Int(4) ||
-           dtype == PrimType::UInt(4));
+      bool is_subbyte_4bit = dtype.IsScalar() && (IsFloat4E2M1FN(dtype) ||
+                                                  dtype == PrimType::Int(4) ||
+                                                  dtype == PrimType::UInt(4));
       if (is_fp4_packed || is_subbyte_4bit) {
         PrimExpr idx = load->indices[0];
         if (const auto *ramp = idx.as<prim::RampObj>()) {
@@ -2742,8 +2764,7 @@ void CodeGenTileLangCUDA::Dispatch_(const CallObj *op, std::ostream &os) {
           sym::Analyzer analyzer;
           idx = analyzer->Simplify(truncdiv(idx, 2));
         }
-        std::string vid =
-            is_fp4_packed ? fp4_it->second : GetVarID(buffer_var);
+        std::string vid = is_fp4_packed ? fp4_it->second : GetVarID(buffer_var);
         bool is_vol = IsVolatile(buffer_var);
         bool type_matches =
             !is_fp4_packed && !is_vol && HandleTypeMatch(buffer_var, dtype);
@@ -2824,7 +2845,8 @@ void CodeGenTileLangCUDA::Dispatch_(const CallObj *op, std::ostream &os) {
     std::ostringstream ss;
 
     for (size_t i = start; i < op->args.size() - end; i++) {
-      if (i > start) ss << ", ";
+      if (i > start)
+        ss << ", ";
       ss << this->PrintExpr(op->args[i]);
     }
 
@@ -2837,7 +2859,8 @@ void CodeGenTileLangCUDA::Dispatch_(const CallObj *op, std::ostream &os) {
                                     size_t start = 0, size_t end = 0) {
     os << name << "(";
     for (size_t i = start; i < op->args.size() - end; i++) {
-      if (i > start) os << ", ";
+      if (i > start)
+        os << ", ";
       os << this->PrintExpr(op->args[i]);
     }
     os << ")";
@@ -2927,7 +2950,7 @@ void CodeGenTileLangCUDA::Dispatch_(const CallObj *op, std::ostream &os) {
     auto mbarrier_obj = this->PrintExpr(op->args[0]);
     auto cta_id = this->PrintExpr(op->args[1]);
     if (op->args[1].as<IntImmObj>()) {
-      cta_id += "u";  // Ensure cta_id as u32
+      cta_id += "u"; // Ensure cta_id as u32
     }
     this->stream << mbarrier_obj << ".arrive(" << cta_id << ");\n";
   } else if (op->op.same_as(tl::ptx_init_barrier_thread_count())) {
@@ -3025,8 +3048,8 @@ void CodeGenTileLangCUDA::Dispatch_(const CallObj *op, std::ostream &os) {
   } else if (op->op.same_as(tl::tma_load())) {
     std::ostringstream ss;
     ICHECK_GE(op->args.size(), 2U);
-    auto eviction_policy =
-        this->eviction_policy_names_[GetIntImmArg(op->args[op->args.size() - 1])];
+    auto eviction_policy = this->eviction_policy_names_[GetIntImmArg(
+        op->args[op->args.size() - 1])];
     auto annos = tl::GetCallAnnotations(op);
     // Simplify the code by using the default eviction policy
     if (tl::TryGetBoolAnnotation(annos, "use_2cta").value_or(false)) {
@@ -3049,7 +3072,8 @@ void CodeGenTileLangCUDA::Dispatch_(const CallObj *op, std::ostream &os) {
     ss << this->PrintExpr(desc) << ", ";
     ss << this->PrintExpr(op->args[1]) << ", ";
     for (size_t i = 2; i < op->args.size() - 1; i++) {
-      if (i > 2) ss << ", ";
+      if (i > 2)
+        ss << ", ";
       ss << this->PrintExpr(op->args[i]);
     }
     ss << ");\n";
@@ -3060,8 +3084,8 @@ void CodeGenTileLangCUDA::Dispatch_(const CallObj *op, std::ostream &os) {
     std::ostringstream ss;
     ICHECK_GE(op->args.size(), 5U)
         << "tma_load_multicast requires at least 5 args";
-    auto eviction_policy =
-        this->eviction_policy_names_[GetIntImmArg(op->args[op->args.size() - 1])];
+    auto eviction_policy = this->eviction_policy_names_[GetIntImmArg(
+        op->args[op->args.size() - 1])];
     if (eviction_policy != "EVICT_NORMAL") {
       ss << "tl::tma_load_multicast<tl::CacheHintSm90::" << eviction_policy
          << ">(";
@@ -3081,8 +3105,8 @@ void CodeGenTileLangCUDA::Dispatch_(const CallObj *op, std::ostream &os) {
   } else if (op->op.same_as(tl::tma_load_im2col())) {
     need_copy_sm90_h_ = true;
     std::stringstream ss;
-    auto eviction_policy =
-        this->eviction_policy_names_[GetIntImmArg(op->args[op->args.size() - 1])];
+    auto eviction_policy = this->eviction_policy_names_[GetIntImmArg(
+        op->args[op->args.size() - 1])];
     if (eviction_policy != "EVICT_NORMAL") {
       ss << "tl::tma_load_im2col<tl::CacheHintSm90::" << eviction_policy << ">";
     } else {
@@ -3097,8 +3121,8 @@ void CodeGenTileLangCUDA::Dispatch_(const CallObj *op, std::ostream &os) {
       print_extern_call_stmt("tl::tma_store_add", 0, 2);
       return;
     }
-    auto eviction_policy =
-        this->eviction_policy_names_[GetIntImmArg(op->args[op->args.size() - 1])];
+    auto eviction_policy = this->eviction_policy_names_[GetIntImmArg(
+        op->args[op->args.size() - 1])];
     if (eviction_policy != "EVICT_NORMAL") {
       ss << "tl::tma_store<tl::CacheHintSm90::" << eviction_policy << ">";
     } else {
@@ -3112,8 +3136,8 @@ void CodeGenTileLangCUDA::Dispatch_(const CallObj *op, std::ostream &os) {
         << "tma_load_gather4 expects 9 args (desc, mbar, smem, col, "
            "r0..r3, eviction_policy), got "
         << op->args.size();
-    auto eviction_policy =
-        this->eviction_policy_names_[GetIntImmArg(op->args[op->args.size() - 1])];
+    auto eviction_policy = this->eviction_policy_names_[GetIntImmArg(
+        op->args[op->args.size() - 1])];
     if (eviction_policy != "EVICT_NORMAL") {
       ss << "tl::tma_load_gather4<tl::CacheHintSm90::" << eviction_policy
          << ">";
@@ -3128,8 +3152,8 @@ void CodeGenTileLangCUDA::Dispatch_(const CallObj *op, std::ostream &os) {
         << "tma_store_scatter4 expects 8 args (desc, smem, col, r0..r3, "
            "eviction_policy), got "
         << op->args.size();
-    auto eviction_policy =
-        this->eviction_policy_names_[GetIntImmArg(op->args[op->args.size() - 1])];
+    auto eviction_policy = this->eviction_policy_names_[GetIntImmArg(
+        op->args[op->args.size() - 1])];
     if (eviction_policy != "EVICT_NORMAL") {
       ss << "tl::tma_store_scatter4<tl::CacheHintSm90::" << eviction_policy
          << ">";
@@ -3142,7 +3166,8 @@ void CodeGenTileLangCUDA::Dispatch_(const CallObj *op, std::ostream &os) {
       int trans = static_cast<int>(GetIntImmArg(op->args[0]));
       int num = static_cast<int>(GetIntImmArg(op->args[1]));
       std::string func_name = "tl::ptx_ldmatrix_x" + std::to_string(num);
-      if (trans == 1) func_name += "_trans";
+      if (trans == 1)
+        func_name += "_trans";
       print_extern_call_stmt(func_name, 2);
     } else {
       ICHECK_EQ(op->args.size(), 7U);
@@ -3180,7 +3205,8 @@ void CodeGenTileLangCUDA::Dispatch_(const CallObj *op, std::ostream &os) {
         }
         std::string smem_elem_offset = this->PrintExpr(smem_elem_offset_expr);
         std::string func_name = "tl::ptx_ldmatrix_x" + std::to_string(num);
-        if (trans) func_name += "_trans";
+        if (trans)
+          func_name += "_trans";
         this->PrintIndent();
         this->stream << func_name << "(" << smem_ptr << " + "
                      << smem_elem_offset << ", " << local_ptr << " + "
@@ -3198,7 +3224,8 @@ void CodeGenTileLangCUDA::Dispatch_(const CallObj *op, std::ostream &os) {
     }
     std::string func_name =
         "tl::ptx_stmatrix_" + shape + "_x" + std::to_string(num);
-    if (trans == 1) func_name += "_trans";
+    if (trans == 1)
+      func_name += "_trans";
     print_extern_call_stmt(func_name, 2, is_shape_encoded ? 1 : 0);
   } else if (op->op.same_as(tl::fence_proxy_async())) {
     need_barrier_h_ = true;
@@ -3336,7 +3363,8 @@ void CodeGenTileLangCUDA::Dispatch_(const CallObj *op, std::ostream &os) {
     this->PrintExpr(op->args[5], os);
     os << ")";
   } else if (const auto *op_node = op->op.as<OpObj>();
-             op_node != nullptr && op_node->name == "tirx.gpu_load_matrix_sync") {
+             op_node != nullptr &&
+             op_node->name == "tirx.gpu_load_matrix_sync") {
     need_mma_h_ = true;
     ICHECK_EQ(op->args.size(), 8U);
     os << "nvcuda::wmma::load_matrix_sync(";
@@ -3349,7 +3377,8 @@ void CodeGenTileLangCUDA::Dispatch_(const CallObj *op, std::ostream &os) {
     this->PrintExpr(op->args[6], os);
     os << ")";
   } else if (const auto *op_node = op->op.as<OpObj>();
-             op_node != nullptr && op_node->name == "tirx.gpu_store_matrix_sync") {
+             op_node != nullptr &&
+             op_node->name == "tirx.gpu_store_matrix_sync") {
     need_mma_h_ = true;
     ICHECK_EQ(op->args.size(), 8U);
     os << "nvcuda::wmma::store_matrix_sync(";
@@ -3594,22 +3623,22 @@ void CodeGenTileLangCUDA::Dispatch_(const CallObj *op, std::ostream &os) {
         << ". Currently supported: f32 m16n8k64 row.col kind::mxf4nvf4 "
            "scale_vec::4X e2m1.e2m1 f32 ue4m3.";
 
-    auto resolve_fp4_packed_buffer =
-        [&](const Expr &var_expr, std::string &ref, std::string &offset) {
-          const VarObj *var = var_expr.as<VarObj>();
-          if (const auto *dcall = var_expr.as<CallObj>();
-              dcall && dcall->op.same_as(tirx::tensor_data_ptr_op()) &&
-              dcall->args.size() == 1U) {
-            var = dcall->args[0].as<VarObj>();
-          }
-          if (var != nullptr) {
-            auto it = fp4_packed_buffers_.find(GetRef<Var>(var));
-            if (it != fp4_packed_buffers_.end()) {
-              ref = it->second;
-              offset = "(" + offset + ") / 2";
-            }
-          }
-        };
+    auto resolve_fp4_packed_buffer = [&](const Expr &var_expr, std::string &ref,
+                                         std::string &offset) {
+      const VarObj *var = var_expr.as<VarObj>();
+      if (const auto *dcall = var_expr.as<CallObj>();
+          dcall && dcall->op.same_as(tirx::tensor_data_ptr_op()) &&
+          dcall->args.size() == 1U) {
+        var = dcall->args[0].as<VarObj>();
+      }
+      if (var != nullptr) {
+        auto it = fp4_packed_buffers_.find(GetRef<Var>(var));
+        if (it != fp4_packed_buffers_.end()) {
+          ref = it->second;
+          offset = "(" + offset + ") / 2";
+        }
+      }
+    };
     resolve_fp4_packed_buffer(op->args[9], a_ref, a_offset);
     resolve_fp4_packed_buffer(op->args[11], b_ref, b_offset);
 
@@ -4214,27 +4243,26 @@ void CodeGenTileLangCUDA::Dispatch_(const CallObj *op, std::ostream &os) {
 
     PrimVar i("i", PrimType::Int(32));
     PrimVar j("j", PrimType::Int(32));
-    IndexMap index_map(
-        {i, j},
-        {4 * prim::FloorMod(i, IntImm::Int32(8)) +
-             prim::FloorDiv(prim::FloorMod(j, IntImm::Int32(8)),
-                            IntImm::Int32(2)),
-         4 * prim::FloorDiv(j, IntImm::Int32(8)) +
-             prim::FloorDiv(i, IntImm::Int32(8)) * 2 +
-             prim::FloorMod(j, IntImm::Int32(2))});
+    IndexMap index_map({i, j},
+                       {4 * prim::FloorMod(i, IntImm::Int32(8)) +
+                            prim::FloorDiv(prim::FloorMod(j, IntImm::Int32(8)),
+                                           IntImm::Int32(2)),
+                        4 * prim::FloorDiv(j, IntImm::Int32(8)) +
+                            prim::FloorDiv(i, IntImm::Int32(8)) * 2 +
+                            prim::FloorMod(j, IntImm::Int32(2))});
 
     sym::Analyzer analyzer;
-    auto inverse_index_map = index_map.Inverse(
-        {Range(IntImm::Int32(0), IntImm::Int32(m)),
-         Range(IntImm::Int32(0), IntImm::Int32(n))},
-        analyzer);
+    auto inverse_index_map =
+        index_map.Inverse({Range(IntImm::Int32(0), IntImm::Int32(m)),
+                           Range(IntImm::Int32(0), IntImm::Int32(n))},
+                          analyzer);
     auto indices_16x16 = inverse_index_map->final_indices;
 
     // "//" and "%" in the index map are translated to FloorDiv/Mod, but the
     // plain Div/Mod are fine. FloorDiv/Mod are supposed to be lowered before
     // they reach codegen, so manually replace them to the plain ones here.
     class LowerFloorDivMod : public tirx::StmtExprMutator {
-     public:
+    public:
       using StmtExprMutator::Mutate;
       using StmtExprMutator::Mutate_;
 
@@ -4242,16 +4270,20 @@ void CodeGenTileLangCUDA::Dispatch_(const CallObj *op, std::ostream &os) {
                                          ffi::InplaceMode mode) final {
         auto a_res = Mutate(op->a, mode);
         auto b_res = Mutate(op->b, mode);
-        PrimExpr a = a_res.IsUnchanged() ? op->a : std::move(a_res).ValueUnchecked();
-        PrimExpr b = b_res.IsUnchanged() ? op->b : std::move(b_res).ValueUnchecked();
+        PrimExpr a =
+            a_res.IsUnchanged() ? op->a : std::move(a_res).ValueUnchecked();
+        PrimExpr b =
+            b_res.IsUnchanged() ? op->b : std::move(b_res).ValueUnchecked();
         return prim::Div(std::move(a), std::move(b));
       }
       ffi::UnchangedOr<PrimExpr> Mutate_(const prim::FloorModObj *op,
                                          ffi::InplaceMode mode) final {
         auto a_res = Mutate(op->a, mode);
         auto b_res = Mutate(op->b, mode);
-        PrimExpr a = a_res.IsUnchanged() ? op->a : std::move(a_res).ValueUnchecked();
-        PrimExpr b = b_res.IsUnchanged() ? op->b : std::move(b_res).ValueUnchecked();
+        PrimExpr a =
+            a_res.IsUnchanged() ? op->a : std::move(a_res).ValueUnchecked();
+        PrimExpr b =
+            b_res.IsUnchanged() ? op->b : std::move(b_res).ValueUnchecked();
         return prim::Mod(std::move(a), std::move(b));
       }
     };
@@ -4605,22 +4637,22 @@ void CodeGenTileLangCUDA::Dispatch_(const CallObj *op, std::ostream &os) {
         value = Call(PrimType::UInt(16), tirx::reinterpret_op(), {value})
                     .as_or_throw<PrimExpr>();
         PrimVar temp_var("temp_var", PrimType::UInt(16));
-        value = prim::Let(
-            temp_var, value,
-            prim::Cast(PrimType::UInt(8),
-                       (temp_var & IntImm(PrimType::UInt(16), 0xF)) |
-                           ((temp_var >> 4) &
-                            IntImm(PrimType::UInt(16), 0xF0))));
+        value =
+            prim::Let(temp_var, value,
+                      prim::Cast(PrimType::UInt(8),
+                                 (temp_var & IntImm(PrimType::UInt(16), 0xF)) |
+                                     ((temp_var >> 4) &
+                                      IntImm(PrimType::UInt(16), 0xF0))));
       } else {
-        value = prim::Cast(
-            PrimType::UInt(16),
-            Call(PrimType::UInt(8), tirx::reinterpret_op(), {value})
-                .as_or_throw<PrimExpr>());
+        value =
+            prim::Cast(PrimType::UInt(16),
+                       Call(PrimType::UInt(8), tirx::reinterpret_op(), {value})
+                           .as_or_throw<PrimExpr>());
         PrimVar temp_var("temp_var", PrimType::UInt(16));
-        value = prim::Let(
-            temp_var, value,
-            (temp_var & IntImm(PrimType::UInt(16), 0xF)) |
-                ((temp_var & IntImm(PrimType::UInt(16), 0xF0)) << 4));
+        value =
+            prim::Let(temp_var, value,
+                      (temp_var & IntImm(PrimType::UInt(16), 0xF)) |
+                          ((temp_var & IntImm(PrimType::UInt(16), 0xF0)) << 4));
       }
       os << PrintExpr(Call(tgt_dtype, tirx::reinterpret_op(), {value}));
     } else if (lanes == 4) {
@@ -4637,10 +4669,10 @@ void CodeGenTileLangCUDA::Dispatch_(const CallObj *op, std::ostream &os) {
                     ((temp_var >> 8) & IntImm(PrimType::UInt(32), 0xF00)) |
                     ((temp_var >> 12) & IntImm(PrimType::UInt(32), 0xF000))));
       } else {
-        value = prim::Cast(
-            PrimType::UInt(32),
-            Call(PrimType::UInt(16), tirx::reinterpret_op(), {value})
-                .as_or_throw<PrimExpr>());
+        value =
+            prim::Cast(PrimType::UInt(32),
+                       Call(PrimType::UInt(16), tirx::reinterpret_op(), {value})
+                           .as_or_throw<PrimExpr>());
         PrimVar temp_var("temp_var", PrimType::UInt(32));
         value = prim::Let(
             temp_var, value,
@@ -5252,7 +5284,8 @@ void CodeGenTileLangCUDA::Dispatch_(const RegionStmtObj *op) {
                "panel_size)";
         func_name = static_cast<std::string>(name_node->value);
         panel_size = static_cast<int>(tl::IntImmVal(size_node));
-      } else if (auto arr = swizzle_val.value().try_cast<ffi::Array<ffi::Any>>();
+      } else if (auto arr =
+                     swizzle_val.value().try_cast<ffi::Array<ffi::Any>>();
                  arr.has_value() && arr.value().size() >= 2U) {
         if (const auto *s = arr.value()[0].as<StringImmObj>()) {
           func_name = static_cast<std::string>(s->value);
@@ -5362,13 +5395,12 @@ void CodeGenTileLangCUDA::DispatchAllocTensorCUDA_(const BindObj *op,
 
   if (scope.find("wmma.") == 0) {
     if (scope == "wmma.matrix_a" || scope == "wmma.matrix_b") {
-      ICHECK(alloc_dtype == PrimType::Float(16) ||
-             alloc_dtype == PrimType::Int(8) ||
-             alloc_dtype == PrimType::UInt(8) ||
-             alloc_dtype == PrimType::Int(4) ||
-             alloc_dtype == PrimType::UInt(4) ||
-             alloc_dtype == PrimType::Int(1) ||
-             alloc_dtype == PrimType::BFloat(16))
+      ICHECK(
+          alloc_dtype == PrimType::Float(16) ||
+          alloc_dtype == PrimType::Int(8) || alloc_dtype == PrimType::UInt(8) ||
+          alloc_dtype == PrimType::Int(4) || alloc_dtype == PrimType::UInt(4) ||
+          alloc_dtype == PrimType::Int(1) ||
+          alloc_dtype == PrimType::BFloat(16))
           << "Matrix_a and matrix_b only support half or char or unsigned char "
           << "or uint4 or int4 or int1 type for now";
     } else {
@@ -5527,8 +5559,8 @@ void CodeGenTileLangCUDA::Dispatch_(const EvaluateObj *op) {
 void CodeGenTileLangCUDA::Dispatch_(const prim::RampObj *op, std::ostream &os) {
   PrimType op_ty = op->ty.as_or_throw<PrimType>();
   int lanes = static_cast<int>(GetIntImmArg(op->lanes));
-  bool is_packed_int4x2 =
-      (IsInt(op_ty) || IsUInt(op_ty)) && op_ty.bits() == 4 && op_ty.lanes() == 2;
+  bool is_packed_int4x2 = (IsInt(op_ty) || IsUInt(op_ty)) &&
+                          op_ty.bits() == 4 && op_ty.lanes() == 2;
   os << "(";
   if (is_packed_int4x2) {
     PrintVecConstructor(op_ty, os);
@@ -5540,13 +5572,14 @@ void CodeGenTileLangCUDA::Dispatch_(const prim::RampObj *op, std::ostream &os) {
   for (int i = 0; i < lanes; i++) {
     os << "(" << PrintExpr(op->base) << ")"
        << "+(" << PrintExpr(op->stride) << "*" << i << ")";
-    if (i != lanes - 1) os << ", ";
+    if (i != lanes - 1)
+      os << ", ";
   }
   os << "))";
 }
 
 void CodeGenTileLangCUDA::Dispatch_(const TensorLoadObj *op,
-                                    std::ostream &os) {  // NOLINT(*)
+                                    std::ostream &os) { // NOLINT(*)
   ICHECK_EQ(op->indices.size(), 1)
       << "Load from non-flat memory not supported.";
 
@@ -5559,9 +5592,9 @@ void CodeGenTileLangCUDA::Dispatch_(const TensorLoadObj *op,
   const bool is_packed_int4_buffer = (element_dtype == PrimType::Int(4) ||
                                       element_dtype == PrimType::UInt(4)) &&
                                      element_dtype.IsScalar();
-  const bool is_packed_int4_vector = is_packed_int4_buffer &&
-                                     value_dtype.lanes() > 1 &&
-                                     tl::ElementOf(value_dtype) == element_dtype;
+  const bool is_packed_int4_vector =
+      is_packed_int4_buffer && value_dtype.lanes() > 1 &&
+      tl::ElementOf(value_dtype) == element_dtype;
   const bool is_packed_int4x2 =
       is_packed_int4_vector && value_dtype.lanes() == 2;
 
@@ -5704,9 +5737,9 @@ void CodeGenTileLangCUDA::Dispatch_(const TensorStoreObj *op) {
   const bool is_packed_int4_buffer = (element_dtype == PrimType::Int(4) ||
                                       element_dtype == PrimType::UInt(4)) &&
                                      element_dtype.IsScalar();
-  const bool is_packed_int4_vector = is_packed_int4_buffer &&
-                                     value_dtype.lanes() > 1 &&
-                                     tl::ElementOf(value_dtype) == element_dtype;
+  const bool is_packed_int4_vector =
+      is_packed_int4_buffer && value_dtype.lanes() > 1 &&
+      tl::ElementOf(value_dtype) == element_dtype;
 
   if (is_packed_int4_buffer && value_dtype.IsScalar()) {
     std::string idx_str = PrintExpr(index_expr);
@@ -5755,8 +5788,7 @@ void CodeGenTileLangCUDA::Dispatch_(const TensorStoreObj *op) {
   } else {
     tvm::PVar<PrimExpr> base;
     int ramp_lanes = value_dtype.lanes() / element_dtype.lanes();
-    bool is_unit_stride_ramp =
-        tvm::ramp(base, 1, ramp_lanes).Match(index_expr);
+    bool is_unit_stride_ramp = tvm::ramp(base, 1, ramp_lanes).Match(index_expr);
     if (is_packed_int4_vector &&
         (!is_unit_stride_ramp ||
          !IsProvablyDivisible(base.Eval(), value_dtype.lanes()))) {
@@ -5877,7 +5909,7 @@ void CodeGenTileLangCUDA::Dispatch_(const prim::NotObj *op, std::ostream &os) {
 }
 
 void CodeGenTileLangCUDA::Dispatch_(const prim::ShuffleObj *op,
-                                    std::ostream &os) {  // NOLINT(*)
+                                    std::ostream &os) { // NOLINT(*)
   // For bfloat16x2 / float16x2 construction from two scalar lanes, emit a
   // proper pack intrinsic instead of the generic `uint1(a, b)` produced by
   // the base CodeGenC which is not valid CUDA.
@@ -5885,8 +5917,7 @@ void CodeGenTileLangCUDA::Dispatch_(const prim::ShuffleObj *op,
   bool is_bf16x2 = IsBFloat16(t) && t.lanes() == 2;
   bool is_fp16x2 = IsFloat16(t) && t.lanes() == 2;
   if ((is_bf16x2 || is_fp16x2) && op->vectors.size() == 2 &&
-      op->vectors[0].ty().lanes() == 1 &&
-      op->vectors[1].ty().lanes() == 1) {
+      op->vectors[0].ty().lanes() == 1 && op->vectors[1].ty().lanes() == 1) {
     // Collect the two scalar element expressions.
     std::string e0 = PrintExpr(op->vectors[0]);
     std::string e1 = PrintExpr(op->vectors[1]);
@@ -5977,7 +6008,8 @@ void CodeGenTileLangCUDA::Dispatch_(const prim::ShuffleObj *op,
     PrintVecConstructor(t, os);
     os << '(';
     for (int i = 0; i + 1 < lanes; i += 2) {
-      if (i != 0) os << ", ";
+      if (i != 0)
+        os << ", ";
       // Pack lane i (lo) and lane i+1 (hi) into one 64-bit value. Widen through
       // `unsigned int` so both lanes are zero-extended.
       os << "(" << u64 << ")(((unsigned long long)(unsigned int)(" << scalars[i]
@@ -5993,7 +6025,7 @@ void CodeGenTileLangCUDA::Dispatch_(const prim::ShuffleObj *op,
 }
 
 void CodeGenTileLangCUDA::Dispatch_(const prim::BroadcastObj *op,
-                                    std::ostream &os) {  // NOLINT(*)
+                                    std::ostream &os) { // NOLINT(*)
   PrimType op_ty = op->ty.as_or_throw<PrimType>();
   int lanes = static_cast<int>(GetIntImmArg(op->lanes));
   if ((IsInt(op_ty) || IsUInt(op_ty)) && op_ty.bits() == 4 && lanes == 2) {
@@ -6036,12 +6068,14 @@ void CodeGenTileLangCUDA::Dispatch_(const prim::BroadcastObj *op,
     os << '(';
     if (lanes <= 8) {
       for (int i = 0; i < lanes / 2; ++i) {
-        if (i != 0) os << ", ";
+        if (i != 0)
+          os << ", ";
         os << "__pack_half2(" << v << ", " << v << ")";
       }
     } else {
       for (int i = 0; i < lanes / 4; ++i) {
-        if (i != 0) os << ", ";
+        if (i != 0)
+          os << ", ";
         os << "tl::pack_float16x4(" << v << ", " << v << ", " << v << ", " << v
            << ")";
       }
@@ -6057,12 +6091,14 @@ void CodeGenTileLangCUDA::Dispatch_(const prim::BroadcastObj *op,
     os << '(';
     if (lanes <= 8) {
       for (int i = 0; i < lanes / 2; ++i) {
-        if (i != 0) os << ", ";
+        if (i != 0)
+          os << ", ";
         os << "__pack_nv_bfloat162(" << v << ", " << v << ")";
       }
     } else {
       for (int i = 0; i < lanes / 4; ++i) {
-        if (i != 0) os << ", ";
+        if (i != 0)
+          os << ", ";
         os << "tl::pack_bfloat16x4(" << v << ", " << v << ", " << v << ", " << v
            << ")";
       }
@@ -6077,7 +6113,8 @@ void CodeGenTileLangCUDA::Dispatch_(const prim::BroadcastObj *op,
     std::string v = PrintExpr(op->value);
     os << "make_ulonglong4(";
     for (int i = 0; i < 4; ++i) {
-      if (i != 0) os << ", ";
+      if (i != 0)
+        os << ", ";
       os << "__builtin_bit_cast(uint64_t, make_float2(" << v << ", " << v
          << "))";
     }
@@ -6103,7 +6140,8 @@ void CodeGenTileLangCUDA::Dispatch_(const prim::BroadcastObj *op,
     PrintType(op_ty, os);
     os << '(';
     for (int i = 0; i < op_lanes / 2; ++i) {
-      if (i != 0) os << ", ";
+      if (i != 0)
+        os << ", ";
       // Widen through `unsigned int` so both lanes are zero-extended.
       os << "(" << u64 << ")(((unsigned long long)(unsigned int)(" << v
          << ")) | ((unsigned long long)(unsigned int)(" << v << ") << 32))";
@@ -6165,7 +6203,8 @@ void CodeGenTileLangCUDA::Dispatch_(const prim::BroadcastObj *op,
       } else {
         os << '(';
         for (int i = 0; i < nibbles_per_field; ++i) {
-          if (i != 0) os << " | ";
+          if (i != 0)
+            os << " | ";
           os << "((static_cast<unsigned int>(" << sval << ") & 0x0fu) << "
              << (i * 4) << ")";
         }
@@ -6257,14 +6296,15 @@ void CodeGenTileLangCUDA::Dispatch_(const prim::BroadcastObj *op,
   }
   os << '(';
   for (int i = 0; i < lanes; ++i) {
-    if (i != 0) os << ", ";
+    if (i != 0)
+      os << ", ";
     os << v;
   }
   os << ')';
 }
 
 inline void PrintConst(const FloatImmObj *op, std::ostream &os,
-                       CodeGenTileLangCUDA *p) {  // NOLINT(*)
+                       CodeGenTileLangCUDA *p) { // NOLINT(*)
   PrimType op_ty = op->ty.as_or_throw<PrimType>();
   // Type code is kBFloat/kFloat16
   // which is indeed CUTLASS supported types currently
@@ -6326,34 +6366,35 @@ inline void PrintConst(const FloatImmObj *op, std::ostream &os,
   }
   // Type code is kFloat64/kFloat32 (kFloat16 is handled above)
   switch (op_ty.bits()) {
-    case 64:
-    case 32: {
-      std::ostringstream temp;
-      if (std::isinf(op->value)) {
-        if (op->value < 0) {
-          temp << "-";
-        }
-        temp << ((op_ty.bits() == 32) ? "CUDART_INF_F" : "CUDART_INF");
-        p->need_math_constants_h_ = true;
-      } else if (std::isnan(op->value)) {
-        temp << ((op_ty.bits() == 32) ? "CUDART_NAN_F" : "CUDART_NAN");
-        p->need_math_constants_h_ = true;
-      } else {
-        temp << FlexibleHexFormat(op->value);
-        if (op_ty.bits() == 32) temp << 'f';
-        temp << "/*" << std::scientific << op->value << "*/";
+  case 64:
+  case 32: {
+    std::ostringstream temp;
+    if (std::isinf(op->value)) {
+      if (op->value < 0) {
+        temp << "-";
       }
-      p->MarkConst(temp.str());
-      os << temp.str();
-      break;
+      temp << ((op_ty.bits() == 32) ? "CUDART_INF_F" : "CUDART_INF");
+      p->need_math_constants_h_ = true;
+    } else if (std::isnan(op->value)) {
+      temp << ((op_ty.bits() == 32) ? "CUDART_NAN_F" : "CUDART_NAN");
+      p->need_math_constants_h_ = true;
+    } else {
+      temp << FlexibleHexFormat(op->value);
+      if (op_ty.bits() == 32)
+        temp << 'f';
+      temp << "/*" << std::scientific << op->value << "*/";
     }
-    default:
-      LOG(FATAL) << "Bad bit-width for float: " << op_ty << "\n";
+    p->MarkConst(temp.str());
+    os << temp.str();
+    break;
+  }
+  default:
+    LOG(FATAL) << "Bad bit-width for float: " << op_ty << "\n";
   }
 }
 
 void CodeGenTileLangCUDA::Dispatch_(const FloatImmObj *op,
-                                    std::ostream &os) {  // NOLINT(*)
+                                    std::ostream &os) { // NOLINT(*)
   PrintConst(op, os, this);
 }
 
@@ -6513,7 +6554,7 @@ void CodeGenTileLangCUDA::PrintVecElemLoadExpr(const PrimType &t, int i,
 
 namespace {
 class RngInitCollector : public tirx::StmtExprVisitor {
- public:
+public:
   using StmtExprVisitor::Visit;
   using StmtExprVisitor::Visit_;
 
@@ -6526,7 +6567,7 @@ class RngInitCollector : public tirx::StmtExprVisitor {
 
   std::vector<const CallObj *> calls;
 };
-}  // namespace
+} // namespace
 
 void CodeGenTileLangCUDA::PrintFunctionSignature(
     const ffi::String &function_name, const tirx::Function &func,
@@ -6541,7 +6582,8 @@ void CodeGenTileLangCUDA::PrintFunctionSignature(
   bool has_cuda_pdl_sync = func->HasNonzeroAttr(tl::attr::kHasGridSync);
   std::unordered_set<const VarObj *> non_restrict;
   if (auto opt = func->GetAttr<ffi::Array<Var>>(tl::attr::kNonRestrictParams)) {
-    for (const Var &v : opt.value()) non_restrict.insert(v.get());
+    for (const Var &v : opt.value())
+      non_restrict.insert(v.get());
   }
   // Read-only param indices attribute, if present.
   std::unordered_set<int> ro_param_indices;
@@ -6662,7 +6704,8 @@ void CodeGenTileLangCUDA::AddFunction(const GlobalVar &gvar,
   bool has_cuda_pdl_sync = f->HasNonzeroAttr(tl::attr::kHasGridSync);
   std::unordered_set<const VarObj *> non_restrict;
   if (auto opt = f->GetAttr<ffi::Array<Var>>(tl::attr::kNonRestrictParams)) {
-    for (const Var &v : opt.value()) non_restrict.insert(v.get());
+    for (const Var &v : opt.value())
+      non_restrict.insert(v.get());
   }
   // Read-only param indices attribute, if present.
   std::unordered_set<int> ro_param_indices;
@@ -6692,7 +6735,8 @@ void CodeGenTileLangCUDA::AddFunction(const GlobalVar &gvar,
   for (size_t i = 0; i < f->params.size(); ++i) {
     Var v = f->params[i];
     std::string vid = AllocVarID(v.get());
-    if (i != 0) stream << ", ";
+    if (i != 0)
+      stream << ", ";
     const auto *ptr = v->ty.as<PtrTypeObj>();
     const auto *tt = v->ty.as<TensorTypeObj>();
     if (v->ty.as<tirx::TensorMapTypeObj>() ||
@@ -6757,5 +6801,5 @@ void CodeGenTileLangCUDA::AddFunction(const GlobalVar &gvar,
   this->stream << "}\n\n";
 }
 
-}  // namespace codegen
-}  // namespace tvm
+} // namespace codegen
+} // namespace tvm

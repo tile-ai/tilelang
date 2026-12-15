@@ -22,9 +22,8 @@ namespace tl {
 
 using namespace tirx;
 
-using BufferRemap =
-    std::unordered_map<TensorVar, TensorVar, ffi::ObjectPtrHash,
-                       ffi::ObjectPtrEqual>;
+using BufferRemap = std::unordered_map<TensorVar, TensorVar, ffi::ObjectPtrHash,
+                                       ffi::ObjectPtrEqual>;
 using BufferLayoutMap =
     std::unordered_map<Var, std::pair<TensorVar, Layout>, ffi::ObjectPtrHash,
                        ffi::ObjectPtrEqual>;
@@ -33,10 +32,10 @@ enum class TileStmtKind {
   kTmaProducer,     // TMA load (global->shared tile-op copy)
   kCpAsyncProducer, // tile-op copy selecting cp.async
   kCpAsyncRaw,      // raw ptx_cp_async / commit_group / wait_group statement
-  kSimtProducer,    // Non-tile-op SIMT copy: For loop writing shared from global
-  kTmaStore,        // TMA bulk store (shared->global tile-op copy)
-  kTcgen05Mma,      // tcgen05 GEMM accumulating in tensor memory
-  kConsumer,        // Everything else (compute, wgmma, plain copies)
+  kSimtProducer, // Non-tile-op SIMT copy: For loop writing shared from global
+  kTmaStore,     // TMA bulk store (shared->global tile-op copy)
+  kTcgen05Mma,   // tcgen05 GEMM accumulating in tensor memory
+  kConsumer,     // Everything else (compute, wgmma, plain copies)
 };
 
 /// The Evaluate(Call) inside else-less if / region wrappers, if the statement

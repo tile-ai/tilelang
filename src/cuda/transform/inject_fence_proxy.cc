@@ -350,8 +350,8 @@ private:
   }
 
   UnchangedOr<Stmt> Mutate_(const IfObj *op, InplaceMode inplace_mode) final {
-    PrimExpr cond =
-        this->Mutate(op->condition, inplace_mode).ValueOrUnchanged(op->condition);
+    PrimExpr cond = this->Mutate(op->condition, inplace_mode)
+                        .ValueOrUnchanged(op->condition);
     ProxyStateSet entry = current_state_;
 
     if (entry.MayBeGeneric() && op->else_case.has_value()) {
@@ -416,9 +416,9 @@ private:
       current_state_ = may_be_zero ? loop_entry.Union(body_res.out_state)
                                    : body_res.out_state;
 
-      Stmt loop = For(op->var, begin, end, step, op->kind,
-                      SeqStmt(std::move(body_res.stmt)), op->annotations,
-                      op->loc);
+      Stmt loop =
+          For(op->var, begin, end, step, op->kind,
+              SeqStmt(std::move(body_res.stmt)), op->annotations, op->loc);
       return SeqStmt(Array<Stmt>{pre_fence, loop});
     }
 
@@ -432,8 +432,8 @@ private:
 
   UnchangedOr<Stmt> Mutate_(const WhileObj *op,
                             InplaceMode inplace_mode) final {
-    PrimExpr cond =
-        this->Mutate(op->condition, inplace_mode).ValueOrUnchanged(op->condition);
+    PrimExpr cond = this->Mutate(op->condition, inplace_mode)
+                        .ValueOrUnchanged(op->condition);
     ProxyStateSet entry = current_state_;
 
     ProxyEventSummary body_summary = SummarizeProxyEvents(op->body);

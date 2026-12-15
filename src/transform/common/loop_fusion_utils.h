@@ -212,9 +212,9 @@ protected:
       }
     }
 
-    return For(std::move(fused_var), MakeZero(index_ty), std::move(fused_extent),
-               MakeOne(index_ty), ForKind::kParallel, std::move(new_body),
-               std::move(new_annos), op->loc);
+    return For(std::move(fused_var), MakeZero(index_ty),
+               std::move(fused_extent), MakeOne(index_ty), ForKind::kParallel,
+               std::move(new_body), std::move(new_annos), op->loc);
   }
 
   AnalyzerContext owned_analyzer_;

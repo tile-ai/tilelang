@@ -55,10 +55,10 @@
 #include "ascend/transform/buffer_alias.h"
 #include "layout/layout.h"
 #include "op/builtin.h"
+#include "op/tl_ops.h"
 #include "op/utils.h"
 #include "support/analyzer_context.h"
 #include "support/check.h"
-#include "op/tl_ops.h"
 #include "support/prim_expr_utils.h"
 #include "transform/common/attr.h"
 #include "transform/common/stmt_attr_utils.h"
@@ -93,7 +93,8 @@ PrimExpr BufferStoragePitch(const TensorVar &buffer) {
 PrimExpr BufferStoragePitchBits(const TensorVar &buffer) {
   PrimExpr pitch = BufferStoragePitch(buffer);
   int element_bits = buffer.dtype().bits() * buffer.dtype().lanes();
-  return pitch * tl::MakeConst(pitch.ty().as_or_throw<PrimType>(), element_bits);
+  return pitch *
+         tl::MakeConst(pitch.ty().as_or_throw<PrimType>(), element_bits);
 }
 
 PrimExpr StoragePitchInElements(const PrimExpr &storage_pitch_bits,
@@ -133,9 +134,9 @@ TensorVar CreateMultiVersionBuffer(const TensorVar &buffer, int num_versions,
   static const tirx::Axis memory_axis = tirx::Axis::Get("m");
   ffi::Array<tirx::Iter> shard;
   shard.reserve(old_shape.size() + 1);
-  shard.push_back(tirx::Iter(
-      ver_extent, StoragePitchInElements(storage_pitch_bits, buffer),
-      memory_axis));
+  shard.push_back(tirx::Iter(ver_extent,
+                             StoragePitchInElements(storage_pitch_bits, buffer),
+                             memory_axis));
   for (size_t i = 0; i < old_shape.size(); ++i) {
     shard.push_back(tirx::Iter(old_shape[i], old_strides[i], memory_axis));
   }
@@ -189,8 +190,8 @@ public:
     auto storage = storage_versions_.find(root);
     if (storage == storage_versions_.end())
       return buffer;
-    TensorVar expanded = CreateMultiVersionBuffer(
-        buffer, storage->second, storage_pitch_bits_.at(root));
+    TensorVar expanded = CreateMultiVersionBuffer(buffer, storage->second,
+                                                  storage_pitch_bits_.at(root));
     buffer_remap_.emplace(buffer, expanded);
     expanded_buffers_.insert(expanded);
     storage_roots_.emplace(expanded, root);
@@ -218,8 +219,7 @@ private:
       Map<Var, PrimExpr> layout_pitch_bits;
 
     private:
-      ffi::Optional<ffi::VisitInterrupt>
-      Visit_(const RegionStmtObj *op) final {
+      ffi::Optional<ffi::VisitInterrupt> Visit_(const RegionStmtObj *op) final {
         if (op->attrs.defined()) {
           if (auto value = op->attrs->dict.Get(attr::kLayoutMap)) {
             auto record = [&](const TensorVar &buffer, const Layout &layout) {
@@ -227,9 +227,9 @@ private:
               if (!registry_->storage_versions_.count(root) ||
                   layout.as<FragmentNode>())
                 return;
-              PrimExpr bits = tl::MakeConst(
-                  buffer.ty()->DefaultIndexType(),
-                  buffer.dtype().bits() * buffer.dtype().lanes());
+              PrimExpr bits =
+                  tl::MakeConst(buffer.ty()->DefaultIndexType(),
+                                buffer.dtype().bits() * buffer.dtype().lanes());
               for (const PrimExpr &extent : layout->OutputShape())
                 bits = bits * extent;
               AnalyzerContext analyzer;
@@ -309,14 +309,14 @@ Expr RewriteDeclTensorPtrExpr(const Expr &expr,
         for (const PrimExpr &idx : load->indices) {
           new_indices.push_back(idx);
         }
-        return PrimExpr(TensorLoad(expanded, std::move(new_indices), load->loc));
+        return PrimExpr(
+            TensorLoad(expanded, std::move(new_indices), load->loc));
       }
     }
     return expr;
   }
   if (const auto *call = expr.as<CallObj>()) {
-    if (call->op.same_as(tirx::tensor_data_ptr_op()) &&
-        !call->args.empty()) {
+    if (call->op.same_as(tirx::tensor_data_ptr_op()) && !call->args.empty()) {
       Expr new_arg = RewriteDeclTensorPtrExpr(call->args[0], buffers);
       if (new_arg.same_as(call->args[0]))
         return expr;
@@ -432,13 +432,15 @@ private:
                           .as_or_throw<TensorLoad>();
     auto tv = load->source.as<TensorVar>();
     if (!tv.has_value()) {
-      return base.IsUnchanged() ? ffi::UnchangedOr<PrimExpr>(ffi::Unchanged())
-                                : ffi::UnchangedOr<PrimExpr>(PrimExpr(std::move(load)));
+      return base.IsUnchanged()
+                 ? ffi::UnchangedOr<PrimExpr>(ffi::Unchanged())
+                 : ffi::UnchangedOr<PrimExpr>(PrimExpr(std::move(load)));
     }
     const MultiBufferInfo *info = FindPlanInfo(*tv);
     if (!info || !info->NeedsVersionDimension()) {
-      return base.IsUnchanged() ? ffi::UnchangedOr<PrimExpr>(ffi::Unchanged())
-                                : ffi::UnchangedOr<PrimExpr>(PrimExpr(std::move(load)));
+      return base.IsUnchanged()
+                 ? ffi::UnchangedOr<PrimExpr>(ffi::Unchanged())
+                 : ffi::UnchangedOr<PrimExpr>(PrimExpr(std::move(load)));
     }
     TensorVar versioned = buffers_->Resolve(*tv);
     ffi::Array<PrimExpr> indices;
@@ -457,13 +459,15 @@ private:
                             .as_or_throw<TensorStore>();
     auto tv = store->dest.as<TensorVar>();
     if (!tv.has_value()) {
-      return base.IsUnchanged() ? ffi::UnchangedOr<Stmt>(ffi::Unchanged())
-                                : ffi::UnchangedOr<Stmt>(Stmt(std::move(store)));
+      return base.IsUnchanged()
+                 ? ffi::UnchangedOr<Stmt>(ffi::Unchanged())
+                 : ffi::UnchangedOr<Stmt>(Stmt(std::move(store)));
     }
     const MultiBufferInfo *info = FindPlanInfo(*tv);
     if (!info || !info->NeedsVersionDimension()) {
-      return base.IsUnchanged() ? ffi::UnchangedOr<Stmt>(ffi::Unchanged())
-                                : ffi::UnchangedOr<Stmt>(Stmt(std::move(store)));
+      return base.IsUnchanged()
+                 ? ffi::UnchangedOr<Stmt>(ffi::Unchanged())
+                 : ffi::UnchangedOr<Stmt>(Stmt(std::move(store)));
     }
     TensorVar versioned = buffers_->Resolve(*tv);
     ffi::Array<PrimExpr> indices;
@@ -471,8 +475,8 @@ private:
     indices.push_back(VersionIndex(*info, versioned));
     for (const PrimExpr &idx : store->indices)
       indices.push_back(idx);
-    return Stmt(TensorStore(versioned, std::move(indices), store->value,
-                            store->loc));
+    return Stmt(
+        TensorStore(versioned, std::move(indices), store->value, store->loc));
   }
 
   ffi::UnchangedOr<Expr> Mutate_(const TensorRegionObj *op,
@@ -494,8 +498,8 @@ private:
     TensorVar versioned = buffers_->Resolve(*tv);
     bool broadcast = IsBroadcastFill(*tv);
     PrimType ver_ty = versioned.shape()[0].ty().as_or_throw<PrimType>();
-    PrimExpr ver_begin = broadcast ? tl::MakeZero(ver_ty)
-                                   : VersionIndex(*info, versioned);
+    PrimExpr ver_begin =
+        broadcast ? tl::MakeZero(ver_ty) : VersionIndex(*info, versioned);
     PrimExpr ver_extent =
         broadcast ? versioned.shape()[0] : tl::MakeOne(ver_ty);
     ffi::Array<Range> ranges;
@@ -503,8 +507,7 @@ private:
     ranges.push_back(Range::FromMinExtent(ver_begin, ver_extent, reg->loc));
     for (const Range &r : reg->region)
       ranges.push_back(r);
-    return Expr(
-        TensorRegion(versioned, std::move(ranges), reg->ty, reg->loc));
+    return Expr(TensorRegion(versioned, std::move(ranges), reg->ty, reg->loc));
   }
 
   ffi::UnchangedOr<Stmt> Mutate_(const BindObj *op,
@@ -527,9 +530,8 @@ private:
     }
     auto base = StmtExprMutator::Mutate_(op, mode);
     const bool base_unchanged = base.IsUnchanged();
-    Bind bind = std::move(base)
-                    .ValueOrUnchanged(GetRef<Stmt>(op))
-                    .as_or_throw<Bind>();
+    Bind bind =
+        std::move(base).ValueOrUnchanged(GetRef<Stmt>(op)).as_or_throw<Bind>();
     if (const auto *call = bind->value.as<CallObj>()) {
       if (call->op.same_as(tirx::decl_tensor_op()) && !call->args.empty()) {
         if (auto tv = bind->var.as<TensorVar>()) {
@@ -599,15 +601,18 @@ private:
             bool broadcast = IsBroadcastFill(*tv);
             TensorVar versioned = buffers_->Resolve(*tv);
             ffi::Array<Expr> args;
-            args.push_back(Mutate(op->args[0], mode).ValueOrUnchanged(op->args[0]));
-            args.push_back(Mutate(op->args[1], mode).ValueOrUnchanged(op->args[1]));
+            args.push_back(
+                Mutate(op->args[0], mode).ValueOrUnchanged(op->args[0]));
+            args.push_back(
+                Mutate(op->args[1], mode).ValueOrUnchanged(op->args[1]));
             args.push_back(
                 broadcast
                     ? versioned.shape()[0]
                     : tl::MakeOne(
                           versioned.shape()[0].ty().as_or_throw<PrimType>()));
             for (size_t i = 2; i < op->args.size(); ++i) {
-              args.push_back(Mutate(op->args[i], mode).ValueOrUnchanged(op->args[i]));
+              args.push_back(
+                  Mutate(op->args[i], mode).ValueOrUnchanged(op->args[i]));
             }
             bool ann_changed = false;
             ffi::Optional<Attrs> new_attrs = tl::MutateCallAttrsWith(
@@ -763,9 +768,8 @@ private:
                                  ffi::InplaceMode mode) final {
     auto base = StmtExprMutator::Mutate_(op, mode);
     const bool base_unchanged = base.IsUnchanged();
-    For loop = std::move(base)
-                   .ValueOrUnchanged(GetRef<Stmt>(op))
-                   .as_or_throw<For>();
+    For loop =
+        std::move(base).ValueOrUnchanged(GetRef<Stmt>(op)).as_or_throw<For>();
     if (auto value = loop->annotations.Get(kMultiBufferEligible)) {
       if (auto eligible = value.value().try_cast<ffi::Array<Var>>()) {
         ffi::Array<Var> rewritten_eligible;
@@ -881,8 +885,7 @@ private:
         }
       }
       if (sub_changed) {
-        attrs.Set(kBufferAliasMap,
-                  RemapBufferAliasMap(aliases, storage_remap));
+        attrs.Set(kBufferAliasMap, RemapBufferAliasMap(aliases, storage_remap));
         changed = true;
       }
     }
@@ -960,8 +963,7 @@ private:
     if (auto value = attrs.Get(attr::kSafeValueMap)) {
       Map<Var, PrimExpr> rewritten_safe;
       bool sub_changed = false;
-      for (const auto &[var, expr] :
-           value.value().cast<Map<Var, PrimExpr>>()) {
+      for (const auto &[var, expr] : value.value().cast<Map<Var, PrimExpr>>()) {
         Var remapped = RemapVar(var);
         if (!remapped.same_as(var)) {
           sub_changed = true;
@@ -1119,7 +1121,8 @@ RegionStmt MaterializeKernel(ScheduledTIR scheduled_tir) {
   BufferVersionMap physical_versions;
   for (const auto &[storage, num_versions] :
        scheduled_tir.metadata.manual_buffer_versions) {
-    AddBufferVersion(&physical_versions, resolve_storage(storage), num_versions);
+    AddBufferVersion(&physical_versions, resolve_storage(storage),
+                     num_versions);
   }
   for (const MultiBufferInfo &info : plan.Infos())
     AddBufferVersion(&physical_versions, resolve_storage(info.storage),

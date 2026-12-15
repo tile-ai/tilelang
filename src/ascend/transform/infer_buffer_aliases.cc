@@ -58,8 +58,8 @@
 #include "ascend_pipe.h"
 #include "core_mask.h"
 #include "op/builtin.h"
-#include "transform/common/access_ptr_utils.h"
 #include "op/utils.h"
+#include "transform/common/access_ptr_utils.h"
 #include "transform/common/attr.h"
 #include "transform/common/stmt_attr_utils.h"
 
@@ -108,8 +108,8 @@ struct LinearEvent {
   // Sync primitives
   std::string hard_event;
   PrimExpr event_id_expr{IntImm::Int32(0)}; // raw event_id expression
-  std::string pipe_name;  // for pipe_barrier
-  int mode_id = 0;        // for cross_core
+  std::string pipe_name;                    // for pipe_barrier
+  int mode_id = 0;                          // for cross_core
   CoreMask core_mask = kCoreUnassigned;
   ResourcePipe exec_pipe = ResourcePipe::kUnknown;
 
@@ -277,8 +277,8 @@ private:
           current_core_mask_ = kCoreVector;
         else if (name == "CUBE")
           current_core_mask_ = kCoreCube;
-        // Scope blocks provide the pipe for bare TensorStore/TensorLoad accesses
-        // that are not nested in an instruction call.
+        // Scope blocks provide the pipe for bare TensorStore/TensorLoad
+        // accesses that are not nested in an instruction call.
         block_pipe = GetAscendBlockPipe(std::string(name.data(), name.size()));
       }
     }
@@ -414,7 +414,8 @@ private:
     }
     // tl.access_ptr(base, extent, rw_mask): record the access with the correct
     // read/write flag from rw_mask (1=read, 2=write, 3=read+write) instead of
-    // letting the TensorLoad or bare buffer_var unconditionally count as a read.
+    // letting the TensorLoad or bare buffer_var unconditionally count as a
+    // read.
     if (op->op.same_as(tl::access_ptr()) && op->args.size() >= 3U) {
       int64_t rw = 0;
       if (const auto *imm = op->args[2].as<IntImmObj>())
@@ -694,8 +695,7 @@ static UnrollPlan MakeConservativeLoopPlan(const ForObj *for_node,
   fallback.phys_count = phys_count;
   fallback.force_loop_live = phys_count > 1;
   fallback.phys_for_unrolled.push_back(0);
-  fallback.loop_var_vals.push_back(
-      IntImm(for_node->var.ty(), loop_start_val));
+  fallback.loop_var_vals.push_back(IntImm(for_node->var.ty(), loop_start_val));
   for (int i = begin_idx; i <= end_idx; ++i)
     fallback.event_unrolled_iters[i].push_back(0);
   return fallback;
@@ -861,7 +861,8 @@ static UnrollPlan BuildLoopUnrollPlan(const ForObj *for_node,
   plan.for_node = for_node;
 
   AnalyzerContext extent_analyzer;
-  PrimExpr extent_expr = extent_analyzer.Simplify(for_node->end - for_node->begin);
+  PrimExpr extent_expr =
+      extent_analyzer.Simplify(for_node->end - for_node->begin);
   auto ext_imm = AsConstInt(extent_expr);
   int64_t phys_extent_val = ext_imm.has_value() ? *ext_imm : 256;
   plan.phys_count = static_cast<int>(phys_extent_val);
@@ -877,8 +878,8 @@ static UnrollPlan BuildLoopUnrollPlan(const ForObj *for_node,
     enable_offset = ann.value().cast<bool>();
   if (enable_offset && ext_imm.has_value() && plan.phys_count >= 1) {
     // 1) Scan guards + flag-id expressions for loop-var-related constants.
-    auto coll = make_object<LoopVarConstCollector>(for_node->var.get(),
-                                                   loop_start_val);
+    auto coll =
+        make_object<LoopVarConstCollector>(for_node->var.get(), loop_start_val);
     for (int i = begin_idx; i <= end_idx; ++i) {
       const LinearEvent &ev = events[i];
       if (ev.kind == EventKind::kIfBegin && ev.if_node) {
@@ -896,11 +897,10 @@ static UnrollPlan BuildLoopUnrollPlan(const ForObj *for_node,
     int head_depth = coll->max_lower + coll->max_offset + coll->max_mod;
     int tail_depth = coll->max_offset + coll->max_mod;
     if (coll->max_upper >= 0) {
-      int upper_from_end =
-          plan.phys_count -
-          (coll->max_upper - static_cast<int>(loop_start_val));
-      tail_depth = std::max(
-          tail_depth, upper_from_end + coll->max_offset + coll->max_mod);
+      int upper_from_end = plan.phys_count -
+                           (coll->max_upper - static_cast<int>(loop_start_val));
+      tail_depth = std::max(tail_depth,
+                            upper_from_end + coll->max_offset + coll->max_mod);
     }
     int period = std::max(coll->mod_period, 1);
     head_depth = std::max(head_depth, period);
@@ -1130,9 +1130,9 @@ static UnrollPlan BuildLoopUnrollPlan(const ForObj *for_node,
 
 struct EventInstance {
   int node_id;
-  int linear_idx;    // index into LinearEvent array
-  int unrolled_iter; // which unrolled iteration
-  int physical_iter; // physical loop iteration
+  int linear_idx;                      // index into LinearEvent array
+  int unrolled_iter;                   // which unrolled iteration
+  int physical_iter;                   // physical loop iteration
   PrimExpr loop_val{IntImm::Int32(0)}; // loop variable value at this instance
   EventKind kind;
   std::vector<const VarObj *> touched;
@@ -1319,8 +1319,7 @@ struct HappensBeforeGraph {
   // Collect *every* node id that touches `var` — no per-iteration first/last
   // collapsing. Used by buffer reuse analysis for the strict "all access
   // pairs" ordering rule.
-  void GetAllBufferAccessNodes(const VarObj *var,
-                               std::vector<int> &ids) const {
+  void GetAllBufferAccessNodes(const VarObj *var, std::vector<int> &ids) const {
     for (int i = 0; i < N; ++i) {
       const EventInstance &inst = instances[i];
       if (inst.kind != EventKind::kBufferAccess)
@@ -1913,14 +1912,13 @@ public:
       for (const auto &kv : shmem_allocs)
         if (!seen.count(kv.first))
           tail.push_back(kv.first);
-      std::sort(tail.begin(), tail.end(),
-                [](const VarObj *a, const VarObj *b) {
-                  std::string_view sa(a->name.data(), a->name.size());
-                  std::string_view sb(b->name.data(), b->name.size());
-                  if (sa != sb)
-                    return sa < sb;
-                  return a < b;
-                });
+      std::sort(tail.begin(), tail.end(), [](const VarObj *a, const VarObj *b) {
+        std::string_view sa(a->name.data(), a->name.size());
+        std::string_view sb(b->name.data(), b->name.size());
+        if (sa != sb)
+          return sa < sb;
+        return a < b;
+      });
       buffer_vars.insert(buffer_vars.end(), tail.begin(), tail.end());
     }
     num_buffers = static_cast<int>(buffer_vars.size());
@@ -2092,8 +2090,8 @@ public:
     if (func->attrs.defined() && func->attrs->dict.count(kBufferAliasMap)) {
       func = WithoutAttr(std::move(func), kBufferAliasMap);
     }
-    Stmt new_body = Mutate(func->body, InplaceMode::kDisallow)
-                        .ValueOrUnchanged(func->body);
+    Stmt new_body =
+        Mutate(func->body, InplaceMode::kDisallow).ValueOrUnchanged(func->body);
     if (!new_body.same_as(func->body)) {
       func.CopyOnWrite()->body = std::move(new_body);
     }
@@ -2104,8 +2102,9 @@ private:
   UnchangedOr<Stmt> Mutate_(const RegionStmtObj *op, InplaceMode mode) final {
     auto res = StmtExprMutator::Mutate_(op, mode);
     const bool body_unchanged = res.IsUnchanged();
-    RegionStmt region =
-        std::move(res).ValueOrUnchanged(GetRef<Stmt>(op)).as_or_throw<RegionStmt>();
+    RegionStmt region = std::move(res)
+                            .ValueOrUnchanged(GetRef<Stmt>(op))
+                            .as_or_throw<RegionStmt>();
     if (region->attrs.defined() && region->attrs->dict.count(kBufferAliasMap)) {
       Map<String, Any> dict = region->attrs->dict;
       dict.erase(kBufferAliasMap);
@@ -2120,7 +2119,7 @@ private:
 };
 
 tirx::Function InferBufferAliases(tirx::Function func, bool verbose,
-                                    bool disable_reuse) {
+                                  bool disable_reuse) {
   func = make_object<BufferAliasContractStripper>()->Strip(std::move(func));
   Stmt stmt = func->body;
   auto collector = make_object<AllocateCollector>();
@@ -2168,9 +2167,8 @@ namespace transform {
 Pass InferBufferAliases() {
   auto pass_func = [](tirx::Function func, const IRModule &,
                       PassContext context) {
-    bool verbose =
-        context->GetConfig<bool>(kDebugMergeSharedMemoryAllocations)
-            .value_or(false);
+    bool verbose = context->GetConfig<bool>(kDebugMergeSharedMemoryAllocations)
+                       .value_or(false);
     bool disable_reuse =
         context->GetConfig<bool>(kDisableSharedMemoryReuse).value_or(false);
     return tl::InferBufferAliases(std::move(func), verbose, disable_reuse);

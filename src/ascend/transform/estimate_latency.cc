@@ -63,10 +63,10 @@
 #include "op/gemm.h"
 #include "op/gemm_blockscaled.h"
 #include "op/operator.h"
+#include "op/tl_ops.h"
 #include "op/utils.h"
 #include "support/analyzer_context.h"
 #include "support/check.h"
-#include "op/tl_ops.h"
 #include "support/prim_expr_utils.h"
 #include "transform/common/assume.h"
 #include "transform/common/attr.h"
@@ -1138,129 +1138,111 @@ private:
       }
 
       ffi::Optional<ffi::VisitInterrupt> Visit_(const prim::AddObj *op) final {
-        auto contained_vars =
-            AnalyzeContainedLoopVars(ffi::GetRef<Expr>(op));
+        auto contained_vars = AnalyzeContainedLoopVars(ffi::GetRef<Expr>(op));
         update_operation(params->add_throughput, contained_vars);
         return StmtExprVisitor::Visit_(op);
       }
 
       ffi::Optional<ffi::VisitInterrupt> Visit_(const prim::SubObj *op) final {
-        auto contained_vars =
-            AnalyzeContainedLoopVars(ffi::GetRef<Expr>(op));
+        auto contained_vars = AnalyzeContainedLoopVars(ffi::GetRef<Expr>(op));
         update_operation(params->sub_throughput, contained_vars);
         return StmtExprVisitor::Visit_(op);
       }
 
       ffi::Optional<ffi::VisitInterrupt> Visit_(const prim::MulObj *op) final {
-        auto contained_vars =
-            AnalyzeContainedLoopVars(ffi::GetRef<Expr>(op));
+        auto contained_vars = AnalyzeContainedLoopVars(ffi::GetRef<Expr>(op));
         update_operation(params->mul_throughput, contained_vars);
         return StmtExprVisitor::Visit_(op);
       }
 
       ffi::Optional<ffi::VisitInterrupt> Visit_(const prim::DivObj *op) final {
-        auto contained_vars =
-            AnalyzeContainedLoopVars(ffi::GetRef<Expr>(op));
+        auto contained_vars = AnalyzeContainedLoopVars(ffi::GetRef<Expr>(op));
         update_operation(params->div_throughput, contained_vars);
         return StmtExprVisitor::Visit_(op);
       }
 
       ffi::Optional<ffi::VisitInterrupt> Visit_(const prim::ModObj *op) final {
-        auto contained_vars =
-            AnalyzeContainedLoopVars(ffi::GetRef<Expr>(op));
+        auto contained_vars = AnalyzeContainedLoopVars(ffi::GetRef<Expr>(op));
         update_operation(params->mod_throughput, contained_vars);
         return StmtExprVisitor::Visit_(op);
       }
 
       ffi::Optional<ffi::VisitInterrupt>
       Visit_(const prim::FloorDivObj *op) final {
-        auto contained_vars =
-            AnalyzeContainedLoopVars(ffi::GetRef<Expr>(op));
+        auto contained_vars = AnalyzeContainedLoopVars(ffi::GetRef<Expr>(op));
         update_operation(params->div_throughput, contained_vars);
         return StmtExprVisitor::Visit_(op);
       }
 
       ffi::Optional<ffi::VisitInterrupt>
       Visit_(const prim::FloorModObj *op) final {
-        auto contained_vars =
-            AnalyzeContainedLoopVars(ffi::GetRef<Expr>(op));
+        auto contained_vars = AnalyzeContainedLoopVars(ffi::GetRef<Expr>(op));
         update_operation(params->mod_throughput, contained_vars);
         return StmtExprVisitor::Visit_(op);
       }
 
       ffi::Optional<ffi::VisitInterrupt> Visit_(const prim::LTObj *op) final {
-        auto contained_vars =
-            AnalyzeContainedLoopVars(ffi::GetRef<Expr>(op));
+        auto contained_vars = AnalyzeContainedLoopVars(ffi::GetRef<Expr>(op));
         update_operation(params->cmp_throughput, contained_vars);
         return StmtExprVisitor::Visit_(op);
       }
 
       ffi::Optional<ffi::VisitInterrupt> Visit_(const prim::LEObj *op) final {
-        auto contained_vars =
-            AnalyzeContainedLoopVars(ffi::GetRef<Expr>(op));
+        auto contained_vars = AnalyzeContainedLoopVars(ffi::GetRef<Expr>(op));
         update_operation(params->cmp_throughput, contained_vars);
         return StmtExprVisitor::Visit_(op);
       }
 
       ffi::Optional<ffi::VisitInterrupt> Visit_(const prim::GTObj *op) final {
-        auto contained_vars =
-            AnalyzeContainedLoopVars(ffi::GetRef<Expr>(op));
+        auto contained_vars = AnalyzeContainedLoopVars(ffi::GetRef<Expr>(op));
         update_operation(params->cmp_throughput, contained_vars);
         return StmtExprVisitor::Visit_(op);
       }
 
       ffi::Optional<ffi::VisitInterrupt> Visit_(const prim::GEObj *op) final {
-        auto contained_vars =
-            AnalyzeContainedLoopVars(ffi::GetRef<Expr>(op));
+        auto contained_vars = AnalyzeContainedLoopVars(ffi::GetRef<Expr>(op));
         update_operation(params->cmp_throughput, contained_vars);
         return StmtExprVisitor::Visit_(op);
       }
 
       ffi::Optional<ffi::VisitInterrupt> Visit_(const prim::EQObj *op) final {
-        auto contained_vars =
-            AnalyzeContainedLoopVars(ffi::GetRef<Expr>(op));
+        auto contained_vars = AnalyzeContainedLoopVars(ffi::GetRef<Expr>(op));
         update_operation(params->cmp_throughput, contained_vars);
         return StmtExprVisitor::Visit_(op);
       }
 
       ffi::Optional<ffi::VisitInterrupt> Visit_(const prim::NEObj *op) final {
-        auto contained_vars =
-            AnalyzeContainedLoopVars(ffi::GetRef<Expr>(op));
+        auto contained_vars = AnalyzeContainedLoopVars(ffi::GetRef<Expr>(op));
         update_operation(params->cmp_throughput, contained_vars);
         return StmtExprVisitor::Visit_(op);
       }
 
       ffi::Optional<ffi::VisitInterrupt> Visit_(const prim::AndObj *op) final {
-        auto contained_vars =
-            AnalyzeContainedLoopVars(ffi::GetRef<Expr>(op));
+        auto contained_vars = AnalyzeContainedLoopVars(ffi::GetRef<Expr>(op));
         update_operation(params->logic_throughput, contained_vars);
         return StmtExprVisitor::Visit_(op);
       }
 
       ffi::Optional<ffi::VisitInterrupt> Visit_(const prim::OrObj *op) final {
-        auto contained_vars =
-            AnalyzeContainedLoopVars(ffi::GetRef<Expr>(op));
+        auto contained_vars = AnalyzeContainedLoopVars(ffi::GetRef<Expr>(op));
         update_operation(params->logic_throughput, contained_vars);
         return StmtExprVisitor::Visit_(op);
       }
 
       ffi::Optional<ffi::VisitInterrupt> Visit_(const prim::NotObj *op) final {
-        auto contained_vars =
-            AnalyzeContainedLoopVars(ffi::GetRef<Expr>(op));
+        auto contained_vars = AnalyzeContainedLoopVars(ffi::GetRef<Expr>(op));
         update_operation(params->logic_throughput, contained_vars);
         return StmtExprVisitor::Visit_(op);
       }
 
       ffi::Optional<ffi::VisitInterrupt> Visit_(const prim::MinObj *op) final {
-        auto contained_vars =
-            AnalyzeContainedLoopVars(ffi::GetRef<Expr>(op));
+        auto contained_vars = AnalyzeContainedLoopVars(ffi::GetRef<Expr>(op));
         update_operation(params->min_max_throughput, contained_vars);
         return StmtExprVisitor::Visit_(op);
       }
 
       ffi::Optional<ffi::VisitInterrupt> Visit_(const prim::MaxObj *op) final {
-        auto contained_vars =
-            AnalyzeContainedLoopVars(ffi::GetRef<Expr>(op));
+        auto contained_vars = AnalyzeContainedLoopVars(ffi::GetRef<Expr>(op));
         update_operation(params->min_max_throughput, contained_vars);
         return StmtExprVisitor::Visit_(op);
       }
@@ -1299,7 +1281,8 @@ private:
         }
 
         int64_t vector_elements = src_dtype->value == "float" ? 64 : 128;
-        int64_t passes = *cols / vector_elements + (*cols % vector_elements != 0);
+        int64_t passes =
+            *cols / vector_elements + (*cols % vector_elements != 0);
         int64_t row_iterations =
             CheckedSerialTaskMultiply(*rows, passes, "ND->NZ row iterations");
         int64_t row_cycles_x4 = CheckedSerialTaskMultiply(
@@ -1325,12 +1308,11 @@ private:
             cycles = CheckedSerialTaskMultiply(cycles, loop.trip_count,
                                                "ND->NZ loop latency");
           }
-          total_latency =
-              CheckedSerialTaskAdd(total_latency, cycles, "ND->NZ task latency");
+          total_latency = CheckedSerialTaskAdd(total_latency, cycles,
+                                               "ND->NZ task latency");
           return std::nullopt;
         }
-        auto contained_vars =
-            AnalyzeContainedLoopVars(ffi::GetRef<Expr>(op));
+        auto contained_vars = AnalyzeContainedLoopVars(ffi::GetRef<Expr>(op));
 
         // Check for special math functions by name
         if (const auto *op_node = op->op.as<OpObj>()) {
@@ -1356,7 +1338,8 @@ private:
                              contained_vars);
           }
         } else {
-          update_operation(params->default_operation_throughput, contained_vars);
+          update_operation(params->default_operation_throughput,
+                           contained_vars);
         }
         // Visit arguments
         return StmtExprVisitor::Visit_(op);
@@ -1686,8 +1669,10 @@ private:
       ICHECK_EQ(op->args.size(), 7U)
           << "tl.ascend_nd2nz_post_copy expects 7 arguments";
       int64_t element_bytes = Nd2NzElementBytes(op->args[6]);
-      int64_t rows = EstimateExprUpperBound(op->args[2].as_or_throw<PrimExpr>());
-      int64_t cols = EstimateExprUpperBound(op->args[3].as_or_throw<PrimExpr>());
+      int64_t rows =
+          EstimateExprUpperBound(op->args[2].as_or_throw<PrimExpr>());
+      int64_t cols =
+          EstimateExprUpperBound(op->args[3].as_or_throw<PrimExpr>());
       int64_t bytes = SafeMultiply(SafeMultiply(rows, cols), element_bytes);
 
       features_.copy_infos.push_back({String("shared.dyn"), String("shared.l1"),
@@ -2093,8 +2078,7 @@ TaskCostEstimator::EstimateStmtCost(const Stmt &stmt,
     return result;
   }
   if (const auto *reg = stmt.as<RegionStmtObj>()) {
-    if (reg->op.same_as(tl::region_op::code_block()) &&
-        reg->attrs.defined() &&
+    if (reg->op.same_as(tl::region_op::code_block()) && reg->attrs.defined() &&
         reg->attrs->dict.Get(tl::kBlockNameAttr).has_value()) {
       return EstimateLeafTaskCost(stmt, outer_ctx);
     }
@@ -2109,8 +2093,7 @@ TaskCostEstimator::EstimateStmtCost(const Stmt &stmt,
     int64_t trip_count = GetSerialTripCount(GetRef<For>(loop), &analyzer);
     ConstrSet body_ctx = outer_ctx;
     PrimExpr extent = Range::GetExtentFromBeginEnd(loop->begin, loop->end);
-    body_ctx.AddConstr(loop->var,
-                       Range::FromMinExtent(loop->begin, extent));
+    body_ctx.AddConstr(loop->var, Range::FromMinExtent(loop->begin, extent));
     body_ctx.AddConstr(extent > tl::MakeZero(extent.ty()));
     return multiply_cost(EstimateStmtCost(loop->body, body_ctx), trip_count);
   }
@@ -2362,7 +2345,8 @@ class TaskAnnotationRewriter {
 public:
   static Stmt Rewrite(const TaskCostMap &costs, const Stmt &stmt) {
     auto impl = ffi::make_object<Impl>(costs);
-    return impl->Mutate(stmt, ffi::InplaceMode::kDisallow).ValueOrUnchanged(stmt);
+    return impl->Mutate(stmt, ffi::InplaceMode::kDisallow)
+        .ValueOrUnchanged(stmt);
   }
 
 private:

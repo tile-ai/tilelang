@@ -253,8 +253,8 @@ bool RegionsMayConflict(const ConstrSet &a_ctx, const TensorRegion &a_region,
       if (a_pitch.has_value() && b_pitch.has_value()) {
         PrimExpr equal = freshen_a(tl::SubstituteMap(a_pitch.value(), a_sub)) ==
                          freshen_b(tl::SubstituteMap(b_pitch.value(), b_sub));
-        same_pitch = ana.CanProve(equal) ||
-                     ana.RawAnalyzer()->z3_prover.CanProve(equal);
+        same_pitch =
+            ana.CanProve(equal) || ana.RawAnalyzer()->z3_prover.CanProve(equal);
       }
       // L0 matrix regions may overlap unless their pitches are provably equal.
       if (!same_pitch)
@@ -471,12 +471,12 @@ AnalyzeDependencies(std::vector<IRStructure *> nodes, ControlNode *loop,
             int manual_versions = get_manual_versions(storage);
             if (manual_versions && !owner_exclusion) {
               for (int d = (i < j ? 0 : 1); d <= manual_versions; ++d) {
-                if (RegionsMayConflict(
-                        lhs.task->outer_ctx, lhs.region, rhs.task->outer_ctx,
-                        rhs.region, loop, d, /*num_storage_owners=*/0,
-                        root_conflicts, lhs.task->GetL0Pitch(lhs_storage),
-                        rhs.task->GetL0Pitch(rhs_storage), lhs_roots,
-                        rhs_roots)) {
+                if (RegionsMayConflict(lhs.task->outer_ctx, lhs.region,
+                                       rhs.task->outer_ctx, rhs.region, loop, d,
+                                       /*num_storage_owners=*/0, root_conflicts,
+                                       lhs.task->GetL0Pitch(lhs_storage),
+                                       rhs.task->GetL0Pitch(rhs_storage),
+                                       lhs_roots, rhs_roots)) {
                   add_pair(storage, d, lhs.task, rhs.task);
                   break;
                 }
@@ -488,13 +488,13 @@ AnalyzeDependencies(std::vector<IRStructure *> nodes, ControlNode *loop,
                 continue;
               if (distance < 0 && loop == nullptr)
                 continue;
-              if (RegionsMayConflict(
-                      lhs.task->outer_ctx, lhs.region, rhs.task->outer_ctx,
-                      rhs.region, loop, distance,
-                      get_num_storage_owners(storage), root_conflicts,
-                      lhs.task->GetL0Pitch(lhs_storage),
-                      rhs.task->GetL0Pitch(rhs_storage), lhs_roots,
-                      rhs_roots)) {
+              if (RegionsMayConflict(lhs.task->outer_ctx, lhs.region,
+                                     rhs.task->outer_ctx, rhs.region, loop,
+                                     distance, get_num_storage_owners(storage),
+                                     root_conflicts,
+                                     lhs.task->GetL0Pitch(lhs_storage),
+                                     rhs.task->GetL0Pitch(rhs_storage),
+                                     lhs_roots, rhs_roots)) {
                 add_pair(storage, owner_exclusion ? 0 : distance, lhs.task,
                          rhs.task,
                          owner_exclusion ? DependencyKind::kOwnerExclusion

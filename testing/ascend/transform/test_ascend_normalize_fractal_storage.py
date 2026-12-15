@@ -145,7 +145,9 @@ def test_oob_copy_expands_only_a_complete_destination_axis(rows, expected_rows):
     dst = tirx.Var("dst", tirx.TensorType((31, 64), "bfloat16", "shared.l1"))
     read = ir.TensorRegion(src, [ir.Range(0, rows), ir.Range(112, 176)], ir.TensorRegionType())
     write = ir.TensorRegion(dst, [ir.Range(0, rows), ir.Range(0, 64)], ir.TensorRegionType())
-    before = kernel(ir.Evaluate(T.copy(read, write)), buffers=[dst], params=[src], annotations={"layout_map": {dst: make_ascend_nz_layout(dst)}})
+    before = kernel(
+        ir.Evaluate(T.copy(read, write)), buffers=[dst], params=[src], annotations={"layout_map": {dst: make_ascend_nz_layout(dst)}}
+    )
     after = transform.NormalizeAscendFractalStorage()(before)
     (copy,) = calls(after, "tl.tileop.ascend_copy")
     assert [int(x) for x in copy.args[0].args[2:]] == [rows, 64]
@@ -383,7 +385,9 @@ def _make_fixpipe_module(
         ty="handle",
     )
     stmts = [ir.Evaluate(tirx.assume_always(c)) for c in assumptions] + [ir.Evaluate(copy_call)]
-    return kernel(ir.SeqStmt(stmts), buffers=[src, dst], params=list(params), annotations={"layout_map": {src: make_ascend_l0c_layout(src)}})
+    return kernel(
+        ir.SeqStmt(stmts), buffers=[src, dst], params=list(params), annotations={"layout_map": {src: make_ascend_l0c_layout(src)}}
+    )
 
 
 def _normalize(mod):
@@ -669,10 +673,7 @@ def test_l0_copy_normalization_preserves_dynamic_empty_transfer(empty_operand):
     operation = _find_copy(after)
     analyzer = tvm.sym.Analyzer()
     for value in (-1, 0, 1, 24):
-        extents = [
-            analyzer.simplify(_subst(operand.args[2], {n: value}))
-            for operand in operation.args[:2]
-        ]
+        extents = [analyzer.simplify(_subst(operand.args[2], {n: value})) for operand in operation.args[:2]]
         expected = 0 if value <= 0 else (32 if value == 24 and empty_operand == "source" else 16)
         assert [int(x) for x in extents] == [expected, expected]
     lowered = transform.AscendLowerTileOp()(after)

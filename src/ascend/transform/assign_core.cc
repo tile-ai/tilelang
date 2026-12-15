@@ -303,8 +303,8 @@ private:
         if (auto tv = region->source.as<tirx::TensorVar>()) {
           if (IsSharedBuffer(*tv)) {
             touches_vector_memory = true;
-          } else if (IsL1Buffer(*tv) || IsL0ABuffer(*tv) ||
-                     IsL0BBuffer(*tv) || IsL0CBuffer(*tv)) {
+          } else if (IsL1Buffer(*tv) || IsL0ABuffer(*tv) || IsL0BBuffer(*tv) ||
+                     IsL0CBuffer(*tv)) {
             touches_cube_memory = true;
           }
         }

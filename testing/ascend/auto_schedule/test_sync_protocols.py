@@ -397,9 +397,7 @@ def test_guarded_read_history_and_sync_placement(case, bind_guards):
                 func.body,
                 with_def_region_kind=(
                     ir.Var,
-                    lambda v, k, target=func.params[-1], value=value: value
-                    if k == tvm_ffi.DefRegionKind.NONE and v.same_as(target)
-                    else v,
+                    lambda v, k, target=func.params[-1], value=value: value if k == tvm_ffi.DefRegionKind.NONE and v.same_as(target) else v,
                 ),
             )
         streams = _streams(tvm.IRModule({"main": func.with_body(body)}), counters)
@@ -686,7 +684,12 @@ def test_disjoint_protocols_reuse_flags_and_allocations(modes, versions):
         and isinstance(b.value.op, ir.Op)
         and b.value.op.name == "tirx.alloc_tensor"
     }
-    assert all(any(var.same_as(stored[other.name]) for var in aliases[stored[buffer.name]]) for buffer in buffers for other in buffers if not buffer.same_as(other))
+    assert all(
+        any(var.same_as(stored[other.name]) for var in aliases[stored[buffer.name]])
+        for buffer in buffers
+        for other in buffers
+        if not buffer.same_as(other)
+    )
 
 
 @pytest.mark.parametrize(
@@ -743,7 +746,9 @@ def test_interleaved_update_with_an_ordinary_ring(ordinary_mode, versions):
         body = list(node.body.seq)
         # Original order: old W, new W1, new W2, new R, old R. Read both
         # storages between the two writes, as well as after publication.
-        return ir.For(node.var, node.begin, node.end, node.step, node.kind, seq(*body[:2], *body[3:], *body[2:]), annotations=node.annotations)
+        return ir.For(
+            node.var, node.begin, node.end, node.step, node.kind, seq(*body[:2], *body[3:], *body[2:]), annotations=node.annotations
+        )
 
     before = tvm.IRModule({"main": before["main"].with_body(tvm_ffi.structural_map(before["main"].body, (ir.For, interleave)))})
     _check_all_interleavings(_streams(*_physical(before), coalesce_allocations=True))

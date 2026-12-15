@@ -124,10 +124,7 @@ def schedule_snapshots(program, pass_names, *, auto_schedule=True, infer_layouts
             return node
 
         return tvm.IRModule(
-            {
-                gvar: func.with_body(tvm_ffi.structural_map(func.body, (ir.RegionStmt, assign_stage)))
-                for gvar, func in mod.functions.items()
-            }
+            {gvar: func.with_body(tvm_ffi.structural_map(func.body, (ir.RegionStmt, assign_stage))) for gvar, func in mod.functions.items()}
         )
 
     requested = set(pass_names)
@@ -196,10 +193,7 @@ def allocated_buffer(ir_node, name):
     return next(
         b.var
         for b in nodes(ir_node, ir.Bind)
-        if isinstance(b.value, ir.Call)
-        and isinstance(b.value.op, ir.Op)
-        and b.value.op.name == "tirx.alloc_tensor"
-        and b.var.name == name
+        if isinstance(b.value, ir.Call) and isinstance(b.value.op, ir.Op) and b.value.op.name == "tirx.alloc_tensor" and b.var.name == name
     )
 
 

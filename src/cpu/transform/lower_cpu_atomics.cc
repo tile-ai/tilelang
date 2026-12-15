@@ -122,7 +122,7 @@ void AppendFlattened(const Stmt &stmt, Array<Stmt> *out) {
 }
 
 class CPUAtomicRewriter : public StmtExprMutator {
- public:
+public:
   using StmtExprMutator::Mutate;
   using StmtExprMutator::Mutate_;
 
@@ -172,7 +172,8 @@ class CPUAtomicRewriter : public StmtExprMutator {
     return StmtExprMutator::Mutate(input, inplace_mode);
   }
 
-  UnchangedOr<Stmt> Mutate_(const SeqStmtObj *op, InplaceMode inplace_mode) final {
+  UnchangedOr<Stmt> Mutate_(const SeqStmtObj *op,
+                            InplaceMode inplace_mode) final {
     Array<Stmt> new_seq;
     new_seq.reserve(op->seq.size());
     bool changed = false;
@@ -191,7 +192,8 @@ class CPUAtomicRewriter : public StmtExprMutator {
     return SeqStmt(std::move(new_seq), op->loc);
   }
 
-  UnchangedOr<Stmt> Mutate_(const EvaluateObj *op, InplaceMode inplace_mode) final {
+  UnchangedOr<Stmt> Mutate_(const EvaluateObj *op,
+                            InplaceMode inplace_mode) final {
     // Statement position: the result (if any) is discarded, so `_ret`
     // variants lower to the same plain RMW as their base op.
     if (const auto *call = op->value.as<CallObj>()) {
@@ -223,7 +225,7 @@ class CPUAtomicRewriter : public StmtExprMutator {
     return StmtExprMutator::Mutate_(op, inplace_mode);
   }
 
- private:
+private:
   AtomicAccess ParseAtomicAccessPtr(const Expr &ptr, const char *role) {
     const auto *call = ptr.as<CallObj>();
     ICHECK(call != nullptr && call->op.same_as(tl::access_ptr()))
@@ -268,8 +270,8 @@ class CPUAtomicRewriter : public StmtExprMutator {
     AtomicAccess dst = ParseAtomicAccessPtr(call.args[0], "atomic dst");
     Array<PrimExpr> indices = MutateIndices(dst.indices);
     PrimExpr orig_val = call.args[1].as_or_throw<PrimExpr>();
-    PrimExpr value =
-        CastIfNeeded(dst.buffer.dtype(), Mutate(orig_val).ValueOrUnchanged(orig_val));
+    PrimExpr value = CastIfNeeded(dst.buffer.dtype(),
+                                  Mutate(orig_val).ValueOrUnchanged(orig_val));
 
     TensorLoad old_load(dst.buffer, indices);
     PrimVar old_var("atomic_old_" + std::to_string(atomic_old_counter_++),
@@ -295,9 +297,9 @@ class CPUAtomicRewriter : public StmtExprMutator {
             MutateIndices(ElemIndices(src.indices, k));
         PrimExpr elem = CastIfNeeded(dst.buffer.dtype(),
                                      TensorLoad(src.buffer, src_indices));
-        stores.push_back(TensorStore(
-            dst.buffer, dst_indices,
-            TensorLoad(dst.buffer, dst_indices) + elem));
+        stores.push_back(
+            TensorStore(dst.buffer, dst_indices,
+                        TensorLoad(dst.buffer, dst_indices) + elem));
       }
       if (stores.size() == 1) {
         return stores[0];
@@ -309,8 +311,8 @@ class CPUAtomicRewriter : public StmtExprMutator {
     // trailing memory_order id is intentionally ignored on a serial target.
     Array<PrimExpr> indices = MutateIndices(dst.indices);
     PrimExpr orig_val = call.args[1].as_or_throw<PrimExpr>();
-    PrimExpr value =
-        CastIfNeeded(dst.buffer.dtype(), Mutate(orig_val).ValueOrUnchanged(orig_val));
+    PrimExpr value = CastIfNeeded(dst.buffer.dtype(),
+                                  Mutate(orig_val).ValueOrUnchanged(orig_val));
     return TensorStore(
         dst.buffer, indices,
         MakeRMWCombine(rmw.kind, TensorLoad(dst.buffer, indices), value));

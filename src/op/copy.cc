@@ -18,9 +18,9 @@
 #include <tvm/runtime/logging.h>
 
 #include "builtin.h"
+#include "op/tl_ops.h"
 #include "span_utils.h"
 #include "support/check.h"
-#include "op/tl_ops.h"
 #include "support/prim_expr_utils.h"
 #include "support/printer_utils.h"
 #include "utils.h"
@@ -227,26 +227,23 @@ Stmt LowerIm2ColSIMT(const Im2ColOpNode &op, const LowerArgs &lower_args,
 
   PrimExpr k = op.c_step_ * block_k + j;
   PrimExpr m = op.nhw_step_ * block_m + i;
-  PrimExpr access_h =
-      prim::FloorDiv(prim::FloorMod(m, out_hw), out_w) *
-          IntImm::Int32(op.stride_) +
-      prim::FloorDiv(k, IntImm::Int32(op.kernel_) * c_dim) *
-          IntImm::Int32(op.dilation_) -
-      IntImm::Int32(op.padding_);
+  PrimExpr access_h = prim::FloorDiv(prim::FloorMod(m, out_hw), out_w) *
+                          IntImm::Int32(op.stride_) +
+                      prim::FloorDiv(k, IntImm::Int32(op.kernel_) * c_dim) *
+                          IntImm::Int32(op.dilation_) -
+                      IntImm::Int32(op.padding_);
   PrimExpr access_w =
       prim::FloorMod(m, out_w) * IntImm::Int32(op.stride_) +
       prim::FloorMod(prim::FloorDiv(k, c_dim), IntImm::Int32(op.kernel_)) *
           IntImm::Int32(op.dilation_) -
       IntImm::Int32(op.padding_);
 
-  PrimExpr in_bound =
-      prim::And(prim::And(access_h >= MakeZero(access_h.ty()),
-                          access_w >= MakeZero(access_w.ty())),
-                prim::And(access_h < h_dim, access_w < w_dim));
+  PrimExpr in_bound = prim::And(prim::And(access_h >= MakeZero(access_h.ty()),
+                                          access_w >= MakeZero(access_w.ty())),
+                                prim::And(access_h < h_dim, access_w < w_dim));
 
-  PrimExpr value = TensorLoad(
-      src, {prim::FloorDiv(m, out_hw), access_h, access_w,
-            prim::FloorMod(k, c_dim)});
+  PrimExpr value = TensorLoad(src, {prim::FloorDiv(m, out_hw), access_h,
+                                    access_w, prim::FloorMod(k, c_dim)});
   value = tvm::if_then_else(in_bound, value, MakeZero(dst.dtype()));
 
   Array<PrimExpr> dst_indices;
@@ -328,7 +325,8 @@ Copy::Copy(Array<Expr> args, OpAnnotations annotations) {
   node->dst_range = dst_access.region->region;
   node->SetAccessRegions({src_access, dst_access});
   node->annotations = std::move(annotations);
-  if (auto dst_block_int = TryGetIntAnnotation(node->annotations, "dst_block")) {
+  if (auto dst_block_int =
+          TryGetIntAnnotation(node->annotations, "dst_block")) {
     if (*dst_block_int != -1) {
       node->dst_block = IntImm::Int32(*dst_block_int);
     }
@@ -392,8 +390,9 @@ LoopVarRanges CopyNode::MakeIterVars() const {
         oss << "base_ranges[" << base_dim
             << "]: min=" << base_ranges[base_dim]->begin
             << ", extent=" << base_ext << "\n";
-        oss << "src_ranges[" << src_dim << "]: min=" << src_range[src_dim]->begin
-            << ", extent=" << src_ext << "\n";
+        oss << "src_ranges[" << src_dim
+            << "]: min=" << src_range[src_dim]->begin << ", extent=" << src_ext
+            << "\n";
         LOG(FATAL) << oss.str() << SpanHintSuffix({dst->loc, src->loc});
       }
       ++base_dim;
@@ -478,9 +477,9 @@ Optional<PrimExpr> CopyNode::MakePredicate(AnalyzerContext *analyzer,
 
 For CopyNode::MakeSIMTLoop(AnalyzerContext *analyzer,
                            const Map<Var, String> &dtype_tags) const {
-  Optional<String> effective_dst_tag =
-      dst_dtype_tag.has_value() ? dst_dtype_tag
-                                : GetTensorDtypeTag(dtype_tags, dst);
+  Optional<String> effective_dst_tag = dst_dtype_tag.has_value()
+                                           ? dst_dtype_tag
+                                           : GetTensorDtypeTag(dtype_tags, dst);
   if (IsFP4UnpackLoad(src, dst, effective_dst_tag)) {
     LOG(FATAL) << "SIMT copy from packed global float4_e2m1fn to unpacked "
                << "shared float4_e2m1_unpacked is not supported; use "

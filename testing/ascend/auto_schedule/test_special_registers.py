@@ -19,7 +19,16 @@ def _tensor(shape, dtype, name, scope="global"):
 
 def _root_children(mod):
     root = next(r for r in nodes(mod, ir.RegionStmt) if r.op.name == "tl.kernel_root")
-    return [s for s in root.body.seq if not (isinstance(s, ir.Bind) and isinstance(s.value, ir.Call) and isinstance(s.value.op, ir.Op) and s.value.op.name == "tirx.alloc_tensor")]
+    return [
+        s
+        for s in root.body.seq
+        if not (
+            isinstance(s, ir.Bind)
+            and isinstance(s.value, ir.Call)
+            and isinstance(s.value.op, ir.Op)
+            and s.value.op.name == "tirx.alloc_tensor"
+        )
+    ]
 
 
 def _outer_loop_children(mod):
@@ -112,7 +121,11 @@ def test_shared_special_register_writer_covers_both_cores(operation):
     if operation == "atomic":
         assert task_core_masks(after, writer_stmt.value.op.name) == {7}
     else:
-        masks = {int(t.attrs["tl.ascend_task"]["core_mask"]) for t in nodes(after, ir.RegionStmt) if "tl.ascend_task" in t.attrs and nodes(t, ir.Break)}
+        masks = {
+            int(t.attrs["tl.ascend_task"]["core_mask"])
+            for t in nodes(after, ir.RegionStmt)
+            if "tl.ascend_task" in t.attrs and nodes(t, ir.Break)
+        }
         assert masks == {7}
 
 
@@ -210,10 +223,7 @@ def test_manual_scalar_issue_order_survives_stage_ties(stages):
 @pytest.mark.parametrize("in_loop", [False, True], ids=["sequence", "loop"])
 def test_manual_pipe_order_does_not_order_distinct_physical_cores(cores, in_loop):
     sources = [_tensor((64,), "float32", f"A{i}") for i in range(2)]
-    buffers = [
-        _tensor((64,), "float32", f"tile{i}", scope="shared.l1" if core == 2 else "shared.dyn")
-        for i, core in enumerate(cores)
-    ]
+    buffers = [_tensor((64,), "float32", f"tile{i}", scope="shared.l1" if core == 2 else "shared.dyn") for i, core in enumerate(cores)]
     stages = (0, 1) if in_loop else (0, 0)
     body = seq(
         *(
@@ -302,7 +312,9 @@ def _manual_cube_mode_loop(stages, mode, *, guarded_writer=False, mixed_modes=Fa
         )
     body = seq(*units)
     if nested is not None:
-        inner = ir.For(tirx.Var("j", "int32"), 0, 2, 1, ir.ForKind.DEFAULT, ir.SeqStmt([unit(ir.Evaluate(nested), core=0, stage=0, cost=(1, 1))]))
+        inner = ir.For(
+            tirx.Var("j", "int32"), 0, 2, 1, ir.ForKind.DEFAULT, ir.SeqStmt([unit(ir.Evaluate(nested), core=0, stage=0, cost=(1, 1))])
+        )
         body = seq(body, unit(inner, core=None, stage=stages[-1]))
     loop = ir.For(i, 0, 3, 1, ir.ForKind.DEFAULT, body, annotations={"enable_offset": True})
     return kernel(unit(loop, core=None, stage=-1), buffers=[a, b, *outputs]), operations

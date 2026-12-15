@@ -19,8 +19,8 @@
 
 #include "../op/utils.h"
 #include "common/attr.h"
-#include "support/check.h"
 #include "op/tl_ops.h"
+#include "support/check.h"
 
 namespace tvm {
 namespace tl {
@@ -30,9 +30,9 @@ using namespace tirx::transform;
 
 namespace {
 
-bool IsGlobalAllocTensorBind(const Stmt& stmt) {
-  if (const auto* bind = stmt.as<BindObj>()) {
-    if (const auto* call = bind->value.as<CallObj>()) {
+bool IsGlobalAllocTensorBind(const Stmt &stmt) {
+  if (const auto *bind = stmt.as<BindObj>()) {
+    if (const auto *call = bind->value.as<CallObj>()) {
       if (call->op.same_as(tirx::alloc_tensor_op())) {
         if (auto tv = bind->var.as<TensorVar>()) {
           return IsGlobalBuffer(tv.value());
@@ -44,17 +44,17 @@ bool IsGlobalAllocTensorBind(const Stmt& stmt) {
 }
 
 class HostMainBlockFinder : public StmtExprVisitor {
- public:
+public:
   using StmtExprVisitor::Visit;
   using StmtExprVisitor::Visit_;
 
-  static bool ContainsHostMainBlock(const Stmt& body) {
+  static bool ContainsHostMainBlock(const Stmt &body) {
     auto finder = ffi::make_object<HostMainBlockFinder>();
     finder->Visit(body);
     return finder->found_;
   }
 
-  ffi::Optional<ffi::VisitInterrupt> Visit_(const RegionStmtObj* op) final {
+  ffi::Optional<ffi::VisitInterrupt> Visit_(const RegionStmtObj *op) final {
     if (IsHostMainBlock(op)) {
       found_ = true;
       return ffi::VisitInterrupt();
@@ -66,29 +66,33 @@ class HostMainBlockFinder : public StmtExprVisitor {
 };
 
 class GlobalBufferAllocationsHoister : public StmtExprMutator {
- public:
+public:
   using StmtExprMutator::Mutate;
   using StmtExprMutator::Mutate_;
 
-  explicit GlobalBufferAllocationsHoister(bool has_host_main) : has_host_main_(has_host_main) {}
+  explicit GlobalBufferAllocationsHoister(bool has_host_main)
+      : has_host_main_(has_host_main) {}
 
   static tirx::Function Apply(tirx::Function func) {
     if (!func.defined()) {
       return func;
     }
     bool has_host_main = HostMainBlockFinder::ContainsHostMainBlock(func->body);
-    auto hoister = ffi::make_object<GlobalBufferAllocationsHoister>(has_host_main);
+    auto hoister =
+        ffi::make_object<GlobalBufferAllocationsHoister>(has_host_main);
     auto body_res = hoister->Mutate(func->body, ffi::InplaceMode::kDisallow);
     SeqStmt new_body = std::move(body_res).ValueOrUnchanged(func->body);
     if (!has_host_main && !hoister->hoisted_global_allocs_.empty()) {
       ffi::Array<Stmt> merged;
-      merged.reserve(new_body->seq.size() + hoister->hoisted_global_allocs_.size());
+      merged.reserve(new_body->seq.size() +
+                     hoister->hoisted_global_allocs_.size());
       size_t idx = 0;
-      while (idx < new_body->seq.size() && new_body->seq[idx].as<BindObj>() != nullptr) {
+      while (idx < new_body->seq.size() &&
+             new_body->seq[idx].as<BindObj>() != nullptr) {
         merged.push_back(new_body->seq[idx]);
         ++idx;
       }
-      for (const Stmt& alloc_stmt : hoister->hoisted_global_allocs_) {
+      for (const Stmt &alloc_stmt : hoister->hoisted_global_allocs_) {
         merged.push_back(alloc_stmt);
       }
       hoister->hoisted_global_allocs_.clear();
@@ -103,10 +107,11 @@ class GlobalBufferAllocationsHoister : public StmtExprMutator {
     return func;
   }
 
- private:
-  static bool IsDeviceLaunchOrRootRegion(const RegionStmtObj* op) {
+private:
+  static bool IsDeviceLaunchOrRootRegion(const RegionStmtObj *op) {
     return op->op.same_as(tirx::launch_thread_op()) ||
-           op->op.same_as(tl::region_op::grid_launch()) || IsDeviceMainBlock(op);
+           op->op.same_as(tl::region_op::grid_launch()) ||
+           IsDeviceMainBlock(op);
   }
 
   bool ShouldHoistFromCurrentScope() const {
@@ -116,7 +121,8 @@ class GlobalBufferAllocationsHoister : public StmtExprMutator {
     return in_device_region_;
   }
 
-  ffi::UnchangedOr<Stmt> Mutate_(const RegionStmtObj* op, ffi::InplaceMode inplace_mode) final {
+  ffi::UnchangedOr<Stmt> Mutate_(const RegionStmtObj *op,
+                                 ffi::InplaceMode inplace_mode) final {
     if (has_host_main_ && IsHostMainBlock(op)) {
       bool prev_in_host_direct = in_host_main_direct_;
       bool prev_under_host = under_host_main_;
@@ -131,21 +137,22 @@ class GlobalBufferAllocationsHoister : public StmtExprMutator {
         if (new_body.same_as(op->body)) {
           return ffi::Unchanged();
         }
-        return RegionStmt(op->op, op->args, op->body_params, op->attrs, std::move(new_body),
-                          op->result_vars, op->loc);
+        return RegionStmt(op->op, op->args, op->body_params, op->attrs,
+                          std::move(new_body), op->result_vars, op->loc);
       }
 
-      // Insert hoisted global allocations right after any leading Bind statements
-      // in the host root block so they dominate device blocks while staying after
-      // any leading host scalar/buffer declarations.
+      // Insert hoisted global allocations right after any leading Bind
+      // statements in the host root block so they dominate device blocks while
+      // staying after any leading host scalar/buffer declarations.
       ffi::Array<Stmt> merged;
       merged.reserve(new_body->seq.size() + hoisted_global_allocs_.size());
       size_t idx = 0;
-      while (idx < new_body->seq.size() && new_body->seq[idx].as<BindObj>() != nullptr) {
+      while (idx < new_body->seq.size() &&
+             new_body->seq[idx].as<BindObj>() != nullptr) {
         merged.push_back(new_body->seq[idx]);
         ++idx;
       }
-      for (const Stmt& alloc_stmt : hoisted_global_allocs_) {
+      for (const Stmt &alloc_stmt : hoisted_global_allocs_) {
         merged.push_back(alloc_stmt);
       }
       hoisted_global_allocs_.clear();
@@ -153,7 +160,8 @@ class GlobalBufferAllocationsHoister : public StmtExprMutator {
         merged.push_back(new_body->seq[idx]);
       }
       return RegionStmt(op->op, op->args, op->body_params, op->attrs,
-                        SeqStmt(std::move(merged), new_body->loc), op->result_vars, op->loc);
+                        SeqStmt(std::move(merged), new_body->loc),
+                        op->result_vars, op->loc);
     }
 
     bool prev_in_host_direct = in_host_main_direct_;
@@ -168,7 +176,8 @@ class GlobalBufferAllocationsHoister : public StmtExprMutator {
     return res;
   }
 
-  ffi::UnchangedOr<Stmt> Mutate_(const ForObj* op, ffi::InplaceMode inplace_mode) final {
+  ffi::UnchangedOr<Stmt> Mutate_(const ForObj *op,
+                                 ffi::InplaceMode inplace_mode) final {
     bool prev = in_host_main_direct_;
     in_host_main_direct_ = false;
     auto res = StmtExprMutator::Mutate_(op, inplace_mode);
@@ -176,7 +185,8 @@ class GlobalBufferAllocationsHoister : public StmtExprMutator {
     return res;
   }
 
-  ffi::UnchangedOr<Stmt> Mutate_(const IfObj* op, ffi::InplaceMode inplace_mode) final {
+  ffi::UnchangedOr<Stmt> Mutate_(const IfObj *op,
+                                 ffi::InplaceMode inplace_mode) final {
     bool prev = in_host_main_direct_;
     in_host_main_direct_ = false;
     auto res = StmtExprMutator::Mutate_(op, inplace_mode);
@@ -184,7 +194,8 @@ class GlobalBufferAllocationsHoister : public StmtExprMutator {
     return res;
   }
 
-  ffi::UnchangedOr<Stmt> Mutate_(const WhileObj* op, ffi::InplaceMode inplace_mode) final {
+  ffi::UnchangedOr<Stmt> Mutate_(const WhileObj *op,
+                                 ffi::InplaceMode inplace_mode) final {
     bool prev = in_host_main_direct_;
     in_host_main_direct_ = false;
     auto res = StmtExprMutator::Mutate_(op, inplace_mode);
@@ -192,14 +203,15 @@ class GlobalBufferAllocationsHoister : public StmtExprMutator {
     return res;
   }
 
-  ffi::UnchangedOr<Stmt> Mutate_(const SeqStmtObj* op, ffi::InplaceMode inplace_mode) final {
+  ffi::UnchangedOr<Stmt> Mutate_(const SeqStmtObj *op,
+                                 ffi::InplaceMode inplace_mode) final {
     if (!ShouldHoistFromCurrentScope()) {
       return StmtExprMutator::Mutate_(op, inplace_mode);
     }
     ffi::Array<Stmt> new_seq;
     new_seq.reserve(op->seq.size());
     bool changed = false;
-    for (const Stmt& stmt : op->seq) {
+    for (const Stmt &stmt : op->seq) {
       if (IsGlobalAllocTensorBind(stmt)) {
         hoisted_global_allocs_.push_back(stmt);
         changed = true;
@@ -217,7 +229,8 @@ class GlobalBufferAllocationsHoister : public StmtExprMutator {
     return SeqStmt(std::move(new_seq), op->loc);
   }
 
-  ffi::UnchangedOr<Stmt> Mutate_(const BindObj* op, ffi::InplaceMode inplace_mode) final {
+  ffi::UnchangedOr<Stmt> Mutate_(const BindObj *op,
+                                 ffi::InplaceMode inplace_mode) final {
     Stmt stmt = ffi::GetRef<Stmt>(op);
     if (ShouldHoistFromCurrentScope() && IsGlobalAllocTensorBind(stmt)) {
       hoisted_global_allocs_.push_back(std::move(stmt));
@@ -233,7 +246,7 @@ class GlobalBufferAllocationsHoister : public StmtExprMutator {
   ffi::Array<Stmt> hoisted_global_allocs_;
 };
 
-}  // namespace
+} // namespace
 
 tirx::Function HoistGlobalBufferAllocations(tirx::Function func) {
   return GlobalBufferAllocationsHoister::Apply(std::move(func));
@@ -242,7 +255,8 @@ tirx::Function HoistGlobalBufferAllocations(tirx::Function func) {
 namespace transform {
 
 tvm::transform::Pass HoistGlobalBufferAllocations() {
-  auto pass_func = [](tirx::Function f, IRModule m, tvm::transform::PassContext ctx) {
+  auto pass_func = [](tirx::Function f, IRModule m,
+                      tvm::transform::PassContext ctx) {
     (void)m;
     (void)ctx;
     return ::tvm::tl::HoistGlobalBufferAllocations(std::move(f));
@@ -252,10 +266,11 @@ tvm::transform::Pass HoistGlobalBufferAllocations() {
 
 TVM_FFI_STATIC_INIT_BLOCK() {
   namespace refl = tvm::ffi::reflection;
-  refl::GlobalDef().def("tl.transform.HoistGlobalBufferAllocations", HoistGlobalBufferAllocations);
+  refl::GlobalDef().def("tl.transform.HoistGlobalBufferAllocations",
+                        HoistGlobalBufferAllocations);
 }
 
-}  // namespace transform
+} // namespace transform
 
-}  // namespace tl
-}  // namespace tvm
+} // namespace tl
+} // namespace tvm

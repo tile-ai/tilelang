@@ -72,8 +72,7 @@ PrimType APIType(const PrimType &t) {
                     DLDataTypeCode::kDLInt)) {
     return PrimType::Int(64);
   }
-  ICHECK(
-      t.MatchesCode(DLDataTypeCode::kDLFloat, DLDataTypeCode::kDLBfloat));
+  ICHECK(t.MatchesCode(DLDataTypeCode::kDLFloat, DLDataTypeCode::kDLBfloat));
   return PrimType::Float(64);
 }
 
@@ -113,8 +112,7 @@ OutputStorageInfo ResolveOutputStorage(const TensorVar &tensor) {
       << logical_dtype << " cannot use fewer bits per storage element";
   ICHECK_EQ(storage_bits % logical_bits, 0)
       << "Torch storage dtype " << storage_dtype << " for logical dtype "
-      << logical_dtype
-      << " must contain an integral number of logical values";
+      << logical_dtype << " must contain an integral number of logical values";
 
   Array<PrimExpr> storage_shape = tensor.shape();
   Optional<PrimExpr> packing_condition;
@@ -138,26 +136,27 @@ Stmt StoreFFIAny(Expr result, int type_index, Expr value) {
                     {result, IntImm::Int32(0),
                      IntImm::Int32(tirx::kTVMFFIAnyTypeIndex),
                      IntImm::Int32(type_index)})),
-      Evaluate(Call(PrimType::Int(32), tirx::abi_field_set_op(),
-                    {result, IntImm::Int32(0),
-                     IntImm::Int32(tirx::kTVMFFIAnyZeroPadding),
-                     IntImm::Int32(0)})),
-      Evaluate(Call(PrimType::Int(32), tirx::abi_field_set_op(),
-                    {result, IntImm::Int32(0),
-                     IntImm::Int32(tirx::kTVMFFIAnyUnionValue),
-                     std::move(value)})),
+      Evaluate(
+          Call(PrimType::Int(32), tirx::abi_field_set_op(),
+               {result, IntImm::Int32(0),
+                IntImm::Int32(tirx::kTVMFFIAnyZeroPadding), IntImm::Int32(0)})),
+      Evaluate(
+          Call(PrimType::Int(32), tirx::abi_field_set_op(),
+               {result, IntImm::Int32(0),
+                IntImm::Int32(tirx::kTVMFFIAnyUnionValue), std::move(value)})),
   });
 }
 
 class ReturnRewriter : public StmtExprMutator {
- public:
+public:
   using StmtExprMutator::Mutate;
   using StmtExprMutator::Mutate_;
 
   explicit ReturnRewriter(Var ret_var) : ret_var_(std::move(ret_var)) {}
 
   UnchangedOr<Any> Mutate(AnyView input, InplaceMode inplace_mode) override {
-    if (input.as<ExprObj>()) return ffi::Unchanged();
+    if (input.as<ExprObj>())
+      return ffi::Unchanged();
     return StmtExprMutator::Mutate(input, inplace_mode);
   }
 
@@ -167,18 +166,22 @@ class ReturnRewriter : public StmtExprMutator {
         node->kind == ForKind::kParallel &&
         !(prim::IsOne(Range::GetExtentFromBeginEnd(node->begin, node->end)) &&
           node->HasTrivialStep() && node->annotations.empty());
-    if (is_parallel) in_parallel_ += 1;
+    if (is_parallel)
+      in_parallel_ += 1;
     auto ret = StmtExprMutator::Mutate_(node, inplace_mode);
-    if (is_parallel) in_parallel_ -= 1;
+    if (is_parallel)
+      in_parallel_ -= 1;
     return ret;
   }
 
   UnchangedOr<Stmt> Mutate_(const RegionStmtObj *node,
                             InplaceMode inplace_mode) override {
     bool is_parallel = node->op.same_as(tirx::parallel_launch_op());
-    if (is_parallel) in_parallel_ += 1;
+    if (is_parallel)
+      in_parallel_ += 1;
     auto ret = StmtExprMutator::Mutate_(node, inplace_mode);
-    if (is_parallel) in_parallel_ -= 1;
+    if (is_parallel)
+      in_parallel_ -= 1;
     return ret;
   }
 
@@ -186,26 +189,27 @@ class ReturnRewriter : public StmtExprMutator {
                             InplaceMode inplace_mode) override {
     (void)inplace_mode;
     ICHECK_EQ(in_parallel_, 0) << "Return cannot be used in parallel scope.";
-    return Return(
-        Call(PrimType::Int(32), tirx::store_return_op(),
-             {ret_var_, node->value}),
-        node->loc);
+    return Return(Call(PrimType::Int(32), tirx::store_return_op(),
+                       {ret_var_, node->value}),
+                  node->loc);
   }
 
- private:
+private:
   Var ret_var_;
   int in_parallel_{0};
 };
 
 class SubroutineCallRewriter : public StmtExprMutator {
- public:
+public:
   using StmtExprMutator::Mutate;
   using StmtExprMutator::Mutate_;
 
   static Optional<Stmt> Apply(const Map<GlobalVar, String> &packed_func_methods,
                               Stmt stmt) {
-    auto rewriter = ffi::make_object<SubroutineCallRewriter>(packed_func_methods);
-    stmt = rewriter->Mutate(stmt, InplaceMode::kDisallow).ValueOrUnchanged(stmt);
+    auto rewriter =
+        ffi::make_object<SubroutineCallRewriter>(packed_func_methods);
+    stmt =
+        rewriter->Mutate(stmt, InplaceMode::kDisallow).ValueOrUnchanged(stmt);
     if (rewriter->made_change_) {
       return stmt;
     }
@@ -216,7 +220,7 @@ class SubroutineCallRewriter : public StmtExprMutator {
       const Map<GlobalVar, String> &packed_func_methods)
       : packed_func_methods_(packed_func_methods) {}
 
- private:
+private:
   UnchangedOr<Expr> Mutate_(const CallObj *op,
                             InplaceMode inplace_mode) override {
     auto node = StmtExprMutator::Mutate_(op, inplace_mode)
@@ -252,14 +256,16 @@ struct AssumeRuntimeCheck {
 };
 
 class AssumeRuntimeCheckExtractor : public StmtExprMutator {
- public:
+public:
   using StmtExprMutator::Mutate;
   using StmtExprMutator::Mutate_;
 
   static SeqStmt Extract(const SeqStmt &body,
                          std::vector<AssumeRuntimeCheck> *runtime_checks) {
-    auto extractor = ffi::make_object<AssumeRuntimeCheckExtractor>(runtime_checks);
-    return extractor->Mutate(body, InplaceMode::kDisallow).ValueOrUnchanged(body);
+    auto extractor =
+        ffi::make_object<AssumeRuntimeCheckExtractor>(runtime_checks);
+    return extractor->Mutate(body, InplaceMode::kDisallow)
+        .ValueOrUnchanged(body);
   }
 
   explicit AssumeRuntimeCheckExtractor(
@@ -267,7 +273,8 @@ class AssumeRuntimeCheckExtractor : public StmtExprMutator {
       : runtime_checks_(runtime_checks) {}
 
   UnchangedOr<Any> Mutate(AnyView input, InplaceMode inplace_mode) override {
-    if (input.as<ExprObj>()) return ffi::Unchanged();
+    if (input.as<ExprObj>())
+      return ffi::Unchanged();
     return StmtExprMutator::Mutate(input, inplace_mode);
   }
 
@@ -323,7 +330,7 @@ class AssumeRuntimeCheckExtractor : public StmtExprMutator {
     return res;
   }
 
- private:
+private:
   std::vector<AssumeRuntimeCheck> *runtime_checks_;
   int conditional_scope_depth_{0};
 };
@@ -419,7 +426,7 @@ bool HasNonzeroAttr(const tirx::Function &func, const char *key) {
   return false;
 }
 
-}  // namespace
+} // namespace
 
 inline Stmt MakeAssertEQ(PrimExpr lhs, PrimExpr rhs, const std::string &msg) {
   return AssertStmt(lhs == rhs, StringImm("RuntimeError"),
@@ -427,8 +434,9 @@ inline Stmt MakeAssertEQ(PrimExpr lhs, PrimExpr rhs, const std::string &msg) {
 }
 
 inline Stmt MakeAssertNotNull(Expr ptr, const std::string &msg) {
-  PrimExpr isnull = Call(PrimType::Bool(), tirx::isnullptr_op(), {std::move(ptr)})
-                        .as_or_throw<PrimExpr>();
+  PrimExpr isnull =
+      Call(PrimType::Bool(), tirx::isnullptr_op(), {std::move(ptr)})
+          .as_or_throw<PrimExpr>();
   return AssertStmt(prim::Not(isnull), StringImm("RuntimeError"),
                     Array<StringImm>({StringImm(msg)}));
 }
@@ -485,10 +493,9 @@ std::vector<int> GetCalleeAllocatedOutputIndices(const tirx::Function &func) {
     ICHECK_GE(index, 0) << kTileLangOutIdx << " index " << *val
                         << " is out of range for a function with " << num_params
                         << " parameters";
-    ICHECK_LT(index, num_params)
-        << kTileLangOutIdx << " index " << *val
-        << " is out of range for a function with " << num_params
-        << " parameters";
+    ICHECK_LT(index, num_params) << kTileLangOutIdx << " index " << *val
+                                 << " is out of range for a function with "
+                                 << num_params << " parameters";
     ICHECK(seen.insert(index).second)
         << kTileLangOutIdx << " contains duplicate index " << *val;
 
@@ -501,9 +508,9 @@ std::vector<int> GetCalleeAllocatedOutputIndices(const tirx::Function &func) {
   return indices;
 }
 
-tirx::Function MakePackedAPI(
-    tirx::Function func,
-    const std::vector<int> &callee_allocated_output_indices) {
+tirx::Function
+MakePackedAPI(tirx::Function func,
+              const std::vector<int> &callee_allocated_output_indices) {
   auto global_symbol = RequiresPackedAPI(func);
   if (!global_symbol.has_value()) {
     return func;
@@ -520,8 +527,8 @@ tirx::Function MakePackedAPI(
     ICHECK(opt.has_value())
         << "MakePackedAPI required the function to be annotated with "
            "tvm::attr::kTarget ("
-        << tvm::attr::kTarget.name
-        << "), but the function only has attributes " << func->attrs;
+        << tvm::attr::kTarget.name << "), but the function only has attributes "
+        << func->attrs;
     return opt.value();
   }();
   int target_device_type = target->GetTargetDeviceType();
@@ -535,9 +542,8 @@ tirx::Function MakePackedAPI(
 
   auto *func_ptr = func.CopyOnWrite();
   std::vector<AssumeRuntimeCheck> assume_runtime_checks;
-  func_ptr->body =
-      AssumeRuntimeCheckExtractor::Extract(func_ptr->body,
-                                           &assume_runtime_checks);
+  func_ptr->body = AssumeRuntimeCheckExtractor::Extract(func_ptr->body,
+                                                        &assume_runtime_checks);
 
   int num_args = static_cast<int>(func_ptr->params.size());
   if (use_callee_allocated_output_abi) {
@@ -660,11 +666,10 @@ tirx::Function MakePackedAPI(
     Var param = func_ptr->params[i];
     PrimVar type_index(std::string(param->name) + ".type_index",
                        PrimType::Int(32));
-    seq_init.push_back(Bind(
-        type_index,
-        Call(PrimType::Int(32), tirx::abi_field_get_op(),
-             {v_packed_args, IntImm::Int32(packed_arg_index),
-              IntImm::Int32(tirx::kTVMFFIAnyTypeIndex)})));
+    seq_init.push_back(
+        Bind(type_index, Call(PrimType::Int(32), tirx::abi_field_get_op(),
+                              {v_packed_args, IntImm::Int32(packed_arg_index),
+                               IntImm::Int32(tirx::kTVMFFIAnyTypeIndex)})));
 
     if (auto tv_opt = param.as<TensorVar>()) {
       TensorVar tensor = tv_opt.value();
@@ -676,8 +681,7 @@ tirx::Function MakePackedAPI(
               type_index == IntImm::Int32(TypeIndex::kTVMFFIOpaquePtr) ||
               type_index == IntImm::Int32(TypeIndex::kTVMFFIDLTensorPtr) ||
               type_index >= IntImm::Int32(TypeIndex::kTVMFFIStaticObjectBegin),
-          StringImm("RuntimeError"),
-          Array<StringImm>({StringImm(msg.str())})));
+          StringImm("RuntimeError"), Array<StringImm>({StringImm(msg.str())})));
 
       const int64_t object_cell_offset = sizeof(TVMFFIObject);
       static_assert(object_cell_offset == 24);
@@ -685,10 +689,10 @@ tirx::Function MakePackedAPI(
       Expr handle_from_tensor =
           Call(PtrType::VoidPtrType(), tirx::handle_add_byte_offset_op(),
                {raw_ptr, IntImm::Int64(object_cell_offset)});
-      Expr arg_value = Call(
-          PtrType::VoidPtrType(), prim::if_then_else_op(),
-          {type_index == IntImm::Int32(TypeIndex::kTVMFFITensor),
-           handle_from_tensor, raw_ptr});
+      Expr arg_value =
+          Call(PtrType::VoidPtrType(), prim::if_then_else_op(),
+               {type_index == IntImm::Int32(TypeIndex::kTVMFFITensor),
+                handle_from_tensor, raw_ptr});
 
       Var handle(std::string(tensor->name) + "_handle", PtrType::VoidPtrType());
       var_def.emplace_back(arg_value, handle);
@@ -714,18 +718,17 @@ tirx::Function MakePackedAPI(
               type_index == IntImm::Int32(TypeIndex::kTVMFFIOpaquePtr) ||
               type_index == IntImm::Int32(TypeIndex::kTVMFFIDLTensorPtr) ||
               type_index >= IntImm::Int32(TypeIndex::kTVMFFIStaticObjectBegin),
-          StringImm("RuntimeError"),
-          Array<StringImm>({StringImm(msg.str())})));
+          StringImm("RuntimeError"), Array<StringImm>({StringImm(msg.str())})));
 
       const int64_t object_cell_offset = sizeof(TVMFFIObject);
       Expr raw_ptr = f_load_ptr_arg(packed_arg_index);
       Expr handle_from_tensor =
           Call(PtrType::VoidPtrType(), tirx::handle_add_byte_offset_op(),
                {raw_ptr, IntImm::Int64(object_cell_offset)});
-      Expr arg_value = Call(
-          PtrType::VoidPtrType(), prim::if_then_else_op(),
-          {type_index == IntImm::Int32(TypeIndex::kTVMFFITensor),
-           handle_from_tensor, raw_ptr});
+      Expr arg_value =
+          Call(PtrType::VoidPtrType(), prim::if_then_else_op(),
+               {type_index == IntImm::Int32(TypeIndex::kTVMFFITensor),
+                handle_from_tensor, raw_ptr});
       if (!arg_value->ty.same_as(param->ty)) {
         arg_value = tirx::reinterpret(param->ty, arg_value);
       }
@@ -737,35 +740,35 @@ tirx::Function MakePackedAPI(
         std::ostringstream msg;
         msg << "kernel " << name_hint << " scalar " << param->name
             << " expected boolean";
-        seq_init.emplace_back(AssertStmt(
-            type_index == IntImm::Int32(TypeIndex::kTVMFFIBool) ||
-                type_index == IntImm::Int32(TypeIndex::kTVMFFIInt),
-            StringImm("RuntimeError"),
-            Array<StringImm>({StringImm(msg.str())})));
-        arg_value = prim::cast(
-            f_load_prim_arg(PrimType::Int(64), packed_arg_index),
-            PrimType::Bool());
+        seq_init.emplace_back(
+            AssertStmt(type_index == IntImm::Int32(TypeIndex::kTVMFFIBool) ||
+                           type_index == IntImm::Int32(TypeIndex::kTVMFFIInt),
+                       StringImm("RuntimeError"),
+                       Array<StringImm>({StringImm(msg.str())})));
+        arg_value =
+            prim::cast(f_load_prim_arg(PrimType::Int(64), packed_arg_index),
+                       PrimType::Bool());
       } else if (IsIntType(dtype) || IsUIntType(dtype)) {
         std::ostringstream msg;
         msg << "kernel " << name_hint << " scalar " << param->name
             << " expected integer";
-        seq_init.emplace_back(AssertStmt(
-            type_index == IntImm::Int32(TypeIndex::kTVMFFIInt) ||
-                type_index == IntImm::Int32(TypeIndex::kTVMFFIBool),
-            StringImm("RuntimeError"),
-            Array<StringImm>({StringImm(msg.str())})));
+        seq_init.emplace_back(
+            AssertStmt(type_index == IntImm::Int32(TypeIndex::kTVMFFIInt) ||
+                           type_index == IntImm::Int32(TypeIndex::kTVMFFIBool),
+                       StringImm("RuntimeError"),
+                       Array<StringImm>({StringImm(msg.str())})));
         arg_value = f_load_prim_arg(dtype, packed_arg_index);
       } else {
         ICHECK(IsFloatType(dtype));
         std::ostringstream msg;
         msg << "kernel " << name_hint << " scalar " << param->name
             << " expected float";
-        seq_init.emplace_back(AssertStmt(
-            type_index == IntImm::Int32(TypeIndex::kTVMFFIFloat) ||
-                type_index == IntImm::Int32(TypeIndex::kTVMFFIInt) ||
-                type_index == IntImm::Int32(TypeIndex::kTVMFFIBool),
-            StringImm("RuntimeError"),
-            Array<StringImm>({StringImm(msg.str())})));
+        seq_init.emplace_back(
+            AssertStmt(type_index == IntImm::Int32(TypeIndex::kTVMFFIFloat) ||
+                           type_index == IntImm::Int32(TypeIndex::kTVMFFIInt) ||
+                           type_index == IntImm::Int32(TypeIndex::kTVMFFIBool),
+                       StringImm("RuntimeError"),
+                       Array<StringImm>({StringImm(msg.str())})));
         arg_value = prim::Select(
             type_index == IntImm::Int32(TypeIndex::kTVMFFIFloat),
             f_load_prim_arg(dtype, packed_arg_index),
@@ -780,11 +783,10 @@ tirx::Function MakePackedAPI(
   if (use_callee_allocated_output_abi) {
     const int anchor_index = packed_arg_index++;
     PrimVar anchor_type_index("allocator_anchor.type_index", PrimType::Int(32));
-    seq_init.push_back(Bind(
-        anchor_type_index,
-        Call(PrimType::Int(32), tirx::abi_field_get_op(),
-             {v_packed_args, IntImm::Int32(anchor_index),
-              IntImm::Int32(tirx::kTVMFFIAnyTypeIndex)})));
+    seq_init.push_back(Bind(anchor_type_index,
+                            Call(PrimType::Int(32), tirx::abi_field_get_op(),
+                                 {v_packed_args, IntImm::Int32(anchor_index),
+                                  IntImm::Int32(tirx::kTVMFFIAnyTypeIndex)})));
     seq_init.emplace_back(AssertStmt(
         anchor_type_index == IntImm::Int32(TypeIndex::kTVMFFITensor),
         StringImm("RuntimeError"),
@@ -846,18 +848,16 @@ tirx::Function MakePackedAPI(
         num_outputs == 1 ? num_outputs : 2 * num_outputs;
     int num_output_dims = 0;
     for (int param_index : callee_allocated_output_indices) {
-      TensorVar tensor =
-          func_ptr->params[param_index].as_or_throw<TensorVar>();
+      TensorVar tensor = func_ptr->params[param_index].as_or_throw<TensorVar>();
       output_storage_info.push_back(ResolveOutputStorage(tensor));
       num_output_dims +=
           static_cast<int>(output_storage_info.back().shape.size());
     }
 
-    output_allocation.push_back(
-        Bind(output_storage,
-             Call(PtrType::VoidPtrType(), tirx::stack_alloca_op(),
-                  {StringImm("tvm_ffi_any"),
-                   IntImm::Int32(num_storage_cells)})));
+    output_allocation.push_back(Bind(
+        output_storage,
+        Call(PtrType::VoidPtrType(), tirx::stack_alloca_op(),
+             {StringImm("tvm_ffi_any"), IntImm::Int32(num_storage_cells)})));
     output_allocation.push_back(
         Bind(output_shape_storage,
              Call(PtrType::VoidPtrType(), tirx::stack_alloca_op(),
@@ -895,8 +895,7 @@ tirx::Function MakePackedAPI(
     for (int output_ordinal = 0; output_ordinal < num_outputs;
          ++output_ordinal) {
       int param_index = callee_allocated_output_indices[output_ordinal];
-      TensorVar tensor =
-          func_ptr->params[param_index].as_or_throw<TensorVar>();
+      TensorVar tensor = func_ptr->params[param_index].as_or_throw<TensorVar>();
       const OutputStorageInfo &storage_info =
           output_storage_info[output_ordinal];
 
@@ -957,8 +956,8 @@ tirx::Function MakePackedAPI(
           Call(PtrType::VoidPtrType(), tirx::handle_add_byte_offset_op(),
                {output_storage,
                 IntImm::Int64(output_ordinal * kAnySize + kAnyValueOffset)});
-      PrimVar allocation_status(std::string(tensor->name) + ".allocation_status",
-                                PrimType::Int(32));
+      PrimVar allocation_status(
+          std::string(tensor->name) + ".allocation_status", PrimType::Int(32));
       output_allocation.push_back(Bind(
           allocation_status,
           Call(PrimType::Int(32), tirx::call_extern_op(),
@@ -970,9 +969,9 @@ tirx::Function MakePackedAPI(
             Call(PtrType::VoidPtrType(), tirx::abi_field_get_op(),
                  {output_storage, IntImm::Int32(previous),
                   IntImm::Int32(tirx::kTVMFFIAnyUnionValue)});
-        allocation_failure_cleanup.push_back(Evaluate(
-            Call(PrimType::Int(32), tirx::call_extern_op(),
-                 {StringImm("TVMFFIObjectDecRef"), previous_handle})));
+        allocation_failure_cleanup.push_back(
+            Evaluate(Call(PrimType::Int(32), tirx::call_extern_op(),
+                          {StringImm("TVMFFIObjectDecRef"), previous_handle})));
       }
       allocation_failure_cleanup.push_back(
           Evaluate(Call(PrimType::Void(), tirx::throw_last_error_op(), {})));
@@ -1017,26 +1016,26 @@ tirx::Function MakePackedAPI(
             arg_cell, TypeIndex::kTVMFFITensor, output_object_handles[i]));
       }
 
-      callee_allocated_output_return.push_back(Evaluate(Call(
-          PrimType::Void(), tirx::call_packed_lowered_op(),
-          {StringImm("ffi.Array"), array_args, IntImm::Int32(0),
-           IntImm::Int32(num_outputs), v_result, IntImm::Int32(0)})));
+      callee_allocated_output_return.push_back(Evaluate(
+          Call(PrimType::Void(), tirx::call_packed_lowered_op(),
+               {StringImm("ffi.Array"), array_args, IntImm::Int32(0),
+                IntImm::Int32(num_outputs), v_result, IntImm::Int32(0)})));
       for (const Expr &output_object : output_object_handles) {
-        callee_allocated_output_return.push_back(Evaluate(
-            Call(PrimType::Int(32), tirx::call_extern_op(),
-                 {StringImm("TVMFFIObjectDecRef"), output_object})));
+        callee_allocated_output_return.push_back(
+            Evaluate(Call(PrimType::Int(32), tirx::call_extern_op(),
+                          {StringImm("TVMFFIObjectDecRef"), output_object})));
       }
     }
     callee_allocated_output_return.push_back(Return(IntImm::Int32(0)));
   }
 
   // Update calling convention, host target, and FFI global symbol prefix.
-  func = WithAttrs(
-      std::move(func),
-      {{tvm::attr::kCallingConv.name, CallingConv::kCPackedFunc},
-       {tvm::attr::kTarget.name, target_host},
-       {tvm::attr::kGlobalSymbol.name,
-        ffi::symbol::tvm_ffi_symbol_prefix + global_symbol.value()}});
+  func =
+      WithAttrs(std::move(func),
+                {{tvm::attr::kCallingConv.name, CallingConv::kCPackedFunc},
+                 {tvm::attr::kTarget.name, target_host},
+                 {tvm::attr::kGlobalSymbol.name,
+                  ffi::symbol::tvm_ffi_symbol_prefix + global_symbol.value()}});
   func_ptr = func.CopyOnWrite();
 
   bool need_set_device = vmap.count(device_id.get()) > 0;
@@ -1048,26 +1047,26 @@ tirx::Function MakePackedAPI(
     Array<Stmt> check_and_body;
     check_and_body.reserve(assume_runtime_checks.size() + 1);
     for (const AssumeRuntimeCheck &chk : assume_runtime_checks) {
-      check_and_body.push_back(AssertStmt(
-          chk.condition, StringImm("RuntimeError"), chk.message_parts, chk.loc));
+      check_and_body.push_back(AssertStmt(chk.condition,
+                                          StringImm("RuntimeError"),
+                                          chk.message_parts, chk.loc));
     }
     FlattenAppend(body, &check_and_body);
     body = SeqStmt(std::move(check_and_body));
   }
 
-  body = RegionStmt(tirx::compute_scope_op(),
-                    {StringImm(name_hint + "_compute_")}, {}, DictAttrs(),
-                    SeqStmt(std::move(body)));
+  body =
+      RegionStmt(tirx::compute_scope_op(), {StringImm(name_hint + "_compute_")},
+                 {}, DictAttrs(), SeqStmt(std::move(body)));
 
   // Set device context inside compute launch.
   if (need_set_device) {
     if (runtime::DeviceAPI::NeedSetDevice(target_device_type)) {
       PrimVar status("set_device_status", PrimType::Int(32));
-      Stmt set_device =
-          Bind(status,
-               Call(PrimType::Int(32), tirx::call_extern_op(),
-                    {StringImm("TVMBackendSetDevice"), device_type,
-                     device_id}));
+      Stmt set_device = Bind(
+          status,
+          Call(PrimType::Int(32), tirx::call_extern_op(),
+               {StringImm("TVMBackendSetDevice"), device_type, device_id}));
       Stmt check_status =
           If(status != IntImm::Int32(0),
              SeqStmt({Evaluate(
@@ -1089,10 +1088,10 @@ tirx::Function MakePackedAPI(
 
   // Wrap declarations & output allocations & input assertions matching
   // tvm-tirx's MakePackedAPI / LowerFFIABI layout.
-  body = AppendStmts(
-      {binder.DeclTensors(), output_allocation, output_binder.InitNest(),
-       output_binder.Asserts(), output_binder.DeclTensors()},
-      body);
+  body = AppendStmts({binder.DeclTensors(), output_allocation,
+                      output_binder.InitNest(), output_binder.Asserts(),
+                      output_binder.DeclTensors()},
+                     body);
 
   if (need_set_device) {
     body = RegionStmt(tirx::device_context_op(), {device_type, device_id}, {},
@@ -1134,11 +1133,12 @@ tvm::transform::Pass MakePackedAPI() {
     for (const auto &[gvar, base_func] : mptr->functions) {
       if (auto opt = base_func.as<tirx::Function>()) {
         auto func = opt.value();
-        if (func->GetAttr(tvm::attr::kDeclaration).value_or(false)) continue;
+        if (func->GetAttr(tvm::attr::kDeclaration).value_or(false))
+          continue;
         auto orig_func = func;
 
-        if (auto body =
-                SubroutineCallRewriter::Apply(packed_func_methods, func->body)) {
+        if (auto body = SubroutineCallRewriter::Apply(packed_func_methods,
+                                                      func->body)) {
           func.CopyOnWrite()->body = SeqStmt(body.value());
         }
 
@@ -1168,5 +1168,5 @@ TVM_FFI_STATIC_INIT_BLOCK() {
                         []() { return MakePackedAPI(); });
 }
 
-}  // namespace tl
-}  // namespace tvm
+} // namespace tl
+} // namespace tvm

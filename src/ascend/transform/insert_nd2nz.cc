@@ -32,9 +32,9 @@
 #include "ascend/op/utils.h"
 #include "op/copy.h"
 #include "op/operator.h"
+#include "op/tl_ops.h"
 #include "op/utils.h"
 #include "support/check.h"
-#include "op/tl_ops.h"
 #include "support/prim_expr_utils.h"
 #include "transform/common/attr.h"
 
@@ -87,8 +87,7 @@ PrimExpr ExtentProduct(const ffi::Array<PrimExpr> &extents) {
 }
 
 Expr MakeTLAccessPtr(const TensorVar &buffer, const ffi::Array<Range> &ranges,
-                     const ffi::Array<PrimExpr> &pointer_extents,
-                     int rw_mask) {
+                     const ffi::Array<PrimExpr> &pointer_extents, int rw_mask) {
   ICHECK_EQ(ranges.size(), buffer.shape().size());
   ICHECK_EQ(pointer_extents.size(), ranges.size());
   ffi::Array<PrimExpr> mins;
@@ -119,8 +118,9 @@ bool IsCanonicalNZLayout(const Layout &layout, const TensorVar &buffer) {
 }
 
 Stmt MakeAllocTensorStmt(const TensorVar &tv) {
-  return Bind(tv, Call(tv.ty(), tirx::alloc_tensor_op(), {}, std::nullopt,
-                       {tv.ty()}, tv->loc),
+  return Bind(tv,
+              Call(tv.ty(), tirx::alloc_tensor_op(), {}, std::nullopt,
+                   {tv.ty()}, tv->loc),
               tv->loc);
 }
 
@@ -280,17 +280,15 @@ private:
     return {std::move(src_dtype), std::move(dst_dtype)};
   }
 
-  PrimExpr NZPitch(const TensorVar &buffer,
-                   const ffi::Array<Range> &ranges) {
+  PrimExpr NZPitch(const TensorVar &buffer, const ffi::Array<Range> &ranges) {
     auto layout = LayoutFor(buffer);
     if (!layout.has_value() || !IsNZBuffer(buffer))
       TVM_FFI_THROW(ValueError)
-          << "NZ copy requires a compact NZ or MajorK layout: "
-          << buffer->name;
+          << "NZ copy requires a compact NZ or MajorK layout: " << buffer->name;
     ValidateRegionInBounds(buffer, ranges, "NZ");
     for (size_t i = 0; i + 2 < ranges.size(); ++i)
-      if (!GetSyncedAnalyzer()->CanProveEqual(
-              ranges[i]->extent, MakeOne(ranges[i]->extent.ty())))
+      if (!GetSyncedAnalyzer()->CanProveEqual(ranges[i]->extent,
+                                              MakeOne(ranges[i]->extent.ty())))
         TVM_FFI_THROW(ValueError)
             << "NZ copy leading region extents must all be 1";
     int c0 = AscendC0(buffer.dtype().bits());
@@ -307,9 +305,8 @@ private:
         !GetSyncedAnalyzer()->CanProveEqual(
             tvm::floormod(ranges.back()->extent, c0_last_ext),
             MakeZero(ranges.back()->extent.ty())) ||
-        !GetSyncedAnalyzer()->CanProveEqual(
-            tvm::floormod(elem_offset, c0_off),
-            MakeZero(elem_offset.ty())))
+        !GetSyncedAnalyzer()->CanProveEqual(tvm::floormod(elem_offset, c0_off),
+                                            MakeZero(elem_offset.ty())))
       TVM_FFI_THROW(ValueError) << "NZ copy requires C0-aligned column starts, "
                                    "widths, and base offsets";
     PrimExpr pitch = buffer.shape()[buffer.shape().size() - 2];
@@ -336,13 +333,13 @@ private:
       rows = prim::cast(rows, idx_ty);
     }
     ffi::Array<PrimExpr> extents(ranges.size(), MakeOne(idx_ty));
-    extents.Set(extents.size() - 1,
-                GetSyncedAnalyzer()->Simplify(
-                    ((tvm::floordiv(cols, MakeConst(idx_ty, c0)) -
-                      MakeOne(idx_ty)) *
-                         pitch +
-                     rows) *
-                    MakeConst(idx_ty, c0)));
+    extents.Set(
+        extents.size() - 1,
+        GetSyncedAnalyzer()->Simplify(
+            ((tvm::floordiv(cols, MakeConst(idx_ty, c0)) - MakeOne(idx_ty)) *
+                 pitch +
+             rows) *
+            MakeConst(idx_ty, c0)));
     return MakeTLAccessPtr(buffer, ranges, extents, mask);
   }
 
@@ -422,10 +419,10 @@ private:
     size_t dst_ndim = copy.dst_range.size();
     PrimExpr rows = copy.src_range[src_ndim - 2]->extent;
     PrimExpr cols = copy.src_range[src_ndim - 1]->extent;
-    if (!GetSyncedAnalyzer()->CanProveEqual(copy.dst_range[dst_ndim - 2]->extent,
-                                            rows) ||
-        !GetSyncedAnalyzer()->CanProveEqual(copy.dst_range[dst_ndim - 1]->extent,
-                                            cols)) {
+    if (!GetSyncedAnalyzer()->CanProveEqual(
+            copy.dst_range[dst_ndim - 2]->extent, rows) ||
+        !GetSyncedAnalyzer()->CanProveEqual(
+            copy.dst_range[dst_ndim - 1]->extent, cols)) {
       TVM_FFI_THROW(ValueError)
           << "UB ND->NZ source/destination logical regions must match.";
     }
@@ -447,8 +444,7 @@ private:
     }
     PrimExpr dst_pitch = NZPitch(copy.dst, copy.dst_range);
     Expr src_ptr = MakeTLAccessPtr(copy.src, copy.src_range, kAccessRead);
-    Expr dst_ptr =
-        NZPointer(copy.dst, copy.dst_range, dst_pitch, kAccessWrite);
+    Expr dst_ptr = NZPointer(copy.dst, copy.dst_range, dst_pitch, kAccessWrite);
     return Intrinsic(ascend_nd2nz_scatter(),
                      {src_ptr, dst_ptr, rows, cols, dst_pitch,
                       StringImm(src_dtype), StringImm(dst_dtype)},
@@ -470,8 +466,8 @@ private:
     size_t src_ndim = copy.src_range.size();
     PrimExpr rows = copy.dst_range[dst_ndim - 2]->extent;
     PrimExpr cols = copy.dst_range[dst_ndim - 1]->extent;
-    if (!GetSyncedAnalyzer()->CanProveEqual(copy.src_range[src_ndim - 2]->extent,
-                                            rows) ||
+    if (!GetSyncedAnalyzer()->CanProveEqual(
+            copy.src_range[src_ndim - 2]->extent, rows) ||
         !GetSyncedAnalyzer()->CanProveEqual(copy.src_range.back()->extent,
                                             cols))
       TVM_FFI_THROW(ValueError)
@@ -480,8 +476,7 @@ private:
         prim::IsZero(GetSyncedAnalyzer()->Simplify(cols)))
       return Stmt(Evaluate(0));
     PrimExpr dst_pitch = NZPitch(copy.dst, copy.dst_range);
-    Expr dst_ptr =
-        NZPointer(copy.dst, copy.dst_range, dst_pitch, kAccessWrite);
+    Expr dst_ptr = NZPointer(copy.dst, copy.dst_range, dst_pitch, kAccessWrite);
     std::string dst_dtype = Nd2NzDTypeName(copy.dst.dtype());
     auto make_post_copy = [&](Expr source_ptr, PrimExpr src_pitch) {
       return Intrinsic(ascend_nd2nz_post_copy(),
@@ -535,20 +530,17 @@ private:
     pending_allocs_.back().push_back(scratch);
     ffi::Array<Range> scratch_ranges{
         Range::FromMinExtent(MakeZero(scratch_extent.ty()), scratch_extent)};
-    Expr scratch_write =
-        MakeTLAccessPtr(scratch, scratch_ranges, kAccessWrite);
-    Expr scratch_read =
-        MakeTLAccessPtr(scratch, scratch_ranges, kAccessRead);
-    Stmt scatter = Intrinsic(
-        ascend_nd2nz_scatter(),
-        {src_ptr, scratch_write, rows, cols,
-         GetSyncedAnalyzer()->Simplify(scratch_pitch), StringImm(src_dtype),
-         StringImm(checked_dst_dtype)},
-        true);
+    Expr scratch_write = MakeTLAccessPtr(scratch, scratch_ranges, kAccessWrite);
+    Expr scratch_read = MakeTLAccessPtr(scratch, scratch_ranges, kAccessRead);
+    Stmt scatter =
+        Intrinsic(ascend_nd2nz_scatter(),
+                  {src_ptr, scratch_write, rows, cols,
+                   GetSyncedAnalyzer()->Simplify(scratch_pitch),
+                   StringImm(src_dtype), StringImm(checked_dst_dtype)},
+                  true);
     return Stmt(SeqStmt(
-        {scatter,
-         make_post_copy(scratch_read,
-                        GetSyncedAnalyzer()->Simplify(scratch_pitch))}));
+        {scatter, make_post_copy(scratch_read, GetSyncedAnalyzer()->Simplify(
+                                                   scratch_pitch))}));
   }
 
   void ValidatePostCopyPointer(const Expr &pointer, int64_t span_bytes,
@@ -587,8 +579,7 @@ private:
     PrimExpr capacity = MakeConst(i64, 1);
     PrimExpr stride = MakeConst(i64, 1);
     for (size_t i = shape.size(); i-- > 0;) {
-      PrimExpr step =
-          strides.empty() ? stride : prim::cast(strides[i], i64);
+      PrimExpr step = strides.empty() ? stride : prim::cast(strides[i], i64);
       offset = offset + prim::cast(indices[i], i64) * step;
       capacity =
           capacity + (prim::cast(shape[i], i64) - MakeConst(i64, 1)) * step;
@@ -609,8 +600,7 @@ private:
           << "NZ post-copy requires a 32-byte-aligned pointer: "
           << buffer->name;
     if (!GetSyncedAnalyzer()->CanProve(
-            address_bytes >= MakeConst(i64, 0) &&
-            offset >= MakeConst(i64, 0) &&
+            address_bytes >= MakeConst(i64, 0) && offset >= MakeConst(i64, 0) &&
             offset + MakeConst(i64, span_bytes / element_bytes) <= capacity))
       TVM_FFI_THROW(ValueError)
           << "NZ post-copy physical span exceeds pointer buffer capacity: "
@@ -633,16 +623,14 @@ private:
     ffi::Array<Range> ranges;
     for (size_t i = 0; i < ndim; ++i) {
       PrimExpr idx = load->indices[i];
-      PrimExpr extent = MakeConst(
-          idx.ty(), i + 2 == ndim ? geometry.rows
-                    : i + 1 == ndim ? geometry.cols
-                                    : 1);
+      PrimExpr extent = MakeConst(idx.ty(), i + 2 == ndim   ? geometry.rows
+                                            : i + 1 == ndim ? geometry.cols
+                                                            : 1);
       if (!GetSyncedAnalyzer()->CanProve(
               idx >= MakeZero(idx.ty()) &&
-              idx + extent <=
-                  (buffer.shape()[i].ty() == idx.ty()
-                       ? buffer.shape()[i]
-                       : prim::cast(buffer.shape()[i], idx.ty()))))
+              idx + extent <= (buffer.shape()[i].ty() == idx.ty()
+                                   ? buffer.shape()[i]
+                                   : prim::cast(buffer.shape()[i], idx.ty()))))
         return false;
       ranges.push_back(Range::FromMinExtent(idx, extent));
     }
@@ -755,8 +743,7 @@ private:
     for (const Stmt &s : region->body->seq) {
       new_seq.push_back(s);
     }
-    region.CopyOnWrite()->body =
-        SeqStmt(std::move(new_seq), region->body->loc);
+    region.CopyOnWrite()->body = SeqStmt(std::move(new_seq), region->body->loc);
     return Stmt(std::move(region));
   }
 

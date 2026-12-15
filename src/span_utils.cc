@@ -1,6 +1,7 @@
 /*!
  * \file tl/span_utils.cc
- * \brief FFI entry points to inject and read source Locations on tvm-tirx IR nodes.
+ * \brief FFI entry points to inject and read source Locations on tvm-tirx IR
+ * nodes.
  */
 #include "span_utils.h"
 
@@ -15,18 +16,22 @@ using namespace ffi;
 
 void SetStmtSpan(Stmt stmt, Location loc) { stmt.get()->loc = std::move(loc); }
 
-void SetBufferSpan(TensorVar tensor, Location loc) { tensor.get()->loc = std::move(loc); }
+void SetBufferSpan(TensorVar tensor, Location loc) {
+  tensor.get()->loc = std::move(loc);
+}
 
-void SetPrimFuncSpan(tirx::Function func, Location loc) { func.get()->loc = std::move(loc); }
+void SetPrimFuncSpan(tirx::Function func, Location loc) {
+  func.get()->loc = std::move(loc);
+}
 
-String SpanToString(const Location& loc) { return FormatLocation(loc); }
+String SpanToString(const Location &loc) { return FormatLocation(loc); }
 
-void StampSubtreeSpans(const Stmt& stmt, const Location& loc) {
+void StampSubtreeSpans(const Stmt &stmt, const Location &loc) {
   if (ExtractSourceLoc(loc) == nullptr) {
     return;
   }
   ffi::StructuralWalk<ffi::WalkOrder::kPostOrder>(
-      stmt, [&loc](const Stmt& node) -> ffi::Expected<ffi::WalkResult> {
+      stmt, [&loc](const Stmt &node) -> ffi::Expected<ffi::WalkResult> {
         if (ExtractSourceLoc(node->loc) == nullptr) {
           node.get()->loc = loc;
         }
@@ -44,5 +49,5 @@ TVM_FFI_STATIC_INIT_BLOCK() {
       .def("tl.ir.SpanToString", &SpanToString);
 }
 
-}  // namespace tl
-}  // namespace tvm
+} // namespace tl
+} // namespace tvm

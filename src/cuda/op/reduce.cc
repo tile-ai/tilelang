@@ -53,8 +53,8 @@ struct Reduce : backend::ReduceLowerer<Reduce> {
     }
     bool supports_fp32x2 = TargetHasSMVersionGE(target, 100);
     PrimType dst_dtype = op.dst.dtype();
-    int vsize = backend::reduce::GetPreferredVectorizedSize(dst_dtype,
-                                                            supports_fp32x2);
+    int vsize =
+        backend::reduce::GetPreferredVectorizedSize(dst_dtype, supports_fp32x2);
     if (vsize == 2 &&
         dst_dtype.MatchesElementType(DLDataTypeCode::kDLFloat, 32) &&
         (op.type->IsSum() || op.type->IsAbsSum()) && !IsFAdd2Enabled(op)) {

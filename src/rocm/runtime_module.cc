@@ -30,16 +30,16 @@ namespace {
 
 static constexpr int kMaxNumGPUs = 32;
 
-#define TL_HIP_CALL(x)                                                     \
-  do {                                                                     \
-    hipError_t err = (x);                                                  \
-    if (err != hipSuccess && err != hipErrorDeinitialized) {               \
-      const char* err_name = hipGetErrorName(err);                         \
-      const char* err_str = hipGetErrorString(err);                        \
-      TVM_FFI_THROW(InternalError)                                         \
-          << #x " failed with error: " << (err_name ? err_name : "unknown") \
-          << " - " << (err_str ? err_str : "");                            \
-    }                                                                      \
+#define TL_HIP_CALL(x)                                                         \
+  do {                                                                         \
+    hipError_t err = (x);                                                      \
+    if (err != hipSuccess && err != hipErrorDeinitialized) {                   \
+      const char *err_name = hipGetErrorName(err);                             \
+      const char *err_str = hipGetErrorString(err);                            \
+      TVM_FFI_THROW(InternalError)                                             \
+          << #x " failed with error: " << (err_name ? err_name : "unknown")    \
+          << " - " << (err_str ? err_str : "");                                \
+    }                                                                          \
   } while (0)
 
 struct LaunchConfig {
@@ -50,12 +50,14 @@ struct LaunchConfig {
 };
 
 class TLROCmModuleObj : public ffi::ModuleObj {
- public:
-  TLROCmModuleObj(ffi::Bytes code, ffi::String fmt, std::vector<KernelMetaEntry> kernels,
+public:
+  TLROCmModuleObj(ffi::Bytes code, ffi::String fmt,
+                  std::vector<KernelMetaEntry> kernels,
                   ffi::Map<ffi::String, ffi::String> source)
-      : code_(std::move(code)), fmt_(std::move(fmt)), source_(std::move(source)) {
+      : code_(std::move(code)), fmt_(std::move(fmt)),
+        source_(std::move(source)) {
     std::fill(modules_.begin(), modules_.end(), nullptr);
-    for (auto& k : kernels) {
+    for (auto &k : kernels) {
       kernels_[k.name] = std::move(k);
     }
   }
@@ -70,7 +72,8 @@ class TLROCmModuleObj : public ffi::ModuleObj {
     for (size_t i = 0; i < modules_.size(); ++i) {
       if (modules_[i] != nullptr) {
         hipError_t set_err = hipSetDevice(static_cast<int>(i));
-        if (set_err != hipSuccess && set_err != hipErrorDeinitialized) continue;
+        if (set_err != hipSuccess && set_err != hipErrorDeinitialized)
+          continue;
         (void)hipModuleUnload(modules_[i]);
       }
     }
@@ -79,19 +82,19 @@ class TLROCmModuleObj : public ffi::ModuleObj {
     }
   }
 
-  const char* kind() const final { return "tl_rocm"; }
+  const char *kind() const final { return "tl_rocm"; }
 
   int GetPropertyMask() const final {
     return ffi::Module::kBinarySerializable | ffi::Module::kRunnable;
   }
 
-  ffi::Optional<ffi::Function> GetFunction(const ffi::String& name) final;
+  ffi::Optional<ffi::Function> GetFunction(const ffi::String &name) final;
 
   ffi::Bytes SaveToBytes() const final {
     return SerializeDeviceModuleBytes(fmt_, code_, kernels_);
   }
 
-  ffi::String InspectSource(const ffi::String& format) const final {
+  ffi::String InspectSource(const ffi::String &format) const final {
     if (format == fmt_) {
       return ffi::String(code_.data(), code_.size());
     }
@@ -109,25 +112,27 @@ class TLROCmModuleObj : public ffi::ModuleObj {
     return ffi::String();
   }
 
-  hipFunction_t GetFunc(int device_id, const std::string& func_name) {
+  hipFunction_t GetFunc(int device_id, const std::string &func_name) {
     std::lock_guard<std::mutex> lock(mutex_);
     TL_HIP_CALL(hipSetDevice(device_id));
     if (modules_[device_id] == nullptr) {
       TL_HIP_CALL(hipModuleLoadData(&(modules_[device_id]), code_.data()));
     }
     hipFunction_t func = nullptr;
-    hipError_t result = hipModuleGetFunction(&func, modules_[device_id], func_name.c_str());
+    hipError_t result =
+        hipModuleGetFunction(&func, modules_[device_id], func_name.c_str());
     if (result != hipSuccess) {
-      const char* err_name = hipGetErrorName(result);
-      const char* err_str = hipGetErrorString(result);
+      const char *err_name = hipGetErrorName(result);
+      const char *err_str = hipGetErrorString(result);
       TVM_FFI_THROW(InternalError)
-          << "hipModuleGetFunction " << func_name << " failed with error: "
-          << (err_name ? err_name : "unknown") << " - " << (err_str ? err_str : "");
+          << "hipModuleGetFunction " << func_name
+          << " failed with error: " << (err_name ? err_name : "unknown")
+          << " - " << (err_str ? err_str : "");
     }
     return func;
   }
 
- private:
+private:
   ffi::Bytes code_;
   ffi::String fmt_;
   ffi::Map<ffi::String, ffi::String> source_;
@@ -137,8 +142,9 @@ class TLROCmModuleObj : public ffi::ModuleObj {
 };
 
 class TLROCmWrappedFunc {
- public:
-  TLROCmWrappedFunc(TLROCmModuleObj* mod, ffi::ObjectPtr<ffi::Object> keep_alive,
+public:
+  TLROCmWrappedFunc(TLROCmModuleObj *mod,
+                    ffi::ObjectPtr<ffi::Object> keep_alive,
                     KernelMetaEntry meta)
       : mod_(mod), keep_alive_(std::move(keep_alive)), meta_(std::move(meta)) {
     funcs_ = std::make_shared<std::array<hipFunction_t, kMaxNumGPUs>>();
@@ -146,23 +152,25 @@ class TLROCmWrappedFunc {
     func_mutex_ = std::make_shared<std::mutex>();
   }
 
-  void operator()(ffi::PackedArgs args, ffi::Any* rv) const {
+  void operator()(ffi::PackedArgs args, ffi::Any *rv) const {
     const size_t n_kernel_args = meta_.arg_types.size();
     const size_t n_tags = meta_.launch_param_tags.size();
-    TVM_FFI_CHECK_GE(static_cast<size_t>(args.size()), n_kernel_args, ValueError)
-        << meta_.name << ": expected at least " << n_kernel_args << " kernel args, got "
-        << args.size();
+    TVM_FFI_CHECK_GE(static_cast<size_t>(args.size()), n_kernel_args,
+                     ValueError)
+        << meta_.name << ": expected at least " << n_kernel_args
+        << " kernel args, got " << args.size();
 
     // Parse launch parameter tags following the kernel arguments.
     LaunchConfig cfg;
     size_t arg_cursor = n_kernel_args;
     for (size_t i = 0; i < n_tags; ++i) {
-      const std::string& tag = meta_.launch_param_tags[i];
+      const std::string &tag = meta_.launch_param_tags[i];
       if (tag == "tirx.use_cooperative_launch") {
         cfg.use_cooperative = true;
         continue;
       }
-      if (arg_cursor >= static_cast<size_t>(args.size())) break;
+      if (arg_cursor >= static_cast<size_t>(args.size()))
+        break;
       int64_t v = args[static_cast<int>(arg_cursor++)].cast<int64_t>();
       uint32_t u = v > 0 ? static_cast<uint32_t>(v) : 1U;
       if (tag == "blockIdx.x") {
@@ -188,9 +196,9 @@ class TLROCmWrappedFunc {
     std::vector<uint8_t> packed_buf;
     packed_buf.reserve(n_kernel_args * sizeof(uint64_t));
     std::vector<uint64_t> scalar_storage(n_kernel_args, 0);
-    std::vector<void*> void_args(n_kernel_args, nullptr);
+    std::vector<void *> void_args(n_kernel_args, nullptr);
 
-    auto append_aligned = [&](size_t align, const void* src, size_t nbytes) {
+    auto append_aligned = [&](size_t align, const void *src, size_t nbytes) {
       size_t cur = packed_buf.size();
       size_t aligned = (cur + align - 1) & ~(align - 1);
       if (aligned > cur) {
@@ -202,17 +210,18 @@ class TLROCmWrappedFunc {
     };
 
     for (size_t i = 0; i < n_kernel_args; ++i) {
-      const DLDataType& dt = meta_.arg_types[i];
+      const DLDataType &dt = meta_.arg_types[i];
       if (dt.code == kDLOpaqueHandle) {
-        void* ptr = nullptr;
-        if (auto opt_tensor = args[static_cast<int>(i)].try_cast<DLTensor*>()) {
+        void *ptr = nullptr;
+        if (auto opt_tensor =
+                args[static_cast<int>(i)].try_cast<DLTensor *>()) {
           ptr = opt_tensor.value()->data;
         } else {
-          ptr = args[static_cast<int>(i)].cast<void*>();
+          ptr = args[static_cast<int>(i)].cast<void *>();
         }
-        std::memcpy(&scalar_storage[i], &ptr, sizeof(void*));
+        std::memcpy(&scalar_storage[i], &ptr, sizeof(void *));
         void_args[i] = &scalar_storage[i];
-        append_aligned(alignof(void*), &ptr, sizeof(void*));
+        append_aligned(alignof(void *), &ptr, sizeof(void *));
       } else if (dt.code == kDLBool) {
         int64_t val = args[static_cast<int>(i)].cast<int64_t>();
         uint8_t bval = (val != 0) ? 1 : 0;
@@ -252,7 +261,8 @@ class TLROCmWrappedFunc {
         void_args[i] = &scalar_storage[i];
       } else if (dt.code == kDLBfloat) {
         TVM_FFI_CHECK_EQ(dt.bits, 16, ValueError)
-            << meta_.name << ": unsupported bfloat bit width " << static_cast<int>(dt.bits);
+            << meta_.name << ": unsupported bfloat bit width "
+            << static_cast<int>(dt.bits);
         double dval = args[static_cast<int>(i)].cast<double>();
         uint16_t bfval = DoubleToBFloat16(dval);
         std::memcpy(&scalar_storage[i], &bfval, sizeof(uint16_t));
@@ -282,32 +292,36 @@ class TLROCmWrappedFunc {
       }
     }
 
-    hipStream_t strm = static_cast<hipStream_t>(TVMFFIEnvGetStream(kDLROCM, device_id));
+    hipStream_t strm =
+        static_cast<hipStream_t>(TVMFFIEnvGetStream(kDLROCM, device_id));
 
     hipError_t result = hipSuccess;
     if (cfg.use_cooperative) {
       result = hipModuleLaunchCooperativeKernel(
-          func, cfg.grid_x, cfg.grid_y, cfg.grid_z, cfg.block_x, cfg.block_y, cfg.block_z,
-          cfg.dyn_smem_bytes, strm, void_args.empty() ? nullptr : void_args.data());
+          func, cfg.grid_x, cfg.grid_y, cfg.grid_z, cfg.block_x, cfg.block_y,
+          cfg.block_z, cfg.dyn_smem_bytes, strm,
+          void_args.empty() ? nullptr : void_args.data());
     } else {
       size_t packed_nbytes = packed_buf.size();
-      void* config[] = {HIP_LAUNCH_PARAM_BUFFER_POINTER,
+      void *config[] = {HIP_LAUNCH_PARAM_BUFFER_POINTER,
                         packed_buf.empty() ? nullptr : packed_buf.data(),
-                        HIP_LAUNCH_PARAM_BUFFER_SIZE, &packed_nbytes, HIP_LAUNCH_PARAM_END};
-      result = hipModuleLaunchKernel(func, cfg.grid_x, cfg.grid_y, cfg.grid_z, cfg.block_x,
-                                     cfg.block_y, cfg.block_z, cfg.dyn_smem_bytes, strm, nullptr,
-                                     reinterpret_cast<void**>(&config));
+                        HIP_LAUNCH_PARAM_BUFFER_SIZE, &packed_nbytes,
+                        HIP_LAUNCH_PARAM_END};
+      result = hipModuleLaunchKernel(func, cfg.grid_x, cfg.grid_y, cfg.grid_z,
+                                     cfg.block_x, cfg.block_y, cfg.block_z,
+                                     cfg.dyn_smem_bytes, strm, nullptr,
+                                     reinterpret_cast<void **>(&config));
     }
 
     if (result != hipSuccess && result != hipErrorDeinitialized) {
-      const char* err_name = hipGetErrorName(result);
-      const char* err_str = hipGetErrorString(result);
+      const char *err_name = hipGetErrorName(result);
+      const char *err_str = hipGetErrorString(result);
       std::ostringstream os;
       os << "HIP Launch Error: " << (err_name ? err_name : "unknown") << " - "
          << (err_str ? err_str : "") << "\n"
-         << " grid=(" << cfg.grid_x << "," << cfg.grid_y << "," << cfg.grid_z << "), block=("
-         << cfg.block_x << "," << cfg.block_y << "," << cfg.block_z << "), smem="
-         << cfg.dyn_smem_bytes << "\n";
+         << " grid=(" << cfg.grid_x << "," << cfg.grid_y << "," << cfg.grid_z
+         << "), block=(" << cfg.block_x << "," << cfg.block_y << ","
+         << cfg.block_z << "), smem=" << cfg.dyn_smem_bytes << "\n";
       ffi::String src = mod_->InspectSource("");
       if (!src.empty()) {
         os << "// func_name=" << meta_.name << "\n" << src;
@@ -318,8 +332,8 @@ class TLROCmWrappedFunc {
     if (result == hipSuccess) {
       hipError_t last_err = hipPeekAtLastError();
       if (last_err != hipSuccess) {
-        const char* err_name = hipGetErrorName(last_err);
-        const char* err_str = hipGetErrorString(last_err);
+        const char *err_name = hipGetErrorName(last_err);
+        const char *err_str = hipGetErrorString(last_err);
         (void)hipGetLastError();
         TVM_FFI_THROW(InternalError)
             << meta_.name << ": " << (err_name ? err_name : "unknown") << " - "
@@ -328,15 +342,16 @@ class TLROCmWrappedFunc {
     }
   }
 
- private:
-  TLROCmModuleObj* mod_;
+private:
+  TLROCmModuleObj *mod_;
   ffi::ObjectPtr<ffi::Object> keep_alive_;
   KernelMetaEntry meta_;
   std::shared_ptr<std::array<hipFunction_t, kMaxNumGPUs>> funcs_;
   std::shared_ptr<std::mutex> func_mutex_;
 };
 
-ffi::Optional<ffi::Function> TLROCmModuleObj::GetFunction(const ffi::String& name) {
+ffi::Optional<ffi::Function>
+TLROCmModuleObj::GetFunction(const ffi::String &name) {
   auto it = kernels_.find(static_cast<std::string>(name));
   if (it == kernels_.end()) {
     return std::nullopt;
@@ -344,31 +359,35 @@ ffi::Optional<ffi::Function> TLROCmModuleObj::GetFunction(const ffi::String& nam
   ffi::ObjectPtr<ffi::Object> self_ptr = ffi::GetObjectPtr<ffi::Object>(this);
   TLROCmWrappedFunc wrapper(this, std::move(self_ptr), it->second);
   return ffi::Function::FromPacked(
-      [wrapper = std::move(wrapper)](ffi::PackedArgs args, ffi::Any* rv) { wrapper(args, rv); });
+      [wrapper = std::move(wrapper)](ffi::PackedArgs args, ffi::Any *rv) {
+        wrapper(args, rv);
+      });
 }
 
-ffi::Module TLROCmModuleLoadFromBytes(const ffi::Bytes& bytes) {
+ffi::Module TLROCmModuleLoadFromBytes(const ffi::Bytes &bytes) {
   DeserializedDeviceModule decoded = DeserializeDeviceModuleBytes(bytes);
-  auto obj = ffi::make_object<TLROCmModuleObj>(std::move(decoded.code), std::move(decoded.fmt),
-                                               std::move(decoded.kernels),
-                                               ffi::Map<ffi::String, ffi::String>{});
+  auto obj = ffi::make_object<TLROCmModuleObj>(
+      std::move(decoded.code), std::move(decoded.fmt),
+      std::move(decoded.kernels), ffi::Map<ffi::String, ffi::String>{});
   return ffi::Module(std::move(obj));
 }
 
-}  // namespace
+} // namespace
 
 ffi::Module CreateTLROCmModule(ffi::Bytes code, ffi::String fmt,
                                std::vector<TLKernelMeta> kernels,
                                ffi::Map<ffi::String, ffi::String> source) {
   auto obj = ffi::make_object<TLROCmModuleObj>(std::move(code), std::move(fmt),
-                                               ToKernelMetaEntries(kernels), std::move(source));
+                                               ToKernelMetaEntries(kernels),
+                                               std::move(source));
   return ffi::Module(std::move(obj));
 }
 
 TVM_FFI_STATIC_INIT_BLOCK() {
   namespace refl = ffi::reflection;
-  refl::GlobalDef().def("ffi.Module.load_from_bytes.tl_rocm", TLROCmModuleLoadFromBytes);
+  refl::GlobalDef().def("ffi.Module.load_from_bytes.tl_rocm",
+                        TLROCmModuleLoadFromBytes);
 }
 
-}  // namespace tl
-}  // namespace tvm
+} // namespace tl
+} // namespace tvm

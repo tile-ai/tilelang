@@ -24,11 +24,11 @@ using namespace ffi;
  */
 class AtomicOpBaseNode : public TileOperatorNode {
 public:
-  Optional<PrimExpr> src_value; ///< Source value, when src is a scalar expr
+  Optional<PrimExpr> src_value;  ///< Source value, when src is a scalar expr
   Optional<tirx::TensorVar> src; ///< Optional source tensor
   tirx::TensorVar dst{ffi::UnsafeInit{}}; ///< Destination tensor
   Array<Range> src_range,
-      dst_range;            ///< Access ranges for source and destination
+      dst_range;             ///< Access ranges for source and destination
   OpAnnotations annotations; ///< Annotations for the atomic operation
   // Supported annotation keys:
   //   - "coalesced_width": IntImm, width for memory coalescing optimization

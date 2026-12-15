@@ -66,16 +66,15 @@ inline Nd2NzGeometry ParseNd2NzGeometry(const CallObj *op, bool scatter) {
                   g.dst_pitch - g.rows > UINT16_MAX)))
     TVM_FFI_THROW(ValueError)
         << "ND2NZ geometry exceeds instruction field range";
-  if (scatter &&
-      (g.rows % 16 != 0 ||
-       (g.src_bytes == 4 && g.dst_bytes == 2 && g.cols % 64 != 0) ||
-       (g.src_bytes == 2 && g.dst_bytes == 4 && g.cols % 128 != 0) ||
-       (op->args[5].as<StringImmObj>()->value !=
-            op->args[6].as<StringImmObj>()->value &&
-        !(g.src_bytes == 4 &&
-          op->args[6].as<StringImmObj>()->value == "bfloat16_t") &&
-        !(g.dst_bytes == 4 &&
-          op->args[5].as<StringImmObj>()->value == "bfloat16_t"))))
+  if (scatter && (g.rows % 16 != 0 ||
+                  (g.src_bytes == 4 && g.dst_bytes == 2 && g.cols % 64 != 0) ||
+                  (g.src_bytes == 2 && g.dst_bytes == 4 && g.cols % 128 != 0) ||
+                  (op->args[5].as<StringImmObj>()->value !=
+                       op->args[6].as<StringImmObj>()->value &&
+                   !(g.src_bytes == 4 &&
+                     op->args[6].as<StringImmObj>()->value == "bfloat16_t") &&
+                   !(g.dst_bytes == 4 &&
+                     op->args[5].as<StringImmObj>()->value == "bfloat16_t"))))
     TVM_FFI_THROW(ValueError)
         << "Unsupported ND2NZ scatter shape or dtype conversion";
   return g;

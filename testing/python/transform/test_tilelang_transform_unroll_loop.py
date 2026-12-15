@@ -18,7 +18,11 @@ def test_unroll_decl_buffer_defs_are_fresh():
     after = tilelang.transform.UnrollLoop()(Before)
     body = after["main"].body
 
-    decls = [stmt for stmt in body.seq if isinstance(stmt, ir.Bind) and isinstance(stmt.value, ir.Call) and stmt.value.op.name == "tirx.decl_tensor"]
+    decls = [
+        stmt
+        for stmt in body.seq
+        if isinstance(stmt, ir.Bind) and isinstance(stmt.value, ir.Call) and stmt.value.op.name == "tirx.decl_tensor"
+    ]
     stores = [stmt for stmt in body.seq if isinstance(stmt, ir.TensorStore)]
 
     assert len(decls) == 2

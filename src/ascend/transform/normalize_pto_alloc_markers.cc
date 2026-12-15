@@ -49,8 +49,8 @@
 #include "ascend/transform/attr.h"
 #include "ascend/transform/vf_regions.h"
 #include "ascend/transform/vmi_alloc.h"
-#include "support/check.h"
 #include "op/tl_ops.h"
+#include "support/check.h"
 #include "support/prim_expr_utils.h"
 
 namespace tvm {
@@ -122,7 +122,7 @@ Stmt InsertCarriers(Stmt body,
 // representation of the marker only when it sits inside the enclosing scope
 // that owns the allocation's Bind(alloc_tensor) and inside SIMD_VF.
 class ExistingCarrierPlacementValidator : public StmtExprVisitor {
- public:
+public:
   using StmtExprVisitor::Visit;
   using StmtExprVisitor::Visit_;
 
@@ -140,9 +140,9 @@ class ExistingCarrierPlacementValidator : public StmtExprVisitor {
     Visit(stmt);
   }
 
- private:
+private:
   class OwnerCollector : public StmtExprVisitor {
-   public:
+  public:
     using StmtExprVisitor::Visit;
     using StmtExprVisitor::Visit_;
 
@@ -152,8 +152,7 @@ class ExistingCarrierPlacementValidator : public StmtExprVisitor {
         std::unordered_map<const VarObj *, std::vector<const StmtObj *>>
             *owner_scopes,
         std::unordered_set<const StmtObj *> *scope_nodes)
-        : carrier_datas_(carrier_datas),
-          owner_scopes_(owner_scopes),
+        : carrier_datas_(carrier_datas), owner_scopes_(owner_scopes),
           scope_nodes_(scope_nodes) {}
 
     void Collect(const Stmt &stmt) {
@@ -200,7 +199,7 @@ class ExistingCarrierPlacementValidator : public StmtExprVisitor {
       return std::nullopt;
     }
 
-   private:
+  private:
     const std::unordered_set<Var, ffi::ObjectPtrHash, ffi::ObjectPtrEqual>
         &carrier_datas_;
     std::unordered_map<const VarObj *, std::vector<const StmtObj *>>
@@ -308,7 +307,7 @@ class ExistingCarrierPlacementValidator : public StmtExprVisitor {
 // unchanged, and carriers exist only inside a SIMD_VF region; an allocation
 // owned outside one is rejected instead of being relocated or inferred.
 class AllocMarkerCarrierEmitter : public StmtExprMutator {
- public:
+public:
   using StmtExprMutator::Mutate;
   using StmtExprMutator::Mutate_;
 
@@ -328,8 +327,7 @@ class AllocMarkerCarrierEmitter : public StmtExprMutator {
             ? GetRef<RegionStmt>(op)
             : std::move(base_res).ValueUnchecked().as_or_throw<RegionStmt>();
 
-    if (!region->attrs.defined() ||
-        vmi::IsAllocKindCarrier(region.get()) ||
+    if (!region->attrs.defined() || vmi::IsAllocKindCarrier(region.get()) ||
         !region->attrs->dict.count(tl::attr::kVmiAllocKind)) {
       return region.get() == op ? UnchangedOr<Stmt>(ffi::Unchanged())
                                 : UnchangedOr<Stmt>(std::move(region));
@@ -408,17 +406,16 @@ class AllocMarkerCarrierEmitter : public StmtExprMutator {
          i < mutated_children.size(); ++i) {
       suffix_stmts.push_back(mutated_children[i]);
     }
-    Stmt suffix =
-        suffix_stmts.empty()
-            ? Stmt(Evaluate(IntImm::Int32(0), op->loc))
-            : (suffix_stmts.size() == 1U
-                   ? suffix_stmts[0]
-                   : Stmt(SeqStmt(std::move(suffix_stmts), op->loc)));
+    Stmt suffix = suffix_stmts.empty()
+                      ? Stmt(Evaluate(IntImm::Int32(0), op->loc))
+                      : (suffix_stmts.size() == 1U
+                             ? suffix_stmts[0]
+                             : Stmt(SeqStmt(std::move(suffix_stmts), op->loc)));
     new_seq.push_back(InsertCarriers(std::move(suffix), carriers));
     return SeqStmt(std::move(new_seq), op->loc);
   }
 
- private:
+private:
   const vmi::AllocMarkers &markers_;
   bool inside_vf_{false};
 };
@@ -428,7 +425,7 @@ class AllocMarkerCarrierEmitter : public StmtExprMutator {
 // proved every carrier names an active allocation and that no two
 // representations disagree, so this pass only performs the identity match.
 class AllocMarkerImporter : public StmtExprMutator {
- public:
+public:
   using StmtExprMutator::Mutate;
   using StmtExprMutator::Mutate_;
 
@@ -466,10 +463,9 @@ class AllocMarkerImporter : public StmtExprMutator {
 
   UnchangedOr<Stmt> Mutate_(const BindObj *op, InplaceMode inplace_mode) final {
     auto base_res = StmtExprMutator::Mutate_(op, inplace_mode);
-    Bind bind =
-        base_res.IsUnchanged()
-            ? GetRef<Bind>(op)
-            : std::move(base_res).ValueUnchecked().as_or_throw<Bind>();
+    Bind bind = base_res.IsUnchanged()
+                    ? GetRef<Bind>(op)
+                    : std::move(base_res).ValueUnchecked().as_or_throw<Bind>();
     const CallObj *call = nullptr;
     auto tv = AsAllocTensorBind(bind, &call);
     if (!tv.has_value() || call == nullptr) {
@@ -497,7 +493,7 @@ class AllocMarkerImporter : public StmtExprMutator {
     return Bind(bind->var, std::move(updated_call), bind->loc);
   }
 
- private:
+private:
   const vmi::AllocKindMap &kinds_;
 };
 
@@ -507,8 +503,8 @@ Stmt NormalizePTOAllocMarkers(const Stmt &stmt) {
   // Validate the placement of carriers that already exist before treating
   // them as existing markers. This runs after collection so an orphan carrier
   // still gets the more specific identity diagnostic.
-  auto validator =
-      ffi::make_object<ExistingCarrierPlacementValidator>(markers, kNormalizeContext);
+  auto validator = ffi::make_object<ExistingCarrierPlacementValidator>(
+      markers, kNormalizeContext);
   validator->Validate(stmt);
   // `markers.kinds` holds only TensorVars with an active allocation, so an
   // all-residual input reaches the emitter with an empty table on purpose:
@@ -530,7 +526,7 @@ Stmt ImportPTOAllocMarkers(const Stmt &stmt) {
   return importer->Mutate(stmt, InplaceMode::kDisallow).ValueOrUnchanged(stmt);
 }
 
-}  // namespace
+} // namespace
 
 namespace transform {
 
@@ -582,7 +578,7 @@ TVM_FFI_STATIC_INIT_BLOCK() {
                         ImportPTOAllocMarkers);
 }
 
-}  // namespace transform
+} // namespace transform
 
-}  // namespace tl
-}  // namespace tvm
+} // namespace tl
+} // namespace tvm

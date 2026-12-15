@@ -68,9 +68,9 @@
 #include "../../transform/common/attr.h"
 #include "../../transform/common/stmt_attr_utils.h"
 #include "ascend/transform/vf_regions.h"
+#include "op/tl_ops.h"
 #include "parallel_to_pto_utils.h"
 #include "support/analyzer_context.h"
-#include "op/tl_ops.h"
 #include "support/prim_expr_utils.h"
 
 namespace tvm {
@@ -107,20 +107,20 @@ Stmt FlattenTwo(const Stmt &a, const Stmt &b) {
 }
 
 class DeadBindElim {
- public:
+public:
   Stmt operator()(const Stmt &stmt) {
     std::set<const VarObj *> live;
     Optional<Stmt> out = Run(stmt, &live);
     return out.value_or(NoOp());
   }
 
- private:
+private:
   static Stmt NoOp() { return Evaluate(IntImm::Int32(0)); }
 
   static void CollectExprVars(const Expr &expr,
                               std::set<const VarObj *> *live) {
     class VarCollector : public StmtExprVisitor {
-     public:
+    public:
       using StmtExprVisitor::Visit;
       using StmtExprVisitor::Visit_;
       explicit VarCollector(std::set<const VarObj *> *live) : live_(live) {}
@@ -143,7 +143,7 @@ class DeadBindElim {
   static void CollectStmtVars(const Stmt &stmt,
                               std::set<const VarObj *> *live) {
     class StmtVarCollector : public StmtExprVisitor {
-     public:
+    public:
       using StmtExprVisitor::Visit;
       using StmtExprVisitor::Visit_;
       explicit StmtVarCollector(std::set<const VarObj *> *live) : live_(live) {}
@@ -181,7 +181,7 @@ class DeadBindElim {
         "tl.access_ptr",
     };
     class DiscardCheck : public StmtExprVisitor {
-     public:
+    public:
       using StmtExprVisitor::Visit;
       using StmtExprVisitor::Visit_;
       bool discardable = true;
@@ -243,8 +243,7 @@ class DeadBindElim {
       }
       if (region->attrs.defined()) {
         VisitCallAttrsWith(
-            region->attrs,
-            [live](const Expr &e) { CollectExprVars(e, live); },
+            region->attrs, [live](const Expr &e) { CollectExprVars(e, live); },
             [live](const Var &v) { live->insert(v.get()); });
       }
       if (body.same_as(region->body)) {
@@ -260,7 +259,7 @@ class DeadBindElim {
 };
 
 class VectorizeParallelToPTOImpl : public StmtExprMutator {
- public:
+public:
   using StmtExprMutator::Mutate;
   using StmtExprMutator::Mutate_;
 
@@ -273,7 +272,7 @@ class VectorizeParallelToPTOImpl : public StmtExprMutator {
     return f;
   }
 
- private:
+private:
   UnchangedOr<Stmt> Mutate_(const RegionStmtObj *op,
                             InplaceMode inplace_mode) final {
     if (!ascend::IsSimdVFRegion(op)) {
@@ -309,10 +308,9 @@ class VectorizeParallelToPTOImpl : public StmtExprMutator {
     if (any_divisible) {
       PrimType mask_ty = PrimType::Bool(static_cast<int>(lanes));
       shared_mask_ = PrimVar("mask", mask_ty);
-      Expr mask_value = Call(
-          mask_ty, VmiOp("create_mask"),
-          {IntImm::Int32(lanes)},
-          DictAttrs({{"size", IntImm::Int32(lanes)}}));
+      Expr mask_value =
+          Call(mask_ty, VmiOp("create_mask"), {IntImm::Int32(lanes)},
+               DictAttrs({{"size", IntImm::Int32(lanes)}}));
       Stmt mask_bind = Bind(shared_mask_, std::move(mask_value));
 
       bool inserted_in_scope = false;
@@ -321,11 +319,11 @@ class VectorizeParallelToPTOImpl : public StmtExprMutator {
           if (const auto *scope_region = seq->seq[0].as<RegionStmtObj>()) {
             if (ascend::IsVFScopeMarker(scope_region)) {
               Stmt inner = FlattenTwo(mask_bind, scope_region->body);
-              new_region = SeqStmt(RegionStmt(
-                  scope_region->op, scope_region->args,
-                  scope_region->body_params, scope_region->attrs,
-                  SeqStmt(std::move(inner)), scope_region->result_vars,
-                  scope_region->loc));
+              new_region = SeqStmt(
+                  RegionStmt(scope_region->op, scope_region->args,
+                             scope_region->body_params, scope_region->attrs,
+                             SeqStmt(std::move(inner)),
+                             scope_region->result_vars, scope_region->loc));
               inserted_in_scope = true;
             }
           }
@@ -427,12 +425,11 @@ class VectorizeParallelToPTOImpl : public StmtExprMutator {
     if (!has_tail) {
       chunk_seq.push_back(std::move(eliminated));
     } else {
-      PrimExpr remaining_load = TensorLoad(
-          remaining_buffer_, {tl::MakeZero(PrimType::Int(32))});
-      Expr mask_value = Call(
-          PrimType::Bool(static_cast<int>(lanes_)), VmiOp("create_mask"),
-          {remaining_load},
-          DictAttrs({{"size", IntImm::Int32(lanes_)}}));
+      PrimExpr remaining_load =
+          TensorLoad(remaining_buffer_, {tl::MakeZero(PrimType::Int(32))});
+      Expr mask_value =
+          Call(PrimType::Bool(static_cast<int>(lanes_)), VmiOp("create_mask"),
+               {remaining_load}, DictAttrs({{"size", IntImm::Int32(lanes_)}}));
       chunk_seq.push_back(Bind(mask_var_, std::move(mask_value)));
       chunk_seq.push_back(std::move(eliminated));
       PrimExpr next_remaining = remaining_load - IntImm::Int32(lanes_);
@@ -441,35 +438,34 @@ class VectorizeParallelToPTOImpl : public StmtExprMutator {
                                       next_remaining));
     }
     Stmt chunk_body = FlattenSeq(chunk_seq);
-    Stmt chunk_loop = For(
-        chunk_var_, tl::MakeZero(chunk_var_.ty()),
-        IntImm(chunk_var_.ty(), nchunks_), tl::MakeOne(chunk_var_.ty()),
-        ForKind::kDefault, SeqStmt(std::move(chunk_body)));
+    Stmt chunk_loop =
+        For(chunk_var_, tl::MakeZero(chunk_var_.ty()),
+            IntImm(chunk_var_.ty(), nchunks_), tl::MakeOne(chunk_var_.ty()),
+            ForKind::kDefault, SeqStmt(std::move(chunk_body)));
     if (inner == nullptr) {
       if (!has_tail) {
         return chunk_loop;
       }
-      Stmt init = TensorStore(remaining_buffer_,
-                              {tl::MakeZero(PrimType::Int(32))},
-                              IntImm::Int32(mapping.logical_extent));
+      Stmt init =
+          TensorStore(remaining_buffer_, {tl::MakeZero(PrimType::Int(32))},
+                      IntImm::Int32(mapping.logical_extent));
       return FlattenSeq(
           {tl::MakeAllocTensorStmt(remaining_buffer_), init, chunk_loop});
     }
-    const PrimVar kept_var =
-        mapping.select_inner ? loop->var : inner->var;
+    const PrimVar kept_var = mapping.select_inner ? loop->var : inner->var;
     const int64_t kept_extent =
         mapping.select_inner ? mapping.outer_extent : mapping.inner_extent;
     Stmt kept_body = chunk_loop;
     if (has_tail) {
-      Stmt init = TensorStore(remaining_buffer_,
-                              {tl::MakeZero(PrimType::Int(32))},
-                              IntImm::Int32(mapping.logical_extent));
+      Stmt init =
+          TensorStore(remaining_buffer_, {tl::MakeZero(PrimType::Int(32))},
+                      IntImm::Int32(mapping.logical_extent));
       kept_body = FlattenTwo(init, chunk_loop);
     }
-    Stmt kept_loop = For(
-        kept_var, tl::MakeZero(kept_var.ty()),
-        IntImm(kept_var.ty(), kept_extent), tl::MakeOne(kept_var.ty()),
-        ForKind::kDefault, SeqStmt(std::move(kept_body)));
+    Stmt kept_loop =
+        For(kept_var, tl::MakeZero(kept_var.ty()),
+            IntImm(kept_var.ty(), kept_extent), tl::MakeOne(kept_var.ty()),
+            ForKind::kDefault, SeqStmt(std::move(kept_body)));
     if (!has_tail) {
       return kept_loop;
     }
@@ -482,7 +478,7 @@ class VectorizeParallelToPTOImpl : public StmtExprMutator {
 
   PrimExpr RemapMetadataVars(const PrimExpr &expr) const {
     class RemapVars : public StmtExprMutator {
-     public:
+    public:
       using StmtExprMutator::Mutate;
       using StmtExprMutator::Mutate_;
       explicit RemapVars(const Map<Var, Var> &vmap) : vmap_(vmap) {}
@@ -508,7 +504,7 @@ class VectorizeParallelToPTOImpl : public StmtExprMutator {
             });
       }
 
-     private:
+    private:
       const Map<Var, Var> &vmap_;
     };
     auto remapper = ffi::make_object<RemapVars>(value_map_);
@@ -530,8 +526,7 @@ class VectorizeParallelToPTOImpl : public StmtExprMutator {
     }
     if (const auto *bind = body.as<BindObj>()) {
       Array<Stmt> pre;
-      PrimExpr value =
-          ConvertExpr(bind->value.as_or_throw<PrimExpr>(), &pre);
+      PrimExpr value = ConvertExpr(bind->value.as_or_throw<PrimExpr>(), &pre);
       for (const auto &s : pre) {
         out->push_back(s);
       }
@@ -546,31 +541,30 @@ class VectorizeParallelToPTOImpl : public StmtExprMutator {
       PrimExpr value = ConvertExpr(store->value, &pre);
       TensorVar tv = store->dest.as_or_throw<TensorVar>();
       auto access = pto_analysis::AnalyzeBufferAccess(
-          tv, store->indices, /*is_write=*/true, loop_var_,
-          CurrentMapping(), &analyzer_, bind_env_);
+          tv, store->indices, /*is_write=*/true, loop_var_, CurrentMapping(),
+          &analyzer_, bind_env_);
       if (access.pattern == pto_analysis::AccessPattern::kContinuous) {
         if (value.ty().lanes() == 1) {
-          value = EmitBind(
-              "vbrc_val",
-              Call(VectorDType(value.ty(), lanes_), VmiOp("vbrc"), {value},
-                   DictAttrs({{"size", IntImm::Int32(lanes_)}})),
-              &pre);
+          value = EmitBind("vbrc_val",
+                           Call(VectorDType(value.ty(), lanes_), VmiOp("vbrc"),
+                                {value},
+                                DictAttrs({{"size", IntImm::Int32(lanes_)}})),
+                           &pre);
         }
         Array<PrimExpr> start_idx;
         for (const auto &idx : access.start_indices) {
           start_idx.push_back(
               analyzer_.Simplify(BindChunkToQ(SubstituteLaneZero(idx))));
         }
-        Expr ptr =
-            Call(tv.ty()->DataPtrType(), tl::access_ptr(),
-                 {TensorLoad(tv, start_idx), IntImm::Int32(lanes_),
-                  IntImm::Int32(2)});
+        Expr ptr = Call(tv.ty()->DataPtrType(), tl::access_ptr(),
+                        {TensorLoad(tv, start_idx), IntImm::Int32(lanes_),
+                         IntImm::Int32(2)});
         for (const auto &s : pre) {
           out->push_back(s);
         }
-        out->push_back(Evaluate(
-            Call(PrimType::Void(), VmiOp("vstore"),
-                 {value, ptr, IntImm::Int32(0), mask_var_})));
+        out->push_back(
+            Evaluate(Call(PrimType::Void(), VmiOp("vstore"),
+                          {value, ptr, IntImm::Int32(0), mask_var_})));
       } else {
         ICHECK(false)
             << "[VectorizeParallelToPTO] internal error: lane-uniform store `"
@@ -626,8 +620,7 @@ class VectorizeParallelToPTOImpl : public StmtExprMutator {
     }
     if (const auto *eval = body.as<EvaluateObj>()) {
       Array<Stmt> pre;
-      PrimExpr value =
-          ConvertExpr(eval->value.as_or_throw<PrimExpr>(), &pre);
+      PrimExpr value = ConvertExpr(eval->value.as_or_throw<PrimExpr>(), &pre);
       for (const auto &s : pre) {
         out->push_back(s);
       }
@@ -644,8 +637,7 @@ class VectorizeParallelToPTOImpl : public StmtExprMutator {
   }
 
   PrimExpr ConvertCast(const PrimExpr &cast_expr, const PrimExpr &raw_src,
-                       PrimType dst_ty, const Location &loc,
-                       Array<Stmt> *pre) {
+                       PrimType dst_ty, const Location &loc, Array<Stmt> *pre) {
     PrimExpr value = ConvertExpr(raw_src, pre);
     pto_analysis::CastContext context;
     if (value.ty().lanes() == 1) {
@@ -719,18 +711,17 @@ class VectorizeParallelToPTOImpl : public StmtExprMutator {
     if (const auto *load = expr.as<TensorLoadObj>()) {
       TensorVar tv = load->source.as_or_throw<TensorVar>();
       auto access = pto_analysis::AnalyzeBufferAccess(
-          tv, load->indices, /*is_write=*/false, loop_var_,
-          CurrentMapping(), &analyzer_, bind_env_);
+          tv, load->indices, /*is_write=*/false, loop_var_, CurrentMapping(),
+          &analyzer_, bind_env_);
       if (access.pattern == pto_analysis::AccessPattern::kContinuous) {
         Array<PrimExpr> start_idx;
         for (const auto &idx : access.start_indices) {
           start_idx.push_back(
               analyzer_.Simplify(BindChunkToQ(SubstituteLaneZero(idx))));
         }
-        Expr ptr =
-            Call(tv.ty()->DataPtrType(), tl::access_ptr(),
-                 {TensorLoad(tv, start_idx), IntImm::Int32(lanes_),
-                  IntImm::Int32(1)});
+        Expr ptr = Call(tv.ty()->DataPtrType(), tl::access_ptr(),
+                        {TensorLoad(tv, start_idx), IntImm::Int32(lanes_),
+                         IntImm::Int32(1)});
         return EmitBind(
             "vload",
             Call(VectorDType(load->ty.as_or_throw<PrimType>(), lanes_),
@@ -805,11 +796,10 @@ class VectorizeParallelToPTOImpl : public StmtExprMutator {
                     call->loc)
             .as_or_throw<PrimExpr>();
       }
-      return EmitBind(
-          it->second,
-          Call(VectorDType(tl::ElementOf(expr.ty()), lanes_),
-               VmiOp(it->second), {a, mask_var_}),
-          pre);
+      return EmitBind(it->second,
+                      Call(VectorDType(tl::ElementOf(expr.ty()), lanes_),
+                           VmiOp(it->second), {a, mask_var_}),
+                      pre);
     }
     if (const auto *cast = expr.as<prim::CastObj>()) {
       return ConvertCast(expr, cast->value, cast->ty.as_or_throw<PrimType>(),
@@ -889,8 +879,7 @@ class VectorizeParallelToPTOImpl : public StmtExprMutator {
   PrimVar EmitBind(const std::string &name, const Expr &value,
                    Array<Stmt> *pre) {
     PrimExpr prim_val = value.as_or_throw<PrimExpr>();
-    PrimVar result(name + "_" + std::to_string(tmp_counter_++),
-                   prim_val.ty());
+    PrimVar result(name + "_" + std::to_string(tmp_counter_++), prim_val.ty());
     pre->push_back(Bind(result, prim_val));
     return result;
   }
@@ -927,8 +916,8 @@ tvm::transform::Pass VectorizeParallelToPTO() {
     }
     return VectorizeParallelToPTOImpl::Substitute(std::move(f));
   };
-  return tvm::tirx::transform::CreateFunctionPass(
-      pass_func, 0, "tl.VectorizeParallelToPTO");
+  return tvm::tirx::transform::CreateFunctionPass(pass_func, 0,
+                                                  "tl.VectorizeParallelToPTO");
 }
 
 TVM_FFI_STATIC_INIT_BLOCK() {

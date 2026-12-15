@@ -42,10 +42,7 @@ def _buffer(shape, dtype="float32", *, name="work", scope="shared", strides=None
     layout = None
     if strides is not None or isinstance(elem_offset, ir.Expr) or elem_offset:
         norm_strides = (
-            tuple(
-                s if isinstance(s, ir.Expr) else (_int(s, "int64") if s > 2**31 - 1 else _int(s))
-                for s in strides
-            )
+            tuple(s if isinstance(s, ir.Expr) else (_int(s, "int64") if s > 2**31 - 1 else _int(s)) for s in strides)
             if strides is not None
             else None
         )
@@ -265,11 +262,7 @@ def _assert_owner_plan(call, *, address_index, owner, e, d, rw):
 def _view(owner, shape, *, name="view", strides=None, elem_offset=0, dtype=None, scope=None):
     layout = None
     if strides is not None or isinstance(elem_offset, ir.Expr) or elem_offset:
-        norm_strides = (
-            tuple(value if isinstance(value, ir.Expr) else _int(value) for value in strides)
-            if strides is not None
-            else None
-        )
+        norm_strides = tuple(value if isinstance(value, ir.Expr) else _int(value) for value in strides) if strides is not None else None
         norm_offset = elem_offset if isinstance(elem_offset, ir.Expr) else _int(elem_offset)
         layout = proxy._make_tile_layout(shape, strides=norm_strides, elem_offset=norm_offset)
     return tirx.Var(
@@ -294,10 +287,7 @@ def _resolves_to_owner(body, tv, owner):
     decls = {
         b.var: _unwrap_ptr_var(b.value.args[0])
         for b in nodes(body, ir.Bind)
-        if isinstance(b.value, ir.Call)
-        and isinstance(b.value.op, ir.Op)
-        and b.value.op.name == "tirx.decl_tensor"
-        and b.value.args
+        if isinstance(b.value, ir.Call) and isinstance(b.value.op, ir.Op) and b.value.op.name == "tirx.decl_tensor" and b.value.args
     }
     cur = tv
     seen = set()
@@ -858,16 +848,28 @@ def test_indexed_dtype_view_rejects_unsafe_layout_and_range():
 
     too_large = _view(owner, (129,), dtype="uint16")
     with pytest.raises(RuntimeError, match="view range"):
-        _run(_sblock([_decl(too_large, owner), _evaluate(_vgather(_load(too_large, [_int(0)]), offsets=offsets, mask=mask, elem="uint16"))], owner))
+        _run(
+            _sblock(
+                [_decl(too_large, owner), _evaluate(_vgather(_load(too_large, [_int(0)]), offsets=offsets, mask=mask, elem="uint16"))],
+                owner,
+            )
+        )
 
     padded = _view(owner, (64,), dtype="uint16", strides=(128,))
     with pytest.raises(RuntimeError, match="tight row-major"):
-        _run(_sblock([_decl(padded, owner), _evaluate(_vgather(_load(padded, [_int(0)]), offsets=offsets, mask=mask, elem="uint16"))], owner))
+        _run(
+            _sblock([_decl(padded, owner), _evaluate(_vgather(_load(padded, [_int(0)]), offsets=offsets, mask=mask, elem="uint16"))], owner)
+        )
 
     unaligned = _buffer((256,), dtype="uint8", name="unaligned_owner", scope="shared", data_alignment=1)
     words = _view(unaligned, (128,), dtype="uint16")
     with pytest.raises(RuntimeError, match="aligned"):
-        _run(_sblock([_decl(words, unaligned), _evaluate(_vgather(_load(words, [_int(0)]), offsets=offsets, mask=mask, elem="uint16"))], unaligned))
+        _run(
+            _sblock(
+                [_decl(words, unaligned), _evaluate(_vgather(_load(words, [_int(0)]), offsets=offsets, mask=mask, elem="uint16"))],
+                unaligned,
+            )
+        )
 
     huge = _buffer((2**62,), dtype="uint16", name="huge_owner")
     bytes_view = _view(huge, (1,), dtype="uint8")
@@ -877,7 +879,11 @@ def test_indexed_dtype_view_rejects_unsafe_layout_and_range():
     owner32 = _buffer((64,), dtype="uint32")
     view64 = _view(owner32, (32,), dtype="uint64")
     with pytest.raises(RuntimeError, match="byte-addressable"):
-        _run(_sblock([_decl(view64, owner32), _evaluate(_vgather(_load(view64, [_int(0)]), offsets=offsets, mask=mask, elem="uint64"))], owner32))
+        _run(
+            _sblock(
+                [_decl(view64, owner32), _evaluate(_vgather(_load(view64, [_int(0)]), offsets=offsets, mask=mask, elem="uint64"))], owner32
+            )
+        )
 
 
 @pytest.mark.pto

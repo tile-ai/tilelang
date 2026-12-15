@@ -68,9 +68,7 @@ def test_storage_clock(mode, guarded, owners, uses_counter, versions):
             expected_guard = owner.var % 2 == 0
             actual_guard = owner.annotations["tl.storage_epoch_guard_map"][ub]
             assert analyzer.can_prove_equal(actual_guard, expected_guard)
-            assert any(
-                isinstance(parent, ir.If) and analyzer.can_prove_equal(parent.condition, expected_guard) for parent in parents
-            )
+            assert any(isinstance(parent, ir.If) and analyzer.can_prove_equal(parent.condition, expected_guard) for parent in parents)
 
 
 def test_iteration_clock_requires_single_owner():
@@ -103,9 +101,7 @@ def test_bound_sf_and_data_share_counter_and_union_epoch_guard(owners, last_memb
                 unit(ir.TensorStore(out, [i], buffer[0]), core=2, guard=guard),
             ]
         loops.append(
-            unit(
-                ir.For(i, 0, 4, 1, ir.ForKind.DEFAULT, seq(*tasks), annotations={"multi_buffer_eligible": [data, sf]}), core=None
-            )
+            unit(ir.For(i, 0, 4, 1, ir.ForKind.DEFAULT, seq(*tasks), annotations={"multi_buffer_eligible": [data, sf]}), core=None)
         )
     before = kernel(
         seq(*loops),

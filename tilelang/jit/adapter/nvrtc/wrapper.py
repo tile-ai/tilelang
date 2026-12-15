@@ -139,6 +139,7 @@ def _collect_host_var_aliases(host_func: tirx.Function | None, prim_func: tirx.F
     tvm_ffi.structural_walk(host_func.body, _on_bind)
     return var_to_canon
 
+
 PREDEF_HOST_FUNC_PY = """
 from cuda.bindings.driver import (
     CUtensorMapDataType,

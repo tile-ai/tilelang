@@ -25,11 +25,12 @@ namespace tl {
  * \brief Construct a runnable CUDA Module backed by libstub_cuda/libstub_cudart
  *        (or direct CUDA driver/runtime libraries when stubs are disabled).
  */
-TL_DLL ffi::Module CreateTLCUDAModule(ffi::Bytes code, ffi::String fmt,
-                                      std::vector<TLKernelMeta> kernels,
-                                      ffi::Map<ffi::String, ffi::String> source);
+TL_DLL ffi::Module
+CreateTLCUDAModule(ffi::Bytes code, ffi::String fmt,
+                   std::vector<TLKernelMeta> kernels,
+                   ffi::Map<ffi::String, ffi::String> source);
 
-}  // namespace tl
-}  // namespace tvm
+} // namespace tl
+} // namespace tvm
 
-#endif  // TILELANG_CUDA_RUNTIME_MODULE_H_
+#endif // TILELANG_CUDA_RUNTIME_MODULE_H_

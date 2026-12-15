@@ -13,7 +13,6 @@ from testing.ascend.auto_schedule._scheduled_ir import copy_ring, unit
 @pytest.mark.parametrize("versions", [1, 2], ids=["single-version", "ring"])
 def test_physical_versions_use_the_prepared_clock(mode, owners, guarded, versions):
     before = copy_ring(mode=mode, versions=versions, owners=owners, guarded=guarded, prepared=True)
-    storage = allocated_buffer(before, "ub")
     after = transform.MaterializeMultiBuffer()(before)
     after_storage = allocated_buffer(after, "ub")
     assert tuple(int(dim) for dim in after_storage.shape) == ((versions, 64) if versions > 1 else (64,))
@@ -166,7 +165,9 @@ def test_storage_reads_in_guards_follow_the_owner_version(kind):
     if kind == "condition":
         expressions = [node.condition for node in nodes(after, ir.If)]
     else:
-        expressions = [node.args[0] for node in nodes(after, ir.Call) if isinstance(node.op, ir.Op) and node.op.name == "tirx.assume_always"]
+        expressions = [
+            node.args[0] for node in nodes(after, ir.Call) if isinstance(node.op, ir.Op) and node.op.name == "tirx.assume_always"
+        ]
     assert len(expressions) == 1
     (load,) = nodes(expressions[0], ir.TensorLoad)
     assert len(load.indices) == 2
@@ -268,7 +269,12 @@ def test_single_version_counter_elision_rejects_live_uses(use):
     body_stmts = [
         s
         for s in root.body.seq
-        if not (isinstance(s, ir.Bind) and isinstance(s.value, ir.Call) and isinstance(s.value.op, ir.Op) and s.value.op.name == "tirx.alloc_tensor")
+        if not (
+            isinstance(s, ir.Bind)
+            and isinstance(s.value, ir.Call)
+            and isinstance(s.value.op, ir.Op)
+            and s.value.op.name == "tirx.alloc_tensor"
+        )
     ]
     before = kernel(
         seq(*body_stmts, unexpected),

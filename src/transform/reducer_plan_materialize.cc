@@ -46,9 +46,9 @@
 #include "../op/reducer.h"
 #include "../op/utils.h"
 #include "backend/common/op/reduce.h"
+#include "op/tl_ops.h"
 #include "support/analyzer_context.h"
 #include "support/check.h"
-#include "op/tl_ops.h"
 #include "support/prim_expr_utils.h"
 
 namespace tvm {
@@ -138,7 +138,7 @@ struct EpochInfo {
 };
 
 class ReducerEpochCollector : public StmtExprVisitorWithConstraintContext {
- public:
+public:
   using StmtExprVisitorWithConstraintContext::Visit;
   using StmtExprVisitorWithConstraintContext::Visit_;
 
@@ -146,7 +146,7 @@ class ReducerEpochCollector : public StmtExprVisitorWithConstraintContext {
 
   void Collect(const tirx::Function &f) { Visit(f->body); }
 
- private:
+private:
   Optional<VisitInterrupt> Visit_(const RegionStmtObj *op) final {
     if (auto anno = op->attrs->dict.Get(attr::kReducerInfoV2)) {
       auto map = anno.value().as<Map<Var, Map<String, Any>>>();
@@ -402,9 +402,8 @@ TryWideFinalizeDstOverride(const EpochInfo &epoch,
     Fragment layout = Fragment::FullyReplicated(
         buffer.shape(), IntImm::Int32(epoch.thread_extent));
     if (epoch.thread_min != 0) {
-      layout = layout->BindThreadRange(
-          Range::FromMinExtent(IntImm::Int32(epoch.thread_min),
-                               IntImm::Int32(epoch.thread_extent)));
+      layout = layout->BindThreadRange(Range::FromMinExtent(
+          IntImm::Int32(epoch.thread_min), IntImm::Int32(epoch.thread_extent)));
     }
     entries.emplace_back(buffer, layout);
     return true;
@@ -420,10 +419,10 @@ TryWideFinalizeDstOverride(const EpochInfo &epoch,
   return entries;
 }
 
-std::optional<NarrowDecision> DeriveNarrowLowering(
-    const EpochInfo &epoch, const PartialFragment &partial,
-    const LayoutMap &known_layouts, const UseGraph &use_graph,
-    AnalyzerContext *analyzer, std::string *reason) {
+std::optional<NarrowDecision>
+DeriveNarrowLowering(const EpochInfo &epoch, const PartialFragment &partial,
+                     const LayoutMap &known_layouts, const UseGraph &use_graph,
+                     AnalyzerContext *analyzer, std::string *reason) {
   auto fail = [&](const std::string &why) -> std::optional<NarrowDecision> {
     *reason = why;
     return std::nullopt;
@@ -453,9 +452,9 @@ std::optional<NarrowDecision> DeriveNarrowLowering(
     if (!lane_var.has_value() && ndim > 0) {
       ReducerUpdateSiteHint hint{site.loop_layout, site.loop_vars, site.indices,
                                  site.value};
-      ReducerSiteAnalysis analysis = AnalyzeReducerUpdateSite(
-          hint, buffer.shape(), epoch.thread_extent, epoch.thread_min,
-          analyzer);
+      ReducerSiteAnalysis analysis =
+          AnalyzeReducerUpdateSite(hint, buffer.shape(), epoch.thread_extent,
+                                   epoch.thread_min, analyzer);
       if (analysis.narrow_eligible && !analysis.is_output_dim[ndim - 1] &&
           analysis.iter_sum.has_value()) {
         auto extent = AsConstInt(site.loop_layout->InputShape()[ndim - 1]);
@@ -515,9 +514,10 @@ std::optional<NarrowDecision> DeriveNarrowLowering(
       element_indices.reserve(idx_vars.size());
       for (size_t d = 0; d < buffer.shape().size(); ++d) {
         PrimVar placeholder = idx_vars[d];
-        analyzer->Bind(placeholder,
-                       Range::FromMinExtent(IntImm::Int32(0), buffer.shape()[d]),
-                       /*allow_override=*/true);
+        analyzer->Bind(
+            placeholder,
+            Range::FromMinExtent(IntImm::Int32(0), buffer.shape()[d]),
+            /*allow_override=*/true);
         element_indices.push_back(placeholder);
       }
       if (!ProveFragmentContains(dst_frag.value(), decision.storage_layout,
@@ -527,7 +527,8 @@ std::optional<NarrowDecision> DeriveNarrowLowering(
           decision.override_dst_layout = true;
           decision.override_chain = std::move(chain);
         } else {
-          return fail("destination layout is not covered by the induced layout");
+          return fail(
+              "destination layout is not covered by the induced layout");
         }
       }
     }
@@ -557,7 +558,7 @@ struct Plan {
 
 class ReducerPlanAndMaterializeRewriter
     : public StmtExprMutatorWithConstraintContext {
- public:
+public:
   using StmtExprMutatorWithConstraintContext::Mutate;
   using StmtExprMutatorWithConstraintContext::Mutate_;
 
@@ -574,7 +575,8 @@ class ReducerPlanAndMaterializeRewriter
     UseGraph use_graph;
     ffi::StructuralWalk<ffi::WalkOrder::kPreOrder>(
         f->body,
-        [&](const RegionStmtObj *region_stmt) -> ffi::Expected<ffi::WalkResult> {
+        [&](const RegionStmtObj *region_stmt)
+            -> ffi::Expected<ffi::WalkResult> {
           if (auto anno = region_stmt->attrs->dict.Get(tl::attr::kLayoutMap)) {
             if (auto as_map = anno.value().as<LayoutMap>()) {
               for (const auto &[buffer, layout] : as_map.value()) {
@@ -615,10 +617,10 @@ class ReducerPlanAndMaterializeRewriter
             if (src.has_value() && dst.has_value()) {
               use_graph.census[src.value().get()].copy_src++;
               use_graph.census[dst.value().get()].copy_dst++;
-              use_graph.copies.push_back(CopyEdge{
-                  src.value().get(), dst.value().get(),
-                  IsGlobalBuffer(dst.value()), IsFragmentBuffer(dst.value()),
-                  dst.value()});
+              use_graph.copies.push_back(
+                  CopyEdge{src.value().get(), dst.value().get(),
+                           IsGlobalBuffer(dst.value()),
+                           IsFragmentBuffer(dst.value()), dst.value()});
             }
           } else if (call->op.same_as(FinalizeReducerV2Op::Get()) &&
                      call->args.size() >= 2) {
@@ -647,10 +649,9 @@ class ReducerPlanAndMaterializeRewriter
       Optional<PartialFragment> partial_ref;
       if (auto partial_entry = known_layouts.Get(old_buffer)) {
         partial_ref = partial_entry.value().as<PartialFragment>();
-        ICHECK(partial_ref.has_value())
-            << "reducer `" << old_buffer->name
-            << "` carries a non-partial layout: "
-            << partial_entry.value()->DebugOutput();
+        ICHECK(partial_ref.has_value()) << "reducer `" << old_buffer->name
+                                        << "` carries a non-partial layout: "
+                                        << partial_entry.value()->DebugOutput();
         partial = partial_ref.value().get();
       }
       bool node_narrow = false;
@@ -672,9 +673,9 @@ class ReducerPlanAndMaterializeRewriter
         }
       }
       if (node_narrow) {
-        decision = DeriveNarrowLowering(epoch, partial_ref.value(),
-                                        known_layouts, use_graph, &analyzer,
-                                        &reason);
+        decision =
+            DeriveNarrowLowering(epoch, partial_ref.value(), known_layouts,
+                                 use_graph, &analyzer, &reason);
         if (!decision.has_value()) {
           DLOG(INFO) << "[ReducerPlan] narrow partial of `" << old_buffer->name
                      << "` demoted to the wide plan: " << reason;
@@ -816,7 +817,7 @@ class ReducerPlanAndMaterializeRewriter
     return f;
   }
 
- private:
+private:
   UnchangedOr<Stmt> Mutate_(const SeqStmtObj *op,
                             InplaceMode inplace_mode) final {
     (void)inplace_mode;
@@ -932,10 +933,10 @@ class ReducerPlanAndMaterializeRewriter
     if (!attrs_changed && new_body.same_as(op->body)) {
       return ffi::Unchanged();
     }
-    return RegionStmt(
-        op->op, op->args, op->body_params,
-        attrs_changed ? DictAttrs(std::move(new_dict)) : op->attrs,
-        std::move(new_body), op->result_vars, op->loc);
+    return RegionStmt(op->op, op->args, op->body_params,
+                      attrs_changed ? DictAttrs(std::move(new_dict))
+                                    : op->attrs,
+                      std::move(new_body), op->result_vars, op->loc);
   }
 
   UnchangedOr<Stmt> Mutate_(const EvaluateObj *op,
@@ -1002,8 +1003,8 @@ class ReducerPlanAndMaterializeRewriter
           prim::FloorMod(plan.pack_lane_var.value(), IntImm::Int32(2)));
     }
     PrimExpr current = TensorLoad(target, indices);
-    Stmt store = TensorStore(target, indices,
-                             ReducerV2Combine(plan.op, current, value));
+    Stmt store =
+        TensorStore(target, indices, ReducerV2Combine(plan.op, current, value));
     if (plan.narrow) {
       return store;
     }
@@ -1027,10 +1028,9 @@ class ReducerPlanAndMaterializeRewriter
     if (IsFragmentBuffer(dst) && !known_layouts_.count(dst) &&
         !extra_layout_entries_.count(dst)) {
       Fragment dst_layout =
-          plan.narrow
-              ? plan.layout
-              : Fragment::FullyReplicated(dst.shape(),
-                                          plan.layout->ReplicateExtent());
+          plan.narrow ? plan.layout
+                      : Fragment::FullyReplicated(
+                            dst.shape(), plan.layout->ReplicateExtent());
       extra_layout_entries_.Set(dst, dst_layout);
       planner_assigned_dst_layout = true;
     }
@@ -1069,8 +1069,9 @@ class ReducerPlanAndMaterializeRewriter
       }
 
       if (!plan.steps.empty() || plan.seed.has_value()) {
-        Array<Expr> args = {MakeFullRegionCall(plan.new_buffer, kAccessReadWrite),
-                            IntImm::Int32(static_cast<int>(plan.op))};
+        Array<Expr> args = {
+            MakeFullRegionCall(plan.new_buffer, kAccessReadWrite),
+            IntImm::Int32(static_cast<int>(plan.op))};
         for (const auto &[reducing_threads, scale] : plan.steps) {
           args.push_back(IntImm::Int32(reducing_threads));
           args.push_back(IntImm::Int32(scale));
@@ -1080,9 +1081,9 @@ class ReducerPlanAndMaterializeRewriter
         if (plan.seed.has_value()) {
           annotations.Set("seed", plan.seed.value());
         }
-        seq.push_back(Evaluate(MakePrimCall(
-            PrimType::Void(), FinalizeReducerOp::Get(), std::move(args),
-            annotations)));
+        seq.push_back(
+            Evaluate(MakePrimCall(PrimType::Void(), FinalizeReducerOp::Get(),
+                                  std::move(args), annotations)));
       }
       seq.push_back(
           Evaluate(Call(PrimType::Void(), Copy::Get(),
@@ -1097,11 +1098,11 @@ class ReducerPlanAndMaterializeRewriter
       if (plan.seed.has_value()) {
         annotations.Set("seed", plan.seed.value());
       }
-      seq.push_back(Evaluate(MakePrimCall(
-          PrimType::Void(), FinalizeReducerOp::Get(),
-          {MakeFullRegionCall(plan.new_buffer, kAccessReadWrite),
-           IntImm::Int32(static_cast<int>(plan.op))},
-          annotations)));
+      seq.push_back(Evaluate(
+          MakePrimCall(PrimType::Void(), FinalizeReducerOp::Get(),
+                       {MakeFullRegionCall(plan.new_buffer, kAccessReadWrite),
+                        IntImm::Int32(static_cast<int>(plan.op))},
+                       annotations)));
     }
 
     if (planner_assigned_dst_layout) {
@@ -1132,13 +1133,13 @@ class ReducerPlanAndMaterializeRewriter
   LayoutMap known_layouts_;
   LayoutMap extra_layout_entries_;
   // Stack of (TensorVar, Fragment) layouts added by rewritten Bind statements
-  // inside each enclosing RegionStmt. Initialized with a root frame so top-level
-  // SeqStmt works even outside any RegionStmt.
+  // inside each enclosing RegionStmt. Initialized with a root frame so
+  // top-level SeqStmt works even outside any RegionStmt.
   std::vector<std::vector<std::pair<TensorVar, Fragment>>>
       region_added_layouts_{1};
 };
 
-}  // namespace
+} // namespace
 
 using namespace tirx::transform;
 
@@ -1168,5 +1169,5 @@ TVM_FFI_STATIC_INIT_BLOCK() {
                         ReducerPlanAndMaterialize);
 }
 
-}  // namespace tl
-}  // namespace tvm
+} // namespace tl
+} // namespace tvm

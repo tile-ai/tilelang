@@ -89,9 +89,8 @@ public:
     bool is_write = false;
   };
 
-  using BufferIndiceMap =
-      std::unordered_map<tirx::TensorVar, BufferAccessInfo, ObjectPtrHash,
-                         ObjectPtrEqual>;
+  using BufferIndiceMap = std::unordered_map<tirx::TensorVar, BufferAccessInfo,
+                                             ObjectPtrHash, ObjectPtrEqual>;
 
   // One tl.reducer_update site inside this nest. The reducer stays out of
   // indice_map_/access_order_ (it has partial-value semantics, so it must not
@@ -215,8 +214,9 @@ private:
   HasThreadDependentFragmentIndex(const Fragment &candidate,
                                   const LayoutInferArgs &layout_args) const;
   // Compute loop layout from a source buffer's fragment mapping.
-  Fragment ComputeLoopLayoutFromBuffer(const tirx::TensorVar &buffer,
-                                       const LayoutInferArgs &layout_args) const;
+  Fragment
+  ComputeLoopLayoutFromBuffer(const tirx::TensorVar &buffer,
+                              const LayoutInferArgs &layout_args) const;
   // Compute plan-based loop layout candidate using vectorization and thread
   // bounds.
   Fragment ComputePlanCandidate(const LayoutInferArgs &layout_args) const;

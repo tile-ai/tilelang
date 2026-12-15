@@ -19,55 +19,56 @@
 namespace tvm {
 namespace codegen {
 
-class TL_DLL CodeGenTileLangMetal final : public tl::codegen::CodeGenTileLangCBase {
- public:
+class TL_DLL CodeGenTileLangMetal final
+    : public tl::codegen::CodeGenTileLangCBase {
+public:
   explicit CodeGenTileLangMetal(Target target);
   // override print thread tag.
   void PrintArgUnionDecl();
   void AddFunction(const GlobalVar &gvar, const tirx::Function &func) final;
   void InitFuncState(const tirx::Function &f) final;
   void PrintStorageScope(const runtime::MemoryScope &scope,
-                         std::ostream &os) final;  // NOLINT(*)
-  void PrintStorageSync(const CallObj *op) final;  // NOLINT(*)
-  void PrintType(const PrimType &t, std::ostream &os) final;  // NOLINT(*)
+                         std::ostream &os) final;            // NOLINT(*)
+  void PrintStorageSync(const CallObj *op) final;            // NOLINT(*)
+  void PrintType(const PrimType &t, std::ostream &os) final; // NOLINT(*)
   void BindThreadIndex(const PrimVar &var,
-                       const ffi::String &thread_tag) final;  // NOLINT(*)
+                       const ffi::String &thread_tag) final; // NOLINT(*)
   void Dispatch_(const TensorLoadObj *op,
-                 std::ostream &os) final;  // NOLINT(*)
-  void Dispatch_(const TensorStoreObj *op) final;  // NOLINT(*)
+                 std::ostream &os) final;         // NOLINT(*)
+  void Dispatch_(const TensorStoreObj *op) final; // NOLINT(*)
   // print load of single element
   void PrintVecElemLoad(const std::string &vec, const PrimType &t, int i,
-                        std::ostream &os) final;  // NOLINT(*)
+                        std::ostream &os) final; // NOLINT(*)
   // print store of single element.
   void PrintVecElemStore(const std::string &vec, const PrimType &t, int i,
                          const std::string &value) final;
   // overload visitor
-  void Dispatch_(const BindObj *op) final;  // NOLINT(*)
-  void Dispatch_(const RegionStmtObj *op) final;  // NOLINT(*)
-  void Dispatch_(const ForObj *op) final;  // NOLINT(*)
+  void Dispatch_(const BindObj *op) final;       // NOLINT(*)
+  void Dispatch_(const RegionStmtObj *op) final; // NOLINT(*)
+  void Dispatch_(const ForObj *op) final;        // NOLINT(*)
   void Dispatch_(const prim::SelectObj *op,
-                 std::ostream &os) final;  // NOLINT(*)
+                 std::ostream &os) final; // NOLINT(*)
   void Dispatch_(const prim::BroadcastObj *op,
-                 std::ostream &os) final;  // NOLINT(*)
-  void Dispatch_(const prim::AddObj *op, std::ostream &os) final;  // NOLINT(*)
+                 std::ostream &os) final;                         // NOLINT(*)
+  void Dispatch_(const prim::AddObj *op, std::ostream &os) final; // NOLINT(*)
   void Dispatch_(const prim::CastObj *op,
-                 std::ostream &os) final;  // NOLINT(*)
+                 std::ostream &os) final; // NOLINT(*)
   void Dispatch_(const prim::LShiftObj *op,
-                 std::ostream &os) final;  // NOLINT(*)
+                 std::ostream &os) final; // NOLINT(*)
   void Dispatch_(const prim::RShiftObj *op,
-                 std::ostream &os) final;  // NOLINT(*)
+                 std::ostream &os) final; // NOLINT(*)
   void Dispatch_(const prim::BitwiseAndObj *op,
-                 std::ostream &os) final;  // NOLINT(*)
-  void Dispatch_(const CallObj *op, std::ostream &os) final;  // NOLINT(*)
-  void Dispatch_(const FloatImmObj *op, std::ostream &os) final;  // NOLINT(*)
+                 std::ostream &os) final;                        // NOLINT(*)
+  void Dispatch_(const CallObj *op, std::ostream &os) final;     // NOLINT(*)
+  void Dispatch_(const FloatImmObj *op, std::ostream &os) final; // NOLINT(*)
 
   // reuse parent's function.
   using CodeGenC::PrintType;
 
- protected:
+protected:
   void EmitPreamble_(std::ostream &os) const final;
 
- private:
+private:
   void DispatchMetalAllocTensor(const BindObj *op, const CallObj *alloc_call);
   std::string GetStorageScopeOf(const Expr &ptr_expr) const;
   std::string GetAddrSpaceOf(const Expr &ptr_expr) const;
@@ -110,7 +111,7 @@ class TL_DLL CodeGenTileLangMetal final : public tl::codegen::CodeGenTileLangCBa
   Target target_;
 };
 
-}  // namespace codegen
-}  // namespace tvm
+} // namespace codegen
+} // namespace tvm
 
-#endif  // TILELANG_METAL_CODEGEN_CODEGEN_METAL_H_
+#endif // TILELANG_METAL_CODEGEN_CODEGEN_METAL_H_

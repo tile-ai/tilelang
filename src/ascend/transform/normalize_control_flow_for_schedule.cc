@@ -41,8 +41,8 @@
 #include "ascend/transform/auto_schedule/scheduled_tir.h"
 #include "ascend/transform/auto_schedule/task_analysis.h"
 #include "op/builtin.h"
-#include "support/check.h"
 #include "op/tl_ops.h"
+#include "support/check.h"
 #include "transform/common/attr.h"
 
 namespace tvm {
@@ -69,7 +69,7 @@ inline SeqStmt FlattenStmts(ffi::Array<Stmt> statements) {
   return SeqStmt(std::move(flat));
 }
 
-}  // namespace
+} // namespace
 
 class ControlFlowNormalizer : public StmtExprMutator {
 public:
@@ -170,8 +170,7 @@ private:
                     std::move(annotations), op->loc));
   }
 
-  ffi::UnchangedOr<Stmt> Mutate_(const IfObj *op,
-                                 ffi::InplaceMode mode) final {
+  ffi::UnchangedOr<Stmt> Mutate_(const IfObj *op, ffi::InplaceMode mode) final {
     PrimExpr condition =
         Mutate(op->condition, mode).ValueOrUnchanged(op->condition);
     SeqStmt then_case =
@@ -199,10 +198,10 @@ private:
     // both branches natively.
     std::string var_name = "__cond_" + std::to_string(counter_++);
     PrimVar cond_var(var_name, PrimType::Bool());
-    Stmt new_if = If(cond_var, std::move(then_case), std::move(else_case),
-                     op->loc);
-    return Stmt(SeqStmt({Bind(cond_var, std::move(condition)), std::move(new_if)},
-                        op->loc));
+    Stmt new_if =
+        If(cond_var, std::move(then_case), std::move(else_case), op->loc);
+    return Stmt(SeqStmt(
+        {Bind(cond_var, std::move(condition)), std::move(new_if)}, op->loc));
   }
 
   ffi::UnchangedOr<Stmt> Mutate_(const SeqStmtObj *op,
@@ -253,9 +252,8 @@ private:
     end = snapshot_buffer_access(std::move(end));
     step = snapshot_buffer_access(std::move(step));
 
-    if (sequence.empty() && begin.same_as(op->begin) &&
-        end.same_as(op->end) && step.same_as(op->step) &&
-        body.same_as(op->body)) {
+    if (sequence.empty() && begin.same_as(op->begin) && end.same_as(op->end) &&
+        step.same_as(op->step) && body.same_as(op->body)) {
       return ffi::Unchanged();
     }
     For loop(op->var, std::move(begin), std::move(end), std::move(step),
@@ -290,14 +288,12 @@ tvm::transform::Pass NormalizeControlFlowForSchedule() {
         std::move(f), "NormalizeControlFlowForSchedule",
         [](const TilelangKernelContext &context) {
           RegionStmt root = context.root;
-          root.CopyOnWrite()->body =
-              ControlFlowNormalizer::Rewrite(root->body);
+          root.CopyOnWrite()->body = ControlFlowNormalizer::Rewrite(root->body);
           return root;
         },
         /*require_kernel=*/false);
   };
-  return CreateFunctionPass(pass_func, 0,
-                            "tl.NormalizeControlFlowForSchedule");
+  return CreateFunctionPass(pass_func, 0, "tl.NormalizeControlFlowForSchedule");
 }
 
 TVM_FFI_STATIC_INIT_BLOCK() {

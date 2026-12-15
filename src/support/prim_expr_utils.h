@@ -27,17 +27,17 @@ namespace tl {
 // IntImm / BigInt helpers
 // ---------------------------------------------------------------------------
 
-inline int64_t IntImmVal(const IntImmObj* op) {
+inline int64_t IntImmVal(const IntImmObj *op) {
   ICHECK(op != nullptr);
   auto val = op->value.as<int64_t>();
   ICHECK(val.has_value()) << "IntImm out of int64 range: " << op->value;
   return *val;
 }
 
-inline int64_t IntImmVal(const IntImm& imm) { return IntImmVal(imm.get()); }
+inline int64_t IntImmVal(const IntImm &imm) { return IntImmVal(imm.get()); }
 
-inline std::optional<int64_t> AsConstInt(const PrimExpr& expr) {
-  if (const auto* imm = expr.as<IntImmObj>()) {
+inline std::optional<int64_t> AsConstInt(const PrimExpr &expr) {
+  if (const auto *imm = expr.as<IntImmObj>()) {
     return imm->value.as<int64_t>();
   }
   return std::nullopt;
@@ -50,19 +50,19 @@ using prim::MakeConst;
 // PrimType / Type predicates & constant constructors
 // ---------------------------------------------------------------------------
 
-inline bool IsIntType(const PrimType& ty) {
+inline bool IsIntType(const PrimType &ty) {
   return ty.MatchesCode(DLDataTypeCode::kDLInt);
 }
 
-inline bool IsUIntType(const PrimType& ty) {
+inline bool IsUIntType(const PrimType &ty) {
   return ty.MatchesCode(DLDataTypeCode::kDLUInt);
 }
 
-inline bool IsBoolType(const PrimType& ty) {
+inline bool IsBoolType(const PrimType &ty) {
   return ty.MatchesCode(DLDataTypeCode::kDLBool);
 }
 
-inline bool IsFloatType(const PrimType& ty) {
+inline bool IsFloatType(const PrimType &ty) {
   return ty.MatchesCode(
       DLDataTypeCode::kDLFloat, DLDataTypeCode::kDLBfloat,
       DLDataTypeCode::kDLFloat8_e3m4, DLDataTypeCode::kDLFloat8_e4m3,
@@ -73,17 +73,18 @@ inline bool IsFloatType(const PrimType& ty) {
       DLDataTypeCode::kDLFloat4_e2m1fn);
 }
 
-inline bool IsHandleType(const Type& ty) {
-  return ty.as<PtrTypeObj>() != nullptr || ty.as<tirx::TensorMapTypeObj>() != nullptr;
+inline bool IsHandleType(const Type &ty) {
+  return ty.as<PtrTypeObj>() != nullptr ||
+         ty.as<tirx::TensorMapTypeObj>() != nullptr;
 }
 
-inline PrimType ElementOf(const PrimType& ty) { return ty.WithLanes(1); }
+inline PrimType ElementOf(const PrimType &ty) { return ty.WithLanes(1); }
 
-inline PrimExpr MakeZero(const PrimType& ty, Location loc = UnknownLoc()) {
+inline PrimExpr MakeZero(const PrimType &ty, Location loc = UnknownLoc()) {
   return prim::MakeConst(ty, 0, loc);
 }
 
-inline PrimExpr MakeOne(const PrimType& ty, Location loc = UnknownLoc()) {
+inline PrimExpr MakeOne(const PrimType &ty, Location loc = UnknownLoc()) {
   return prim::MakeConst(ty, 1, loc);
 }
 
@@ -99,9 +100,9 @@ inline SeqStmt AsSeqStmt(Stmt stmt) {
   return SeqStmt({std::move(stmt)}, loc);
 }
 
-inline void FlattenSeqAppend(const Stmt& stmt, ffi::Array<Stmt>* out) {
-  if (const auto* seq = stmt.as<SeqStmtObj>()) {
-    for (const Stmt& s : seq->seq) {
+inline void FlattenSeqAppend(const Stmt &stmt, ffi::Array<Stmt> *out) {
+  if (const auto *seq = stmt.as<SeqStmtObj>()) {
+    for (const Stmt &s : seq->seq) {
       FlattenSeqAppend(s, out);
     }
   } else {
@@ -109,7 +110,7 @@ inline void FlattenSeqAppend(const Stmt& stmt, ffi::Array<Stmt>* out) {
   }
 }
 
-}  // namespace tl
-}  // namespace tvm
+} // namespace tl
+} // namespace tvm
 
-#endif  // TILELANG_SUPPORT_PRIM_EXPR_UTILS_H_
+#endif // TILELANG_SUPPORT_PRIM_EXPR_UTILS_H_

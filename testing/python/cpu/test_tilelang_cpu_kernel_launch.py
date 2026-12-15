@@ -52,9 +52,7 @@ def test_cpu_launch_thread_count_is_per_kernel(parallel):
     inner = [r for r in launches if str(r.args[0].value) == "blockIdx.y"]
     assert sorted(int(r.attrs["tl.cpu_num_threads"]) for r in outer) == [3, 5]
     assert all("tl.cpu_num_threads" not in r.attrs for r in inner)
-    assert all(
-        "tl.cpu_num_threads" not in block.attrs for block in _nodes(result, ir.RegionStmt) if block.op == kernel_root_op
-    )
+    assert all("tl.cpu_num_threads" not in block.attrs for block in _nodes(result, ir.RegionStmt) if block.op == kernel_root_op)
     if parallel:
         assert all(int(r.attrs["tl.cpu_grid_dim"]) == 0 for r in outer)
         assert all(int(r.attrs["tl.cpu_grid_dim"]) == 1 for r in inner)

@@ -63,7 +63,8 @@ inline bool IsSharedMemoryScope(const runtime::MemoryScope &scope) {
 }
 
 /*!
- * \brief Collect the mapping from shared tensor vars to their alloc_tensor bind.
+ * \brief Collect the mapping from shared tensor vars to their alloc_tensor
+ * bind.
  */
 class AllocateCollector : public StmtExprVisitor {
 public:
@@ -102,9 +103,8 @@ public:
   explicit ThreadAllreduceBuilder(const TargetObj *target,
                                   const Array<Var> &params,
                                   bool is_dynamic = false)
-      : target_(target),
-        is_rocm_target_(target->kind->name == "rocm" ||
-                        target->kind->name == "hip"),
+      : target_(target), is_rocm_target_(target->kind->name == "rocm" ||
+                                         target->kind->name == "hip"),
         warp_size_(static_cast<int>(
             target->GetAttr<int64_t>("thread_warp_size", 1).value())),
         max_num_threads_(static_cast<int>(
@@ -146,8 +146,7 @@ public:
     return stmt;
   }
 
-  UnchangedOr<Stmt> Mutate_(const BindObj *op,
-                            InplaceMode inplace_mode) final {
+  UnchangedOr<Stmt> Mutate_(const BindObj *op, InplaceMode inplace_mode) final {
     if (const auto *call = op->value.as<CallObj>(); call != nullptr) {
       if (call->op.same_as(tirx::alloc_tensor_op())) {
         return MutateAllocTensor(op, inplace_mode);
@@ -440,16 +439,14 @@ private:
       std::vector<PrimExpr> reduce_results;
       PrimType mask_dtype =
           is_rocm_target_ ? PrimType::UInt(64) : PrimType::UInt(32);
-      PrimExpr mask =
-          Call(mask_dtype, tirx::gpu_warp_activemask_op(), {})
-              .as_or_throw<PrimExpr>();
+      PrimExpr mask = Call(mask_dtype, tirx::gpu_warp_activemask_op(), {})
+                          .as_or_throw<PrimExpr>();
 
       if (reduce_extent <= warp_size_) {
         std::vector<TensorVar> local_bufs;
-        std::tie(reduce_results, local_bufs) =
-            MakeWarpAllreduce(values, dtypes, combiner, reduce_index,
-                              reduce_extent, group_index, mask, std::nullopt,
-                              &seq);
+        std::tie(reduce_results, local_bufs) = MakeWarpAllreduce(
+            values, dtypes, combiner, reduce_index, reduce_extent, group_index,
+            mask, std::nullopt, &seq);
         append_alloc_bufs(local_bufs);
 
         Optional<TensorVar> mask_tensor =
@@ -485,10 +482,9 @@ private:
         }
 
         // 2. First round of allreduce.
-        std::tie(reduce_results, local_bufs) =
-            MakeWarpAllreduce(values, dtypes, combiner, reduce_index,
-                              warp_size_, group_index, mask, std::nullopt,
-                              &seq);
+        std::tie(reduce_results, local_bufs) = MakeWarpAllreduce(
+            values, dtypes, combiner, reduce_index, warp_size_, group_index,
+            mask, std::nullopt, &seq);
         append_alloc_bufs(local_bufs);
 
         // 3. Write allreduce results to staging tensor.
@@ -533,8 +529,8 @@ private:
                                              {group_index}, reduce_results[i]));
           reduce_results[i] = TensorLoad(broadcast_shared_buf, {group_index});
         }
-        seq.push_back(If(reduce_index == zero_index,
-                         SeqStmt(std::move(write_result))));
+        seq.push_back(
+            If(reduce_index == zero_index, SeqStmt(std::move(write_result))));
         seq.push_back(SyncThread(shared_scope_name_));
       }
 
@@ -569,9 +565,9 @@ private:
       for (size_t idx = 0; idx < size; ++idx) {
         TensorVar shared_buf(
             "red_buf" + std::to_string(idx),
-            TensorType({MakeConst(group_index.ty(),
-                                  group_extent * reduce_extent)},
-                       dtypes[idx], shared_scope_));
+            TensorType(
+                {MakeConst(group_index.ty(), group_extent * reduce_extent)},
+                dtypes[idx], shared_scope_));
         shared_bufs.push_back(shared_buf);
         seq.emplace_back(TensorStore(
             shared_buf, {BufIndex(reduce_index, group_index, reduce_extent)},
@@ -584,9 +580,9 @@ private:
       for (size_t idx = 0; idx < size; ++idx) {
         const VarObj *alloc_key = GetAllocationKey(tensors[idx].get());
         ICHECK(!load_remap_.count(alloc_key));
-        TensorLoad load(
-            shared_bufs[idx],
-            {BufIndex(MakeZero(reduce_index.ty()), group_index, reduce_extent)});
+        TensorLoad load(shared_bufs[idx],
+                        {BufIndex(MakeZero(reduce_index.ty()), group_index,
+                                  reduce_extent)});
         ICHECK_EQ(load.ty(), dtypes[idx]);
         load_remap_.insert_or_assign(alloc_key, load);
         alloc_remap_.insert_or_assign(alloc_key, shared_bufs[idx]);
@@ -599,9 +595,8 @@ private:
     Array<Stmt> alloc_stmts;
     alloc_stmts.reserve(new_alloc_bufs.size() + seq.size());
     for (const TensorVar &buf : new_alloc_bufs) {
-      alloc_stmts.push_back(
-          Bind(buf, Call(buf.ty(), tirx::alloc_tensor_op(), {}, DictAttrs(),
-                         {buf.ty()})));
+      alloc_stmts.push_back(Bind(buf, Call(buf.ty(), tirx::alloc_tensor_op(),
+                                           {}, DictAttrs(), {buf.ty()})));
     }
     for (const Stmt &s : seq) {
       alloc_stmts.push_back(s);
@@ -609,13 +604,11 @@ private:
     return SeqStmt(std::move(alloc_stmts));
   }
 
-  std::pair<std::vector<PrimExpr>, std::vector<TensorVar>>
-  MakeWarpAllreduce(std::vector<PrimExpr> src_values,
-                    std::vector<PrimType> dtypes, const LambdaExpr &combiner,
-                    const PrimExpr &reduce_index, int reduce_extent,
-                    const PrimExpr &group_index, const PrimExpr &mask,
-                    const Optional<PrimExpr> &predicate,
-                    std::vector<Stmt> *seq) {
+  std::pair<std::vector<PrimExpr>, std::vector<TensorVar>> MakeWarpAllreduce(
+      std::vector<PrimExpr> src_values, std::vector<PrimType> dtypes,
+      const LambdaExpr &combiner, const PrimExpr &reduce_index,
+      int reduce_extent, const PrimExpr &group_index, const PrimExpr &mask,
+      const Optional<PrimExpr> &predicate, std::vector<Stmt> *seq) {
     (void)group_index;
     static const auto local_scope = runtime::MemoryScope::Get("local");
     size_t n_tensors = src_values.size();
@@ -651,7 +644,8 @@ private:
     // Cache active lane mask before divergent control flow.
     Optional<TensorVar> mask_tensor;
     if (need_warp_shuffle_mask_) {
-      mask_tensor = TensorVar("mask", TensorType(shape, mask.ty(), local_scope));
+      mask_tensor =
+          TensorVar("mask", TensorType(shape, mask.ty(), local_scope));
       seq->emplace_back(TensorStore(mask_tensor.value(), zero_indices, mask));
       local_bufs.push_back(mask_tensor.value());
     }
@@ -690,9 +684,8 @@ private:
       }
 
       if (offset * 2 > reduce_extent) {
-        PrimExpr cond =
-            reduce_index + MakeConst(reduce_index.ty(), offset) <
-            MakeConst(reduce_index.ty(), reduce_extent);
+        PrimExpr cond = reduce_index + MakeConst(reduce_index.ty(), offset) <
+                        MakeConst(reduce_index.ty(), reduce_extent);
         seq->push_back(If(cond, SeqStmt(std::move(stores))));
       } else {
         seq->push_back(SeqStmt(std::move(stores)));
@@ -756,8 +749,8 @@ private:
     // Step one: boundary condition reduction if not a power of two.
     if (reduce_align > reduce_extent) {
       reduce_align = reduce_align >> 1;
-      PrimExpr cond =
-          reduce_index < MakeConst(reduce_index.ty(), reduce_extent - reduce_align);
+      PrimExpr cond = reduce_index < MakeConst(reduce_index.ty(),
+                                               reduce_extent - reduce_align);
       seq.push_back(If(cond, freduce(reduce_align)));
       seq.push_back(SyncThread(shared_scope_name_));
     }
@@ -811,21 +804,21 @@ private:
       SeqStmt warp_body(std::move(in_warp_seq));
 
       PrimExpr active_mask_value =
-          Call(PrimType::UInt(64), tl::activemask(), {}).as_or_throw<PrimExpr>();
+          Call(PrimType::UInt(64), tl::activemask(), {})
+              .as_or_throw<PrimExpr>();
       PrimExpr participant_mask_value =
           Call(PrimType::UInt(64), tl::ballot_sync(),
                {active_mask, in_warp_cond})
               .as_or_throw<PrimExpr>();
 
-      seq.push_back(Bind(active_mask,
-                         is_rocm_target_
-                             ? active_mask_value
-                             : prim::cast(active_mask_value, PrimType::UInt(32))));
-      seq.push_back(
-          Bind(participant_mask,
-               is_rocm_target_
-                   ? participant_mask_value
-                   : prim::cast(participant_mask_value, PrimType::UInt(32))));
+      seq.push_back(Bind(active_mask, is_rocm_target_
+                                          ? active_mask_value
+                                          : prim::cast(active_mask_value,
+                                                       PrimType::UInt(32))));
+      seq.push_back(Bind(participant_mask,
+                         is_rocm_target_ ? participant_mask_value
+                                         : prim::cast(participant_mask_value,
+                                                      PrimType::UInt(32))));
       seq.push_back(If(in_warp_cond, std::move(warp_body)));
       seq.push_back(SyncThread(shared_scope_name_));
     }
@@ -867,8 +860,7 @@ private:
   }
 
   static Stmt SyncWarp(PrimExpr mask) {
-    return Evaluate(
-        Call(PrimType::Void(), tl::sync_warp(), {std::move(mask)}));
+    return Evaluate(Call(PrimType::Void(), tl::sync_warp(), {std::move(mask)}));
   }
 
   PrimExpr WarpShuffle(const Op &op, const Optional<TensorVar> &mask_tensor,
@@ -878,7 +870,8 @@ private:
     if (need_warp_shuffle_mask_ && mask_tensor.has_value()) {
       mask = TensorLoad(mask_tensor.value(), indices);
     } else {
-      mask = MakeZero(is_rocm_target_ ? PrimType::UInt(64) : PrimType::UInt(32));
+      mask =
+          MakeZero(is_rocm_target_ ? PrimType::UInt(64) : PrimType::UInt(32));
     }
     PrimExpr width = IntImm::Int32(warp_size_);
     Array<Expr> args{mask, val, std::move(delta_or_lane), width, width};
@@ -952,7 +945,8 @@ private:
   void RegisterTensorAlias(TensorVar tensor, const Expr &data) {
     Var root = tensor;
     if (auto source = GetBufferDataVar(data);
-        source.has_value() && source.value()->ty.as<TensorTypeObj>() != nullptr) {
+        source.has_value() &&
+        source.value()->ty.as<TensorTypeObj>() != nullptr) {
       auto source_root = tensor_aliases_.Get(source.value());
       ICHECK(source_root.has_value())
           << "Tensor alias source " << source.value()->name
@@ -1018,8 +1012,7 @@ public:
     return false;
   }
 
-  UnchangedOr<Stmt> Mutate_(const BindObj *op,
-                            InplaceMode inplace_mode) final {
+  UnchangedOr<Stmt> Mutate_(const BindObj *op, InplaceMode inplace_mode) final {
     if (const auto *call = op->value.as<CallObj>(); call != nullptr) {
       if (call->op.same_as(tirx::alloc_tensor_op())) {
         return MutateAllocTensor(op, inplace_mode);

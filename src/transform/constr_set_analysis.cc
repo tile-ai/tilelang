@@ -27,10 +27,10 @@ using namespace ffi;
 
 namespace {
 
-Constr ParseConstr(const Array<Any>& spec) {
+Constr ParseConstr(const Array<Any> &spec) {
   ICHECK(!spec.empty()) << "ConstrSetsProve: empty entry spec";
   std::string kind;
-  if (const auto* kind_imm = spec[0].as<StringImmObj>()) {
+  if (const auto *kind_imm = spec[0].as<StringImmObj>()) {
     kind = kind_imm->value;
   } else if (auto kind_str = spec[0].try_cast<String>()) {
     kind = kind_str.value();
@@ -52,22 +52,24 @@ Constr ParseConstr(const Array<Any>& spec) {
     ICHECK_EQ(spec.size(), 4U)
         << "ConstrSetsProve: [\"range\", Var, min, extent] expects 4 fields";
     return Constr(spec[1].cast<Var>(),
-                  Range::FromMinExtent(spec[2].cast<PrimExpr>(), spec[3].cast<PrimExpr>()));
+                  Range::FromMinExtent(spec[2].cast<PrimExpr>(),
+                                       spec[3].cast<PrimExpr>()));
   }
   TVM_FFI_THROW(ValueError) << "ConstrSetsProve: unknown entry kind '" << kind
                             << "' (expected pred/assume/bind/range)";
 }
 
-ConstrSet ParseSet(const Array<Array<Any>>& specs) {
+ConstrSet ParseSet(const Array<Array<Any>> &specs) {
   ConstrSet set;
   set.constrs_.reserve(specs.size());
-  for (const Array<Any>& spec : specs) {
+  for (const Array<Any> &spec : specs) {
     set.constrs_.push_back(ParseConstr(spec));
   }
   return set;
 }
 
-bool ConstrSetsProve(Array<Array<Any>> first, Array<Array<Any>> second, PrimExpr goal) {
+bool ConstrSetsProve(Array<Array<Any>> first, Array<Array<Any>> second,
+                     PrimExpr goal) {
   return ParseSet(first).Merge(ParseSet(second)).CanProve(goal);
 }
 
@@ -76,6 +78,6 @@ TVM_FFI_STATIC_INIT_BLOCK() {
   refl::GlobalDef().def("tl.analysis.ConstrSetsProve", ConstrSetsProve);
 }
 
-}  // namespace
-}  // namespace tl
-}  // namespace tvm
+} // namespace
+} // namespace tl
+} // namespace tvm

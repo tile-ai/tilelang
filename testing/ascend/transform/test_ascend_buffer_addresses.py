@@ -45,9 +45,7 @@ def _allocation_program(buffers, addresses=None, *, aliases=True, aiv_storages=N
     attrs = {"tl.block_name": "tilelang_root"}
     if aliases:
         # Even an explicit positive alias permission cannot authorize overlap.
-        attrs["tl.buffer_alias_map"] = {
-            buffer: [other for other in buffers if not other.same_as(buffer)] for buffer in buffers
-        }
+        attrs["tl.buffer_alias_map"] = {buffer: [other for other in buffers if not other.same_as(buffer)] for buffer in buffers}
     if addresses is not None:
         attrs["tl.ascend_buffer_addresses"] = addresses
     if aiv_storages is not None:
@@ -221,6 +219,7 @@ def test_frontend_rejects_scopes_without_independent_placement(scope):
 
 def test_frontend_aliases_share_one_storage_address():
     with pytest.raises(ValueError, match="same byte address"):
+
         @T.prim_func
         def main():
             with T.Kernel(1):

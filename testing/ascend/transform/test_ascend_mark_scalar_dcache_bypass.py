@@ -22,7 +22,9 @@ def test_only_writable_global_storage_bypasses_dcache(writer):
         # is the write footprint; transfer geometry is irrelevant here.
         write = ir.Evaluate(ir.Call(ir.Op.get(op), [tensor_access_ptr(writable, "w"), tensor_access_ptr(local, "r")], ty="void"))
     # Put the read first: writability is a property of the entire function.
-    before = tvm.IRModule({"main": tirx.Function([writable, readonly], ir.SeqStmt([read, write]), None, ir.DictAttrs({"global_symbol": "main"}))})
+    before = tvm.IRModule(
+        {"main": tirx.Function([writable, readonly], ir.SeqStmt([read, write]), None, ir.DictAttrs({"global_symbol": "main"}))}
+    )
     after = transform.MarkScalarDcacheBypass()(before)
     (bypass,) = calls(after, "tl.ascend_read_gm_bypass_dcache")
     assert bypass.args[0].args[0].source.same_as(writable)

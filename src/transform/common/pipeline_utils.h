@@ -6,7 +6,8 @@
  *  - Pipeline annotation attribute keys
  *  - GetPipelineNumStages()  — extract num_stages from loop annotations
  *  - IsPipelineDeclarationStmt() — identify non-stage tensor declarations
- *  - ComputeThreadBounds()  — derive thread bounds from an analyzer + thread Var
+ *  - ComputeThreadBounds()  — derive thread bounds from an analyzer + thread
+ * Var
  */
 #ifndef TVM_TL_TRANSFORM_COMMON_PIPELINE_UTILS_H_
 #define TVM_TL_TRANSFORM_COMMON_PIPELINE_UTILS_H_
@@ -259,7 +260,8 @@ inline std::optional<int64_t> GetPipelineNumStages(const ForObj *loop) {
 /*!
  * \brief Compute the thread index bounds from a thread PrimVar and an analyzer.
  *
- * \return Range covering the thread index, or [0, 1) if no finite bound is known.
+ * \return Range covering the thread index, or [0, 1) if no finite bound is
+ * known.
  */
 inline Range ComputeThreadBounds(const ffi::Optional<PrimVar> &thread_var,
                                  const sym::Analyzer &analyzer) {

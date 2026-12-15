@@ -554,8 +554,7 @@ def test_python_container_construction(consumer, args, kwargs, check_kernel):
             (ir.Bind, ir.For),
             lambda node: (
                 device_nodes.append(node)
-                if (isinstance(node, ir.Bind) and isinstance(node.value, ir.Call) and node.value.op == alloc_op)
-                or isinstance(node, ir.For)
+                if (isinstance(node, ir.Bind) and isinstance(node.value, ir.Call) and node.value.op == alloc_op) or isinstance(node, ir.For)
                 else None
             ),
         ),

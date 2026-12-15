@@ -51,9 +51,9 @@ TVM_FFI_STATIC_INIT_BLOCK() {
       "prim.trunc",
   };
   for (const char *op_name : kAscendMathOps) {
-    OpDef(op_name).set_attr<FLowerIntrinsic>(
-        "ascend.FLowerIntrinsic", DispatchPureExtern<AscendMath>,
-        /*override=*/true);
+    OpDef(op_name).set_attr<FLowerIntrinsic>("ascend.FLowerIntrinsic",
+                                             DispatchPureExtern<AscendMath>,
+                                             /*override=*/true);
   }
 }
 

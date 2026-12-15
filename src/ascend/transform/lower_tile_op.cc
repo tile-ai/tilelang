@@ -45,11 +45,11 @@
 #include "op/gemm_sp.h"
 #include "op/operator.h"
 #include "op/reducer.h"
+#include "op/tl_ops.h"
 #include "op/utils.h"
 #include "span_utils.h"
 #include "support/analyzer_context.h"
 #include "support/check.h"
-#include "op/tl_ops.h"
 #include "support/prim_expr_utils.h"
 #include "transform/common/access_ptr_utils.h"
 #include "transform/common/assume.h"
@@ -122,9 +122,9 @@ Map<Var, TVal> RemapVarKeyedMap(const Map<Var, TVal> &src,
 // Only Fragment lowering changes the pointer's storage scope.
 TensorVar makeBufferWithLayout(const TensorVar &buffer, const Layout &layout,
                                Map<Var, TensorVar> &var_remap) {
-  runtime::MemoryScope new_scope =
-      IsFragmentBuffer(buffer) ? runtime::MemoryScope::Get("local")
-                               : buffer.scope();
+  runtime::MemoryScope new_scope = IsFragmentBuffer(buffer)
+                                       ? runtime::MemoryScope::Get("local")
+                                       : buffer.scope();
   Array<PrimExpr> layout_shape = layout->OutputShape();
   Array<PrimExpr> output_shape = layout_shape;
   if (IsSharedBuffer(buffer)) {
@@ -328,8 +328,8 @@ tirx::Function RemapFunctionAttrs(
 
   if (auto tags_opt = dict.Get(kDtypeTagsAttr)) {
     auto tags = tags_opt.value().try_cast<Map<Var, String>>();
-    ICHECK(tags.has_value())
-        << "'" << kDtypeTagsAttr << "' Function attr must be a Map<Var, String>";
+    ICHECK(tags.has_value()) << "'" << kDtypeTagsAttr
+                             << "' Function attr must be a Map<Var, String>";
     Map<Var, String> new_tags;
     bool map_changed = false;
     for (const auto &[k, tag] : tags.value()) {
@@ -382,8 +382,8 @@ tirx::Function RemapFunctionAttrs(
 
   if (auto aiv_opt = dict.Get(kAivStorageMap)) {
     auto aiv_map = aiv_opt.value().try_cast<AivStorageMap>();
-    ICHECK(aiv_map.has_value())
-        << "'" << kAivStorageMap << "' Function attr must be an AIV storage map";
+    ICHECK(aiv_map.has_value()) << "'" << kAivStorageMap
+                                << "' Function attr must be an AIV storage map";
     AivStorageMap remapped;
     bool map_changed = false;
     for (const auto &[storage, sid] : aiv_map.value()) {
@@ -404,8 +404,8 @@ tirx::Function RemapFunctionAttrs(
 
   if (auto alias_opt = dict.Get(kBufferAliasMap)) {
     auto aliases = alias_opt.value().try_cast<BufferAliasMap>();
-    ICHECK(aliases.has_value())
-        << "'" << kBufferAliasMap << "' Function attr must be a buffer alias map";
+    ICHECK(aliases.has_value()) << "'" << kBufferAliasMap
+                                << "' Function attr must be a buffer alias map";
     bool any_remapped = false;
     for (const auto &[k, arr] : aliases.value()) {
       if (storage_remap.Get(k).has_value()) {
@@ -573,9 +573,8 @@ public:
 
       auto injector =
           ffi::make_object<RootBlockInjector>(mbar_buf, std::move(counts));
-      SeqStmt injected_body =
-          injector->Mutate(f->body, InplaceMode::kDisallow)
-              .ValueOrUnchanged(f->body);
+      SeqStmt injected_body = injector->Mutate(f->body, InplaceMode::kDisallow)
+                                  .ValueOrUnchanged(f->body);
       ICHECK(injector->injected)
           << "Failed to find root kernel_root RegionStmt for barrier injection";
       f.CopyOnWrite()->body = std::move(injected_body);
@@ -676,22 +675,20 @@ private:
                          SideEffect(cond) <= CallEffectKind::kPure;
 
     SeqStmt then_case = [&]() {
-      auto guard = can_constrain
-                       ? std::optional<AnalyzerContext::ScopeGuard>(
-                             analyzer_->WithConstraint(cond))
-                       : std::nullopt;
+      auto guard = can_constrain ? std::optional<AnalyzerContext::ScopeGuard>(
+                                       analyzer_->WithConstraint(cond))
+                                 : std::nullopt;
       return this->Mutate(op->then_case, inplace_mode)
           .ValueOrUnchanged(op->then_case);
     }();
 
     Optional<SeqStmt> else_case = std::nullopt;
     if (op->else_case.has_value()) {
-      auto guard =
-          can_constrain
-              ? std::optional<AnalyzerContext::ScopeGuard>(
-                    analyzer_->WithConstraint(
-                        analyzer_->RewriteSimplify(prim::Not(cond))))
-              : std::nullopt;
+      auto guard = can_constrain
+                       ? std::optional<AnalyzerContext::ScopeGuard>(
+                             analyzer_->WithConstraint(
+                                 analyzer_->RewriteSimplify(prim::Not(cond))))
+                       : std::nullopt;
       else_case = this->Mutate(op->else_case.value(), inplace_mode)
                       .ValueOrUnchanged(op->else_case.value());
     }
@@ -772,8 +769,7 @@ private:
     const bool has_region_meta =
         vf_scope.has_value() || attrs->dict.count(attr::kLayoutMap) ||
         attrs->dict.count(attr::kSafeValueMap) ||
-        attrs->dict.count(kDtypeTagsAttr) ||
-        attrs->dict.count(kL0SFBindings) ||
+        attrs->dict.count(kDtypeTagsAttr) || attrs->dict.count(kL0SFBindings) ||
         attrs->dict.count(kBufferAddresses) ||
         attrs->dict.count(kAivStorageMap) ||
         attrs->dict.count(kBufferAliasMap) ||
@@ -844,16 +840,16 @@ private:
         layout_map_.Set(buffer, layout);
         remapped_region_layout_map.Set(new_buf, layout);
         if (is_kernel_root && func_param_tensors_.count(buffer.get())) {
-          global_decl_stmts.push_back(Bind(
-              new_buf,
-              Call(new_buf.ty(), tirx::decl_tensor_op(), {buffer.data()},
-                   std::nullopt, {new_buf.ty()}, buffer->loc),
-              buffer->loc));
+          global_decl_stmts.push_back(
+              Bind(new_buf,
+                   Call(new_buf.ty(), tirx::decl_tensor_op(), {buffer.data()},
+                        std::nullopt, {new_buf.ty()}, buffer->loc),
+                   buffer->loc));
         }
       }
       if (!is_kernel_root) {
-        new_attrs.CopyOnWrite()->dict.Set(attr::kLayoutMap,
-                                          std::move(remapped_region_layout_map));
+        new_attrs.CopyOnWrite()->dict.Set(
+            attr::kLayoutMap, std::move(remapped_region_layout_map));
         attrs_updated = true;
       }
     }
@@ -867,8 +863,8 @@ private:
       workspace_stack_.emplace_back();
     }
 
-    SeqStmt new_body = this->Mutate(op->body, inplace_mode)
-                           .ValueOrUnchanged(op->body);
+    SeqStmt new_body =
+        this->Mutate(op->body, inplace_mode).ValueOrUnchanged(op->body);
 
     if (is_kernel_root) {
       Array<TensorVar> workspaces;
@@ -1105,13 +1101,15 @@ private:
     PrimExpr d3 = shape[n - 3];
     PrimExpr d2 = shape[n - 2];
     PrimExpr d1 = shape[n - 1];
-    if (d3.ty() != idx_ty) d3 = prim::cast(d3, idx_ty);
-    if (d2.ty() != idx_ty) d2 = prim::cast(d2, idx_ty);
-    if (d1.ty() != idx_ty) d1 = prim::cast(d1, idx_ty);
+    if (d3.ty() != idx_ty)
+      d3 = prim::cast(d3, idx_ty);
+    if (d2.ty() != idx_ty)
+      d2 = prim::cast(d2, idx_ty);
+    if (d1.ty() != idx_ty)
+      d1 = prim::cast(d1, idx_ty);
     // Only the matrix's outer0 stride changes. Leading planes keep the full
     // allocation size, so compact tails cannot alias adjacent slots.
-    return analyzer_->Simplify(new_offset +
-                               outer_idx * (pitch - d3) * d2 * d1);
+    return analyzer_->Simplify(new_offset + outer_idx * (pitch - d3) * d2 * d1);
   }
 
   struct AccessPtrResult {
@@ -1142,10 +1140,9 @@ private:
           << "Invalid access op for permuted layout: " << access_ptr;
       PrimExpr load_expr = resolved.value();
       if (!load_expr.same_as(access_ptr_call->args[0])) {
-        access_ptr_call =
-            Call(access_ptr_call->ty, access_ptr_call->op, {load_expr},
-                 access_ptr_call->attrs, access_ptr_call->ty_args,
-                 access_ptr_call->loc);
+        access_ptr_call = Call(access_ptr_call->ty, access_ptr_call->op,
+                               {load_expr}, access_ptr_call->attrs,
+                               access_ptr_call->ty_args, access_ptr_call->loc);
       }
       TensorLoad load = access_ptr_call->args[0].as_or_throw<TensorLoad>();
       TensorVar buf = load->source.as_or_throw<TensorVar>();
@@ -1202,8 +1199,10 @@ private:
           << "tl.access_ptr expects 3 args: (base, extent, rw_mask)";
       Optional<PrimExpr> resolved = ResolveBufferLoad(access_ptr_call->args[0]);
       if (!resolved.has_value()) {
-        // Form 2: tl.access_ptr(ptr_byte_offset / tensor_data_ptr, extent, rw_mask)
-        UnpackedPointerExpr unpacked = UnpackPointerExpr(access_ptr_call->args[0]);
+        // Form 2: tl.access_ptr(ptr_byte_offset / tensor_data_ptr, extent,
+        // rw_mask)
+        UnpackedPointerExpr unpacked =
+            UnpackPointerExpr(access_ptr_call->args[0]);
         if (!unpacked.var.has_value()) {
           return result;
         }
@@ -1253,11 +1252,11 @@ private:
             layout_remap_.Set(new_buffer, layout);
           }
           result.rewritten = true;
-          result.expr = Call(new_ret_ty, access_ptr_call->op,
-                             {std::move(new_base), std::move(extent),
-                              std::move(rw_mask)},
-                             access_ptr_call->attrs, access_ptr_call->ty_args,
-                             access_ptr_call->loc);
+          result.expr =
+              Call(new_ret_ty, access_ptr_call->op,
+                   {std::move(new_base), std::move(extent), std::move(rw_mask)},
+                   access_ptr_call->attrs, access_ptr_call->ty_args,
+                   access_ptr_call->loc);
           return result;
         }
 
@@ -1285,9 +1284,9 @@ private:
                                : prim::cast(ext_dim, elem_offset.ty());
             elements = elements * ext;
           }
-          old_shape = {analyzer_->Simplify(tvm::floordiv(
-              elements * MakeConst(elem_offset.ty(), buffer_bits),
-              MakeConst(elem_offset.ty(), access_bits)))};
+          old_shape = {analyzer_->Simplify(
+              tvm::floordiv(elements * MakeConst(elem_offset.ty(), buffer_bits),
+                            MakeConst(elem_offset.ty(), access_bits)))};
           access_layout =
               layout->Reshape(old_shape, analyzer_, IntImm::Int32(buffer_bits),
                               IntImm::Int32(access_bits));
@@ -1334,9 +1333,12 @@ private:
           PrimExpr d3 = new_shape[n - 3];
           PrimExpr d2 = new_shape[n - 2];
           PrimExpr d1 = new_shape[n - 1];
-          if (d3.ty() != new_offset.ty()) d3 = prim::cast(d3, new_offset.ty());
-          if (d2.ty() != new_offset.ty()) d2 = prim::cast(d2, new_offset.ty());
-          if (d1.ty() != new_offset.ty()) d1 = prim::cast(d1, new_offset.ty());
+          if (d3.ty() != new_offset.ty())
+            d3 = prim::cast(d3, new_offset.ty());
+          if (d2.ty() != new_offset.ty())
+            d2 = prim::cast(d2, new_offset.ty());
+          if (d1.ty() != new_offset.ty())
+            d1 = prim::cast(d1, new_offset.ty());
           new_offset = new_offset + fi * (pitch_expr - d3) * d2 * d1;
         }
         new_offset = analyzer_->Simplify(new_offset);
@@ -1345,16 +1347,16 @@ private:
         if (buffer_remap_.count(original_buffer)) {
           layout_remap_.Set(new_buffer, layout);
         }
-        Expr new_base = MakePtrByteOffset(new_ret_ty, new_buffer.data(),
-                                          std::move(new_byte_off),
-                                          access_ptr_call->loc);
+        Expr new_base =
+            MakePtrByteOffset(new_ret_ty, new_buffer.data(),
+                              std::move(new_byte_off), access_ptr_call->loc);
         result.rewritten = true;
-        result.expr = Call(
-            new_ret_ty, tl::access_ptr(),
-            {std::move(new_base), std::move(extent), std::move(rw_mask)},
-            pitch.has_value() ? Optional<Attrs>(std::nullopt)
-                              : access_ptr_call->attrs,
-            access_ptr_call->ty_args, access_ptr_call->loc);
+        result.expr =
+            Call(new_ret_ty, tl::access_ptr(),
+                 {std::move(new_base), std::move(extent), std::move(rw_mask)},
+                 pitch.has_value() ? Optional<Attrs>(std::nullopt)
+                                   : access_ptr_call->attrs,
+                 access_ptr_call->ty_args, access_ptr_call->loc);
         return result;
       }
 
@@ -1363,15 +1365,15 @@ private:
       if (!load_expr.same_as(access_ptr_call->args[0])) {
         Array<Expr> new_args = access_ptr_call->args;
         new_args.Set(0, load_expr);
-        access_ptr_call =
-            Call(access_ptr_call->ty, access_ptr_call->op, std::move(new_args),
-                 access_ptr_call->attrs, access_ptr_call->ty_args,
-                 access_ptr_call->loc);
+        access_ptr_call = Call(access_ptr_call->ty, access_ptr_call->op,
+                               std::move(new_args), access_ptr_call->attrs,
+                               access_ptr_call->ty_args, access_ptr_call->loc);
       }
 
       TensorLoad load = access_ptr_call->args[0].as_or_throw<TensorLoad>();
-      Expr extent = this->Mutate(access_ptr_call->args[1], InplaceMode::kDisallow)
-                        .ValueOrUnchanged(access_ptr_call->args[1]);
+      Expr extent =
+          this->Mutate(access_ptr_call->args[1], InplaceMode::kDisallow)
+              .ValueOrUnchanged(access_ptr_call->args[1]);
       Expr rw_mask =
           this->Mutate(access_ptr_call->args[2], InplaceMode::kDisallow)
               .ValueOrUnchanged(access_ptr_call->args[2]);
@@ -1379,8 +1381,8 @@ private:
       Array<PrimExpr> indices;
       indices.reserve(load->indices.size());
       for (const PrimExpr &index : load->indices) {
-        indices.push_back(
-            this->Mutate(index, InplaceMode::kDisallow).ValueOrUnchanged(index));
+        indices.push_back(this->Mutate(index, InplaceMode::kDisallow)
+                              .ValueOrUnchanged(index));
       }
 
       TensorVar buf = load->source.as_or_throw<TensorVar>();
@@ -1394,9 +1396,9 @@ private:
       bool already_remapped = IsAlreadyRemapped(buf);
       TensorVar remap_key =
           already_remapped ? buf : FindRemapBuffer(buf).value_or(buf);
-      Optional<Layout> layout =
-          already_remapped ? Optional<Layout>(std::nullopt)
-                           : FindLayout(remap_key);
+      Optional<Layout> layout = already_remapped
+                                    ? Optional<Layout>(std::nullopt)
+                                    : FindLayout(remap_key);
       auto pitch =
           GetCallAnnotations(access_ptr_call.get()).Get(attr::kL0AccessPitch);
       if (!layout.has_value() || !buffer_map_.count(remap_key)) {
@@ -1420,10 +1422,10 @@ private:
         Expr base = MakePtrByteOffset(ret_ty, buf.data(), std::move(byte_off),
                                       access_ptr_call->loc);
         result.rewritten = true;
-        result.expr = Call(ret_ty, tl::access_ptr(),
-                           {std::move(base), std::move(extent),
-                            std::move(rw_mask)},
-                           std::nullopt, {}, access_ptr_call->loc);
+        result.expr =
+            Call(ret_ty, tl::access_ptr(),
+                 {std::move(base), std::move(extent), std::move(rw_mask)},
+                 std::nullopt, {}, access_ptr_call->loc);
         return result;
       }
 
@@ -1462,14 +1464,14 @@ private:
             ComputeLinearOffsetWithL0Pitch(new_buffer, new_indices, pitch_expr);
         PrimExpr byte_off = analyzer_->Simplify(
             ElemOffsetToByteOffset(new_offset, new_buffer.dtype()));
-        Expr base = MakePtrByteOffset(new_ret_ty, new_buffer.data(),
-                                      std::move(byte_off),
-                                      access_ptr_call->loc);
+        Expr base =
+            MakePtrByteOffset(new_ret_ty, new_buffer.data(),
+                              std::move(byte_off), access_ptr_call->loc);
         result.rewritten = true;
-        result.expr = Call(new_ret_ty, tl::access_ptr(),
-                           {std::move(base), std::move(extent),
-                            std::move(rw_mask)},
-                           std::nullopt, {}, access_ptr_call->loc);
+        result.expr =
+            Call(new_ret_ty, tl::access_ptr(),
+                 {std::move(base), std::move(extent), std::move(rw_mask)},
+                 std::nullopt, {}, access_ptr_call->loc);
         return result;
       }
 
@@ -1561,10 +1563,9 @@ private:
       if (!load_expr.same_as(access_ptr_call->args[0])) {
         auto *call_node = call.CopyOnWrite();
         call_node->args.Set(
-            ptr_arg_idx,
-            Call(access_ptr_call->ty, access_ptr_call->op, {load_expr},
-                 access_ptr_call->attrs, access_ptr_call->ty_args,
-                 access_ptr_call->loc));
+            ptr_arg_idx, Call(access_ptr_call->ty, access_ptr_call->op,
+                              {load_expr}, access_ptr_call->attrs,
+                              access_ptr_call->ty_args, access_ptr_call->loc));
         access_ptr = call->args[ptr_arg_idx];
       }
     } else if (!access_ptr_call->op.same_as(tl::access_ptr())) {
@@ -1583,8 +1584,7 @@ private:
     }
   }
 
-  UnchangedOr<Expr> Mutate_(const CallObj *op,
-                            InplaceMode inplace_mode) final {
+  UnchangedOr<Expr> Mutate_(const CallObj *op, InplaceMode inplace_mode) final {
     if (op->op.same_as(tl::tma_load()) ||
         op->op.same_as(tl::tma_load_im2col()) ||
         op->op.same_as(tl::tma_load_multicast()) ||
@@ -1698,7 +1698,8 @@ private:
         TensorVar new_buffer = (*remap_it).second;
         if (auto layout_it = layout_map_.find(buffer);
             layout_it != layout_map_.end()) {
-          Array<PrimExpr> fwd_indices = (*layout_it).second->Forward(new_indices);
+          Array<PrimExpr> fwd_indices =
+              (*layout_it).second->Forward(new_indices);
           layout_remap_.Set(new_buffer, (*layout_it).second);
           return TensorLoad(std::move(new_buffer), std::move(fwd_indices),
                             op->loc);
@@ -1734,7 +1735,8 @@ private:
         TensorVar new_buffer = (*remap_it).second;
         if (auto layout_it = layout_map_.find(buffer);
             layout_it != layout_map_.end()) {
-          Array<PrimExpr> fwd_indices = (*layout_it).second->Forward(new_indices);
+          Array<PrimExpr> fwd_indices =
+              (*layout_it).second->Forward(new_indices);
           layout_remap_.Set(new_buffer, (*layout_it).second);
           return TensorStore(std::move(new_buffer), std::move(fwd_indices),
                              std::move(new_value), op->loc);
@@ -1789,8 +1791,7 @@ private:
     return buffer;
   }
 
-  UnchangedOr<Stmt> Mutate_(const BindObj *op,
-                            InplaceMode inplace_mode) final {
+  UnchangedOr<Stmt> Mutate_(const BindObj *op, InplaceMode inplace_mode) final {
     if (const auto *call = op->value.as<CallObj>(); call != nullptr) {
       if (call->op.same_as(tirx::alloc_tensor_op())) {
         if (auto tv_opt = op->var.as<TensorVar>()) {
@@ -1832,7 +1833,8 @@ private:
           new_args.reserve(call->args.size());
           bool args_changed = false;
           for (const Expr &arg : call->args) {
-            Expr mutated = this->Mutate(arg, inplace_mode).ValueOrUnchanged(arg);
+            Expr mutated =
+                this->Mutate(arg, inplace_mode).ValueOrUnchanged(arg);
             if (!mutated.same_as(arg)) {
               args_changed = true;
             }
@@ -1955,8 +1957,8 @@ private:
       bind_var_to_expr.Set(var, expr);
     }
 
-    AddWorkspaceCallback add_workspace_callback = [this](int num_elem,
-                                                         PrimType dtype) -> Expr {
+    AddWorkspaceCallback add_workspace_callback =
+        [this](int num_elem, PrimType dtype) -> Expr {
       TensorType ws_ty({IntImm::Int32(num_elem)}, dtype,
                        runtime::MemoryScope::Get("shared.dyn"));
       TensorVar workspace("workspace", std::move(ws_ty));
@@ -2070,8 +2072,7 @@ private:
             op->annotations.Get(attr::kParallelLoopRequiresPaddingGuard)) {
       if (auto b = padding_guard_anno.value().try_cast<bool>()) {
         require_padding_guard = *b;
-      } else if (const auto *imm =
-                     padding_guard_anno.value().as<IntImmObj>()) {
+      } else if (const auto *imm = padding_guard_anno.value().as<IntImmObj>()) {
         require_padding_guard = IntImmVal(imm) != 0;
       } else {
         LOG(WARNING) << "Loop annotation `"

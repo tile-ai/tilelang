@@ -70,8 +70,7 @@ public:
   TVM_FFI_DEFINE_OBJECT_REF_METHODS_NULLABLE(AtomicAdd, TileOperator,
                                              AtomicAddNode);
   TL_DLL
-  AtomicAdd(ffi::Array<Expr> args,
-            OpAnnotations annotations = OpAnnotations());
+  AtomicAdd(ffi::Array<Expr> args, OpAnnotations annotations = OpAnnotations());
   static const Op &Get();
 };
 

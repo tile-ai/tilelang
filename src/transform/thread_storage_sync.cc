@@ -143,8 +143,8 @@ Stmt MakeStorageSyncStmt(const MemoryScope &sync_scope,
                   loc);
 }
 
-std::array<ffi::Optional<Var>, 3> ExtractThreadIdxVars(
-    const std::vector<ThreadAxis> &threads) {
+std::array<ffi::Optional<Var>, 3>
+ExtractThreadIdxVars(const std::vector<ThreadAxis> &threads) {
   std::array<ffi::Optional<Var>, 3> result;
   for (const ThreadAxis &ta : threads) {
     if (ta.thread_tag == "threadIdx.x") {
@@ -161,7 +161,7 @@ std::array<ffi::Optional<Var>, 3> ExtractThreadIdxVars(
 // Conservatively inserts a shared-memory storage sync immediately after every
 // ptx_wait_group statement unless an identical sync already follows.
 class ThreadSyncAfterWaitGroupInserter : public StmtExprMutator {
- public:
+public:
   using StmtExprMutator::Mutate;
   using StmtExprMutator::Mutate_;
 
@@ -204,7 +204,7 @@ class ThreadSyncAfterWaitGroupInserter : public StmtExprMutator {
     return SeqStmt(std::move(rewritten), op->loc);
   }
 
- private:
+private:
   MemoryScope sync_scope_;
 
   bool IsWaitGroupStmt(const Stmt &stmt) const {
@@ -274,7 +274,7 @@ class ThreadSyncAfterWaitGroupInserter : public StmtExprMutator {
 };
 
 class ThreadSyncInserter : public StmtExprMutator {
- public:
+public:
   using StmtExprMutator::Mutate;
   using StmtExprMutator::Mutate_;
 
@@ -355,7 +355,7 @@ class ThreadSyncInserter : public StmtExprMutator {
     return WrapIfSynced(op, StmtExprMutator::Mutate_(op, inplace_mode));
   }
 
- private:
+private:
   ffi::UnchangedOr<Stmt> WrapIfSynced(const StmtObj *orig,
                                       ffi::UnchangedOr<Stmt> mutated) const {
     if (!syncs_.count(orig)) {
@@ -381,8 +381,8 @@ PrimExpr MakeLinearThreadId(const std::vector<ThreadAxis> &thread_vars) {
       if (iv.thread_tag != thread_tag) {
         continue;
       }
-      PrimExpr index =
-          prim::cast(iv.var.as_or_throw<PrimExpr>() - iv.dom->begin, index_dtype);
+      PrimExpr index = prim::cast(
+          iv.var.as_or_throw<PrimExpr>() - iv.dom->begin, index_dtype);
       linear_thread_id = linear_thread_id + index * stride;
       stride = stride * prim::cast(iv.dom->extent, index_dtype);
       break;
@@ -396,7 +396,7 @@ using SyncConstraintMap =
                        ffi::ObjectPtrEqual>;
 
 class SyncConstraintCollector : public ConstrVisitor {
- public:
+public:
   using ConstrVisitor::Visit_;
 
   static SyncConstraintMap Collect(const Stmt &stmt) {
@@ -405,7 +405,7 @@ class SyncConstraintCollector : public ConstrVisitor {
     return std::move(collector->constraints_);
   }
 
- private:
+private:
   ffi::Optional<VisitInterrupt> Visit_(const CallObj *op) final {
     if (op->op.same_as(tirx::gpu_storage_sync_op()) && op->args.size() == 1U) {
       constraints_[ffi::GetRef<Call>(op)].push_back(GetConstrSet());
@@ -417,7 +417,7 @@ class SyncConstraintCollector : public ConstrVisitor {
 };
 
 class ThreadPartialSyncRewriter : public StmtExprMutatorWithConstraintContext {
- public:
+public:
   using StmtExprMutatorWithConstraintContext::Mutate;
   using StmtExprMutatorWithConstraintContext::Mutate_;
 
@@ -428,7 +428,8 @@ class ThreadPartialSyncRewriter : public StmtExprMutatorWithConstraintContext {
     // Reserve ids from earlier ThreadSync invocations and explicit partial
     // syncs.
     ffi::StructuralWalk<ffi::WalkOrder::kPreOrder>(
-        stmt, [&rewriter](const CallObj *call) -> ffi::Expected<ffi::WalkResult> {
+        stmt,
+        [&rewriter](const CallObj *call) -> ffi::Expected<ffi::WalkResult> {
           if (call->op.same_as(tirx::gpu_storage_sync_op()) &&
               call->args.size() == 3U) {
             if (const auto *id = call->args[1].as<IntImmObj>()) {
@@ -438,12 +439,13 @@ class ThreadPartialSyncRewriter : public StmtExprMutatorWithConstraintContext {
           }
           return ffi::WalkResult::Advance();
         });
-    return rewriter->Mutate(stmt, InplaceMode::kDisallow).ValueOrUnchanged(stmt);
+    return rewriter->Mutate(stmt, InplaceMode::kDisallow)
+        .ValueOrUnchanged(stmt);
   }
 
   explicit ThreadPartialSyncRewriter(int warp_size) : warp_size_(warp_size) {}
 
- private:
+private:
   using BarrierKey = std::tuple<std::array<int64_t, 6>, size_t, std::string>;
 
   ffi::UnchangedOr<Stmt> Mutate_(const RegionStmtObj *op,
@@ -544,8 +546,7 @@ class ThreadPartialSyncRewriter : public StmtExprMutatorWithConstraintContext {
   }
 
   std::optional<size_t> TryGetDenseThreadCount_(
-      const Call &call,
-      const std::array<sym::ConstIntBound, 3> &bounds) const {
+      const Call &call, const std::array<sym::ConstIntBound, 3> &bounds) const {
     auto it = sync_constraints_.find(call);
     if (it == sync_constraints_.end()) {
       return std::nullopt;
@@ -700,7 +701,7 @@ struct ConditionThreadProperty {
 };
 
 class ConditionThreadPropertyChecker : public StmtExprVisitor {
- public:
+public:
   using StmtExprVisitor::Visit_;
 
   ConditionThreadPropertyChecker(
@@ -708,10 +709,8 @@ class ConditionThreadPropertyChecker : public StmtExprVisitor {
       const std::unordered_map<const VarObj *, ConditionThreadProperty>
           &let_var_properties,
       int warp_size = 32)
-      : analyzer_(analyzer),
-        env_threads_(env_threads),
-        let_var_properties_(let_var_properties),
-        warp_size_(warp_size) {}
+      : analyzer_(analyzer), env_threads_(env_threads),
+        let_var_properties_(let_var_properties), warp_size_(warp_size) {}
 
   ConditionThreadProperty AnalyzeExpr(const PrimExpr &expr) {
     current_ = ConditionThreadProperty();
@@ -739,7 +738,7 @@ class ConditionThreadPropertyChecker : public StmtExprVisitor {
     return current_;
   }
 
- private:
+private:
   bool IsThreadVar(const VarObj *op) const {
     for (const ThreadAxis &iv : env_threads_) {
       if (iv.var.get() == op && IsThreadIdxTag(iv.thread_tag)) {
@@ -799,13 +798,7 @@ struct TileLangThreadSyncPlanner : public ConstrVisitor {
     scope_.push_back(std::vector<StmtEntry>());
   }
 
-  enum AccessType : uint8_t {
-    kRead,
-    kWrite,
-    kSync,
-    kAlloc,
-    kReadAcquire
-  };
+  enum AccessType : uint8_t { kRead, kWrite, kSync, kAlloc, kReadAcquire };
 
   struct AccessEntry {
     std::vector<ThreadAxis> threads;
@@ -829,7 +822,8 @@ struct TileLangThreadSyncPlanner : public ConstrVisitor {
   };
 
   std::vector<std::vector<StmtEntry>> scope_;
-  std::unordered_map<const VarObj *, PrimExpr> shared_memory_alias_byte_offsets_;
+  std::unordered_map<const VarObj *, PrimExpr>
+      shared_memory_alias_byte_offsets_;
 
   bool IsSharedDynVar(const VarObj *var) const {
     auto scope = GetVarMemoryScope(var);
@@ -866,7 +860,8 @@ struct TileLangThreadSyncPlanner : public ConstrVisitor {
     }
     if (!index_dtype.IsScalar()) {
       elem_offset = prim::Broadcast(
-          elem_offset, IntImm::Int32(static_cast<int64_t>(index_dtype.lanes())));
+          elem_offset,
+          IntImm::Int32(static_cast<int64_t>(index_dtype.lanes())));
     }
     return index + elem_offset;
   }
@@ -890,8 +885,8 @@ struct TileLangThreadSyncPlanner : public ConstrVisitor {
           return;
         }
         PrimExpr byte_offset = call->args[1].as_or_throw<PrimExpr>();
-        if (auto base_it = shared_memory_alias_byte_offsets_.find(
-                base.value().get());
+        if (auto base_it =
+                shared_memory_alias_byte_offsets_.find(base.value().get());
             base_it != shared_memory_alias_byte_offsets_.end()) {
           PrimExpr base_off = base_it->second;
           if (base_off.ty() != byte_offset.ty()) {
@@ -1077,10 +1072,9 @@ struct TileLangThreadSyncPlanner : public ConstrVisitor {
       std::string tag(op->args[0].as_or_throw<StringImm>()->value);
       PrimExpr extent = op->args[1].as_or_throw<PrimExpr>();
       ICHECK(!tag.empty());
-      env_threads_.push_back(
-          ThreadAxis{op->body_params[0],
-                     Range::FromMinExtent(MakeZero(extent.ty()), extent),
-                     std::move(tag)});
+      env_threads_.push_back(ThreadAxis{
+          op->body_params[0],
+          Range::FromMinExtent(MakeZero(extent.ty()), extent), std::move(tag)});
       ffi::Optional<VisitInterrupt> intr;
       if (!in_device_env_) {
         in_device_env_ = true;
@@ -1109,8 +1103,8 @@ struct TileLangThreadSyncPlanner : public ConstrVisitor {
     if (!s.access.empty()) {
       ffi::Map<Var, sym::IntSet> relax_map;
       PrimExpr extent = Range::GetExtentFromBeginEnd(op->begin, op->end);
-      relax_map.Set(
-          op->var, sym::IntSet::FromRange(Range::FromMinExtent(op->begin, extent)));
+      relax_map.Set(op->var, sym::IntSet::FromRange(
+                                 Range::FromMinExtent(op->begin, extent)));
       for (AccessEntry &e : s.access) {
         if (e.buffer.has_value()) {
           ICHECK(!e.touched.empty());
@@ -1293,21 +1287,20 @@ struct TileLangThreadSyncPlanner : public ConstrVisitor {
       return std::nullopt;
     }
 
-    bool is_atomic_op =
-        op->op.same_as(tirx::atomic_add_op()) ||
-        op->op.same_as(tl::atomic_add_elem_op()) ||
-        op->op.same_as(tl::atomic_add_ret_elem_op()) ||
-        op->op.same_as(tl::atomic_addx2_elem_op()) ||
-        op->op.same_as(tl::atomic_addx2_ret_elem_op()) ||
-        op->op.same_as(tl::atomic_addx4_elem_op()) ||
-        op->op.same_as(tl::atomic_addx4_ret_elem_op()) ||
-        op->op.same_as(tl::atomic_load_elem_op()) ||
-        op->op.same_as(tl::atomic_store_elem_op()) ||
-        op->op.same_as(tl::atomic_or_elem_op()) ||
-        op->op.same_as(tl::atomic_max_elem_op()) ||
-        op->op.same_as(tl::atomic_max_ret_elem_op()) ||
-        op->op.same_as(tl::atomic_min_elem_op()) ||
-        op->op.same_as(tl::atomic_min_ret_elem_op());
+    bool is_atomic_op = op->op.same_as(tirx::atomic_add_op()) ||
+                        op->op.same_as(tl::atomic_add_elem_op()) ||
+                        op->op.same_as(tl::atomic_add_ret_elem_op()) ||
+                        op->op.same_as(tl::atomic_addx2_elem_op()) ||
+                        op->op.same_as(tl::atomic_addx2_ret_elem_op()) ||
+                        op->op.same_as(tl::atomic_addx4_elem_op()) ||
+                        op->op.same_as(tl::atomic_addx4_ret_elem_op()) ||
+                        op->op.same_as(tl::atomic_load_elem_op()) ||
+                        op->op.same_as(tl::atomic_store_elem_op()) ||
+                        op->op.same_as(tl::atomic_or_elem_op()) ||
+                        op->op.same_as(tl::atomic_max_elem_op()) ||
+                        op->op.same_as(tl::atomic_max_ret_elem_op()) ||
+                        op->op.same_as(tl::atomic_min_elem_op()) ||
+                        op->op.same_as(tl::atomic_min_ret_elem_op());
     if (is_atomic_op) {
       if (!op->args.empty()) {
         atomic_dst_ptr_depth_++;
@@ -1402,9 +1395,9 @@ struct TileLangThreadSyncPlanner : public ConstrVisitor {
           ICHECK(allow_append_);
           ffi::Array<PrimExpr> offsets = tensor.ty()->ElemOffset(load->indices);
           PrimExpr offset =
-              offsets.empty()
-                  ? MakeConst(PrimType::Int(32), 0)
-                  : AddAliasElemOffset(tensor.get(), tensor.dtype(), offsets[0]);
+              offsets.empty() ? MakeConst(PrimType::Int(32), 0)
+                              : AddAliasElemOffset(tensor.get(), tensor.dtype(),
+                                                   offsets[0]);
           PrimExpr range_offset = offset;
           PrimExpr range_extent = extent;
           if (range_offset.ty() != range_extent.ty()) {
@@ -1595,7 +1588,8 @@ struct TileLangThreadSyncPlanner : public ConstrVisitor {
   std::vector<AccessEntry> Summarize(std::vector<StmtEntry> seq,
                                      const ForObj *loop) {
     // Redirect all "shared.dyn" buffer accesses to the same buffer var
-    // so that accesses across aliased dynamic smem buffers are planned together.
+    // so that accesses across aliased dynamic smem buffers are planned
+    // together.
     ffi::Optional<Var> shared_dyn_buf;
     for (StmtEntry &entry : seq) {
       for (AccessEntry &access : entry.access) {
@@ -1745,7 +1739,7 @@ struct TileLangThreadSyncPlanner : public ConstrVisitor {
 
   std::unordered_set<const ffi::Object *> syncs_inserted_;
 
- private:
+private:
   ConditionThreadProperty AnalyzeExprProperty(const PrimExpr &expr) const {
     AnalyzerContext analyzer;
     GetConstrSet().Populate(analyzer);
@@ -1791,11 +1785,13 @@ struct TileLangThreadSyncPlanner : public ConstrVisitor {
     for (size_t idx = 0; idx < 3; ++idx) {
       if (prev_tvars[idx].has_value()) {
         const Var &v = prev_tvars[idx].value();
-        prev_sub.Set(v, PrimVar(kPrevNames[idx], v->ty.as_or_throw<PrimType>()));
+        prev_sub.Set(v,
+                     PrimVar(kPrevNames[idx], v->ty.as_or_throw<PrimType>()));
       }
       if (curr_tvars[idx].has_value()) {
         const Var &v = curr_tvars[idx].value();
-        curr_sub.Set(v, PrimVar(kCurrNames[idx], v->ty.as_or_throw<PrimType>()));
+        curr_sub.Set(v,
+                     PrimVar(kCurrNames[idx], v->ty.as_or_throw<PrimType>()));
       }
     }
 
@@ -1830,9 +1826,9 @@ struct TileLangThreadSyncPlanner : public ConstrVisitor {
     PrimExpr step = loop->step;
     AnalyzerContext analyzer;
     GetConstrSet().Populate(analyzer);
-    return analyzer.CanProve(prim::Or(
-        full_extent <= MakeZero(full_extent.ty()),
-        prim::And(step > MakeZero(step.ty()), full_extent <= step)));
+    return analyzer.CanProve(
+        prim::Or(full_extent <= MakeZero(full_extent.ty()),
+                 prim::And(step > MakeZero(step.ty()), full_extent <= step)));
   }
 
   bool FindConflict(const AccessEntry &prev, const AccessEntry &curr,
@@ -1867,7 +1863,8 @@ struct TileLangThreadSyncPlanner : public ConstrVisitor {
     if (loop != nullptr) {
       PrimExpr step = loop->step;
       loop_shift_sub.Set(loop->var, loop->var.as_or_throw<PrimExpr>() + step);
-      PrimExpr full_extent = Range::GetExtentFromBeginEnd(loop->begin, loop->end);
+      PrimExpr full_extent =
+          Range::GetExtentFromBeginEnd(loop->begin, loop->end);
       adjusted_extent = full_extent - step;
     }
 
@@ -1896,8 +1893,8 @@ struct TileLangThreadSyncPlanner : public ConstrVisitor {
         analyzer.Bind(iv.var, iv.dom);
       }
       if (loop != nullptr) {
-        analyzer.Bind(loop->var,
-                      Range::FromMinExtent(loop->begin, adjusted_extent.value()));
+        analyzer.Bind(loop->var, Range::FromMinExtent(loop->begin,
+                                                      adjusted_extent.value()));
       }
       bool prev_implies_curr = analyzer.Sync()->z3_prover.CanProve(
           prim::Or(prim::Not(prev_constr), curr_constr));
@@ -1933,8 +1930,8 @@ struct TileLangThreadSyncPlanner : public ConstrVisitor {
       AnalyzerContext analyzer;
 
       if (loop != nullptr) {
-        analyzer.Bind(loop->var,
-                      Range::FromMinExtent(loop->begin, adjusted_extent.value()));
+        analyzer.Bind(loop->var, Range::FromMinExtent(loop->begin,
+                                                      adjusted_extent.value()));
       }
 
       bool is_same_iteration_waw =
@@ -1989,17 +1986,15 @@ struct TileLangThreadSyncPlanner : public ConstrVisitor {
       if (const auto *prev_ramp = prev_indice_bytes.as<prim::RampObj>()) {
         PrimType prev_index_dtype = prev_ramp->base.ty();
         PrimVar prev_idx("prev_idx", prev_index_dtype);
-        analyzer.Bind(prev_idx,
-                      Range::FromMinExtent(MakeZero(prev_index_dtype),
-                                           prev_ramp->lanes));
+        analyzer.Bind(prev_idx, Range::FromMinExtent(MakeZero(prev_index_dtype),
+                                                     prev_ramp->lanes));
         prev_indice_bytes = prev_ramp->base + prev_idx * prev_ramp->stride;
       }
       if (const auto *curr_ramp = curr_indice_bytes.as<prim::RampObj>()) {
         PrimType curr_index_dtype = curr_ramp->base.ty();
         PrimVar curr_idx("curr_idx", curr_index_dtype);
-        analyzer.Bind(curr_idx,
-                      Range::FromMinExtent(MakeZero(curr_index_dtype),
-                                           curr_ramp->lanes));
+        analyzer.Bind(curr_idx, Range::FromMinExtent(MakeZero(curr_index_dtype),
+                                                     curr_ramp->lanes));
         curr_indice_bytes = curr_ramp->base + curr_idx * curr_ramp->stride;
       }
 
@@ -2083,7 +2078,7 @@ struct TileLangThreadSyncPlanner : public ConstrVisitor {
   int warp_size_;
 };
 
-}  // namespace
+} // namespace
 
 tirx::Function TileLangThreadSync(tirx::Function func,
                                   const std::vector<MemoryScope> &sync_scopes) {
@@ -2100,8 +2095,8 @@ tirx::Function TileLangThreadSync(tirx::Function func,
     if (IsStaticSharedScope(sync_scope)) {
       auto wait_inserter =
           ffi::make_object<ThreadSyncAfterWaitGroupInserter>(sync_scope);
-      stmt =
-          wait_inserter->Mutate(stmt, InplaceMode::kDisallow).ValueOrUnchanged(stmt);
+      stmt = wait_inserter->Mutate(stmt, InplaceMode::kDisallow)
+                 .ValueOrUnchanged(stmt);
     }
     auto planner =
         ffi::make_object<TileLangThreadSyncPlanner>(sync_scope, warp_size);
@@ -2111,8 +2106,8 @@ tirx::Function TileLangThreadSync(tirx::Function func,
       }
     }
     planner->Visit(stmt);
-    auto inserter =
-        ffi::make_object<ThreadSyncInserter>(sync_scope, planner->syncs_inserted_);
+    auto inserter = ffi::make_object<ThreadSyncInserter>(
+        sync_scope, planner->syncs_inserted_);
     stmt = inserter->Apply(std::move(stmt));
   }
   func.CopyOnWrite()->body =
@@ -2138,20 +2133,20 @@ tvm::transform::Pass ThreadSync(
       sync_scopes.push_back(std::move(sync_scope));
     }
   }
-  auto pass_func = [sync_scopes = std::move(sync_scopes)](
-                       tirx::Function f, IRModule m,
-                       tvm::transform::PassContext ctx) {
-    (void)m;
-    if (f->GetAttr(tvm::attr::kDeclaration).value_or(false)) {
-      return f;
-    }
-    bool disable_syncthreads =
-        ctx->GetConfig<bool>(kDisableThreadStorageSync).value_or(false);
-    if (disable_syncthreads) {
-      return f;
-    }
-    return tl::TileLangThreadSync(std::move(f), sync_scopes);
-  };
+  auto pass_func =
+      [sync_scopes = std::move(sync_scopes)](tirx::Function f, IRModule m,
+                                             tvm::transform::PassContext ctx) {
+        (void)m;
+        if (f->GetAttr(tvm::attr::kDeclaration).value_or(false)) {
+          return f;
+        }
+        bool disable_syncthreads =
+            ctx->GetConfig<bool>(kDisableThreadStorageSync).value_or(false);
+        if (disable_syncthreads) {
+          return f;
+        }
+        return tl::TileLangThreadSync(std::move(f), sync_scopes);
+      };
   return tirx::transform::CreateFunctionPass(pass_func, 0, "tl.ThreadSync");
 }
 
@@ -2160,6 +2155,6 @@ TVM_FFI_STATIC_INIT_BLOCK() {
   refl::GlobalDef().def("tl.transform.ThreadSync", ThreadSync);
 }
 
-}  // namespace transform
-}  // namespace tl
-}  // namespace tvm
+} // namespace transform
+} // namespace tl
+} // namespace tvm

@@ -44,8 +44,10 @@ public:
 
   static SeqStmt Rewrite(const SeqStmt &body,
                          bool disable_shuffle_elect = false) {
-    auto rewriter = ffi::make_object<SharedBarrierRewriter>(disable_shuffle_elect);
-    return rewriter->Mutate(body, InplaceMode::kDisallow).ValueOrUnchanged(body);
+    auto rewriter =
+        ffi::make_object<SharedBarrierRewriter>(disable_shuffle_elect);
+    return rewriter->Mutate(body, InplaceMode::kDisallow)
+        .ValueOrUnchanged(body);
   }
 
 private:
@@ -136,10 +138,10 @@ private:
           << ") for buffer " << buffer->name;
 
       for (size_t i = 0; i < arrive_counts.size(); ++i) {
-        auto call = Call(
-            PrimType::Void(), tl::ptx_init_barrier_thread_count(),
-            {TensorLoad(buffer, {IntImm::Int32(static_cast<int>(i))}),
-             arrive_counts[i]});
+        auto call =
+            Call(PrimType::Void(), tl::ptx_init_barrier_thread_count(),
+                 {TensorLoad(buffer, {IntImm::Int32(static_cast<int>(i))}),
+                  arrive_counts[i]});
         init_mbarrier_calls.push_back(Evaluate(std::move(call)));
       }
     }

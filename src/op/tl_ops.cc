@@ -20,7 +20,8 @@ namespace tl {
 
 namespace {
 
-void RegisterScopeIfMissing(const char* name, runtime::MemoryAllocProperty prop) {
+void RegisterScopeIfMissing(const char *name,
+                            runtime::MemoryAllocProperty prop) {
   if (!runtime::MemoryScope::IsDefined(name)) {
     ffi::reflection::EnumDef<runtime::MemoryScopeObj>(name).set_attr(
         runtime::attr::kMemoryAllocProperty, static_cast<int>(prop));
@@ -31,7 +32,7 @@ void RegisterTileLangMemoryScopes() {
   using Prop = runtime::MemoryAllocProperty;
   // Register TileLang-specific scopes; built-ins (global, shared, shared.dyn,
   // warp, local) are already registered by tvm_runtime.
-  const std::pair<const char*, Prop> kScopes[] = {
+  const std::pair<const char *, Prop> kScopes[] = {
       // Local / register scopes
       {"local.fragment", Prop::kSeparateAllocations},
       {"local.var", Prop::kSeparateAllocations},
@@ -72,20 +73,21 @@ void RegisterTileLangMemoryScopes() {
       {"shared.aiv1", Prop::kNormal},
       {"local.l0c", Prop::kSeparateAllocations},
   };
-  for (const auto& [name, prop] : kScopes) {
+  for (const auto &[name, prop] : kScopes) {
     RegisterScopeIfMissing(name, prop);
   }
 }
 
-ffi::Array<Var> EmptyRegionBodyParams(const CallObj*) { return {}; }
+ffi::Array<Var> EmptyRegionBodyParams(const CallObj *) { return {}; }
 
-void ValidateNoResultRegion(const RegionStmtObj* region) {
+void ValidateNoResultRegion(const RegionStmtObj *region) {
   TVM_FFI_CHECK(region->result_vars.empty(), ValueError)
       << region->op->name << " expects no result variables";
 }
 
-ffi::Array<Var> GridLaunchBodyParams(const CallObj* call) {
-  // args are {StringImm(thread_tag), PrimExpr(extent)} with 1 body_param (the grid index var).
+ffi::Array<Var> GridLaunchBodyParams(const CallObj *call) {
+  // args are {StringImm(thread_tag), PrimExpr(extent)} with 1 body_param (the
+  // grid index var).
   PrimType ty = PrimType::Int(32);
   if (call->args.size() >= 2) {
     if (auto pe = call->args[1].as<PrimExpr>()) {
@@ -99,14 +101,14 @@ ffi::Array<Var> GridLaunchBodyParams(const CallObj* call) {
   return {PrimVar("b0", ty)};
 }
 
-}  // namespace
+} // namespace
 
 namespace region_op {
 
-#define DEFINE_TL_REGION_OP(fn_name, op_name) \
-  const Op& fn_name() {                       \
-    static const Op op = Op::Get(op_name);    \
-    return op;                                \
+#define DEFINE_TL_REGION_OP(fn_name, op_name)                                  \
+  const Op &fn_name() {                                                        \
+    static const Op op = Op::Get(op_name);                                     \
+    return op;                                                                 \
   }
 
 DEFINE_TL_REGION_OP(kernel_root, "tl.kernel_root")
@@ -118,14 +120,14 @@ DEFINE_TL_REGION_OP(lexical_alloc_scope, "tl.lexical_alloc_scope")
 
 #undef DEFINE_TL_REGION_OP
 
-}  // namespace region_op
+} // namespace region_op
 
-const Op& tl_cast_op() {
+const Op &tl_cast_op() {
   static const Op op = Op::Get("tl.cast");
   return op;
 }
 
-const Op& tl_isfinite_op() {
+const Op &tl_isfinite_op() {
   static const Op op = Op::Get("tl.isfinite");
   return op;
 }
@@ -133,29 +135,38 @@ const Op& tl_isfinite_op() {
 TVM_FFI_STATIC_INIT_BLOCK() {
   RegisterTileLangMemoryScopes();
 
-  auto register_seq_region = [](const char* name, const char* doc) {
+  auto register_seq_region = [](const char *name, const char *doc) {
     OpDef(name, doc)
         .signature(sig::var_args("args"), sig::call_attrs<DictAttrsObj>())
         .set_attr(tvm::op_attr::kRegionIsSequentialScope, true)
-        .set_native_fn_attr<&EmptyRegionBodyParams>(tvm::op_attr::kRegionGetBodyParams)
-        .set_native_fn_attr<&ValidateNoResultRegion>(tvm::op_attr::kRegionValidate)
+        .set_native_fn_attr<&EmptyRegionBodyParams>(
+            tvm::op_attr::kRegionGetBodyParams)
+        .set_native_fn_attr<&ValidateNoResultRegion>(
+            tvm::op_attr::kRegionValidate)
         .expose();
   };
 
-  register_seq_region("tl.kernel_root",
-                      "TileLang root kernel/host block carrying layout and schedule metadata.");
-  register_seq_region("tl.warp_specialize", "TileLang warp-specialization region.");
-  register_seq_region("tl.pipeline_exec_scope", "TileLang pipeline execution stage scope.");
+  register_seq_region(
+      "tl.kernel_root",
+      "TileLang root kernel/host block carrying layout and schedule metadata.");
+  register_seq_region("tl.warp_specialize",
+                      "TileLang warp-specialization region.");
+  register_seq_region("tl.pipeline_exec_scope",
+                      "TileLang pipeline execution stage scope.");
   register_seq_region("tl.code_block", "Raw target source code block region.");
-  register_seq_region("tl.lexical_alloc_scope", "Lexical scope bounding local allocations.");
+  register_seq_region("tl.lexical_alloc_scope",
+                      "Lexical scope bounding local allocations.");
 
   OpDef("tl.grid_launch", "Target-neutral TileLang grid launch region.")
       .signature(sig::var_args("args"), sig::call_attrs<DictAttrsObj>())
-      .set_native_fn_attr<&GridLaunchBodyParams>(tvm::op_attr::kRegionGetBodyParams)
-      .set_native_fn_attr<&ValidateNoResultRegion>(tvm::op_attr::kRegionValidate)
+      .set_native_fn_attr<&GridLaunchBodyParams>(
+          tvm::op_attr::kRegionGetBodyParams)
+      .set_native_fn_attr<&ValidateNoResultRegion>(
+          tvm::op_attr::kRegionValidate)
       .expose();
 
-  OpDef("tl.cast", "TileLang annotated cast (rounding/saturation/rbits/tfloat32).")
+  OpDef("tl.cast",
+        "TileLang annotated cast (rounding/saturation/rbits/tfloat32).")
       .signature(sig::var_args("args"), sig::call_attrs<DictAttrsObj>())
       .set_attr(tvm::op_attr::kCallEffectKind, tvm::CallEffectKind::kPure)
       .expose();
@@ -167,5 +178,5 @@ TVM_FFI_STATIC_INIT_BLOCK() {
       .expose();
 }
 
-}  // namespace tl
-}  // namespace tvm
+} // namespace tl
+} // namespace tvm

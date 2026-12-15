@@ -42,14 +42,15 @@ using namespace ffi;
 namespace {
 
 constexpr uint8_t kDLGridConstantCode = 128;
-constexpr const char* kUseDynamicSharedMemoryTag = "tirx.use_dyn_shared_memory";
-constexpr const char* kUseCooperativeLaunchTag = "tirx.use_cooperative_launch";
-constexpr const char* kUseProgramticDependentLaunchTag = "tirx.use_programtic_dependent_launch";
-constexpr const char* kClusterDimXTag = "clusterCtaIdx.x";
-constexpr const char* kClusterDimYTag = "clusterCtaIdx.y";
-constexpr const char* kClusterDimZTag = "clusterCtaIdx.z";
+constexpr const char *kUseDynamicSharedMemoryTag = "tirx.use_dyn_shared_memory";
+constexpr const char *kUseCooperativeLaunchTag = "tirx.use_cooperative_launch";
+constexpr const char *kUseProgramticDependentLaunchTag =
+    "tirx.use_programtic_dependent_launch";
+constexpr const char *kClusterDimXTag = "clusterCtaIdx.x";
+constexpr const char *kClusterDimYTag = "clusterCtaIdx.y";
+constexpr const char *kClusterDimZTag = "clusterCtaIdx.z";
 
-void ValidateUniqueDeviceGlobalSymbols(const IRModule& mod) {
+void ValidateUniqueDeviceGlobalSymbols(const IRModule &mod) {
   std::unordered_map<std::string, std::string> symbol_to_gvar;
 
   for (auto [gvar, base_func] : mod->functions) {
@@ -58,8 +59,8 @@ void ValidateUniqueDeviceGlobalSymbols(const IRModule& mod) {
     auto f = base_func.as_or_throw<tirx::Function>();
     std::string global_symbol = GetDeviceGlobalSymbol(gvar, f);
 
-    auto [it, inserted] =
-        symbol_to_gvar.emplace(global_symbol, static_cast<std::string>(gvar->name_hint));
+    auto [it, inserted] = symbol_to_gvar.emplace(
+        global_symbol, static_cast<std::string>(gvar->name_hint));
     ICHECK(inserted)
         << "Duplicate CUDA kernel global_symbol `" << global_symbol
         << "` found on Functions `" << it->second << "` and `"
@@ -70,16 +71,22 @@ void ValidateUniqueDeviceGlobalSymbols(const IRModule& mod) {
   }
 }
 
-bool IsClusterTag(const ffi::String& tag) {
-  return tag == kClusterDimXTag || tag == kClusterDimYTag || tag == kClusterDimZTag;
+bool IsClusterTag(const ffi::String &tag) {
+  return tag == kClusterDimXTag || tag == kClusterDimYTag ||
+         tag == kClusterDimZTag;
 }
 
-bool IsPDLTag(const ffi::String& tag) { return tag == kUseProgramticDependentLaunchTag; }
+bool IsPDLTag(const ffi::String &tag) {
+  return tag == kUseProgramticDependentLaunchTag;
+}
 
-bool IsCooperativeTag(const ffi::String& tag) { return tag == kUseCooperativeLaunchTag; }
+bool IsCooperativeTag(const ffi::String &tag) {
+  return tag == kUseCooperativeLaunchTag;
+}
 
-std::vector<tl::TLKernelMeta> ExtractFuncInfo(const IRModule& mod) {
-  static const auto kGridConstantScope = runtime::MemoryScope::Get("grid_constant");
+std::vector<tl::TLKernelMeta> ExtractFuncInfo(const IRModule &mod) {
+  static const auto kGridConstantScope =
+      runtime::MemoryScope::Get("grid_constant");
   std::vector<tl::TLKernelMeta> kernels;
 
   for (auto [gvar, base_func] : mod->functions) {
@@ -90,13 +97,14 @@ std::vector<tl::TLKernelMeta> ExtractFuncInfo(const IRModule& mod) {
     tl::TLKernelMeta meta;
     meta.name = ffi::String(GetDeviceGlobalSymbol(gvar, f));
 
-    for (const Var& param : f->params) {
+    for (const Var &param : f->params) {
       Type pty = param->ty;
-      if (const auto* tensor_ty = pty.as<tirx::TensorTypeObj>()) {
+      if (const auto *tensor_ty = pty.as<tirx::TensorTypeObj>()) {
         pty = tensor_ty->DataPtrType();
       }
-      if (const auto* ptr = pty.as<PtrTypeObj>()) {
-        if (ptr->scope == kGridConstantScope || ptr->element_type.as<tirx::TensorMapTypeObj>()) {
+      if (const auto *ptr = pty.as<PtrTypeObj>()) {
+        if (ptr->scope == kGridConstantScope ||
+            ptr->element_type.as<tirx::TensorMapTypeObj>()) {
           meta.arg_types.push_back(DLDataType{kDLGridConstantCode, 64, 1});
           meta.arg_extra_tags.push_back(ffi::String("tensormap"));
           continue;
@@ -106,7 +114,7 @@ std::vector<tl::TLKernelMeta> ExtractFuncInfo(const IRModule& mod) {
       } else if (pty.as<tirx::TensorMapTypeObj>()) {
         meta.arg_types.push_back(DLDataType{kDLGridConstantCode, 64, 1});
         meta.arg_extra_tags.push_back(ffi::String("tensormap"));
-      } else if (const auto* prim = pty.as<PrimTypeObj>()) {
+      } else if (const auto *prim = pty.as<PrimTypeObj>()) {
         DLDataType dt = prim->dtype;
         if (dt.code == kDLBool) {
           dt = PrimType::Int(32)->dtype;
@@ -122,10 +130,12 @@ std::vector<tl::TLKernelMeta> ExtractFuncInfo(const IRModule& mod) {
     bool has_pdl = f->HasNonzeroAttr(tl::attr::kHasGridSync) ||
                    f->HasNonzeroAttr(tl::attr::kHasTriggerLaunch);
     bool has_coop = f->HasNonzeroAttr("use_cooperative_groups");
-    bool has_cluster = f->attrs.defined() && f->attrs->dict.count("cluster_dims") != 0;
+    bool has_cluster =
+        f->attrs.defined() && f->attrs->dict.count("cluster_dims") != 0;
 
     if (has_pdl) {
-      meta.launch_param_tags.push_back(ffi::String(kUseProgramticDependentLaunchTag));
+      meta.launch_param_tags.push_back(
+          ffi::String(kUseProgramticDependentLaunchTag));
     }
     if (has_coop) {
       meta.launch_param_tags.push_back(ffi::String(kUseCooperativeLaunchTag));
@@ -137,7 +147,7 @@ std::vector<tl::TLKernelMeta> ExtractFuncInfo(const IRModule& mod) {
     }
 
     if (auto opt = f->GetAttr(tirx::attr::kKernelLaunchParams)) {
-      for (const ffi::String& tag : opt.value()) {
+      for (const ffi::String &tag : opt.value()) {
         if (IsClusterTag(tag)) {
           if (!has_cluster) {
             meta.launch_param_tags.push_back(tag);
@@ -146,14 +156,16 @@ std::vector<tl::TLKernelMeta> ExtractFuncInfo(const IRModule& mod) {
         }
         if (IsPDLTag(tag)) {
           if (!has_pdl) {
-            meta.launch_param_tags.push_back(ffi::String(kUseProgramticDependentLaunchTag));
+            meta.launch_param_tags.push_back(
+                ffi::String(kUseProgramticDependentLaunchTag));
             has_pdl = true;
           }
           continue;
         }
         if (IsCooperativeTag(tag)) {
           if (!has_coop) {
-            meta.launch_param_tags.push_back(ffi::String(kUseCooperativeLaunchTag));
+            meta.launch_param_tags.push_back(
+                ffi::String(kUseCooperativeLaunchTag));
             has_coop = true;
           }
           continue;
@@ -161,7 +173,8 @@ std::vector<tl::TLKernelMeta> ExtractFuncInfo(const IRModule& mod) {
         meta.launch_param_tags.push_back(tag);
       }
     } else {
-      CollectFallbackLaunchTags(f->body, &meta.launch_param_tags, kUseDynamicSharedMemoryTag);
+      CollectFallbackLaunchTags(f->body, &meta.launch_param_tags,
+                                kUseDynamicSharedMemoryTag);
     }
 
     kernels.push_back(std::move(meta));
@@ -169,7 +182,7 @@ std::vector<tl::TLKernelMeta> ExtractFuncInfo(const IRModule& mod) {
   return kernels;
 }
 
-std::string GenerateCUDASource(const IRModule& mod, const Target& target) {
+std::string GenerateCUDASource(const IRModule &mod, const Target &target) {
   bool output_ssa = false;
   CodeGenTileLangCUDA cg;
   cg.Init(output_ssa);
@@ -177,7 +190,8 @@ std::string GenerateCUDASource(const IRModule& mod, const Target& target) {
   cg.SetEmitLineDirectives(tl::tl_config::EmitLineDirectivesEnabled());
 
   ValidateUniqueDeviceGlobalSymbols(mod);
-  if (const auto f = ffi::Function::GetGlobal("tilelang_callback_cuda_validate")) {
+  if (const auto f =
+          ffi::Function::GetGlobal("tilelang_callback_cuda_validate")) {
     (*f)(mod);
   }
 
@@ -194,20 +208,23 @@ std::string GenerateCUDASource(const IRModule& mod, const Target& target) {
   }
 
   std::string code = cg.Finish();
-  if (const auto f = ffi::Function::GetGlobal("tilelang_callback_cuda_postproc")) {
+  if (const auto f =
+          ffi::Function::GetGlobal("tilelang_callback_cuda_postproc")) {
     code = (*f)(code, target).cast<std::string>();
   }
   return code;
 }
 
-}  // namespace
+} // namespace
 
 ffi::Module BuildTileLangCUDA(IRModule mod, Target target) {
   std::string code = GenerateCUDASource(mod, target);
   std::string fmt = "ptx";
   std::string ptx;
-  if (const auto f = ffi::Function::GetGlobal("tilelang_callback_cuda_compile")) {
-    tvm::transform::PassContext pass_ctx = tvm::transform::PassContext::Current();
+  if (const auto f =
+          ffi::Function::GetGlobal("tilelang_callback_cuda_compile")) {
+    tvm::transform::PassContext pass_ctx =
+        tvm::transform::PassContext::Current();
     ptx = (*f)(code, target, pass_ctx->config).cast<std::string>();
     if (!ptx.empty() && ptx[0] != '/') {
       fmt = "cubin";
@@ -217,8 +234,9 @@ ffi::Module BuildTileLangCUDA(IRModule mod, Target target) {
   }
   ffi::Map<ffi::String, ffi::String> source_map;
   source_map.Set(ffi::String("cuda"), ffi::String(code));
-  return tl::CreateTLCUDAModule(ffi::Bytes(ptx.data(), ptx.size()), ffi::String(fmt),
-                                ExtractFuncInfo(mod), std::move(source_map));
+  return tl::CreateTLCUDAModule(ffi::Bytes(ptx.data(), ptx.size()),
+                                ffi::String(fmt), ExtractFuncInfo(mod),
+                                std::move(source_map));
 }
 
 ffi::Module BuildTileLangCUDAWithoutCompile(IRModule mod, Target target) {
@@ -230,8 +248,9 @@ TVM_FFI_STATIC_INIT_BLOCK() {
   namespace refl = ffi::reflection;
   refl::GlobalDef()
       .def("target.build.tilelang_cuda", BuildTileLangCUDA)
-      .def("target.build.tilelang_cuda_without_compile", BuildTileLangCUDAWithoutCompile);
+      .def("target.build.tilelang_cuda_without_compile",
+           BuildTileLangCUDAWithoutCompile);
 }
 
-}  // namespace codegen
-}  // namespace tvm
+} // namespace codegen
+} // namespace tvm

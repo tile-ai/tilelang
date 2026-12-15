@@ -129,12 +129,10 @@ private:
                                  const PrimType &elem_dtype,
                                  const std::string &scope);
   std::string GetPointerExpr(const VarObj *buffer_var,
-                             const PrimType &elem_dtype,
-                             const PrimExpr &index);
+                             const PrimType &elem_dtype, const PrimExpr &index);
   std::string GetPointerExpr(const tirx::TensorVar &buffer,
                              const PrimExpr &index);
-  std::string GetVectorLocalRef(const VarObj *buffer_var,
-                                const PrimExpr &index,
+  std::string GetVectorLocalRef(const VarObj *buffer_var, const PrimExpr &index,
                                 const std::string &context);
   std::string GetMutableVectorRef(const Expr &address,
                                   const std::string &op_name);

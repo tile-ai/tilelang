@@ -505,7 +505,8 @@ private:
       case TileStmtKind::kTmaProducer:
         if (const auto *copy = op.tile_op.as<CopyNode>()) {
           if (copy->annotations.count("cluster_mask")) {
-            auto mask_val = TryGetIntAnnotation(copy->annotations, "cluster_mask");
+            auto mask_val =
+                TryGetIntAnnotation(copy->annotations, "cluster_mask");
             if (!mask_val.has_value() || *mask_val != 0) {
               LOG(WARNING) << "AutoWarpSpecialization skipped: op '" << op.id
                            << "' is a cluster multicast copy";
@@ -1131,8 +1132,9 @@ private:
 
     Array<WSPipeline> ws_pipelines;
     for (const Pipeline &pipeline : pipelines_) {
-      ws_pipelines.push_back(WSPipeline(
-          pipeline.name, Array<TensorVar>{pipeline.allocation}, pipeline.depth));
+      ws_pipelines.push_back(WSPipeline(pipeline.name,
+                                        Array<TensorVar>{pipeline.allocation},
+                                        pipeline.depth));
     }
 
     Array<WSScope> scopes;

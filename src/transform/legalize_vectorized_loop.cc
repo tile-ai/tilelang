@@ -46,7 +46,7 @@ namespace tl {
 using namespace tirx;
 
 class LoopVectorizedLegalizer : public StmtExprMutatorWithConstraintContext {
- public:
+public:
   using Parent = StmtExprMutatorWithConstraintContext;
   using Parent::Mutate;
   using Parent::Mutate_;
@@ -55,8 +55,8 @@ class LoopVectorizedLegalizer : public StmtExprMutatorWithConstraintContext {
       : target_(std::move(target)) {}
 
   static tirx::Function Substitute(tirx::Function f) {
-    auto legalizer =
-        ffi::make_object<LoopVectorizedLegalizer>(f->GetAttr<Target>(tvm::attr::kTarget));
+    auto legalizer = ffi::make_object<LoopVectorizedLegalizer>(
+        f->GetAttr<Target>(tvm::attr::kTarget));
     legalizer->AddParamConstraints(f);
     auto body_res = legalizer->Mutate(f->body, ffi::InplaceMode::kDisallow);
     if (!body_res.UnchangedOrSameAs(f->body)) {
@@ -65,16 +65,21 @@ class LoopVectorizedLegalizer : public StmtExprMutatorWithConstraintContext {
     return f;
   }
 
- private:
-  static bool IsNonTrivialVectorizedLoop(const For& loop, AnalyzerContext* analyzer) {
-    PrimExpr extent = analyzer->Simplify(Range::GetExtentFromBeginEnd(loop->begin, loop->end));
+private:
+  static bool IsNonTrivialVectorizedLoop(const For &loop,
+                                         AnalyzerContext *analyzer) {
+    PrimExpr extent = analyzer->Simplify(
+        Range::GetExtentFromBeginEnd(loop->begin, loop->end));
     auto extent_as_int = AsConstInt(extent);
     return !extent_as_int.has_value() || *extent_as_int > 1;
   }
 
-  ffi::UnchangedOr<Stmt> Mutate_(const ForObj* op, ffi::InplaceMode inplace_mode) final {
+  ffi::UnchangedOr<Stmt> Mutate_(const ForObj *op,
+                                 ffi::InplaceMode inplace_mode) final {
     auto res = Parent::Mutate_(op, inplace_mode);
-    For for_node = std::move(res).ValueOrUnchanged(ffi::GetRef<Stmt>(op)).as_or_throw<For>();
+    For for_node = std::move(res)
+                       .ValueOrUnchanged(ffi::GetRef<Stmt>(op))
+                       .as_or_throw<For>();
     if (for_node->kind != ForKind::kVectorized) {
       if (for_node.get() == op) {
         return ffi::Unchanged();
@@ -85,11 +90,15 @@ class LoopVectorizedLegalizer : public StmtExprMutatorWithConstraintContext {
     AnalyzerContext analyzer(this->constraints);
     // Change the loop kind from vectorized to default (serial) before planning.
     for_node.CopyOnWrite()->kind = ForKind::kDefault;
-    int vectorize_size = GetVectorizeSize(for_node, &analyzer, {},
-                                          /*defer_cast_constraints=*/false, target_);
-    if (vectorize_size <= 1 && IsNonTrivialVectorizedLoop(for_node, &analyzer)) {
-      PrimExpr extent = Range::GetExtentFromBeginEnd(for_node->begin, for_node->end);
-      LOG(WARNING) << "T.vectorized loop over `" << for_node->var << "` with extent " << extent
+    int vectorize_size =
+        GetVectorizeSize(for_node, &analyzer, {},
+                         /*defer_cast_constraints=*/false, target_);
+    if (vectorize_size <= 1 &&
+        IsNonTrivialVectorizedLoop(for_node, &analyzer)) {
+      PrimExpr extent =
+          Range::GetExtentFromBeginEnd(for_node->begin, for_node->end);
+      LOG(WARNING) << "T.vectorized loop over `" << for_node->var
+                   << "` with extent " << extent
                    << " is lowered as a serial loop because TileLang could "
                    << "not find a valid vectorization plan. Scalar accumulator "
                    << "updates inside the loop are a common cause; move "
@@ -103,7 +112,8 @@ class LoopVectorizedLegalizer : public StmtExprMutatorWithConstraintContext {
 
 tvm::transform::Pass LegalizeVectorizedLoop() {
   using namespace tirx::transform;
-  auto pass_func = [](tirx::Function f, IRModule m, tvm::transform::PassContext ctx) {
+  auto pass_func = [](tirx::Function f, IRModule m,
+                      tvm::transform::PassContext ctx) {
     (void)m;
     (void)ctx;
     return LoopVectorizedLegalizer::Substitute(std::move(f));
@@ -113,8 +123,9 @@ tvm::transform::Pass LegalizeVectorizedLoop() {
 
 TVM_FFI_STATIC_INIT_BLOCK() {
   namespace refl = tvm::ffi::reflection;
-  refl::GlobalDef().def("tl.transform.LegalizeVectorizedLoop", LegalizeVectorizedLoop);
+  refl::GlobalDef().def("tl.transform.LegalizeVectorizedLoop",
+                        LegalizeVectorizedLoop);
 }
 
-}  // namespace tl
-}  // namespace tvm
+} // namespace tl
+} // namespace tvm

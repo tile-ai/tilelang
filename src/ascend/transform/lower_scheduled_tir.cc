@@ -59,9 +59,9 @@
 
 #include "ascend/transform/attr.h"
 #include "op/builtin.h"
+#include "op/tl_ops.h"
 #include "op/utils.h"
 #include "support/check.h"
-#include "op/tl_ops.h"
 #include "support/prim_expr_utils.h"
 #include "transform/common/attr.h"
 #include "transform/common/stmt_attr_utils.h"
@@ -107,7 +107,7 @@ Stmt UnwrapSingleSeq(Stmt stmt) {
 
 bool StmtUsesVar(const Stmt &stmt, const Var &target) {
   class VarUseFinder : public StmtExprVisitor {
-   public:
+  public:
     explicit VarUseFinder(const Var &target_var) : target_(target_var) {}
 
     bool found{false};
@@ -179,7 +179,7 @@ bool StmtUsesVar(const Stmt &stmt, const Var &target) {
       return StmtExprVisitor::Visit_(op);
     }
 
-   private:
+  private:
     Var target_;
   };
   auto finder = ffi::make_object<VarUseFinder>(target);
@@ -264,8 +264,7 @@ private:
     }
     bool ann_changed = false;
     Map<String, ffi::Any> new_dict = tl::MutateAnnotationsMapWith(
-        reg->attrs->dict,
-        [this](const Expr &e) { return MutateAttrExpr(e); },
+        reg->attrs->dict, [this](const Expr &e) { return MutateAttrExpr(e); },
         [this](const Var &v) { return LookupAttrVar(v); }, &ann_changed);
     if (!ann_changed) {
       return base.IsUnchanged() ? ffi::UnchangedOr<Stmt>(ffi::Unchanged())
@@ -308,14 +307,14 @@ Optional<Bind> FindTaskBind(const Stmt &task_body) {
         current = seq->seq[0];
         continue;
       }
-      if (seq->size() >= 2U &&
-          (tl::IsAssumeAlwaysStmt(seq->seq[0]) ||
-           tl::IsAssumeInEvaluateForm(seq->seq[0]))) {
+      if (seq->size() >= 2U && (tl::IsAssumeAlwaysStmt(seq->seq[0]) ||
+                                tl::IsAssumeInEvaluateForm(seq->seq[0]))) {
         Array<Stmt> rest;
         rest.reserve(seq->size() - 1);
         for (size_t i = 1; i < seq->size(); ++i)
           rest.push_back(seq->seq[i]);
-        current = rest.size() == 1U ? rest[0] : SeqStmt(std::move(rest), seq->loc);
+        current =
+            rest.size() == 1U ? rest[0] : SeqStmt(std::move(rest), seq->loc);
         continue;
       }
     }
@@ -345,14 +344,14 @@ Stmt ReplaceTaskBind(const Stmt &task_body, const Stmt &replacement) {
     if (seq->size() == 1U) {
       return SeqStmt({ReplaceTaskBind(seq->seq[0], replacement)}, seq->loc);
     }
-    if (seq->size() >= 2U &&
-        (tl::IsAssumeAlwaysStmt(seq->seq[0]) ||
-         tl::IsAssumeInEvaluateForm(seq->seq[0]))) {
+    if (seq->size() >= 2U && (tl::IsAssumeAlwaysStmt(seq->seq[0]) ||
+                              tl::IsAssumeInEvaluateForm(seq->seq[0]))) {
       Array<Stmt> rest;
       rest.reserve(seq->size() - 1);
       for (size_t i = 1; i < seq->size(); ++i)
         rest.push_back(seq->seq[i]);
-      Stmt tail = rest.size() == 1U ? rest[0] : SeqStmt(std::move(rest), seq->loc);
+      Stmt tail =
+          rest.size() == 1U ? rest[0] : SeqStmt(std::move(rest), seq->loc);
       Stmt replaced_tail = ReplaceTaskBind(tail, replacement);
       return FlattenSeq({seq->seq[0], std::move(replaced_tail)});
     }
@@ -366,8 +365,8 @@ Stmt ReplaceTaskBind(const Stmt &task_body, const Stmt &replacement) {
               std::nullopt, conditional->loc);
   }
   const auto *reg = task_body.as<RegionStmtObj>();
-  ICHECK(reg != nullptr)
-      << "Expected a native guard chain around Bind, got " << task_body;
+  ICHECK(reg != nullptr) << "Expected a native guard chain around Bind, got "
+                         << task_body;
   return RegionStmt(reg->op, reg->args, reg->body_params, reg->attrs,
                     AsSeqStmt(ReplaceTaskBind(reg->body, replacement)),
                     reg->result_vars, reg->loc);
@@ -390,9 +389,9 @@ public:
           Optional<Var> sid = std::nullopt,
           std::vector<std::pair<Var, Var>> *out_var_remaps = nullptr) {
     ICHECK(IsCoreLocalMask(target_core));
-    auto extractor = ffi::make_object<CoreExtractor>(
-        target_core, allow_shared_scalar_stream, std::move(sid),
-        out_var_remaps);
+    auto extractor =
+        ffi::make_object<CoreExtractor>(target_core, allow_shared_scalar_stream,
+                                        std::move(sid), out_var_remaps);
     Stmt result = extractor->Mutate(stmt, ffi::InplaceMode::kDisallow)
                       .ValueOrUnchanged(stmt);
     if (!extractor->found_core_ || extractor->IsDropped(result))
@@ -405,15 +404,13 @@ public:
                 std::vector<std::pair<Var, Var>> *out_var_remaps)
       : target_core_(target_core),
         allow_shared_scalar_stream_(allow_shared_scalar_stream),
-        sid_(std::move(sid)),
-        out_var_remaps_(out_var_remaps) {}
+        sid_(std::move(sid)), out_var_remaps_(out_var_remaps) {}
 
 private:
   CoreMask VectorMask(const Stmt &stmt) const {
     CoreMask result = kCoreUnassigned;
     ffi::StructuralWalk<ffi::WalkOrder::kPostOrder>(
-        stmt,
-        [&](const RegionStmtObj *reg) -> ffi::Expected<ffi::WalkResult> {
+        stmt, [&](const RegionStmtObj *reg) -> ffi::Expected<ffi::WalkResult> {
           if (IsScheduleUnit(reg)) {
             if (auto mask = GetScheduledCoreMask(reg)) {
               result |= *mask & kCoreVector;
@@ -513,17 +510,16 @@ private:
                : loop;
   }
 
-  ffi::UnchangedOr<Stmt> Mutate_(const IfObj *op,
-                                 ffi::InplaceMode mode) final {
+  ffi::UnchangedOr<Stmt> Mutate_(const IfObj *op, ffi::InplaceMode mode) final {
     PrimExpr condition =
         LetVarSubstituter::ApplyExpr(op->condition, var_remap_);
-    Stmt then_case = Mutate(op->then_case, mode).ValueOrUnchanged(op->then_case);
+    Stmt then_case =
+        Mutate(op->then_case, mode).ValueOrUnchanged(op->then_case);
     bool then_dropped = IsDropped(then_case);
     Optional<SeqStmt> else_case;
     if (op->else_case.has_value()) {
-      Stmt rewritten_else =
-          Mutate(op->else_case.value(), mode)
-              .ValueOrUnchanged(Stmt(op->else_case.value()));
+      Stmt rewritten_else = Mutate(op->else_case.value(), mode)
+                                .ValueOrUnchanged(Stmt(op->else_case.value()));
       if (!IsDropped(rewritten_else)) {
         else_case = AsSeqStmt(std::move(rewritten_else));
       }
@@ -531,8 +527,8 @@ private:
     if (then_dropped) {
       if (!else_case.has_value())
         return MakeDropped();
-      return Stmt(If(prim::Not(condition), else_case.value(), std::nullopt,
-                     op->loc));
+      return Stmt(
+          If(prim::Not(condition), else_case.value(), std::nullopt, op->loc));
     }
     return Stmt(If(condition, AsSeqStmt(std::move(then_case)),
                    std::move(else_case), op->loc));
@@ -553,10 +549,10 @@ private:
     Stmt body = Mutate(op->body, mode).ValueOrUnchanged(op->body);
     if (IsDropped(body))
       return MakeDropped();
-    return SubstituteLetVars(
-        RegionStmt(op->op, op->args, op->body_params, op->attrs,
-                   AsSeqStmt(std::move(body)), op->result_vars, op->loc),
-        var_remap_);
+    return SubstituteLetVars(RegionStmt(op->op, op->args, op->body_params,
+                                        op->attrs, AsSeqStmt(std::move(body)),
+                                        op->result_vars, op->loc),
+                             var_remap_);
   }
 
   Stmt ExtractCoreOwnedUnit(const RegionStmtObj *op) {
@@ -616,8 +612,7 @@ public:
   ConditionalLetCollector() = default;
 
 private:
-  ffi::Optional<ffi::VisitInterrupt>
-  Visit_(const RegionStmtObj *op) final {
+  ffi::Optional<ffi::VisitInterrupt> Visit_(const RegionStmtObj *op) final {
     if (!IsScheduleUnit(op) || !GetScheduledCoreMask(op).has_value()) {
       return StmtExprVisitor::Visit_(op);
     }
@@ -753,22 +748,21 @@ private:
       }
 
       PrimExpr shift =
-          loop_step * tl::MakeConst(loop_ty, static_cast<int>(stage) - min_stage);
+          loop_step *
+          tl::MakeConst(loop_ty, static_cast<int>(stage) - min_stage);
       Map<Var, PrimExpr> substitution;
       substitution.Set(op->var, op->var - shift);
       if (is_let) {
         Map<Var, PrimExpr> clamped_substitution;
         clamped_substitution.Set(
-            op->var,
-            tvm::max(op->begin,
-                     tvm::min(op->end - loop_step, op->var - shift)));
+            op->var, tvm::max(op->begin,
+                              tvm::min(op->end - loop_step, op->var - shift)));
         body.push_back(tl::SubstituteStmtWithCallAttrs(std::move(lowered),
                                                        clamped_substitution));
         continue;
       }
 
-      PrimExpr condition =
-          prim::And(op->var < op->end, op->var >= op->begin);
+      PrimExpr condition = prim::And(op->var < op->end, op->var >= op->begin);
       if (stage == min_stage)
         condition = op->var < op->end;
       if (stage == max_stage)
@@ -780,8 +774,8 @@ private:
 
     PrimExpr new_end = op->end;
     if (min_stage != max_stage)
-      new_end = new_end +
-                loop_step * tl::MakeConst(loop_ty, max_stage - min_stage);
+      new_end =
+          new_end + loop_step * tl::MakeConst(loop_ty, max_stage - min_stage);
     return Stmt(For(op->var, op->begin, new_end, op->step, op->kind,
                     FlattenSeq(body),
                     FilterSchedulingAnnotations(op->annotations), op->loc));
@@ -799,7 +793,8 @@ private:
           << "Missing local.var buffer for guarded scalar Bind " << var;
       Map<String, ffi::Any> annotations;
       annotations.Set(attr::kLocalVarInit, tl::MakeZero(tv.value().dtype()));
-      Stmt allocation = tl::MakeAllocTensorStmt(tv.value(), std::move(annotations));
+      Stmt allocation =
+          tl::MakeAllocTensorStmt(tv.value(), std::move(annotations));
       Stmt store = ReplaceTaskBind(
           op->body, TensorStore(tv.value(), {IntImm::Int32(0)},
                                 bind.value()->value.as_or_throw<PrimExpr>()));
@@ -892,9 +887,9 @@ public:
   using StmtExprMutator::Mutate;
   using StmtExprMutator::Mutate_;
 
-  static Stmt Relocate(
-      const Stmt &stmt,
-      std::vector<std::pair<Var, Var>> *out_var_remaps = nullptr) {
+  static Stmt
+  Relocate(const Stmt &stmt,
+           std::vector<std::pair<Var, Var>> *out_var_remaps = nullptr) {
     auto relocator = ffi::make_object<MixedKernelSidRelocator>();
     Stmt result = relocator->Mutate(stmt, ffi::InplaceMode::kDisallow)
                       .ValueOrUnchanged(stmt);
@@ -988,17 +983,16 @@ Stmt MakeCodeBlock(const char *name, Map<String, ffi::Any> annotations,
                    Stmt body) {
   annotations.Set(tl::kBlockNameAttr, String(name));
   return RegionStmt(tl::region_op::code_block(), {}, {},
-                    DictAttrs(std::move(annotations)), AsSeqStmt(std::move(body)),
-                    {});
+                    DictAttrs(std::move(annotations)),
+                    AsSeqStmt(std::move(body)), {});
 }
 
 Stmt LowerScheduledKernel(
     const Stmt &scheduled_body, Optional<Var> external_sid, int vector_count,
     std::vector<std::pair<Var, Var>> *out_var_remaps = nullptr) {
   CoreMask vector_mask = VectorCoreMask(vector_count);
-  Var sid = external_sid.has_value()
-                ? external_sid.value()
-                : Var(PrimVar("sid", PrimType::Int(32)));
+  Var sid = external_sid.has_value() ? external_sid.value()
+                                     : Var(PrimVar("sid", PrimType::Int(32)));
   Optional<Stmt> vector_body =
       LowerCore(scheduled_body, vector_mask, false, sid, out_var_remaps);
   Optional<Stmt> cube_body =
@@ -1006,12 +1000,12 @@ Stmt LowerScheduledKernel(
   bool allow_shared_scalar_stream = false;
   if (!vector_body.has_value() && !cube_body.has_value()) {
     allow_shared_scalar_stream = true;
-    vector_body = LowerCore(scheduled_body, vector_mask,
-                            /*allow_shared_scalar_stream=*/true, sid,
-                            out_var_remaps);
+    vector_body =
+        LowerCore(scheduled_body, vector_mask,
+                  /*allow_shared_scalar_stream=*/true, sid, out_var_remaps);
   }
-  bool needs_sid = vector_body.has_value() &&
-                   StmtUsesVar(vector_body.value(), sid);
+  bool needs_sid =
+      vector_body.has_value() && StmtUsesVar(vector_body.value(), sid);
   if (needs_sid && vector_count == 2) {
     // Select the subcore once, before entering its pipeline. Interleaving
     // guarded AIV tasks would otherwise test sid throughout the issue stream.
@@ -1020,9 +1014,9 @@ Stmt LowerScheduledKernel(
     PrimExpr sid_expr = sid.as_or_throw<PrimExpr>();
     PrimType sid_ty = sid_expr.ty().as_or_throw<PrimType>();
     auto project = [&](CoreMask core) -> Optional<Stmt> {
-      Optional<Stmt> body = LowerCore(scheduled_body, core,
-                                      allow_shared_scalar_stream, sid,
-                                      out_var_remaps);
+      Optional<Stmt> body =
+          LowerCore(scheduled_body, core, allow_shared_scalar_stream, sid,
+                    out_var_remaps);
       if (body.has_value()) {
         return tl::SubstituteStmtWithCallAttrs(
             body.value(), {{sid, tl::MakeConst(sid_ty, VectorSid(core))}});
@@ -1040,8 +1034,8 @@ Stmt LowerScheduledKernel(
       vector_body = If(sid_expr == tl::MakeZero(sid_ty),
                        AsSeqStmt(aiv0.value()), std::move(else_seq));
     } else {
-      vector_body = If(sid_expr == tl::MakeOne(sid_ty),
-                       AsSeqStmt(aiv1.value()), std::nullopt);
+      vector_body = If(sid_expr == tl::MakeOne(sid_ty), AsSeqStmt(aiv1.value()),
+                       std::nullopt);
     }
     // Shared tasks can contain nested Bind/For/alloc_tensor definitions too.
     vector_body = tl::MakeStmtUnique(
@@ -1049,10 +1043,10 @@ Stmt LowerScheduledKernel(
   }
   if (vector_body.has_value() && !external_sid.has_value() &&
       (cube_body.has_value() || needs_sid)) {
-    vector_body = RegionStmt(
-        tirx::launch_thread_op(),
-        {StringImm("cthread"), IntImm::Int32(vector_count)}, {sid},
-        DictAttrs(), AsSeqStmt(vector_body.value()), {});
+    vector_body =
+        RegionStmt(tirx::launch_thread_op(),
+                   {StringImm("cthread"), IntImm::Int32(vector_count)}, {sid},
+                   DictAttrs(), AsSeqStmt(vector_body.value()), {});
   }
   if (vector_body.has_value() && cube_body.has_value()) {
     // Renew local defs and deduplicate Stmt nodes across CUBE and VECTOR so
@@ -1167,4 +1161,3 @@ TVM_FFI_STATIC_INIT_BLOCK() {
 
 } // namespace tl
 } // namespace tvm
-

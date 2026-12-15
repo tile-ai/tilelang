@@ -82,11 +82,10 @@ struct ReducerSiteAnalysis {
 
 /*! \brief Analyze one reducer_update site: derive the induced partial
  *  layout and run every per-site narrow-plan proof. */
-TL_DLL ReducerSiteAnalysis
-AnalyzeReducerUpdateSite(const ReducerUpdateSiteHint &site,
-                         const ffi::Array<PrimExpr> &reducer_shape,
-                         int64_t thread_extent, int64_t thread_min,
-                         AnalyzerContext *analyzer);
+TL_DLL ReducerSiteAnalysis AnalyzeReducerUpdateSite(
+    const ReducerUpdateSiteHint &site,
+    const ffi::Array<PrimExpr> &reducer_shape, int64_t thread_extent,
+    int64_t thread_min, AnalyzerContext *analyzer);
 
 /// T.reducer_init(acc, init=None): open the epoch.
 class ReducerInitOpNode : public TileOperatorNode {
@@ -127,7 +126,7 @@ TL_DLL const Op &reducer_update();
 /*! \brief Parsed form of a tl.reducer_update call. */
 struct ReducerUpdateArgs {
   tirx::TensorVar reducer{ffi::UnsafeInit{}};
-  ffi::Array<PrimExpr> indices; ///< logical output indices
+  ffi::Array<PrimExpr> indices;      ///< logical output indices
   PrimExpr value{ffi::UnsafeInit{}}; ///< contribution expression
 };
 

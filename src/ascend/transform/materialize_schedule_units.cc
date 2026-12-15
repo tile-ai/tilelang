@@ -54,8 +54,8 @@
 #include "ascend/transform/auto_schedule/scheduled_tir.h"
 #include "ascend/transform/auto_schedule/task_analysis.h"
 #include "ascend/transform/auto_schedule/task_annotations.h"
-#include "support/check.h"
 #include "op/tl_ops.h"
+#include "support/check.h"
 #include "support/prim_expr_utils.h"
 #include "transform/common/assume.h"
 #include "transform/common/attr.h"
@@ -88,10 +88,11 @@ bool IsDeclTensorBind(const Stmt &stmt) {
 }
 
 void CollectDefinedVars(const Stmt &stmt,
-                      std::unordered_set<const VarObj *> *defs) {
+                        std::unordered_set<const VarObj *> *defs) {
   ffi::StructuralWalk<ffi::WalkOrder::kPreOrder>(
-      stmt, [&](const VarObj *var, TVMFFIDefRegionKind kind)
-                -> ffi::Expected<ffi::WalkResult> {
+      stmt,
+      [&](const VarObj *var,
+          TVMFFIDefRegionKind kind) -> ffi::Expected<ffi::WalkResult> {
         if (kind != kTVMFFIDefRegionKindNone) {
           defs->insert(var);
         }
@@ -235,9 +236,8 @@ private:
         TaskMetadata metadata;
         ffi::Map<ffi::String, ffi::Any> attrs = normalized->attrs->dict;
         attrs.Set(tl::attr::kAscendTask,
-                  MergeTaskMetadata(
-                      metadata,
-                      attrs.Get(tl::attr::kAscendTask).value()));
+                  MergeTaskMetadata(metadata,
+                                    attrs.Get(tl::attr::kAscendTask).value()));
         return Stmt(RegionStmt(normalized->op, normalized->args,
                                normalized->body_params,
                                DictAttrs(std::move(attrs)), normalized->body,
@@ -255,10 +255,10 @@ private:
                                     .as_or_throw<RegionStmt>();
         TaskMetadata metadata;
         ffi::Map<ffi::String, ffi::Any> attrs = normalized->attrs->dict;
-        attrs.Set(tl::attr::kAscendPerCoreTask,
-                  MergeTaskMetadata(
-                      metadata,
-                      attrs.Get(tl::attr::kAscendPerCoreTask).value()));
+        attrs.Set(
+            tl::attr::kAscendPerCoreTask,
+            MergeTaskMetadata(metadata,
+                              attrs.Get(tl::attr::kAscendPerCoreTask).value()));
         return Stmt(RegionStmt(normalized->op, normalized->args,
                                normalized->body_params,
                                DictAttrs(std::move(attrs)), normalized->body,
@@ -276,8 +276,8 @@ private:
 
   ffi::UnchangedOr<Stmt> Mutate_(const ForObj *op,
                                  ffi::InplaceMode mode) final {
-    if (task_marker_depth_ == 0 &&
-        op->kind != ForKind::kDefault && op->kind != ForKind::kUnrolled) {
+    if (task_marker_depth_ == 0 && op->kind != ForKind::kDefault &&
+        op->kind != ForKind::kUnrolled) {
       return WrapOrPassBoundary(GetRef<Stmt>(op));
     }
     return StmtExprMutator::Mutate_(op, mode);
@@ -359,10 +359,9 @@ Stmt AssignStage(const Stmt &stmt, int stage) {
   RegionStmt unit = RequireScheduleUnit(stmt);
   ICHECK_EQ(GetScheduleUnitStage(unit.get()), kUnscheduledStage)
       << "Nested T.Stage scopes are not supported";
-  ScheduleUnitMetadata metadata =
-      unit->attrs->dict.Get(attr::kScheduleUnit)
-          .value()
-          .cast<ScheduleUnitMetadata>();
+  ScheduleUnitMetadata metadata = unit->attrs->dict.Get(attr::kScheduleUnit)
+                                      .value()
+                                      .cast<ScheduleUnitMetadata>();
   metadata.Set(kScheduleUnitStage, IntImm::Int64(stage));
   ffi::Map<ffi::String, ffi::Any> attrs = unit->attrs->dict;
   attrs.Set(attr::kScheduleUnit, std::move(metadata));
@@ -373,8 +372,8 @@ Stmt AssignStage(const Stmt &stmt, int stage) {
 
 Stmt PrependConditionGuard(const Stmt &stmt, const PrimExpr &condition) {
   RegionStmt unit = RequireScheduleUnit(stmt);
-  return RebuildWithPrependedGuard(
-      unit, If(condition, unit->body, std::nullopt));
+  return RebuildWithPrependedGuard(unit,
+                                   If(condition, unit->body, std::nullopt));
 }
 
 Stmt PrependRegionGuard(const Stmt &stmt, const RegionStmtObj *guard) {
@@ -446,7 +445,8 @@ private:
       ICHECK(!op->attrs->dict.Get(tl::attr::kAscendTask).has_value())
           << "Nested T.Task regions are not supported";
       ICHECK(!op->attrs->dict.Get(tl::attr::kAscendStage).has_value())
-          << "T.Stage must wrap a complete scheduler task. Place T.Stage outside "
+          << "T.Stage must wrap a complete scheduler task. Place T.Stage "
+             "outside "
              "T.Task, T.SimtVF, T.SimdVF, SBlock, and parallel-loop task "
              "boundaries.";
     }
@@ -548,7 +548,8 @@ private:
         ValidatedTask task = ValidateTask(GetRef<RegionStmt>(op));
         if (!task.has_buffer_access) {
           ICHECK(IsPerCoreTaskScalarControl(op))
-              << "T.PerCoreTask only permits scalar Bind/condition/loop control "
+              << "T.PerCoreTask only permits scalar Bind/condition/loop "
+                 "control "
                  "and inter-core synchronization in addition to operations on "
                  "its inferred pipe; got "
               << GetRef<Stmt>(op);
@@ -626,7 +627,8 @@ void ValidatePerCoreTask(const RegionStmtObj *op) {
          "mask is "
       << pipe_mask;
   PerCoreTaskBodyValidator::Validate(op->body, pipe_mask);
-  auto control_validator = ffi::make_object<PerCoreTaskControlValidator>(pipe_mask);
+  auto control_validator =
+      ffi::make_object<PerCoreTaskControlValidator>(pipe_mask);
   control_validator->Visit(op->body);
 }
 
@@ -706,8 +708,8 @@ private:
         }
         std::vector<Stmt> child_units = MaterializeList(child);
         for (Stmt &unit : child_units) {
-          for (auto it = pending_assumes.rbegin();
-               it != pending_assumes.rend(); ++it) {
+          for (auto it = pending_assumes.rbegin(); it != pending_assumes.rend();
+               ++it) {
             unit = PrependAssumeGuard(unit, *it);
           }
           result.push_back(std::move(unit));

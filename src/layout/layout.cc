@@ -706,8 +706,9 @@ bool CanProveInjective(const Array<PrimExpr> &forward_indices,
 
   PrimExpr same_output = IntImm::Bool(true);
   for (const PrimExpr &index : forward_indices) {
-    same_output = prim::And(
-        same_output, prim::EQ(index, SubstituteExpr(index, other_substitution)));
+    same_output =
+        prim::And(same_output,
+                  prim::EQ(index, SubstituteExpr(index, other_substitution)));
   }
   auto guard = analyzer.WithConstraint(same_output);
   return analyzer.CanProve(same_input);
@@ -727,9 +728,9 @@ bool CanProveLeftInverse(const Array<PrimExpr> &forward_indices,
   // Empty input domains are trivially injective. For a nonempty domain all
   // extents are positive, including symbolic strides in a flattened index.
   auto guard = analyzer.WithConstraint(nonempty);
-  auto iter_map = sym::DetectIterMap(forward_indices, input_iters, 1,
-                                     sym::IterMapLevel::NoCheck,
-                                     analyzer.RawAnalyzer());
+  auto iter_map =
+      sym::DetectIterMap(forward_indices, input_iters, 1,
+                         sym::IterMapLevel::NoCheck, analyzer.RawAnalyzer());
   if (!iter_map->errors.empty()) {
     return false;
   }
@@ -1185,8 +1186,8 @@ LayoutNode::InverseWithLevel(bool require_padding_guard) const {
                      "NoCheck; symbolic dims: "
                   << symbolic_dims;
   }
-  sym::IterMapResult res = sym::DetectIterMap(
-      forward_index_, GetVarMap(), 1, level, analyzer.RawAnalyzer());
+  sym::IterMapResult res = sym::DetectIterMap(forward_index_, GetVarMap(), 1,
+                                              level, analyzer.RawAnalyzer());
   if (!res->errors.empty()) {
     std::ostringstream msg;
     msg << "Layout " << DebugOutput() << " has errors: " << res->errors;
@@ -1408,8 +1409,9 @@ FragmentNode::FragmentNode(Array<PrimExpr> input_size,
   forward_thread_ = analyzer.Simplify(
       SubstituteWithDataTypeLegalization(forward_thread, thread_vmap));
   if (forward_index.empty()) {
-    forward_index = {infer_fragment_index(
-        forward_vars_, input_size_, forward_thread_, replicate_var_, &analyzer)};
+    forward_index = {infer_fragment_index(forward_vars_, input_size_,
+                                          forward_thread_, replicate_var_,
+                                          &analyzer)};
   } else {
     forward_index = forward_index.Map([&](const PrimExpr &e) {
       return SubstituteWithDataTypeLegalization(e, input_vmap);
@@ -1472,11 +1474,13 @@ PartialFragmentNode::PartialFragmentNode(
   }
 }
 
-PartialFragment::PartialFragment(
-    Array<PrimExpr> input_size, Array<PrimVar> forward_vars,
-    Array<PrimExpr> forward_index, PrimExpr forward_thread,
-    PrimExpr replicate_size, PrimExpr combine_size,
-    Optional<PrimVar> replicate_var, Optional<Range> thread_range) {
+PartialFragment::PartialFragment(Array<PrimExpr> input_size,
+                                 Array<PrimVar> forward_vars,
+                                 Array<PrimExpr> forward_index,
+                                 PrimExpr forward_thread,
+                                 PrimExpr replicate_size, PrimExpr combine_size,
+                                 Optional<PrimVar> replicate_var,
+                                 Optional<Range> thread_range) {
   data_ = make_object<PartialFragmentNode>(
       std::move(input_size), std::move(forward_vars), std::move(forward_index),
       std::move(forward_thread), std::move(replicate_size),
@@ -1573,12 +1577,12 @@ std::vector<std::pair<int, int>> PartialFragmentNode::CombineSteps() const {
       analyzer.Simplify(prim::FloorDiv(rep_extent, combine_size_));
   PrimVar lo("_rep_lo", replicate_var_.ty());
   PrimVar hi("_rep_hi", replicate_var_.ty());
-  PrimExpr thread = SubstituteExpr(
-      forward_thread_, {{replicate_var_, lo + combine_size_ * hi}});
+  PrimExpr thread = SubstituteExpr(forward_thread_,
+                                   {{replicate_var_, lo + combine_size_ * hi}});
   Map<PrimVar, Range> vmap;
   for (size_t i = 0; i < InputDim(); ++i) {
-    vmap.Set(forward_vars_[i],
-             Range::FromMinExtent(MakeZero(PrimType::Int(32)), InputShape()[i]));
+    vmap.Set(forward_vars_[i], Range::FromMinExtent(MakeZero(PrimType::Int(32)),
+                                                    InputShape()[i]));
   }
   vmap.Set(lo,
            Range::FromMinExtent(MakeZero(PrimType::Int(32)), combine_size_));
@@ -1722,7 +1726,8 @@ CondenseReplicateVarKeepingBoundary(const Fragment &fragment,
   thread = analyzer.Simplify(thread);
   // Compress the combine half first, then the copy half; each keeps only
   // the sub-iterators that actually reach the thread expression.
-  auto [expr_lo, lo_var, lo_dom] = CompressIterator(thread, vmap, lo, &analyzer);
+  auto [expr_lo, lo_var, lo_dom] =
+      CompressIterator(thread, vmap, lo, &analyzer);
   vmap.erase(lo);
   vmap.Set(lo_var, lo_dom);
   auto [expr_hi, hi_var, hi_dom] =
@@ -1900,11 +1905,10 @@ TVM_FFI_STATIC_INIT_BLOCK() {
            [](Array<PrimExpr> input_size, Array<PrimVar> forward_vars,
               Array<PrimExpr> forward_index, PrimExpr forward_thread,
               PrimExpr replicate_size, Optional<PrimVar> replicate_var) {
-             return Fragment(std::move(input_size), std::move(forward_vars),
-                             std::move(forward_index),
-                             std::move(forward_thread),
-                             std::move(replicate_size),
-                             std::move(replicate_var));
+             return Fragment(
+                 std::move(input_size), std::move(forward_vars),
+                 std::move(forward_index), std::move(forward_thread),
+                 std::move(replicate_size), std::move(replicate_var));
            })
       .def("tl.Fragment_is_equal",
            [](Fragment fragment, Fragment other) {
@@ -1964,35 +1968,34 @@ TVM_FFI_STATIC_INIT_BLOCK() {
            [](Array<PrimExpr> shape, PrimExpr thread_extent) {
              return Fragment::FullyReplicated(shape, thread_extent);
            })
-      .def_packed(
-          "tl.PartialFragment",
-          [](PackedArgs args, Any *rv) {
-            // Same argument shape as tl.Fragment plus an optional trailing
-            // combine width; `combine` is the number of addend lanes in the
-            // low bits of the replication coordinate; when absent, every
-            // declared replica is an addend lane.
-            Fragment fragment(
-                /*input_size=*/args[0].cast<Array<PrimExpr>>(),
-                /*forward_vars=*/args[1].cast<Array<PrimVar>>(),
-                /*forward_index=*/args[2].cast<Array<PrimExpr>>(),
-                /*forward_thread=*/args[3].cast<PrimExpr>(),
-                /*replicate_size=*/args[4].cast<PrimExpr>(),
-                /*replicate_var=*/args[5].cast<Optional<PrimVar>>());
-            if (args.size() <= 6) {
-              *rv = PartialFragment::FromFragment(fragment);
-              return;
-            }
-            int64_t combine = args[6].cast<int64_t>();
-            auto rep = AsConstInt(fragment->ReplicateExtent());
-            if (combine < 1 || (rep && *rep % combine != 0)) {
-              TVM_FFI_THROW(ValueError)
-                  << "PartialFragment: combine (" << combine
-                  << ") must be >= 1 and evenly divide replicate ("
-                  << fragment->ReplicateExtent() << ")";
-            }
-            *rv = PartialFragment::FromInduced(
-                fragment, IntImm(PrimType::Int(32), combine));
-          })
+      .def_packed("tl.PartialFragment",
+                  [](PackedArgs args, Any *rv) {
+                    // Same argument shape as tl.Fragment plus an optional
+                    // trailing combine width; `combine` is the number of addend
+                    // lanes in the low bits of the replication coordinate; when
+                    // absent, every declared replica is an addend lane.
+                    Fragment fragment(
+                        /*input_size=*/args[0].cast<Array<PrimExpr>>(),
+                        /*forward_vars=*/args[1].cast<Array<PrimVar>>(),
+                        /*forward_index=*/args[2].cast<Array<PrimExpr>>(),
+                        /*forward_thread=*/args[3].cast<PrimExpr>(),
+                        /*replicate_size=*/args[4].cast<PrimExpr>(),
+                        /*replicate_var=*/args[5].cast<Optional<PrimVar>>());
+                    if (args.size() <= 6) {
+                      *rv = PartialFragment::FromFragment(fragment);
+                      return;
+                    }
+                    int64_t combine = args[6].cast<int64_t>();
+                    auto rep = AsConstInt(fragment->ReplicateExtent());
+                    if (combine < 1 || (rep && *rep % combine != 0)) {
+                      TVM_FFI_THROW(ValueError)
+                          << "PartialFragment: combine (" << combine
+                          << ") must be >= 1 and evenly divide replicate ("
+                          << fragment->ReplicateExtent() << ")";
+                    }
+                    *rv = PartialFragment::FromInduced(
+                        fragment, IntImm(PrimType::Int(32), combine));
+                  })
       .def("tl.PartialFragment_from_fragment",
            [](Fragment fragment) {
              return PartialFragment::FromFragment(fragment);

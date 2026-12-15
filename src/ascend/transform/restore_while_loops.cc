@@ -68,7 +68,7 @@ inline SeqStmt FlattenSeq(ffi::Array<Stmt> stmts) {
 
 bool StmtUsesVar(const Stmt &stmt, const Var &target) {
   class VarUseFinder : public StmtExprVisitor {
-   public:
+  public:
     explicit VarUseFinder(const Var &target_var) : target_(target_var) {}
 
     bool found{false};
@@ -140,7 +140,7 @@ bool StmtUsesVar(const Stmt &stmt, const Var &target) {
       return StmtExprVisitor::Visit_(op);
     }
 
-   private:
+  private:
     Var target_;
   };
   auto finder = ffi::make_object<VarUseFinder>(target);
@@ -148,7 +148,7 @@ bool StmtUsesVar(const Stmt &stmt, const Var &target) {
   return finder->found;
 }
 
-}  // namespace
+} // namespace
 
 class ExpressionSimplifier : public StmtExprMutator {
 public:
@@ -277,8 +277,8 @@ private:
     }
     Stmt simplified_body = ExpressionSimplifier::Simplify(body);
     if (!StmtUsesVar(simplified_body, loop_var)) {
-      return Stmt(
-          While(IntImm::Bool(true), FlattenSeq({simplified_body}), for_node->loc));
+      return Stmt(While(IntImm::Bool(true), FlattenSeq({simplified_body}),
+                        for_node->loc));
     }
 
     PrimType loop_ty = loop_var->ty.as_or_throw<PrimType>();
@@ -291,13 +291,13 @@ private:
         simplified_body, ffi::Map<Var, PrimExpr>{{loop_var, counter_value}});
     PrimExpr next_value = counter_value + tl::MakeConst(loop_ty, 1);
     Stmt increment = TensorStore(counter, {zero_index}, next_value);
-    Stmt loop = While(IntImm::Bool(true),
-                      FlattenSeq({subst_body, std::move(increment)}),
-                      for_node->loc);
+    Stmt loop =
+        While(IntImm::Bool(true),
+              FlattenSeq({subst_body, std::move(increment)}), for_node->loc);
     Stmt initialize = TensorStore(counter, {zero_index}, for_node->begin);
-    return Stmt(SeqStmt(
-        {tl::MakeAllocTensorStmt(counter), std::move(initialize), std::move(loop)},
-        for_node->loc));
+    return Stmt(SeqStmt({tl::MakeAllocTensorStmt(counter),
+                         std::move(initialize), std::move(loop)},
+                        for_node->loc));
   }
 };
 

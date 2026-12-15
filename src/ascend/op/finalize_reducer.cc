@@ -129,9 +129,10 @@ Stmt LowerFinalizeReducer(const FinalizeReducerOpNode &op,
   }
 
   if (op.seed.has_value()) {
-    Stmt body = TensorStore(
-        buffer, indices_0,
-        ReducerV2Combine(op.op, TensorLoad(buffer, indices_0), op.seed.value()));
+    Stmt body =
+        TensorStore(buffer, indices_0,
+                    ReducerV2Combine(op.op, TensorLoad(buffer, indices_0),
+                                     op.seed.value()));
     for (int i = layout->OutputDim() - 1; i >= 0; --i) {
       body = For(loop_vars[i], IntImm::Int32(0), layout->OutputShape()[i],
                  IntImm::Int32(1), ForKind::kParallel, SeqStmt({body}));

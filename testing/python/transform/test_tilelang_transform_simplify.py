@@ -806,7 +806,9 @@ def test_simplify_keeps_bind_read_before_write():
     "make_value",
     [
         pytest.param(
-            lambda A: tirx.call_extern("update_state", ir.Call(ir.Op.get("tirx.tensor_data_ptr"), [A], ty=ir.PtrType(ir.PrimType("float32"))), ty="float32"),
+            lambda A: tirx.call_extern(
+                "update_state", ir.Call(ir.Op.get("tirx.tensor_data_ptr"), [A], ty=ir.PtrType(ir.PrimType("float32"))), ty="float32"
+            ),
             id="extern_call",
         ),
         pytest.param(lambda A: T.atomic_add(A[0], 1.0, return_prev=True), id="atomic_add"),
@@ -815,7 +817,9 @@ def test_simplify_keeps_bind_read_before_write():
             id="storage_sync",
         ),
         pytest.param(
-            lambda A: ir.Call(ir.Op.get("tirx.masked_load"), [A, 0, tirx.call_extern("predicate_effect", ty="bool")], ty=ir.PrimType("float32")),
+            lambda A: ir.Call(
+                ir.Op.get("tirx.masked_load"), [A, 0, tirx.call_extern("predicate_effect", ty="bool")], ty=ir.PrimType("float32")
+            ),
             id="buffer_load_predicate",
         ),
     ],
@@ -845,7 +849,13 @@ def test_simplify_keeps_bind_reading_volatile_buffer():
     value = tirx.Var("value", "float32")
 
     def wrap_volatile(body):
-        wrapped = ir.SeqStmt([ir.Bind(A, ir.Call(ir.Op.get("tirx.alloc_tensor"), [], ir.DictAttrs({"tirx.volatile": True}), ty_args=[a_ty])), alias_bind, body])
+        wrapped = ir.SeqStmt(
+            [
+                ir.Bind(A, ir.Call(ir.Op.get("tirx.alloc_tensor"), [], ir.DictAttrs({"tirx.volatile": True}), ty_args=[a_ty])),
+                alias_bind,
+                body,
+            ]
+        )
         return tvm.IRModule.from_expr(tirx.Function([], wrapped))
 
     volatile_read = ir.Bind(value, ir.TensorLoad(alias, [0]))
@@ -930,7 +940,9 @@ def test_simplify_keeps_bind_used_in_metadata_objects(site):
     elif site == "allocation":
         scratch_ty = tirx.TensorType((1,), "float32", "local")
         scratch = tirx.Var("scratch", scratch_ty)
-        body = ir.SeqStmt([ir.Bind(scratch, ir.Call(ir.Op.get("tirx.alloc_tensor"), [], ir.DictAttrs(metadata), ty_args=[scratch_ty])), body])
+        body = ir.SeqStmt(
+            [ir.Bind(scratch, ir.Call(ir.Op.get("tirx.alloc_tensor"), [], ir.DictAttrs(metadata), ty_args=[scratch_ty])), body]
+        )
     elif site == "call":
         call = ir.Call(ir.Op.get("tirx.call_extern"), [ir.StringImm("observe")], ir.DictAttrs(metadata), ty=ir.PrimType("float32"))
         body = ir.TensorStore(output, [0], call)
@@ -1016,7 +1028,9 @@ def test_simplify_inlines_bind_inside_nested_call_attrs():
     )
     func = tirx.Function(
         [out_buf],
-        ir.SeqStmt([ir.Bind(xb, ir.IntImm("int32", 3)), ir.TensorStore(out_buf, [ir.IntImm("int32", 0)], inner_call + ir.IntImm("int32", 1)), loop]),
+        ir.SeqStmt(
+            [ir.Bind(xb, ir.IntImm("int32", 3)), ir.TensorStore(out_buf, [ir.IntImm("int32", 0)], inner_call + ir.IntImm("int32", 1)), loop]
+        ),
         ir.PrimType("void"),
         ir.DictAttrs({"global_symbol": "f_nest"}),
     )

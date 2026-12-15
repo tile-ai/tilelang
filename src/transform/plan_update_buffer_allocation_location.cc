@@ -1,5 +1,6 @@
 /*!
- * \brief Planning where tensor allocations should be placed and updating the AST.
+ * \brief Planning where tensor allocations should be placed and updating the
+ * AST.
  * \file plan_update_buffer_allocation_location.cc
  */
 
@@ -57,12 +58,12 @@ bool ShouldPreserveOriginalScope(const TensorVar &buffer) {
  *        region headers.
  */
 class AllocationScopeInfoCollector : public StmtExprVisitor {
- public:
+public:
   using StmtExprVisitor::Visit;
   using StmtExprVisitor::Visit_;
 
-  static ffi::ObjectPtr<AllocationScopeInfoCollector> Collect(
-      const tirx::Function &func) {
+  static ffi::ObjectPtr<AllocationScopeInfoCollector>
+  Collect(const tirx::Function &func) {
     auto collector = ffi::make_object<AllocationScopeInfoCollector>();
     collector->scope_stack_.push_back(nullptr);
     collector->Visit(func->body);
@@ -80,7 +81,7 @@ class AllocationScopeInfoCollector : public StmtExprVisitor {
   std::unordered_map<const StmtObj *, std::unordered_set<const VarObj *>>
       header_vars_;
 
- private:
+private:
   Optional<VisitInterrupt> Visit_(const BindObj *op) final {
     if (IsAllocTensorBind(GetRef<Stmt>(op))) {
       allocs_.push_back({GetRef<Bind>(op), scope_stack_.back()});
@@ -174,7 +175,7 @@ class AllocationScopeInfoCollector : public StmtExprVisitor {
 };
 
 class TensorAllocationLocator : public StmtExprMutator {
- public:
+public:
   using StmtExprMutator::Mutate;
   using StmtExprMutator::Mutate_;
 
@@ -206,7 +207,8 @@ class TensorAllocationLocator : public StmtExprMutator {
         continue;
       }
       // Only move allocations strictly deeper within their original scope so
-      // any sibling bindings that the tensor's shape depends on remain in scope.
+      // any sibling bindings that the tensor's shape depends on remain in
+      // scope.
       if (!IsStrictDescendantScope(target, entry.orig_scope)) {
         continue;
       }
@@ -229,7 +231,8 @@ class TensorAllocationLocator : public StmtExprMutator {
 
   UnchangedOr<ffi::Any> Mutate(ffi::AnyView input,
                                InplaceMode inplace_mode) override {
-    if (input.as<ExprObj>()) return ffi::Unchanged();
+    if (input.as<ExprObj>())
+      return ffi::Unchanged();
     return StmtExprMutator::Mutate(input, inplace_mode);
   }
 
@@ -264,14 +267,14 @@ class TensorAllocationLocator : public StmtExprMutator {
     return SeqStmt(std::move(new_seq), op->loc);
   }
 
-  UnchangedOr<Stmt> Mutate_(const ForObj *op,
-                            InplaceMode inplace_mode) final {
+  UnchangedOr<Stmt> Mutate_(const ForObj *op, InplaceMode inplace_mode) final {
     auto res = StmtExprMutator::Mutate_(op, inplace_mode);
     if (!prepend_to_body_.count(op)) {
       return res;
     }
-    For node =
-        res.IsUnchanged() ? GetRef<For>(op) : std::move(res).ValueUnchecked().as_or_throw<For>();
+    For node = res.IsUnchanged()
+                   ? GetRef<For>(op)
+                   : std::move(res).ValueUnchecked().as_or_throw<For>();
     node.CopyOnWrite()->body = PrependAllocations(op, node->body);
     return node;
   }
@@ -303,7 +306,7 @@ class TensorAllocationLocator : public StmtExprMutator {
     return node;
   }
 
- private:
+private:
   SeqStmt PrependAllocations(const StmtObj *scope, const SeqStmt &body) const {
     auto it = prepend_to_body_.find(scope);
     if (it == prepend_to_body_.end() || it->second.empty()) {
@@ -364,7 +367,7 @@ class TensorAllocationLocator : public StmtExprMutator {
   std::unordered_map<const StmtObj *, std::vector<Bind>> insert_before_stmt_;
 };
 
-}  // namespace
+} // namespace
 
 tirx::Function PlanAndUpdateBufferAllocationLocation(tirx::Function func) {
   auto locator = ffi::make_object<TensorAllocationLocator>(func);
@@ -397,7 +400,7 @@ TVM_FFI_STATIC_INIT_BLOCK() {
                         PlanAndUpdateBufferAllocationLocation);
 }
 
-}  // namespace transform
+} // namespace transform
 
-}  // namespace tl
-}  // namespace tvm
+} // namespace tl
+} // namespace tvm

@@ -82,8 +82,8 @@ private:
   std::unordered_map<const ffi::Object *, std::optional<ffi::Any>> memo_;
 };
 
-// Compute per-VarObj tree occurrence counts in an expression DAG in O(|V| + |E|),
-// skipping TypeObj and VarObj::ty while counting multi-edges cleanly.
+// Compute per-VarObj tree occurrence counts in an expression DAG in O(|V| +
+// |E|), skipping TypeObj and VarObj::ty while counting multi-edges cleanly.
 class DefOccCounter : public tvm::ExprVisitor {
 public:
   using tvm::ExprVisitor::Visit;
@@ -125,8 +125,7 @@ public:
     if (obj == nullptr) {
       return std::nullopt;
     }
-    auto [it, inserted] =
-        id_map_.emplace(obj, static_cast<int>(nodes_.size()));
+    auto [it, inserted] = id_map_.emplace(obj, static_cast<int>(nodes_.size()));
     int id = it->second;
     if (!stack_.empty()) {
       children_[stack_.back()].push_back(id);
@@ -358,9 +357,8 @@ Optional<PrimExpr> ResolveIndexAliases(const PrimExpr &index,
     }
     int64_t def_nodes = count_nodes(def);
     if (def_nodes > 1) {
-      expanded_nodes =
-          sat_add(expanded_nodes, sat_mul(m, def_nodes - 1, kBudgetCap),
-                  kBudgetCap);
+      expanded_nodes = sat_add(
+          expanded_nodes, sat_mul(m, def_nodes - 1, kBudgetCap), kBudgetCap);
       if (expanded_nodes > kMaxNodes) {
         std::ostringstream oss;
         oss << "bind alias resolution exceeded the expression-size budget ("

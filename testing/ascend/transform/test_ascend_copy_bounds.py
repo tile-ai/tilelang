@@ -77,7 +77,9 @@ def test_clamped_copy_and_padding_use_destination_axes(transpose, explicit_task)
     assert [int(x) for x in copy.args[1].args[2:]] == [10, 8]
     fills = calls(after, "tl.tileop.fill")
     regions = {
-        tuple(int(tvm.sym.Analyzer().simplify(x)) for x in [*[r.begin for r in call.args[0].region], *[r.extent for r in call.args[0].region]])
+        tuple(
+            int(tvm.sym.Analyzer().simplify(x)) for x in [*[r.begin for r in call.args[0].region], *[r.extent for r in call.args[0].region]]
+        )
         for call in fills
     }
     assert regions == {(0, 16, 16, 16), (10, 0, 6, 32)}
@@ -134,10 +136,7 @@ def test_dynamic_copy_clamps_extents_without_guarding_the_first_write():
     root = next(r for r in nodes(after, ir.RegionStmt) if r.op.name == "tl.kernel_root")
     assert len(root.body.seq) == 2 and isinstance(root.body.seq[1], ir.Evaluate)
     for group_value, row_count in [(0, 0), (0, 5), (3, 16), (4, 5)]:
-        actual = [
-            int(tvm.sym.Analyzer().simplify(_subst(x, {rows: row_count, group: group_value})))
-            for x in copy.args[0].args[2:]
-        ]
+        actual = [int(tvm.sym.Analyzer().simplify(_subst(x, {rows: row_count, group: group_value}))) for x in copy.args[0].args[2:]]
         assert actual == [int(group_value < 4), row_count, 64]
 
 
@@ -180,7 +179,9 @@ def _mx_operand_copy(layout, actual_k, k_alloc=128, dtype="float8_e4m3fn", *, ex
             ),
             *stmts[1:],
         ]
-    allocs = [ir.Bind(b, ir.Call(ir.Op.get("tirx.alloc_tensor"), [], ty_args=[b.ty], ty=b.ty)) for b in [l1, scale, l0a, l0b, acc, sfa, sfb]]
+    allocs = [
+        ir.Bind(b, ir.Call(ir.Op.get("tirx.alloc_tensor"), [], ty_args=[b.ty], ty=b.ty)) for b in [l1, scale, l0a, l0b, acc, sfa, sfb]
+    ]
     root = ir.RegionStmt(
         ir.Op.get("tl.kernel_root"),
         [],

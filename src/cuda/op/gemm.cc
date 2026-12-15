@@ -4,8 +4,8 @@
  */
 
 #include "op/gemm.h"
-#include "support/check.h"
 #include "op/tl_ops.h"
+#include "support/check.h"
 #include "support/prim_expr_utils.h"
 #include <tvm/ffi/dtype.h>
 #include <tvm/ir/transform.h>

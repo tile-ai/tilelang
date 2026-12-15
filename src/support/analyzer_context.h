@@ -3,9 +3,10 @@
  * \brief Scoped wrapper combining tvm::sym::Analyzer with an incremental
  *        tvm::sym::ConstraintContext chain.
  *
- * Respects tvm-tirx's unique-Var binding contract inside ConstraintContext while
- * preserving ancestor context identity so AnalyzerObj::SyncConstraintContext
- * stays incremental (O(delta)) across appends and nested scopes.
+ * Respects tvm-tirx's unique-Var binding contract inside ConstraintContext
+ * while preserving ancestor context identity so
+ * AnalyzerObj::SyncConstraintContext stays incremental (O(delta)) across
+ * appends and nested scopes.
  */
 #ifndef TILELANG_SUPPORT_ANALYZER_CONTEXT_H_
 #define TILELANG_SUPPORT_ANALYZER_CONTEXT_H_
@@ -32,13 +33,14 @@ namespace tl {
  * allow_override=true redefinition path.
  */
 class AnalyzerContext {
- public:
+public:
   AnalyzerContext() : analyzer_(), ctx_(), dirty_(false) {}
 
-  explicit AnalyzerContext(const sym::ConstraintContext& initial_ctx) : analyzer_() {
+  explicit AnalyzerContext(const sym::ConstraintContext &initial_ctx)
+      : analyzer_() {
     bool had_override = false;
-    initial_ctx->ForEach([&](const sym::Constraint& c) {
-      const VarObj* target_var = BoundVarOf(c);
+    initial_ctx->ForEach([&](const sym::Constraint &c) {
+      const VarObj *target_var = BoundVarOf(c);
       if (target_var != nullptr) {
         for (auto it = constraints_.begin(); it != constraints_.end(); ++it) {
           if (BoundVarOf(*it) == target_var) {
@@ -60,13 +62,12 @@ class AnalyzerContext {
 
   // Copy constructs an independent Analyzer + constraint history without
   // discarding already-synced backend state.
-  AnalyzerContext(const AnalyzerContext& other)
+  AnalyzerContext(const AnalyzerContext &other)
       : analyzer_(other.dirty_ ? sym::Analyzer() : other.analyzer_->Clone()),
-        ctx_(other.ctx_->Snapshot()),
-        constraints_(other.constraints_),
+        ctx_(other.ctx_->Snapshot()), constraints_(other.constraints_),
         dirty_(other.dirty_) {}
 
-  AnalyzerContext& operator=(const AnalyzerContext& other) {
+  AnalyzerContext &operator=(const AnalyzerContext &other) {
     if (this != &other) {
       analyzer_ = other.dirty_ ? sym::Analyzer() : other.analyzer_->Clone();
       ctx_ = other.ctx_->Snapshot();
@@ -76,23 +77,20 @@ class AnalyzerContext {
     return *this;
   }
 
-  AnalyzerContext(AnalyzerContext&&) = default;
-  AnalyzerContext& operator=(AnalyzerContext&&) = default;
+  AnalyzerContext(AnalyzerContext &&) = default;
+  AnalyzerContext &operator=(AnalyzerContext &&) = default;
 
   /*! \brief RAII scope guard that restores the constraint prefix on exit. */
   class ScopeGuard {
-   public:
-    ScopeGuard(AnalyzerContext* owner, sym::ConstraintContext saved_ctx,
+  public:
+    ScopeGuard(AnalyzerContext *owner, sym::ConstraintContext saved_ctx,
                std::vector<sym::Constraint> saved_constraints)
-        : owner_(owner),
-          saved_ctx_(std::move(saved_ctx)),
-          saved_constraints_(std::move(saved_constraints)),
-          active_(true) {}
-    ScopeGuard(const ScopeGuard&) = delete;
-    ScopeGuard& operator=(const ScopeGuard&) = delete;
-    ScopeGuard(ScopeGuard&& other) noexcept
-        : owner_(other.owner_),
-          saved_ctx_(std::move(other.saved_ctx_)),
+        : owner_(owner), saved_ctx_(std::move(saved_ctx)),
+          saved_constraints_(std::move(saved_constraints)), active_(true) {}
+    ScopeGuard(const ScopeGuard &) = delete;
+    ScopeGuard &operator=(const ScopeGuard &) = delete;
+    ScopeGuard(ScopeGuard &&other) noexcept
+        : owner_(other.owner_), saved_ctx_(std::move(other.saved_ctx_)),
           saved_constraints_(std::move(other.saved_constraints_)),
           active_(other.active_) {
       other.active_ = false;
@@ -105,25 +103,29 @@ class AnalyzerContext {
       }
     }
 
-   private:
-    AnalyzerContext* owner_;
+  private:
+    AnalyzerContext *owner_;
     sym::ConstraintContext saved_ctx_;
     std::vector<sym::Constraint> saved_constraints_;
     bool active_;
   };
 
-  /*! \brief Push a snapshot scope; any bindings/predicates added inside revert on exit. */
-  ScopeGuard WithScope() { return ScopeGuard(this, ctx_->Snapshot(), constraints_); }
+  /*! \brief Push a snapshot scope; any bindings/predicates added inside revert
+   * on exit. */
+  ScopeGuard WithScope() {
+    return ScopeGuard(this, ctx_->Snapshot(), constraints_);
+  }
 
   /*! \brief Enter a temporary predicate constraint scope. */
-  ScopeGuard WithConstraint(const PrimExpr& constraint, bool assume_always = false) {
+  ScopeGuard WithConstraint(const PrimExpr &constraint,
+                            bool assume_always = false) {
     ScopeGuard guard = WithScope();
     EnterConstraint(constraint, assume_always);
     return guard;
   }
 
   /*! \brief Permanently append a predicate constraint to the current scope. */
-  void EnterConstraint(const PrimExpr& constraint, bool assume_always = false) {
+  void EnterConstraint(const PrimExpr &constraint, bool assume_always = false) {
     sym::Constraint c = sym::PredicateConstraint(constraint, assume_always);
     constraints_.push_back(c);
     ctx_->Append(c);
@@ -131,17 +133,17 @@ class AnalyzerContext {
   }
 
   /*! \brief Bind a variable to a half-open Range [begin, end). */
-  void Bind(const Var& var, const Range& range, bool allow_override = false) {
+  void Bind(const Var &var, const Range &range, bool allow_override = false) {
     AppendConstraintImpl(sym::RangeConstraint(var, range), allow_override);
   }
 
   /*! \brief Bind a variable to a PrimExpr value. */
-  void Bind(const Var& var, const PrimExpr& expr, bool allow_override = false) {
+  void Bind(const Var &var, const PrimExpr &expr, bool allow_override = false) {
     AppendConstraintImpl(sym::BindingConstraint(var, expr), allow_override);
   }
 
   /*! \brief Synchronize the active constraints into the underlying Analyzer. */
-  sym::AnalyzerObj* Sync() {
+  sym::AnalyzerObj *Sync() {
     if (dirty_) {
       analyzer_->SyncConstraintContext(ctx_);
       dirty_ = false;
@@ -150,58 +152,68 @@ class AnalyzerContext {
   }
 
   /*! \brief Return the underlying Analyzer handle after synchronization. */
-  sym::Analyzer& RawAnalyzer() {
+  sym::Analyzer &RawAnalyzer() {
     Sync();
     return analyzer_;
   }
 
-  /*! \brief Return an immutable ConstraintContext snapshot of the current premises. */
-  sym::ConstraintContext SnapshotConstraintContext() const { return ctx_->Snapshot(); }
+  /*! \brief Return an immutable ConstraintContext snapshot of the current
+   * premises. */
+  sym::ConstraintContext SnapshotConstraintContext() const {
+    return ctx_->Snapshot();
+  }
 
-  PrimExpr Simplify(const PrimExpr& expr, int steps = 2) {
+  PrimExpr Simplify(const PrimExpr &expr, int steps = 2) {
     return Sync()->Simplify(expr, steps);
   }
 
-  PrimExpr RewriteSimplify(const PrimExpr& expr) { return Sync()->rewrite_simplify(expr); }
+  PrimExpr RewriteSimplify(const PrimExpr &expr) {
+    return Sync()->rewrite_simplify(expr);
+  }
 
-  PrimExpr CanonicalSimplify(const PrimExpr& expr) { return Sync()->canonical_simplify(expr); }
+  PrimExpr CanonicalSimplify(const PrimExpr &expr) {
+    return Sync()->canonical_simplify(expr);
+  }
 
-  bool CanProve(const PrimExpr& cond,
+  bool CanProve(const PrimExpr &cond,
                 sym::ProofStrength strength = sym::ProofStrength::kDefault) {
     return Sync()->CanProve(cond, strength);
   }
 
-  bool CanProveEqual(const PrimExpr& lhs, const PrimExpr& rhs) {
+  bool CanProveEqual(const PrimExpr &lhs, const PrimExpr &rhs) {
     return Sync()->CanProveEqual(lhs, rhs);
   }
 
-  sym::ConstIntBound ConstIntBound(const PrimExpr& expr) {
+  sym::ConstIntBound ConstIntBound(const PrimExpr &expr) {
     return Sync()->const_int_bound(expr);
   }
 
-  sym::IntSet IntSet(const PrimExpr& expr) { return Sync()->int_set(expr); }
+  sym::IntSet IntSet(const PrimExpr &expr) { return Sync()->int_set(expr); }
 
-  sym::IntSet IntSet(const PrimExpr& expr, const ffi::Map<Var, sym::IntSet>& dom_map) {
+  sym::IntSet IntSet(const PrimExpr &expr,
+                     const ffi::Map<Var, sym::IntSet> &dom_map) {
     return Sync()->int_set(expr, dom_map);
   }
 
- private:
-  static const VarObj* BoundVarOf(const sym::Constraint& c) {
-    if (const auto* b = c.as<sym::BindingConstraintObj>()) return b->var.get();
-    if (const auto* r = c.as<sym::RangeConstraintObj>()) return r->var.get();
+private:
+  static const VarObj *BoundVarOf(const sym::Constraint &c) {
+    if (const auto *b = c.as<sym::BindingConstraintObj>())
+      return b->var.get();
+    if (const auto *r = c.as<sym::RangeConstraintObj>())
+      return r->var.get();
     return nullptr;
   }
 
   void RebuildContext() {
     sym::ConstraintContext rebuilt;
-    for (const sym::Constraint& item : constraints_) {
+    for (const sym::Constraint &item : constraints_) {
       rebuilt->Append(item);
     }
     ctx_ = std::move(rebuilt);
   }
 
-  void AppendConstraintImpl(const sym::Constraint& c, bool allow_override) {
-    const VarObj* target_var = BoundVarOf(c);
+  void AppendConstraintImpl(const sym::Constraint &c, bool allow_override) {
+    const VarObj *target_var = BoundVarOf(c);
     bool erased = false;
     if (target_var != nullptr) {
       for (auto it = constraints_.begin(); it != constraints_.end(); ++it) {
@@ -231,7 +243,7 @@ class AnalyzerContext {
   bool dirty_{false};
 };
 
-}  // namespace tl
-}  // namespace tvm
+} // namespace tl
+} // namespace tvm
 
-#endif  // TILELANG_SUPPORT_ANALYZER_CONTEXT_H_
+#endif // TILELANG_SUPPORT_ANALYZER_CONTEXT_H_

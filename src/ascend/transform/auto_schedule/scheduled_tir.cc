@@ -111,7 +111,8 @@ Stmt StripScheduledGuards(Stmt body) {
         body = seq->seq[0];
         continue;
       }
-      if (seq->size() >= 2U && tl::GetAssumeAlwaysExpr(seq->seq[0]).has_value()) {
+      if (seq->size() >= 2U &&
+          tl::GetAssumeAlwaysExpr(seq->seq[0]).has_value()) {
         body = TailAfterFirst(seq);
         continue;
       }
@@ -373,9 +374,8 @@ private:
     {
       PrimExpr extent =
           Range::GetExtentFromBeginEnd(loop_node->begin, loop_node->end);
-      auto loop_scope =
-          MakeGuard(Var(loop_node->var),
-                    Range::FromMinExtent(loop_node->begin, extent));
+      auto loop_scope = MakeGuard(
+          Var(loop_node->var), Range::FromMinExtent(loop_node->begin, extent));
       auto non_empty_scope = MakeGuard(extent > MakeZero(extent.ty()));
       control->children = DecodeList(loop_node->body, control.get());
     }
@@ -385,8 +385,8 @@ private:
 
   std::shared_ptr<IRStructure> DecodeTask(const RegionStmtObj *marker,
                                           const Stmt &body, GuardList guards) {
-    RegionStmt semantic_task =
-        RequireSemanticTaskMarker(body, "DecodeScheduledTIR leaf schedule unit");
+    RegionStmt semantic_task = RequireSemanticTaskMarker(
+        body, "DecodeScheduledTIR leaf schedule unit");
     auto task = MakeTaskNode();
     task->SetStorageRoots(storage_roots_);
     task->stmt = semantic_task;
@@ -438,10 +438,9 @@ private:
       if (guard->IsCondition()) {
         const auto *condition =
             static_cast<const ConditionGuard *>(guard.get());
-        ApplyTaskAccesses(
-            AnalyzeTaskAccesses(Evaluate(condition->condition), {},
-                                *storage_roots_),
-            task);
+        ApplyTaskAccesses(AnalyzeTaskAccesses(Evaluate(condition->condition),
+                                              {}, *storage_roots_),
+                          task);
         continue;
       }
       const auto *attribute = static_cast<const AttributeGuard *>(guard.get());

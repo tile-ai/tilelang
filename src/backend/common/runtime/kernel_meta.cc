@@ -1,6 +1,7 @@
 /*!
  * \file backend/common/runtime/kernel_meta.cc
- * \brief Shared kernel launch metadata serialization and 16-bit float scalar conversion.
+ * \brief Shared kernel launch metadata serialization and 16-bit float scalar
+ * conversion.
  */
 #include "backend/common/runtime/kernel_meta.h"
 
@@ -14,13 +15,12 @@ namespace tl {
 
 namespace {
 
-template <typename T>
-inline void WritePOD(std::string* buf, const T& val) {
-  const char* p = reinterpret_cast<const char*>(&val);
+template <typename T> inline void WritePOD(std::string *buf, const T &val) {
+  const char *p = reinterpret_cast<const char *>(&val);
   buf->append(p, sizeof(T));
 }
 
-inline void WriteBlob(std::string* buf, const char* data, size_t len) {
+inline void WriteBlob(std::string *buf, const char *data, size_t len) {
   uint64_t n = static_cast<uint64_t>(len);
   WritePOD(buf, n);
   if (len > 0) {
@@ -29,7 +29,7 @@ inline void WriteBlob(std::string* buf, const char* data, size_t len) {
 }
 
 template <typename T>
-inline bool ReadPOD(const char* data, size_t size, size_t* pos, T* out) {
+inline bool ReadPOD(const char *data, size_t size, size_t *pos, T *out) {
   if (*pos > size || sizeof(T) > size - *pos) {
     return false;
   }
@@ -38,7 +38,8 @@ inline bool ReadPOD(const char* data, size_t size, size_t* pos, T* out) {
   return true;
 }
 
-inline bool ReadBlob(const char* data, size_t size, size_t* pos, std::string* out) {
+inline bool ReadBlob(const char *data, size_t size, size_t *pos,
+                     std::string *out) {
   uint64_t n = 0;
   if (!ReadPOD(data, size, pos, &n)) {
     return false;
@@ -51,24 +52,25 @@ inline bool ReadBlob(const char* data, size_t size, size_t* pos, std::string* ou
   return true;
 }
 
-}  // namespace
+} // namespace
 
-std::vector<KernelMetaEntry> ToKernelMetaEntries(const std::vector<TLKernelMeta>& kernels) {
+std::vector<KernelMetaEntry>
+ToKernelMetaEntries(const std::vector<TLKernelMeta> &kernels) {
   std::vector<KernelMetaEntry> entries;
   entries.reserve(kernels.size());
-  for (const auto& k : kernels) {
+  for (const auto &k : kernels) {
     KernelMetaEntry e;
     e.name = static_cast<std::string>(k.name);
     e.arg_types.reserve(k.arg_types.size());
-    for (const DLDataType& dt : k.arg_types) {
+    for (const DLDataType &dt : k.arg_types) {
       e.arg_types.push_back(dt);
     }
     e.launch_param_tags.reserve(k.launch_param_tags.size());
-    for (const ffi::String& t : k.launch_param_tags) {
+    for (const ffi::String &t : k.launch_param_tags) {
       e.launch_param_tags.push_back(static_cast<std::string>(t));
     }
     e.arg_extra_tags.reserve(k.arg_extra_tags.size());
-    for (const ffi::String& t : k.arg_extra_tags) {
+    for (const ffi::String &t : k.arg_extra_tags) {
       e.arg_extra_tags.push_back(static_cast<std::string>(t));
     }
     entries.push_back(std::move(e));
@@ -77,40 +79,40 @@ std::vector<KernelMetaEntry> ToKernelMetaEntries(const std::vector<TLKernelMeta>
 }
 
 ffi::Bytes SerializeDeviceModuleBytes(
-    const ffi::String& fmt, const ffi::Bytes& code,
-    const std::unordered_map<std::string, KernelMetaEntry>& kernels) {
+    const ffi::String &fmt, const ffi::Bytes &code,
+    const std::unordered_map<std::string, KernelMetaEntry> &kernels) {
   // Payload shape: [fmt][code][kernels].
   std::string buf;
   WriteBlob(&buf, fmt.data(), fmt.size());
   WriteBlob(&buf, code.data(), code.size());
   uint64_t num_kernels = static_cast<uint64_t>(kernels.size());
   WritePOD(&buf, num_kernels);
-  for (const auto& [kname, k] : kernels) {
+  for (const auto &[kname, k] : kernels) {
     (void)kname;
     WriteBlob(&buf, k.name.data(), k.name.size());
     uint64_t nargs = static_cast<uint64_t>(k.arg_types.size());
     WritePOD(&buf, nargs);
-    for (const DLDataType& dt : k.arg_types) {
+    for (const DLDataType &dt : k.arg_types) {
       WritePOD(&buf, dt.code);
       WritePOD(&buf, dt.bits);
       WritePOD(&buf, dt.lanes);
     }
     uint64_t ntags = static_cast<uint64_t>(k.launch_param_tags.size());
     WritePOD(&buf, ntags);
-    for (const std::string& t : k.launch_param_tags) {
+    for (const std::string &t : k.launch_param_tags) {
       WriteBlob(&buf, t.data(), t.size());
     }
     uint64_t nextra = static_cast<uint64_t>(k.arg_extra_tags.size());
     WritePOD(&buf, nextra);
-    for (const std::string& t : k.arg_extra_tags) {
+    for (const std::string &t : k.arg_extra_tags) {
       WriteBlob(&buf, t.data(), t.size());
     }
   }
   return ffi::Bytes(std::move(buf));
 }
 
-DeserializedDeviceModule DeserializeDeviceModuleBytes(const ffi::Bytes& bytes) {
-  const char* data = bytes.data();
+DeserializedDeviceModule DeserializeDeviceModuleBytes(const ffi::Bytes &bytes) {
+  const char *data = bytes.data();
   const size_t size = bytes.size();
   size_t pos = 0;
   std::string fmt_str;
@@ -120,7 +122,8 @@ DeserializedDeviceModule DeserializeDeviceModuleBytes(const ffi::Bytes& bytes) {
   TVM_FFI_ICHECK(ReadBlob(data, size, &pos, &code_str));
   TVM_FFI_ICHECK(ReadPOD(data, size, &pos, &num_kernels));
 
-  // Minimum kernel entry: name blob len (8) + nargs (8) + ntags (8) + nextra (8).
+  // Minimum kernel entry: name blob len (8) + nargs (8) + ntags (8) + nextra
+  // (8).
   constexpr size_t kMinKernelEntryBytes = 4 * sizeof(uint64_t);
   TVM_FFI_ICHECK_LE(num_kernels, (size - pos) / kMinKernelEntryBytes);
 
@@ -132,7 +135,8 @@ DeserializedDeviceModule DeserializeDeviceModuleBytes(const ffi::Bytes& bytes) {
     uint64_t nargs = 0;
     TVM_FFI_ICHECK(ReadPOD(data, size, &pos, &nargs));
     // Each DLDataType writes code (1) + bits (1) + lanes (2) = 4 bytes.
-    constexpr size_t kArgTypeBytes = sizeof(uint8_t) + sizeof(uint8_t) + sizeof(uint16_t);
+    constexpr size_t kArgTypeBytes =
+        sizeof(uint8_t) + sizeof(uint8_t) + sizeof(uint16_t);
     TVM_FFI_ICHECK_LE(nargs, (size - pos) / kArgTypeBytes);
     entry.arg_types.resize(nargs);
     for (uint64_t j = 0; j < nargs; ++j) {
@@ -181,7 +185,7 @@ uint16_t DoubleToFloat16(double d) {
     }
     return static_cast<uint16_t>(sign | 0x7C00u);
   }
-  int exp = static_cast<int>(exp_bits) - 1008;  // 1023 -> 15
+  int exp = static_cast<int>(exp_bits) - 1008; // 1023 -> 15
   if (exp >= 31) {
     return static_cast<uint16_t>(sign | 0x7C00u);
   }
@@ -203,8 +207,9 @@ uint16_t DoubleToFloat16(double d) {
   uint64_t round_bit = uint64_t{1} << 41;
   uint64_t rem = sig & ((uint64_t{1} << 42) - 1);
   uint64_t lsb = (sig >> 42) & 1u;
-  uint16_t res = static_cast<uint16_t>(sign | (static_cast<uint16_t>(exp) << 10) |
-                                       static_cast<uint16_t>((sig >> 42) & 0x3FFu));
+  uint16_t res =
+      static_cast<uint16_t>(sign | (static_cast<uint16_t>(exp) << 10) |
+                            static_cast<uint16_t>((sig >> 42) & 0x3FFu));
   if (rem > round_bit || (rem == round_bit && lsb != 0)) {
     ++res;
   }
@@ -223,7 +228,7 @@ uint16_t DoubleToBFloat16(double d) {
     }
     return static_cast<uint16_t>(sign | 0x7F80u);
   }
-  int exp = static_cast<int>(exp_bits) - 896;  // 1023 -> 127
+  int exp = static_cast<int>(exp_bits) - 896; // 1023 -> 127
   if (exp >= 255) {
     return static_cast<uint16_t>(sign | 0x7F80u);
   }
@@ -245,13 +250,14 @@ uint16_t DoubleToBFloat16(double d) {
   uint64_t round_bit = uint64_t{1} << 44;
   uint64_t rem = sig & ((uint64_t{1} << 45) - 1);
   uint64_t lsb = (sig >> 45) & 1u;
-  uint16_t res = static_cast<uint16_t>(sign | (static_cast<uint16_t>(exp) << 7) |
-                                       static_cast<uint16_t>((sig >> 45) & 0x7Fu));
+  uint16_t res =
+      static_cast<uint16_t>(sign | (static_cast<uint16_t>(exp) << 7) |
+                            static_cast<uint16_t>((sig >> 45) & 0x7Fu));
   if (rem > round_bit || (rem == round_bit && lsb != 0)) {
     ++res;
   }
   return res;
 }
 
-}  // namespace tl
-}  // namespace tvm
+} // namespace tl
+} // namespace tvm

@@ -28,9 +28,9 @@ using namespace ffi;
 // Build a ForFrame that emits a target-neutral tl.grid_launch RegionStmt for
 // one grid (program index) axis of a kernel launch. MaterializeKernelLaunch
 // lowers tl.grid_launch to tirx.launch_thread on GPU or serial For on CPU.
-TL_DLL ForFrame MakeThreadBindingFrame(const std::string& name, const String& thread_tag,
-                                       const PrimExpr& extent,
-                                       const Map<String, Any>& annotations = {});
+TL_DLL ForFrame MakeThreadBindingFrame(
+    const std::string &name, const String &thread_tag, const PrimExpr &extent,
+    const Map<String, Any> &annotations = {});
 
 // Build a frame whose exit prefixes the body with
 // `tx = tl.launch_thread_idx(0); ty = ...; tz = ...` Bind statements.
@@ -40,8 +40,9 @@ TL_DLL ForFrame MakeLaunchThreadFrame();
  * \brief A frame that represents a kernel launch.
  */
 class KernelLaunchFrameObj : public StmtFrameObj {
- public:
-  /*! \brief Grid loops, thread placeholders and the root region, outer to inner. */
+public:
+  /*! \brief Grid loops, thread placeholders and the root region, outer to
+   * inner. */
   Array<StmtFrame> frames;
   /*! \brief Program (grid) index vars, one per launch axis. */
   Array<Var> grid_vars;
@@ -62,29 +63,34 @@ class KernelLaunchFrameObj : public StmtFrameObj {
         .def_ro("thread_extents", &KernelLaunchFrameObj::thread_extents);
   }
 
-  TVM_FFI_DECLARE_OBJECT_INFO_FINAL("tl.KernelLaunchFrame", KernelLaunchFrameObj, StmtFrameObj);
+  TVM_FFI_DECLARE_OBJECT_INFO_FINAL("tl.KernelLaunchFrame",
+                                    KernelLaunchFrameObj, StmtFrameObj);
 
- public:
+public:
   TL_DLL void EnterWithScope() final {
-    for (auto frame = frames.begin(); frame != frames.end(); ++frame) (*frame)->EnterWithScope();
+    for (auto frame = frames.begin(); frame != frames.end(); ++frame)
+      (*frame)->EnterWithScope();
   }
   TL_DLL void ExitWithScope() final {
-    for (auto frame = frames.rbegin(); frame != frames.rend(); ++frame) (*frame)->ExitWithScope();
+    for (auto frame = frames.rbegin(); frame != frames.rend(); ++frame)
+      (*frame)->ExitWithScope();
   }
 };
 
 using KernelLaunchFrameNode = KernelLaunchFrameObj;
 
 class KernelLaunchFrame : public StmtFrame {
- public:
-  explicit KernelLaunchFrame(ObjectPtr<KernelLaunchFrameObj> data) : StmtFrame(UnsafeInit{}) {
+public:
+  explicit KernelLaunchFrame(ObjectPtr<KernelLaunchFrameObj> data)
+      : StmtFrame(UnsafeInit{}) {
     ICHECK(data != nullptr);
     data_ = std::move(data);
   }
-  TVM_FFI_DEFINE_OBJECT_REF_METHODS_NOTNULLABLE(KernelLaunchFrame, StmtFrame, KernelLaunchFrameObj);
+  TVM_FFI_DEFINE_OBJECT_REF_METHODS_NOTNULLABLE(KernelLaunchFrame, StmtFrame,
+                                                KernelLaunchFrameObj);
 };
 
-}  // namespace tl
-}  // namespace tvm
+} // namespace tl
+} // namespace tvm
 
-#endif  // TILELANG_IR_H_
+#endif // TILELANG_IR_H_

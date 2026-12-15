@@ -19,8 +19,8 @@
 #include <utility>
 
 #include "cuda/op/builtin.h"
-#include "support/check.h"
 #include "op/tl_ops.h"
+#include "support/check.h"
 #include "support/prim_expr_utils.h"
 
 namespace tvm {

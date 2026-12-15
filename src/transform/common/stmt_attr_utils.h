@@ -36,9 +36,9 @@ namespace tl {
 using namespace tirx;
 
 template <typename FVisitExpr, typename FVisitVar>
-inline void VisitAnnotationsMapWith(
-    const ffi::Map<ffi::String, ffi::Any> &annos, FVisitExpr &&visit_expr,
-    FVisitVar &&visit_var);
+inline void
+VisitAnnotationsMapWith(const ffi::Map<ffi::String, ffi::Any> &annos,
+                        FVisitExpr &&visit_expr, FVisitVar &&visit_var);
 
 /*!
  * \brief Visit Expr values and Var/TensorVar keys inside any annotation value.
@@ -74,12 +74,13 @@ inline void VisitAnnotationAnyWith(const ffi::Any &v, FVisitExpr &&visit_expr,
 }
 
 /*!
- * \brief Visit Expr values and Var/TensorVar keys inside an annotations/attrs map.
+ * \brief Visit Expr values and Var/TensorVar keys inside an annotations/attrs
+ * map.
  */
 template <typename FVisitExpr, typename FVisitVar>
-inline void VisitAnnotationsMapWith(
-    const ffi::Map<ffi::String, ffi::Any> &annos, FVisitExpr &&visit_expr,
-    FVisitVar &&visit_var) {
+inline void
+VisitAnnotationsMapWith(const ffi::Map<ffi::String, ffi::Any> &annos,
+                        FVisitExpr &&visit_expr, FVisitVar &&visit_var) {
   if (annos.empty()) {
     return;
   }
@@ -90,12 +91,12 @@ inline void VisitAnnotationsMapWith(
 }
 
 /*!
- * \brief Visit an Optional<Attrs> (if it is a DictAttrs) via VisitAnnotationsMapWith.
+ * \brief Visit an Optional<Attrs> (if it is a DictAttrs) via
+ * VisitAnnotationsMapWith.
  */
 template <typename FVisitExpr, typename FVisitVar>
 inline void VisitCallAttrsWith(const ffi::Optional<Attrs> &attrs,
-                               FVisitExpr &&visit_expr,
-                               FVisitVar &&visit_var) {
+                               FVisitExpr &&visit_expr, FVisitVar &&visit_var) {
   if (!attrs.has_value()) {
     return;
   }
@@ -106,19 +107,19 @@ inline void VisitCallAttrsWith(const ffi::Optional<Attrs> &attrs,
 }
 
 template <typename FMutateExpr, typename FLookupVar>
-inline ffi::Map<ffi::String, ffi::Any> MutateAnnotationsMapWith(
-    const ffi::Map<ffi::String, ffi::Any> &annos, FMutateExpr &&mutate_expr,
-    FLookupVar &&lookup_var, bool *out_changed);
+inline ffi::Map<ffi::String, ffi::Any>
+MutateAnnotationsMapWith(const ffi::Map<ffi::String, ffi::Any> &annos,
+                         FMutateExpr &&mutate_expr, FLookupVar &&lookup_var,
+                         bool *out_changed);
 
 /*!
  * \brief Recursively mutate Expr values and Var/TensorVar keys inside any
  *        annotation value (Expr, DictAttrs, Array, Map).
  */
 template <typename FMutateExpr, typename FLookupVar>
-inline ffi::Any MutateAnnotationAnyWith(const ffi::Any &v,
-                                        FMutateExpr &&mutate_expr,
-                                        FLookupVar &&lookup_var,
-                                        bool *out_changed) {
+inline ffi::Any
+MutateAnnotationAnyWith(const ffi::Any &v, FMutateExpr &&mutate_expr,
+                        FLookupVar &&lookup_var, bool *out_changed) {
   if (v.type_index() == ffi::TypeIndex::kTVMFFINone) {
     *out_changed = false;
     return v;
@@ -188,14 +189,17 @@ inline ffi::Any MutateAnnotationAnyWith(const ffi::Any &v,
  * \brief Mutate values and Var/TensorVar keys inside an annotations/attrs map.
  *
  * \param annos Input attribute/annotation map.
- * \param mutate_expr Callable `(const Expr&) -> Expr` to mutate expression nodes.
- * \param lookup_var Callable `(const Var&) -> ffi::Optional<Var>` to remap Var keys.
+ * \param mutate_expr Callable `(const Expr&) -> Expr` to mutate expression
+ * nodes.
+ * \param lookup_var Callable `(const Var&) -> ffi::Optional<Var>` to remap Var
+ * keys.
  * \param out_changed Set to true iff any entry changed.
  */
 template <typename FMutateExpr, typename FLookupVar>
-inline ffi::Map<ffi::String, ffi::Any> MutateAnnotationsMapWith(
-    const ffi::Map<ffi::String, ffi::Any> &annos, FMutateExpr &&mutate_expr,
-    FLookupVar &&lookup_var, bool *out_changed) {
+inline ffi::Map<ffi::String, ffi::Any>
+MutateAnnotationsMapWith(const ffi::Map<ffi::String, ffi::Any> &annos,
+                         FMutateExpr &&mutate_expr, FLookupVar &&lookup_var,
+                         bool *out_changed) {
   if (annos.empty()) {
     *out_changed = false;
     return annos;
@@ -214,12 +218,14 @@ inline ffi::Map<ffi::String, ffi::Any> MutateAnnotationsMapWith(
 }
 
 /*!
- * \brief Mutate an Optional<Attrs> (if it is a DictAttrs) via MutateAnnotationsMapWith.
+ * \brief Mutate an Optional<Attrs> (if it is a DictAttrs) via
+ * MutateAnnotationsMapWith.
  */
 template <typename FMutateExpr, typename FLookupVar>
-inline ffi::Optional<Attrs> MutateCallAttrsWith(
-    const ffi::Optional<Attrs> &attrs, FMutateExpr &&mutate_expr,
-    FLookupVar &&lookup_var, bool *out_changed) {
+inline ffi::Optional<Attrs>
+MutateCallAttrsWith(const ffi::Optional<Attrs> &attrs,
+                    FMutateExpr &&mutate_expr, FLookupVar &&lookup_var,
+                    bool *out_changed) {
   if (!attrs.has_value()) {
     *out_changed = false;
     return attrs;
@@ -243,17 +249,17 @@ inline ffi::Optional<Attrs> MutateCallAttrsWith(
  *        need to mutate CallObj::attrs in addition to the base Call fields.
  */
 template <typename FMutateExpr, typename FLookupVar>
-inline ffi::UnchangedOr<Expr> MutateCallWithAttrs(
-    ffi::UnchangedOr<Expr> base_result, const CallObj *op,
-    FMutateExpr &&mutate_expr, FLookupVar &&lookup_var) {
+inline ffi::UnchangedOr<Expr>
+MutateCallWithAttrs(ffi::UnchangedOr<Expr> base_result, const CallObj *op,
+                    FMutateExpr &&mutate_expr, FLookupVar &&lookup_var) {
   const bool base_unchanged = base_result.IsUnchanged();
   Call call = std::move(base_result)
                   .ValueOrUnchanged(ffi::GetRef<Expr>(op))
                   .template as_or_throw<Call>();
   bool ann_changed = false;
-  ffi::Optional<Attrs> new_attrs = MutateCallAttrsWith(
-      call->attrs, std::forward<FMutateExpr>(mutate_expr),
-      std::forward<FLookupVar>(lookup_var), &ann_changed);
+  ffi::Optional<Attrs> new_attrs =
+      MutateCallAttrsWith(call->attrs, std::forward<FMutateExpr>(mutate_expr),
+                          std::forward<FLookupVar>(lookup_var), &ann_changed);
   if (!ann_changed) {
     return base_unchanged ? ffi::UnchangedOr<Expr>(ffi::Unchanged())
                           : ffi::UnchangedOr<Expr>(std::move(call));
@@ -267,9 +273,9 @@ inline ffi::UnchangedOr<Expr> MutateCallWithAttrs(
  *        need to mutate ForObj::annotations in addition to the base For fields.
  */
 template <typename FMutateExpr, typename FLookupVar>
-inline ffi::UnchangedOr<Stmt> MutateForWithAnnotations(
-    ffi::UnchangedOr<Stmt> base_result, const ForObj *op,
-    FMutateExpr &&mutate_expr, FLookupVar &&lookup_var) {
+inline ffi::UnchangedOr<Stmt>
+MutateForWithAnnotations(ffi::UnchangedOr<Stmt> base_result, const ForObj *op,
+                         FMutateExpr &&mutate_expr, FLookupVar &&lookup_var) {
   const bool base_unchanged = base_result.IsUnchanged();
   For loop = std::move(base_result)
                  .ValueOrUnchanged(ffi::GetRef<Stmt>(op))
@@ -297,9 +303,9 @@ inline ffi::UnchangedOr<Stmt> MutateForWithAnnotations(
  * appended in traversal order so enclosing scopes can propagate Var-keyed
  * annotations (such as tl.dtype_tags, tl.local_var_init, safe_value_map).
  */
-TL_DLL Stmt RenewStmtDefs(
-    const Stmt &stmt,
-    std::vector<std::pair<Var, Var>> *out_var_remaps = nullptr);
+TL_DLL Stmt
+RenewStmtDefs(const Stmt &stmt,
+              std::vector<std::pair<Var, Var>> *out_var_remaps = nullptr);
 
 /*!
  * \brief Shallow-copy any repeated StmtObj pointers in \p stmt so every
@@ -316,16 +322,16 @@ TL_DLL Stmt MakeStmtUnique(Stmt stmt);
  * cloned into multiple branches or streams) each inherit the original entry.
  * Returns true if \p annos was modified.
  */
-TL_DLL bool PropagateRenewedVarAnnotations(
-    const std::vector<std::pair<Var, Var>> &remaps,
-    ffi::Map<ffi::String, ffi::Any> *annos);
+TL_DLL bool
+PropagateRenewedVarAnnotations(const std::vector<std::pair<Var, Var>> &remaps,
+                               ffi::Map<ffi::String, ffi::Any> *annos);
 
 /*!
  * \brief Substitute variables across \p stmt AND any expressions/maps inside
  *        CallObj::attrs, ForObj::annotations, and RegionStmtObj::attrs.
  */
-TL_DLL Stmt SubstituteStmtWithCallAttrs(
-    const Stmt &stmt, const ffi::Map<Var, PrimExpr> &vmap);
+TL_DLL Stmt SubstituteStmtWithCallAttrs(const Stmt &stmt,
+                                        const ffi::Map<Var, PrimExpr> &vmap);
 
 } // namespace tl
 } // namespace tvm

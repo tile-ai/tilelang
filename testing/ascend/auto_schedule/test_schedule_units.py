@@ -1,7 +1,6 @@
 """Schedule units contracts."""
 
 import pytest
-import tvm_tirx as tvm
 import tilelang.ascend.transform as ascend_transform
 import tilelang.ascend.transform.z3_scheduler as z3_scheduler
 import tilelang.ascend.language as T

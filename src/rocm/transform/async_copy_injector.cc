@@ -82,11 +82,10 @@ public:
     return res;
   }
 
-  Optional<Stmt>
-  TryInjectROCmAsyncCopy(const TensorLoadObj *load, const TensorStoreObj *store,
-                         bool predicated = false,
-                         const Optional<PrimExpr> &predicate_value =
-                             std::nullopt) {
+  Optional<Stmt> TryInjectROCmAsyncCopy(
+      const TensorLoadObj *load, const TensorStoreObj *store,
+      bool predicated = false,
+      const Optional<PrimExpr> &predicate_value = std::nullopt) {
     std::optional<CopyIndexInfo> index_info = PrepareCopyIndexInfo(load, store);
     if (!index_info.has_value()) {
       return std::nullopt;
@@ -192,8 +191,8 @@ public:
 
     pending_sync_copies_ = pending_before;
     uncommitted_sync_copies_ = uncommitted_before;
-    SeqStmt then_case =
-        this->Mutate(op->then_case, inplace_mode).ValueOrUnchanged(op->then_case);
+    SeqStmt then_case = this->Mutate(op->then_case, inplace_mode)
+                            .ValueOrUnchanged(op->then_case);
     bool pending_then = pending_sync_copies_;
     bool uncommitted_then = uncommitted_sync_copies_;
 
@@ -323,8 +322,7 @@ private:
   }
 
   std::optional<CopyIndexInfo>
-  PrepareCopyIndexInfo(const TensorLoadObj *load,
-                       const TensorStoreObj *store) {
+  PrepareCopyIndexInfo(const TensorLoadObj *load, const TensorStoreObj *store) {
     auto load_tv = load->source.as<TensorVar>();
     auto store_tv = store->dest.as<TensorVar>();
     if (!load_tv.has_value() || !store_tv.has_value() ||
@@ -433,12 +431,10 @@ private:
                 {base_load, IntImm::Int32(extent), IntImm::Int32(rw_mask)});
   }
 
-  static Optional<Stmt>
-  MakeCPAsyncStmtFromLoads(const TensorVar &store_tv,
-                           const TensorLoad &dst_base_load,
-                           const TensorLoad &src_base_load, int num_elems,
-                           bool predicated,
-                           const Optional<PrimExpr> &predicate_value) {
+  static Optional<Stmt> MakeCPAsyncStmtFromLoads(
+      const TensorVar &store_tv, const TensorLoad &dst_base_load,
+      const TensorLoad &src_base_load, int num_elems, bool predicated,
+      const Optional<PrimExpr> &predicate_value) {
     Expr dst_access_ptr =
         MakeAccessPtrFromLoad(dst_base_load, num_elems, /*rw_mask=*/2);
     Expr src_access_ptr =
@@ -450,10 +446,11 @@ private:
       cp_async_args = {dst_access_ptr, src_access_ptr, IntImm::Int32(num_elems),
                        predicate_value.value()};
     } else {
-      cp_async_args = {dst_access_ptr, src_access_ptr, IntImm::Int32(num_elems)};
+      cp_async_args = {dst_access_ptr, src_access_ptr,
+                       IntImm::Int32(num_elems)};
     }
-    return Evaluate(
-        Call(store_tv.dtype(), tvm::tl::ptx_cp_async(), std::move(cp_async_args)));
+    return Evaluate(Call(store_tv.dtype(), tvm::tl::ptx_cp_async(),
+                         std::move(cp_async_args)));
   }
 
   static Stmt MakeCommitGroupStmt() {
@@ -467,8 +464,8 @@ private:
 
   bool HasUnitStrideForVectorizedLoop(const PrimExpr &expr,
                                       const ActiveVectorizedLoop &loop) {
-    PrimExpr prev = analyzer_.Simplify(SubstituteMap(
-        expr, {{loop.loop_var, IntImm(loop.loop_var.ty(), 0)}}));
+    PrimExpr prev = analyzer_.Simplify(
+        SubstituteMap(expr, {{loop.loop_var, IntImm(loop.loop_var.ty(), 0)}}));
 
     int64_t stride = 0;
     for (int value = 1; value < loop.extent; ++value) {

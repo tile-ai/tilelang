@@ -50,15 +50,15 @@
 #include "../../span_utils.h"
 #include "../../support/analyzer_context.h"
 #include "../../support/check.h"
-#include "op/tl_ops.h"
-#include "support/prim_expr_utils.h"
 #include "../common/access_ptr_utils.h"
 #include "../common/attr.h"
 #include "../common/loop_fusion_utils.h"
 #include "../common/pipeline_utils.h"
 #include "../common/union_find.h"
 #include "layout_cost_model.h"
+#include "op/tl_ops.h"
 #include "parallel_loop_layout_validator.h"
+#include "support/prim_expr_utils.h"
 
 namespace tvm {
 namespace tl {
@@ -114,7 +114,8 @@ bool FragmentReferencesForeignVars(const Fragment &fragment) {
     allowed.insert(v.get());
   }
   auto has_foreign = [&](const PrimExpr &expr) {
-    return UsesVar(expr, [&](const VarObj *var) { return !allowed.count(var); });
+    return UsesVar(expr,
+                   [&](const VarObj *var) { return !allowed.count(var); });
   };
   for (const auto &expr : fragment->GetForwardIndex()) {
     if (has_foreign(expr)) {
@@ -133,7 +134,8 @@ bool IsOpenFragmentLayout(const TensorVar &buffer, const Layout &layout) {
     return false;
   }
   auto fragment = layout.as<Fragment>();
-  return fragment.has_value() && FragmentReferencesForeignVars(fragment.value());
+  return fragment.has_value() &&
+         FragmentReferencesForeignVars(fragment.value());
 }
 
 // ---------------------------------------------------------------------------
@@ -175,10 +177,11 @@ public:
    *  use_list_, so an update nest's commit re-enqueues the finalize like any
    *  buffer edge, and zero-update reducers are pre-seeded wide by the
    *  engine — finalize always finds a solved partial to read. */
-  void Reserve(const std::vector<TileOperator> &infer_list,
-               const std::vector<Range> &thread_bounds_vec,
-               const std::vector<std::unique_ptr<AnalyzerContext>> &analyzer_vec,
-               const LayoutMap &annotated_layouts) {
+  void
+  Reserve(const std::vector<TileOperator> &infer_list,
+          const std::vector<Range> &thread_bounds_vec,
+          const std::vector<std::unique_ptr<AnalyzerContext>> &analyzer_vec,
+          const LayoutMap &annotated_layouts) {
     for (int i = 0; i < static_cast<int>(infer_list.size()); ++i) {
       const auto *finalize = infer_list[i].as<FinalizeReducerV2OpNode>();
       if (finalize == nullptr) {
@@ -241,7 +244,8 @@ private:
   std::unordered_set<int> finalize_ops_;
 };
 
-class BufferUseDefCollector : public tirx::StmtExprVisitorWithConstraintContext {
+class BufferUseDefCollector
+    : public tirx::StmtExprVisitorWithConstraintContext {
 public:
   using Parent = tirx::StmtExprVisitorWithConstraintContext;
   using Parent::Visit;
@@ -285,18 +289,17 @@ public:
     // Run InferLayout
     LayoutMap updates;
     try {
-      updates = next->InferLayout(
-          LayoutInferArgs{target_.value(),
-                          thread_bounds,
-                          layout_map,
-                          cur_analyzer,
-                          {},
-                          bind_var_to_expr_,
-                          false,
-                          strict_layout_map,
-                          candidate_vector_size_limit,
-                          dtype_tags_},
-          level);
+      updates = next->InferLayout(LayoutInferArgs{target_.value(),
+                                                  thread_bounds,
+                                                  layout_map,
+                                                  cur_analyzer,
+                                                  {},
+                                                  bind_var_to_expr_,
+                                                  false,
+                                                  strict_layout_map,
+                                                  candidate_vector_size_limit,
+                                                  dtype_tags_},
+                                  level);
     } catch (const std::bad_optional_access &) {
       LOG(FATAL) << "bad_optional_access while inferring layout for op "
                  << cur_infer_id << " (" << next->GetTypeKey() << ") at level "
@@ -341,7 +344,8 @@ public:
                   // allowing the logical element count to change.
                   : src_layout->Reshape(
                         sib.shape(), &analyzer_,
-                        IntImm::Int32(GetElementStorageBits(src_buffer.dtype())),
+                        IntImm::Int32(
+                            GetElementStorageBits(src_buffer.dtype())),
                         IntImm::Int32(GetElementStorageBits(sib.dtype())));
           if (layout_map.count(sib)) {
             ICHECK(target_layout->IsEqual(layout_map[sib].get()))
@@ -661,15 +665,13 @@ public:
       if (IsFragmentBuffer(buffer)) {
         ICHECK_NE(layout_map.count(buffer), 0)
             << "The layout for fragment " << buffer
-            << " can not be inferred correctly."
-            << SpanHintSuffix(buffer->loc);
+            << " can not be inferred correctly." << SpanHintSuffix(buffer->loc);
       } else if (IsReducerV2Buffer(buffer)) {
         // Every reducer must end up with a partial layout: update nests
         // propose it, and zero-update epochs were seeded wide in step 0.5.
         ICHECK_NE(layout_map.count(buffer), 0)
             << "The partial layout for reducer " << buffer
-            << " can not be inferred correctly."
-            << SpanHintSuffix(buffer->loc);
+            << " can not be inferred correctly." << SpanHintSuffix(buffer->loc);
       }
     }
 
@@ -967,7 +969,8 @@ private:
             RecordBindAlias(bind);
             return ffi::WalkResult::Advance();
           },
-          [this, op_idx](const CallObj *call) -> ffi::Expected<ffi::WalkResult> {
+          [this,
+           op_idx](const CallObj *call) -> ffi::Expected<ffi::WalkResult> {
             if (call->op.same_as(reducer_update())) {
               // Record the update site for finalize's dst-steering hints, and
               // register this nest as a use_list_ user of the reducer (at this
@@ -987,7 +990,8 @@ private:
             }
             return ffi::WalkResult::Advance();
           },
-          [this](const TensorStoreObj *store) -> ffi::Expected<ffi::WalkResult> {
+          [this](
+              const TensorStoreObj *store) -> ffi::Expected<ffi::WalkResult> {
             if (auto tv = store->dest.as<TensorVar>()) {
               RegisterTensorVar(tv.value());
             }
@@ -1103,9 +1107,8 @@ private:
           }
           Optional<TensorVar> anchor_buffer;
           if (auto tv = var.as<TensorVar>();
-              tv.has_value() &&
-              ShapesEqual(layout->InputShape(), tv.value().shape(),
-                          &analyzer_)) {
+              tv.has_value() && ShapesEqual(layout->InputShape(),
+                                            tv.value().shape(), &analyzer_)) {
             anchor_buffer = tv.value();
           } else {
             anchor_buffer = FindLayoutAnchorBuffer(buffers, layout, &analyzer_);
@@ -1553,9 +1556,8 @@ private:
 
     // For each component, try each op as root, and determine the least
     // replicated one
-    std::unique_ptr<LayoutCostModel> cost_model =
-        LayoutCostModel::Create(tl_config::LayoutCostModelName(),
-                                target_.value());
+    std::unique_ptr<LayoutCostModel> cost_model = LayoutCostModel::Create(
+        tl_config::LayoutCostModelName(), target_.value());
     DLOG(INFO) << "[InferInFreeMode] cost model: " << cost_model->Name();
     for (auto &&[root, members] : components) {
       DLOG(INFO) << "======================= processing component " << root

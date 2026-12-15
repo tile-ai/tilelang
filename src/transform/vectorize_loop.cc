@@ -41,8 +41,8 @@
 #include "common/access_ptr_utils.h"
 #include "common/loop_vectorization_utils.h"
 #include "loop_vectorize.h"
-#include "support/check.h"
 #include "op/tl_ops.h"
+#include "support/check.h"
 #include "support/prim_expr_utils.h"
 
 namespace tvm {
@@ -55,12 +55,12 @@ namespace {
 
 inline Op GetVectorizedAtomicOp(int vector_size) {
   switch (vector_size) {
-    case 4:
-      return atomic_addx4_elem_op();
-    case 2:
-      return atomic_addx2_elem_op();
-    default:
-      return atomic_add_elem_op();
+  case 4:
+    return atomic_addx4_elem_op();
+  case 2:
+    return atomic_addx2_elem_op();
+  default:
+    return atomic_add_elem_op();
   }
 }
 
@@ -109,7 +109,7 @@ bool HasTileLangSpecialVectorizeOps(const Stmt &body) {
  *        scalarization fallback.
  */
 class TLVectorizer : public tirx::StmtExprMutator {
- public:
+public:
   using tirx::StmtExprMutator::Mutate;
   using tirx::StmtExprMutator::Mutate_;
 
@@ -132,13 +132,13 @@ class TLVectorizer : public tirx::StmtExprMutator {
   }
 
   TLVectorizer(PrimVar var, PrimExpr var_lanes, Optional<Target> target)
-      : var_(std::move(var)),
-        var_lanes_(std::move(var_lanes)),
+      : var_(std::move(var)), var_lanes_(std::move(var_lanes)),
         ramp_(prim::Ramp(MakeZero(var_.ty()), MakeOne(var_.ty()), var_lanes_)),
         target_(std::move(target)) {}
 
-  UnchangedOr<Any> Mutate(AnyView value,
-                          InplaceMode inplace_mode = InplaceMode::kDisallow) final {
+  UnchangedOr<Any>
+  Mutate(AnyView value,
+         InplaceMode inplace_mode = InplaceMode::kDisallow) final {
     if (need_scalarize_) {
       return ffi::Unchanged();
     }
@@ -186,8 +186,7 @@ class TLVectorizer : public tirx::StmtExprMutator {
       }
       int max_lanes = std::max(GetLanesOrVScaleFactor(a.ty()),
                                GetLanesOrVScaleFactor(b.ty()));
-      bool is_scalable =
-          a.ty().IsScalableVector() || b.ty().IsScalableVector();
+      bool is_scalable = a.ty().IsScalableVector() || b.ty().IsScalableVector();
       return prim::Mul(BroadcastTo(std::move(a), max_lanes, is_scalable),
                        BroadcastTo(std::move(b), max_lanes, is_scalable),
                        op->loc);
@@ -195,12 +194,10 @@ class TLVectorizer : public tirx::StmtExprMutator {
     return prim::Mul(std::move(a), std::move(b), op->loc);
   }
 
-  UnchangedOr<PrimExpr> Mutate_(const prim::DivObj *op,
-                                InplaceMode m) final {
+  UnchangedOr<PrimExpr> Mutate_(const prim::DivObj *op, InplaceMode m) final {
     return BinaryVec<prim::Div>(op, m);
   }
-  UnchangedOr<PrimExpr> Mutate_(const prim::ModObj *op,
-                                InplaceMode m) final {
+  UnchangedOr<PrimExpr> Mutate_(const prim::ModObj *op, InplaceMode m) final {
     return BinaryVec<prim::Mod>(op, m);
   }
   UnchangedOr<PrimExpr> Mutate_(const prim::FloorDivObj *op,
@@ -211,44 +208,34 @@ class TLVectorizer : public tirx::StmtExprMutator {
                                 InplaceMode m) final {
     return BinaryVec<prim::FloorMod>(op, m);
   }
-  UnchangedOr<PrimExpr> Mutate_(const prim::MinObj *op,
-                                InplaceMode m) final {
+  UnchangedOr<PrimExpr> Mutate_(const prim::MinObj *op, InplaceMode m) final {
     return BinaryVec<prim::Min>(op, m);
   }
-  UnchangedOr<PrimExpr> Mutate_(const prim::MaxObj *op,
-                                InplaceMode m) final {
+  UnchangedOr<PrimExpr> Mutate_(const prim::MaxObj *op, InplaceMode m) final {
     return BinaryVec<prim::Max>(op, m);
   }
-  UnchangedOr<PrimExpr> Mutate_(const prim::EQObj *op,
-                                InplaceMode m) final {
+  UnchangedOr<PrimExpr> Mutate_(const prim::EQObj *op, InplaceMode m) final {
     return BinaryVec<prim::EQ>(op, m);
   }
-  UnchangedOr<PrimExpr> Mutate_(const prim::NEObj *op,
-                                InplaceMode m) final {
+  UnchangedOr<PrimExpr> Mutate_(const prim::NEObj *op, InplaceMode m) final {
     return BinaryVec<prim::NE>(op, m);
   }
-  UnchangedOr<PrimExpr> Mutate_(const prim::LTObj *op,
-                                InplaceMode m) final {
+  UnchangedOr<PrimExpr> Mutate_(const prim::LTObj *op, InplaceMode m) final {
     return BinaryVec<prim::LT>(op, m);
   }
-  UnchangedOr<PrimExpr> Mutate_(const prim::LEObj *op,
-                                InplaceMode m) final {
+  UnchangedOr<PrimExpr> Mutate_(const prim::LEObj *op, InplaceMode m) final {
     return BinaryVec<prim::LE>(op, m);
   }
-  UnchangedOr<PrimExpr> Mutate_(const prim::GTObj *op,
-                                InplaceMode m) final {
+  UnchangedOr<PrimExpr> Mutate_(const prim::GTObj *op, InplaceMode m) final {
     return BinaryVec<prim::GT>(op, m);
   }
-  UnchangedOr<PrimExpr> Mutate_(const prim::GEObj *op,
-                                InplaceMode m) final {
+  UnchangedOr<PrimExpr> Mutate_(const prim::GEObj *op, InplaceMode m) final {
     return BinaryVec<prim::GE>(op, m);
   }
-  UnchangedOr<PrimExpr> Mutate_(const prim::AndObj *op,
-                                InplaceMode m) final {
+  UnchangedOr<PrimExpr> Mutate_(const prim::AndObj *op, InplaceMode m) final {
     return BinaryVec<prim::And>(op, m);
   }
-  UnchangedOr<PrimExpr> Mutate_(const prim::OrObj *op,
-                                InplaceMode m) final {
+  UnchangedOr<PrimExpr> Mutate_(const prim::OrObj *op, InplaceMode m) final {
     return BinaryVec<prim::Or>(op, m);
   }
   UnchangedOr<PrimExpr> Mutate_(const prim::LShiftObj *op,
@@ -275,19 +262,19 @@ class TLVectorizer : public tirx::StmtExprMutator {
   UnchangedOr<PrimExpr> Mutate_(const prim::BitwiseNotObj *op,
                                 InplaceMode m) final {
     auto a = Mutate(op->a, m);
-    if (a.UnchangedOrSameAs(op->a)) return ffi::Unchanged();
+    if (a.UnchangedOrSameAs(op->a))
+      return ffi::Unchanged();
     return prim::BitwiseNot(std::move(a).ValueOrUnchanged(op->a), op->loc);
   }
 
-  UnchangedOr<PrimExpr> Mutate_(const prim::NotObj *op,
-                                InplaceMode m) final {
+  UnchangedOr<PrimExpr> Mutate_(const prim::NotObj *op, InplaceMode m) final {
     auto a = Mutate(op->a, m);
-    if (a.UnchangedOrSameAs(op->a)) return ffi::Unchanged();
+    if (a.UnchangedOrSameAs(op->a))
+      return ffi::Unchanged();
     return !std::move(a).ValueOrUnchanged(op->a);
   }
 
-  UnchangedOr<PrimExpr> Mutate_(const prim::RampObj *op,
-                                InplaceMode m) final {
+  UnchangedOr<PrimExpr> Mutate_(const prim::RampObj *op, InplaceMode m) final {
     PrimExpr base = Mutate(op->base, m).ValueOrUnchanged(op->base);
     PrimExpr stride = Mutate(op->stride, m).ValueOrUnchanged(op->stride);
     if (base.same_as(op->base) && stride.same_as(op->stride)) {
@@ -304,9 +291,9 @@ class TLVectorizer : public tirx::StmtExprMutator {
       if (const auto *base_ramp = base.as<prim::RampObj>()) {
         auto base_lanes_opt = AsConstInt(base_ramp->lanes);
         ICHECK(base_lanes_opt.has_value());
-        if (analyzer_->CanProve(
-                base_ramp->stride ==
-                stride * MakeConst(stride.ty(), *base_lanes_opt))) {
+        if (analyzer_->CanProve(base_ramp->stride ==
+                                stride *
+                                    MakeConst(stride.ty(), *base_lanes_opt))) {
           return prim::Ramp(base_ramp->base, stride,
                             IntImm::Int32(*op_lanes_opt * *base_lanes_opt),
                             op->loc);
@@ -354,12 +341,10 @@ class TLVectorizer : public tirx::StmtExprMutator {
     if (cond.ty().IsScalar()) {
       int lanes = std::max(GetLanesOrVScaleFactor(t.ty()),
                            GetLanesOrVScaleFactor(f.ty()));
-      bool is_scalable =
-          t.ty().IsScalableVector() || f.ty().IsScalableVector();
-      return prim::Select(std::move(cond),
-                          BroadcastTo(std::move(t), lanes, is_scalable),
-                          BroadcastTo(std::move(f), lanes, is_scalable),
-                          op->loc);
+      bool is_scalable = t.ty().IsScalableVector() || f.ty().IsScalableVector();
+      return prim::Select(
+          std::move(cond), BroadcastTo(std::move(t), lanes, is_scalable),
+          BroadcastTo(std::move(f), lanes, is_scalable), op->loc);
     }
     int lanes = std::max({GetLanesOrVScaleFactor(cond.ty()),
                           GetLanesOrVScaleFactor(t.ty()),
@@ -371,16 +356,15 @@ class TLVectorizer : public tirx::StmtExprMutator {
                         BroadcastTo(std::move(f), lanes, is_scalable), op->loc);
   }
 
-  UnchangedOr<PrimExpr> Mutate_(const prim::CastObj *op,
-                                InplaceMode m) final {
+  UnchangedOr<PrimExpr> Mutate_(const prim::CastObj *op, InplaceMode m) final {
     PrimExpr value = Mutate(op->value, m).ValueOrUnchanged(op->value);
     if (value.same_as(op->value)) {
       return ffi::Unchanged();
     }
     PrimType op_ty = op->ty.as_or_throw<PrimType>();
-    PrimType new_ty = WithLanesOrVScaleFactor(
-        op_ty, GetLanesOrVScaleFactor(value.ty()),
-        value.ty().IsScalableVector());
+    PrimType new_ty =
+        WithLanesOrVScaleFactor(op_ty, GetLanesOrVScaleFactor(value.ty()),
+                                value.ty().IsScalableVector());
     return prim::Cast(new_ty, std::move(value), op->loc);
   }
 
@@ -440,15 +424,18 @@ class TLVectorizer : public tirx::StmtExprMutator {
             need_scalarize_ = true;
             return ffi::Unchanged();
           }
-          if (!new_arg.same_as(pe.value())) changed = true;
+          if (!new_arg.same_as(pe.value()))
+            changed = true;
           new_args.push_back(std::move(new_arg));
         } else {
           Expr new_arg = Mutate(arg, m).ValueOrUnchanged(arg);
-          if (!new_arg.same_as(arg)) changed = true;
+          if (!new_arg.same_as(arg))
+            changed = true;
           new_args.push_back(std::move(new_arg));
         }
       }
-      if (!changed) return ffi::Unchanged();
+      if (!changed)
+        return ffi::Unchanged();
       return Call(op->ty, op->op, std::move(new_args), op->attrs, op->ty_args,
                   op->loc);
     }
@@ -471,28 +458,29 @@ class TLVectorizer : public tirx::StmtExprMutator {
                 std::move(new_args), op->attrs, op->ty_args, op->loc);
   }
 
-  UnchangedOr<PrimExpr> Mutate_(const TensorLoadObj *op,
-                                InplaceMode m) final {
+  UnchangedOr<PrimExpr> Mutate_(const TensorLoadObj *op, InplaceMode m) final {
     Array<PrimExpr> indices;
     indices.reserve(op->indices.size());
     bool changed = false;
     for (const PrimExpr &idx : op->indices) {
       PrimExpr new_idx = Mutate(idx, m).ValueOrUnchanged(idx);
-      if (!new_idx.same_as(idx)) changed = true;
+      if (!new_idx.same_as(idx))
+        changed = true;
       indices.push_back(std::move(new_idx));
     }
-    if (!changed) return ffi::Unchanged();
+    if (!changed)
+      return ffi::Unchanged();
     return TensorLoad(op->source, std::move(indices), op->loc);
   }
 
-  UnchangedOr<Stmt> Mutate_(const TensorStoreObj *op,
-                            InplaceMode m) final {
+  UnchangedOr<Stmt> Mutate_(const TensorStoreObj *op, InplaceMode m) final {
     Array<PrimExpr> indices;
     indices.reserve(op->indices.size());
     bool indices_changed = false;
     for (const PrimExpr &idx : op->indices) {
       PrimExpr new_idx = Mutate(idx, m).ValueOrUnchanged(idx);
-      if (!new_idx.same_as(idx)) indices_changed = true;
+      if (!new_idx.same_as(idx))
+        indices_changed = true;
       indices.push_back(std::move(new_idx));
     }
     PrimExpr value = Mutate(op->value, m).ValueOrUnchanged(op->value);
@@ -520,17 +508,16 @@ class TLVectorizer : public tirx::StmtExprMutator {
         << total_lanes
         << " lanes of storage location by changing the last index.";
     int last_index_lanes = total_lanes / other_index_lanes;
-    indices.Set(indices.size() - 1,
-                BroadcastTo(indices.back(), last_index_lanes,
-                            is_last_index_scalable));
-    return TensorStore(op->dest, std::move(indices),
-                       BroadcastTo(std::move(value), total_lanes,
-                                   is_last_index_scalable),
-                       op->loc);
+    indices.Set(
+        indices.size() - 1,
+        BroadcastTo(indices.back(), last_index_lanes, is_last_index_scalable));
+    return TensorStore(
+        op->dest, std::move(indices),
+        BroadcastTo(std::move(value), total_lanes, is_last_index_scalable),
+        op->loc);
   }
 
-  UnchangedOr<PrimExpr> Mutate_(const prim::LetObj *op,
-                                InplaceMode m) final {
+  UnchangedOr<PrimExpr> Mutate_(const prim::LetObj *op, InplaceMode m) final {
     PrimExpr value = Mutate(op->value, m).ValueOrUnchanged(op->value);
     auto it = let_var_map_.find(op->var.get());
     if (it != let_var_map_.end()) {
@@ -587,8 +574,8 @@ class TLVectorizer : public tirx::StmtExprMutator {
         Mutate(op->then_case, m).ValueOrUnchanged(op->then_case);
     Optional<SeqStmt> else_case = std::nullopt;
     if (op->else_case.has_value()) {
-      else_case =
-          Mutate(op->else_case.value(), m).ValueOrUnchanged(op->else_case.value());
+      else_case = Mutate(op->else_case.value(), m)
+                      .ValueOrUnchanged(op->else_case.value());
     }
     if (condition.same_as(op->condition) && then_case.same_as(op->then_case) &&
         else_case.same_as(op->else_case)) {
@@ -642,7 +629,7 @@ class TLVectorizer : public tirx::StmtExprMutator {
     return Bind(op->var, std::move(value), op->loc);
   }
 
- private:
+private:
   UnchangedOr<Expr> MutateIfThenElseExpr_(const CallObj *op, InplaceMode m) {
     PrimExpr orig_cond = op->args[0].as_or_throw<PrimExpr>();
     PrimExpr cond = Mutate(orig_cond, m).ValueOrUnchanged(orig_cond);
@@ -703,7 +690,8 @@ class TLVectorizer : public tirx::StmtExprMutator {
       if (auto opt = kv.second.as<PrimExpr>()) {
         PrimExpr new_v = Mutate(opt.value(), m).ValueOrUnchanged(opt.value());
         new_annos.Set(kv.first, new_v);
-        if (!new_v.same_as(opt.value())) annotations_changed = true;
+        if (!new_v.same_as(opt.value()))
+          annotations_changed = true;
       } else {
         new_annos.Set(kv.first, kv.second);
       }
@@ -736,10 +724,12 @@ class TLVectorizer : public tirx::StmtExprMutator {
     Map<Var, PrimExpr> zero_sub{{Var(var_), MakeZero(var_.ty())}};
     for (const PrimExpr &index : load->indices) {
       PrimExpr new_index = analyzer_->Simplify(SubstituteMap(index, zero_sub));
-      if (!new_index.same_as(index)) changed = true;
+      if (!new_index.same_as(index))
+        changed = true;
       new_indices.push_back(std::move(new_index));
     }
-    if (!changed) return ffi::Unchanged();
+    if (!changed)
+      return ffi::Unchanged();
     TensorLoad new_load(load->source, std::move(new_indices), load->loc);
     return Call(op->ty, op->op, {std::move(new_load)}, op->attrs, op->ty_args,
                 op->loc);
@@ -784,10 +774,12 @@ class TLVectorizer : public tirx::StmtExprMutator {
       for (const PrimExpr &index : load->indices) {
         PrimExpr new_index =
             analyzer_->Simplify(SubstituteMap(index, zero_sub));
-        if (!new_index.same_as(index)) changed = true;
+        if (!new_index.same_as(index))
+          changed = true;
         new_indices.push_back(std::move(new_index));
       }
-      if (!changed) return ffi::Unchanged();
+      if (!changed)
+        return ffi::Unchanged();
       TensorLoad new_load(load->source, std::move(new_indices), load->loc);
       Array<Expr> new_args = op->args;
       new_args.Set(0, std::move(new_load));
@@ -848,8 +840,8 @@ class TLVectorizer : public tirx::StmtExprMutator {
         }
         ICHECK(elem_dtype.has_value() && !elem_dtype.value().IsVoid())
             << "Cannot determine element dtype for atomic destination: " << dst;
-        max_vec_size = GetMaxAtomicVectorSize(elem_dtype.value(), scope,
-                                              target_.value());
+        max_vec_size =
+            GetMaxAtomicVectorSize(elem_dtype.value(), scope, target_.value());
       } else {
         LOG(FATAL) << "Unsupported atomic destination: " << dst;
       }
@@ -903,8 +895,10 @@ class TLVectorizer : public tirx::StmtExprMutator {
     if (!dst_elem_bits.has_value() || !src_elem_bits.has_value()) {
       return std::nullopt;
     }
-    int dst_total_bits = static_cast<int>(*scalar_count) * dst_elem_bits.value();
-    int src_total_bits = static_cast<int>(*scalar_count) * src_elem_bits.value();
+    int dst_total_bits =
+        static_cast<int>(*scalar_count) * dst_elem_bits.value();
+    int src_total_bits =
+        static_cast<int>(*scalar_count) * src_elem_bits.value();
     ICHECK_EQ(dst_total_bits, src_total_bits)
         << "tl.ptx_cp_async requires src/dst transfer widths to match, but got "
         << dst_total_bits << " vs " << src_total_bits << " bits";
@@ -933,7 +927,8 @@ class TLVectorizer : public tirx::StmtExprMutator {
     auto lanes_opt = AsConstInt(var_lanes_);
     if (!lanes_opt.has_value() || *lanes_opt <= 1) {
       Array<Expr> new_args{dst, src, count};
-      if (predicate.has_value()) new_args.push_back(predicate.value());
+      if (predicate.has_value())
+        new_args.push_back(predicate.value());
       return Call(op->ty, op->op, std::move(new_args), op->attrs, op->ty_args,
                   op->loc);
     }
@@ -970,7 +965,8 @@ class TLVectorizer : public tirx::StmtExprMutator {
   }
 
   Array<PrimExpr> MutateArray(Array<PrimExpr> arr, int *p_lanes) {
-    if (arr.empty()) return arr;
+    if (arr.empty())
+      return arr;
     int &lanes = *p_lanes;
     bool changed = false;
     std::vector<PrimExpr> new_arr;
@@ -978,7 +974,8 @@ class TLVectorizer : public tirx::StmtExprMutator {
     for (const PrimExpr &old_elem : arr) {
       PrimExpr new_elem =
           Mutate(old_elem, InplaceMode::kDisallow).ValueOrUnchanged(old_elem);
-      if (!new_elem.same_as(old_elem)) changed = true;
+      if (!new_elem.same_as(old_elem))
+        changed = true;
       lanes = std::max(lanes, new_elem.ty().lanes());
       new_arr.push_back(std::move(new_elem));
     }
@@ -988,7 +985,8 @@ class TLVectorizer : public tirx::StmtExprMutator {
         changed = true;
       }
     }
-    if (!changed) return arr;
+    if (!changed)
+      return arr;
     return Array<PrimExpr>(new_arr);
   }
 
@@ -1050,7 +1048,7 @@ class TLVectorizer : public tirx::StmtExprMutator {
 };
 
 class LoopVectorizer : public StmtExprMutator {
- public:
+public:
   using StmtExprMutator::Mutate;
   using StmtExprMutator::Mutate_;
 
@@ -1058,12 +1056,12 @@ class LoopVectorizer : public StmtExprMutator {
       : target_(std::move(target)) {}
 
   UnchangedOr<Any> Mutate(AnyView input, InplaceMode inplace_mode) override {
-    if (input.as<ExprObj>()) return ffi::Unchanged();
+    if (input.as<ExprObj>())
+      return ffi::Unchanged();
     return StmtExprMutator::Mutate(input, inplace_mode);
   }
 
-  UnchangedOr<Stmt> Mutate_(const ForObj *op,
-                            InplaceMode inplace_mode) final {
+  UnchangedOr<Stmt> Mutate_(const ForObj *op, InplaceMode inplace_mode) final {
     if (op->kind == ForKind::kVectorized) {
       PrimExpr extent = Range::GetExtentFromBeginEnd(op->begin, op->end);
       auto extent_val = AsConstInt(extent);
@@ -1083,22 +1081,22 @@ class LoopVectorizer : public StmtExprMutator {
     return StmtExprMutator::Mutate_(op, inplace_mode);
   }
 
- private:
+private:
   Optional<Target> target_;
 };
 
 class VectorizeSkipper : public StmtExprMutator {
- public:
+public:
   using StmtExprMutator::Mutate;
   using StmtExprMutator::Mutate_;
 
   UnchangedOr<Any> Mutate(AnyView input, InplaceMode inplace_mode) override {
-    if (input.as<ExprObj>()) return ffi::Unchanged();
+    if (input.as<ExprObj>())
+      return ffi::Unchanged();
     return StmtExprMutator::Mutate(input, inplace_mode);
   }
 
-  UnchangedOr<Stmt> Mutate_(const ForObj *op,
-                            InplaceMode inplace_mode) final {
+  UnchangedOr<Stmt> Mutate_(const ForObj *op, InplaceMode inplace_mode) final {
     auto res = StmtExprMutator::Mutate_(op, inplace_mode);
     For loop = res.IsUnchanged()
                    ? GetRef<For>(op)
@@ -1112,7 +1110,7 @@ class VectorizeSkipper : public StmtExprMutator {
   }
 };
 
-}  // namespace
+} // namespace
 
 Stmt SkipVectorize(Stmt stmt) {
   auto skipper = ffi::make_object<VectorizeSkipper>();
@@ -1152,5 +1150,5 @@ TVM_FFI_STATIC_INIT_BLOCK() {
       [](bool enable_vectorize) { return VectorizeLoop(enable_vectorize); });
 }
 
-}  // namespace tl
-}  // namespace tvm
+} // namespace tl
+} // namespace tvm

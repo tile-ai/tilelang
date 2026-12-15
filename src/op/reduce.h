@@ -94,8 +94,8 @@ public:
       dst{ffi::UnsafeInit{}}; ///< Source and destination tensors
   // Original regions used to construct this op
   TensorRegion srcRegion_{ffi::UnsafeInit{}}, dstRegion_{ffi::UnsafeInit{}};
-  int dim{0};      ///< Dimension to reduce along
-  ReduceType type; ///< Type of reduction operation
+  int dim{0};        ///< Dimension to reduce along
+  ReduceType type;   ///< Type of reduction operation
   bool clear{false}; ///< Whether to clear destination before reduction
   int batch{1};      ///< Number of output elements per batched AllReduce
   bool nan_propagate{false}; ///< For fp16/bf16 max/min/absmax: propagate NaN

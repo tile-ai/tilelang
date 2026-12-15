@@ -17,11 +17,11 @@ using namespace tirx;
 
 class MergeIfStmtRewriter;
 
-TL_DLL tirx::Function MergeIfStmtSubstitute(tirx::Function& f);
+TL_DLL tirx::Function MergeIfStmtSubstitute(tirx::Function &f);
 
 TL_DLL Stmt ApplyMergeIfStmt(Stmt stmt);
 
-}  // namespace tl
-}  // namespace tvm
+} // namespace tl
+} // namespace tvm
 
-#endif  // TVM_TL_TRANSFORM_MERGE_IF_STMT_H_
+#endif // TVM_TL_TRANSFORM_MERGE_IF_STMT_H_

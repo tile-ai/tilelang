@@ -67,12 +67,12 @@ public:
 
   static void RegisterReflection() {
     namespace refl = tvm::ffi::reflection;
-    refl::ObjectDef<AscendRemoveNoOpConfigObj>()
-        .def_ro("max_simplification_steps",
-                &AscendRemoveNoOpConfigObj::max_simplification_steps,
-                "If non-zero, RewriteSimplifier throws an error after this "
-                "many steps. Intended for debugging and testing.",
-                refl::DefaultValue(0));
+    refl::ObjectDef<AscendRemoveNoOpConfigObj>().def_ro(
+        "max_simplification_steps",
+        &AscendRemoveNoOpConfigObj::max_simplification_steps,
+        "If non-zero, RewriteSimplifier throws an error after this "
+        "many steps. Intended for debugging and testing.",
+        refl::DefaultValue(0));
   }
 
   TVM_FFI_DECLARE_OBJECT_INFO_FINAL("tl.transform.AscendRemoveNoOpConfig",
@@ -198,7 +198,8 @@ public:
   static Stmt Apply(Stmt stmt, const sym::ConstraintContext &context,
                     int64_t max_simplification_steps,
                     const VarSet &dead_allocations) {
-    auto visitor = ffi::make_object<AscendNoOpRemover>(context, dead_allocations);
+    auto visitor =
+        ffi::make_object<AscendNoOpRemover>(context, dead_allocations);
     if (max_simplification_steps > 0) {
       visitor->GetSyncedAnalyzer()->rewrite_simplify.SetMaximumRewriteSteps(
           max_simplification_steps);
@@ -305,8 +306,8 @@ private:
         return Stmt(If(op->condition, op->then_case, std::nullopt, op->loc));
       }
       if (no_op_then) {
-        return Stmt(If(!op->condition, op->else_case.value(), std::nullopt,
-                       op->loc));
+        return Stmt(
+            If(!op->condition, op->else_case.value(), std::nullopt, op->loc));
       }
       return stmt;
     }
@@ -324,7 +325,8 @@ private:
       return Stmt(Evaluate(0, op->loc));
     }
 
-    var_range_map_.Set(op->var, sym::IntSet::FromRange(Range(op->begin, op->end)));
+    var_range_map_.Set(op->var,
+                       sym::IntSet::FromRange(Range(op->begin, op->end)));
     Stmt stmt = Parent::Mutate_(op, inplace_mode)
                     .ValueOrUnchanged(ffi::GetRef<Stmt>(op));
     var_range_map_.erase(op->var);
@@ -335,16 +337,16 @@ private:
     if (prim::IsZero(Range::GetExtentFromBeginEnd(op->begin, op->end))) {
       return Stmt(Evaluate(0, op->loc));
     }
-    return tirx::IsNoOp(op->body)
-               ? MakeEvaluate({op->begin, op->end, op->step})
-               : stmt;
+    return tirx::IsNoOp(op->body) ? MakeEvaluate({op->begin, op->end, op->step})
+                                  : stmt;
   }
 
   ffi::UnchangedOr<Stmt> Mutate_(const EvaluateObj *op,
                                  ffi::InplaceMode inplace_mode) final {
     (void)inplace_mode;
-    return HasSideEffect(op->value) ? ffi::Unchanged()
-                                    : ffi::UnchangedOr<Stmt>(Evaluate(0, op->loc));
+    return HasSideEffect(op->value)
+               ? ffi::Unchanged()
+               : ffi::UnchangedOr<Stmt>(Evaluate(0, op->loc));
   }
 
   ffi::UnchangedOr<Stmt> Mutate_(const TensorStoreObj *op,
@@ -436,8 +438,7 @@ tvm::transform::Pass AscendRemoveNoOp() {
   auto pass_func = [](tirx::Function func, const IRModule &mod,
                       const PassContext &ctx) {
     (void)mod;
-    auto config =
-        ctx->GetConfig<AscendRemoveNoOpConfig>("tl.AscendRemoveNoOp");
+    auto config = ctx->GetConfig<AscendRemoveNoOpConfig>("tl.AscendRemoveNoOp");
     int64_t max_simplification_steps =
         config.has_value() ? config.value()->max_simplification_steps : 0;
 
@@ -450,9 +451,9 @@ tvm::transform::Pass AscendRemoveNoOp() {
       for (const Var &v : dead_allocations) {
         all_dead_allocations.insert(v);
       }
-      Stmt next_body = AscendNoOpRemover::Apply(
-          cur_body, analyzer->GetConstraintContext(),
-          max_simplification_steps, dead_allocations);
+      Stmt next_body =
+          AscendNoOpRemover::Apply(cur_body, analyzer->GetConstraintContext(),
+                                   max_simplification_steps, dead_allocations);
       if (next_body.same_as(cur_body) && dead_allocations.empty()) {
         break;
       }

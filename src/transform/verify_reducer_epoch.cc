@@ -55,7 +55,7 @@ namespace {
 enum class EpochState : int { kAllocated = 0, kActive = 1, kFinalized = 2 };
 
 class ReducerEpochVerifier : public StmtExprVisitor {
- public:
+public:
   using StmtExprVisitor::Visit;
   using StmtExprVisitor::Visit_;
 
@@ -76,7 +76,7 @@ class ReducerEpochVerifier : public StmtExprVisitor {
     }
   }
 
- private:
+private:
   // ---- allocation / annotation collection -------------------------------
 
   Optional<VisitInterrupt> Visit_(const RegionStmtObj *op) final {
@@ -96,7 +96,8 @@ class ReducerEpochVerifier : public StmtExprVisitor {
     // Visit operands and body without visiting op->attrs (which holds the
     // reducer_info_v2 map keyed by reducer TensorVars).
     for (const Expr &arg : op->args) {
-      if (auto intr = Visit(arg)) return intr;
+      if (auto intr = Visit(arg))
+        return intr;
     }
     return Visit(op->body);
   }
@@ -151,7 +152,8 @@ class ReducerEpochVerifier : public StmtExprVisitor {
   }
 
   Optional<VisitInterrupt> Visit_(const IfObj *op) final {
-    if (auto intr = Visit(op->condition)) return intr;
+    if (auto intr = Visit(op->condition))
+      return intr;
     ctx_stack_.push_back({op, 0});
     if (auto intr = Visit(op->then_case)) {
       ctx_stack_.pop_back();
@@ -168,7 +170,8 @@ class ReducerEpochVerifier : public StmtExprVisitor {
   }
 
   Optional<VisitInterrupt> Visit_(const WhileObj *op) final {
-    if (auto intr = Visit(op->condition)) return intr;
+    if (auto intr = Visit(op->condition))
+      return intr;
     ctx_stack_.push_back({op, 0});
     auto intr = Visit(op->body);
     ctx_stack_.pop_back();
@@ -202,7 +205,8 @@ class ReducerEpochVerifier : public StmtExprVisitor {
       state = EpochState::kActive;
       // The optional init value is an ordinary read expression.
       for (size_t i = 1; i < op->args.size(); ++i) {
-        if (auto intr = Visit(op->args[i])) return intr;
+        if (auto intr = Visit(op->args[i]))
+          return intr;
       }
       return std::nullopt;
     }
@@ -234,7 +238,8 @@ class ReducerEpochVerifier : public StmtExprVisitor {
       // reads; the target TensorLoad itself is an update descriptor, not a
       // load of the reducer (visiting it would trip the illegal-read check).
       for (const auto &index : load->indices) {
-        if (auto intr = Visit(index)) return intr;
+        if (auto intr = Visit(index))
+          return intr;
       }
       return Visit(op->args[1]);
     }
@@ -259,7 +264,7 @@ class ReducerEpochVerifier : public StmtExprVisitor {
         LOG(FATAL) << "double T.finalize_reducer on reducer `" << var << "`.";
       }
       state = EpochState::kFinalized;
-      return std::nullopt;  // both region args consumed
+      return std::nullopt; // both region args consumed
     }
     return StmtExprVisitor::Visit_(op);
   }
@@ -345,7 +350,7 @@ class ReducerEpochVerifier : public StmtExprVisitor {
                << ": expected a tl.region / TensorRegion argument wrapping a "
                   "buffer, got "
                << arg;
-    return Var(ffi::UnsafeInit{});  // unreachable
+    return Var(ffi::UnsafeInit{}); // unreachable
   }
 
   void RequireReducer(const Var &var, const char *who) const {
@@ -363,7 +368,7 @@ class ReducerEpochVerifier : public StmtExprVisitor {
   int parallel_depth_ = 0;
 };
 
-}  // namespace
+} // namespace
 
 using namespace tirx::transform;
 
@@ -383,5 +388,5 @@ TVM_FFI_STATIC_INIT_BLOCK() {
   refl::GlobalDef().def("tl.transform.VerifyReducerEpoch", VerifyReducerEpoch);
 }
 
-}  // namespace tl
-}  // namespace tvm
+} // namespace tl
+} // namespace tvm

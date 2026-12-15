@@ -36,9 +36,9 @@
 #include "op/builtin.h"
 #include "op/copy.h"
 #include "op/operator.h"
+#include "op/tl_ops.h"
 #include "op/utils.h"
 #include "support/analyzer_context.h"
-#include "op/tl_ops.h"
 #include "support/prim_expr_utils.h"
 #include "transform/common/access_ptr_utils.h"
 #include "transform/common/attr.h"
@@ -232,14 +232,15 @@ public:
             IsL0CBuffer(buffer)) ||
           !collector->owners.count(root))
         continue;
-      auto views = rewriter->matrix_views_.Get(root).value_or(Array<TensorVar>{});
+      auto views =
+          rewriter->matrix_views_.Get(root).value_or(Array<TensorVar>{});
       views.push_back(buffer);
       rewriter->matrix_views_.Set(root, views);
     }
     Map<Var, PrimExpr> storage_bits;
     for (const auto &[var, owner] : collector->owners) {
-      if (collector->layouts.count(owner) || rewriter->matrix_views_.count(var) ||
-          IsFragmentBuffer(owner))
+      if (collector->layouts.count(owner) ||
+          rewriter->matrix_views_.count(var) || IsFragmentBuffer(owner))
         continue;
       // An unannotated memory owner keeps its ordinary allocation size.
       // A view annotation must not silently enlarge that storage.
@@ -281,9 +282,8 @@ public:
     }
     if (rewriter->buffers_.empty())
       return func;
-    Stmt new_body =
-        rewriter->Mutate(func->body, InplaceMode::kDisallow)
-            .ValueOrUnchanged(func->body);
+    Stmt new_body = rewriter->Mutate(func->body, InplaceMode::kDisallow)
+                        .ValueOrUnchanged(func->body);
     auto *f_ptr = func.CopyOnWrite();
     f_ptr->body = std::move(new_body);
     if (f_ptr->attrs.defined()) {
@@ -560,9 +560,9 @@ private:
         rewritten->dst.dtype().bits() * rewritten->dst.dtype().lanes();
     PrimExpr dst_row_stride_bytes = analyzer_ctx.Simplify(
         AscendMTEBytesFromElements(dst_row_stride, dst_elem_bits));
-    PrimExpr stride_remainder = tvm::floormod(
-        dst_row_stride_bytes,
-        MakeConst(dst_row_stride_bytes.ty(), kFixpipeAlignmentBytes));
+    PrimExpr stride_remainder =
+        tvm::floormod(dst_row_stride_bytes, MakeConst(dst_row_stride_bytes.ty(),
+                                                      kFixpipeAlignmentBytes));
     // The descriptor's stride must be aligned even for a single-row copy.
     if (!analyzer_ctx.CanProveEqual(stride_remainder, 0)) {
       LOG(WARNING) << "Ascend L0C->UB copy: destination "
@@ -651,12 +651,12 @@ private:
     dst_ranges.Set(dst_inner_axis,
                    pad_range(dst_ranges[dst_inner_axis], padded_dst));
     Array<Expr> args = call->args;
-    args.Set(0, MakeRegion_(
-                    TensorRegion(rewritten->src, src_ranges, TensorRegionType()),
-                    args[0]));
-    args.Set(1, MakeRegion_(
-                    TensorRegion(rewritten->dst, dst_ranges, TensorRegionType()),
-                    args[1]));
+    args.Set(0, MakeRegion_(TensorRegion(rewritten->src, src_ranges,
+                                         TensorRegionType()),
+                            args[0]));
+    args.Set(1, MakeRegion_(TensorRegion(rewritten->dst, dst_ranges,
+                                         TensorRegionType()),
+                            args[1]));
     return Call(call->ty, call->op, std::move(args), call->attrs, call->ty_args,
                 call->loc);
   }
@@ -749,8 +749,10 @@ private:
     }
     auto no_conflict = [](const Var &, const auto &, const auto &) {};
     changed |= RemapVarMapAttr<String>(&dict, kDtypeTagsAttr, no_conflict);
-    changed |= RemapVarMapAttr<PrimExpr>(&dict, attr::kSafeValueMap, no_conflict);
-    changed |= RemapVarMapAttr<PrimExpr>(&dict, attr::kLocalVarInit, no_conflict);
+    changed |=
+        RemapVarMapAttr<PrimExpr>(&dict, attr::kSafeValueMap, no_conflict);
+    changed |=
+        RemapVarMapAttr<PrimExpr>(&dict, attr::kLocalVarInit, no_conflict);
     changed |=
         RemapVarMapAttr<String>(&dict, "tl.simd_pointer_dtypes", no_conflict);
     changed |= RemapVarMapAttr<String>(&dict, attr::kVmiAllocKind, no_conflict);
@@ -792,7 +794,8 @@ private:
         }
       }
       if (any_remapped) {
-        dict.Set(kBufferAddresses, RemapBufferAddresses(addrs, BuildVarRemap()));
+        dict.Set(kBufferAddresses,
+                 RemapBufferAddresses(addrs, BuildVarRemap()));
         changed = true;
       }
     }
@@ -815,7 +818,8 @@ private:
         }
       }
       if (any_remapped) {
-        dict.Set(kBufferAliasMap, RemapBufferAliasMap(aliases, BuildVarRemap()));
+        dict.Set(kBufferAliasMap,
+                 RemapBufferAliasMap(aliases, BuildVarRemap()));
         changed = true;
       }
     }
@@ -859,9 +863,8 @@ private:
   UnchangedOr<Stmt> Mutate_(const ForObj *op, InplaceMode mode) final {
     auto base = Parent::Mutate_(op, mode);
     const bool base_unchanged = base.IsUnchanged();
-    For loop = std::move(base)
-                   .ValueOrUnchanged(GetRef<Stmt>(op))
-                   .as_or_throw<For>();
+    For loop =
+        std::move(base).ValueOrUnchanged(GetRef<Stmt>(op)).as_or_throw<For>();
     if (!remapped_vars_.empty()) {
       if (auto eligible = loop->annotations.Get(kMultiBufferEligible)) {
         Array<Var> new_arr;
@@ -940,10 +943,9 @@ private:
     if (IsAscendCopyCall(op)) {
       AnalyzerContext analyzer_ctx = MakeAnalyzerContext();
       Copy copy(op->args, GetCallAnnotations(op));
-      Call call =
-          Parent::Mutate_(op, mode)
-              .ValueOrUnchanged(GetRef<Expr>(op))
-              .as_or_throw<Call>();
+      Call call = Parent::Mutate_(op, mode)
+                      .ValueOrUnchanged(GetRef<Expr>(op))
+                      .as_or_throw<Call>();
       if (IsL1Buffer(copy->src) &&
           (IsL0ABuffer(copy->dst) || IsL0BBuffer(copy->dst) ||
            IsL0SFBuffer(copy->dst)))
@@ -1012,18 +1014,18 @@ private:
             for (int i = static_cast<int>(matrix.shape().size()) - 1; i >= 0;
                  --i) {
               PrimExpr dim = prim::cast(matrix.shape()[i], remaining.ty());
-              indices.Set(i, i == 0 ? remaining : tvm::floormod(remaining, dim));
+              indices.Set(i,
+                          i == 0 ? remaining : tvm::floormod(remaining, dim));
               remaining = tvm::floordiv(remaining, dim);
             }
             // Preserve the caller's extent; only the logical base address
             // changes.
-            return Expr(Call(target.ty()->DataPtrType(), tl::access_ptr(),
-                             {TensorLoad(target, indices),
-                              Mutate(op->args[1], mode).ValueOrUnchanged(
-                                  op->args[1]),
-                              Mutate(op->args[2], mode).ValueOrUnchanged(
-                                  op->args[2])},
-                             op->attrs, op->ty_args, op->loc));
+            return Expr(
+                Call(target.ty()->DataPtrType(), tl::access_ptr(),
+                     {TensorLoad(target, indices),
+                      Mutate(op->args[1], mode).ValueOrUnchanged(op->args[1]),
+                      Mutate(op->args[2], mode).ValueOrUnchanged(op->args[2])},
+                     op->attrs, op->ty_args, op->loc));
           }
         }
       }
@@ -1047,22 +1049,21 @@ private:
         Map<String, Any> stripped_dict = op->attrs->dict;
         stripped_dict.erase(kBufferAliasMap);
         stripped_dict.erase(kL0SFBindings);
-        stripped_region = RegionStmt(
-            op->op, op->args, op->body_params,
-            DictAttrs(std::move(stripped_dict)), op->body, op->result_vars,
-            op->loc);
+        stripped_region = RegionStmt(op->op, op->args, op->body_params,
+                                     DictAttrs(std::move(stripped_dict)),
+                                     op->body, op->result_vars, op->loc);
         target = stripped_region.value().get();
       }
     }
     const bool stripped_attrs = stripped_region.has_value();
-    auto body_res = Parent::Mutate_(
-        target, stripped_attrs ? InplaceMode::kDisallow : mode);
+    auto body_res =
+        Parent::Mutate_(target, stripped_attrs ? InplaceMode::kDisallow : mode);
     const bool body_unchanged = body_res.IsUnchanged();
-    RegionStmt block = std::move(body_res)
-                           .ValueOrUnchanged(stripped_attrs
-                                                 ? Stmt(stripped_region.value())
-                                                 : GetRef<Stmt>(op))
-                           .as_or_throw<RegionStmt>();
+    RegionStmt block =
+        std::move(body_res)
+            .ValueOrUnchanged(stripped_attrs ? Stmt(stripped_region.value())
+                                             : GetRef<Stmt>(op))
+            .as_or_throw<RegionStmt>();
     DictAttrs attrs_to_remap = block->attrs;
     if (stripped_attrs) {
       Map<String, Any> restored_dict =

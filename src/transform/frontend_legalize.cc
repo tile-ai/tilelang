@@ -42,22 +42,24 @@ using namespace tirx;
 namespace {
 
 class LetInliner : public StmtExprMutatorWithConstraintContext {
- public:
+public:
   using StmtExprMutatorWithConstraintContext::Mutate;
   using StmtExprMutatorWithConstraintContext::Mutate_;
 
   static Function Substitute(Function f) {
     auto substituter = ffi::make_object<LetInliner>();
-    auto body_res = substituter->Mutate(
-        f->body, f.unique() ? ffi::InplaceMode::kAllow : ffi::InplaceMode::kDisallow);
+    auto body_res =
+        substituter->Mutate(f->body, f.unique() ? ffi::InplaceMode::kAllow
+                                                : ffi::InplaceMode::kDisallow);
     if (!body_res.UnchangedOrSameAs(f->body)) {
       f.CopyOnWrite()->body = std::move(body_res).ValueUnchecked();
     }
     return f;
   }
 
- private:
-  ffi::UnchangedOr<Stmt> Mutate_(const ForObj* node, ffi::InplaceMode mode) final {
+private:
+  ffi::UnchangedOr<Stmt> Mutate_(const ForObj *node,
+                                 ffi::InplaceMode mode) final {
     if (node->kind == ForKind::kParallel) {
       parallel_for_scope_++;
     }
@@ -68,20 +70,25 @@ class LetInliner : public StmtExprMutatorWithConstraintContext {
     return res;
   }
 
-  ffi::UnchangedOr<Expr> Mutate_(const VarObj* node, ffi::InplaceMode mode) final {
+  ffi::UnchangedOr<Expr> Mutate_(const VarObj *node,
+                                 ffi::InplaceMode mode) final {
     if (def_region_kind() == kTVMFFIDefRegionKindNone) {
       auto it = let_bindings_.find(node);
       if (it != let_bindings_.end()) {
-        // Bound value may be substituted at multiple sites; disallow in-place writes.
-        return Mutate(it->second, ffi::InplaceMode::kDisallow).ValueOrUnchanged(it->second);
+        // Bound value may be substituted at multiple sites; disallow in-place
+        // writes.
+        return Mutate(it->second, ffi::InplaceMode::kDisallow)
+            .ValueOrUnchanged(it->second);
       }
     }
     return StmtExprMutatorWithConstraintContext::Mutate_(node, mode);
   }
 
-  ffi::UnchangedOr<Stmt> Mutate_(const BindObj* node, ffi::InplaceMode mode) final {
-    // Only inline scalar PrimExpr bindings; keep tensor allocations/declarations
-    // and non-primitive pointer/object bindings intact.
+  ffi::UnchangedOr<Stmt> Mutate_(const BindObj *node,
+                                 ffi::InplaceMode mode) final {
+    // Only inline scalar PrimExpr bindings; keep tensor
+    // allocations/declarations and non-primitive pointer/object bindings
+    // intact.
     if (node->var->ty.as<PrimTypeObj>() != nullptr) {
       if (auto prim_val = node->value.as<PrimExpr>()) {
         let_bindings_.insert_or_assign(node->var.get(), prim_val.value());
@@ -91,16 +98,17 @@ class LetInliner : public StmtExprMutatorWithConstraintContext {
     return StmtExprMutatorWithConstraintContext::Mutate_(node, mode);
   }
 
-  ffi::UnchangedOr<PrimExpr> Mutate_(const prim::LetObj* node, ffi::InplaceMode mode) final {
+  ffi::UnchangedOr<PrimExpr> Mutate_(const prim::LetObj *node,
+                                     ffi::InplaceMode mode) final {
     let_bindings_.insert_or_assign(node->var.get(), node->value);
     return Mutate(node->body, mode).ValueOrUnchanged(node->body);
   }
 
   int parallel_for_scope_ = 0;
-  std::unordered_map<const VarObj*, PrimExpr> let_bindings_;
+  std::unordered_map<const VarObj *, PrimExpr> let_bindings_;
 };
 
-}  // namespace
+} // namespace
 
 using namespace tirx::transform;
 
@@ -118,5 +126,5 @@ TVM_FFI_STATIC_INIT_BLOCK() {
   refl::GlobalDef().def("tl.transform.LetInline", LetInline);
 }
 
-}  // namespace tl
-}  // namespace tvm
+} // namespace tl
+} // namespace tvm

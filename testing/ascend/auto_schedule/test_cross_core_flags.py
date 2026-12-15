@@ -268,11 +268,7 @@ def test_alternating_aiv_writers_without_cube_ordering_are_rejected(scope):
 def test_ss_uses_standard_cross_core_sync(packed, to_cube, versions):
     ss = tirx.Var("ss", tirx.TensorType((2,), "uint32", scope="shared.ss"))
     view = tirx.Var("view", tirx.TensorType((1,), "uint64", scope="shared.ss")) if packed else ss
-    decl_view = (
-        ir.Bind(view, ir.Call(ir.Op.get("tirx.decl_tensor"), [ss.data], ty_args=[view.ty], ty=view.ty))
-        if packed
-        else None
-    )
+    decl_view = ir.Bind(view, ir.Call(ir.Op.get("tirx.decl_tensor"), [ss.data], ty_args=[view.ty], ty=view.ty)) if packed else None
     out = tirx.Var("out", tirx.TensorType((2,), "uint32"))
     if to_cube:
         tasks = [unit(ir.TensorStore(ss, [sid], ir.const(7, "uint32")), core=core) for sid, core in enumerate((1, 4))]
@@ -359,9 +355,7 @@ def test_write_clock_cross_core_flags_cover_every_consumer_bank(subcores):
     # The accumulator producer is upstream of this scheduled protocol fixture.
     prepared = transform.PrepareMultiBuffer()(before)
     resolved = transform.ResolveCore()(prepared)
-    updates = [
-        task for task in nodes(resolved, ir.RegionStmt) if "tl.ascend_task" in task.attrs and nodes(task.body, ir.TensorStore)
-    ]
+    updates = [task for task in nodes(resolved, ir.RegionStmt) if "tl.ascend_task" in task.attrs and nodes(task.body, ir.TensorStore)]
     assert {int(task.attrs["tl.ascend_task"]["core_mask"]) for task in updates} == {vector | 2}
     after = transform.InsertSync()(resolved)
     cube_drains = [

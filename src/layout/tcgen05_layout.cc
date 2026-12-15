@@ -321,8 +321,8 @@ Fragment FragmentToTileLang(const cute::Layout &layout) {
   for (int64_t i = 0; i < r; ++i) {
     int64_t size = cute::AsConst(cute::Product(layout->shape[i]));
     PrimVar v("i" + std::to_string(i), dtype);
-    analyzer.Bind(v, Range::FromMinExtent(IntImm::Int32(0),
-                                          IntImm::Int32(size)));
+    analyzer.Bind(v,
+                  Range::FromMinExtent(IntImm::Int32(0), IntImm::Int32(size)));
     shape.push_back(IntImm::Int32(size));
     vars.push_back(v);
     coords.push_back(v);

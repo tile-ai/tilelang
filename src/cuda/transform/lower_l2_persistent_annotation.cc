@@ -71,8 +71,7 @@ public:
     return f;
   }
 
-  UnchangedOr<Stmt> Mutate_(const BindObj *op,
-                            InplaceMode inplace_mode) final {
+  UnchangedOr<Stmt> Mutate_(const BindObj *op, InplaceMode inplace_mode) final {
     if (auto tv = op->var.as<TensorVar>()) {
       var_to_tensor_.Set(op->var, tv.value());
     }

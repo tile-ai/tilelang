@@ -37,9 +37,9 @@
 #include "../target_utils.h"
 #include "ascend/layout/pto_index_analysis.h"
 #include "ascend/layout/pto_parallel_layout.h"
+#include "op/tl_ops.h"
 #include "support/analyzer_context.h"
 #include "support/check.h"
-#include "op/tl_ops.h"
 
 namespace tvm {
 namespace tl {

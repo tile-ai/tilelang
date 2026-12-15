@@ -35,9 +35,7 @@ def test_subcore_selection_preserves_bindings_and_order(active):
     after = transform.LowerScheduledTIR()(before)
     assert tirx.analysis.check_well_formed(after["main"])
     (vector,) = [block for block in nodes(after, ir.RegionStmt) if block.attrs.get("tl.block_name") == "VECTOR"]
-    (selection,) = [
-        node for node in nodes(vector.body, ir.If) if any(var.same_as(sid) for var in nodes(node.condition, ir.Var))
-    ]
+    (selection,) = [node for node in nodes(vector.body, ir.If) if any(var.same_as(sid) for var in nodes(node.condition, ir.Var))]
     assert isinstance(selection.condition, prim.EQ) and int(selection.condition.b) == 0
     analyzer = tvm.sym.Analyzer()
     for subcore, branch in enumerate((selection.then_case, selection.else_case)):

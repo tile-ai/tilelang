@@ -19,9 +19,9 @@ using namespace tirx;
 
 namespace {
 
-ffi::Expected<ffi::Optional<ffi::VisitInterrupt>> VmiCallAttrsVisit(
-    StructuralVisitorWithConstraintContextObj *visitor,
-    ffi::AnyView value) noexcept {
+ffi::Expected<ffi::Optional<ffi::VisitInterrupt>>
+VmiCallAttrsVisit(StructuralVisitorWithConstraintContextObj *visitor,
+                  ffi::AnyView value) noexcept {
   TVM_FFI_S_VISIT_MAYBE_EARLY_RETURN(
       visitor->ffi::StructuralVisitorObj::DefaultVisitExpected(value));
   const auto *self = value.cast<const CallObj *>();
@@ -32,9 +32,9 @@ ffi::Expected<ffi::Optional<ffi::VisitInterrupt>> VmiCallAttrsVisit(
   return std::nullopt;
 }
 
-ffi::Expected<ffi::UnchangedOr<ffi::Any>> VmiCallAttrsMutate(
-    StructuralMutatorWithConstraintContextObj *mutator,
-    ffi::AnyView value) noexcept {
+ffi::Expected<ffi::UnchangedOr<ffi::Any>>
+VmiCallAttrsMutate(StructuralMutatorWithConstraintContextObj *mutator,
+                   ffi::AnyView value) noexcept {
   TVM_FFI_S_MUTATE_ASSIGN_OR_RETURN(
       ffi::UnchangedOr<Call>, mapped_call_u,
       mutator->ffi::StructuralMutatorObj::DefaultMutateExpected(

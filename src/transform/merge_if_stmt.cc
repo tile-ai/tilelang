@@ -24,7 +24,7 @@ using namespace tirx;
 using namespace ffi;
 
 class MergeIfStmtRewriter : public StmtExprMutator {
- public:
+public:
   using StmtExprMutator::Mutate;
   using StmtExprMutator::Mutate_;
 
@@ -42,7 +42,7 @@ class MergeIfStmtRewriter : public StmtExprMutator {
         .ValueOrUnchanged(stmt);
   }
 
- private:
+private:
   void FlattenAppend(const Stmt &s, Array<Stmt> *out) {
     if (const auto *seq = s.as<SeqStmtObj>()) {
       for (const Stmt &e : seq->seq) {
@@ -149,5 +149,5 @@ TVM_FFI_STATIC_INIT_BLOCK() {
   refl::GlobalDef().def("tl.transform.MergeIfStmt", MergeIfStmt);
 }
 
-}  // namespace tl
-}  // namespace tvm
+} // namespace tl
+} // namespace tvm

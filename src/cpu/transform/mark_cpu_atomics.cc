@@ -38,7 +38,7 @@ using namespace tirx::transform;
 namespace {
 
 class AtomicCallFinder : public StmtExprVisitor {
- public:
+public:
   using StmtExprVisitor::Visit;
   using StmtExprVisitor::Visit_;
 

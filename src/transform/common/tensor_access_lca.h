@@ -1,6 +1,7 @@
 /*!
  * \file transform/common/tensor_access_lca.h
- * \brief Lowest common ancestor (LCA) statement analysis for TensorVar accesses.
+ * \brief Lowest common ancestor (LCA) statement analysis for TensorVar
+ * accesses.
  */
 #ifndef TILELANG_TRANSFORM_COMMON_TENSOR_ACCESS_LCA_H_
 #define TILELANG_TRANSFORM_COMMON_TENSOR_ACCESS_LCA_H_
@@ -23,10 +24,10 @@ namespace tl {
  * Returns a map from VarObj* -> const StmtObj* (nullptr when accessed across
  * the entire function body root).
  */
-TL_DLL std::unordered_map<const VarObj*, const StmtObj*> DetectTensorVarAccessLCA(
-    const tirx::Function& func);
+TL_DLL std::unordered_map<const VarObj *, const StmtObj *>
+DetectTensorVarAccessLCA(const tirx::Function &func);
 
-}  // namespace tl
-}  // namespace tvm
+} // namespace tl
+} // namespace tvm
 
-#endif  // TILELANG_TRANSFORM_COMMON_TENSOR_ACCESS_LCA_H_
+#endif // TILELANG_TRANSFORM_COMMON_TENSOR_ACCESS_LCA_H_

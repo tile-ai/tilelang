@@ -35,11 +35,7 @@ def module(buffers, body=None, contract=None, target="ascend", wrap=None, aiv=No
     """
     decls = [tirx.Var(name, tirx.TensorType(shape, dtype, scope)) for name, shape, dtype, scope in buffers]
     allocs = [ir.Bind(buf, ir.Call(ir.Op.get("tirx.alloc_tensor"), [], ty_args=[buf.ty], ty=buf.ty)) for buf in decls]
-    body = (
-        body
-        if body is not None
-        else ir.SeqStmt([*allocs, *[ir.TensorStore(buf, [0], ir.const(0, buf.dtype)) for buf in decls]])
-    )
+    body = body if body is not None else ir.SeqStmt([*allocs, *[ir.TensorStore(buf, [0], ir.const(0, buf.dtype)) for buf in decls]])
     if wrap is not None:
         body = wrap(body)
     by_name = {buf.name: buf for buf in decls}

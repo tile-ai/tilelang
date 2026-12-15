@@ -26,43 +26,42 @@ namespace tvm {
 namespace codegen {
 
 namespace {
-constexpr const char* kCPUNumThreadsAttr = "tl.cpu_num_threads";
-constexpr const char* kNonRestrictParamsAttr = "tl.non_restrict_params";
+constexpr const char *kCPUNumThreadsAttr = "tl.cpu_num_threads";
+constexpr const char *kNonRestrictParamsAttr = "tl.non_restrict_params";
 
-const ForObj* UnwrapSingleFor(const SeqStmt& body) {
+const ForObj *UnwrapSingleFor(const SeqStmt &body) {
   if (body->seq.size() == 1) {
     return body->seq[0].as<ForObj>();
   }
   return nullptr;
 }
-}  // namespace
+} // namespace
 
 using namespace ffi;
 
 CodeGenTileLangC::CodeGenTileLangC() = default;
 
-void CodeGenTileLangC::Init(bool output_ssa, bool emit_asserts, bool emit_fwd_func_decl,
-                            std::string target_str) {
+void CodeGenTileLangC::Init(bool output_ssa, bool emit_asserts,
+                            bool emit_fwd_func_decl, std::string target_str) {
   emit_asserts_ = emit_asserts;
   emit_fwd_func_decl_ = emit_fwd_func_decl;
   preamble_stream_ << "// tilelang target: " << target_str << "\n";
   CodeGenC::Init(output_ssa);
 }
 
-void CodeGenTileLangC::EmitPreamble_(std::ostream& os) const {
+void CodeGenTileLangC::EmitPreamble_(std::ostream &os) const {
   if (uses_half_ || HasImportedC()) {
     os << "#define TL_ENABLE_FP16 1\n";
   }
   os << "#include <tl_templates/cpu/common.h>\n\n";
 }
 
-void CodeGenTileLangC::GenerateForwardFunctionDeclarations(String global_symbol,
-                                                           const Array<Type>& arg_types,
-                                                           const Type& ret_type) {
+void CodeGenTileLangC::GenerateForwardFunctionDeclarations(
+    String global_symbol, const Array<Type> &arg_types, const Type &ret_type) {
   if (!emit_fwd_func_decl_) {
     return;
   }
-  for (const auto& func_already_defined : GetFunctionNames()) {
+  for (const auto &func_already_defined : GetFunctionNames()) {
     if (global_symbol == func_already_defined) {
       return;
     }
@@ -79,15 +78,15 @@ void CodeGenTileLangC::GenerateForwardFunctionDeclarations(String global_symbol,
   fwd_decl_stream << ");\n";
 }
 
-void CodeGenTileLangC::PrintFuncPrefix(std::ostream& os) {
+void CodeGenTileLangC::PrintFuncPrefix(std::ostream &os) {
   os << "#ifdef __cplusplus\n"
      << "extern \"C\"\n"
      << "#endif\n";
 }
 
-void CodeGenTileLangC::PrintType(const Type& t, std::ostream& os) {
-  if (const auto* ptr = t.as<PtrTypeObj>()) {
-    if (const auto* elem = ptr->element_type.as<PrimTypeObj>();
+void CodeGenTileLangC::PrintType(const Type &t, std::ostream &os) {
+  if (const auto *ptr = t.as<PtrTypeObj>()) {
+    if (const auto *elem = ptr->element_type.as<PrimTypeObj>();
         elem != nullptr && ffi::GetRef<PrimType>(elem) == PrimType::Bool()) {
       os << "int8_t*";
       return;
@@ -96,7 +95,7 @@ void CodeGenTileLangC::PrintType(const Type& t, std::ostream& os) {
   CodeGenC::PrintType(t, os);
 }
 
-void CodeGenTileLangC::PrintType(const PrimType& t, std::ostream& os) {
+void CodeGenTileLangC::PrintType(const PrimType &t, std::ostream &os) {
   if (t.IsVoid()) {
     os << "void";
     return;
@@ -114,50 +113,53 @@ void CodeGenTileLangC::PrintType(const PrimType& t, std::ostream& os) {
   bool fail = false;
   if (t.MatchesCode(DLDataTypeCode::kDLFloat)) {
     switch (t.bits()) {
-      case 16:
-        uses_half_ = true;
-        os << "half";
-        break;
-      case 32:
-        os << "float";
-        break;
-      case 64:
-        os << "double";
-        break;
-      default:
-        fail = true;
-        break;
+    case 16:
+      uses_half_ = true;
+      os << "half";
+      break;
+    case 32:
+      os << "float";
+      break;
+    case 64:
+      os << "double";
+      break;
+    default:
+      fail = true;
+      break;
     }
-    if (!fail && lanes == 1) return;
+    if (!fail && lanes == 1)
+      return;
     if (!fail && (lanes >= 2 && lanes <= 16)) {
       os << lanes;
       return;
     }
-  } else if (t.MatchesCode(DLDataTypeCode::kDLUInt) || t.MatchesCode(DLDataTypeCode::kDLInt)) {
+  } else if (t.MatchesCode(DLDataTypeCode::kDLUInt) ||
+             t.MatchesCode(DLDataTypeCode::kDLInt)) {
     if (t.MatchesCode(DLDataTypeCode::kDLUInt)) {
       os << 'u';
     }
     switch (t.bits()) {
-      case 8:
-        os << "int8_t";
-        break;
-      case 16:
-        os << "int16_t";
-        break;
-      case 32:
-        os << "int32_t";
-        break;
-      case 64:
-        os << "int64_t";
-        break;
-      case 1:
-        os << "int32_t";
-        break;
-      default:
-        fail = true;
-        break;
+    case 8:
+      os << "int8_t";
+      break;
+    case 16:
+      os << "int16_t";
+      break;
+    case 32:
+      os << "int32_t";
+      break;
+    case 64:
+      os << "int64_t";
+      break;
+    case 1:
+      os << "int32_t";
+      break;
+    default:
+      fail = true;
+      break;
     }
-    if (!fail && lanes == 1) return;
+    if (!fail && lanes == 1)
+      return;
     if (!fail && (lanes >= 2 && lanes <= 16)) {
       os << lanes;
       return;
@@ -166,7 +168,8 @@ void CodeGenTileLangC::PrintType(const PrimType& t, std::ostream& os) {
   LOG(FATAL) << "Cannot convert type " << t << " to C type";
 }
 
-void CodeGenTileLangC::Dispatch_(const prim::BroadcastObj* op, std::ostream& os) {
+void CodeGenTileLangC::Dispatch_(const prim::BroadcastObj *op,
+                                 std::ostream &os) {
   std::string v = PrintExpr(op->value);
   PrimType dtype = op->ty.as_or_throw<PrimType>();
   int lanes = dtype.lanes();
@@ -174,28 +177,31 @@ void CodeGenTileLangC::Dispatch_(const prim::BroadcastObj* op, std::ostream& os)
   PrintType(dtype, os);
   os << ")(";
   for (int i = 0; i < lanes; ++i) {
-    if (i != 0) os << ", ";
+    if (i != 0)
+      os << ", ";
     os << v;
   }
   os << "))";
 }
 
-void CodeGenTileLangC::AddFunction(const GlobalVar& gvar, const tirx::Function& f) {
+void CodeGenTileLangC::AddFunction(const GlobalVar &gvar,
+                                   const tirx::Function &f) {
   RegisterFunctionName(gvar, f);
   AddFunction(f);
 }
 
-void CodeGenTileLangC::AddFunction(const tirx::Function& f) {
+void CodeGenTileLangC::AddFunction(const tirx::Function &f) {
   this->InitFuncState(f);
   ReserveKeywordsAsUnique();
 
   auto global_symbol = f->GetAttr<String>(tvm::attr::kGlobalSymbol);
-  ICHECK(global_symbol) << "CodeGenC: Expect tirx::Function to have the global_symbol attribute";
+  ICHECK(global_symbol)
+      << "CodeGenC: Expect tirx::Function to have the global_symbol attribute";
   function_names_.push_back(global_symbol.value());
   bool no_alias = f->HasNonzeroAttr(tirx::attr::kNoAlias.name);
-  std::unordered_set<const VarObj*> non_restrict;
+  std::unordered_set<const VarObj *> non_restrict;
   if (auto opt = f->GetAttr<Array<Var>>(kNonRestrictParamsAttr)) {
-    for (const Var& v : opt.value()) {
+    for (const Var &v : opt.value()) {
       non_restrict.insert(v.get());
     }
   }
@@ -208,12 +214,13 @@ void CodeGenTileLangC::AddFunction(const tirx::Function& f) {
   for (size_t i = 0; i < f->params.size(); ++i) {
     Var v = f->params[i];
     std::string vid = AllocVarID(v.get());
-    if (i != 0) stream << ", ";
+    if (i != 0)
+      stream << ", ";
     Type vty = v->ty;
-    if (const auto* tensor_ty = vty.as<tirx::TensorTypeObj>()) {
+    if (const auto *tensor_ty = vty.as<tirx::TensorTypeObj>()) {
       vty = tensor_ty->DataPtrType();
     }
-    if (const auto* ptr = vty.as<PtrTypeObj>()) {
+    if (const auto *ptr = vty.as<PtrTypeObj>()) {
       if (ptr->scope == runtime::MemoryScope::Get("grid_constant")) {
         stream << "__grid_constant__ const ";
         this->PrintType(ptr->element_type, stream);
@@ -225,14 +232,15 @@ void CodeGenTileLangC::AddFunction(const tirx::Function& f) {
         PrintStorageScope(it->second, stream);
       }
       this->PrintType(vty, stream);
-      if (const auto* prim = ptr->element_type.as<PrimTypeObj>()) {
+      if (const auto *prim = ptr->element_type.as<PrimTypeObj>()) {
         RegisterHandleType(v.get(), GetRef<PrimType>(prim));
       }
       if (no_alias && !non_restrict.count(v.get())) {
         PrintRestrict(v, stream);
       }
     } else if (auto prim = vty.as<PrimType>();
-               prim && prim.value().MatchesCode(DLDataTypeCode::kDLOpaqueHandle)) {
+               prim &&
+               prim.value().MatchesCode(DLDataTypeCode::kDLOpaqueHandle)) {
       this->PrintType(vty, stream);
       if (no_alias && !non_restrict.count(v.get())) {
         PrintRestrict(v, stream);
@@ -251,7 +259,7 @@ void CodeGenTileLangC::AddFunction(const tirx::Function& f) {
   this->stream << "}\n\n";
 }
 
-void CodeGenTileLangC::Dispatch_(const CallObj* op, std::ostream& os) {
+void CodeGenTileLangC::Dispatch_(const CallObj *op, std::ostream &os) {
   if (op->op.same_as(tirx::stack_alloca_op())) {
     std::string stack_name = name_supply_->FreshName("stack");
     const std::string type = op->args[0].as_or_throw<StringImm>()->value;
@@ -272,7 +280,8 @@ void CodeGenTileLangC::Dispatch_(const CallObj* op, std::ostream& os) {
     }
     this->PrintIndent();
     if (type == "tvm_ffi_any" || type == "tensormap") {
-      this->stream << "alignas(128) TVMFFIAny " << stack_name << "[" << size << "];\n";
+      this->stream << "alignas(128) TVMFFIAny " << stack_name << "[" << size
+                   << "];\n";
     } else {
       this->stream << "TVMFFIAny " << stack_name << "[" << size << "];\n";
     }
@@ -285,7 +294,7 @@ void CodeGenTileLangC::Dispatch_(const CallObj* op, std::ostream& os) {
   }
 }
 
-void CodeGenTileLangC::Dispatch_(const AssertStmtObj* op) {
+void CodeGenTileLangC::Dispatch_(const AssertStmtObj *op) {
   if (emit_asserts_) {
     std::string cond = PrintExpr(op->condition);
     PrintIndent();
@@ -293,11 +302,11 @@ void CodeGenTileLangC::Dispatch_(const AssertStmtObj* op) {
     int assert_if_scope = this->BeginScope();
     PrintIndent();
     std::string joined_msg;
-    for (const auto& part : op->message_parts) {
+    for (const auto &part : op->message_parts) {
       joined_msg += part->value;
     }
-    stream << "TVMFFIErrorSetRaisedFromCStr(\"RuntimeError\", \"" << StrEscape(joined_msg)
-           << "\");\n";
+    stream << "TVMFFIErrorSetRaisedFromCStr(\"RuntimeError\", \""
+           << StrEscape(joined_msg) << "\");\n";
     PrintIndent();
     stream << "return -1;\n";
     this->EndScope(assert_if_scope);
@@ -306,20 +315,22 @@ void CodeGenTileLangC::Dispatch_(const AssertStmtObj* op) {
   }
 }
 
-void CodeGenTileLangC::Dispatch_(const BindObj* op) {
-  if (const auto* call = op->value.as<CallObj>();
+void CodeGenTileLangC::Dispatch_(const BindObj *op) {
+  if (const auto *call = op->value.as<CallObj>();
       call && call->op.same_as(tirx::alloc_tensor_op())) {
     auto tensor_ty = call->ty_args[0].as_or_throw<tirx::TensorType>();
     std::string vid = AllocVarID(op->var.get());
     this->PrintIndent();
     PrintType(tensor_ty->dtype, stream);
     size_t constant_size = 1;
-    for (const auto& dim : tensor_ty->shape) {
-      const IntImmObj* dim_imm = dim.as<IntImmObj>();
-      ICHECK(dim_imm) << "Can only handle constant size stack allocation for now";
+    for (const auto &dim : tensor_ty->shape) {
+      const IntImmObj *dim_imm = dim.as<IntImmObj>();
+      ICHECK(dim_imm)
+          << "Can only handle constant size stack allocation for now";
       constant_size *= static_cast<size_t>(tl::IntImmVal(dim_imm));
     }
-    ICHECK_GT(constant_size, 0) << "Can only handle constant size stack allocation for now";
+    ICHECK_GT(constant_size, 0)
+        << "Can only handle constant size stack allocation for now";
     stream << ' ' << vid << '[' << constant_size << "];\n";
     RegisterHandleType(op->var.get(), tensor_ty->dtype);
     return;
@@ -327,11 +338,11 @@ void CodeGenTileLangC::Dispatch_(const BindObj* op) {
   CodeGenC::Dispatch_(op);
 }
 
-void CodeGenTileLangC::Dispatch_(const ForObj* op) {
+void CodeGenTileLangC::Dispatch_(const ForObj *op) {
   if (op->kind == ForKind::kParallel && omp_chain_members_.count(op) == 0) {
     auto saved_members = omp_chain_members_;
     int depth = 1;
-    for (const ForObj* child = UnwrapSingleFor(op->body);
+    for (const ForObj *child = UnwrapSingleFor(op->body);
          child && child->kind == ForKind::kParallel;
          child = UnwrapSingleFor(child->body)) {
       omp_chain_members_.insert(child);
@@ -357,15 +368,15 @@ void CodeGenTileLangC::Dispatch_(const ForObj* op) {
   CodeGenC::Dispatch_(op);
 }
 
-void CodeGenTileLangC::Dispatch_(const prim::MinObj* op, std::ostream& os) {
+void CodeGenTileLangC::Dispatch_(const prim::MinObj *op, std::ostream &os) {
   PrintTernaryCondExpr(op, "<", os);
 }
 
-void CodeGenTileLangC::Dispatch_(const prim::MaxObj* op, std::ostream& os) {
+void CodeGenTileLangC::Dispatch_(const prim::MaxObj *op, std::ostream &os) {
   PrintTernaryCondExpr(op, ">", os);
 }
 
-void CodeGenTileLangC::Dispatch_(const FloatImmObj* op, std::ostream& os) {
+void CodeGenTileLangC::Dispatch_(const FloatImmObj *op, std::ostream &os) {
   if (std::isinf(op->value)) {
     std::ostringstream temp;
     if (op->value < 0) {
@@ -383,8 +394,9 @@ void CodeGenTileLangC::Dispatch_(const FloatImmObj* op, std::ostream& os) {
 }
 
 template <typename T>
-inline void CodeGenTileLangC::PrintTernaryCondExpr(const T* op, const char* compare,
-                                                   std::ostream& os) {
+inline void CodeGenTileLangC::PrintTernaryCondExpr(const T *op,
+                                                   const char *compare,
+                                                   std::ostream &os) {
   std::ostringstream temp_a;
   PrintExpr(op->a, temp_a);
   std::string a_id = SSAGetID(temp_a.str(), op->a.ty());
@@ -396,5 +408,5 @@ inline void CodeGenTileLangC::PrintTernaryCondExpr(const T* op, const char* comp
      << "? (" << a_id << ") : (" << b_id << "))";
 }
 
-}  // namespace codegen
-}  // namespace tvm
+} // namespace codegen
+} // namespace tvm

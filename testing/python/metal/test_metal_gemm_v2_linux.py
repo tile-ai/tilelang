@@ -277,7 +277,10 @@ def test_metal_gemm_v2_small_blocks():
 
 def test_metal_gemm_validates_explicit_buffer_strides():
     padded_layout = tvm.tirx.TileLayout.from_iters(
-        [Iter(tvm.ir.IntImm("int32", 16), tvm.ir.IntImm("int32", 32), Axis.m), Iter(tvm.ir.IntImm("int32", 16), tvm.ir.IntImm("int32", 1), Axis.m)],
+        [
+            Iter(tvm.ir.IntImm("int32", 16), tvm.ir.IntImm("int32", 32), Axis.m),
+            Iter(tvm.ir.IntImm("int32", 16), tvm.ir.IntImm("int32", 1), Axis.m),
+        ],
         [],
     )
     padded_buffer = tvm.ir.Var(
@@ -290,7 +293,10 @@ def test_metal_gemm_validates_explicit_buffer_strides():
     assert tvm_ffi.structural_equal(stride, tvm.ir.IntImm("int32", 32))
 
     noncontiguous_layout = tvm.tirx.TileLayout.from_iters(
-        [Iter(tvm.ir.IntImm("int32", 16), tvm.ir.IntImm("int32", 32), Axis.m), Iter(tvm.ir.IntImm("int32", 16), tvm.ir.IntImm("int32", 2), Axis.m)],
+        [
+            Iter(tvm.ir.IntImm("int32", 16), tvm.ir.IntImm("int32", 32), Axis.m),
+            Iter(tvm.ir.IntImm("int32", 16), tvm.ir.IntImm("int32", 2), Axis.m),
+        ],
         [],
     )
     noncontiguous_buffer = tvm.ir.Var(

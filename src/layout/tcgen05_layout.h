@@ -39,7 +39,7 @@ public:
 class Tcgen05Meta : public ffi::ObjectRef {
 public:
   TL_DLL Tcgen05Meta(ffi::String intrinsics_name, cute::Layout tv,
-                      int64_t max_chunks);
+                     int64_t max_chunks);
   TVM_FFI_DEFINE_OBJECT_REF_METHODS_NULLABLE(Tcgen05Meta, ffi::ObjectRef,
                                              Tcgen05MetaNode);
 };
@@ -84,8 +84,8 @@ public:
 class Tcgen05CopyPlan : public ffi::ObjectRef {
 public:
   TL_DLL Tcgen05CopyPlan(cute::Layout fragment, int64_t num_chunks_each_wg,
-                          cute::Layout rest_domain, int64_t num_issues,
-                          int64_t vals_per_issue, int64_t datapaths_per_warp);
+                         cute::Layout rest_domain, int64_t num_issues,
+                         int64_t vals_per_issue, int64_t datapaths_per_warp);
   TVM_FFI_DEFINE_OBJECT_REF_METHODS_NULLABLE(Tcgen05CopyPlan, ffi::ObjectRef,
                                              Tcgen05CopyPlanNode);
 };

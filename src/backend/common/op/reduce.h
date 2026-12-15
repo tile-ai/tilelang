@@ -246,21 +246,18 @@ inline PrimExpr MakeReduce(const ReduceOpNode &op, int vsize,
       PrimExpr abs_rhs = IsUIntType(rhs.ty()) ? rhs : prim::Max(rhs, -rhs);
       return acc + abs_rhs;
     } else if (op.type->IsMax()) {
-      return use_nan_op
-                 ? Call(acc_ty, tl::max_nan(), {acc, rhs})
-                       .as_or_throw<PrimExpr>()
-                 : PrimExpr(prim::Max(acc, rhs));
+      return use_nan_op ? Call(acc_ty, tl::max_nan(), {acc, rhs})
+                              .as_or_throw<PrimExpr>()
+                        : PrimExpr(prim::Max(acc, rhs));
     } else if (op.type->IsMin()) {
-      return use_nan_op
-                 ? Call(acc_ty, tl::min_nan(), {acc, rhs})
-                       .as_or_throw<PrimExpr>()
-                 : PrimExpr(prim::Min(acc, rhs));
+      return use_nan_op ? Call(acc_ty, tl::min_nan(), {acc, rhs})
+                              .as_or_throw<PrimExpr>()
+                        : PrimExpr(prim::Min(acc, rhs));
     } else if (op.type->IsAbsMax()) {
       PrimExpr abs_rhs = IsUIntType(rhs.ty()) ? rhs : prim::Max(rhs, -rhs);
-      return use_nan_op
-                 ? Call(acc_ty, tl::max_nan(), {acc, abs_rhs})
-                       .as_or_throw<PrimExpr>()
-                 : PrimExpr(prim::Max(acc, abs_rhs));
+      return use_nan_op ? Call(acc_ty, tl::max_nan(), {acc, abs_rhs})
+                              .as_or_throw<PrimExpr>()
+                        : PrimExpr(prim::Max(acc, abs_rhs));
     } else if (op.type->IsBitAnd()) {
       return tvm::bitwise_and(acc, rhs);
     } else if (op.type->IsBitOr()) {
@@ -275,8 +272,7 @@ inline PrimExpr MakeReduce(const ReduceOpNode &op, int vsize,
   if (op.type->IsSum()) {
     return Call(acc_ty, tl::add2(), {acc, rhs}).as_or_throw<PrimExpr>();
   } else if (op.type->IsAbsSum()) {
-    PrimExpr abs_rhs =
-        Call(acc_ty, tl::abs2(), {rhs}).as_or_throw<PrimExpr>();
+    PrimExpr abs_rhs = Call(acc_ty, tl::abs2(), {rhs}).as_or_throw<PrimExpr>();
     return Call(acc_ty, tl::add2(), {acc, abs_rhs}).as_or_throw<PrimExpr>();
   } else if (op.type->IsMax()) {
     return Call(acc_ty, use_nan_op ? tl::max2_nan() : tl::max2(), {acc, rhs})
@@ -285,8 +281,7 @@ inline PrimExpr MakeReduce(const ReduceOpNode &op, int vsize,
     return Call(acc_ty, use_nan_op ? tl::min2_nan() : tl::min2(), {acc, rhs})
         .as_or_throw<PrimExpr>();
   } else if (op.type->IsAbsMax()) {
-    PrimExpr abs_rhs =
-        Call(acc_ty, tl::abs2(), {rhs}).as_or_throw<PrimExpr>();
+    PrimExpr abs_rhs = Call(acc_ty, tl::abs2(), {rhs}).as_or_throw<PrimExpr>();
     return Call(acc_ty, use_nan_op ? tl::max2_nan() : tl::max2(),
                 {acc, abs_rhs})
         .as_or_throw<PrimExpr>();
@@ -528,10 +523,12 @@ inline void CheckThreadOwnedStepsProjectable(
       << ", projected_reduce_var=" << projected_reduce_var;
 }
 
-inline std::pair<PrimExpr, LoopVarRange> BuildLocalReduceIterator(
-    const PrimExpr &index_expr, const LoopVarRanges &input_iters,
-    const PrimVar &reduce_var, const std::vector<ThreadReduceStep> &thread_steps,
-    AnalyzerContext *analyzer) {
+inline std::pair<PrimExpr, LoopVarRange>
+BuildLocalReduceIterator(const PrimExpr &index_expr,
+                         const LoopVarRanges &input_iters,
+                         const PrimVar &reduce_var,
+                         const std::vector<ThreadReduceStep> &thread_steps,
+                         AnalyzerContext *analyzer) {
   auto [expr, comp_var, comp_dom] =
       CompressIterator(index_expr, ToVMap(input_iters), reduce_var, analyzer);
   AnalyzerContext proof_analyzer;
@@ -604,15 +601,13 @@ inline PrimExpr MakeUpdate(const ReduceOpNode &op, PrimExpr dst_val,
   } else if (op.type->IsBitXor()) {
     return tvm::bitwise_xor(dst_val, src_val);
   } else if (op.type->IsMax() || op.type->IsAbsMax()) {
-    return use_nan_op
-               ? Call(dst_dt, tl::max_nan(), {dst_val, src_val})
-                     .as_or_throw<PrimExpr>()
-               : PrimExpr(prim::Max(dst_val, src_val));
+    return use_nan_op ? Call(dst_dt, tl::max_nan(), {dst_val, src_val})
+                            .as_or_throw<PrimExpr>()
+                      : PrimExpr(prim::Max(dst_val, src_val));
   } else if (op.type->IsMin()) {
-    return use_nan_op
-               ? Call(dst_dt, tl::min_nan(), {dst_val, src_val})
-                     .as_or_throw<PrimExpr>()
-               : PrimExpr(prim::Min(dst_val, src_val));
+    return use_nan_op ? Call(dst_dt, tl::min_nan(), {dst_val, src_val})
+                            .as_or_throw<PrimExpr>()
+                      : PrimExpr(prim::Min(dst_val, src_val));
   }
   LOG(FATAL) << "Unsupported reduce type: " << op.type->type;
   return dst_val;
@@ -675,10 +670,10 @@ template <typename Impl> struct ReduceLowerer {
     Array<Stmt> stmts;
     Optional<tirx::TensorVar> packed_buffer;
     if (can_pack) {
-      tirx::TensorVar pb(
-          std::string(dst_buffer->name) + "_pack",
-          TensorType(dst_buffer.shape(), dst_buffer.dtype().WithLanes(vsize),
-                     src_buffer.scope()));
+      tirx::TensorVar pb(std::string(dst_buffer->name) + "_pack",
+                         TensorType(dst_buffer.shape(),
+                                    dst_buffer.dtype().WithLanes(vsize),
+                                    src_buffer.scope()));
       packed_buffer = pb;
       stmts.push_back(
           TensorStore(pb, dst_indices, reduce::MakeInitValue(op, vsize)));
@@ -697,14 +692,13 @@ template <typename Impl> struct ReduceLowerer {
         src_value = prim::Shuffle({value0, value1},
                                   {IntImm::Int32(0), IntImm::Int32(1)});
       }
-      Stmt reduce_body = TensorStore(
-          pb, dst_indices,
-          reduce::MakeReduce(op, vsize, TensorLoad(pb, dst_indices),
-                             src_value));
-      stmts.push_back(For(rv, IntImm::Int32(0),
-                          IntImm::Int32(*reduce_extent / vsize),
-                          IntImm::Int32(1), ForKind::kUnrolled,
-                          SeqStmt({reduce_body})));
+      Stmt reduce_body =
+          TensorStore(pb, dst_indices,
+                      reduce::MakeReduce(op, vsize, TensorLoad(pb, dst_indices),
+                                         src_value));
+      stmts.push_back(
+          For(rv, IntImm::Int32(0), IntImm::Int32(*reduce_extent / vsize),
+              IntImm::Int32(1), ForKind::kUnrolled, SeqStmt({reduce_body})));
 
       PrimExpr packed = TensorLoad(pb, dst_indices);
       PrimExpr result =
@@ -792,16 +786,16 @@ template <typename Impl> struct ReduceLowerer {
       for (size_t i = 0; i < dst_dim; ++i) {
         PrimVar var(std::string{static_cast<char>('i' + i)}, PrimType::Int(32));
         dst_vars.emplace_back(
-            var,
-            Range::FromMinExtent(IntImm::Int32(0), dst_layout->InputShape()[i]));
+            var, Range::FromMinExtent(IntImm::Int32(0),
+                                      dst_layout->InputShape()[i]));
       }
 
       LoopVarRanges src_vars;
       if (!is_1d_reduce) {
         src_vars = dst_vars;
       }
-      Range reduce_dom =
-          Range::FromMinExtent(IntImm::Int32(0), src_layout->InputShape()[op.dim]);
+      Range reduce_dom = Range::FromMinExtent(IntImm::Int32(0),
+                                              src_layout->InputShape()[op.dim]);
       PrimVar reduce_var("rv", PrimType::Int(32));
       src_vars.insert(src_vars.begin() + op.dim, {reduce_var, reduce_dom});
 
@@ -852,10 +846,10 @@ template <typename Impl> struct ReduceLowerer {
           << "dst_layout=" << dst_layout << "red_layout=" << red_layout;
 
       if (need_duplicate) {
-        clear_buffer = tirx::TensorVar(
-            std::string(dst_buffer->name) + "_clear",
-            TensorType(red_layout->OutputShape(), dst_buffer.dtype(),
-                       dst_buffer.scope()));
+        clear_buffer =
+            tirx::TensorVar(std::string(dst_buffer->name) + "_clear",
+                            TensorType(red_layout->OutputShape(),
+                                       dst_buffer.dtype(), dst_buffer.scope()));
       }
 
       Array<PrimExpr> src_indice_compressed = reduce_plan.local_src_indices;
@@ -896,7 +890,8 @@ template <typename Impl> struct ReduceLowerer {
             const LoopVarRange &inner_var = src_var_compressed.back();
             Map<Var, PrimExpr> sub_double;
             sub_double.Set(inner_var.first,
-                           inner_var.first * MakeConst(inner_var.first.ty(), 2));
+                           inner_var.first *
+                               MakeConst(inner_var.first.ty(), 2));
             PrimExpr ramp_base =
                 SubstituteMap(src_indice_compressed.back(), sub_double);
             src_indice_compressed.Set(
@@ -907,22 +902,19 @@ template <typename Impl> struct ReduceLowerer {
 
             Stmt reduce_local = TensorStore(
                 packed_buf, red_indices,
-                reduce::MakeReduce(op, vsize,
-                                   TensorLoad(packed_buf, red_indices),
-                                   src_load));
+                reduce::MakeReduce(
+                    op, vsize, TensorLoad(packed_buf, red_indices), src_load));
 
-            reduce_local =
-                For(inner_var.first, MakeZero(inner_var.first.ty()),
-                    halved_extent, MakeOne(inner_var.first.ty()),
-                    ForKind::kUnrolled, SeqStmt({reduce_local}));
+            reduce_local = For(inner_var.first, MakeZero(inner_var.first.ty()),
+                               halved_extent, MakeOne(inner_var.first.ty()),
+                               ForKind::kUnrolled, SeqStmt({reduce_local}));
 
             for (int i = static_cast<int>(src_layout->OutputDim()) - 2; i >= 0;
                  --i) {
               const PrimVar &v = src_var_compressed[i].first;
-              reduce_local =
-                  For(v, MakeZero(v.ty()), src_var_compressed[i].second->extent,
-                      MakeOne(v.ty()), ForKind::kUnrolled,
-                      SeqStmt({reduce_local}));
+              reduce_local = For(
+                  v, MakeZero(v.ty()), src_var_compressed[i].second->extent,
+                  MakeOne(v.ty()), ForKind::kUnrolled, SeqStmt({reduce_local}));
             }
             local_body.push_back(reduce_local);
 
@@ -942,8 +934,8 @@ template <typename Impl> struct ReduceLowerer {
         if (require_init ||
             (need_duplicate &&
              (op.type->IsMax() || op.type->IsMin() || op.type->IsAbsMax()))) {
-          stmts.push_back(
-              TensorStore(clear_buffer, red_indices, reduce::MakeInitValue(op)));
+          stmts.push_back(TensorStore(clear_buffer, red_indices,
+                                      reduce::MakeInitValue(op)));
         }
 
         Stmt reduce_local = TensorStore(
@@ -954,10 +946,9 @@ template <typename Impl> struct ReduceLowerer {
         for (int i = static_cast<int>(src_layout->OutputDim()) - 1; i >= 0;
              --i) {
           const PrimVar &v = src_var_compressed[i].first;
-          reduce_local = For(v, MakeZero(v.ty()),
-                             src_var_compressed[i].second->extent,
-                             MakeOne(v.ty()), ForKind::kUnrolled,
-                             SeqStmt({reduce_local}));
+          reduce_local =
+              For(v, MakeZero(v.ty()), src_var_compressed[i].second->extent,
+                  MakeOne(v.ty()), ForKind::kUnrolled, SeqStmt({reduce_local}));
         }
         stmts.push_back(reduce_local);
       }
@@ -988,9 +979,9 @@ template <typename Impl> struct ReduceLowerer {
           body = For(v, MakeZero(v.ty()), vars[i].second->extent,
                      MakeOne(v.ty()), ForKind::kParallel, body_seq);
         }
-        For partitioned =
-            PartitionLoop(body.as_or_throw<For>(), lower_args.thread_index,
-                          analyzer, red_layout, /*require_padding_guard=*/false);
+        For partitioned = PartitionLoop(
+            body.as_or_throw<For>(), lower_args.thread_index, analyzer,
+            red_layout, /*require_padding_guard=*/false);
         return PragmaUnrollLoop(partitioned);
       };
 
@@ -1000,9 +991,9 @@ template <typename Impl> struct ReduceLowerer {
         for (size_t i = 0; i < dst_dim; ++i) {
           PrimVar v(std::string{static_cast<char>('i' + i)} + suffix,
                     PrimType::Int(32));
-          vars.emplace_back(
-              v, Range::FromMinExtent(IntImm::Int32(0),
-                                      dst_layout->InputShape()[i]));
+          vars.emplace_back(v,
+                            Range::FromMinExtent(IntImm::Int32(0),
+                                                 dst_layout->InputShape()[i]));
         }
         Array<PrimExpr> var_exprs = vars_to_exprs(vars);
         auto d_idx = dst_layout->Forward(var_exprs);
@@ -1121,15 +1112,14 @@ template <typename Impl> struct ReduceLowerer {
                   pack_buf, {pack_j},
                   prim::Shuffle({a_load, b_load},
                                 {IntImm::Int32(0), IntImm::Int32(1)}));
-              Stmt pack_loop =
-                  For(pack_j, IntImm::Int32(0), IntImm::Int32(packed_batch),
-                      IntImm::Int32(1), ForKind::kUnrolled,
-                      SeqStmt({pack_body}));
+              Stmt pack_loop = For(
+                  pack_j, IntImm::Int32(0), IntImm::Int32(packed_batch),
+                  IntImm::Int32(1), ForKind::kUnrolled, SeqStmt({pack_body}));
               phases.push_back(pack_loop);
 
-              Expr packed_ptr = Call(
-                  pack_buf.ty()->DataPtrType(), tirx::address_of_op(),
-                  {TensorLoad(pack_buf, {IntImm::Int32(0)})});
+              Expr packed_ptr =
+                  Call(pack_buf.ty()->DataPtrType(), tirx::address_of_op(),
+                       {TensorLoad(pack_buf, {IntImm::Int32(0)})});
               Array<Expr> args = {StringImm(allreduce), packed_ptr};
               if (need_workspace) {
                 args.push_back(workspace.value());
@@ -1172,9 +1162,9 @@ template <typename Impl> struct ReduceLowerer {
                     (flat_offset / buf_strides[d]) % buf_shape_vals[d];
                 chunk_indices.push_back(IntImm::Int32(idx));
               }
-              Expr ptr = Call(clear_buffer.ty()->DataPtrType(),
-                              tirx::address_of_op(),
-                              {TensorLoad(clear_buffer, chunk_indices)});
+              Expr ptr =
+                  Call(clear_buffer.ty()->DataPtrType(), tirx::address_of_op(),
+                       {TensorLoad(clear_buffer, chunk_indices)});
 
               Array<Expr> args = {StringImm(allreduce), ptr};
               if (need_workspace) {
@@ -1211,8 +1201,9 @@ template <typename Impl> struct ReduceLowerer {
                                        TensorLoad(clear_buffer, post_red_idx))
                   : TensorLoad(clear_buffer, post_red_idx);
           Stmt store = TensorStore(dst_buffer, post_dst_idx, update);
-          Stmt post_body =
-              analyzer->CanProve(predicate) ? store : If(predicate, SeqStmt({store}));
+          Stmt post_body = analyzer->CanProve(predicate)
+                               ? store
+                               : If(predicate, SeqStmt({store}));
           phases.push_back(make_dst_loop(post_body, post_vars));
         }
 
@@ -1301,9 +1292,9 @@ template <typename Impl> struct ReduceLowerer {
       }
 
       if (dst_layout->InputDim() > 0) {
-        For partitioned =
-            PartitionLoop(body.as_or_throw<For>(), lower_args.thread_index,
-                          analyzer, red_layout, /*require_padding_guard=*/false);
+        For partitioned = PartitionLoop(
+            body.as_or_throw<For>(), lower_args.thread_index, analyzer,
+            red_layout, /*require_padding_guard=*/false);
         body = PragmaUnrollLoop(partitioned);
       } else {
         PrimExpr guard =

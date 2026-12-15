@@ -30,7 +30,16 @@ def test_write_first_ownership(case, expected):
     read = ir.TensorStore(out, [i], ub[0])
     if case.startswith("vf-"):
         atomic_body = seq(write, read) if expected else seq(read, write)
-        body = unit(ir.RegionStmt(ir.Op.get("tl.code_block"), [], [], ir.DictAttrs({"tl.block_name": "SIMD_VF"}), ir.SeqStmt([atomic_body]) if not isinstance(atomic_body, ir.SeqStmt) else atomic_body, []))
+        body = unit(
+            ir.RegionStmt(
+                ir.Op.get("tl.code_block"),
+                [],
+                [],
+                ir.DictAttrs({"tl.block_name": "SIMD_VF"}),
+                ir.SeqStmt([atomic_body]) if not isinstance(atomic_body, ir.SeqStmt) else atomic_body,
+                [],
+            )
+        )
     elif case == "read-first":
         body = seq(unit(read), unit(write))
     elif case == "same-guard":
@@ -266,9 +275,7 @@ def test_write_counter_owner_frontier(case, expected):
     elif case in ("nested-rmw", "nested-implicit-rmw"):
         update = ir.TensorStore(x, [0], x[0] + 1)
         if case == "nested-implicit-rmw":
-            update = ir.Evaluate(
-                tirx.call_intrin(ir.Op.get("tl.tileop.reduce"), region(a, 1), region(x, 2), "sum", 0, False, ty="handle")
-            )
+            update = ir.Evaluate(tirx.call_intrin(ir.Op.get("tl.tileop.reduce"), region(a, 1), region(x, 2), "sum", 0, False, ty="handle"))
         body = seq(fill, unit(ir.For(writer, 0, 3, 1, ir.ForKind.DEFAULT, seq(unit(update), read)), core=None))
     elif case == "nested-break":
         stop = unit(ir.Break(), guard=writer == 1)

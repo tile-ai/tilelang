@@ -4,9 +4,9 @@
  */
 
 #include "cuda/op/copy.h"
+#include "op/tl_ops.h"
 #include "support/analyzer_context.h"
 #include "support/check.h"
-#include "op/tl_ops.h"
 #include "support/prim_expr_utils.h"
 #include <tvm/ir/prim/op.h>
 #include <tvm/ir/transform.h>
@@ -225,11 +225,10 @@ bool CheckBulkLoad(const CopyNode &op, const CopyAnalysisContext &ctx,
   Optional<String> dst_tag = GetDstDtypeTag(op, ctx);
   if (check_last_dim &&
       analyzer->CanProve(
-          prim::FloorMod(
-              TMAGlobalBitsFromElements(
-                  op.src_range[op.src_range.size() - 1]->extent, op.src.dtype(),
-                  src_tag),
-              IntImm::Int64(128)) != IntImm::Int64(0),
+          prim::FloorMod(TMAGlobalBitsFromElements(
+                             op.src_range[op.src_range.size() - 1]->extent,
+                             op.src.dtype(), src_tag),
+                         IntImm::Int64(128)) != IntImm::Int64(0),
           sym::ProofStrength::kSymbolicBound)) {
     if (emit_diagnostics) {
       DLOG(WARNING)
@@ -268,11 +267,10 @@ bool CheckBulkStore(const CopyNode &op, const CopyAnalysisContext &ctx,
   Optional<String> dst_tag = GetDstDtypeTag(op, ctx);
   if (check_last_dim &&
       analyzer->CanProve(
-          prim::FloorMod(
-              TMAGlobalBitsFromElements(
-                  op.dst_range[op.dst_range.size() - 1]->extent, op.dst.dtype(),
-                  dst_tag),
-              IntImm::Int64(128)) != IntImm::Int64(0),
+          prim::FloorMod(TMAGlobalBitsFromElements(
+                             op.dst_range[op.dst_range.size() - 1]->extent,
+                             op.dst.dtype(), dst_tag),
+                         IntImm::Int64(128)) != IntImm::Int64(0),
           sym::ProofStrength::kSymbolicBound)) {
     if (emit_diagnostics) {
       DLOG(WARNING)
@@ -389,14 +387,14 @@ bool CheckBulkCopy1D(const TensorVar &global_tensor,
 
   PrimExpr shared_elements = IntImm::Int64(1);
   for (size_t i = 0; i < shared_range.size(); i++) {
-    shared_elements =
-        shared_elements * prim::cast(shared_range[i]->extent, PrimType::Int(64));
+    shared_elements = shared_elements *
+                      prim::cast(shared_range[i]->extent, PrimType::Int(64));
   }
 
   PrimExpr global_elements = IntImm::Int64(1);
   for (size_t i = 0; i < global_range.size(); i++) {
-    global_elements =
-        global_elements * prim::cast(global_range[i]->extent, PrimType::Int(64));
+    global_elements = global_elements *
+                      prim::cast(global_range[i]->extent, PrimType::Int(64));
   }
 
   bool element_match =
@@ -425,9 +423,9 @@ bool CanProveRegionInBounds(const TensorVar &buffer, const Array<Range> &region,
   for (size_t i = 0; i < region.size(); ++i) {
     PrimExpr min = region[i]->begin;
     PrimExpr extent = region[i]->extent;
-    if (!analyzer->CanProve(
-            (min >= MakeZero(min.ty())) && (min + extent <= shape[i]),
-            sym::ProofStrength::kSymbolicBound)) {
+    if (!analyzer->CanProve((min >= MakeZero(min.ty())) &&
+                                (min + extent <= shape[i]),
+                            sym::ProofStrength::kSymbolicBound)) {
       return false;
     }
   }
@@ -728,28 +726,28 @@ CopyFacts AnalyzeCopyFacts(const CopyNode &op, const CopyAnalysisContext &ctx) {
 
   if (facts.can_bulk_load_1d) {
     facts.can_bulk_load_ignore_last_dim = true;
-    facts.can_bulk_load = CheckBulkLoad(op, ctx, analyzer,
-                                        /*check_last_dim=*/true,
-                                        ctx.emit_diagnostics);
+    facts.can_bulk_load =
+        CheckBulkLoad(op, ctx, analyzer,
+                      /*check_last_dim=*/true, ctx.emit_diagnostics);
   } else {
     facts.can_bulk_load_ignore_last_dim = CheckBulkLoad(
         op, ctx, analyzer, /*check_last_dim=*/false, ctx.emit_diagnostics);
-    facts.can_bulk_load = CheckBulkLoad(op, ctx, analyzer,
-                                        /*check_last_dim=*/true,
-                                        ctx.emit_diagnostics);
+    facts.can_bulk_load =
+        CheckBulkLoad(op, ctx, analyzer,
+                      /*check_last_dim=*/true, ctx.emit_diagnostics);
   }
 
   if (facts.can_bulk_store_1d) {
     facts.can_bulk_store_ignore_last_dim = true;
-    facts.can_bulk_store = CheckBulkStore(op, ctx, analyzer,
-                                          /*check_last_dim=*/true,
-                                          ctx.emit_diagnostics);
+    facts.can_bulk_store =
+        CheckBulkStore(op, ctx, analyzer,
+                       /*check_last_dim=*/true, ctx.emit_diagnostics);
   } else {
     facts.can_bulk_store_ignore_last_dim = CheckBulkStore(
         op, ctx, analyzer, /*check_last_dim=*/false, ctx.emit_diagnostics);
-    facts.can_bulk_store = CheckBulkStore(op, ctx, analyzer,
-                                          /*check_last_dim=*/true,
-                                          ctx.emit_diagnostics);
+    facts.can_bulk_store =
+        CheckBulkStore(op, ctx, analyzer,
+                       /*check_last_dim=*/true, ctx.emit_diagnostics);
   }
 
   facts.can_cp_async = CheckCPAsyncCopy(op, ctx, layout_map, analyzer);

@@ -56,10 +56,7 @@ def test_guard_equivalence_preserves_storage_epochs(relation, share_clock):
         ]
         assert len(updates) == 1
         expected = owner.annotations["tl.storage_epoch_guard_map"][storage]
-        assert any(
-            isinstance(parent, ir.If) and tvm.sym.Analyzer().can_prove_equal(parent.condition, expected)
-            for parent in updates[0][1]
-        )
+        assert any(isinstance(parent, ir.If) and tvm.sym.Analyzer().can_prove_equal(parent.condition, expected) for parent in updates[0][1])
 
 
 @pytest.mark.parametrize("case", ["inner-guard", "mutated-bound"])
@@ -134,7 +131,15 @@ def test_cross_stage_storage_cannot_use_counter_clock(mode, owners):
         iv = tirx.Var(f"owner{index}", "int32")
         owner_loops.append(
             unit(
-                ir.For(iv, 0, 4, 1, ir.ForKind.DEFAULT, tvm_ffi.structural_map(body, (ir.Var, lambda v: iv if v.same_as(i) else v)), annotations=loop.annotations),
+                ir.For(
+                    iv,
+                    0,
+                    4,
+                    1,
+                    ir.ForKind.DEFAULT,
+                    tvm_ffi.structural_map(body, (ir.Var, lambda v, iv=iv: iv if v.same_as(i) else v)),
+                    annotations=loop.annotations,
+                ),
                 core=None,
             )
         )

@@ -22,8 +22,8 @@
 #include "op/builtin.h"
 #include "op/copy.h"
 #include "op/operator.h"
-#include "op/utils.h"
 #include "op/tl_ops.h"
+#include "op/utils.h"
 #include "transform/common/pipeline_utils.h"
 #include "transform/common/warp_specialize.h"
 
@@ -204,9 +204,8 @@ private:
     if (op->op.same_as(region_op::pipeline_exec_scope())) {
       return true;
     }
-    if (op->attrs.defined() &&
-        (op->attrs->dict.count(kWSPipelineDepthKey) ||
-         op->attrs->dict.count(attr::kMinBlocksPerSM))) {
+    if (op->attrs.defined() && (op->attrs->dict.count(kWSPipelineDepthKey) ||
+                                op->attrs->dict.count(attr::kMinBlocksPerSM))) {
       return true;
     }
     return false;

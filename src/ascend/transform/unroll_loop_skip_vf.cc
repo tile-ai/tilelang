@@ -68,7 +68,7 @@ constexpr const char *kContext = "UnrollLoopSkipVF";
 // defined inside the carrier's own body (and therefore renewed after args[0]
 // was visited by RenewStmtDefs).
 class VMIAllocKindCarrierRemapper : public StmtExprMutator {
- public:
+public:
   using StmtExprMutator::Mutate;
   using StmtExprMutator::Mutate_;
 
@@ -84,7 +84,8 @@ class VMIAllocKindCarrierRemapper : public StmtExprMutator {
                          .as_or_throw<RegionStmt>();
     if (vmi::IsAllocKindCarrier(reg.get()) && !reg->args.empty()) {
       ffi::String kind;
-      Var carrier_data = vmi::DecodeAllocKindCarrier(reg.get(), &kind, kContext);
+      Var carrier_data =
+          vmi::DecodeAllocKindCarrier(reg.get(), &kind, kContext);
       if (auto it = remaps_.find(carrier_data.get()); it != remaps_.end()) {
         Array<Expr> new_args = reg->args;
         new_args.Set(0, it->second);
@@ -92,17 +93,18 @@ class VMIAllocKindCarrierRemapper : public StmtExprMutator {
                           reg->attrs, reg->body, reg->result_vars, reg->loc);
       }
     }
-    return reg.same_as(ffi::GetRef<Stmt>(op)) ? UnchangedOr<Stmt>(ffi::Unchanged())
-                                              : UnchangedOr<Stmt>(std::move(reg));
+    return reg.same_as(ffi::GetRef<Stmt>(op))
+               ? UnchangedOr<Stmt>(ffi::Unchanged())
+               : UnchangedOr<Stmt>(std::move(reg));
   }
 
- private:
+private:
   const std::unordered_map<const VarObj *, Var> &remaps_;
 };
 
-Stmt RemapVMIAllocKindCarriers(
-    const Stmt &stmt, const std::vector<std::pair<Var, Var>> &remaps,
-    size_t start_idx) {
+Stmt RemapVMIAllocKindCarriers(const Stmt &stmt,
+                               const std::vector<std::pair<Var, Var>> &remaps,
+                               size_t start_idx) {
   std::unordered_map<const VarObj *, Var> map;
   map.reserve(remaps.size() - start_idx);
   for (size_t i = start_idx; i < remaps.size(); ++i) {
@@ -113,7 +115,7 @@ Stmt RemapVMIAllocKindCarriers(
 }
 
 class ExplicitLoopUnroller : public StmtExprMutator {
- public:
+public:
   using StmtExprMutator::Mutate;
   using StmtExprMutator::Mutate_;
 
@@ -124,7 +126,8 @@ class ExplicitLoopUnroller : public StmtExprMutator {
   UnchangedOr<Stmt> Mutate_(const RegionStmtObj *op,
                             InplaceMode inplace_mode) final {
     // VF bodies are consumed by their dedicated lowering. Returning the region
-    // unchanged also preserves explicit unroll loops nested anywhere in the body.
+    // unchanged also preserves explicit unroll loops nested anywhere in the
+    // body.
     if (ascend::IsVFRegion(op) || ascend::IsVFScopeMarker(op)) {
       return ffi::Unchanged();
     }
@@ -169,15 +172,12 @@ class ExplicitLoopUnroller : public StmtExprMutator {
     return SeqStmt(std::move(seq), op->loc);
   }
 
-  UnchangedOr<Stmt> Mutate_(const ForObj *op,
-                            InplaceMode inplace_mode) final {
+  UnchangedOr<Stmt> Mutate_(const ForObj *op, InplaceMode inplace_mode) final {
     // Process nested loops first so every explicit request outside a VF block
     // is materialized, including requests nested under a preserved loop.
     auto result = StmtExprMutator::Mutate_(op, inplace_mode);
     const ForObj *loop =
-        result.IsUnchanged()
-            ? op
-            : ffi::AnyView(result).as<ForObj>();
+        result.IsUnchanged() ? op : ffi::AnyView(result).as<ForObj>();
     ICHECK(loop != nullptr);
     if (!IsExplicitUnroll(loop)) {
       return result;
@@ -185,7 +185,7 @@ class ExplicitLoopUnroller : public StmtExprMutator {
     return Unroll(loop);
   }
 
- private:
+private:
   static bool ParseBoolAnnotation(const Any &val, const char *key_name) {
     if (auto explicit_unroll = val.try_cast<bool>()) {
       return explicit_unroll.value();
@@ -286,7 +286,7 @@ Stmt UnrollLoopSkipVF(
   return stmt;
 }
 
-}  // namespace
+} // namespace
 
 namespace transform {
 
@@ -318,7 +318,7 @@ TVM_FFI_STATIC_INIT_BLOCK() {
   refl::GlobalDef().def("tl.transform.UnrollLoopSkipVF", UnrollLoopSkipVF);
 }
 
-}  // namespace transform
+} // namespace transform
 
-}  // namespace tl
-}  // namespace tvm
+} // namespace tl
+} // namespace tvm

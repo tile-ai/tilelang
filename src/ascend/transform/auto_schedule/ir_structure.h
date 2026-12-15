@@ -15,9 +15,9 @@
 
 #include "ascend/op/utils.h"
 #include "op/gemm.h"
+#include "op/tl_ops.h"
 #include "op/utils.h"
 #include "support/analyzer_context.h"
-#include "op/tl_ops.h"
 #include "support/prim_expr_utils.h"
 #include "transform/common/assume.h"
 #include "transform/common/attr.h"
@@ -113,8 +113,9 @@ inline Var ResolveTensorStorageRoot(const Var &tv,
   return it != roots.end() ? it->second : tv;
 }
 
-inline ffi::Optional<Var> ResolveDeclTensorPointerRoot(
-    const Expr &ptr, const TensorStorageRootMap &roots) {
+inline ffi::Optional<Var>
+ResolveDeclTensorPointerRoot(const Expr &ptr,
+                             const TensorStorageRootMap &roots) {
   Expr cur = ptr;
   while (true) {
     if (auto tv = cur.as<tirx::TensorVar>()) {
@@ -145,8 +146,7 @@ inline ffi::Optional<Var> ResolveDeclTensorPointerRoot(
 inline TensorStorageRootMap CollectTensorStorageRoots(const Stmt &stmt) {
   TensorStorageRootMap roots;
   ffi::StructuralWalk<ffi::WalkOrder::kPreOrder>(
-      stmt,
-      [&](const BindObj *bind) -> ffi::Expected<ffi::WalkResult> {
+      stmt, [&](const BindObj *bind) -> ffi::Expected<ffi::WalkResult> {
         const auto *call = bind->value.as<CallObj>();
         auto tv = bind->var.as<tirx::TensorVar>();
         if (call != nullptr && tv.has_value()) {
@@ -229,8 +229,7 @@ inline int64_t GetSerialTripCount(const For &loop,
 
   PrimExpr step = loop->step;
   PrimExpr extent_expr = Range::GetExtentFromBeginEnd(loop->begin, loop->end);
-  int64_t extent =
-      upper_bound_or(extent_expr, kDynamicSerialTripCountFallback);
+  int64_t extent = upper_bound_or(extent_expr, kDynamicSerialTripCountFallback);
   // A trip-count upper bound needs a lower bound for a symbolic positive
   // step.  Use one when the step is not constant; using its upper bound would
   // underestimate the number of serial iterations.
@@ -336,8 +335,7 @@ public:
 
   ffi::UnchangedOr<Expr> Mutate_(const VarObj *op,
                                  ffi::InplaceMode inplace_mode) final {
-    if (def_region_kind() == kTVMFFIDefRegionKindNone &&
-        op == old_var_.get()) {
+    if (def_region_kind() == kTVMFFIDefRegionKindNone && op == old_var_.get()) {
       return Expr(new_var_);
     }
     return StmtExprMutator::Mutate_(op, inplace_mode);
@@ -993,8 +991,8 @@ public:
     };
     auto substitute_regions = [&](std::vector<TensorRegion> &regions) {
       for (auto &region : regions) {
-        Expr source = region->source.same_as(old_var) ? Expr(new_var)
-                                                      : region->source;
+        Expr source =
+            region->source.same_as(old_var) ? Expr(new_var) : region->source;
         ffi::Array<Range> new_ranges;
         new_ranges.reserve(region->region.size());
         for (const Range &r : region->region) {
@@ -1277,9 +1275,8 @@ public:
       control = std::move(new_for);
       loop_body_ctx_ = loop_body_ctx_.Substitute(substitution);
     } else {
-      auto expr_sub =
-          ffi::make_object<ir_structure_detail::VarExprSubstitutor>(old_var,
-                                                                    new_var);
+      auto expr_sub = ffi::make_object<ir_structure_detail::VarExprSubstitutor>(
+          old_var, new_var);
       PrimExpr new_begin = expr_sub->SubstitutePrim(control->begin);
       PrimExpr new_end = expr_sub->SubstitutePrim(control->end);
       PrimExpr new_step = expr_sub->SubstitutePrim(control->step);
@@ -1360,8 +1357,7 @@ public:
     auto annotation = control->annotations.Get(kMultiBufferEligible);
     if (!annotation.has_value())
       return false;
-    for (const Var &eligible :
-         annotation.value().cast<ffi::Array<Var>>()) {
+    for (const Var &eligible : annotation.value().cast<ffi::Array<Var>>()) {
       if (eligible.same_as(storage))
         return true;
     }
@@ -1383,9 +1379,9 @@ private:
 // Pass-local multi-buffer owner loops keyed by storage identity. Each owner
 // vector follows tree order at collection time and remains valid while the
 // decoded IRStructure tree is alive.
-using MultiBufferOwnerMap = std::unordered_map<Var, std::vector<ControlNode *>,
-                                               ffi::ObjectPtrHash,
-                                               ffi::ObjectPtrEqual>;
+using MultiBufferOwnerMap =
+    std::unordered_map<Var, std::vector<ControlNode *>, ffi::ObjectPtrHash,
+                       ffi::ObjectPtrEqual>;
 
 // Compare root-to-node (stage, index) paths. Returns -2 when lhs is an
 // ancestor of rhs, +2 when rhs is an ancestor of lhs, and -1/+1 for ordinary

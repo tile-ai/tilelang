@@ -67,8 +67,8 @@
 #include "ascend/op/builtin.h"
 #include "op/builtin.h"
 #include "op/operator.h"
-#include "support/analyzer_context.h"
 #include "op/tl_ops.h"
+#include "support/analyzer_context.h"
 #include "support/prim_expr_utils.h"
 #include "transform/common/access_ptr_utils.h"
 #include "transform/common/stmt_attr_utils.h"
@@ -160,8 +160,8 @@ public:
   using Base::Visit_;
 
   static void Run(const tirx::Function &func, std::string function_name) {
-    auto checker =
-        ffi::make_object<PTOMaskedStoreAlignmentChecker>(std::move(function_name));
+    auto checker = ffi::make_object<PTOMaskedStoreAlignmentChecker>(
+        std::move(function_name));
     for (const Var &p : func->params) {
       if (const auto *tt = p->ty.as<TensorTypeObj>()) {
         for (const PrimExpr &dim : tt->shape) {
@@ -366,8 +366,7 @@ private:
         return false;
       }
       if (auto sat = annos.Get("sat")) {
-        if (!sat.value().as<IntImmObj>() &&
-            !sat.value().try_cast<int64_t>() &&
+        if (!sat.value().as<IntImmObj>() && !sat.value().try_cast<int64_t>() &&
             !sat.value().try_cast<bool>()) {
           return false;
         }
@@ -519,12 +518,12 @@ private:
       facts = ScalarFacts{false, needs, shared, false};
     } else if (const auto *node = value.as<prim::RampObj>()) {
       ScalarFacts f = binary(node->base, node->stride);
-      facts = ScalarFacts{false, f.needs_generic_visit, f.has_shared_node,
-                          false};
+      facts =
+          ScalarFacts{false, f.needs_generic_visit, f.has_shared_node, false};
     } else if (const auto *node = value.as<prim::BroadcastObj>()) {
       ScalarFacts f = child(node->value);
-      facts = ScalarFacts{false, f.needs_generic_visit, f.has_shared_node,
-                          false};
+      facts =
+          ScalarFacts{false, f.needs_generic_visit, f.has_shared_node, false};
     } else if (const auto *node = value.as<prim::ShuffleObj>()) {
       bool needs = false;
       bool shared = false;
@@ -563,9 +562,9 @@ private:
       rebuilt = prim::Cast(value.ty(), canon(node->value), node->loc);
     } else if (const auto *call = value.as<CallObj>()) {
       if (IsAnalyzerSafeTlCast(call)) {
-        rebuilt = prim::Cast(call->ty.as_or_throw<PrimType>(),
-                             canon(call->args[0].as_or_throw<PrimExpr>()),
-                             call->loc);
+        rebuilt =
+            prim::Cast(call->ty.as_or_throw<PrimType>(),
+                       canon(call->args[0].as_or_throw<PrimExpr>()), call->loc);
       } else if (call->op.same_as(tl::tl_cast_op()) &&
                  call->args.size() == 1U) {
         if (auto inner = call->args[0].as<PrimExpr>()) {
@@ -835,8 +834,7 @@ private:
           call->args.size() == 2U) {
         return ResolvePointerElementType(call->args[0], visiting, nesting + 1);
       }
-      if (call->op.same_as(tirx::reinterpret_op()) &&
-          call->args.size() == 1U) {
+      if (call->op.same_as(tirx::reinterpret_op()) && call->args.size() == 1U) {
         if (IsHandleType(call->args[0]->ty)) {
           return ResolvePointerElementType(call->args[0], visiting,
                                            nesting + 1);
@@ -1005,8 +1003,8 @@ private:
             prim::cast(load->indices[0], PrimType::Int(64)) * elem_bytes);
         return base;
       }
-      if (call->op.same_as(tirx::reinterpret_op()) &&
-          call->args.size() == 1U && IsHandleType(current->ty)) {
+      if (call->op.same_as(tirx::reinterpret_op()) && call->args.size() == 1U &&
+          IsHandleType(current->ty)) {
         if (IsHandleType(call->args[0]->ty)) {
           return ResolveAddress(call->args[0], visiting, nesting + 1);
         }
@@ -1038,9 +1036,9 @@ private:
     PrimExpr out = expr;
     if (const auto *call = expr.as<CallObj>()) {
       if (IsAnalyzerSafeTlCast(call)) {
-        out = prim::Cast(call->ty.as_or_throw<PrimType>(),
-                         norm(call->args[0].as_or_throw<PrimExpr>()),
-                         call->loc);
+        out =
+            prim::Cast(call->ty.as_or_throw<PrimType>(),
+                       norm(call->args[0].as_or_throw<PrimExpr>()), call->loc);
       }
     } else if (const auto *node = expr.as<prim::CastObj>()) {
       PrimExpr v = norm(node->value);
@@ -1194,10 +1192,10 @@ private:
           dtype_error =
               "resulting pointer element type is not byte-addressable";
         } else {
-          const PrimExpr instruction_bytes = prim::cast(
-              op->args[2].as_or_throw<PrimExpr>() *
-                  IntImm(PrimType::Int(64), ptr_bits / 8),
-              PrimType::Int(64));
+          const PrimExpr instruction_bytes =
+              prim::cast(op->args[2].as_or_throw<PrimExpr>() *
+                             IntImm(PrimType::Int(64), ptr_bits / 8),
+                         PrimType::Int(64));
           proof = Prove(address, instruction_bytes, match.required_alignment);
         }
       }

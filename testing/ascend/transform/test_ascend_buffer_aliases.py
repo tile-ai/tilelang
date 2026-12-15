@@ -81,7 +81,9 @@ def test_cross_core_handshake_only_releases_its_local_pipe(release_pipe):
         ir.DictAttrs({"tl.block_name": "CUBE"}),
         ir.SeqStmt(
             [
-                _call("ascend_copy_gm_to_cbuf", tensor_access_ptr(a, "w"), tensor_access_ptr(gm, "r"), 0, 16, 0, 4, 16, 0, 0, 0, 4, "float32"),
+                _call(
+                    "ascend_copy_gm_to_cbuf", tensor_access_ptr(a, "w"), tensor_access_ptr(gm, "r"), 0, 16, 0, 4, 16, 0, 0, 0, 4, "float32"
+                ),
                 *_flags("MTE2_MTE1"),
                 _call("ascend_load_cbuf_to_ca", tensor_access_ptr(l0a, "w"), tensor_access_ptr(a, "r")),
                 _call("ascend_cross_core_set_flag", 4, release_pipe, 0),
@@ -110,7 +112,9 @@ def test_cross_core_handshake_only_releases_its_local_pipe(release_pipe):
         ir.SeqStmt(
             [
                 _call("ascend_cross_core_wait_flag", 4, "PIPE_MTE2", 1),
-                _call("ascend_copy_gm_to_cbuf", tensor_access_ptr(b, "w"), tensor_access_ptr(gm, "r"), 0, 16, 0, 4, 16, 0, 0, 0, 4, "float32"),
+                _call(
+                    "ascend_copy_gm_to_cbuf", tensor_access_ptr(b, "w"), tensor_access_ptr(gm, "r"), 0, 16, 0, 4, 16, 0, 0, 0, 4, "float32"
+                ),
             ]
         ),
         [],

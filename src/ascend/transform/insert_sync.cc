@@ -70,10 +70,10 @@
 #include "ascend/transform/attr.h"
 #include "buffer_alias.h"
 #include "buffer_version.h"
+#include "op/tl_ops.h"
 #include "op/utils.h"
 #include "support/analyzer_context.h"
 #include "support/check.h"
-#include "op/tl_ops.h"
 #include "support/prim_expr_utils.h"
 #include "transform/common/assume.h"
 #include "transform/common/attr.h"
@@ -176,7 +176,7 @@ struct SyncInsertionSite {
       if (control->BodyHasLoopBreak())
         break;
       PrimExpr extent = Range::GetExtentFromBeginEnd(control->control->begin,
-                                                   control->control->end);
+                                                     control->control->end);
       PrimExpr nonempty = extent > tl::MakeZero(extent.ty());
       bool can_enter = control->task->outer_ctx.CanProve(nonempty);
       if (!can_enter)
@@ -1080,10 +1080,9 @@ public:
   SyncAnalyzer &operator=(const SyncAnalyzer &) = delete;
 
   void Analyze(const std::vector<std::shared_ptr<IRStructure>> &root) {
-    disable_buffer_reuse_ =
-        tvm::transform::PassContext::Current()
-            ->GetConfig<bool>(kDisableSharedMemoryReuse)
-            .value_or(false);
+    disable_buffer_reuse_ = tvm::transform::PassContext::Current()
+                                ->GetConfig<bool>(kDisableSharedMemoryReuse)
+                                .value_or(false);
     std::vector<IRStructure *> nodes;
     nodes.reserve(root.size());
     for (const std::shared_ptr<IRStructure> &child : root)
@@ -1695,8 +1694,8 @@ private:
                                      consumer_core, pair_domain_id});
             DepEdge edge(producer_site, consumer_site, distance, true);
             if (counter_info != nullptr) {
-              PrimExpr iteration = TensorLoad(counter_info->counter.value(),
-                                              {IntImm::Int32(0)});
+              PrimExpr iteration =
+                  TensorLoad(counter_info->counter.value(), {IntImm::Int32(0)});
               sync_points.emplace_back(std::move(edge), dep.kind, num_versions,
                                        iteration, counter_owner->loop,
                                        counter_info->counter_group_id);
@@ -2395,11 +2394,10 @@ private:
                 protocol.end,
                 FlagAction{*consumer.join, true, tl::MakeZero(generation.ty())},
                 false, protocol.producer.core);
-            QueueSyncAction(
-                protocol.end,
-                FlagAction{*consumer.join, false,
-                           tl::MakeZero(generation.ty())},
-                false, consumer.lane.core);
+            QueueSyncAction(protocol.end,
+                            FlagAction{*consumer.join, false,
+                                       tl::MakeZero(generation.ty())},
+                            false, consumer.lane.core);
           }
         }
       }
@@ -2561,16 +2559,15 @@ private:
         bool guaranteed = true;
         for (IRStructure *node : writer->PathFrom()) {
           AnalyzerContext analyzer;
-          guaranteed &= prim::IsOne(
-              analyzer.Simplify(tl::SubstituteMap(node->GetConditionGuard(), first)));
+          guaranteed &= prim::IsOne(analyzer.Simplify(
+              tl::SubstituteMap(node->GetConditionGuard(), first)));
           if (node->IsControl()) {
             auto *control = static_cast<ControlNode *>(node);
             PrimExpr extent = Range::GetExtentFromBeginEnd(
                 control->control->begin, control->control->end);
-            guaranteed &=
-                !control->BodyHasLoopBreak() &&
-                prim::IsOne(analyzer.Simplify(tl::SubstituteMap(
-                    extent > tl::MakeZero(extent.ty()), first)));
+            guaranteed &= !control->BodyHasLoopBreak() &&
+                          prim::IsOne(analyzer.Simplify(tl::SubstituteMap(
+                              extent > tl::MakeZero(extent.ty()), first)));
             first.Set(control->control->var,
                       tl::SubstituteMap(control->control->begin, first));
           }
@@ -3093,12 +3090,14 @@ private:
 
     ffi::UnchangedOr<Stmt> Mutate_(const RegionStmtObj *op,
                                    ffi::InplaceMode mode) final {
-      if (!op->op.same_as(tl::region_op::code_block()) || !op->attrs.defined() ||
+      if (!op->op.same_as(tl::region_op::code_block()) ||
+          !op->attrs.defined() ||
           !op->attrs->dict.Get(attr::kAscendTask).has_value()) {
         return StmtExprMutator::Mutate_(op, mode);
       }
-      SeqStmt candidate_body =
-          Mutate(op->body, mode).ValueOrUnchanged(op->body).as_or_throw<SeqStmt>();
+      SeqStmt candidate_body = Mutate(op->body, mode)
+                                   .ValueOrUnchanged(op->body)
+                                   .as_or_throw<SeqStmt>();
       RegionStmt candidate(op->op, op->args, op->body_params, op->attrs,
                            candidate_body, op->result_vars, op->loc);
       if (!HasTaskBufferAccess(candidate_body))
@@ -3294,9 +3293,8 @@ private:
                     ? MakeChannelAction(*acquisition.ready, false, generation)
                     : MakeAscendPipeBarrier("PIPE_" + acquisition.pipe);
     return WrapWithGuard(
-        FlattenStmts(
-            {wait, TensorStore(acquisition.acquired, {IntImm::Int32(0)},
-                               generation)}),
+        FlattenStmts({wait, TensorStore(acquisition.acquired,
+                                        {IntImm::Int32(0)}, generation)}),
         TensorLoad(acquisition.acquired, {IntImm::Int32(0)}) != generation);
   }
 
@@ -3325,11 +3323,10 @@ private:
       return MakeAcquire(acquisition, generation);
     case AcquisitionActionKind::kRetire:
       ICHECK(acquisition.free);
-      return WrapWithGuard(
-          FlattenStmts(
-              {MakeAcquire(acquisition, generation),
-               MakeChannelAction(*acquisition.free, true, generation)}),
-          generation >= 0);
+      return WrapWithGuard(FlattenStmts({MakeAcquire(acquisition, generation),
+                                         MakeChannelAction(*acquisition.free,
+                                                           true, generation)}),
+                           generation >= 0);
     }
     LOG(FATAL) << "Unknown synchronization acquisition action";
     return Stmt(ffi::UnsafeInit{});

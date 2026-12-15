@@ -168,7 +168,9 @@ def test_per_core_fixpipe_candidates_keep_separate_routes(routing, bound_guard, 
         body.append(copy(accum, ub, annotations={"sub_blockid": target}))
         candidates.append(ir.If(selected if index == 0 else tirx.Not(selected), unit(seq(*body), core=0).body, None))
     body = unit(
-        ir.RegionStmt(ir.Op.get("tl.code_block"), [], [], ir.DictAttrs({"tl.ascend_per_core_task": {}}), ir.SeqStmt([*prefix, *candidates]), []),
+        ir.RegionStmt(
+            ir.Op.get("tl.code_block"), [], [], ir.DictAttrs({"tl.ascend_per_core_task": {}}), ir.SeqStmt([*prefix, *candidates]), []
+        ),
         core=None,
     )
     if enclosing_loop:
@@ -212,7 +214,9 @@ def test_per_core_fixpipe_candidates_keep_separate_routes(routing, bound_guard, 
         for block_id in range(4):
             route = block_id % 2 if routing == "constant" else (block_id // 2 + block_id % 2) % 2
             expected = routing == "local" or route == projected_sid
-            actual = analyzer.simplify(tvm_ffi.structural_map(active, (ir.Var, lambda v: ir.IntImm("int32", block_id) if v.same_as(block) else v)))
+            actual = analyzer.simplify(
+                tvm_ffi.structural_map(active, (ir.Var, lambda v, bid=block_id: ir.IntImm("int32", bid) if v.same_as(block) else v))
+            )
             assert isinstance(actual, ir.IntImm) and bool(actual.value) == expected
 
 
@@ -342,7 +346,9 @@ def test_per_core_fixpipe_sync_requires_single_execution(routing, sync_inside, s
                 for parent in parents:
                     if isinstance(parent, ir.If):
                         active = tirx.And(active, parent.condition)
-                active = analyzer.simplify(tvm_ffi.structural_map(active, (ir.Var, lambda v: ir.IntImm("int32", block_id) if v.same_as(block) else v)))
+                active = analyzer.simplify(
+                    tvm_ffi.structural_map(active, (ir.Var, lambda v, bid=block_id: ir.IntImm("int32", bid) if v.same_as(block) else v))
+                )
                 assert isinstance(active, ir.IntImm)
                 if int(active):
                     active_events.append(event)

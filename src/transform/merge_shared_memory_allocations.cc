@@ -46,8 +46,8 @@
 #include "common/storage_size.h"
 #include "cuda/op/builtin.h"
 #include "op/builtin.h"
-#include "support/check.h"
 #include "op/tl_ops.h"
+#include "support/check.h"
 #include "support/prim_expr_utils.h"
 
 namespace tvm {
@@ -138,7 +138,7 @@ PrimExpr SharedByteOffsetToLogicalIndexOffset(PrimExpr byte_offset,
  * \brief Collect the mapping from the tensor var to its alloc_tensor BindObj.
  */
 class AllocateCollector : public StmtExprVisitor {
- public:
+public:
   using StmtExprVisitor::Visit_;
 
   ffi::Optional<VisitInterrupt> Visit_(const BindObj *op) final {
@@ -163,15 +163,14 @@ class AllocateCollector : public StmtExprVisitor {
 // Composite scopes (loop / thread_launch / If) are represented by two entries:
 // before_scope -> scope_body -> after_scope.
 class SharedMemLinearAccessPatternFinder final : public StmtExprVisitor {
- public:
+public:
   using StmtExprVisitor::Visit_;
 
   explicit SharedMemLinearAccessPatternFinder(
       bool is_dynamic = true, bool enable_aggressive_merge = false,
       bool verbose = false)
       : is_dynamic_(is_dynamic),
-        enable_aggressive_merge_(enable_aggressive_merge),
-        verbose_(verbose) {}
+        enable_aggressive_merge_(enable_aggressive_merge), verbose_(verbose) {}
 
   /*! \brief Record the touch list of a statement. */
   struct StmtEntry {
@@ -379,7 +378,7 @@ class SharedMemLinearAccessPatternFinder final : public StmtExprVisitor {
   std::unordered_map<const ffi::Object *, StmtAttr> stmt_attrs_;
   ffi::Map<Var, Var> tensor_aliases_;
 
- private:
+private:
   void RegisterTensorAlias(const TensorVar &tensor, const Expr &data) {
     Var root = tensor;
     if (auto source = GetBufferDataVar(data);
@@ -456,13 +455,13 @@ class SharedMemLinearAccessPatternFinder final : public StmtExprVisitor {
 };
 
 class SharedMemoryAlignmentPlanner : public StmtExprVisitor {
- public:
+public:
   using StmtExprVisitor::Visit_;
 
-  static std::unordered_map<const VarObj *, int> Plan(
-      const Stmt &stmt,
-      const std::unordered_map<const VarObj *, int> &explicit_alignments,
-      const ffi::Map<Var, Var> &tensor_aliases) {
+  static std::unordered_map<const VarObj *, int>
+  Plan(const Stmt &stmt,
+       const std::unordered_map<const VarObj *, int> &explicit_alignments,
+       const ffi::Map<Var, Var> &tensor_aliases) {
     auto planner = ffi::make_object<SharedMemoryAlignmentPlanner>();
     planner->shmem_alignment_map_ = explicit_alignments;
     planner->explicit_alignment_map_ = &explicit_alignments;
@@ -471,7 +470,7 @@ class SharedMemoryAlignmentPlanner : public StmtExprVisitor {
     return planner->shmem_alignment_map_;
   }
 
- private:
+private:
   void MarkSharedVarIfNeeded(const VarObj *op) {
     if (!op || !under_alignment_scope_) {
       return;
@@ -535,7 +534,7 @@ class SharedMemoryAlignmentPlanner : public StmtExprVisitor {
  *        rewrite the body.
  */
 class SharedMemoryRewriter : public StmtExprMutator {
- public:
+public:
   using StmtExprMutator::Mutate;
   using StmtExprMutator::Mutate_;
 
@@ -543,11 +542,8 @@ class SharedMemoryRewriter : public StmtExprMutator {
       const std::unordered_map<const VarObj *, const BindObj *> &shmem_allocs,
       bool is_dynamic = true, bool verbose = false, int align_bytes = 16,
       bool preserve_aliases = true)
-      : is_dynamic_{is_dynamic},
-        verbose_{verbose},
-        align_bytes_{align_bytes},
-        shmem_allocs_{shmem_allocs},
-        preserve_aliases_{preserve_aliases} {}
+      : is_dynamic_{is_dynamic}, verbose_{verbose}, align_bytes_{align_bytes},
+        shmem_allocs_{shmem_allocs}, preserve_aliases_{preserve_aliases} {}
 
   void PlanReuse(
       const Stmt &stmt, bool is_dynamic = true,
@@ -620,7 +616,7 @@ class SharedMemoryRewriter : public StmtExprMutator {
     return stmt;
   }
 
- private:
+private:
   void PrepareTypedViews(const runtime::MemoryScope &merged_scope) {
     std::vector<const VarObj *> sorted_vars;
     sorted_vars.reserve(shmem_allocs_.size());
@@ -640,8 +636,8 @@ class SharedMemoryRewriter : public StmtExprMutator {
         typed_view_map_.insert_or_assign(var, merged_buf_var_.value());
         continue;
       }
-      PrimExpr view_len =
-          SharedByteOffsetToLogicalIndexOffset(merged_alloc_size_, orig.dtype());
+      PrimExpr view_len = SharedByteOffsetToLogicalIndexOffset(
+          merged_alloc_size_, orig.dtype());
       TensorType view_ty({view_len}, orig.dtype(), merged_scope);
       TensorVar view_var(orig->name, view_ty, orig->loc);
       typed_view_map_.insert_or_assign(var, view_var);
@@ -669,19 +665,18 @@ class SharedMemoryRewriter : public StmtExprMutator {
       aliases.push_back(AliasInfo{pair.first, pair.second});
     }
 
-    std::sort(aliases.begin(), aliases.end(),
-              [](const AliasInfo &lhs, const AliasInfo &rhs) {
-                auto lhs_off = AsConstInt(lhs.byte_offset);
-                auto rhs_off = AsConstInt(rhs.byte_offset);
-                if (lhs_off.has_value() && rhs_off.has_value() &&
-                    *lhs_off != *rhs_off) {
-                  return *lhs_off < *rhs_off;
-                }
-                return std::string_view(lhs.var->name.data(),
-                                        lhs.var->name.size()) <
-                       std::string_view(rhs.var->name.data(),
-                                        rhs.var->name.size());
-              });
+    std::sort(
+        aliases.begin(), aliases.end(),
+        [](const AliasInfo &lhs, const AliasInfo &rhs) {
+          auto lhs_off = AsConstInt(lhs.byte_offset);
+          auto rhs_off = AsConstInt(rhs.byte_offset);
+          if (lhs_off.has_value() && rhs_off.has_value() &&
+              *lhs_off != *rhs_off) {
+            return *lhs_off < *rhs_off;
+          }
+          return std::string_view(lhs.var->name.data(), lhs.var->name.size()) <
+                 std::string_view(rhs.var->name.data(), rhs.var->name.size());
+        });
 
     std::vector<Stmt> bindings;
     bindings.reserve(aliases.size());
@@ -690,10 +685,9 @@ class SharedMemoryRewriter : public StmtExprMutator {
       TensorVar buffer_var =
           ffi::GetRef<Var>(alias.var).as_or_throw<TensorVar>();
       PtrType alias_ptr_ty = buffer_var.ty()->DataPtrType();
-      Expr alias_ptr =
-          Call(alias_ptr_ty, tirx::ptr_byte_offset_op(),
-               {merged_buf.data(), alias.byte_offset}, std::nullopt, {},
-               buffer_var->loc);
+      Expr alias_ptr = Call(alias_ptr_ty, tirx::ptr_byte_offset_op(),
+                            {merged_buf.data(), alias.byte_offset},
+                            std::nullopt, {}, buffer_var->loc);
       bindings.push_back(
           Bind(buffer_var,
                Call(buffer_var.ty(), tirx::decl_tensor_op(), {alias_ptr},
@@ -715,8 +709,7 @@ class SharedMemoryRewriter : public StmtExprMutator {
         const PrimExpr &byte_offset = pair.second;
         auto alloc_it = shmem_allocs_.find(buffer_var_node);
         if (alloc_it != shmem_allocs_.end()) {
-          TensorVar tv =
-              alloc_it->second->var.as_or_throw<TensorVar>();
+          TensorVar tv = alloc_it->second->var.as_or_throw<TensorVar>();
           PrimExpr buffer_size_bytes = GetBufferStorageSizeBytes(tv);
           LOG(DEBUG) << "    Buffer: " << buffer_var_node->name
                      << " (Type: " << tv.dtype() << ")"
@@ -912,10 +905,9 @@ class SharedMemoryRewriter : public StmtExprMutator {
         indices_res.UnchangedOrSameAs(op->indices)) {
       return ffi::Unchanged();
     }
-    return TensorStore(tensor,
-                       std::move(indices_res).ValueOrUnchanged(op->indices),
-                       std::move(value_res).ValueOrUnchanged(op->value),
-                       op->loc);
+    return TensorStore(
+        tensor, std::move(indices_res).ValueOrUnchanged(op->indices),
+        std::move(value_res).ValueOrUnchanged(op->value), op->loc);
   }
 
   ffi::UnchangedOr<Expr> Mutate_(const CallObj *op,
@@ -1031,8 +1023,8 @@ class SharedMemoryRewriter : public StmtExprMutator {
           Type ptr_ty = op->ty;
           if (const auto *old_ptr = op->ty.as<PtrTypeObj>()) {
             if (old_ptr->scope != merged_buf_var_.value().scope()) {
-              ptr_ty =
-                  PtrType(old_ptr->element_type, merged_buf_var_.value().scope());
+              ptr_ty = PtrType(old_ptr->element_type,
+                               merged_buf_var_.value().scope());
             }
           }
           return MakePtrByteOffset(std::move(ptr_ty),
@@ -1123,7 +1115,7 @@ class SharedMemoryRewriter : public StmtExprMutator {
   };
 
   class FreeList {
-   public:
+  public:
     std::optional<size_t> Allocate(size_t need, size_t alignment) {
       int best = -1;
       size_t best_waste = std::numeric_limits<size_t>::max();
@@ -1182,7 +1174,7 @@ class SharedMemoryRewriter : public StmtExprMutator {
       InsertBlock(offset, size);
     }
 
-   private:
+  private:
     void InsertBlock(size_t offset, size_t size) {
       FreeBlock entry{offset, size};
       auto it = std::lower_bound(
@@ -1239,19 +1231,18 @@ class SharedMemoryRewriter : public StmtExprMutator {
   };
 
   static ArenaPlan LinearScanPack(std::vector<Interval> intervals) {
-    std::sort(intervals.begin(), intervals.end(),
-              [](const Interval &lhs, const Interval &rhs) {
-                if (lhs.start != rhs.start) {
-                  return lhs.start < rhs.start;
-                }
-                if (lhs.size_bytes != rhs.size_bytes) {
-                  return lhs.size_bytes > rhs.size_bytes;
-                }
-                return std::string_view(lhs.var->name.data(),
-                                        lhs.var->name.size()) <
-                       std::string_view(rhs.var->name.data(),
-                                        rhs.var->name.size());
-              });
+    std::sort(
+        intervals.begin(), intervals.end(),
+        [](const Interval &lhs, const Interval &rhs) {
+          if (lhs.start != rhs.start) {
+            return lhs.start < rhs.start;
+          }
+          if (lhs.size_bytes != rhs.size_bytes) {
+            return lhs.size_bytes > rhs.size_bytes;
+          }
+          return std::string_view(lhs.var->name.data(), lhs.var->name.size()) <
+                 std::string_view(rhs.var->name.data(), rhs.var->name.size());
+        });
 
     std::priority_queue<ActiveInterval, std::vector<ActiveInterval>,
                         std::greater<ActiveInterval>>
@@ -1637,8 +1628,7 @@ class SharedMemoryRewriter : public StmtExprMutator {
       PrimExpr offset_expr = MakeConst(offset_dtype, 0);
       auto it = plan.offsets.find(info.var);
       if (it != plan.offsets.end()) {
-        offset_expr =
-            MakeConst(offset_dtype, static_cast<int64_t>(it->second));
+        offset_expr = MakeConst(offset_dtype, static_cast<int64_t>(it->second));
       } else {
         cursor = AlignPrimExpr(cursor, info.alignment);
         PrimExpr size_expr = CastToOffset(info.size_expr);
@@ -1733,14 +1723,15 @@ class SharedMemoryRewriter : public StmtExprMutator {
   bool preserve_aliases_{true};
 };
 
-}  // namespace
+} // namespace
 
-Stmt MergeSharedMemoryAllocations(
-    Stmt stmt, bool merge_static_smem, bool enable_aggressive_merge,
-    int align_bytes = 16, bool verbose = false, bool preserve_aliases = true,
-    bool disable_reuse = false,
-    const std::unordered_map<std::string, int> &explicit_alignments_by_name =
-        {}) {
+Stmt MergeSharedMemoryAllocations(Stmt stmt, bool merge_static_smem,
+                                  bool enable_aggressive_merge,
+                                  int align_bytes = 16, bool verbose = false,
+                                  bool preserve_aliases = true,
+                                  bool disable_reuse = false,
+                                  const std::unordered_map<std::string, int>
+                                      &explicit_alignments_by_name = {}) {
   auto collector = ffi::make_object<AllocateCollector>();
   collector->Visit(stmt);
 
@@ -1761,20 +1752,18 @@ Stmt MergeSharedMemoryAllocations(
     auto rewriter = ffi::make_object<SharedMemoryRewriter>(
         collector->dyn_shmem_allocs_, true, verbose, align_bytes,
         preserve_aliases);
-    rewriter->PlanReuse(stmt, true,
-                        disable_reuse ? false : enable_aggressive_merge,
-                        verbose, disable_reuse,
-                        resolve(collector->dyn_shmem_allocs_));
+    rewriter->PlanReuse(
+        stmt, true, disable_reuse ? false : enable_aggressive_merge, verbose,
+        disable_reuse, resolve(collector->dyn_shmem_allocs_));
     stmt = rewriter->Rewrite(std::move(stmt));
   }
   if (merge_static_smem && collector->static_shmem_allocs_.size() > 1) {
     auto rewriter = ffi::make_object<SharedMemoryRewriter>(
         collector->static_shmem_allocs_, false, verbose, align_bytes,
         preserve_aliases);
-    rewriter->PlanReuse(stmt, false,
-                        disable_reuse ? false : enable_aggressive_merge,
-                        verbose, disable_reuse,
-                        resolve(collector->static_shmem_allocs_));
+    rewriter->PlanReuse(
+        stmt, false, disable_reuse ? false : enable_aggressive_merge, verbose,
+        disable_reuse, resolve(collector->static_shmem_allocs_));
     stmt = rewriter->Rewrite(std::move(stmt));
   }
   return stmt;
@@ -1782,12 +1771,12 @@ Stmt MergeSharedMemoryAllocations(
 
 namespace transform {
 
-tvm::transform::Pass MergeSharedMemoryAllocations(
-    bool enable_aggressive_merge = false, int align_bytes = 16,
-    bool disable_reuse = false) {
-  auto pass_func = [enable_aggressive_merge, align_bytes, disable_reuse](
-                       tirx::Function f, IRModule m,
-                       tvm::transform::PassContext ctx) {
+tvm::transform::Pass
+MergeSharedMemoryAllocations(bool enable_aggressive_merge = false,
+                             int align_bytes = 16, bool disable_reuse = false) {
+  auto pass_func = [enable_aggressive_merge, align_bytes,
+                    disable_reuse](tirx::Function f, IRModule m,
+                                   tvm::transform::PassContext ctx) {
     (void)m;
     if (f->GetAttr(tvm::attr::kDeclaration).value_or(false)) {
       return f;
@@ -1802,8 +1791,8 @@ tvm::transform::Pass MergeSharedMemoryAllocations(
       preserve_aliases = target.value()->kind->name != "webgpu";
     }
     std::unordered_map<std::string, int> explicit_alignments;
-    if (auto opt = f->GetAttr<ffi::Map<ffi::String, ffi::Any>>(
-            kSmemAlignmentMap)) {
+    if (auto opt =
+            f->GetAttr<ffi::Map<ffi::String, ffi::Any>>(kSmemAlignmentMap)) {
       for (const auto &[name, val] : opt.value()) {
         if (auto imm = val.try_cast<int64_t>()) {
           explicit_alignments[std::string(name)] = static_cast<int>(*imm);
@@ -1820,8 +1809,8 @@ tvm::transform::Pass MergeSharedMemoryAllocations(
         disable_reuse, explicit_alignments);
     return f;
   };
-  return tirx::transform::CreateFunctionPass(
-      pass_func, 0, "tl.MergeSharedMemoryAllocations");
+  return tirx::transform::CreateFunctionPass(pass_func, 0,
+                                             "tl.MergeSharedMemoryAllocations");
 }
 
 TVM_FFI_STATIC_INIT_BLOCK() {
@@ -1830,6 +1819,6 @@ TVM_FFI_STATIC_INIT_BLOCK() {
                         MergeSharedMemoryAllocations);
 }
 
-}  // namespace transform
-}  // namespace tl
-}  // namespace tvm
+} // namespace transform
+} // namespace tl
+} // namespace tvm

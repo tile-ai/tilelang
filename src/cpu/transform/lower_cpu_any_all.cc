@@ -69,7 +69,7 @@ void AppendFlattened(const Stmt &stmt, Array<Stmt> *out) {
 }
 
 class CPUAnyAllRewriter : public StmtExprMutator {
- public:
+public:
   using StmtExprMutator::Mutate;
   using StmtExprMutator::Mutate_;
 
@@ -113,7 +113,8 @@ class CPUAnyAllRewriter : public StmtExprMutator {
     return StmtExprMutator::Mutate(input, inplace_mode);
   }
 
-  UnchangedOr<Stmt> Mutate_(const SeqStmtObj *op, InplaceMode inplace_mode) final {
+  UnchangedOr<Stmt> Mutate_(const SeqStmtObj *op,
+                            InplaceMode inplace_mode) final {
     Array<Stmt> new_seq;
     new_seq.reserve(op->seq.size());
     bool changed = false;
@@ -132,7 +133,8 @@ class CPUAnyAllRewriter : public StmtExprMutator {
     return SeqStmt(std::move(new_seq), op->loc);
   }
 
-  UnchangedOr<Stmt> Mutate_(const WhileObj *op, InplaceMode inplace_mode) final {
+  UnchangedOr<Stmt> Mutate_(const WhileObj *op,
+                            InplaceMode inplace_mode) final {
     in_while_condition_ = true;
     auto cond_res = Mutate(op->condition, inplace_mode);
     bool cond_unchanged = cond_res.UnchangedOrSameAs(op->condition);
@@ -156,12 +158,13 @@ class CPUAnyAllRewriter : public StmtExprMutator {
     for (const Stmt &s : condition_prefix) {
       AppendFlattened(s, &new_body);
     }
-    new_body.push_back(
-        If(prim::Not(condition), SeqStmt({Break(op->loc)}), std::nullopt, op->loc));
+    new_body.push_back(If(prim::Not(condition), SeqStmt({Break(op->loc)}),
+                          std::nullopt, op->loc));
     for (const Stmt &s : body->seq) {
       new_body.push_back(s);
     }
-    return While(IntImm::Bool(true), SeqStmt(std::move(new_body), op->loc), op->loc);
+    return While(IntImm::Bool(true), SeqStmt(std::move(new_body), op->loc),
+                 op->loc);
   }
 
   UnchangedOr<Expr> Mutate_(const CallObj *op, InplaceMode inplace_mode) final {
@@ -195,7 +198,8 @@ class CPUAnyAllRewriter : public StmtExprMutator {
         << "CPU any_of/all_of requires scalar elements";
 
     PrimExpr orig_elems = op->args[1].as_or_throw<PrimExpr>();
-    PrimExpr elems = Mutate(orig_elems, inplace_mode).ValueOrUnchanged(orig_elems);
+    PrimExpr elems =
+        Mutate(orig_elems, inplace_mode).ValueOrUnchanged(orig_elems);
     ICHECK(IsIntType(elems.ty()) || IsUIntType(elems.ty()))
         << "CPU any_of/all_of extent must be an integer, got " << elems.ty();
 
@@ -251,11 +255,12 @@ class CPUAnyAllRewriter : public StmtExprMutator {
     }
     auto make_scan = [&]() {
       Stmt stop = TensorStore(result, {zero_idx}, IntImm::Bool(is_any));
-      Stmt advance = TensorStore(
-          index, {zero_idx},
-          TensorLoad(index, {zero_idx}) + MakeOne(elems.ty()));
-      return While(prim::And(TensorLoad(index, {zero_idx}) < elems, continue_condition),
-                   SeqStmt({If(stop_condition, SeqStmt({stop})), advance}));
+      Stmt advance =
+          TensorStore(index, {zero_idx},
+                      TensorLoad(index, {zero_idx}) + MakeOne(elems.ty()));
+      return While(
+          prim::And(TensorLoad(index, {zero_idx}) < elems, continue_condition),
+          SeqStmt({If(stop_condition, SeqStmt({stop})), advance}));
     };
     if (in_while_condition_) {
       pending_condition_prefix_.push_back(
@@ -269,7 +274,7 @@ class CPUAnyAllRewriter : public StmtExprMutator {
     return Expr(TensorLoad(result, {zero_idx}));
   }
 
- private:
+private:
   int result_counter_ = 0;
   bool in_while_condition_ = false;
   std::vector<Stmt> pending_prefix_;

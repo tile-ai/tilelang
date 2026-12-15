@@ -163,15 +163,13 @@ Expr MakeAccessPtrFromRegion(const TensorRegion &region, int rw_mask,
   for (int i = 0; i < ndim; ++i) {
     begins.push_back(region->region[i]->begin);
   }
-  PrimExpr extent =
-      ndim == 1
-          ? region->region[0]->extent
-          : region->region[ndim - 2]->extent * region->region[ndim - 1]->extent;
+  PrimExpr extent = ndim == 1 ? region->region[0]->extent
+                              : region->region[ndim - 2]->extent *
+                                    region->region[ndim - 1]->extent;
 
   TensorLoad base_load(buf, std::move(begins), region->loc);
   return Call(buf.ty()->DataPtrType(), tl::access_ptr(),
-              {std::move(base_load), std::move(extent),
-               IntImm::Int32(rw_mask)},
+              {std::move(base_load), std::move(extent), IntImm::Int32(rw_mask)},
               std::nullopt, {}, region->loc);
 }
 
@@ -231,14 +229,14 @@ int to_CUtensorMapDataType(PrimType dtype,
     }
   } else if (dtype.MatchesElementType(DLDataTypeCode::kDLBfloat, 16)) {
     tp = CU_TENSOR_MAP_DATA_TYPE_BFLOAT16;
-  } else if (dtype.MatchesCode(
-                 DLDataTypeCode::kDLFloat8_e3m4, DLDataTypeCode::kDLFloat8_e4m3,
-                 DLDataTypeCode::kDLFloat8_e4m3b11fnuz,
-                 DLDataTypeCode::kDLFloat8_e4m3fn,
-                 DLDataTypeCode::kDLFloat8_e4m3fnuz,
-                 DLDataTypeCode::kDLFloat8_e5m2,
-                 DLDataTypeCode::kDLFloat8_e5m2fnuz,
-                 DLDataTypeCode::kDLFloat8_e8m0fnu)) {
+  } else if (dtype.MatchesCode(DLDataTypeCode::kDLFloat8_e3m4,
+                               DLDataTypeCode::kDLFloat8_e4m3,
+                               DLDataTypeCode::kDLFloat8_e4m3b11fnuz,
+                               DLDataTypeCode::kDLFloat8_e4m3fn,
+                               DLDataTypeCode::kDLFloat8_e4m3fnuz,
+                               DLDataTypeCode::kDLFloat8_e5m2,
+                               DLDataTypeCode::kDLFloat8_e5m2fnuz,
+                               DLDataTypeCode::kDLFloat8_e8m0fnu)) {
     tp = CU_TENSOR_MAP_DATA_TYPE_UINT8;
   } else if (dtype.MatchesCode(DLDataTypeCode::kDLInt)) {
     switch (dtype.bits()) {

@@ -154,7 +154,9 @@ def _conditional_store_with_int64_guard(kind, in_dtype, group_size, bind_conditi
     value = prim.Cast(ir.PrimType("bfloat16"), local_val) if in_dtype != "bfloat16" else local_val
     other = -value
     if kind == "if":
-        body = ir.SeqStmt([ir.If(cond_expr, ir.SeqStmt([ir.TensorStore(out, [store_idx], value)]), ir.SeqStmt([ir.TensorStore(out, [store_idx], other)]))])
+        body = ir.SeqStmt(
+            [ir.If(cond_expr, ir.SeqStmt([ir.TensorStore(out, [store_idx], value)]), ir.SeqStmt([ir.TensorStore(out, [store_idx], other)]))]
+        )
     else:
         select = tir.if_then_else if kind == "if_then_else" else prim.Select
         body = ir.SeqStmt([ir.TensorStore(out, [store_idx], select(cond_expr, value, other))])
@@ -178,11 +180,7 @@ def test_uniform_int64_guard_preserves_data_vector_width(kind, in_dtype, group_s
     if in_dtype == "bfloat16":
         mod = tl.transform.DecoupleTypeCast()(mod)
     mod = tl.transform.LegalizeVectorizedLoop()(mod)
-    widths = [
-        int(node.end - node.begin)
-        for node in collect_nodes(mod["main"].body, ir.For)
-        if node.kind == ir.ForKind.VECTORIZED
-    ]
+    widths = [int(node.end - node.begin) for node in collect_nodes(mod["main"].body, ir.For) if node.kind == ir.ForKind.VECTORIZED]
     # The condition is uniform only within group_size lanes. Its int64 cast
     # stays scalar, while an FP32 cast in either branch still limits data lanes.
     assert widths == [width]
@@ -195,11 +193,7 @@ def test_vector_predicate_keeps_condition_cast_constraint():
     mod = tvm.IRModule.from_expr(func)
     mod = tvm.tirx.transform.BindTarget(tvm.target.Target({"kind": "ascend", "max_vector_bits": 256}))(mod)
     mod = tl.transform.LegalizeVectorizedLoop()(mod)
-    widths = [
-        int(node.end - node.begin)
-        for node in collect_nodes(mod["main"].body, ir.For)
-        if node.kind == ir.ForKind.VECTORIZED
-    ]
+    widths = [int(node.end - node.begin) for node in collect_nodes(mod["main"].body, ir.For) if node.kind == ir.ForKind.VECTORIZED]
     # A target with lane-wise predicates can vectorize the condition itself.
     assert widths == [4]
 
@@ -222,11 +216,7 @@ def test_condition_cast_preserves_rbits_grouping(rbits_group):
     mod = tvm.IRModule.from_expr(func)
     mod = tvm.tirx.transform.BindTarget(tvm.target.Target({"kind": "cuda", "arch": "sm_100a"}))(mod)
     mod = tl.transform.LegalizeVectorizedLoop()(mod)
-    widths = [
-        int(node.end - node.begin)
-        for node in collect_nodes(mod["main"].body, ir.For)
-        if node.kind == ir.ForKind.VECTORIZED
-    ]
+    widths = [int(node.end - node.begin) for node in collect_nodes(mod["main"].body, ir.For) if node.kind == ir.ForKind.VECTORIZED]
     # A scalar data operand does not make lane-dependent rounding bits uniform.
     assert (max(widths) if widths else 1) == rbits_group
 

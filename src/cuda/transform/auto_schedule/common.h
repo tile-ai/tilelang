@@ -9,8 +9,8 @@
 #include <tvm/target/target.h>
 #include <tvm/tirx/stmt.h>
 
-#include "support/check.h"
 #include "op/tl_ops.h"
+#include "support/check.h"
 #include "transform/common/warp_specialize.h"
 
 namespace tvm {

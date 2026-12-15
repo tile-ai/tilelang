@@ -50,9 +50,9 @@
 #include "cuda/op/builtin.h"
 #include "cuda/target_utils.h"
 #include "loop_partition.h"
+#include "op/tl_ops.h"
 #include "support/analyzer_context.h"
 #include "support/check.h"
-#include "op/tl_ops.h"
 #include "support/prim_expr_utils.h"
 
 #include "cuda/transform/ptx_async_copy_injector.h"
@@ -117,9 +117,9 @@ Map<Var, TVal> RemapVarKeyedMap(const Map<Var, TVal> &src,
 
 TensorVar makeBufferWithLayout(const TensorVar &buffer, const Layout &layout,
                                Map<Var, TensorVar> &var_remap) {
-  runtime::MemoryScope new_scope =
-      IsFragmentBuffer(buffer) ? runtime::MemoryScope::Get("local")
-                               : buffer.scope();
+  runtime::MemoryScope new_scope = IsFragmentBuffer(buffer)
+                                       ? runtime::MemoryScope::Get("local")
+                                       : buffer.scope();
   Array<PrimExpr> layout_shape = layout->OutputShape();
   Array<PrimExpr> output_shape = layout_shape;
   if (IsSharedBuffer(buffer)) {
@@ -353,13 +353,13 @@ public:
       }
     }
 
-    SeqStmt body =
-        substituter->Mutate(f->body, InplaceMode::kDisallow)
-            .ValueOrUnchanged(f->body);
+    SeqStmt body = substituter->Mutate(f->body, InplaceMode::kDisallow)
+                       .ValueOrUnchanged(f->body);
     for (const auto &[k, v] : substituter->buffer_remap_) {
       substituter->all_buffer_remap_.Set(k, v);
     }
-    body = RemapBufferRewriter::Substitute(body, substituter->all_buffer_remap_);
+    body =
+        RemapBufferRewriter::Substitute(body, substituter->all_buffer_remap_);
     body = LayoutRemapRewriter::Substitute(body, substituter->layout_remap_);
     f.CopyOnWrite()->body = std::move(body);
 
@@ -407,9 +407,8 @@ public:
 
       auto injector =
           ffi::make_object<RootBlockInjector>(mbar_buf, std::move(counts));
-      SeqStmt injected_body =
-          injector->Mutate(f->body, InplaceMode::kDisallow)
-              .ValueOrUnchanged(f->body);
+      SeqStmt injected_body = injector->Mutate(f->body, InplaceMode::kDisallow)
+                                  .ValueOrUnchanged(f->body);
       ICHECK(injector->injected)
           << "Failed to find root kernel_root RegionStmt for barrier injection";
       f.CopyOnWrite()->body = std::move(injected_body);
@@ -446,22 +445,20 @@ private:
                          SideEffect(cond) <= CallEffectKind::kPure;
 
     SeqStmt then_case = [&]() {
-      auto guard = can_constrain
-                       ? std::optional<AnalyzerContext::ScopeGuard>(
-                             analyzer_->WithConstraint(cond))
-                       : std::nullopt;
+      auto guard = can_constrain ? std::optional<AnalyzerContext::ScopeGuard>(
+                                       analyzer_->WithConstraint(cond))
+                                 : std::nullopt;
       return this->Mutate(op->then_case, inplace_mode)
           .ValueOrUnchanged(op->then_case);
     }();
 
     Optional<SeqStmt> else_case = std::nullopt;
     if (op->else_case.has_value()) {
-      auto guard =
-          can_constrain
-              ? std::optional<AnalyzerContext::ScopeGuard>(
-                    analyzer_->WithConstraint(
-                        analyzer_->RewriteSimplify(prim::Not(cond))))
-              : std::nullopt;
+      auto guard = can_constrain
+                       ? std::optional<AnalyzerContext::ScopeGuard>(
+                             analyzer_->WithConstraint(
+                                 analyzer_->RewriteSimplify(prim::Not(cond))))
+                       : std::nullopt;
       else_case = this->Mutate(op->else_case.value(), inplace_mode)
                       .ValueOrUnchanged(op->else_case.value());
     }
@@ -509,10 +506,9 @@ private:
 
     DictAttrs attrs = op->attrs.defined() ? op->attrs : DictAttrs();
     const bool is_kernel_root = IsKernelRootRegion(op);
-    const bool has_region_meta =
-        attrs->dict.count(attr::kLayoutMap) ||
-        attrs->dict.count(attr::kSafeValueMap) ||
-        attrs->dict.count(kDtypeTagsAttr);
+    const bool has_region_meta = attrs->dict.count(attr::kLayoutMap) ||
+                                 attrs->dict.count(attr::kSafeValueMap) ||
+                                 attrs->dict.count(kDtypeTagsAttr);
     if (!is_kernel_root && !has_region_meta) {
       return StmtExprMutator::Mutate_(op, inplace_mode);
     }
@@ -546,7 +542,8 @@ private:
       block_annotations_.erase(attr::kSafeValueMap);
     }
 
-    // Merge tl.dtype_tags from region attrs and propagate to block_annotations_.
+    // Merge tl.dtype_tags from region attrs and propagate to
+    // block_annotations_.
     if (auto tags_opt = attrs->dict.Get(kDtypeTagsAttr)) {
       auto region_tags = tags_opt.value().as_or_throw<Map<Var, String>>();
       for (const auto &[var, tag] : region_tags) {
@@ -574,16 +571,16 @@ private:
         // If a function-parameter tensor received a layout, materialize a
         // decl_tensor view so the remapped TensorVar has an SSA definition.
         if (is_kernel_root && func_param_tensors_.count(buffer.get())) {
-          global_decl_stmts.push_back(Bind(
-              new_buf,
-              Call(new_buf.ty(), tirx::decl_tensor_op(), {buffer.data()},
-                   std::nullopt, {new_buf.ty()}, buffer->loc),
-              buffer->loc));
+          global_decl_stmts.push_back(
+              Bind(new_buf,
+                   Call(new_buf.ty(), tirx::decl_tensor_op(), {buffer.data()},
+                        std::nullopt, {new_buf.ty()}, buffer->loc),
+                   buffer->loc));
         }
       }
       if (!is_kernel_root) {
-        new_attrs.CopyOnWrite()->dict.Set(attr::kLayoutMap,
-                                          std::move(remapped_region_layout_map));
+        new_attrs.CopyOnWrite()->dict.Set(
+            attr::kLayoutMap, std::move(remapped_region_layout_map));
         attrs_updated = true;
       }
     }
@@ -599,8 +596,8 @@ private:
       workspace_stack_.emplace_back();
     }
 
-    SeqStmt new_body = this->Mutate(op->body, inplace_mode)
-                           .ValueOrUnchanged(op->body);
+    SeqStmt new_body =
+        this->Mutate(op->body, inplace_mode).ValueOrUnchanged(op->body);
 
     if (is_kernel_root) {
       // Attach any workspaces requested within this block (and any parameter
@@ -772,10 +769,9 @@ private:
           << "Invalid access op for permuted layout: " << access_ptr;
       PrimExpr load_expr = resolved.value();
       if (!load_expr.same_as(access_ptr_call->args[0])) {
-        access_ptr_call =
-            Call(access_ptr_call->ty, access_ptr_call->op, {load_expr},
-                 access_ptr_call->attrs, access_ptr_call->ty_args,
-                 access_ptr_call->loc);
+        access_ptr_call = Call(access_ptr_call->ty, access_ptr_call->op,
+                               {load_expr}, access_ptr_call->attrs,
+                               access_ptr_call->ty_args, access_ptr_call->loc);
       }
       TensorLoad load = access_ptr_call->args[0].as_or_throw<TensorLoad>();
       TensorVar buf = load->source.as_or_throw<TensorVar>();
@@ -883,10 +879,9 @@ private:
             layout_remap_.Set(new_buffer, layout.value());
           }
           result.rewritten = true;
-          result.expr =
-              Call(new_ret_ty, access_ptr_call->op, std::move(new_args),
-                   access_ptr_call->attrs, access_ptr_call->ty_args,
-                   access_ptr_call->loc);
+          result.expr = Call(new_ret_ty, access_ptr_call->op,
+                             std::move(new_args), access_ptr_call->attrs,
+                             access_ptr_call->ty_args, access_ptr_call->loc);
           return result;
         }
 
@@ -899,16 +894,16 @@ private:
           layout_remap_.Set(new_buffer, layout.value());
         }
         result.rewritten = true;
-        result.expr =
-            Call(new_ret_ty, access_ptr_call->op, std::move(new_args),
-                 access_ptr_call->attrs, access_ptr_call->ty_args,
-                 access_ptr_call->loc);
+        result.expr = Call(new_ret_ty, access_ptr_call->op, std::move(new_args),
+                           access_ptr_call->attrs, access_ptr_call->ty_args,
+                           access_ptr_call->loc);
         return result;
       }
 
       // Form 2: base is a native pointer expression (tensor_data_ptr,
       // ptr_byte_offset, handle_add_byte_offset, reinterpret, or Var).
-      UnpackedPointerExpr unpacked = UnpackPointerExpr(access_ptr_call->args[0]);
+      UnpackedPointerExpr unpacked =
+          UnpackPointerExpr(access_ptr_call->args[0]);
       if (!unpacked.var.has_value()) {
         return result;
       }
@@ -939,9 +934,8 @@ private:
       }
 
       TensorVar original_buffer = remap_key;
-      TensorVar new_buffer = buffer_remap_.count(remap_key)
-                                 ? buffer_remap_[remap_key]
-                                 : buf;
+      TensorVar new_buffer =
+          buffer_remap_.count(remap_key) ? buffer_remap_[remap_key] : buf;
       Type new_ret_ty =
           RemapAccessPtrType(access_ptr_call->ty, original_buffer, new_buffer);
 
@@ -956,10 +950,10 @@ private:
           layout_remap_.Set(new_buffer, layout.value());
         }
         result.rewritten = true;
-        result.expr = Call(new_ret_ty, access_ptr_call->op,
-                           {std::move(new_base), extent, rw_mask},
-                           access_ptr_call->attrs, access_ptr_call->ty_args,
-                           access_ptr_call->loc);
+        result.expr =
+            Call(new_ret_ty, access_ptr_call->op,
+                 {std::move(new_base), extent, rw_mask}, access_ptr_call->attrs,
+                 access_ptr_call->ty_args, access_ptr_call->loc);
         return result;
       }
 
@@ -988,10 +982,10 @@ private:
       TensorLoad new_load(new_buffer, std::move(forward_indices),
                           access_ptr_call->args[0]->loc);
       result.rewritten = true;
-      result.expr = Call(new_ret_ty, access_ptr_call->op,
-                         {std::move(new_load), extent, rw_mask},
-                         access_ptr_call->attrs, access_ptr_call->ty_args,
-                         access_ptr_call->loc);
+      result.expr =
+          Call(new_ret_ty, access_ptr_call->op,
+               {std::move(new_load), extent, rw_mask}, access_ptr_call->attrs,
+               access_ptr_call->ty_args, access_ptr_call->loc);
       return result;
     } else {
       LOG(FATAL) << "Invalid access op for permuted layout: " << access_ptr;
@@ -1070,10 +1064,9 @@ private:
       if (!load_expr.same_as(access_ptr_call->args[0])) {
         auto *call_node = call.CopyOnWrite();
         call_node->args.Set(
-            ptr_arg_idx,
-            Call(access_ptr_call->ty, access_ptr_call->op, {load_expr},
-                 access_ptr_call->attrs, access_ptr_call->ty_args,
-                 access_ptr_call->loc));
+            ptr_arg_idx, Call(access_ptr_call->ty, access_ptr_call->op,
+                              {load_expr}, access_ptr_call->attrs,
+                              access_ptr_call->ty_args, access_ptr_call->loc));
         access_ptr = call->args[ptr_arg_idx];
       }
     } else if (!access_ptr_call->op.same_as(tl::access_ptr())) {
@@ -1092,8 +1085,7 @@ private:
     }
   }
 
-  UnchangedOr<Expr> Mutate_(const CallObj *op,
-                            InplaceMode inplace_mode) final {
+  UnchangedOr<Expr> Mutate_(const CallObj *op, InplaceMode inplace_mode) final {
     if (op->op.same_as(tl::tma_load()) ||
         op->op.same_as(tl::tma_load_im2col()) ||
         op->op.same_as(tl::tma_load_multicast()) ||
@@ -1229,8 +1221,7 @@ private:
 
       Call candidate =
           (base_sub_mutated.same_as(orig_base) &&
-           new_extent.same_as(op->args[1]) &&
-           new_rw_mask.same_as(op->args[2]))
+           new_extent.same_as(op->args[1]) && new_rw_mask.same_as(op->args[2]))
               ? GetRef<Call>(op)
               : Call(op->ty, op->op,
                      {base_sub_mutated, new_extent, new_rw_mask}, op->attrs,
@@ -1261,8 +1252,8 @@ private:
       } else {
         UnpackedPointerExpr unpacked = UnpackPointerExpr(base_sub_mutated);
         if (!unpacked.var.has_value()) {
-          Expr final_base = this->Mutate(orig_base, inplace_mode)
-                                .ValueOrUnchanged(orig_base);
+          Expr final_base =
+              this->Mutate(orig_base, inplace_mode).ValueOrUnchanged(orig_base);
           if (!final_base.same_as(orig_base)) {
             return Call(candidate->ty, candidate->op,
                         {std::move(final_base), new_extent, new_rw_mask},
@@ -1285,14 +1276,14 @@ private:
             }
           }
           if (remapped_tv.has_value()) {
-            Type new_ret_ty = orig_tv.has_value()
-                                  ? RemapAccessPtrType(candidate->ty,
-                                                       orig_tv.value(),
-                                                       remapped_tv.value())
-                                  : candidate->ty;
-            Expr final_base = MakePtrByteOffset(
-                new_ret_ty, remapped_tv.value().data(), unpacked.byte_offset,
-                orig_base->loc);
+            Type new_ret_ty =
+                orig_tv.has_value()
+                    ? RemapAccessPtrType(candidate->ty, orig_tv.value(),
+                                         remapped_tv.value())
+                    : candidate->ty;
+            Expr final_base =
+                MakePtrByteOffset(new_ret_ty, remapped_tv.value().data(),
+                                  unpacked.byte_offset, orig_base->loc);
             return Call(std::move(new_ret_ty), candidate->op,
                         {std::move(final_base), new_extent, new_rw_mask},
                         candidate->attrs, candidate->ty_args, candidate->loc);
@@ -1334,7 +1325,8 @@ private:
         TensorVar new_buffer = (*remap_it).second;
         if (auto layout_it = layout_map_.find(buffer);
             layout_it != layout_map_.end()) {
-          Array<PrimExpr> fwd_indices = (*layout_it).second->Forward(new_indices);
+          Array<PrimExpr> fwd_indices =
+              (*layout_it).second->Forward(new_indices);
           layout_remap_.Set(new_buffer, (*layout_it).second);
           return TensorLoad(std::move(new_buffer), std::move(fwd_indices),
                             op->loc);
@@ -1372,7 +1364,8 @@ private:
         TensorVar new_buffer = (*remap_it).second;
         if (auto layout_it = layout_map_.find(buffer);
             layout_it != layout_map_.end()) {
-          Array<PrimExpr> fwd_indices = (*layout_it).second->Forward(new_indices);
+          Array<PrimExpr> fwd_indices =
+              (*layout_it).second->Forward(new_indices);
           layout_remap_.Set(new_buffer, (*layout_it).second);
           return TensorStore(std::move(new_buffer), std::move(fwd_indices),
                              std::move(new_value), op->loc);
@@ -1427,8 +1420,7 @@ private:
     return buffer;
   }
 
-  UnchangedOr<Stmt> Mutate_(const BindObj *op,
-                            InplaceMode inplace_mode) final {
+  UnchangedOr<Stmt> Mutate_(const BindObj *op, InplaceMode inplace_mode) final {
     if (const auto *call = op->value.as<CallObj>(); call != nullptr) {
       if (call->op.same_as(tirx::alloc_tensor_op())) {
         if (auto tv_opt = op->var.as<TensorVar>()) {
@@ -1453,7 +1445,8 @@ private:
           new_args.reserve(call->args.size());
           bool args_changed = false;
           for (const Expr &arg : call->args) {
-            Expr mutated = this->Mutate(arg, inplace_mode).ValueOrUnchanged(arg);
+            Expr mutated =
+                this->Mutate(arg, inplace_mode).ValueOrUnchanged(arg);
             if (!mutated.same_as(arg)) {
               args_changed = true;
             }
@@ -1539,8 +1532,8 @@ private:
       bind_var_to_expr.Set(var, expr);
     }
 
-    AddWorkspaceCallback add_workspace_callback = [this](int num_elem,
-                                                         PrimType dtype) -> Expr {
+    AddWorkspaceCallback add_workspace_callback =
+        [this](int num_elem, PrimType dtype) -> Expr {
       TensorType ws_ty({IntImm::Int32(num_elem)}, dtype,
                        runtime::MemoryScope::Get("shared.dyn"));
       TensorVar workspace("workspace", std::move(ws_ty));

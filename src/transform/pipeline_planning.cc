@@ -40,8 +40,8 @@
 #include "common/access_ptr_utils.h"
 #include "common/bind_utils.h"
 #include "common/pipeline_utils.h"
-#include "support/check.h"
 #include "op/tl_ops.h"
+#include "support/check.h"
 #include "support/prim_expr_utils.h"
 
 namespace tvm {
@@ -57,8 +57,8 @@ Array<IntImm> ExtractIntImmArray(const Any &val) {
     return arr.value();
   }
   auto any_arr = val.try_cast<Array<Any>>();
-  ICHECK(any_arr.has_value()) << "Expected an array of integers, got "
-                              << val.GetTypeKey();
+  ICHECK(any_arr.has_value())
+      << "Expected an array of integers, got " << val.GetTypeKey();
   Array<IntImm> result;
   result.reserve(any_arr.value().size());
   for (const Any &elem : any_arr.value()) {
@@ -86,8 +86,9 @@ TensorRegion PointTensorRegion(const TensorVar &tv,
   return TensorRegion(tv, std::move(ranges), TensorRegionType(), loc);
 }
 
-Optional<TensorVar> ResolveTensorFromExpr(
-    const Expr &expr, const Map<Var, TensorVar> &buffer_data_to_buffer) {
+Optional<TensorVar>
+ResolveTensorFromExpr(const Expr &expr,
+                      const Map<Var, TensorVar> &buffer_data_to_buffer) {
   if (auto root = ExtractPointerRootVar(expr)) {
     if (auto tv = root.value().as<TensorVar>()) {
       return tv.value();
@@ -100,7 +101,7 @@ Optional<TensorVar> ResolveTensorFromExpr(
 }
 
 class BufferRegionCollector : public StmtExprVisitor {
- public:
+public:
   using StmtExprVisitor::Visit;
   using StmtExprVisitor::Visit_;
 
@@ -115,7 +116,7 @@ class BufferRegionCollector : public StmtExprVisitor {
   bool GetTmaCopyPattern() const { return is_tma_copy_; }
   bool HasNonCopyTileOp() const { return has_non_copy_tile_op_; }
 
- private:
+private:
   static bool IsGlobalLikeBuffer(const TensorVar &buffer) {
     return IsGlobalBuffer(buffer) ||
            (buffer.defined() && buffer.scope().name().empty());
@@ -126,8 +127,10 @@ class BufferRegionCollector : public StmtExprVisitor {
       auto nested = ffi::make_object<BufferRegionCollector>(
           buffer_data_to_buffer_, target_);
       nested->Visit(parallel->GetRoot());
-      for (const TensorRegion &r : nested->GetReads()) reads_.push_back(r);
-      for (const TensorRegion &w : nested->GetWrites()) writes_.push_back(w);
+      for (const TensorRegion &r : nested->GetReads())
+        reads_.push_back(r);
+      for (const TensorRegion &w : nested->GetWrites())
+        writes_.push_back(w);
       is_global_copy_pattern_ =
           is_global_copy_pattern_ || nested->GetGlobalCopyPattern();
       is_tma_copy_ = is_tma_copy_ || nested->GetTmaCopyPattern();
@@ -136,8 +139,10 @@ class BufferRegionCollector : public StmtExprVisitor {
       return;
     }
     AccessRegions access = tile_op->GetAccessRegions();
-    for (const TensorRegion &r : access.reads) reads_.push_back(r);
-    for (const TensorRegion &w : access.writes) writes_.push_back(w);
+    for (const TensorRegion &r : access.reads)
+      reads_.push_back(r);
+    for (const TensorRegion &w : access.writes)
+      writes_.push_back(w);
     if (const auto *copy = tile_op.as<CopyNode>()) {
       if (IsGlobalLikeBuffer(copy->src) && IsSharedBuffer(copy->dst)) {
         is_global_copy_pattern_ = true;
@@ -321,14 +326,14 @@ class BufferRegionCollector : public StmtExprVisitor {
 };
 
 class PipelinePlanningBodyAnalyzer {
- public:
+public:
   PipelinePlanningBodyAnalyzer(Map<Var, TensorVar> buffer_data_to_buffer,
                                Target target)
       : buffer_data_to_buffer_(std::move(buffer_data_to_buffer)),
         target_(std::move(target)) {}
 
-  std::pair<Array<TensorRegion>, Array<TensorRegion>> CollectStmtAccessRegions(
-      const Stmt &stmt) const {
+  std::pair<Array<TensorRegion>, Array<TensorRegion>>
+  CollectStmtAccessRegions(const Stmt &stmt) const {
     auto collector = ffi::make_object<BufferRegionCollector>(
         buffer_data_to_buffer_, target_);
     collector->Visit(stmt);
@@ -348,8 +353,9 @@ class PipelinePlanningBodyAnalyzer {
     return write_buffers;
   }
 
-  bool IsReplayableScalarBindStmt(
-      const Stmt &stmt, const BufferSet &pipeline_write_buffers) const {
+  bool
+  IsReplayableScalarBindStmt(const Stmt &stmt,
+                             const BufferSet &pipeline_write_buffers) const {
     auto [reads, _] = CollectStmtAccessRegions(stmt);
     return IsReplayableScalarBind(stmt, reads, pipeline_write_buffers);
   }
@@ -433,7 +439,7 @@ class PipelinePlanningBodyAnalyzer {
     return flattened;
   }
 
- private:
+private:
   Map<Var, TensorVar> buffer_data_to_buffer_;
   Target target_;
 };
@@ -461,7 +467,7 @@ struct PipelineStageInfo {
 };
 
 class ScalarUseDefCollector : public StmtExprVisitor {
- public:
+public:
   using StmtExprVisitor::Visit;
   using StmtExprVisitor::Visit_;
 
@@ -472,7 +478,7 @@ class ScalarUseDefCollector : public StmtExprVisitor {
             std::move(collector->scalar_uses_)};
   }
 
- private:
+private:
   Optional<VisitInterrupt> Visit_(const BindObj *op) final {
     Visit(op->value);
     if (op->var->ty.as<TensorTypeObj>() == nullptr) {
@@ -493,13 +499,12 @@ class ScalarUseDefCollector : public StmtExprVisitor {
 };
 
 class PipelineStageAnalyzer {
- public:
+public:
   PipelineStageAnalyzer(Map<Var, TensorVar> buffer_data_to_buffer,
                         Target target, bool use_async_copy,
                         Map<Var, sym::IntSet> thread_domains)
       : buffer_data_to_buffer_(std::move(buffer_data_to_buffer)),
-        target_(std::move(target)),
-        use_async_copy_(use_async_copy),
+        target_(std::move(target)), use_async_copy_(use_async_copy),
         thread_domains_(std::move(thread_domains)) {}
 
   bool MayBeConditionallyExecuted(const Stmt &stmt) const {
@@ -1010,7 +1015,7 @@ class PipelineStageAnalyzer {
     return pinfo;
   }
 
- private:
+private:
   Map<Var, TensorVar> buffer_data_to_buffer_;
   Target target_;
   bool use_async_copy_{};
@@ -1018,7 +1023,7 @@ class PipelineStageAnalyzer {
 };
 
 class PipelinePlanner : public StmtExprMutator {
- public:
+public:
   using StmtExprMutator::Mutate;
   using StmtExprMutator::Mutate_;
 
@@ -1042,7 +1047,7 @@ class PipelinePlanner : public StmtExprMutator {
   PipelinePlanner(Target target, bool use_async_copy)
       : target_(std::move(target)), use_async_copy_(use_async_copy) {}
 
- private:
+private:
   using ScheduledStmtAnalysis =
       PipelinePlanningBodyAnalyzer::ScheduledStmtAnalysis;
 
@@ -1056,12 +1061,12 @@ class PipelinePlanner : public StmtExprMutator {
   }
 
   UnchangedOr<Any> Mutate(AnyView input, InplaceMode inplace_mode) override {
-    if (input.as<ExprObj>()) return ffi::Unchanged();
+    if (input.as<ExprObj>())
+      return ffi::Unchanged();
     return StmtExprMutator::Mutate(input, inplace_mode);
   }
 
-  UnchangedOr<Stmt> Mutate_(const BindObj *op,
-                            InplaceMode inplace_mode) final {
+  UnchangedOr<Stmt> Mutate_(const BindObj *op, InplaceMode inplace_mode) final {
     if (auto tv = op->var.as<TensorVar>()) {
       buffer_data_to_buffer_.Set(op->var, tv.value());
     }
@@ -1292,7 +1297,7 @@ class PipelinePlanner : public StmtExprMutator {
   Map<Var, sym::IntSet> thread_domains_;
 };
 
-}  // namespace
+} // namespace
 
 tvm::transform::Pass PipelinePlanning() {
   using namespace tirx::transform;
@@ -1314,5 +1319,5 @@ TVM_FFI_STATIC_INIT_BLOCK() {
   refl::GlobalDef().def("tl.transform.PipelinePlanning", PipelinePlanning);
 }
 
-}  // namespace tl
-}  // namespace tvm
+} // namespace tl
+} // namespace tvm

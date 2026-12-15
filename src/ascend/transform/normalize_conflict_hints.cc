@@ -83,9 +83,8 @@ public:
 
   static RegionStmt Rewrite(RegionStmt root) {
     auto m = ffi::make_object<ConflictHintNormalizer>();
-    Stmt mutated_body =
-        m->Mutate(root->body, ffi::InplaceMode::kDisallow)
-            .ValueOrUnchanged(Stmt(root->body));
+    Stmt mutated_body = m->Mutate(root->body, ffi::InplaceMode::kDisallow)
+                            .ValueOrUnchanged(Stmt(root->body));
     if (auto seq = mutated_body.as<SeqStmt>()) {
       root.CopyOnWrite()->body = seq.value();
     } else {
@@ -213,9 +212,8 @@ private:
     ICHECK(is_conflict != nullptr &&
            tl::IsBoolType(is_conflict->ty.as_or_throw<PrimType>()))
         << "conflict-hint marker expects a constant boolean polarity";
-    HintKind kind =
-        tl::IntImmVal(is_conflict) != 0 ? HintKind::kConflict
-                                        : HintKind::kNoConflict;
+    HintKind kind = tl::IntImmVal(is_conflict) != 0 ? HintKind::kConflict
+                                                    : HintKind::kNoConflict;
     HintState &state = State(kind);
     Any a = DecodeOperand(args[0]);
     Any b = DecodeOperand(args[1]);
@@ -271,7 +269,8 @@ private:
     if (const auto *call = op->value.as<CallObj>()) {
       if (call->op.same_as(tl::conflict_hint())) {
         ConsumeMarker(call);
-        return Stmt(Evaluate(IntImm::Int32(0))); // drop; SeqStmt visitor flattens no-ops away
+        return Stmt(Evaluate(
+            IntImm::Int32(0))); // drop; SeqStmt visitor flattens no-ops away
       }
     }
     return StmtExprMutator::Mutate_(op, mode);

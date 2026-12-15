@@ -135,7 +135,7 @@ inline ResourcePipe GetFlagEndpointPipe(const std::string &hard_event,
 }
 
 inline uint16_t GetAscendCopyPipeMask(const tirx::TensorVar &src,
-                                        const tirx::TensorVar &dst) {
+                                      const tirx::TensorVar &dst) {
   if (IsGlobalBuffer(src) && (IsSharedBuffer(dst) || IsL1Buffer(dst))) {
     return PipeMask(ResourcePipe::kMTE2);
   }

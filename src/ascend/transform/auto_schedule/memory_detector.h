@@ -37,10 +37,10 @@
 #include "op/gemm.h"
 #include "op/gemm_blockscaled.h"
 #include "op/operator.h"
+#include "op/tl_ops.h"
 #include "op/utils.h"
 #include "support/analyzer_context.h"
 #include "support/check.h"
-#include "op/tl_ops.h"
 #include "support/prim_expr_utils.h"
 #include "transform/common/assume.h"
 #include "transform/common/attr.h"
@@ -373,8 +373,8 @@ private:
           << " must equal buffer dimension " << ndim;
       region.reserve(ndim);
       for (size_t i = 0; i < ndim; ++i) {
-        Range max_r =
-            Range::FromMinExtent(MakeZero(buffer.shape()[i].ty()), buffer.shape()[i]);
+        Range max_r = Range::FromMinExtent(MakeZero(buffer.shape()[i].ty()),
+                                           buffer.shape()[i]);
         region.push_back(int_sets[i].CoverRange(max_r).value_or(max_r));
       }
       return TensorRegion(buffer, std::move(region), TensorRegionType());
@@ -441,9 +441,9 @@ private:
         expanded_indices.push_back(min + offset);
       }
 
-      sym::IterMapResult iter_map = sym::DetectIterMap(
-          expanded_indices, input_iters, IntImm::Bool(true),
-          sym::IterMapLevel::Surjective, ana_.RawAnalyzer());
+      sym::IterMapResult iter_map =
+          sym::DetectIterMap(expanded_indices, input_iters, IntImm::Bool(true),
+                             sym::IterMapLevel::Surjective, ana_.RawAnalyzer());
       if (iter_map->indices.size() != expanded_indices.size() ||
           !iter_map->padding_predicate.has_value() ||
           !ana_.CanProve(!iter_map->padding_predicate.value())) {
@@ -527,7 +527,8 @@ private:
     }
 
     void RecordBufferRegion(const TensorRegion &buffer_region, bool is_read) {
-      tirx::TensorVar buffer = buffer_region->source.as_or_throw<tirx::TensorVar>();
+      tirx::TensorVar buffer =
+          buffer_region->source.as_or_throw<tirx::TensorVar>();
       const ffi::Array<Range> &region = buffer_region->region;
       std::vector<sym::IntSet> int_sets;
       std::vector<PrimExpr> mins;
@@ -575,13 +576,10 @@ private:
         return write;
       }
 
-      tirx::TensorVar write_buf =
-          write->source.as_or_throw<tirx::TensorVar>();
+      tirx::TensorVar write_buf = write->source.as_or_throw<tirx::TensorVar>();
       AnalyzerContext analyzer;
-      auto src_range =
-          NormalizeEmptyUnitAxesForMTE(copy->src_range, &analyzer);
-      auto dst_range =
-          NormalizeEmptyUnitAxesForMTE(copy->dst_range, &analyzer);
+      auto src_range = NormalizeEmptyUnitAxesForMTE(copy->src_range, &analyzer);
+      auto dst_range = NormalizeEmptyUnitAxesForMTE(copy->dst_range, &analyzer);
       int src_bits = copy->src.dtype().bits() * copy->src.dtype().lanes();
       int elem_bits = write_buf.dtype().bits() * write_buf.dtype().lanes();
       auto src = StridedLayout::FromBufferRange(copy->src, src_range, src_bits)
@@ -591,7 +589,8 @@ private:
       auto total_elems = [&](const StridedLayout &layout) {
         PrimExpr total = IntImm::Int32(1);
         for (const Mode &mode : layout.modes)
-          total = total * prim::cast(mode.size, total.ty().as_or_throw<PrimType>());
+          total =
+              total * prim::cast(mode.size, total.ty().as_or_throw<PrimType>());
         return total;
       };
       if (src_bits != elem_bits || src.modes.empty() || dst.modes.empty() ||
@@ -643,14 +642,12 @@ private:
         return write;
       }
 
-      PrimExpr physical_extent =
-          IntImm(row_range->extent.ty(), padded_extent);
+      PrimExpr physical_extent = IntImm(row_range->extent.ty(), padded_extent);
       if (analyzer.CanProve(row_range->begin + physical_extent >
                             write_buf.shape().back()))
         UpdateOpaqueAccessVar(StorageKey(write_buf));
-      write_region.Set(
-          write_region.size() - 1,
-          Range::FromMinExtent(row_range->begin, physical_extent));
+      write_region.Set(write_region.size() - 1,
+                       Range::FromMinExtent(row_range->begin, physical_extent));
       return TensorRegion(write->source, std::move(write_region), write->ty,
                           write->loc);
     }
@@ -693,9 +690,9 @@ private:
                    << arg.GetTypeKey();
     }
 
-    std::vector<TensorRegion> CollectRegions(
-        const std::vector<tirx::TensorVar> &buffers,
-        const std::vector<std::vector<sym::IntSet>> &regions) const {
+    std::vector<TensorRegion>
+    CollectRegions(const std::vector<tirx::TensorVar> &buffers,
+                   const std::vector<std::vector<sym::IntSet>> &regions) const {
       std::vector<TensorRegion> result;
       result.reserve(buffers.size());
       for (size_t i = 0; i < buffers.size(); ++i) {
@@ -724,11 +721,10 @@ private:
       if (ext_imm.has_value() && *ext_imm <= 1) {
         return lo_set;
       }
-      PrimExpr ext_resolved = prim::cast(
-          ResolveLets(extent), base.ty().as_or_throw<PrimType>());
+      PrimExpr ext_resolved =
+          prim::cast(ResolveLets(extent), base.ty().as_or_throw<PrimType>());
       PrimExpr hi =
-          base + ext_resolved -
-          MakeOne(base.ty().as_or_throw<PrimType>());
+          base + ext_resolved - MakeOne(base.ty().as_or_throw<PrimType>());
       sym::IntSet hi_set = sym::EvalSet(sym::IntSet::Vector(hi), dom_map_);
       return sym::IntSet::Interval(lo_set.min(), hi_set.max());
     }
@@ -739,8 +735,8 @@ private:
       dom_map_.Set(op->var, sym::IntSet::FromRange(range));
       loop_domains_.emplace_back(op->var, range);
       PrimExpr step = ResolveLets(op->step);
-      bool has_non_unit_step = !ana_.CanProveEqual(
-          step, MakeOne(step.ty().as_or_throw<PrimType>()));
+      bool has_non_unit_step =
+          !ana_.CanProveEqual(step, MakeOne(step.ty().as_or_throw<PrimType>()));
       if (has_non_unit_step)
         ++non_unit_step_loop_depth_;
       auto intr = StmtExprVisitor::Visit_(op);
@@ -858,8 +854,7 @@ private:
       return std::nullopt;
     }
 
-    ffi::Optional<ffi::VisitInterrupt>
-    Visit_(const EvaluateObj *op) override {
+    ffi::Optional<ffi::VisitInterrupt> Visit_(const EvaluateObj *op) override {
       if (auto cond = tl::GetAssumeAlwaysExpr(ffi::GetRef<Stmt>(op))) {
         Visit(cond.value());
         return std::nullopt;
@@ -901,8 +896,8 @@ private:
 
     ffi::Optional<ffi::VisitInterrupt> Visit_(const VarObj *op) override {
       if (IsHandleLikeType(op->ty))
-        UpdateOpaqueAccessVar(ResolveTensorStorageRoot(ffi::GetRef<Var>(op),
-                                                       storage_roots_));
+        UpdateOpaqueAccessVar(
+            ResolveTensorStorageRoot(ffi::GetRef<Var>(op), storage_roots_));
       UpdateReadVar(ffi::GetRef<Var>(op));
       return StmtExprVisitor::Visit_(op);
     }
@@ -1063,8 +1058,7 @@ private:
           const auto *dtype = op->args[index].as<StringImmObj>();
           if (dtype && dtype->value == "float")
             return 4;
-          if (dtype &&
-              (dtype->value == "half" || dtype->value == "bfloat16_t"))
+          if (dtype && (dtype->value == "half" || dtype->value == "bfloat16_t"))
             return 2;
           return 0;
         };
@@ -1078,14 +1072,11 @@ private:
             if (src_bytes && dst_bytes && source_row && destination_row) {
               int64_t vectors = (*source_row - 1) / 256 + 1;
               if (auto last_row = PhysicalSpan(vectors, 256, 0))
-                source_bytes =
-                    PhysicalSpan(*rows - 1, *source_row, *last_row);
-              auto pitch =
-                  tl::AsConstInt(op->args[4].as_or_throw<PrimExpr>());
+                source_bytes = PhysicalSpan(*rows - 1, *source_row, *last_row);
+              auto pitch = tl::AsConstInt(op->args[4].as_or_throw<PrimExpr>());
               if (pitch && *cols % (32 / dst_bytes) == 0) {
                 int64_t bursts = *cols / (32 / dst_bytes);
-                if (auto blocks =
-                        PhysicalSpan(bursts - 1, *pitch, *rows))
+                if (auto blocks = PhysicalSpan(bursts - 1, *pitch, *rows))
                   destination_bytes = PhysicalSpan(*blocks, 32, 0);
               }
             }
@@ -1094,15 +1085,12 @@ private:
                 tl::AsConstInt(op->args[4].as_or_throw<PrimExpr>());
             auto dst_pitch =
                 tl::AsConstInt(op->args[5].as_or_throw<PrimExpr>());
-            if (dst_bytes && src_pitch && dst_pitch &&
-                *src_pitch >= *rows && *dst_pitch >= *rows &&
-                *cols % (32 / dst_bytes) == 0) {
+            if (dst_bytes && src_pitch && dst_pitch && *src_pitch >= *rows &&
+                *dst_pitch >= *rows && *cols % (32 / dst_bytes) == 0) {
               int64_t bursts = *cols / (32 / dst_bytes);
-              if (auto blocks =
-                      PhysicalSpan(bursts - 1, *src_pitch, *rows))
+              if (auto blocks = PhysicalSpan(bursts - 1, *src_pitch, *rows))
                 source_bytes = PhysicalSpan(*blocks, 32, 0);
-              if (auto blocks =
-                      PhysicalSpan(bursts - 1, *dst_pitch, *rows))
+              if (auto blocks = PhysicalSpan(bursts - 1, *dst_pitch, *rows))
                 destination_bytes = PhysicalSpan(*blocks, 32, 0);
             }
           }
@@ -1157,17 +1145,20 @@ private:
           for (size_t k = ndim; k-- > 0;) {
             if (!ana_.CanProveEqual(
                     strides[k],
-                    prim::cast(stride, strides[k].ty().as_or_throw<PrimType>()))) {
+                    prim::cast(stride,
+                               strides[k].ty().as_or_throw<PrimType>()))) {
               dense = false;
               break;
             }
-            stride = prim::cast(stride, buffer.shape()[k].ty().as_or_throw<PrimType>()) *
-                     buffer.shape()[k];
+            stride =
+                prim::cast(stride,
+                           buffer.shape()[k].ty().as_or_throw<PrimType>()) *
+                buffer.shape()[k];
           }
         }
       }
-      if (ext_imm.has_value() && *ext_imm > 0 &&
-          load->indices.size() == ndim && (*ext_imm == 1 || dense)) {
+      if (ext_imm.has_value() && *ext_imm > 0 && load->indices.size() == ndim &&
+          (*ext_imm == 1 || dense)) {
         int64_t remaining = *ext_imm;
         reconstructed = true;
         for (size_t k = ndim; k-- > 0;) {
@@ -1196,8 +1187,7 @@ private:
           int64_t span =
               end_exclusive / *dimension + (end_exclusive % *dimension != 0);
           if (span == 1) {
-            region[k] =
-                RelaxAccessIndex(base, IntImm(base.ty(), remaining));
+            region[k] = RelaxAccessIndex(base, IntImm(base.ty(), remaining));
             remaining = 1;
           } else {
             region[k] = sym::IntSet::FromRange(Range::FromMinExtent(
@@ -1227,8 +1217,7 @@ private:
            op->op.same_as(tl::ascend_nd2nz_scatter()))) {
         bool scatter = op->op.same_as(tl::ascend_nd2nz_scatter());
         for (size_t arg = 0; arg < op->args.size(); ++arg) {
-          const auto *pointer =
-              arg < 2 ? op->args[arg].as<CallObj>() : nullptr;
+          const auto *pointer = arg < 2 ? op->args[arg].as<CallObj>() : nullptr;
           const auto *load = pointer && pointer->op.same_as(tl_access_ptr_op) &&
                                      pointer->args.size() == 3
                                  ? pointer->args[0].as<TensorLoadObj>()
@@ -1239,9 +1228,10 @@ private:
           }
           tirx::TensorVar buf = load->source.as_or_throw<tirx::TensorVar>();
           bool is_read = arg == (scatter ? 0U : 1U);
-          bool logical = load->indices.size() >= 2 &&
-                         load->indices.size() == buf.shape().size() &&
-                         ((is_read && scatter) || HasNd2NzLogicalRegion(op, arg));
+          bool logical =
+              load->indices.size() >= 2 &&
+              load->indices.size() == buf.shape().size() &&
+              ((is_read && scatter) || HasNd2NzLogicalRegion(op, arg));
           if (!logical) {
             std::vector<sym::IntSet> region;
             for (const PrimExpr &extent : buf.shape())
@@ -1341,21 +1331,18 @@ private:
               op->attrs, [&](const Expr &e) { Visit(e); },
               [&](const Var &v) { Visit(v); });
           auto record = [&](const TensorRegion &region, bool is_read) {
-            tirx::TensorVar tv =
-                region->source.as_or_throw<tirx::TensorVar>();
+            tirx::TensorVar tv = region->source.as_or_throw<tirx::TensorVar>();
             bool l0 = IsL0ABuffer(tv) || IsL0BBuffer(tv) || IsL0CBuffer(tv);
             bool compact = copy->l0_pitch.has_value();
             for (size_t i = region->region.size() - 2;
                  i < region->region.size(); ++i)
-              compact |= !ana_.CanProveEqual(region->region[i]->extent,
-                                             tv.shape()[i]);
+              compact |=
+                  !ana_.CanProveEqual(region->region[i]->extent, tv.shape()[i]);
             RecordL0MayAccess(region, is_read, l0 && compact);
           };
-          record(TensorRegion(copy->src, copy->src_range,
-                              TensorRegionType()),
+          record(TensorRegion(copy->src, copy->src_range, TensorRegionType()),
                  true);
-          record(TensorRegion(copy->dst, copy->dst_range,
-                              TensorRegionType()),
+          record(TensorRegion(copy->dst, copy->dst_range, TensorRegionType()),
                  false);
           return std::nullopt;
         }
@@ -1368,11 +1355,13 @@ private:
             for (size_t i = 0; i + 2 < src_rank; ++i)
               exact &= ana_.CanProveEqual(
                   copy->src_range[i]->extent,
-                  MakeOne(copy->src_range[i]->extent.ty().as_or_throw<PrimType>()));
+                  MakeOne(
+                      copy->src_range[i]->extent.ty().as_or_throw<PrimType>()));
             for (size_t i = 0; i + 2 < dst_rank; ++i)
               exact &= ana_.CanProveEqual(
                   copy->dst_range[i]->extent,
-                  MakeOne(copy->dst_range[i]->extent.ty().as_or_throw<PrimType>()));
+                  MakeOne(
+                      copy->dst_range[i]->extent.ty().as_or_throw<PrimType>()));
             for (size_t i = 0; i < 2; ++i)
               exact &= ana_.CanProveEqual(
                   copy->src_range[src_rank - 2 + (copy->transpose ? 1 - i : i)]
@@ -1416,8 +1405,7 @@ private:
               [&](const Var &v) { Visit(v); });
           auto record = [&](const TensorRegion &region, bool is_read,
                             size_t mn_axis) {
-            tirx::TensorVar tv =
-                region->source.as_or_throw<tirx::TensorVar>();
+            tirx::TensorVar tv = region->source.as_or_throw<tirx::TensorVar>();
             bool compact = !ana_.CanProveEqual(
                 floordiv(region->region[mn_axis]->extent + 15, 16),
                 floordiv(tv.shape()[mn_axis] + 15, 16));
@@ -1436,8 +1424,7 @@ private:
 
       if (op->op.same_as(region_op)) {
         if (op->args.size() >= 2) {
-          auto access_int =
-              tl::AsConstInt(op->args[1].as_or_throw<PrimExpr>());
+          auto access_int = tl::AsConstInt(op->args[1].as_or_throw<PrimExpr>());
           ICHECK(access_int.has_value());
           int access_type = static_cast<int>(*access_int);
           if (const auto *buffer_load = op->args[0].as<TensorLoadObj>()) {
@@ -1499,8 +1486,7 @@ private:
               Visit(op->args[i]);
             }
           } else {
-            LOG(FATAL)
-                << "First argument of tl.region should be a TensorLoad";
+            LOG(FATAL) << "First argument of tl.region should be a TensorLoad";
           }
         }
         return std::nullopt;
@@ -1570,8 +1556,8 @@ private:
               UpdateOpaqueAccessVar(StorageKey(buffer));
             int rw_mask = static_cast<int>(*mask_int);
             TensorLoad load = ffi::GetRef<TensorLoad>(buffer_load);
-            std::vector<sym::IntSet> region = PointerRegion(
-                load, op->args[1].as_or_throw<PrimExpr>());
+            std::vector<sym::IntSet> region =
+                PointerRegion(load, op->args[1].as_or_throw<PrimExpr>());
 
             if (rw_mask & 1) {
               Update(&read_buffers_, &read_regions_, buffer, region);
@@ -1587,8 +1573,8 @@ private:
             return std::nullopt;
           }
           if (!buffer_load) {
-            if (auto root = ResolveDeclTensorPointerRoot(op->args[0],
-                                                         storage_roots_)) {
+            if (auto root =
+                    ResolveDeclTensorPointerRoot(op->args[0], storage_roots_)) {
               UpdateOpaqueAccessVar(root.value());
             }
             for (size_t i = 0; i < op->args.size(); ++i)

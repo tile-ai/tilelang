@@ -33,8 +33,8 @@
 #include "../../span_utils.h"
 #include "../../support/analyzer_context.h"
 #include "../../support/check.h"
-#include "support/prim_expr_utils.h"
 #include "../loop_vectorize.h"
+#include "support/prim_expr_utils.h"
 
 namespace tvm {
 namespace tl {
@@ -127,7 +127,7 @@ struct StatementProbe {
   Optional<PrimVar> rep_var;       // replica index var of thread_expr
   int64_t rep{1};
   int64_t threads{1};
-  int64_t slots{1};              // per-thread serial slots
+  int64_t slots{1};               // per-thread serial slots
   Optional<PrimExpr> thread_expr; // forward thread map: point_vars + rep_var
   Optional<PrimExpr> slot_expr;   // forward slot map: point_vars
   // Widest vector access in bits the vectorizer will plan for this
@@ -829,9 +829,9 @@ std::optional<StatementProbe> BuildLoopProbe(const ParallelOp &loop,
     worst.worst_elements = probe.worst_elements;
     for (const auto &raw : collector->accesses) {
       GlobalAccessProbe access;
-      access.elem_bytes = std::max<int64_t>(
-          1, static_cast<int64_t>(raw.buffer.dtype().bits()) *
-                 raw.buffer.dtype().lanes() / 8);
+      access.elem_bytes =
+          std::max<int64_t>(1, static_cast<int64_t>(raw.buffer.dtype().bits()) *
+                                   raw.buffer.dtype().lanes() / 8);
       access.is_store = raw.is_store;
       access.repeat = raw.symbolic_repeat ? 1 : raw.repeat;
       worst.accesses.push_back(std::move(access));
@@ -966,10 +966,10 @@ int64_t CountSpilledBytes(const std::vector<int> &members,
       if (!probe.AccessUsesThread(access.indices, fragment.value())) {
         continue;
       }
-      int64_t elem_bytes =
-          (static_cast<int64_t>(buffer.dtype().bits()) * buffer.dtype().lanes() +
-           7) /
-          8;
+      int64_t elem_bytes = (static_cast<int64_t>(buffer.dtype().bits()) *
+                                buffer.dtype().lanes() +
+                            7) /
+                           8;
       // The whole per-thread array is demoted, not just the touched slot.
       int64_t array_slots = const_product(fragment.value()->OutputShape());
       int64_t array_bytes = (array_slots < 0 ? 1 : array_slots) * elem_bytes;

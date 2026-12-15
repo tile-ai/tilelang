@@ -30,22 +30,24 @@ namespace tl {
 namespace codegen {
 
 /*!
- * \brief Base class for text-based code generators (SSA/scope/identifier management).
+ * \brief Base class for text-based code generators (SSA/scope/identifier
+ * management).
  */
 class TL_DLL CodeGenSourceBase {
- public:
+public:
   virtual ~CodeGenSourceBase() = default;
 
-  /*! \brief Register constant value to avoid creating redundant SSA bindings. */
+  /*! \brief Register constant value to avoid creating redundant SSA bindings.
+   */
   void MarkConst(std::string value);
 
   /*! \brief Print C type representation of a PrimType. */
-  virtual void PrintType(const PrimType& type, std::ostream& os);
+  virtual void PrintType(const PrimType &type, std::ostream &os);
 
   /*! \brief Print C type representation of a general Type. */
-  virtual void PrintType(const Type& type, std::ostream& os);
+  virtual void PrintType(const Type &type, std::ostream &os);
 
- protected:
+protected:
   struct SSAEntry {
     std::string vid;
     int scope_id;
@@ -53,24 +55,24 @@ class TL_DLL CodeGenSourceBase {
 
   void ClearFuncState();
   void PrintIndent();
-  std::string AllocVarID(const tvm::VarObj* v);
-  std::string AllocVarID(const tvm::VarObj* v, std::string name_hint);
-  std::string GetVarID(const tvm::VarObj* v) const;
-  std::string SSAGetID(std::string src, const Type& t, bool can_reuse = true);
+  std::string AllocVarID(const tvm::VarObj *v);
+  std::string AllocVarID(const tvm::VarObj *v, std::string name_hint);
+  std::string GetVarID(const tvm::VarObj *v) const;
+  std::string SSAGetID(std::string src, const Type &t, bool can_reuse = true);
   int BeginScope();
   void EndScope(int scope_id);
 
-  virtual void PrintSSAAssign(const std::string& target, const std::string& src,
-                              const Type& t) = 0;
+  virtual void PrintSSAAssign(const std::string &target, const std::string &src,
+                              const Type &t) = 0;
 
   std::ostringstream decl_stream;
   std::ostringstream stream;
   std::ostringstream fwd_decl_stream;
-  std::unordered_map<const tvm::VarObj*, std::string> var_idmap_;
+  std::unordered_map<const tvm::VarObj *, std::string> var_idmap_;
   UniqueNameSupply name_supply_;
   int indent_{0};
 
- private:
+private:
   std::unordered_map<std::string, SSAEntry> ssa_assign_map_;
   std::vector<bool> scope_mark_;
 };
@@ -79,12 +81,13 @@ class TL_DLL CodeGenSourceBase {
 TL_DLL ffi::Module SourceModuleCreate(std::string code, std::string fmt);
 
 /*! \brief Create a C source module via tvm-tirx's registered FFI factory. */
-TL_DLL ffi::Module CSourceModuleCreate(const ffi::String& code, const ffi::String& fmt,
-                                       const ffi::Array<ffi::String>& func_names,
-                                       const ffi::Array<ffi::String>& const_vars = {});
+TL_DLL ffi::Module
+CSourceModuleCreate(const ffi::String &code, const ffi::String &fmt,
+                    const ffi::Array<ffi::String> &func_names,
+                    const ffi::Array<ffi::String> &const_vars = {});
 
-}  // namespace codegen
-}  // namespace tl
-}  // namespace tvm
+} // namespace codegen
+} // namespace tl
+} // namespace tvm
 
-#endif  // TILELANG_BACKEND_COMMON_CODEGEN_CODEGEN_SOURCE_BASE_H_
+#endif // TILELANG_BACKEND_COMMON_CODEGEN_CODEGEN_SOURCE_BASE_H_

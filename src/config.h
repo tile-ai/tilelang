@@ -19,7 +19,8 @@ namespace tl_config {
 
 inline bool ReducerPlanVerboseEnabled() {
   auto ctxt = tvm::transform::PassContext::Current();
-  return ctxt->GetConfig<bool>("tl.enable_reducer_plan_verbose").value_or(false);
+  return ctxt->GetConfig<bool>("tl.enable_reducer_plan_verbose")
+      .value_or(false);
 }
 
 inline std::string LayoutCostModelName() {
@@ -31,7 +32,8 @@ inline std::string LayoutCostModelName() {
 
 inline bool VectorizePlannerVerboseEnabled() {
   auto ctxt = tvm::transform::PassContext::Current();
-  return ctxt->GetConfig<bool>("tl.enable_vectorize_planner_verbose").value_or(false);
+  return ctxt->GetConfig<bool>("tl.enable_vectorize_planner_verbose")
+      .value_or(false);
 }
 
 inline bool Vectorize256Disabled() {
@@ -45,8 +47,8 @@ inline int EmitLineDirectivesEnabled() {
       ctxt->GetConfig<int64_t>("tl.emit_line_directives").value_or(0));
 }
 
-}  // namespace tl_config
-}  // namespace tl
-}  // namespace tvm
+} // namespace tl_config
+} // namespace tl
+} // namespace tvm
 
-#endif  // TVM_TL_CONFIG_H_
+#endif // TVM_TL_CONFIG_H_

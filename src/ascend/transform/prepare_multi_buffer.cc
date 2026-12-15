@@ -61,10 +61,10 @@
 #include "ascend/transform/attr.h"
 #include "ascend/transform/buffer_version.h"
 #include "layout/layout.h"
+#include "op/tl_ops.h"
 #include "op/utils.h"
 #include "support/analyzer_context.h"
 #include "support/check.h"
-#include "op/tl_ops.h"
 #include "support/prim_expr_utils.h"
 
 namespace tvm {
@@ -75,8 +75,7 @@ using namespace ascend;
 
 namespace {
 
-using VarSet =
-    std::unordered_set<Var, ffi::ObjectPtrHash, ffi::ObjectPtrEqual>;
+using VarSet = std::unordered_set<Var, ffi::ObjectPtrHash, ffi::ObjectPtrEqual>;
 
 inline SeqStmt FlattenSeq(const ffi::Array<Stmt> &statements) {
   ffi::Array<Stmt> flat;
@@ -428,8 +427,9 @@ AnalyzeStorageEpoch(const Var &storage, ControlNode *loop,
   return AnalyzeStorageEpoch(groups.Members(storage), loop);
 }
 
-std::vector<Var> CollectLoopStorages(ControlNode *loop,
-                                     const TensorStorageRootMap &storage_roots) {
+std::vector<Var>
+CollectLoopStorages(ControlNode *loop,
+                    const TensorStorageRootMap &storage_roots) {
   std::vector<Var> result;
   VarSet seen;
   auto append = [&](const std::vector<TensorRegion> &regions) {
@@ -641,8 +641,7 @@ public:
         ControlNode *owner = storage.info.owners.front().loop;
         if (HasNonAffineLoopPath(owner)) {
           LOG(WARNING) << "Iteration buffer versioning for storage "
-                       << state.storage->name
-                       << " uses a non-affine loop nest"
+                       << state.storage->name << " uses a non-affine loop nest"
                        << (counter_available ? "; consider counter mode."
                                              : ".");
         }
@@ -705,7 +704,8 @@ private:
         return true;
       const For &loop = control->control;
       bool non_affine =
-          RangeUsesLoopVariantValue(loop->begin, outer_loop_vars, outer_loops) ||
+          RangeUsesLoopVariantValue(loop->begin, outer_loop_vars,
+                                    outer_loops) ||
           RangeUsesLoopVariantValue(loop->end, outer_loop_vars, outer_loops) ||
           RangeUsesLoopVariantValue(loop->step, outer_loop_vars, outer_loops);
       if (non_affine)
@@ -828,15 +828,14 @@ private:
         // this ID with the concrete owner loop, which uniquely selects that
         // owner's active guard.
         int counter_group_id = next_counter_group_id++;
-        TensorType counter_ty(
-            {IntImm::Int32(1)},
-            storage.info.write_counter ? PrimType::Int(64)
-                                       : PrimType::Int(32),
-            runtime::MemoryScope("local.var"));
-        tirx::TensorVar counter(
-            storage.info.storage->name + "_version_counter_" +
-                std::to_string(counter_group_id),
-            std::move(counter_ty));
+        TensorType counter_ty({IntImm::Int32(1)},
+                              storage.info.write_counter ? PrimType::Int(64)
+                                                         : PrimType::Int(32),
+                              runtime::MemoryScope("local.var"));
+        tirx::TensorVar counter(storage.info.storage->name +
+                                    "_version_counter_" +
+                                    std::to_string(counter_group_id),
+                                std::move(counter_ty));
         std::vector<CoreMask> guard_core_masks;
         for (const MultiBufferOwnerInfo &owner : storage.info.owners) {
           guard_core_masks.push_back(
@@ -1090,9 +1089,8 @@ LoopEpochPlans AnalyzeStorageEpochs(
     std::vector<Var> storages;
     std::unordered_set<Var, ffi::ObjectPtrHash, ffi::ObjectPtrEqual> seen;
     for (const Var &touched : CollectLoopStorages(loop, storage_roots)) {
-      ffi::Array<Var> members =
-          plan.Find(touched) ? groups.Members(touched)
-                             : ffi::Array<Var>{touched};
+      ffi::Array<Var> members = plan.Find(touched) ? groups.Members(touched)
+                                                   : ffi::Array<Var>{touched};
       for (const Var &member : members)
         if (seen.insert(member).second)
           storages.push_back(member);
@@ -1246,8 +1244,7 @@ public:
       auto tv = region->source.as<tirx::TensorVar>();
       if (!tv.has_value())
         return;
-      if (!ResolveTensorStorageRoot(*tv, storage_roots_)
-               .same_as(info_.storage))
+      if (!ResolveTensorStorageRoot(*tv, storage_roots_).same_as(info_.storage))
         return;
       TensorType tt = tv.value().ty();
       auto stable = [&](const PrimExpr &expr) {
@@ -1350,8 +1347,8 @@ PlanCounterProtocols(const ScheduledTIR &scheduled, const MultiBufferPlan &plan,
                      LoopEpochPlans *epochs,
                      const TensorStorageRootMap &storage_roots) {
   LayoutMap layouts;
-  if (auto value = scheduled.metadata.kernel_root->attrs->dict.Get(
-          attr::kLayoutMap))
+  if (auto value =
+          scheduled.metadata.kernel_root->attrs->dict.Get(attr::kLayoutMap))
     layouts = value.value().cast<LayoutMap>();
   CounterProtocolPlans protocols;
   for (const MultiBufferInfo &info : plan.Infos()) {
@@ -1411,9 +1408,9 @@ PlanCounterProtocols(const ScheduledTIR &scheduled, const MultiBufferPlan &plan,
         // Advancing the shared clock redirects every member's reads. A read
         // of any member between writers must therefore keep the old version
         // until the first writing Task actually executes.
-        StorageEpochAnalysis epoch = AnalyzeStorageEpoch(
-            ffi::Array<Var>(protocol.storages), owner.loop,
-            /*writes_only=*/true);
+        StorageEpochAnalysis epoch =
+            AnalyzeStorageEpoch(ffi::Array<Var>(protocol.storages), owner.loop,
+                                /*writes_only=*/true);
         PrimExpr active_guard = epoch.active_guard;
         for (const auto &child : owner.loop->children)
           if (touches(child.get(), /*writes_only=*/true)) {
@@ -1457,8 +1454,7 @@ PlanCounterProtocols(const ScheduledTIR &scheduled, const MultiBufferPlan &plan,
 Stmt MakeCompilerTask(const Stmt &body) {
   TaskMetadata metadata;
   ffi::Map<ffi::String, ffi::Any> attrs;
-  attrs.Set(attr::kAscendTask,
-            MergeTaskMetadata(metadata, IntImm::Int32(0)));
+  attrs.Set(attr::kAscendTask, MergeTaskMetadata(metadata, IntImm::Int32(0)));
   return RegionStmt(tl::region_op::code_block(), {}, {},
                     DictAttrs(std::move(attrs)), AsSeqStmt(body), {},
                     body->loc);

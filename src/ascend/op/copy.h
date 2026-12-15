@@ -44,7 +44,7 @@ public:
   PrimExpr unit_flag_ctl{ffi::UnsafeInit{}}; // "unit_flag_ctrl", defaults to 0
   PrimExpr sub_blockid{ffi::UnsafeInit{}};   // "sub_blockid", defaults to 0
   std::optional<int64_t> l2_cache_ctrl;      // "l2_cache_ctrl"
-  ffi::Optional<PrimExpr> l0_pitch; // "l0_pitch": L0 matrix pitch in fractals
+  ffi::Optional<PrimExpr> l0_pitch;  // "l0_pitch": L0 matrix pitch in fractals
   ffi::Optional<PrimExpr> pad_value; // "pad_value": GM->UB pad fill value
 
   /*!

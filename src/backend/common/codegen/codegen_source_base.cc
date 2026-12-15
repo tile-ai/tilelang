@@ -20,9 +20,12 @@ void CodeGenSourceBase::ClearFuncState() {
   scope_mark_.clear();
 }
 
-std::string CodeGenSourceBase::SSAGetID(std::string src, const Type& t, bool can_reuse) {
-  ICHECK(t.as<PrimTypeObj>() || t.as<PtrTypeObj>()) << "Cannot assign an SSA value of type " << t;
-  if (name_supply_->ContainsName(src)) return src;
+std::string CodeGenSourceBase::SSAGetID(std::string src, const Type &t,
+                                        bool can_reuse) {
+  ICHECK(t.as<PrimTypeObj>() || t.as<PtrTypeObj>())
+      << "Cannot assign an SSA value of type " << t;
+  if (name_supply_->ContainsName(src))
+    return src;
   if (can_reuse) {
     auto it = ssa_assign_map_.find(src);
     if (it != ssa_assign_map_.end() && scope_mark_.at(it->second.scope_id)) {
@@ -32,16 +35,21 @@ std::string CodeGenSourceBase::SSAGetID(std::string src, const Type& t, bool can
   SSAEntry e;
   e.vid = name_supply_->FreshName("v_");
   e.scope_id = static_cast<int>(scope_mark_.size() - 1);
-  if (can_reuse) ssa_assign_map_[src] = e;
+  if (can_reuse)
+    ssa_assign_map_[src] = e;
   this->PrintIndent();
   PrintSSAAssign(e.vid, src, t);
   return e.vid;
 }
 
-std::string CodeGenSourceBase::AllocVarID(const tvm::VarObj* v) { return AllocVarID(v, v->name); }
+std::string CodeGenSourceBase::AllocVarID(const tvm::VarObj *v) {
+  return AllocVarID(v, v->name);
+}
 
-std::string CodeGenSourceBase::AllocVarID(const tvm::VarObj* v, std::string name_hint) {
-  ICHECK(!var_idmap_.count(v)) << "Need input to be in SSA form dup " << v->name;
+std::string CodeGenSourceBase::AllocVarID(const tvm::VarObj *v,
+                                          std::string name_hint) {
+  ICHECK(!var_idmap_.count(v))
+      << "Need input to be in SSA form dup " << v->name;
   std::string vid = name_supply_->FreshName(name_hint);
   std::replace(vid.begin(), vid.end(), ':', '_');
   std::replace(vid.begin(), vid.end(), '-', '_');
@@ -50,7 +58,7 @@ std::string CodeGenSourceBase::AllocVarID(const tvm::VarObj* v, std::string name
   return vid;
 }
 
-std::string CodeGenSourceBase::GetVarID(const tvm::VarObj* v) const {
+std::string CodeGenSourceBase::GetVarID(const tvm::VarObj *v) const {
   auto it = var_idmap_.find(v);
   ICHECK(it != var_idmap_.end()) << "Find undefined Variable " << v->name;
   return it->second;
@@ -86,7 +94,7 @@ void CodeGenSourceBase::EndScope(int scope_id) {
   indent_ -= 2;
 }
 
-void CodeGenSourceBase::PrintType(const PrimType& type, std::ostream& os) {
+void CodeGenSourceBase::PrintType(const PrimType &type, std::ostream &os) {
   if (type.IsVoid()) {
     os << "void";
     return;
@@ -108,54 +116,59 @@ void CodeGenSourceBase::PrintType(const PrimType& type, std::ostream& os) {
     }
   } else if (type.MatchesCode(kDLUInt)) {
     switch (type.bits()) {
-      case 8:
-      case 16:
-      case 32:
-      case 64:
-        os << "uint" << type.bits() << "_t";
-        return;
-      case 1:
-        os << "int";
-        return;
+    case 8:
+    case 16:
+    case 32:
+    case 64:
+      os << "uint" << type.bits() << "_t";
+      return;
+    case 1:
+      os << "int";
+      return;
     }
   } else if (type.MatchesCode(kDLInt)) {
     switch (type.bits()) {
-      case 8:
-      case 16:
-      case 32:
-      case 64:
-        os << "int" << type.bits() << "_t";
-        return;
+    case 8:
+    case 16:
+    case 32:
+    case 64:
+      os << "int" << type.bits() << "_t";
+      return;
     }
   }
-  TVM_FFI_THROW(InternalError) << "Cannot convert type " << type << " to C type";
+  TVM_FFI_THROW(InternalError)
+      << "Cannot convert type " << type << " to C type";
 }
 
-void CodeGenSourceBase::PrintType(const Type& type, std::ostream& os) {
-  if (auto* ptr = type.as<PrimTypeObj>()) {
+void CodeGenSourceBase::PrintType(const Type &type, std::ostream &os) {
+  if (auto *ptr = type.as<PrimTypeObj>()) {
     return PrintType(ffi::GetRef<PrimType>(ptr), os);
-  } else if (auto* ptr = type.as<PtrTypeObj>()) {
+  } else if (auto *ptr = type.as<PtrTypeObj>()) {
     PrintType(ptr->element_type, os);
     os << '*';
   } else if (IsVoidType(type)) {
     os << "void";
   } else {
-    TVM_FFI_THROW(InternalError) << "Type " << type << " does not have a corresponding C Type";
+    TVM_FFI_THROW(InternalError)
+        << "Type " << type << " does not have a corresponding C Type";
   }
 }
 
 ffi::Module SourceModuleCreate(std::string code, std::string fmt) {
-  static auto f = ffi::Function::GetGlobalRequired("runtime.SourceModuleCreate");
-  return f(ffi::String(std::move(code)), ffi::String(std::move(fmt))).cast<ffi::Module>();
+  static auto f =
+      ffi::Function::GetGlobalRequired("runtime.SourceModuleCreate");
+  return f(ffi::String(std::move(code)), ffi::String(std::move(fmt)))
+      .cast<ffi::Module>();
 }
 
-ffi::Module CSourceModuleCreate(const ffi::String& code, const ffi::String& fmt,
-                                const ffi::Array<ffi::String>& func_names,
-                                const ffi::Array<ffi::String>& const_vars) {
-  static auto f = ffi::Function::GetGlobalRequired("runtime.CSourceModuleCreate");
+ffi::Module CSourceModuleCreate(const ffi::String &code, const ffi::String &fmt,
+                                const ffi::Array<ffi::String> &func_names,
+                                const ffi::Array<ffi::String> &const_vars) {
+  static auto f =
+      ffi::Function::GetGlobalRequired("runtime.CSourceModuleCreate");
   return f(code, fmt, func_names, const_vars).cast<ffi::Module>();
 }
 
-}  // namespace codegen
-}  // namespace tl
-}  // namespace tvm
+} // namespace codegen
+} // namespace tl
+} // namespace tvm

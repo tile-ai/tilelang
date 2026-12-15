@@ -46,13 +46,14 @@ def test_ring_flags_use_the_data_clock(mode, owners, guarded):
         for stmt, parents in statements(after):
             if not isinstance(stmt, ir.Evaluate) or not isinstance(stmt.value, ir.Call):
                 continue
-            if not isinstance(stmt.value.op, ir.Op) or stmt.value.op.name not in ("tl.ascend_set_flag", "tl.ascend_wait_flag") or isinstance(stmt.value.args[1], ir.IntImm):
+            if (
+                not isinstance(stmt.value.op, ir.Op)
+                or stmt.value.op.name not in ("tl.ascend_set_flag", "tl.ascend_wait_flag")
+                or isinstance(stmt.value.args[1], ir.IntImm)
+            ):
                 continue
             owner = next(parent for parent in reversed(parents) if isinstance(parent, ir.For))
-            assert any(
-                isinstance(parent, ir.If) and analyzer.can_prove_equal(parent.condition, owner.var % 2 == 0)
-                for parent in parents
-            )
+            assert any(isinstance(parent, ir.If) and analyzer.can_prove_equal(parent.condition, owner.var % 2 == 0) for parent in parents)
             guarded_events.append(stmt)
         assert guarded_events
 
@@ -138,7 +139,11 @@ def test_manually_indexed_storage_keeps_the_lexical_clock_under_a_guard():
         if not isinstance(stmt, ir.Evaluate) or not isinstance(stmt.value, ir.Call):
             continue
         call = stmt.value
-        if not isinstance(call.op, ir.Op) or call.op.name not in ("tl.ascend_set_flag", "tl.ascend_wait_flag") or call.args[0].value != "MTE2_MTE3":
+        if (
+            not isinstance(call.op, ir.Op)
+            or call.op.name not in ("tl.ascend_set_flag", "tl.ascend_wait_flag")
+            or call.args[0].value != "MTE2_MTE3"
+        ):
             continue
         assert not any(isinstance(parent, ir.If) for parent in parents)
         assert isinstance(tvm.sym.Analyzer().simplify(call.args[1] - i % 2), ir.IntImm)
@@ -334,7 +339,12 @@ def test_atomic_l0_copies_require_a_uniform_pitch(overlap, unroll, varying_pitch
     lhs = ir.TensorRegion(a, [ir.Range.from_min_extent(0, e) for e in (16, 32 if overlap else 16)], ty=ir.TensorRegionType())
     # Mixed pitches conservatively conflict even when the K regions are disjoint.
     loads = (
-        seq(*(tvm_ffi.structural_map(load, (ir.Var, lambda v, value=value: ir.IntImm("int32", value) if v.same_as(i) else v)) for value in (0, 1)))
+        seq(
+            *(
+                tvm_ffi.structural_map(load, (ir.Var, lambda v, value=value: ir.IntImm("int32", value) if v.same_as(i) else v))
+                for value in (0, 1)
+            )
+        )
         if unroll
         else ir.For(i, 0, 2, 1, ir.ForKind.DEFAULT, ir.SeqStmt([load]))
     )

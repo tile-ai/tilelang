@@ -50,5 +50,5 @@ TVM_FFI_STATIC_INIT_BLOCK() {
                         BuildTileLangCuTeDSLWithoutCompile);
 }
 
-}  // namespace codegen
-}  // namespace tvm
+} // namespace codegen
+} // namespace tvm

@@ -183,7 +183,8 @@ void ControlNode::InitializeLoopBodyContext() {
   ICHECK(task != nullptr);
   ConstrSet result = task->outer_ctx;
   PrimExpr extent = Range::GetExtentFromBeginEnd(control->begin, control->end);
-  result.AddConstr(Var(control->var), Range::FromMinExtent(control->begin, extent));
+  result.AddConstr(Var(control->var),
+                   Range::FromMinExtent(control->begin, extent));
   result.AddConstr(extent > MakeZero(extent.ty()));
   for (const auto &child : children) {
     if (!child->IsTask())

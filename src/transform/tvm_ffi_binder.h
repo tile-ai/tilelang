@@ -35,24 +35,27 @@ namespace tl {
  * FFI C ABI error slot instead of calling back into packed Python helpers.
  */
 class TVMFFIABIBuilder {
- public:
+public:
   /*!
    * \brief Constructor
    * \param def_map A definition map that contains definitions of known
    * variables (scalar PrimExprs or pointer Exprs). TVMFFIABIBuilder updates
    * this def_map when adding new definitions.
    */
-  explicit TVMFFIABIBuilder(std::unordered_map<const VarObj*, Expr>* def_map)
+  explicit TVMFFIABIBuilder(std::unordered_map<const VarObj *, Expr> *def_map)
       : def_map_(def_map) {}
 
   /*!
-   * \brief Try to bind arg to value, generating constraint assertions if needed.
-   * \param arg The argument expression (scalar PrimExpr or pointer Expr) to bind.
+   * \brief Try to bind arg to value, generating constraint assertions if
+   * needed.
+   * \param arg The argument expression (scalar PrimExpr or pointer Expr) to
+   * bind.
    * \param value The target expression value.
    * \param arg_name Human-readable argument name for diagnostics.
-   * \param with_let Whether to emit a Bind statement in InitNest() on first bind.
+   * \param with_let Whether to emit a Bind statement in InitNest() on first
+   * bind.
    */
-  void Bind(const Expr& arg, const Expr& value, const std::string& arg_name,
+  void Bind(const Expr &arg, const Expr &value, const std::string &arg_name,
             bool with_let = false);
 
   /*!
@@ -67,52 +70,58 @@ class TVMFFIABIBuilder {
    *        function body or callee-allocated outputs.
    * \param host_mapped_tensors Set of host-mapped handle or TensorVar pointers.
    */
-  void BindDLTensors(const std::vector<std::pair<Var, tirx::TensorVar>>& tensor_def,
-                     const PrimExpr& device_type, const PrimExpr& device_id,
-                     const std::string& func_name,
-                     const std::unordered_set<const VarObj*>& used_param_tensors,
-                     const std::unordered_set<const VarObj*>& used_shape_vars,
-                     const std::unordered_set<const VarObj*>& host_mapped_tensors = {});
+  void BindDLTensors(
+      const std::vector<std::pair<Var, tirx::TensorVar>> &tensor_def,
+      const PrimExpr &device_type, const PrimExpr &device_id,
+      const std::string &func_name,
+      const std::unordered_set<const VarObj *> &used_param_tensors,
+      const std::unordered_set<const VarObj *> &used_shape_vars,
+      const std::unordered_set<const VarObj *> &host_mapped_tensors = {});
 
   /*! \return The defs generated in binding. */
-  const std::vector<Var>& Defs() const { return defs_; }
+  const std::vector<Var> &Defs() const { return defs_; }
 
   /*! \return The asserts generated in binding. */
-  const std::vector<Stmt>& Asserts() const { return asserts_; }
+  const std::vector<Stmt> &Asserts() const { return asserts_; }
 
   /*! \return The initialization statements (Binds and early safety asserts). */
-  const std::vector<Stmt>& InitNest() const { return init_nest_; }
+  const std::vector<Stmt> &InitNest() const { return init_nest_; }
 
-  /*! \return TensorVar declaration statements (decl_tensor + assume_aligned). */
-  const std::vector<Stmt>& DeclTensors() const { return decl_tensors_; }
+  /*! \return TensorVar declaration statements (decl_tensor + assume_aligned).
+   */
+  const std::vector<Stmt> &DeclTensors() const { return decl_tensors_; }
 
   /*!
    * \brief Bind arg to value with a nullable guard short-circuiting assertions.
    *        Supports solving single-variable linear integer shape equations.
    */
-  bool BindNullable(const Expr& arg, const Expr& value, const std::string& arg_name,
-                    bool with_lets, const PrimExpr& nullable_guard);
+  bool BindNullable(const Expr &arg, const Expr &value,
+                    const std::string &arg_name, bool with_lets,
+                    const PrimExpr &nullable_guard);
 
   /*!
    * \brief Emit relaxed stride check tolerating zero expected stride or
    *        size-1 dimensions (PyTorch DLPack stride=1 quirk).
    */
-  void RelaxedStrideCheck(int dim_idx, const PrimExpr& stride, const PrimExpr& logical_stride_val,
-                          const PrimExpr& dim_shape, const PrimExpr& is_null,
-                          const std::string& stride_element_name);
+  void RelaxedStrideCheck(int dim_idx, const PrimExpr &stride,
+                          const PrimExpr &logical_stride_val,
+                          const PrimExpr &dim_shape, const PrimExpr &is_null,
+                          const std::string &stride_element_name);
 
- private:
-  std::vector<Var> GetUndefVars(const std::vector<PrimExpr>& args);
+private:
+  std::vector<Var> GetUndefVars(const std::vector<PrimExpr> &args);
 
-  bool Bind_(const Expr& arg, const Expr& value, const std::string& arg_name, bool with_lets);
+  bool Bind_(const Expr &arg, const Expr &value, const std::string &arg_name,
+             bool with_lets);
 
-  Var DLTensorGetFieldPtr(const Var& handle, int field_kind, const std::string& var_name,
-                          const PrimExpr& is_null);
+  Var DLTensorGetFieldPtr(const Var &handle, int field_kind,
+                          const std::string &var_name, const PrimExpr &is_null);
 
-  static PrimExpr LoadInt64ArrayElem(const Var& ptr, int index);
+  static PrimExpr LoadInt64ArrayElem(const Var &ptr, int index);
 
-  /*! \brief The definition map (VarObj* -> Expr) used for substitution/checks. */
-  std::unordered_map<const VarObj*, Expr>* def_map_;
+  /*! \brief The definition map (VarObj* -> Expr) used for substitution/checks.
+   */
+  std::unordered_map<const VarObj *, Expr> *def_map_;
   /*! \brief Defs generated in the current binder. */
   std::vector<Var> defs_;
   /*! \brief Initialization nest (Binds and early precondition asserts). */
@@ -125,6 +134,6 @@ class TVMFFIABIBuilder {
   sym::Analyzer analyzer_;
 };
 
-}  // namespace tl
-}  // namespace tvm
-#endif  // TVM_TL_TRANSFORM_TVM_FFI_BINDER_H_
+} // namespace tl
+} // namespace tvm
+#endif // TVM_TL_TRANSFORM_TVM_FFI_BINDER_H_

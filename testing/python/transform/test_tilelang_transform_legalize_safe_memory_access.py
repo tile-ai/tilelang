@@ -746,9 +746,7 @@ def test_ramp_load_conditions_are_combined():
     body = transformed["main"].body
 
     load_guards = [
-        call
-        for call in collect_calls(body, op="prim.if_then_else")
-        if len(call.args) == 3 and isinstance(call.args[1], ir.TensorLoad)
+        call for call in collect_calls(body, op="prim.if_then_else") if len(call.args) == 3 and isinstance(call.args[1], ir.TensorLoad)
     ]
     assert len(load_guards) == 1
 
@@ -888,14 +886,8 @@ def test_producer_load_index_guard_preserves_lazy_evaluation():
     assert isinstance(guarded, ir.TensorLoad)
     assert all(not isinstance(condition, prim.And) for condition in conditions)
     assert all(_comparison_uses_var(condition, later_index) for condition in conditions[:2])
-    assert all(
-        not any(node.source.same_as(producer) for node in collect_nodes(condition, ir.TensorLoad))
-        for condition in conditions[:2]
-    )
-    assert all(
-        any(node.source.same_as(producer) for node in collect_nodes(condition, ir.TensorLoad))
-        for condition in conditions[2:]
-    )
+    assert all(not any(node.source.same_as(producer) for node in collect_nodes(condition, ir.TensorLoad)) for condition in conditions[:2])
+    assert all(any(node.source.same_as(producer) for node in collect_nodes(condition, ir.TensorLoad)) for condition in conditions[2:])
     assert any(node.source.same_as(producer) for node in collect_nodes(guarded.indices[0], ir.TensorLoad))
 
 

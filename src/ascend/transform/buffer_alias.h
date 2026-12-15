@@ -50,8 +50,7 @@ using AivStorageMap = ffi::Map<Var, IntImm>;
 /*! \brief Storage data Var -> storages proven safe to alias with it. */
 using BufferAliasMap = ffi::Map<Var, ffi::Array<Var>>;
 
-inline void AddBufferAliasStorage(BufferAliasMap *aliases,
-                                  const Var &storage) {
+inline void AddBufferAliasStorage(BufferAliasMap *aliases, const Var &storage) {
   if (!aliases->count(storage))
     aliases->Set(storage, {});
 }

@@ -55,8 +55,8 @@
 #include "common/access_ptr_utils.h"
 #include "common/attr.h"
 #include "common/int64_promoter.h"
-#include "support/check.h"
 #include "op/tl_ops.h"
+#include "support/check.h"
 #include "support/prim_expr_utils.h"
 
 namespace tvm {
@@ -68,24 +68,27 @@ using namespace ffi;
 namespace {
 
 /*!
- * \brief Compute a 1-D physical TensorType covering the tensor's layout footprint.
+ * \brief Compute a 1-D physical TensorType covering the tensor's layout
+ * footprint.
  */
-TensorType MakeFlattenedTensorType(const TensorVar& tensor, sym::AnalyzerObj* analyzer,
+TensorType MakeFlattenedTensorType(const TensorVar &tensor,
+                                   sym::AnalyzerObj *analyzer,
                                    bool fold_origin = true) {
   TensorType old_ty = tensor.ty();
   PrimType idx_ty = old_ty->DefaultIndexType();
   PrimExpr flat_extent = MakeOne(idx_ty);
 
-  const auto* tile = old_ty->layout.as<TileLayoutObj>();
-  bool explicit_strides = tile != nullptr && MatchShapeStridePattern(old_ty).has_value();
+  const auto *tile = old_ty->layout.as<TileLayoutObj>();
+  bool explicit_strides =
+      tile != nullptr && MatchShapeStridePattern(old_ty).has_value();
   if (explicit_strides) {
     PrimExpr span = MakeOne(idx_ty);
-    for (const auto& iter : tile->shard) {
+    for (const auto &iter : tile->shard) {
       span = span + (iter->extent - MakeOne(iter->extent.ty())) * iter->stride;
     }
     sym::Analyzer ana_ref = ffi::GetRef<sym::Analyzer>(analyzer);
     if (ffi::GetRef<TileLayout>(tile).IsContiguous(ana_ref)) {
-      for (const PrimExpr& extent : old_ty->shape) {
+      for (const PrimExpr &extent : old_ty->shape) {
         flat_extent = flat_extent * extent;
       }
     } else if (!tile->shard.empty() && !old_ty->shape.empty()) {
@@ -100,12 +103,13 @@ TensorType MakeFlattenedTensorType(const TensorVar& tensor, sym::AnalyzerObj* an
       }
     }
   } else if (tile != nullptr) {
-    flat_extent = analyzer->Simplify(old_ty->layout.value().GetSpan(ffi::String("m")));
-  } else if (const auto* compose = old_ty->layout.as<ComposeLayoutObj>()) {
+    flat_extent =
+        analyzer->Simplify(old_ty->layout.value().GetSpan(ffi::String("m")));
+  } else if (const auto *compose = old_ty->layout.as<ComposeLayoutObj>()) {
     PrimExpr span = compose->tile_layout.GetSpan(ffi::String("m"));
     if (compose->tile_layout.IsTrivial()) {
       span = MakeOne(idx_ty);
-      for (const PrimExpr& extent : old_ty->shape) {
+      for (const PrimExpr &extent : old_ty->shape) {
         span = span * extent;
       }
     }
@@ -119,14 +123,15 @@ TensorType MakeFlattenedTensorType(const TensorVar& tensor, sym::AnalyzerObj* an
     }
     flat_extent = analyzer->Simplify(span);
   } else {
-    for (const PrimExpr& extent : old_ty->shape) {
+    for (const PrimExpr &extent : old_ty->shape) {
       flat_extent = flat_extent * extent;
     }
   }
 
   flat_extent = analyzer->canonical_simplify(flat_extent);
 
-  // Back scalar boolean tensors with int8 storage (matches legacy TileLang FlattenBuffer).
+  // Back scalar boolean tensors with int8 storage (matches legacy TileLang
+  // FlattenBuffer).
   PrimType storage_dtype = old_ty->dtype;
   if (IsBoolType(storage_dtype) && storage_dtype.IsScalar()) {
     storage_dtype = PrimType::Int(8);
@@ -137,8 +142,9 @@ TensorType MakeFlattenedTensorType(const TensorVar& tensor, sym::AnalyzerObj* an
 }
 
 bool RemapAttrDict(
-    Map<String, ffi::Any>* dict, const Map<Var, Var>& var_remap,
-    const std::unordered_set<TensorVar, ffi::ObjectPtrHash, ffi::ObjectPtrEqual>& extern_tensors) {
+    Map<String, ffi::Any> *dict, const Map<Var, Var> &var_remap,
+    const std::unordered_set<TensorVar, ffi::ObjectPtrHash, ffi::ObjectPtrEqual>
+        &extern_tensors) {
   if (var_remap.empty()) {
     return false;
   }
@@ -148,14 +154,16 @@ bool RemapAttrDict(
     if (auto addrs = val.value().try_cast<Map<Var, IntImm>>()) {
       Map<Var, IntImm> new_addrs;
       bool map_changed = false;
-      for (const auto& [k, v] : addrs.value()) {
+      for (const auto &[k, v] : addrs.value()) {
         Var nk = var_remap.Get(k).value_or(k);
         if (!nk.same_as(k)) {
           map_changed = true;
         }
         auto existing = new_addrs.Get(nk);
-        ICHECK(!existing.has_value() || IntImmVal(existing.value()) == IntImmVal(v))
-            << "Conflicting " << tl::attr::kAscendBufferAddresses << " after remapping " << nk;
+        ICHECK(!existing.has_value() ||
+               IntImmVal(existing.value()) == IntImmVal(v))
+            << "Conflicting " << tl::attr::kAscendBufferAddresses
+            << " after remapping " << nk;
         new_addrs.Set(nk, v);
       }
       if (map_changed) {
@@ -169,14 +177,16 @@ bool RemapAttrDict(
     if (auto aiv_map = val.value().try_cast<Map<Var, IntImm>>()) {
       Map<Var, IntImm> new_aiv;
       bool map_changed = false;
-      for (const auto& [k, v] : aiv_map.value()) {
+      for (const auto &[k, v] : aiv_map.value()) {
         Var nk = var_remap.Get(k).value_or(k);
         if (!nk.same_as(k)) {
           map_changed = true;
         }
         auto existing = new_aiv.Get(nk);
-        ICHECK(!existing.has_value() || IntImmVal(existing.value()) == IntImmVal(v))
-            << "Conflicting " << tl::attr::kAivStorageMap << " after remapping " << nk;
+        ICHECK(!existing.has_value() ||
+               IntImmVal(existing.value()) == IntImmVal(v))
+            << "Conflicting " << tl::attr::kAivStorageMap << " after remapping "
+            << nk;
         new_aiv.Set(nk, v);
       }
       if (map_changed) {
@@ -190,14 +200,14 @@ bool RemapAttrDict(
     if (auto aliases = val.value().try_cast<Map<Var, Array<Var>>>()) {
       Map<Var, Array<Var>> new_aliases;
       bool map_changed = false;
-      for (const auto& [k, arr] : aliases.value()) {
+      for (const auto &[k, arr] : aliases.value()) {
         Var nk = var_remap.Get(k).value_or(k);
         if (!nk.same_as(k)) {
           map_changed = true;
         }
         Array<Var> new_arr;
-        std::unordered_set<const VarObj*> seen;
-        for (const Var& e : arr) {
+        std::unordered_set<const VarObj *> seen;
+        for (const Var &e : arr) {
           Var ne = var_remap.Get(e).value_or(e);
           if (!ne.same_as(e)) {
             map_changed = true;
@@ -214,11 +224,11 @@ bool RemapAttrDict(
         }
         if (auto existing = new_aliases.Get(nk)) {
           Array<Var> merged = existing.value();
-          std::unordered_set<const VarObj*> merged_seen;
-          for (const Var& v : merged) {
+          std::unordered_set<const VarObj *> merged_seen;
+          for (const Var &v : merged) {
             merged_seen.insert(v.get());
           }
-          for (const Var& v : new_arr) {
+          for (const Var &v : new_arr) {
             if (!v.same_as(nk) && merged_seen.insert(v.get()).second) {
               merged.push_back(v);
             }
@@ -240,7 +250,7 @@ bool RemapAttrDict(
     if (auto tags = val.value().try_cast<Map<Var, String>>()) {
       Map<Var, String> new_tags;
       bool map_changed = false;
-      for (const auto& [k, tag] : tags.value()) {
+      for (const auto &[k, tag] : tags.value()) {
         auto tv_opt = k.as<TensorVar>();
         if (tv_opt.has_value() && extern_tensors.count(tv_opt.value()) > 0) {
           new_tags.Set(k, tag);
@@ -269,7 +279,7 @@ bool RemapAttrDict(
     if (auto init_map = val.value().try_cast<Map<Var, PrimExpr>>()) {
       Map<Var, PrimExpr> new_init;
       bool map_changed = false;
-      for (const auto& [k, v] : init_map.value()) {
+      for (const auto &[k, v] : init_map.value()) {
         Var nk = var_remap.Get(k).value_or(k);
         if (!nk.same_as(k)) {
           map_changed = true;
@@ -287,14 +297,15 @@ bool RemapAttrDict(
     if (auto versions = val.value().try_cast<Map<Var, int>>()) {
       Map<Var, int> new_versions;
       bool map_changed = false;
-      for (const auto& [k, v] : versions.value()) {
+      for (const auto &[k, v] : versions.value()) {
         Var nk = var_remap.Get(k).value_or(k);
         if (!nk.same_as(k)) {
           map_changed = true;
         }
         auto existing = new_versions.Get(nk);
         ICHECK(!existing.has_value() || existing.value() == v)
-            << "Conflicting " << tl::attr::kBufferVersion << " after remapping " << nk;
+            << "Conflicting " << tl::attr::kBufferVersion << " after remapping "
+            << nk;
         new_versions.Set(nk, v);
       }
       if (map_changed) {
@@ -307,11 +318,11 @@ bool RemapAttrDict(
   return changed;
 }
 
-bool HasTrackedAttr(const DictAttrs& attrs) {
+bool HasTrackedAttr(const DictAttrs &attrs) {
   if (!attrs.defined()) {
     return false;
   }
-  const auto& d = attrs->dict;
+  const auto &d = attrs->dict;
   return d.count(tl::attr::kAscendBufferAddresses) > 0 ||
          d.count(tl::attr::kAivStorageMap) > 0 ||
          d.count(tl::attr::kBufferAliasMap) > 0 ||
@@ -324,21 +335,23 @@ bool HasTrackedAttr(const DictAttrs& attrs) {
  * \brief Transform multi-dimension TensorLoad/TensorStore into 1-D accesses.
  */
 class BufferFlattener : public StmtExprMutatorWithConstraintContext {
- public:
+public:
   using Parent = StmtExprMutatorWithConstraintContext;
   using Parent::Mutate;
   using Parent::Mutate_;
 
   static tirx::Function Flatten(tirx::Function func) {
-    if (!func.defined() || func->GetAttr(tvm::attr::kDeclaration).value_or(false)) {
+    if (!func.defined() ||
+        func->GetAttr(tvm::attr::kDeclaration).value_or(false)) {
       return func;
     }
     auto pass = ffi::make_object<BufferFlattener>(sym::ConstraintContext());
-    if (auto init_map = func->attrs.GetAttr<Map<Var, PrimExpr>>(tl::attr::kLocalVarInit)) {
+    if (auto init_map =
+            func->attrs.GetAttr<Map<Var, PrimExpr>>(tl::attr::kLocalVarInit)) {
       pass->local_var_init_map_ = init_map.value();
     }
     pass->AddParamConstraints(func);
-    for (const Var& param : func->params) {
+    for (const Var &param : func->params) {
       if (auto tensor = param.as<TensorVar>()) {
         pass->extern_tensors_.insert(tensor.value());
         pass->Define(tensor.value());
@@ -354,20 +367,23 @@ class BufferFlattener : public StmtExprMutatorWithConstraintContext {
     for (size_t i = func->params.size(); i > 0; --i) {
       if (auto old_buf = func->params[i - 1].as<TensorVar>()) {
         if (pass->tensors_used_.count(old_buf.value())) {
-          const FlatInfo& info = pass->Lookup(old_buf.value());
+          const FlatInfo &info = pass->Lookup(old_buf.value());
           if (!old_buf.value().same_as(info.flattened)) {
             Expr data_ptr = old_buf.value().data();
             if (old_buf.value().dtype() != info.flattened.dtype()) {
-              data_ptr = tirx::reinterpret(info.flattened.ty()->DataPtrType(), std::move(data_ptr),
-                                           old_buf.value()->loc);
+              data_ptr =
+                  tirx::reinterpret(info.flattened.ty()->DataPtrType(),
+                                    std::move(data_ptr), old_buf.value()->loc);
             }
             Stmt decl_stmt =
                 Bind(info.flattened,
-                     Call(info.flattened.ty(), tirx::decl_tensor_op(), {std::move(data_ptr)},
-                          std::nullopt, {info.flattened.ty()}, old_buf.value()->loc),
+                     Call(info.flattened.ty(), tirx::decl_tensor_op(),
+                          {std::move(data_ptr)}, std::nullopt,
+                          {info.flattened.ty()}, old_buf.value()->loc),
                      old_buf.value()->loc);
             Location body_loc = body->loc;
-            body = SeqStmt({std::move(decl_stmt), std::move(body)}, std::move(body_loc));
+            body = SeqStmt({std::move(decl_stmt), std::move(body)},
+                           std::move(body_loc));
             body_unchanged = false;
           }
         }
@@ -389,29 +405,31 @@ class BufferFlattener : public StmtExprMutatorWithConstraintContext {
     return func;
   }
 
-  explicit BufferFlattener(const sym::ConstraintContext& context) : Parent(context) {}
+  explicit BufferFlattener(const sym::ConstraintContext &context)
+      : Parent(context) {}
 
- private:
+private:
   struct FlatInfo {
     TensorVar fold_view;
     TensorVar flattened;
     bool orig_is_bool{false};
   };
 
-  const FlatInfo& Define(const TensorVar& buf) {
+  const FlatInfo &Define(const TensorVar &buf) {
     if (auto it = flat_map_.find(buf); it != flat_map_.end()) {
       return it->second;
     }
 
     auto view_type = ffi::make_object<TensorTypeObj>(*buf.ty().get());
-    auto mutate_expr = [this](const PrimExpr& expr) {
+    auto mutate_expr = [this](const PrimExpr &expr) {
       return Mutate(expr, ffi::InplaceMode::kDisallow).ValueOrUnchanged(expr);
     };
     view_type->shape = view_type->shape.Map(mutate_expr);
     if (view_type->layout.has_value()) {
-      view_type->layout = Mutate(ffi::AnyView(view_type->layout), ffi::InplaceMode::kDisallow)
-                              .ValueOrUnchanged(view_type->layout)
-                              .cast<ffi::Optional<tirx::Layout>>();
+      view_type->layout =
+          Mutate(ffi::AnyView(view_type->layout), ffi::InplaceMode::kDisallow)
+              .ValueOrUnchanged(view_type->layout)
+              .cast<ffi::Optional<tirx::Layout>>();
     }
     TensorVar fold_view(buf->name, TensorType(std::move(view_type)), buf->loc);
 
@@ -420,17 +438,19 @@ class BufferFlattener : public StmtExprMutatorWithConstraintContext {
     bool orig_is_bool = IsBoolType(buf.dtype()) && buf.dtype().IsScalar();
 
     TensorVar flattened =
-        (!extern_tensors_.count(buf) && ffi::StructuralEqual()(flat_ty, buf.ty()))
+        (!extern_tensors_.count(buf) &&
+         ffi::StructuralEqual()(flat_ty, buf.ty()))
             ? buf
             : TensorVar(buf->name, std::move(flat_ty), buf->loc);
 
     VarRemapSetExpected(buf, flattened).value();
-    auto [it, _] = flat_map_.emplace(buf, FlatInfo{std::move(fold_view), std::move(flattened),
-                                                   orig_is_bool});
+    auto [it, _] =
+        flat_map_.emplace(buf, FlatInfo{std::move(fold_view),
+                                        std::move(flattened), orig_is_bool});
     return it->second;
   }
 
-  const FlatInfo& Lookup(const TensorVar& buf) {
+  const FlatInfo &Lookup(const TensorVar &buf) {
     auto it = flat_map_.find(buf);
     if (it != flat_map_.end()) {
       return it->second;
@@ -439,7 +459,7 @@ class BufferFlattener : public StmtExprMutatorWithConstraintContext {
     return Define(buf);
   }
 
-  bool NeedsInt64Promotion(const PrimExpr& index) {
+  bool NeedsInt64Promotion(const PrimExpr &index) {
     PrimType dtype = index.ty();
     if (!IsIntType(dtype) || dtype.bits() >= 64) {
       return false;
@@ -447,15 +467,18 @@ class BufferFlattener : public StmtExprMutatorWithConstraintContext {
     sym::ConstIntBound int_bound = GetSyncedAnalyzer()->const_int_bound(index);
     const int64_t type_max = int64_t{1} << (dtype.bits() - 1);
     const int64_t type_min = -(int64_t{1} << (dtype.bits() - 1));
-    return int_bound->max_value >= (type_max - 1) || int_bound->min_value < type_min;
+    return int_bound->max_value >= (type_max - 1) ||
+           int_bound->min_value < type_min;
   }
 
-  Array<PrimExpr> GetSimplifiedElemOffset(const FlatInfo& info, const Array<PrimExpr>& indices) {
-    Array<PrimExpr> flattened_indices = info.fold_view.ty()->ElemOffset(indices);
+  Array<PrimExpr> GetSimplifiedElemOffset(const FlatInfo &info,
+                                          const Array<PrimExpr> &indices) {
+    Array<PrimExpr> flattened_indices =
+        info.fold_view.ty()->ElemOffset(indices);
     Array<PrimExpr> safe_indices;
     safe_indices.reserve(flattened_indices.size());
     Int64Promoter promoter;
-    for (const PrimExpr& index : flattened_indices) {
+    for (const PrimExpr &index : flattened_indices) {
       if (NeedsInt64Promotion(index)) {
         safe_indices.push_back(promoter(index));
       } else {
@@ -467,7 +490,7 @@ class BufferFlattener : public StmtExprMutatorWithConstraintContext {
 
   Map<Var, Var> BuildVarRemap() const {
     Map<Var, Var> var_remap;
-    for (const auto& [orig_var, info] : flat_map_) {
+    for (const auto &[orig_var, info] : flat_map_) {
       if (!info.flattened.same_as(orig_var)) {
         var_remap.Set(orig_var, info.flattened);
       }
@@ -475,11 +498,13 @@ class BufferFlattener : public StmtExprMutatorWithConstraintContext {
     return var_remap;
   }
 
-  ffi::UnchangedOr<Stmt> Mutate_(const RegionStmtObj* op, ffi::InplaceMode inplace_mode) final {
+  ffi::UnchangedOr<Stmt> Mutate_(const RegionStmtObj *op,
+                                 ffi::InplaceMode inplace_mode) final {
     auto base = Parent::Mutate_(op, inplace_mode);
     const bool base_unchanged = base.IsUnchanged();
-    RegionStmt region =
-        std::move(base).ValueOrUnchanged(ffi::GetRef<Stmt>(op)).as_or_throw<RegionStmt>();
+    RegionStmt region = std::move(base)
+                            .ValueOrUnchanged(ffi::GetRef<Stmt>(op))
+                            .as_or_throw<RegionStmt>();
     if (!flat_map_.empty() && HasTrackedAttr(region->attrs)) {
       Map<Var, Var> var_remap = BuildVarRemap();
       if (!var_remap.empty()) {
@@ -494,8 +519,9 @@ class BufferFlattener : public StmtExprMutatorWithConstraintContext {
                           : ffi::UnchangedOr<Stmt>(std::move(region));
   }
 
-  ffi::UnchangedOr<Stmt> Mutate_(const BindObj* op, ffi::InplaceMode inplace_mode) final {
-    if (const auto* call = op->value.as<CallObj>()) {
+  ffi::UnchangedOr<Stmt> Mutate_(const BindObj *op,
+                                 ffi::InplaceMode inplace_mode) final {
+    if (const auto *call = op->value.as<CallObj>()) {
       if (call->op.same_as(tirx::alloc_tensor_op())) {
         return MutateAllocTensor(op, call, inplace_mode);
       }
@@ -506,10 +532,11 @@ class BufferFlattener : public StmtExprMutatorWithConstraintContext {
     return Parent::Mutate_(op, inplace_mode);
   }
 
-  ffi::UnchangedOr<Stmt> MutateAllocTensor(const BindObj* op, const CallObj* tensor_call,
+  ffi::UnchangedOr<Stmt> MutateAllocTensor(const BindObj *op,
+                                           const CallObj *tensor_call,
                                            ffi::InplaceMode inplace_mode) {
     TensorVar orig_var = op->var.as_or_throw<TensorVar>();
-    const FlatInfo& info = Define(orig_var);
+    const FlatInfo &info = Define(orig_var);
 
     Array<Expr> args = tensor_call->args;
     if (!args.empty()) {
@@ -523,7 +550,7 @@ class BufferFlattener : public StmtExprMutatorWithConstraintContext {
       if (init_it != local_var_init_map_.end()) {
         Map<String, ffi::Any> dict;
         if (attrs.has_value()) {
-          if (const auto* d = attrs.value().as<DictAttrsObj>()) {
+          if (const auto *d = attrs.value().as<DictAttrsObj>()) {
             dict = d->dict;
           }
         }
@@ -533,66 +560,79 @@ class BufferFlattener : public StmtExprMutatorWithConstraintContext {
       }
     }
 
-    if (info.flattened.same_as(orig_var) && args.same_as(tensor_call->args) && !attrs_changed) {
+    if (info.flattened.same_as(orig_var) && args.same_as(tensor_call->args) &&
+        !attrs_changed) {
       return ffi::Unchanged();
     }
     return Bind(info.flattened,
-                Call(info.flattened.ty(), tirx::alloc_tensor_op(), std::move(args),
-                     std::move(attrs), {info.flattened.ty()}, tensor_call->loc),
+                Call(info.flattened.ty(), tirx::alloc_tensor_op(),
+                     std::move(args), std::move(attrs), {info.flattened.ty()},
+                     tensor_call->loc),
                 op->loc);
   }
 
-  ffi::UnchangedOr<Stmt> MutateDeclTensor(const BindObj* op, const CallObj* tensor_call,
+  ffi::UnchangedOr<Stmt> MutateDeclTensor(const BindObj *op,
+                                          const CallObj *tensor_call,
                                           ffi::InplaceMode inplace_mode) {
     TensorVar orig_var = op->var.as_or_throw<TensorVar>();
     Expr data = tensor_call->args[0];
     bool is_extern_tensor_source = false;
-    if (const auto* call = data.as<CallObj>();
-        call && call->op.same_as(tirx::tensor_data_ptr_op()) && call->args.size() == 1) {
-      if (const auto* var = call->args[0].as<VarObj>(); var && var->ty.as<TensorTypeObj>()) {
+    if (const auto *call = data.as<CallObj>();
+        call && call->op.same_as(tirx::tensor_data_ptr_op()) &&
+        call->args.size() == 1) {
+      if (const auto *var = call->args[0].as<VarObj>();
+          var && var->ty.as<TensorTypeObj>()) {
         is_extern_tensor_source =
-            extern_tensors_.count(ffi::GetRef<Var>(var).as_or_throw<TensorVar>()) > 0;
+            extern_tensors_.count(
+                ffi::GetRef<Var>(var).as_or_throw<TensorVar>()) > 0;
       }
     }
     if (!is_extern_tensor_source) {
       data = Mutate(data, inplace_mode).ValueOrUnchanged(data);
     }
-    const FlatInfo& info = Define(orig_var);
+    const FlatInfo &info = Define(orig_var);
     if (info.orig_is_bool && data->ty != info.flattened.ty()->DataPtrType()) {
-      data = tirx::reinterpret(info.flattened.ty()->DataPtrType(), std::move(data),
-                               tensor_call->loc);
+      data = tirx::reinterpret(info.flattened.ty()->DataPtrType(),
+                               std::move(data), tensor_call->loc);
     }
-    if (info.flattened.same_as(orig_var) && data.same_as(tensor_call->args[0])) {
+    if (info.flattened.same_as(orig_var) &&
+        data.same_as(tensor_call->args[0])) {
       return ffi::Unchanged();
     }
     return Bind(info.flattened,
-                Call(info.flattened.ty(), tirx::decl_tensor_op(), {std::move(data)},
-                     tensor_call->attrs, {info.flattened.ty()}, tensor_call->loc),
+                Call(info.flattened.ty(), tirx::decl_tensor_op(),
+                     {std::move(data)}, tensor_call->attrs,
+                     {info.flattened.ty()}, tensor_call->loc),
                 op->loc);
   }
 
-  ffi::UnchangedOr<Stmt> Mutate_(const TensorStoreObj* op, ffi::InplaceMode inplace_mode) final {
+  ffi::UnchangedOr<Stmt> Mutate_(const TensorStoreObj *op,
+                                 ffi::InplaceMode inplace_mode) final {
     TensorVar orig_tensor = op->dest.as_or_throw<TensorVar>();
-    PrimExpr value = Mutate(op->value, inplace_mode).ValueOrUnchanged(op->value);
+    PrimExpr value =
+        Mutate(op->value, inplace_mode).ValueOrUnchanged(op->value);
     Array<PrimExpr> indices =
         Mutate(op->indices, inplace_mode)
             .as_or_throw<ffi::UnchangedOr<Array<PrimExpr>>>()
             .ValueOrUnchanged(op->indices);
 
     tensors_used_.insert(orig_tensor);
-    const FlatInfo& info = Lookup(orig_tensor);
+    const FlatInfo &info = Lookup(orig_tensor);
     Array<PrimExpr> flattened_indices = GetSimplifiedElemOffset(info, indices);
 
-    if (info.orig_is_bool || (!IsBoolType(info.flattened.dtype()) && IsBoolType(value.ty()))) {
+    if (info.orig_is_bool ||
+        (!IsBoolType(info.flattened.dtype()) && IsBoolType(value.ty()))) {
       PrimType target_ty = PrimType::Int(8).WithLanes(value.ty().lanes());
       if (value.ty() != target_ty) {
         value = prim::cast(std::move(value), target_ty, op->loc);
       }
     }
-    return TensorStore(info.flattened, std::move(flattened_indices), std::move(value), op->loc);
+    return TensorStore(info.flattened, std::move(flattened_indices),
+                       std::move(value), op->loc);
   }
 
-  ffi::UnchangedOr<PrimExpr> Mutate_(const TensorLoadObj* op, ffi::InplaceMode inplace_mode) final {
+  ffi::UnchangedOr<PrimExpr> Mutate_(const TensorLoadObj *op,
+                                     ffi::InplaceMode inplace_mode) final {
     TensorVar orig_tensor = op->source.as_or_throw<TensorVar>();
     PrimType orig_load_ty = op->ty.as_or_throw<PrimType>();
 
@@ -602,8 +642,9 @@ class BufferFlattener : public StmtExprMutatorWithConstraintContext {
             .ValueOrUnchanged(op->indices);
 
     tensors_used_.insert(orig_tensor);
-    const FlatInfo& info = Lookup(orig_tensor);
-    bool load_returns_bool = IsBoolType(orig_load_ty) && !IsBoolType(info.flattened.dtype());
+    const FlatInfo &info = Lookup(orig_tensor);
+    bool load_returns_bool =
+        IsBoolType(orig_load_ty) && !IsBoolType(info.flattened.dtype());
     Array<PrimExpr> flattened_indices = GetSimplifiedElemOffset(info, indices);
 
     TensorLoad load(info.flattened, std::move(flattened_indices), op->loc);
@@ -614,14 +655,15 @@ class BufferFlattener : public StmtExprMutatorWithConstraintContext {
     return load;
   }
 
-  ffi::UnchangedOr<Expr> Mutate_(const TensorRegionObj* op, ffi::InplaceMode inplace_mode) final {
+  ffi::UnchangedOr<Expr> Mutate_(const TensorRegionObj *op,
+                                 ffi::InplaceMode inplace_mode) final {
     auto orig_opt = op->source.as<TensorVar>();
     if (!orig_opt.has_value()) {
       return Parent::Mutate_(op, inplace_mode);
     }
     TensorVar orig_buf = orig_opt.value();
     tensors_used_.insert(orig_buf);
-    const FlatInfo& info = Lookup(orig_buf);
+    const FlatInfo &info = Lookup(orig_buf);
     if (info.flattened.same_as(orig_buf)) {
       return Parent::Mutate_(op, inplace_mode);
     }
@@ -630,9 +672,11 @@ class BufferFlattener : public StmtExprMutatorWithConstraintContext {
     Array<PrimExpr> max_values;
     min_values.reserve(op->region.size());
     max_values.reserve(op->region.size());
-    for (const Range& range : op->region) {
-      PrimExpr begin = Mutate(range->begin, inplace_mode).ValueOrUnchanged(range->begin);
-      PrimExpr extent = Mutate(range->extent, inplace_mode).ValueOrUnchanged(range->extent);
+    for (const Range &range : op->region) {
+      PrimExpr begin =
+          Mutate(range->begin, inplace_mode).ValueOrUnchanged(range->begin);
+      PrimExpr extent =
+          Mutate(range->extent, inplace_mode).ValueOrUnchanged(range->extent);
       min_values.push_back(begin);
       max_values.push_back(begin + extent - MakeOne(extent.ty()));
     }
@@ -644,25 +688,33 @@ class BufferFlattener : public StmtExprMutatorWithConstraintContext {
     ICHECK_EQ(flattened_min.size(), flattened_max.size());
     for (size_t i = 0; i < flattened_min.size(); ++i) {
       flattened_ranges.push_back(
-          Range(flattened_min[i], flattened_max[i] + MakeOne(flattened_max[i].ty()), op->loc));
+          Range(flattened_min[i],
+                flattened_max[i] + MakeOne(flattened_max[i].ty()), op->loc));
     }
-    return TensorRegion(info.flattened, std::move(flattened_ranges), op->ty, op->loc);
+    return TensorRegion(info.flattened, std::move(flattened_ranges), op->ty,
+                        op->loc);
   }
 
-  ffi::UnchangedOr<Expr> Mutate_(const CallObj* op, ffi::InplaceMode inplace_mode) final {
-    if (op->op.same_as(tirx::address_of_op()) || op->op.same_as(tl::access_ptr())) {
+  ffi::UnchangedOr<Expr> Mutate_(const CallObj *op,
+                                 ffi::InplaceMode inplace_mode) final {
+    if (op->op.same_as(tirx::address_of_op()) ||
+        op->op.same_as(tl::access_ptr())) {
       bool prev = under_address_of_;
       under_address_of_ = true;
       auto res = Parent::Mutate_(op, inplace_mode);
       under_address_of_ = prev;
       if (op->op.same_as(tl::access_ptr()) && !op->args.empty()) {
-        Call call = std::move(res).ValueOrUnchanged(ffi::GetRef<Expr>(op)).as_or_throw<Call>();
+        Call call = std::move(res)
+                        .ValueOrUnchanged(ffi::GetRef<Expr>(op))
+                        .as_or_throw<Call>();
         if (auto orig_var = ExtractPointerRootVar(op->args[0])) {
           if (auto orig_tv = orig_var.value().as<TensorVar>()) {
-            if (auto it = flat_map_.find(orig_tv.value()); it != flat_map_.end()) {
-              const FlatInfo& info = it->second;
+            if (auto it = flat_map_.find(orig_tv.value());
+                it != flat_map_.end()) {
+              const FlatInfo &info = it->second;
               if (info.orig_is_bool &&
-                  ffi::StructuralEqual()(op->ty, orig_tv.value().ty()->DataPtrType())) {
+                  ffi::StructuralEqual()(op->ty,
+                                         orig_tv.value().ty()->DataPtrType())) {
                 Type new_ptr_ty = info.flattened.ty()->DataPtrType();
                 if (!ffi::StructuralEqual()(call->ty, new_ptr_ty)) {
                   call.CopyOnWrite()->ty = std::move(new_ptr_ty);
@@ -679,7 +731,8 @@ class BufferFlattener : public StmtExprMutatorWithConstraintContext {
       return res;
     }
 
-    if (op->op.same_as(tirx::masked_load_op()) || op->op.same_as(tirx::masked_store_op())) {
+    if (op->op.same_as(tirx::masked_load_op()) ||
+        op->op.same_as(tirx::masked_store_op())) {
       bool is_load = op->op.same_as(tirx::masked_load_op());
       TensorVar orig_tensor = op->args[0].as_or_throw<TensorVar>();
       Array<PrimExpr> indices;
@@ -689,18 +742,21 @@ class BufferFlattener : public StmtExprMutatorWithConstraintContext {
                               .as_or_throw<PrimExpr>());
       }
       tensors_used_.insert(orig_tensor);
-      const FlatInfo& info = Lookup(orig_tensor);
+      const FlatInfo &info = Lookup(orig_tensor);
       Array<Expr> args{info.flattened};
       if (!is_load) {
         PrimExpr val = Mutate(op->args[1], inplace_mode)
                            .ValueOrUnchanged(op->args[1])
                            .as_or_throw<PrimExpr>();
-        if (info.orig_is_bool || (!IsBoolType(info.flattened.dtype()) && IsBoolType(val.ty()))) {
-          val = prim::cast(std::move(val), PrimType::Int(8).WithLanes(val.ty().lanes()), op->loc);
+        if (info.orig_is_bool ||
+            (!IsBoolType(info.flattened.dtype()) && IsBoolType(val.ty()))) {
+          val =
+              prim::cast(std::move(val),
+                         PrimType::Int(8).WithLanes(val.ty().lanes()), op->loc);
         }
         args.push_back(std::move(val));
       }
-      for (const PrimExpr& index : GetSimplifiedElemOffset(info, indices)) {
+      for (const PrimExpr &index : GetSimplifiedElemOffset(info, indices)) {
         args.push_back(index);
       }
       args.push_back(Mutate(op->args[op->args.size() - 1], inplace_mode)
@@ -710,21 +766,24 @@ class BufferFlattener : public StmtExprMutatorWithConstraintContext {
       bool load_returns_bool = false;
       if (is_load) {
         if (auto pty = op->ty.as<PrimType>();
-            pty.has_value() && IsBoolType(pty.value()) && !IsBoolType(info.flattened.dtype())) {
+            pty.has_value() && IsBoolType(pty.value()) &&
+            !IsBoolType(info.flattened.dtype())) {
           load_returns_bool = true;
           call_ty = PrimType::Int(8).WithLanes(pty.value().lanes());
         }
       }
-      Call new_call(call_ty, op->op, std::move(args), op->attrs, op->ty_args, op->loc);
+      Call new_call(call_ty, op->op, std::move(args), op->attrs, op->ty_args,
+                    op->loc);
       if (load_returns_bool) {
-        return prim::cast(new_call.as_or_throw<PrimExpr>(), op->ty.as_or_throw<PrimType>(),
-                          op->loc);
+        return prim::cast(new_call.as_or_throw<PrimExpr>(),
+                          op->ty.as_or_throw<PrimType>(), op->loc);
       }
       return new_call;
     }
 
     if (op->op.same_as(tirx::tensor_data_ptr_op()) && op->args.size() == 1) {
-      if (auto var = op->args[0].as<Var>(); var.has_value() && var.value()->ty.as<TensorTypeObj>()) {
+      if (auto var = op->args[0].as<Var>();
+          var.has_value() && var.value()->ty.as<TensorTypeObj>()) {
         TensorVar original = var.value().as_or_throw<TensorVar>();
         tensors_used_.insert(original);
         return Lookup(original).flattened.data();
@@ -732,8 +791,11 @@ class BufferFlattener : public StmtExprMutatorWithConstraintContext {
     }
 
     auto res = Parent::Mutate_(op, inplace_mode);
-    Call call = std::move(res).ValueOrUnchanged(ffi::GetRef<Expr>(op)).as_or_throw<Call>();
-    if (call->op.same_as(tirx::ptr_byte_offset_op()) && call->args.size() == 2U) {
+    Call call = std::move(res)
+                    .ValueOrUnchanged(ffi::GetRef<Expr>(op))
+                    .as_or_throw<Call>();
+    if (call->op.same_as(tirx::ptr_byte_offset_op()) &&
+        call->args.size() == 2U) {
       PrimExpr byte_offset = call->args[1].as_or_throw<PrimExpr>();
       if (NeedsInt64Promotion(byte_offset)) {
         Int64Promoter promoter;
@@ -741,10 +803,12 @@ class BufferFlattener : public StmtExprMutatorWithConstraintContext {
       }
       if (auto orig_var = ExtractPointerRootVar(op->args[0])) {
         if (auto orig_tv = orig_var.value().as<TensorVar>()) {
-          if (auto it = flat_map_.find(orig_tv.value()); it != flat_map_.end()) {
-            const FlatInfo& info = it->second;
+          if (auto it = flat_map_.find(orig_tv.value());
+              it != flat_map_.end()) {
+            const FlatInfo &info = it->second;
             if (info.orig_is_bool &&
-                ffi::StructuralEqual()(op->ty, orig_tv.value().ty()->DataPtrType())) {
+                ffi::StructuralEqual()(op->ty,
+                                       orig_tv.value().ty()->DataPtrType())) {
               Type new_ptr_ty = info.flattened.ty()->DataPtrType();
               if (!ffi::StructuralEqual()(call->ty, new_ptr_ty)) {
                 call.CopyOnWrite()->ty = std::move(new_ptr_ty);
@@ -761,13 +825,17 @@ class BufferFlattener : public StmtExprMutatorWithConstraintContext {
   }
 
   bool under_address_of_{false};
-  std::unordered_set<TensorVar, ffi::ObjectPtrHash, ffi::ObjectPtrEqual> extern_tensors_;
-  std::unordered_set<TensorVar, ffi::ObjectPtrHash, ffi::ObjectPtrEqual> tensors_used_;
-  std::unordered_map<TensorVar, FlatInfo, ffi::ObjectPtrHash, ffi::ObjectPtrEqual> flat_map_;
+  std::unordered_set<TensorVar, ffi::ObjectPtrHash, ffi::ObjectPtrEqual>
+      extern_tensors_;
+  std::unordered_set<TensorVar, ffi::ObjectPtrHash, ffi::ObjectPtrEqual>
+      tensors_used_;
+  std::unordered_map<TensorVar, FlatInfo, ffi::ObjectPtrHash,
+                     ffi::ObjectPtrEqual>
+      flat_map_;
   Map<Var, PrimExpr> local_var_init_map_;
 };
 
-}  // namespace
+} // namespace
 
 tirx::Function FlattenBufferRewriter(tirx::Function f) {
   return BufferFlattener::Flatten(std::move(f));
@@ -775,7 +843,8 @@ tirx::Function FlattenBufferRewriter(tirx::Function f) {
 
 using namespace tirx::transform;
 tvm::transform::Pass FlattenBuffer() {
-  auto pass_func = [](tirx::Function f, IRModule m, tvm::transform::PassContext ctx) {
+  auto pass_func = [](tirx::Function f, IRModule m,
+                      tvm::transform::PassContext ctx) {
     (void)m;
     (void)ctx;
     return FlattenBufferRewriter(std::move(f));
@@ -788,5 +857,5 @@ TVM_FFI_STATIC_INIT_BLOCK() {
   refl::GlobalDef().def("tl.transform.FlattenBuffer", FlattenBuffer);
 }
 
-}  // namespace tl
-}  // namespace tvm
+} // namespace tl
+} // namespace tvm

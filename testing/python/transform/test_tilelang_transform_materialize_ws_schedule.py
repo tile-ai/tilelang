@@ -48,9 +48,7 @@ def _buffer(root, name):
     buffers = [
         bind.var
         for bind in collect_nodes(root, ir.Bind)
-        if isinstance(bind.value, ir.Call)
-        and bind.value.op.same_as(ir.Op.get("tirx.alloc_tensor"))
-        and tirx.is_tensor_var(bind.var)
+        if isinstance(bind.value, ir.Call) and bind.value.op.same_as(ir.Op.get("tirx.alloc_tensor")) and tirx.is_tensor_var(bind.var)
     ]
     if isinstance(root, tirx.Function):
         buffers.extend(p for p in root.params if tirx.is_tensor_var(p))
@@ -65,10 +63,7 @@ def _barrier(func, name, counts=None):
     initializers = [
         reg.attrs["barrier_init"][buffer]
         for reg in collect_nodes(func, ir.RegionStmt)
-        if reg.op.name == "tl.kernel_root"
-        and reg.attrs is not None
-        and "barrier_init" in reg.attrs
-        and buffer in reg.attrs["barrier_init"]
+        if reg.op.name == "tl.kernel_root" and reg.attrs is not None and "barrier_init" in reg.attrs and buffer in reg.attrs["barrier_init"]
     ]
     assert len(initializers) == 1, f"Missing or duplicated barrier initialization for {name}"
     values = initializers[0]
@@ -110,9 +105,7 @@ def _role_branches(func):
     (custom,) = [
         reg
         for reg in collect_nodes(launch.body, ir.RegionStmt)
-        if reg.op.name == "tl.warp_specialize"
-        and reg.attrs is not None
-        and "kCustomWarpSpecialization" in reg.attrs
+        if reg.op.name == "tl.warp_specialize" and reg.attrs is not None and "kCustomWarpSpecialization" in reg.attrs
     ]
     assert int(custom.attrs["kCustomWarpSpecialization"]) == 1
     branches = []
@@ -1689,20 +1682,14 @@ def test_kernel_metadata_attrs_preserved():
     T.annotate_min_blocks_per_sm) wrap the statements that follow them:
     the pass schedules through them and re-wraps the rebuilt body."""
     func = _materialize(_smem_pipeline_kernel(kernel_edit="metadata_attrs"))
-    (root,) = [
-        reg
-        for reg in collect_nodes(func, ir.RegionStmt)
-        if reg.op.name == "tl.kernel_root"
-    ]
+    (root,) = [reg for reg in collect_nodes(func, ir.RegionStmt) if reg.op.name == "tl.kernel_root"]
     assert root.attrs is not None
     assert "threadblock_swizzle_pattern" in root.attrs
     assert int(root.attrs["tl.min_blocks_per_sm"]) == 2
     (custom,) = [
         reg
         for reg in collect_nodes(root.body, ir.RegionStmt)
-        if reg.op.name == "tl.warp_specialize"
-        and reg.attrs is not None
-        and "kCustomWarpSpecialization" in reg.attrs
+        if reg.op.name == "tl.warp_specialize" and reg.attrs is not None and "kCustomWarpSpecialization" in reg.attrs
     ]
     assert int(custom.attrs["kCustomWarpSpecialization"]) == 1
     assert_call_count(func, op="tl.tileop.tma_copy", count=1)
@@ -2112,9 +2099,7 @@ def test_op_node_loop():
     assert int(inner.end) - int(inner.begin) == 2
     shared = _buffer(func, "A_shared")
     for load in _assert_versioned_access(inner.body, shared, outer.var % 2):
-        tvm.ir.assert_structural_equal(
-            load.indices, tvm_ffi.convert([outer.var % 2, ir.IntImm("int32", 0), inner.var * 32])
-        )
+        tvm.ir.assert_structural_equal(load.indices, tvm_ffi.convert([outer.var % 2, ir.IntImm("int32", 0), inner.var * 32]))
 
 
 @tilelang.testing.requires_cuda

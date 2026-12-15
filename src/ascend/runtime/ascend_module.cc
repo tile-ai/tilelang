@@ -489,8 +489,7 @@ public:
         // Flag-only tag; consumes no positional argument.
         continue;
       }
-      TVM_FFI_CHECK_LT(arg_cursor, static_cast<size_t>(args.size()),
-                       ValueError)
+      TVM_FFI_CHECK_LT(arg_cursor, static_cast<size_t>(args.size()), ValueError)
           << "Ascend kernel `" << function_name
           << "` missing launch parameter for tag `" << tag << "`";
       int64_t val = args[static_cast<int>(arg_cursor++)].cast<int64_t>();
@@ -804,8 +803,8 @@ AscendModuleNode::GetFunction(const ffi::String &name) {
   if (auto *profiler = AscendProfiler::GetIfEnabled()) {
     AscendWrappedFunc<ProfiledLaunchPolicy> function{
         ProfiledLaunchPolicy(profiler)};
-    function.Init(this, std::move(module_ref), meta.name,
-                  meta.arg_types.size(), meta.launch_param_tags);
+    function.Init(this, std::move(module_ref), meta.name, meta.arg_types.size(),
+                  meta.launch_param_tags);
     return PackFuncAclHostArgs(std::move(function), meta.arg_types, meta.name);
   }
 #endif
@@ -825,7 +824,8 @@ ffi::Module AscendModuleCreate(ffi::Bytes code, ffi::String fmt,
 }
 
 static ffi::Module AscendModuleLoadFromBytes(const ffi::Bytes &bytes) {
-  tl::DeserializedDeviceModule decoded = tl::DeserializeDeviceModuleBytes(bytes);
+  tl::DeserializedDeviceModule decoded =
+      tl::DeserializeDeviceModuleBytes(bytes);
   TVM_FFI_CHECK(decoded.fmt == "aibin", RuntimeError)
       << "Unsupported Ascend module format `" << decoded.fmt
       << "`. This is likely a legacy source-only cache entry; remove it and "

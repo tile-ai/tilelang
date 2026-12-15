@@ -126,11 +126,11 @@ struct Reduce {
     //    MakeReduce reads the existing dst value as the accumulator.
     PrimExpr red_extent = op.src.shape()[op.dim];
     PrimVar rv("rv", red_extent.ty());
-    Stmt reduce_body = TensorStore(
-        dst_buffer, dst_indices,
-        backend::reduce::MakeReduce(
-            op, /*vsize=*/1, TensorLoad(dst_buffer, dst_indices),
-            TensorLoad(src_buffer, make_src_indices(rv))));
+    Stmt reduce_body =
+        TensorStore(dst_buffer, dst_indices,
+                    backend::reduce::MakeReduce(
+                        op, /*vsize=*/1, TensorLoad(dst_buffer, dst_indices),
+                        TensorLoad(src_buffer, make_src_indices(rv))));
     stmts.push_back(For(rv, MakeZero(rv.ty()), red_extent, MakeOne(rv.ty()),
                         ForKind::kDefault, SeqStmt({reduce_body})));
 

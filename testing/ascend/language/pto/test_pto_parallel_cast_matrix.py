@@ -40,6 +40,7 @@ from contextlib import contextmanager
 
 import pytest
 import torch  # noqa: F401  (torch/torch_npu must import before tilelang/ptodsl)
+
 try:
     import torch_npu  # noqa: F401
 except ImportError:
@@ -48,9 +49,8 @@ except ImportError:
 import tilelang.ascend.language as T
 import tvm_ffi
 import tvm_ffi.libinfo
-import tvm_tirx as tvm
 import tvm_tirx.libinfo
-from tvm_tirx import ir, prim, tirx
+from tvm_tirx import ir, prim
 from tilelang.ascend import transform as ascend_transform
 from tilelang.ascend.target import normalize_pto_target
 from tilelang.engine.lower import lower as _lower
@@ -386,9 +386,7 @@ def _count_cast_nodes(module):
     found = []
 
     def visit(node):
-        if isinstance(node, prim.Cast) or (
-            isinstance(node, ir.Call) and isinstance(node.op, ir.Op) and node.op.name == "tl.cast"
-        ):
+        if isinstance(node, prim.Cast) or (isinstance(node, ir.Call) and isinstance(node.op, ir.Op) and node.op.name == "tl.cast"):
             found.append(node)
 
     tvm_ffi.structural_walk(func.body, visit, order="post")
@@ -408,8 +406,7 @@ def test_identity_cast_reaches_planner_and_emits_zero_actions(dtype):
     casts = [
         node
         for node in _count_cast_nodes(module)
-        if str(node.ty) == dtype
-        and str((node.value if isinstance(node, prim.Cast) else node.args[0]).ty) == dtype
+        if str(node.ty) == dtype and str((node.value if isinstance(node, prim.Cast) else node.args[0]).ty) == dtype
     ]
     assert casts, "the annotated same-dtype Cast must reach Verify"
     source = _lower_source(func)
@@ -738,8 +735,7 @@ def test_scalar_rebuild_preserves_span_and_drop_provenance():
 
     def visit(node):
         if (
-            isinstance(node, prim.Cast)
-            or (isinstance(node, ir.Call) and isinstance(node.op, ir.Op) and node.op.name == "tl.cast")
+            isinstance(node, prim.Cast) or (isinstance(node, ir.Call) and isinstance(node.op, ir.Op) and node.op.name == "tl.cast")
         ) and str(node.ty) == "int8":
             rebuilt.append(node)
 

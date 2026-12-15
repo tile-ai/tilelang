@@ -216,24 +216,25 @@ BoundedDMACopyRanges ClampDMACopyTail(const AscendCopyNode &op,
   // 0/1 extent. LowerDMACopy consumes that information to build the final
   // in-bounds guard after AutoSchedule, then normalizes a possibly-empty unit
   // axis to extent 1 only for hardware DMA geometry.
-  auto clamp_singleton_axes =
-      [&](const Array<Range> &original, const Array<PrimExpr> &shape,
-          const std::vector<size_t> &axes, Array<Range> *clamped) {
-        for (size_t axis : axes) {
-          const Range &range = original[axis];
-          PrimType dtype = range->extent.ty();
-          auto cast_to_dtype = [dtype](PrimExpr value) {
-            return value.ty() == dtype ? value : prim::cast(value, dtype);
-          };
-          PrimExpr zero = MakeZero(dtype);
-          PrimExpr remaining =
-              cast_to_dtype(shape[axis]) - cast_to_dtype(range->begin);
-          PrimExpr valid_extent =
-              tvm::min(cast_to_dtype(range->extent), tvm::max(remaining, zero));
-          clamped->Set(axis, Range::FromMinExtent(
-                                 range->begin, analyzer->Simplify(valid_extent)));
-        }
+  auto clamp_singleton_axes = [&](const Array<Range> &original,
+                                  const Array<PrimExpr> &shape,
+                                  const std::vector<size_t> &axes,
+                                  Array<Range> *clamped) {
+    for (size_t axis : axes) {
+      const Range &range = original[axis];
+      PrimType dtype = range->extent.ty();
+      auto cast_to_dtype = [dtype](PrimExpr value) {
+        return value.ty() == dtype ? value : prim::cast(value, dtype);
       };
+      PrimExpr zero = MakeZero(dtype);
+      PrimExpr remaining =
+          cast_to_dtype(shape[axis]) - cast_to_dtype(range->begin);
+      PrimExpr valid_extent =
+          tvm::min(cast_to_dtype(range->extent), tvm::max(remaining, zero));
+      clamped->Set(axis, Range::FromMinExtent(
+                             range->begin, analyzer->Simplify(valid_extent)));
+    }
+  };
   clamp_singleton_axes(op.src_range, op.src.shape(), src_singleton_axes,
                        &src_range);
   clamp_singleton_axes(op.dst_range, op.dst.shape(), dst_singleton_axes,
@@ -254,8 +255,8 @@ Stmt MakeL1Fill(const tirx::TensorVar &dst, const Array<Range> &region,
       continue;
     PrimVar plane("plane", range->extent.ty());
     Array<Range> matrix_region = region;
-    matrix_region.Set(axis, Range::FromMinExtent(range->begin + plane,
-                                                 MakeOne(plane.ty())));
+    matrix_region.Set(
+        axis, Range::FromMinExtent(range->begin + plane, MakeOne(plane.ty())));
     return For(plane, MakeZero(plane.ty()), range->extent, MakeOne(plane.ty()),
                ForKind::kDefault,
                SeqStmt({MakeL1Fill(dst, matrix_region, value)}));

@@ -46,9 +46,9 @@
 #include <vector>
 
 #include "op/operator.h"
+#include "op/tl_ops.h"
 #include "op/utils.h"
 #include "support/check.h"
-#include "op/tl_ops.h"
 #include "support/prim_expr_utils.h"
 
 namespace tvm {
@@ -195,8 +195,8 @@ private:
       ffi::Array<PrimExpr> indices = orig_indices;
       if (!indices.empty()) {
         size_t last = indices.size() - 1;
-        indices.Set(
-            last, analyzer_->Simplify(indices[last] * var_lanes_ + var_));
+        indices.Set(last,
+                    analyzer_->Simplify(indices[last] * var_lanes_ + var_));
       }
       return indices;
     }
@@ -241,10 +241,9 @@ private:
     using tirx::StmtExprMutator::Mutate_;
 
     Impl(const Var &var, const PrimExpr &var_lanes)
-        : var_(var.as_or_throw<PrimVar>()),
-          var_lanes_(var_lanes),
-          ramp_(prim::Ramp(MakeZero(var_.ty()), MakeOne(var_.ty()), var_lanes_)) {
-    }
+        : var_(var.as_or_throw<PrimVar>()), var_lanes_(var_lanes),
+          ramp_(prim::Ramp(MakeZero(var_.ty()), MakeOne(var_.ty()),
+                           var_lanes_)) {}
 
     PrimExpr VisitExprEntry(const PrimExpr &expr) {
       need_scalarize_ = false;
@@ -270,14 +269,16 @@ private:
     ffi::UnchangedOr<PrimExpr> Mutate_(const prim::AddObj *op,
                                        ffi::InplaceMode inplace_mode) final {
       return AddSubVec(
-          op, [](PrimExpr a, PrimExpr b) { return std::move(a) + std::move(b); },
+          op,
+          [](PrimExpr a, PrimExpr b) { return std::move(a) + std::move(b); },
           inplace_mode);
     }
 
     ffi::UnchangedOr<PrimExpr> Mutate_(const prim::SubObj *op,
                                        ffi::InplaceMode inplace_mode) final {
       return AddSubVec(
-          op, [](PrimExpr a, PrimExpr b) { return std::move(a) - std::move(b); },
+          op,
+          [](PrimExpr a, PrimExpr b) { return std::move(a) - std::move(b); },
           inplace_mode);
     }
 
@@ -305,10 +306,12 @@ private:
         const prim::RampObj *b_ramp = b.as<prim::RampObj>();
         const prim::RampObj *a_ramp = a.as<prim::RampObj>();
         if (a_ramp && b.ty().IsScalar() && analyzer_->CanProve(b > 0)) {
-          return prim::Ramp(a_ramp->base * b, a_ramp->stride * b, a_ramp->lanes);
+          return prim::Ramp(a_ramp->base * b, a_ramp->stride * b,
+                            a_ramp->lanes);
         }
         if (b_ramp && a.ty().IsScalar() && analyzer_->CanProve(a > 0)) {
-          return prim::Ramp(b_ramp->base * a, b_ramp->stride * a, b_ramp->lanes);
+          return prim::Ramp(b_ramp->base * a, b_ramp->stride * a,
+                            b_ramp->lanes);
         }
         int max_lanes = std::max(GetLanesOrVScaleFactor(a.ty()),
                                  GetLanesOrVScaleFactor(b.ty()));
@@ -404,7 +407,8 @@ private:
       if (a_res.UnchangedOrSameAs(op->a)) {
         return ffi::Unchanged();
       }
-      return prim::BitwiseNot(std::move(a_res).ValueOrUnchanged(op->a), op->loc);
+      return prim::BitwiseNot(std::move(a_res).ValueOrUnchanged(op->a),
+                              op->loc);
     }
 
     ffi::UnchangedOr<PrimExpr> Mutate_(const prim::NotObj *op,
@@ -425,7 +429,8 @@ private:
         return ffi::Unchanged();
       }
       ICHECK(!base.ty().IsScalableVector())
-          << "Creating scalable vectors from existing vectors is not supported.";
+          << "Creating scalable vectors from existing vectors is not "
+             "supported.";
       ICHECK(!stride.ty().IsScalableVector())
           << "Ramp stride with scalable dtype is not supported";
       if (base.ty().IsFixedLengthVector() && stride.ty().IsScalar()) {
@@ -492,10 +497,9 @@ private:
                              GetLanesOrVScaleFactor(f.ty()));
         bool is_scalable =
             t.ty().IsScalableVector() || f.ty().IsScalableVector();
-        return prim::Select(std::move(cond),
-                            BroadcastTo(std::move(t), lanes, is_scalable),
-                            BroadcastTo(std::move(f), lanes, is_scalable),
-                            op->loc);
+        return prim::Select(
+            std::move(cond), BroadcastTo(std::move(t), lanes, is_scalable),
+            BroadcastTo(std::move(f), lanes, is_scalable), op->loc);
       }
       int lanes = std::max({GetLanesOrVScaleFactor(cond.ty()),
                             GetLanesOrVScaleFactor(t.ty()),
@@ -516,9 +520,9 @@ private:
         return ffi::Unchanged();
       }
       PrimType op_ty = op->ty.as_or_throw<PrimType>();
-      PrimType new_dtype = WithLanesOrVScaleFactor(
-          op_ty, GetLanesOrVScaleFactor(value.ty()),
-          value.ty().IsScalableVector());
+      PrimType new_dtype =
+          WithLanesOrVScaleFactor(op_ty, GetLanesOrVScaleFactor(value.ty()),
+                                  value.ty().IsScalableVector());
       return prim::Cast(new_dtype, std::move(value), op->loc);
     }
 
@@ -631,8 +635,7 @@ private:
       indices.reserve(op->indices.size());
       bool changed = false;
       for (const PrimExpr &index : op->indices) {
-        PrimExpr new_idx =
-            Mutate(index, inplace_mode).ValueOrUnchanged(index);
+        PrimExpr new_idx = Mutate(index, inplace_mode).ValueOrUnchanged(index);
         if (!new_idx.same_as(index)) {
           changed = true;
         }
@@ -678,8 +681,7 @@ private:
       indices.reserve(op->indices.size());
       bool indices_changed = false;
       for (const PrimExpr &index : op->indices) {
-        PrimExpr new_idx =
-            Mutate(index, inplace_mode).ValueOrUnchanged(index);
+        PrimExpr new_idx = Mutate(index, inplace_mode).ValueOrUnchanged(index);
         if (!new_idx.same_as(index)) {
           indices_changed = true;
         }
@@ -775,8 +777,7 @@ private:
                 std::move(else_case), op->loc);
     }
 
-    ffi::UnchangedOr<Stmt> Mutate_(const WhileObj *op,
-                                   ffi::InplaceMode) final {
+    ffi::UnchangedOr<Stmt> Mutate_(const WhileObj *op, ffi::InplaceMode) final {
       (void)op;
       LOG(FATAL) << "A while loop inside a vectorized loop not supported.";
       return ffi::Unchanged();
@@ -828,8 +829,8 @@ private:
     }
 
   private:
-    ffi::UnchangedOr<Expr> MutateIfThenElseExpr_(const CallObj *op,
-                                                 ffi::InplaceMode inplace_mode) {
+    ffi::UnchangedOr<Expr>
+    MutateIfThenElseExpr_(const CallObj *op, ffi::InplaceMode inplace_mode) {
       PrimExpr orig_cond = op->args[0].as_or_throw<PrimExpr>();
       PrimExpr cond =
           Mutate(orig_cond, inplace_mode).ValueOrUnchanged(orig_cond);
@@ -865,9 +866,9 @@ private:
         return ffi::Unchanged();
       }
       PrimType op_ty = op->ty.as_or_throw<PrimType>();
-      PrimType new_ty = WithLanesOrVScaleFactor(
-          op_ty, GetLanesOrVScaleFactor(value.ty()),
-          value.ty().IsScalableVector());
+      PrimType new_ty =
+          WithLanesOrVScaleFactor(op_ty, GetLanesOrVScaleFactor(value.ty()),
+                                  value.ty().IsScalableVector());
       return Call(new_ty, op->op, {std::move(value)}, op->attrs, op->ty_args,
                   op->loc);
     }
@@ -912,9 +913,9 @@ private:
         return ffi::Unchanged();
       }
       PrimType op_ty = op->ty.as_or_throw<PrimType>();
-      PrimType new_ty = WithLanesOrVScaleFactor(
-          op_ty, GetLanesOrVScaleFactor(value.ty()),
-          value.ty().IsScalableVector());
+      PrimType new_ty =
+          WithLanesOrVScaleFactor(op_ty, GetLanesOrVScaleFactor(value.ty()),
+                                  value.ty().IsScalableVector());
       ffi::Array<Expr> new_args = op->args;
       new_args.Set(0, std::move(value));
       if (rbits_changed) {
@@ -945,9 +946,8 @@ private:
       new_arr.reserve(arr.size());
       for (size_t i = 0; i < arr.size(); ++i) {
         PrimExpr old_elem = arr[i];
-        PrimExpr new_elem =
-            Mutate(old_elem, ffi::InplaceMode::kDisallow)
-                .ValueOrUnchanged(old_elem);
+        PrimExpr new_elem = Mutate(old_elem, ffi::InplaceMode::kDisallow)
+                                .ValueOrUnchanged(old_elem);
         if (!new_elem.same_as(old_elem)) {
           changed = true;
         }

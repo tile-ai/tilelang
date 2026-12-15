@@ -24,9 +24,7 @@ def _collect(root, kind):
 
 def _launch_placeholders(func):
     return [
-        stmt
-        for stmt in _collect(func, ir.Bind)
-        if isinstance(stmt.value, ir.Call) and str(stmt.value.op.name) == "tl.launch_thread_idx"
+        stmt for stmt in _collect(func, ir.Bind) if isinstance(stmt.value, ir.Call) and str(stmt.value.op.name) == "tl.launch_thread_idx"
     ]
 
 
@@ -253,9 +251,7 @@ def test_simt_preserves_thread_var_identity():
 
     lowered = _materialize(func, "cuda")
     launch_op = ir.Op.get("tirx.launch_thread")
-    (region,) = [
-        r for r in _collect(lowered, ir.RegionStmt) if r.op.same_as(launch_op) and str(r.args[0].value) == "threadIdx.x"
-    ]
+    (region,) = [r for r in _collect(lowered, ir.RegionStmt) if r.op.same_as(launch_op) and str(r.args[0].value) == "threadIdx.x"]
     assert region.body_params[0].same_as(placeholder.var)
     body_vars = [v for v in _collect(lowered, ir.Var) if v.name == "tx"]
     assert body_vars and all(v.same_as(placeholder.var) for v in body_vars)

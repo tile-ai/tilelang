@@ -260,10 +260,10 @@ private:
         op->result_vars.empty() && !body_changed) {
       return Unchanged();
     }
-    return RegionStmt(
-        op->op, std::move(new_args), std::move(new_body_params),
-        attrs_changed ? DictAttrs(std::move(new_attrs_dict)) : op->attrs,
-        std::move(new_body), std::move(new_result_vars), op->loc);
+    return RegionStmt(op->op, std::move(new_args), std::move(new_body_params),
+                      attrs_changed ? DictAttrs(std::move(new_attrs_dict))
+                                    : op->attrs,
+                      std::move(new_body), std::move(new_result_vars), op->loc);
   }
 
   UnchangedOr<PrimExpr> Mutate_(const prim::LetObj *op,
@@ -372,8 +372,7 @@ private:
                          .as_or_throw<RegionStmt>();
     bool ann_changed = false;
     Optional<Attrs> new_attrs = MutateCallAttrsWith(
-        reg->attrs,
-        [this](const Expr &e) { return MutateAttrExpr(e); },
+        reg->attrs, [this](const Expr &e) { return MutateAttrExpr(e); },
         [this](const Var &v) { return LookupAttrVar(v); }, &ann_changed);
     if (!ann_changed) {
       return base_unchanged ? UnchangedOr<Stmt>(Unchanged())
@@ -415,8 +414,7 @@ Stmt MakeStmtUnique(Stmt stmt) {
 }
 
 bool PropagateRenewedVarAnnotations(
-    const std::vector<std::pair<Var, Var>> &remaps,
-    Map<String, Any> *annos) {
+    const std::vector<std::pair<Var, Var>> &remaps, Map<String, Any> *annos) {
   if (remaps.empty() || annos == nullptr || annos->empty()) {
     return false;
   }

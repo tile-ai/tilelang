@@ -227,9 +227,9 @@ AnalyzeReducerUpdateSite(const ReducerUpdateSiteHint &site,
   var_ranges.Set(rep_var,
                  Range::FromMinExtent(MakeZero(rep_var.ty()),
                                       site.loop_layout->ReplicateExtent()));
-  sym::IterSumExpr iter_sum = sym::NormalizeToIterSum(
-      site.loop_layout->GetForwardThread(), var_ranges,
-      analyzer->RawAnalyzer());
+  sym::IterSumExpr iter_sum =
+      sym::NormalizeToIterSum(site.loop_layout->GetForwardThread(), var_ranges,
+                              analyzer->RawAnalyzer());
   analysis.iter_sum = iter_sum;
   std::vector<backend::reduce::ThreadReduceStep> steps;
   for (size_t i = 0; i < ndim; ++i) {

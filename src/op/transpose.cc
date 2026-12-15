@@ -195,8 +195,8 @@ For TransposeNode::MakeSIMTLoop(AnalyzerContext *analyzer) const {
   if (src.dtype() != dst.dtype())
     value = prim::cast(value, dst.dtype());
   if (src_predicate.has_value())
-    value = tvm::if_then_else(src_predicate.value(), value,
-                              MakeZero(dst.dtype()));
+    value =
+        tvm::if_then_else(src_predicate.value(), value, MakeZero(dst.dtype()));
 
   Stmt body = TensorStore(dst, dst_indices, value);
   if (dst_predicate.has_value())

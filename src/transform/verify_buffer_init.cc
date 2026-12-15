@@ -477,6 +477,6 @@ TVM_FFI_STATIC_INIT_BLOCK() {
   refl::GlobalDef().def("tl.transform.VerifyBufferInit", VerifyBufferInit);
 }
 
-}  // namespace
+} // namespace
 
-}  // namespace tvm::tl
+} // namespace tvm::tl

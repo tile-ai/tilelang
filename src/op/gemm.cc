@@ -14,8 +14,8 @@
 #include <tvm/tirx/stmt.h>
 
 #include "builtin.h"
-#include "support/check.h"
 #include "op/tl_ops.h"
+#include "support/check.h"
 #include "support/prim_expr_utils.h"
 #include "support/printer_utils.h"
 #include "utils.h"
@@ -99,8 +99,8 @@ void GemmNode::InitFromDenseArgs(GemmNode *node, const Array<Expr> &args,
   node->m_ = static_cast<int>(IntImmVal(args[5].as_or_throw<IntImm>()));
   node->n_ = static_cast<int>(IntImmVal(args[6].as_or_throw<IntImm>()));
   node->k_ = static_cast<int>(IntImmVal(args[7].as_or_throw<IntImm>()));
-  node->policy_ =
-      GemmWarpPolicy(static_cast<int>(IntImmVal(args[8].as_or_throw<IntImm>())));
+  node->policy_ = GemmWarpPolicy(
+      static_cast<int>(IntImmVal(args[8].as_or_throw<IntImm>())));
   node->clearAccum_ = args[9].as_or_throw<PrimExpr>();
   // k_pack rides in the annotations (a ROCm MFMA/WMMA lowering knob set by
   // the ROCm dialect), not in the positional call protocol.
@@ -239,12 +239,11 @@ Stmt GemmNode::Lower(const LowerArgs &lower_args,
           Map<String, Any> merged = region_stmt.value()->attrs->dict;
           merged.Set("name_hint", global_symbol.value());
           merged.Set(tl::attr::kLexicalAllocScope, IntImm::Int32(1));
-          return RegionStmt(region_op::lexical_alloc_scope(),
-                            region_stmt.value()->args,
-                            region_stmt.value()->body_params, DictAttrs(merged),
-                            region_stmt.value()->body,
-                            region_stmt.value()->result_vars,
-                            region_stmt.value()->loc);
+          return RegionStmt(
+              region_op::lexical_alloc_scope(), region_stmt.value()->args,
+              region_stmt.value()->body_params, DictAttrs(merged),
+              region_stmt.value()->body, region_stmt.value()->result_vars,
+              region_stmt.value()->loc);
         }
       }
     }
@@ -280,7 +279,8 @@ LayoutMap GemmNode::InferLayout(const LayoutInferArgs &layout_args,
     // reuse compatible annotations or layouts inferred by prior operators.
     auto block_size =
         static_cast<int>(*AsConstInt(layout_args.thread_bounds->extent));
-    String gemm_inst = op->GetGemmInstructionKey(block_size, layout_args.target);
+    String gemm_inst =
+        op->GetGemmInstructionKey(block_size, layout_args.target);
     const GemmImpl &impl = ResolveGemmImpl(layout_args.target);
     for (auto kv : inferred_layouts) {
       const tirx::TensorVar &buf = kv.first;

@@ -8,8 +8,8 @@
 
 #include "./operator.h"
 #include "cuda/stubs/cuda.h"
-#include "support/check.h"
 #include "op/tl_ops.h"
+#include "support/check.h"
 #include "support/prim_expr_utils.h"
 #include "support/tl_export.h"
 
@@ -29,9 +29,8 @@ TL_DLL bool IsZeroBitPattern(const PrimExpr &expr);
 
 // Maps TVM PrimType (plus optional logical dtype tag) to CUDA's
 // CUtensorMapDataType enum value.
-TL_DLL int
-to_CUtensorMapDataType(PrimType dtype,
-                       const ffi::Optional<ffi::String> &dtype_tag = std::nullopt);
+TL_DLL int to_CUtensorMapDataType(
+    PrimType dtype, const ffi::Optional<ffi::String> &dtype_tag = std::nullopt);
 
 // Reverses an array (used for row-major/column-major layout conversion).
 template <typename T> ffi::Array<T> ReverseArray(ffi::Array<T> array) {
@@ -63,7 +62,8 @@ inline TensorRegion FullTensorRegion(const tirx::TensorVar &tensor,
   return TensorRegion(tensor, std::move(ranges), TensorRegionType(), loc);
 }
 
-// Build a Bind(tensor, alloc_tensor(ty)) statement replacing legacy AllocBuffer.
+// Build a Bind(tensor, alloc_tensor(ty)) statement replacing legacy
+// AllocBuffer.
 inline Stmt MakeAllocTensorStmt(const tirx::TensorVar &tensor,
                                 ffi::Map<ffi::String, ffi::Any> annos = {},
                                 Location loc = UnknownLoc()) {
@@ -73,7 +73,8 @@ inline Stmt MakeAllocTensorStmt(const tirx::TensorVar &tensor,
   return Bind(tensor, std::move(alloc_call), loc);
 }
 
-// Build a Form 1 tl.access_ptr(TensorLoad, extent, rw_mask) from a TensorRegion.
+// Build a Form 1 tl.access_ptr(TensorLoad, extent, rw_mask) from a
+// TensorRegion.
 // - If `require_2d` is true, checks tensor ndim >= 2.
 // - For 1D regions (when allowed), extent=region[0]->extent.
 // - For ndim >= 2, extent is product of the last two extents.
@@ -235,8 +236,7 @@ inline bool IsValidTMAStoreDtypePair(
     PrimType global_dtype, PrimType shared_dtype,
     const ffi::Optional<ffi::String> &global_tag = std::nullopt,
     const ffi::Optional<ffi::String> &shared_tag = std::nullopt) {
-  return global_dtype == shared_dtype &&
-         !IsFloat4E2M1UnpackedTag(global_tag) &&
+  return global_dtype == shared_dtype && !IsFloat4E2M1UnpackedTag(global_tag) &&
          !IsFloat4E2M1UnpackedTag(shared_tag);
 }
 
@@ -263,17 +263,17 @@ inline bool IsValidTMACopyDtypePair(
 
 // True only for the supported TMA load transition from packed global FP4 to
 // unpacked shared FP4. The reverse store direction is not a valid TMA path.
-inline bool
-IsFP4UnpackLoad(const tirx::TensorVar &src, const tirx::TensorVar &dst,
-                const ffi::Map<Var, ffi::String> &dtype_tags = {}) {
+inline bool IsFP4UnpackLoad(const tirx::TensorVar &src,
+                            const tirx::TensorVar &dst,
+                            const ffi::Map<Var, ffi::String> &dtype_tags = {}) {
   return IsGlobalBuffer(src) && IsSharedBuffer(dst) &&
          IsFP4PackedToUnpackedStorageCopy(src.dtype(), dst.dtype(),
                                           GetTensorDtypeTag(dtype_tags, dst));
 }
 
-inline bool
-IsFP4UnpackLoad(const tirx::TensorVar &src, const tirx::TensorVar &dst,
-                const ffi::Optional<ffi::String> &dst_tag) {
+inline bool IsFP4UnpackLoad(const tirx::TensorVar &src,
+                            const tirx::TensorVar &dst,
+                            const ffi::Optional<ffi::String> &dst_tag) {
   return IsGlobalBuffer(src) && IsSharedBuffer(dst) &&
          IsFP4PackedToUnpackedStorageCopy(src.dtype(), dst.dtype(), dst_tag);
 }

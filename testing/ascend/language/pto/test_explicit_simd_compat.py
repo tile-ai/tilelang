@@ -111,9 +111,7 @@ def test_automatic_parallel_inside_explicit_simd_parallel_rejected(automatic_sib
 
     target = normalize_pto_target("pto")
     mod = tirx.transform.BindTarget(target)(tvm.IRModule({"main": kernel}))
-    with pytest.raises(
-        RuntimeError, match="automatic T.Parallel nested inside an explicit SIMD T.Parallel.*not yet supported"
-    ):
+    with pytest.raises(RuntimeError, match="automatic T.Parallel nested inside an explicit SIMD T.Parallel.*not yet supported"):
         ascend.VerifyParallelToPTO()(mod)
 
 

@@ -58,9 +58,9 @@
 #include "ascend/transform/auto_schedule/scheduled_tir.h"
 #include "ascend/transform/buffer_version.h"
 #include "op/builtin.h"
+#include "op/tl_ops.h"
 #include "op/utils.h"
 #include "support/check.h"
-#include "op/tl_ops.h"
 #include "support/prim_expr_utils.h"
 #include "transform/common/attr.h"
 #include "transform/common/stmt_attr_utils.h"
@@ -189,8 +189,8 @@ class WriteFirstClassifier {
 public:
   explicit WriteFirstClassifier(bool physical_reads = false,
                                 TensorStorageRootMap storage_roots = {})
-      : impl_(ffi::make_object<Impl>(physical_reads,
-                                     std::move(storage_roots))) {}
+      : impl_(
+            ffi::make_object<Impl>(physical_reads, std::move(storage_roots))) {}
 
   AccessOrder Classify(const Stmt &s, const Var &storage) {
     return impl_->Classify(s, storage);
@@ -202,7 +202,7 @@ public:
 
 private:
   class Impl : public StmtExprVisitor {
-   public:
+  public:
     using StmtExprVisitor::Visit;
     using StmtExprVisitor::Visit_;
 
@@ -224,7 +224,7 @@ private:
       return result_;
     }
 
-   private:
+  private:
     bool physical_reads_;
     TensorStorageRootMap storage_roots_;
     Var target_storage_{ffi::UnsafeInit{}};
@@ -261,9 +261,9 @@ private:
       }
       if (MatchesTarget(op->source))
         result_ = AccessOrder::kReadFirst;
-      return IsTerminal(result_) ? ffi::Optional<ffi::VisitInterrupt>(
-                                       ffi::VisitInterrupt{})
-                                 : std::nullopt;
+      return IsTerminal(result_)
+                 ? ffi::Optional<ffi::VisitInterrupt>(ffi::VisitInterrupt{})
+                 : std::nullopt;
     }
 
     ffi::Optional<ffi::VisitInterrupt> Visit_(const TensorStoreObj *op) final {
@@ -278,9 +278,9 @@ private:
       }
       if (MatchesTarget(op->dest))
         result_ = AccessOrder::kWriteFirst;
-      return IsTerminal(result_) ? ffi::Optional<ffi::VisitInterrupt>(
-                                       ffi::VisitInterrupt{})
-                                 : std::nullopt;
+      return IsTerminal(result_)
+                 ? ffi::Optional<ffi::VisitInterrupt>(ffi::VisitInterrupt{})
+                 : std::nullopt;
     }
 
     ffi::Optional<ffi::VisitInterrupt> Visit_(const TensorRegionObj *op) final {
@@ -294,9 +294,9 @@ private:
       }
       if (MatchesTarget(op->source))
         result_ = AccessOrder::kReadFirst;
-      return IsTerminal(result_) ? ffi::Optional<ffi::VisitInterrupt>(
-                                       ffi::VisitInterrupt{})
-                                 : std::nullopt;
+      return IsTerminal(result_)
+                 ? ffi::Optional<ffi::VisitInterrupt>(ffi::VisitInterrupt{})
+                 : std::nullopt;
     }
 
     ffi::Optional<ffi::VisitInterrupt> Visit_(const SeqStmtObj *op) final {
@@ -336,9 +336,9 @@ private:
         return ffi::VisitInterrupt{};
       auto body = ClassifyLocal([&] { Visit(op->body); });
       result_ = SeqCompose(result_, AssumeForExecutes(body));
-      return IsTerminal(result_) ? ffi::Optional<ffi::VisitInterrupt>(
-                                       ffi::VisitInterrupt{})
-                                 : std::nullopt;
+      return IsTerminal(result_)
+                 ? ffi::Optional<ffi::VisitInterrupt>(ffi::VisitInterrupt{})
+                 : std::nullopt;
     }
 
     ffi::Optional<ffi::VisitInterrupt> Visit_(const IfObj *op) final {
@@ -354,9 +354,9 @@ private:
         branch = MergeIfThenOnly(t);
       }
       result_ = SeqCompose(result_, branch);
-      return IsTerminal(result_) ? ffi::Optional<ffi::VisitInterrupt>(
-                                       ffi::VisitInterrupt{})
-                                 : std::nullopt;
+      return IsTerminal(result_)
+                 ? ffi::Optional<ffi::VisitInterrupt>(ffi::VisitInterrupt{})
+                 : std::nullopt;
     }
 
     ffi::Optional<ffi::VisitInterrupt> Visit_(const BindObj *op) final {
@@ -393,9 +393,9 @@ private:
       auto body = ClassifyLocal([&] { Visit(op->body); });
       result_ = SeqCompose(
           result_, DemoteIfNotMustExecute(body, /*must_execute=*/false));
-      return IsTerminal(result_) ? ffi::Optional<ffi::VisitInterrupt>(
-                                       ffi::VisitInterrupt{})
-                                 : std::nullopt;
+      return IsTerminal(result_)
+                 ? ffi::Optional<ffi::VisitInterrupt>(ffi::VisitInterrupt{})
+                 : std::nullopt;
     }
 
     ffi::Optional<ffi::VisitInterrupt> Visit_(const CallObj *op) final {
@@ -418,15 +418,15 @@ private:
 
       if (op->op.same_as(region_op)) {
         HandleRegionCall(op);
-        return IsTerminal(result_) ? ffi::Optional<ffi::VisitInterrupt>(
-                                         ffi::VisitInterrupt{})
-                                   : std::nullopt;
+        return IsTerminal(result_)
+                   ? ffi::Optional<ffi::VisitInterrupt>(ffi::VisitInterrupt{})
+                   : std::nullopt;
       }
       if (op->op.same_as(access_ptr_op)) {
         HandleAccessPtrCall(op);
-        return IsTerminal(result_) ? ffi::Optional<ffi::VisitInterrupt>(
-                                         ffi::VisitInterrupt{})
-                                   : std::nullopt;
+        return IsTerminal(result_)
+                   ? ffi::Optional<ffi::VisitInterrupt>(ffi::VisitInterrupt{})
+                   : std::nullopt;
       }
 
       bool has_tensor_region_arg = false;
@@ -504,9 +504,9 @@ private:
             if (!IsTerminal(result_))
               Visit(v);
           });
-      return IsTerminal(result_) ? ffi::Optional<ffi::VisitInterrupt>(
-                                       ffi::VisitInterrupt{})
-                                 : std::nullopt;
+      return IsTerminal(result_)
+                 ? ffi::Optional<ffi::VisitInterrupt>(ffi::VisitInterrupt{})
+                 : std::nullopt;
     }
 
     // tl.region(TensorLoad|TensorRegion, access_type, extents...)
@@ -786,9 +786,8 @@ private:
                       active_guard, outer_ctx, state);
       }
     }
-    ProcessAccess(
-        ClassifyPayload(node, storage, storage_roots, writes_only),
-        active_guard, outer_ctx, state);
+    ProcessAccess(ClassifyPayload(node, storage, storage_roots, writes_only),
+                  active_guard, outer_ctx, state);
   }
 };
 
@@ -980,9 +979,9 @@ public:
     excluded_storages = std::move(expanded);
     TensorStorageRootMap storage_roots =
         CollectTensorStorageRoots(scheduled_tir->metadata.kernel_root);
-    ControlStorageClaims claims = MultiBufferOwnerPlanner::Plan(
-        scheduled_tir->tree, excluded_storages, write_counters, groups,
-        storage_roots);
+    ControlStorageClaims claims =
+        MultiBufferOwnerPlanner::Plan(scheduled_tir->tree, excluded_storages,
+                                      write_counters, groups, storage_roots);
     MultiBufferAnnotator annotator(std::move(claims), std::move(manual_buffers),
                                    std::move(single_version_buffers), groups);
     annotator.RewriteNodes(scheduled_tir->tree);

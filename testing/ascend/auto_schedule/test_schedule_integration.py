@@ -18,10 +18,9 @@ def _allocs(node):
     return [
         b.var
         for b in nodes(node, ir.Bind)
-        if isinstance(b.value, ir.Call)
-        and isinstance(b.value.op, ir.Op)
-        and b.value.op.name == "tirx.alloc_tensor"
+        if isinstance(b.value, ir.Call) and isinstance(b.value.op, ir.Op) and b.value.op.name == "tirx.alloc_tensor"
     ]
+
 
 TILE = 16
 STEPS = 4
@@ -911,7 +910,7 @@ def test_every_kernel_is_scheduled_and_called_in_program_order():
     program = make_multi_kernel_program()
     with tvm.transform.PassContext(instruments=[Capture()]):
         artifact = tilelang.lower(program, target="ascend")
-    for name, mod in snapshots.items():
+    for mod in snapshots.values():
         roots = [reg for reg in nodes(mod, ir.RegionStmt) if reg.op.name == "tl.kernel_root"]
         assert len(roots) == 2
         assert len([reg for reg in nodes(mod, ir.RegionStmt) if "tl.buffer_alias_map" in reg.attrs]) == 2
@@ -1126,9 +1125,7 @@ def test_sf_group_owners_survive_a_plain_gemm_sibling(versions):
         owners = [loop for loop in nodes(prepared, ir.For) if data in loop.annotations.get("multi_buffer_eligible", [])]
         assert len(owners) == 2
         counters = [loop.annotations["tl.multi_buffer_counter_map"] for loop in owners]
-        assert all(
-            mapping[data].same_as(counters[0][data]) and mapping[sf].same_as(mapping[data]) for mapping in counters
-        )
+        assert all(mapping[data].same_as(counters[0][data]) and mapping[sf].same_as(mapping[data]) for mapping in counters)
         for name in (data_name, sf_name):
             shape = allocated_buffer(snapshots["tl.MaterializeMultiBuffer"], name).shape
             assert len(shape) == (3 if versions > 1 else 2)
@@ -1201,12 +1198,10 @@ def test_pipeline_preserves_addresses_across_versions_layout_remap_and_flatten()
     assert len(buffers) == 2 and all(int(buffer.shape[0]) == 2 for buffer in buffers)
     for stage in ("tl.LowerScheduledTIR", "tl.AscendLowerTileOp"):
         mod = snapshots[stage]
-        (placement,) = [reg.attrs["tl.ascend_buffer_addresses"] for reg in nodes(mod, ir.RegionStmt) if "tl.ascend_buffer_addresses" in reg.attrs]
-        storages = [
-            buffer
-            for buffer in _allocs(mod)
-            if buffer.ty.scope.name in ("shared.l1", "shared.l0a", "shared.l0b", "shared.l0c")
+        (placement,) = [
+            reg.attrs["tl.ascend_buffer_addresses"] for reg in nodes(mod, ir.RegionStmt) if "tl.ascend_buffer_addresses" in reg.attrs
         ]
+        storages = [buffer for buffer in _allocs(mod) if buffer.ty.scope.name in ("shared.l1", "shared.l0a", "shared.l0b", "shared.l0c")]
         assert len(placement) == 5
         assert all(any(key.same_as(storage) for storage in storages) for key in placement)
         assert sorted(int(address) for address in placement.values()) == [0, 512, 1024, 2048, 262144]
@@ -1219,9 +1214,7 @@ def test_pipeline_preserves_addresses_across_versions_layout_remap_and_flatten()
         assert int(allocation.shape[0]) == expected_bytes
     assert not any(
         "tl.ascend_buffer_addresses" in reg.attrs for func in merged.functions.values() for reg in nodes(func, ir.RegionStmt)
-    ) and not any(
-        "tl.ascend_buffer_addresses" in func.attrs for func in merged.functions.values()
-    )
+    ) and not any("tl.ascend_buffer_addresses" in func.attrs for func in merged.functions.values())
     assert artifact.kernel_source and artifact.device_mod
 
 
@@ -1356,17 +1349,16 @@ def test_placement_drops_eliminated_allocations(place_live, dead_use):
     with tvm.transform.PassContext(instruments=[Capture()]):
         artifact = tilelang.lower(main, target="ascend")
     after = snapshots["tl.AscendRemoveNoOp"]
-    addresses = [func.attrs["tl.ascend_buffer_addresses"] for func in after.functions.values() if "tl.ascend_buffer_addresses" in func.attrs]
+    addresses = [
+        func.attrs["tl.ascend_buffer_addresses"] for func in after.functions.values() if "tl.ascend_buffer_addresses" in func.attrs
+    ]
     assert len(addresses) == int(place_live)
     if place_live:
         (storage,) = addresses[0]
         assert int(addresses[0][storage]) == 512
         assert any(storage.same_as(buffer) for buffer in _allocs(after))
     allocations = [
-        buffer
-        for func in artifact.device_mod.functions.values()
-        for buffer in _allocs(func)
-        if buffer.ty.scope.name == "shared.dyn"
+        buffer for func in artifact.device_mod.functions.values() for buffer in _allocs(func) if buffer.ty.scope.name == "shared.dyn"
     ]
     (allocation,) = allocations
     assert int(allocation.shape[0]) * tvm_ffi.dtype(allocation.dtype).bits // 8 == (512 if place_live else 0) + 256
@@ -1403,9 +1395,7 @@ def test_placement_rewrites_extern_storage_pointers(pointer_kind, address, dtype
     with tvm.transform.PassContext(instruments=[Capture()]):
         artifact = tilelang.lower(main, target="ascend")
     merged = snapshots["tl.MergeUBAllocations"]
-    (allocation,) = [
-        buffer for func in merged.functions.values() for buffer in _allocs(func) if buffer.ty.scope.name == "shared.dyn"
-    ]
+    (allocation,) = [buffer for func in merged.functions.values() for buffer in _allocs(func) if buffer.ty.scope.name == "shared.dyn"]
     (external,) = [
         call for func in merged.functions.values() for call in calls(func, "tirx.call_extern") if call.args[0].value == "read_second"
     ]
@@ -1415,12 +1405,7 @@ def test_placement_rewrites_extern_storage_pointers(pointer_kind, address, dtype
             assert pointer.op.name == "tirx.tensor_data_ptr"
             view_var = pointer.args[0]
             assert view_var.ty.dtype == dtype
-            (view_bind,) = [
-                b
-                for func in merged.functions.values()
-                for b in nodes(func, ir.Bind)
-                if b.var.same_as(view_var)
-            ]
+            (view_bind,) = [b for func in merged.functions.values() for b in nodes(func, ir.Bind) if b.var.same_as(view_var)]
             assert view_bind.value.op.name == "tirx.decl_tensor"
             assert view_bind.value.args[0].op.name == "tirx.tensor_data_ptr"
             assert view_bind.value.args[0].args[0].same_as(allocation)

@@ -49,8 +49,8 @@
 #include "buffer_addresses.h"
 #include "buffer_alias.h"
 #include "op/builtin.h"
-#include "support/check.h"
 #include "op/tl_ops.h"
+#include "support/check.h"
 #include "support/prim_expr_utils.h"
 #include "transform/common/access_ptr_utils.h"
 #include "transform/common/attr.h"
@@ -126,9 +126,8 @@ private:
 
   void MergeMap(const ffi::Any &val) {
     auto versions = val.try_cast<BufferVersionMap>();
-    ICHECK(versions.has_value())
-        << "'" << tl::attr::kBufferVersion
-        << "' attribute must be a buffer version map";
+    ICHECK(versions.has_value()) << "'" << tl::attr::kBufferVersion
+                                 << "' attribute must be a buffer version map";
     for (const auto &[data, version] : versions.value()) {
       ICHECK_GT(version, 0) << "'" << tl::attr::kBufferVersion
                             << "' values must be positive version counts";
@@ -238,7 +237,8 @@ using StorageLayoutTable =
 // Rewrite to a physical one-dimensional view before the generic FlattenBuffer
 // pass. Merely changing a leading-axis stride would handle [versions, ...],
 // but not manually versioned flat buffers or aliases that hide that axis.
-class BufferVersionLayoutRewriter : public StmtExprMutatorWithConstraintContext {
+class BufferVersionLayoutRewriter
+    : public StmtExprMutatorWithConstraintContext {
 public:
   using Parent = StmtExprMutatorWithConstraintContext;
   using Parent::Mutate;
@@ -322,10 +322,9 @@ public:
           storage_base * MakeConst(index_dtype, elem_bits));
 
       layouts.emplace(
-          data,
-          StorageLayout{storage_base_bits,
-                        layout_analyzer->Simplify(compact_slot_bits),
-                        aligned_slot_bits, physical_extent_bits});
+          data, StorageLayout{storage_base_bits,
+                              layout_analyzer->Simplify(compact_slot_bits),
+                              aligned_slot_bits, physical_extent_bits});
     }
 
     auto rewriter = ffi::make_object<BufferVersionLayoutRewriter>(
@@ -370,7 +369,8 @@ private:
       func = WithAttr(std::move(func), kAivStorageMap, std::move(new_aiv));
     }
     if (func->attrs->dict.count(kDtypeTagsAttr)) {
-      auto tags = func->GetAttr<ffi::Map<Var, ffi::String>>(kDtypeTagsAttr).value();
+      auto tags =
+          func->GetAttr<ffi::Map<Var, ffi::String>>(kDtypeTagsAttr).value();
       ffi::Map<Var, ffi::String> new_tags;
       for (const auto &[k, v] : tags) {
         new_tags.Set(vmap.Get(k).value_or(k), v);
@@ -438,8 +438,8 @@ private:
                  "but "
               << orig_tv.value() << " produced " << compact_offsets;
           int elem_bits = ElementBits(orig_tv.value().dtype());
-          PrimExpr new_offset = RewriteCompactOffset(
-              root.value(), compact_offsets[0], elem_bits);
+          PrimExpr new_offset =
+              RewriteCompactOffset(root.value(), compact_offsets[0], elem_bits);
           TensorVar phys = GetPhysicalTensorVar(orig_tv.value());
           return TensorLoad(phys, {std::move(new_offset)}, load->loc);
         }
@@ -465,8 +465,8 @@ private:
                  "but "
               << orig_tv.value() << " produced " << compact_offsets;
           int elem_bits = ElementBits(orig_tv.value().dtype());
-          PrimExpr new_offset = RewriteCompactOffset(
-              root.value(), compact_offsets[0], elem_bits);
+          PrimExpr new_offset =
+              RewriteCompactOffset(root.value(), compact_offsets[0], elem_bits);
           TensorVar phys = GetPhysicalTensorVar(orig_tv.value());
           return Stmt(TensorStore(phys, {std::move(new_offset)}, store->value,
                                   store->loc));
@@ -477,7 +477,8 @@ private:
                               : ffi::UnchangedOr<Stmt>(std::move(store));
   }
 
-  ffi::UnchangedOr<Expr> Mutate_(const VarObj *op, ffi::InplaceMode mode) final {
+  ffi::UnchangedOr<Expr> Mutate_(const VarObj *op,
+                                 ffi::InplaceMode mode) final {
     (void)mode;
     auto it = var_remap_.find(op);
     if (it != var_remap_.end()) {
@@ -496,9 +497,8 @@ private:
                 tv.value().ty()->ElemOffset(load->indices);
             ICHECK_EQ(compact_offsets.size(), 1U);
             int elem_bits = ElementBits(tv.value().dtype());
-            PrimExpr old_offset =
-                Mutate(compact_offsets[0], mode)
-                    .ValueOrUnchanged(compact_offsets[0]);
+            PrimExpr old_offset = Mutate(compact_offsets[0], mode)
+                                      .ValueOrUnchanged(compact_offsets[0]);
             PrimExpr extent =
                 Mutate(op->args[1].as_or_throw<PrimExpr>(), mode)
                     .ValueOrUnchanged(op->args[1].as_or_throw<PrimExpr>());
@@ -516,7 +516,8 @@ private:
           }
         }
       } else {
-        // Form 2: tl.access_ptr(ptr_byte_offset / tensor_data_ptr, extent, rw_mask)
+        // Form 2: tl.access_ptr(ptr_byte_offset / tensor_data_ptr, extent,
+        // rw_mask)
         UnpackedPointerExpr unpacked = UnpackPointerExpr(op->args[0]);
         if (unpacked.var.has_value()) {
           if (auto root =
@@ -532,11 +533,10 @@ private:
                     .ValueOrUnchanged(op->args[1].as_or_throw<PrimExpr>());
             PrimExpr new_byte_off =
                 RewriteCompactOffset(root.value(), old_byte_off, 8);
-            PrimType elem_ty =
-                GetPtrElementPrimType(op->ty).value_or(
-                    unpacked.var.value().as<TensorVar>().has_value()
-                        ? unpacked.var.value().as_or_throw<TensorVar>().dtype()
-                        : PrimType::Int(8));
+            PrimType elem_ty = GetPtrElementPrimType(op->ty).value_or(
+                unpacked.var.value().as<TensorVar>().has_value()
+                    ? unpacked.var.value().as_or_throw<TensorVar>().dtype()
+                    : PrimType::Int(8));
             ValidatePointerSpan(root.value(), old_byte_off, extent, 8,
                                 ElementBits(elem_ty));
             Expr phys_base = op->args[0];
@@ -553,14 +553,14 @@ private:
                 phys_base = std::move(mutated_var);
               }
             }
-            Expr new_base = MakePtrByteOffset(op->ty, std::move(phys_base),
-                                              std::move(new_byte_off),
-                                              op->args[0]->loc);
-            return Expr(Call(
-                op->ty, op->op,
-                {std::move(new_base), std::move(extent),
-                 Mutate(op->args[2], mode).ValueOrUnchanged(op->args[2])},
-                op->attrs, op->ty_args, op->loc));
+            Expr new_base =
+                MakePtrByteOffset(op->ty, std::move(phys_base),
+                                  std::move(new_byte_off), op->args[0]->loc);
+            return Expr(
+                Call(op->ty, op->op,
+                     {std::move(new_base), std::move(extent),
+                      Mutate(op->args[2], mode).ValueOrUnchanged(op->args[2])},
+                     op->attrs, op->ty_args, op->loc));
           }
         }
       }

@@ -100,7 +100,8 @@ private:
     }
 
     ffi::Map<ffi::String, ffi::Any> annotations =
-        op->attrs.defined() ? op->attrs->dict : ffi::Map<ffi::String, ffi::Any>();
+        op->attrs.defined() ? op->attrs->dict
+                            : ffi::Map<ffi::String, ffi::Any>();
     annotations.Set(kWSScheduleKey, schedule.value());
     return RegionStmt(op->op, op->args, op->body_params,
                       DictAttrs(std::move(annotations)),
@@ -119,11 +120,11 @@ tirx::Function AutoWarpSpecializationImpl(tirx::Function func,
       << "AutoWarpSpecialization: Function has no bound target "
          "(BindTarget must run before AutoWarpSpecialization)";
 
-  auto rewriter =
-      ffi::make_object<AutoWarpSpecializationRewriter>(scheduler, target.value());
-  auto new_body = rewriter->Mutate(
-      func->body,
-      func.unique() ? ffi::InplaceMode::kAllow : ffi::InplaceMode::kDisallow);
+  auto rewriter = ffi::make_object<AutoWarpSpecializationRewriter>(
+      scheduler, target.value());
+  auto new_body =
+      rewriter->Mutate(func->body, func.unique() ? ffi::InplaceMode::kAllow
+                                                 : ffi::InplaceMode::kDisallow);
   if (!new_body.UnchangedOrSameAs(func->body)) {
     func.CopyOnWrite()->body = std::move(new_body).ValueUnchecked();
   }

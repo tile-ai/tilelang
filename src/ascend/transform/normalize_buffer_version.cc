@@ -32,8 +32,8 @@
 #include <tvm/tirx/stmt_functor.h>
 #include <tvm/tirx/transform.h>
 
-#include "support/check.h"
 #include "op/tl_ops.h"
+#include "support/check.h"
 #include "transform/common/attr.h"
 
 namespace tvm {

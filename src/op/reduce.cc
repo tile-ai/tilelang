@@ -178,10 +178,9 @@ LayoutMap ReduceOpNode::InferLayout(const LayoutInferArgs &layout_args,
     Array<PrimExpr> indices;
     indices.reserve(idx_vars.size());
     for (size_t i = 0; i < idx_vars.size(); i++) {
-      analyzer.Bind(
-          idx_vars[i],
-          Range::FromMinExtent(MakeZero(idx_vars[i].ty()),
-                               reducer_layout->InputShape()[i]));
+      analyzer.Bind(idx_vars[i],
+                    Range::FromMinExtent(MakeZero(idx_vars[i].ty()),
+                                         reducer_layout->InputShape()[i]));
       indices.push_back(idx_vars[i]);
     }
     if (!ProveFragmentContains(orig_dst_layout, reducer_layout, indices,

@@ -4,9 +4,9 @@
  */
 
 #include "op/atomic_add.h"
+#include "op/tl_ops.h"
 #include "support/analyzer_context.h"
 #include "support/check.h"
-#include "op/tl_ops.h"
 #include "support/prim_expr_utils.h"
 #include <tvm/ffi/extra/structural_equal.h>
 #include <tvm/ir/prim/op.h>
@@ -172,8 +172,7 @@ For MakeSIMTLoop(const AtomicAddNode &op, AnalyzerContext *analyzer) {
   Optional<TensorRegion> src_region;
   if (!op.src_value.has_value()) {
     ICHECK(op.src.has_value());
-    src_region =
-        TensorRegion(op.src.value(), op.src_range, TensorRegionType());
+    src_region = TensorRegion(op.src.value(), op.src_range, TensorRegionType());
   }
   backend::AtomicSIMTIndexMap index_map = backend::MakeAtomicSIMTIndexMap(
       op.GetElemOp(), TensorRegion(op.dst, op.dst_range, TensorRegionType()),
@@ -323,8 +322,7 @@ struct AtomicAdd {
     TMAAtomicAddAnalysis analysis =
         AnalyzeTMAAtomicAdd(op, lower_args, shared_layout);
     ICHECK(analysis.plan.has_value())
-        << analysis.reason
-        << SpanHintSuffix({op.dst->loc, shared_tensor->loc});
+        << analysis.reason << SpanHintSuffix({op.dst->loc, shared_tensor->loc});
 
     TMABulkCopyAnalysis bulk_analysis = AnalyzeTMABulkCopy(
         lower_args, global_tensor, shared_tensor, global_range, shared_range);
@@ -374,8 +372,9 @@ struct AtomicAdd {
     seq.push_back(Evaluate(Call(PrimType::Void(), tma_store_arrive(), {})));
     seq.push_back(Evaluate(Call(PrimType::Void(), tma_store_wait(),
                                 {IntImm::Int32(0), IntImm::Bool(true)})));
-    return If(prim::EQ(lower_args.thread_index, lower_args.thread_bounds->begin),
-              SeqStmt(std::move(seq)));
+    return If(
+        prim::EQ(lower_args.thread_index, lower_args.thread_bounds->begin),
+        SeqStmt(std::move(seq)));
   }
 };
 

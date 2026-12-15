@@ -27,8 +27,8 @@
 #include <string>
 #include <utility>
 
-#include "support/check.h"
 #include "op/tl_ops.h"
+#include "support/check.h"
 #include "support/prim_expr_utils.h"
 #include "transform/common/attr.h"
 
@@ -44,8 +44,7 @@ struct RegionThreadScope {
   Range thread_bounds{ffi::UnsafeInit{}};
 };
 
-inline ffi::Optional<ffi::String>
-GetCodeBlockName(const RegionStmtObj *op) {
+inline ffi::Optional<ffi::String> GetCodeBlockName(const RegionStmtObj *op) {
   if (op == nullptr || !op->op.same_as(tl::region_op::code_block()) ||
       !op->attrs.defined()) {
     return std::nullopt;
@@ -117,10 +116,8 @@ VFRegionScope(const RegionStmtObj *op) {
     var_dtype = launch->body_params[0]->ty.as_or_throw<PrimType>();
   }
   PrimVar active_thread_var("simtvf_tx", var_dtype);
-  Range thread_bounds =
-      Range::FromMinExtent(MakeZero(threads.ty()), threads);
-  return std::make_pair(std::move(active_thread_var),
-                        std::move(thread_bounds));
+  Range thread_bounds = Range::FromMinExtent(MakeZero(threads.ty()), threads);
+  return std::make_pair(std::move(active_thread_var), std::move(thread_bounds));
 }
 
 } // namespace ascend

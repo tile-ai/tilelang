@@ -11,8 +11,8 @@
 #include <tvm/ffi/reflection/registry.h>
 #include <tvm/runtime/logging.h>
 
-#include "span_utils.h"
 #include "op/tl_ops.h"
+#include "span_utils.h"
 #include "support/printer_utils.h"
 #include "utils.h"
 

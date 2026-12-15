@@ -26,21 +26,15 @@ def test_alias_contract_lifetime():
         tilelang.lower(_make_cyclic_scalar_program(), target="ascend")
 
     assert any(
-        "tl.buffer_alias_map" in reg.attrs
-        for reg in nodes(snapshots["tl.InsertSync"], ir.RegionStmt)
-        if reg.op.name == "tl.kernel_root"
+        "tl.buffer_alias_map" in reg.attrs for reg in nodes(snapshots["tl.InsertSync"], ir.RegionStmt) if reg.op.name == "tl.kernel_root"
     )
     assert any(
         "tl.buffer_alias_map" in reg.attrs
         for reg in nodes(snapshots["tl.LowerScheduledTIR"], ir.RegionStmt)
         if reg.op.name == "tl.code_block"
     )
-    assert not any(
-        "tl.buffer_alias_map" in reg.attrs
-        for reg in nodes(snapshots["tl.MergeUBAllocations"], ir.RegionStmt)
-    ) and not any(
-        "tl.buffer_alias_map" in func.attrs
-        for func in snapshots["tl.MergeUBAllocations"].functions.values()
+    assert not any("tl.buffer_alias_map" in reg.attrs for reg in nodes(snapshots["tl.MergeUBAllocations"], ir.RegionStmt)) and not any(
+        "tl.buffer_alias_map" in func.attrs for func in snapshots["tl.MergeUBAllocations"].functions.values()
     )
 
 

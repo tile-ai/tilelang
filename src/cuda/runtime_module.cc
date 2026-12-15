@@ -32,24 +32,24 @@ namespace {
 static constexpr int kMaxNumGPUs = 32;
 static constexpr uint8_t kDLGridConstantCode = 128;
 
-#define TL_CUDA_DRIVER_CALL(x)                                            \
-  do {                                                                    \
-    CUresult result = (x);                                                \
-    if (result != CUDA_SUCCESS && result != CUDA_ERROR_DEINITIALIZED) {   \
-      const char* msg = nullptr;                                          \
-      cuGetErrorName(result, &msg);                                       \
-      TVM_FFI_THROW(CUDAError) << #x " failed with error: "               \
-                               << (msg ? msg : "unknown");                \
-    }                                                                     \
+#define TL_CUDA_DRIVER_CALL(x)                                                 \
+  do {                                                                         \
+    CUresult result = (x);                                                     \
+    if (result != CUDA_SUCCESS && result != CUDA_ERROR_DEINITIALIZED) {        \
+      const char *msg = nullptr;                                               \
+      cuGetErrorName(result, &msg);                                            \
+      TVM_FFI_THROW(CUDAError)                                                 \
+          << #x " failed with error: " << (msg ? msg : "unknown");             \
+    }                                                                          \
   } while (0)
 
-#define TL_CUDART_CALL(x)                                                 \
-  do {                                                                    \
-    cudaError_t err = (x);                                                \
-    if (err != cudaSuccess && err != cudaErrorCudartUnloading) {          \
-      TVM_FFI_THROW(CUDAError) << #x " failed with error: "               \
-                               << cudaGetErrorString(err);                \
-    }                                                                     \
+#define TL_CUDART_CALL(x)                                                      \
+  do {                                                                         \
+    cudaError_t err = (x);                                                     \
+    if (err != cudaSuccess && err != cudaErrorCudartUnloading) {               \
+      TVM_FFI_THROW(CUDAError)                                                 \
+          << #x " failed with error: " << cudaGetErrorString(err);             \
+    }                                                                          \
   } while (0)
 
 inline void EnsureCurrentDeviceContext(int device_id) {
@@ -67,12 +67,14 @@ struct LaunchConfig {
 };
 
 class TLCUDAModuleObj : public ffi::ModuleObj {
- public:
-  TLCUDAModuleObj(ffi::Bytes code, ffi::String fmt, std::vector<KernelMetaEntry> kernels,
+public:
+  TLCUDAModuleObj(ffi::Bytes code, ffi::String fmt,
+                  std::vector<KernelMetaEntry> kernels,
                   ffi::Map<ffi::String, ffi::String> source)
-      : code_(std::move(code)), fmt_(std::move(fmt)), source_(std::move(source)) {
+      : code_(std::move(code)), fmt_(std::move(fmt)),
+        source_(std::move(source)) {
     std::fill(modules_.begin(), modules_.end(), nullptr);
-    for (auto& k : kernels) {
+    for (auto &k : kernels) {
       kernels_[k.name] = std::move(k);
     }
   }
@@ -87,7 +89,8 @@ class TLCUDAModuleObj : public ffi::ModuleObj {
     for (size_t i = 0; i < modules_.size(); ++i) {
       if (modules_[i] != nullptr) {
         cudaError_t set_err = cudaSetDevice(static_cast<int>(i));
-        if (set_err != cudaSuccess && set_err != cudaErrorCudartUnloading) continue;
+        if (set_err != cudaSuccess && set_err != cudaErrorCudartUnloading)
+          continue;
         (void)cuModuleUnload(modules_[i]);
       }
     }
@@ -96,19 +99,19 @@ class TLCUDAModuleObj : public ffi::ModuleObj {
     }
   }
 
-  const char* kind() const final { return "tl_cuda"; }
+  const char *kind() const final { return "tl_cuda"; }
 
   int GetPropertyMask() const final {
     return ffi::Module::kBinarySerializable | ffi::Module::kRunnable;
   }
 
-  ffi::Optional<ffi::Function> GetFunction(const ffi::String& name) final;
+  ffi::Optional<ffi::Function> GetFunction(const ffi::String &name) final;
 
   ffi::Bytes SaveToBytes() const final {
     return SerializeDeviceModuleBytes(fmt_, code_, kernels_);
   }
 
-  ffi::String InspectSource(const ffi::String& format) const final {
+  ffi::String InspectSource(const ffi::String &format) const final {
     if (format == fmt_) {
       return ffi::String(code_.data(), code_.size());
     }
@@ -126,23 +129,27 @@ class TLCUDAModuleObj : public ffi::ModuleObj {
     return ffi::String();
   }
 
-  CUfunction GetFunc(int device_id, const std::string& func_name) {
+  CUfunction GetFunc(int device_id, const std::string &func_name) {
     std::lock_guard<std::mutex> lock(mutex_);
     EnsureCurrentDeviceContext(device_id);
     if (modules_[device_id] == nullptr) {
-      TL_CUDA_DRIVER_CALL(cuModuleLoadData(&(modules_[device_id]), code_.data()));
-      static auto nvshmem_init_hook = ffi::Function::GetGlobal("runtime.nvshmem.cumodule_init");
+      TL_CUDA_DRIVER_CALL(
+          cuModuleLoadData(&(modules_[device_id]), code_.data()));
+      static auto nvshmem_init_hook =
+          ffi::Function::GetGlobal("runtime.nvshmem.cumodule_init");
       if (nvshmem_init_hook.has_value()) {
-        (*nvshmem_init_hook)(static_cast<void*>(modules_[device_id]));
+        (*nvshmem_init_hook)(static_cast<void *>(modules_[device_id]));
       }
     }
     CUfunction func = nullptr;
-    CUresult result = cuModuleGetFunction(&func, modules_[device_id], func_name.c_str());
+    CUresult result =
+        cuModuleGetFunction(&func, modules_[device_id], func_name.c_str());
     if (result != CUDA_SUCCESS) {
-      const char* msg = nullptr;
+      const char *msg = nullptr;
       cuGetErrorName(result, &msg);
-      TVM_FFI_THROW(CUDAError) << "cuModuleGetFunction " << func_name
-                               << " failed with error: " << (msg ? msg : "unknown");
+      TVM_FFI_THROW(CUDAError)
+          << "cuModuleGetFunction " << func_name
+          << " failed with error: " << (msg ? msg : "unknown");
     }
     return func;
   }
@@ -154,11 +161,13 @@ class TLCUDAModuleObj : public ffi::ModuleObj {
     uint32_t configured{0};
   };
 
-  void PrepareDynamicSmem(int device_id, CUfunction func, const std::string& func_name,
+  void PrepareDynamicSmem(int device_id, CUfunction func,
+                          const std::string &func_name,
                           uint32_t dyn_smem_bytes) {
-    if (dyn_smem_bytes == 0) return;
+    if (dyn_smem_bytes == 0)
+      return;
     std::lock_guard<std::mutex> lock(mutex_);
-    SmemState& state = smem_state_[device_id][func_name];
+    SmemState &state = smem_state_[device_id][func_name];
     if (!state.initialized) {
       int static_bytes = 0;
       int portable_bytes = 48 * 1024;
@@ -167,15 +176,19 @@ class TLCUDAModuleObj : public ffi::ModuleObj {
       TL_CUDA_DRIVER_CALL(cuFuncGetAttribute(
           &static_bytes, CU_FUNC_ATTRIBUTE_SHARED_SIZE_BYTES, func));
       TL_CUDA_DRIVER_CALL(cuDeviceGetAttribute(
-          &portable_bytes, CU_DEVICE_ATTRIBUTE_MAX_SHARED_MEMORY_PER_BLOCK, cu_dev));
-      state.static_bytes = static_bytes > 0 ? static_cast<uint32_t>(static_bytes) : 0U;
-      state.portable_bytes =
-          portable_bytes > 0 ? static_cast<uint32_t>(portable_bytes) : 48U * 1024U;
+          &portable_bytes, CU_DEVICE_ATTRIBUTE_MAX_SHARED_MEMORY_PER_BLOCK,
+          cu_dev));
+      state.static_bytes =
+          static_bytes > 0 ? static_cast<uint32_t>(static_bytes) : 0U;
+      state.portable_bytes = portable_bytes > 0
+                                 ? static_cast<uint32_t>(portable_bytes)
+                                 : 48U * 1024U;
       state.initialized = true;
     }
-    uint64_t total_smem =
-        static_cast<uint64_t>(dyn_smem_bytes) + static_cast<uint64_t>(state.static_bytes);
-    if (total_smem > state.portable_bytes && dyn_smem_bytes > state.configured) {
+    uint64_t total_smem = static_cast<uint64_t>(dyn_smem_bytes) +
+                          static_cast<uint64_t>(state.static_bytes);
+    if (total_smem > state.portable_bytes &&
+        dyn_smem_bytes > state.configured) {
       TL_CUDA_DRIVER_CALL(cuFuncSetAttribute(
           func, CU_FUNC_ATTRIBUTE_MAX_DYNAMIC_SHARED_SIZE_BYTES,
           static_cast<int>(dyn_smem_bytes)));
@@ -183,19 +196,21 @@ class TLCUDAModuleObj : public ffi::ModuleObj {
     }
   }
 
- private:
+private:
   ffi::Bytes code_;
   ffi::String fmt_;
   ffi::Map<ffi::String, ffi::String> source_;
   std::unordered_map<std::string, KernelMetaEntry> kernels_;
   std::array<CUmodule, kMaxNumGPUs> modules_;
-  std::array<std::unordered_map<std::string, SmemState>, kMaxNumGPUs> smem_state_;
+  std::array<std::unordered_map<std::string, SmemState>, kMaxNumGPUs>
+      smem_state_;
   std::mutex mutex_;
 };
 
 class TLCUDAWrappedFunc {
- public:
-  TLCUDAWrappedFunc(TLCUDAModuleObj* mod, ffi::ObjectPtr<ffi::Object> keep_alive,
+public:
+  TLCUDAWrappedFunc(TLCUDAModuleObj *mod,
+                    ffi::ObjectPtr<ffi::Object> keep_alive,
                     KernelMetaEntry meta)
       : mod_(mod), keep_alive_(std::move(keep_alive)), meta_(std::move(meta)) {
     funcs_ = std::make_shared<std::array<CUfunction, kMaxNumGPUs>>();
@@ -203,34 +218,37 @@ class TLCUDAWrappedFunc {
     func_mutex_ = std::make_shared<std::mutex>();
   }
 
-  void operator()(ffi::PackedArgs args, ffi::Any* rv) const {
+  void operator()(ffi::PackedArgs args, ffi::Any *rv) const {
     const size_t n_kernel_args = meta_.arg_types.size();
     const size_t n_tags = meta_.launch_param_tags.size();
-    TVM_FFI_CHECK_GE(static_cast<size_t>(args.size()), n_kernel_args, ValueError)
-        << meta_.name << ": expected at least " << n_kernel_args << " kernel args, got "
-        << args.size();
+    TVM_FFI_CHECK_GE(static_cast<size_t>(args.size()), n_kernel_args,
+                     ValueError)
+        << meta_.name << ": expected at least " << n_kernel_args
+        << " kernel args, got " << args.size();
 
     // Unpack kernel arguments into raw pointer storage for cuLaunchKernelEx.
     std::vector<uint64_t> scalar_storage(n_kernel_args, 0);
-    std::vector<void*> void_args(n_kernel_args, nullptr);
+    std::vector<void *> void_args(n_kernel_args, nullptr);
 
     for (size_t i = 0; i < n_kernel_args; ++i) {
-      const DLDataType& dt = meta_.arg_types[i];
-      const bool is_grid_const =
-          (dt.code == kDLGridConstantCode) ||
-          (i < meta_.arg_extra_tags.size() && meta_.arg_extra_tags[i] == "tensormap");
+      const DLDataType &dt = meta_.arg_types[i];
+      const bool is_grid_const = (dt.code == kDLGridConstantCode) ||
+                                 (i < meta_.arg_extra_tags.size() &&
+                                  meta_.arg_extra_tags[i] == "tensormap");
       if (is_grid_const) {
-        // CUtensorMap is passed as an opaque pointer to the 128-byte descriptor.
-        void* desc_ptr = args[static_cast<int>(i)].cast<void*>();
+        // CUtensorMap is passed as an opaque pointer to the 128-byte
+        // descriptor.
+        void *desc_ptr = args[static_cast<int>(i)].cast<void *>();
         void_args[i] = desc_ptr;
       } else if (dt.code == kDLOpaqueHandle) {
-        void* ptr = nullptr;
-        if (auto opt_tensor = args[static_cast<int>(i)].try_cast<DLTensor*>()) {
+        void *ptr = nullptr;
+        if (auto opt_tensor =
+                args[static_cast<int>(i)].try_cast<DLTensor *>()) {
           ptr = opt_tensor.value()->data;
         } else {
-          ptr = args[static_cast<int>(i)].cast<void*>();
+          ptr = args[static_cast<int>(i)].cast<void *>();
         }
-        std::memcpy(&scalar_storage[i], &ptr, sizeof(void*));
+        std::memcpy(&scalar_storage[i], &ptr, sizeof(void *));
         void_args[i] = &scalar_storage[i];
       } else if (dt.code == kDLBool) {
         int64_t val = args[static_cast<int>(i)].cast<int64_t>();
@@ -253,12 +271,14 @@ class TLCUDAWrappedFunc {
           std::memcpy(&scalar_storage[i], &hval, sizeof(uint16_t));
         } else {
           TVM_FFI_THROW(ValueError)
-              << meta_.name << ": unsupported float bit width " << static_cast<int>(dt.bits);
+              << meta_.name << ": unsupported float bit width "
+              << static_cast<int>(dt.bits);
         }
         void_args[i] = &scalar_storage[i];
       } else if (dt.code == kDLBfloat) {
         TVM_FFI_CHECK_EQ(dt.bits, 16, ValueError)
-            << meta_.name << ": unsupported bfloat bit width " << static_cast<int>(dt.bits);
+            << meta_.name << ": unsupported bfloat bit width "
+            << static_cast<int>(dt.bits);
         double dval = args[static_cast<int>(i)].cast<double>();
         uint16_t bfval = DoubleToBFloat16(dval);
         std::memcpy(&scalar_storage[i], &bfval, sizeof(uint16_t));
@@ -274,7 +294,7 @@ class TLCUDAWrappedFunc {
     LaunchConfig cfg;
     size_t arg_cursor = n_kernel_args;
     for (size_t i = 0; i < n_tags; ++i) {
-      const std::string& tag = meta_.launch_param_tags[i];
+      const std::string &tag = meta_.launch_param_tags[i];
       if (tag == "tirx.use_cooperative_launch") {
         cfg.use_cooperative = true;
         continue;
@@ -283,7 +303,8 @@ class TLCUDAWrappedFunc {
         cfg.use_pdl = true;
         continue;
       }
-      if (arg_cursor >= static_cast<size_t>(args.size())) break;
+      if (arg_cursor >= static_cast<size_t>(args.size()))
+        break;
       int64_t v = args[static_cast<int>(arg_cursor++)].cast<int64_t>();
       uint32_t u = v > 0 ? static_cast<uint32_t>(v) : 1U;
       if (tag == "blockIdx.x") {
@@ -329,7 +350,8 @@ class TLCUDAWrappedFunc {
     }
 
     mod_->PrepareDynamicSmem(device_id, func, meta_.name, cfg.dyn_smem_bytes);
-    CUstream stream = static_cast<CUstream>(TVMFFIEnvGetStream(kDLCUDA, device_id));
+    CUstream stream =
+        static_cast<CUstream>(TVMFFIEnvGetStream(kDLCUDA, device_id));
 
     CUresult result = CUDA_SUCCESS;
     if (cfg.use_cluster || cfg.use_pdl || cfg.use_cooperative) {
@@ -362,7 +384,8 @@ class TLCUDAWrappedFunc {
         ++num_attrs;
       }
       if (cfg.use_pdl) {
-        attrs[num_attrs].id = CU_LAUNCH_ATTRIBUTE_PROGRAMMATIC_STREAM_SERIALIZATION;
+        attrs[num_attrs].id =
+            CU_LAUNCH_ATTRIBUTE_PROGRAMMATIC_STREAM_SERIALIZATION;
         attrs[num_attrs].value.programmaticStreamSerializationAllowed = 1;
         ++num_attrs;
       }
@@ -370,18 +393,19 @@ class TLCUDAWrappedFunc {
       launch_cfg.numAttrs = num_attrs;
       result = cuLaunchKernelEx(&launch_cfg, func, void_args.data(), nullptr);
     } else {
-      result = cuLaunchKernel(func, cfg.grid_x, cfg.grid_y, cfg.grid_z, cfg.block_x, cfg.block_y,
-                              cfg.block_z, cfg.dyn_smem_bytes, stream, void_args.data(), nullptr);
+      result = cuLaunchKernel(
+          func, cfg.grid_x, cfg.grid_y, cfg.grid_z, cfg.block_x, cfg.block_y,
+          cfg.block_z, cfg.dyn_smem_bytes, stream, void_args.data(), nullptr);
     }
 
     if (result != CUDA_SUCCESS && result != CUDA_ERROR_DEINITIALIZED) {
-      const char* msg = nullptr;
+      const char *msg = nullptr;
       cuGetErrorName(result, &msg);
       std::ostringstream os;
       os << "CUDALaunch Error: " << (msg ? msg : "unknown") << "\n"
-         << " grid=(" << cfg.grid_x << "," << cfg.grid_y << "," << cfg.grid_z << "), block=("
-         << cfg.block_x << "," << cfg.block_y << "," << cfg.block_z << "), smem="
-         << cfg.dyn_smem_bytes << "\n";
+         << " grid=(" << cfg.grid_x << "," << cfg.grid_y << "," << cfg.grid_z
+         << "), block=(" << cfg.block_x << "," << cfg.block_y << ","
+         << cfg.block_z << "), smem=" << cfg.dyn_smem_bytes << "\n";
       ffi::String src = mod_->InspectSource("");
       if (!src.empty()) {
         os << "// func_name=" << meta_.name << "\n" << src;
@@ -392,25 +416,27 @@ class TLCUDAWrappedFunc {
     if (result == CUDA_SUCCESS) {
       cudaError_t last_err = cudaPeekAtLastError();
       if (last_err != cudaSuccess) {
-        const char* err_name = nullptr;
+        const char *err_name = nullptr;
         cuGetErrorName(static_cast<CUresult>(last_err), &err_name);
-        const char* err_str = cudaGetErrorString(last_err);
+        const char *err_str = cudaGetErrorString(last_err);
         (void)cudaGetLastError();
-        TVM_FFI_THROW(CUDAError) << meta_.name << ": " << (err_name ? err_name : "unknown")
-                                 << " - " << (err_str ? err_str : "");
+        TVM_FFI_THROW(CUDAError)
+            << meta_.name << ": " << (err_name ? err_name : "unknown") << " - "
+            << (err_str ? err_str : "");
       }
     }
   }
 
- private:
-  TLCUDAModuleObj* mod_;
+private:
+  TLCUDAModuleObj *mod_;
   ffi::ObjectPtr<ffi::Object> keep_alive_;
   KernelMetaEntry meta_;
   std::shared_ptr<std::array<CUfunction, kMaxNumGPUs>> funcs_;
   std::shared_ptr<std::mutex> func_mutex_;
 };
 
-ffi::Optional<ffi::Function> TLCUDAModuleObj::GetFunction(const ffi::String& name) {
+ffi::Optional<ffi::Function>
+TLCUDAModuleObj::GetFunction(const ffi::String &name) {
   auto it = kernels_.find(static_cast<std::string>(name));
   if (it == kernels_.end()) {
     return std::nullopt;
@@ -418,31 +444,35 @@ ffi::Optional<ffi::Function> TLCUDAModuleObj::GetFunction(const ffi::String& nam
   ffi::ObjectPtr<ffi::Object> self_ptr = ffi::GetObjectPtr<ffi::Object>(this);
   TLCUDAWrappedFunc wrapper(this, std::move(self_ptr), it->second);
   return ffi::Function::FromPacked(
-      [wrapper = std::move(wrapper)](ffi::PackedArgs args, ffi::Any* rv) { wrapper(args, rv); });
+      [wrapper = std::move(wrapper)](ffi::PackedArgs args, ffi::Any *rv) {
+        wrapper(args, rv);
+      });
 }
 
-ffi::Module TLCUDAModuleLoadFromBytes(const ffi::Bytes& bytes) {
+ffi::Module TLCUDAModuleLoadFromBytes(const ffi::Bytes &bytes) {
   DeserializedDeviceModule decoded = DeserializeDeviceModuleBytes(bytes);
-  auto obj = ffi::make_object<TLCUDAModuleObj>(std::move(decoded.code), std::move(decoded.fmt),
-                                               std::move(decoded.kernels),
-                                               ffi::Map<ffi::String, ffi::String>{});
+  auto obj = ffi::make_object<TLCUDAModuleObj>(
+      std::move(decoded.code), std::move(decoded.fmt),
+      std::move(decoded.kernels), ffi::Map<ffi::String, ffi::String>{});
   return ffi::Module(std::move(obj));
 }
 
-}  // namespace
+} // namespace
 
 ffi::Module CreateTLCUDAModule(ffi::Bytes code, ffi::String fmt,
                                std::vector<TLKernelMeta> kernels,
                                ffi::Map<ffi::String, ffi::String> source) {
   auto obj = ffi::make_object<TLCUDAModuleObj>(std::move(code), std::move(fmt),
-                                               ToKernelMetaEntries(kernels), std::move(source));
+                                               ToKernelMetaEntries(kernels),
+                                               std::move(source));
   return ffi::Module(std::move(obj));
 }
 
 TVM_FFI_STATIC_INIT_BLOCK() {
   namespace refl = ffi::reflection;
-  refl::GlobalDef().def("ffi.Module.load_from_bytes.tl_cuda", TLCUDAModuleLoadFromBytes);
+  refl::GlobalDef().def("ffi.Module.load_from_bytes.tl_cuda",
+                        TLCUDAModuleLoadFromBytes);
 }
 
-}  // namespace tl
-}  // namespace tvm
+} // namespace tl
+} // namespace tvm

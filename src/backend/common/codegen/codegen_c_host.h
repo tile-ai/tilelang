@@ -30,77 +30,78 @@ namespace tl {
 
 // TileLang copy of TVM's CodeGenCHost, under the tl namespace.
 class TL_DLL CodeGenCHost : public tvm::tl::codegen::CodeGenTileLangCBase {
- public:
+public:
   CodeGenCHost();
   void Init(bool output_ssa, bool emit_asserts, bool emit_fwd_func_decl,
             std::string target_str);
 
   void InitGlobalContext();
 
-  void AddFunction(const tvm::GlobalVar& gvar,
-                   const tvm::tirx::Function& f) override;
-  void AddFunction(const tvm::GlobalVar& gvar, const tvm::tirx::Function& f,
+  void AddFunction(const tvm::GlobalVar &gvar,
+                   const tvm::tirx::Function &f) override;
+  void AddFunction(const tvm::GlobalVar &gvar, const tvm::tirx::Function &f,
                    bool emit_fwd_func_decl);
 
   using tvm::tl::codegen::CodeGenTileLangCBase::Dispatch;
   using tvm::tl::codegen::CodeGenTileLangCBase::Dispatch_;
   using tvm::tl::codegen::CodeGenTileLangCBase::PrintType;
 
-  void PrintType(const PrimType& t, std::ostream& os) final;  // NOLINT(*)
-  void PrintType(const Type& type, std::ostream& os) override;
-  void PrintFuncPrefix(std::ostream& os) final;  // NOLINT(*)
+  void PrintType(const PrimType &t, std::ostream &os) final; // NOLINT(*)
+  void PrintType(const Type &type, std::ostream &os) override;
+  void PrintFuncPrefix(std::ostream &os) final; // NOLINT(*)
 
   // overload visitor functions
-  void Dispatch_(const prim::BroadcastObj* op,
-                 std::ostream& os) final;  // NOLINT(*)
-  void Dispatch_(const CallObj* op,
-                 std::ostream& os) override;  // NOLINT(*)
-  void Dispatch_(const FloatImmObj* op,
-                 std::ostream& os) final;  // NOLINT(*)
+  void Dispatch_(const prim::BroadcastObj *op,
+                 std::ostream &os) final; // NOLINT(*)
+  void Dispatch_(const CallObj *op,
+                 std::ostream &os) override; // NOLINT(*)
+  void Dispatch_(const FloatImmObj *op,
+                 std::ostream &os) final; // NOLINT(*)
   // overload min and max to use the ternary operator, so we don't rely on the
   // standard library implementations
-  void Dispatch_(const prim::MinObj* op,
-                 std::ostream& os) final;  // NOLINT(*)
-  void Dispatch_(const prim::MaxObj* op,
-                 std::ostream& os) final;  // NOLINT(*)
+  void Dispatch_(const prim::MinObj *op,
+                 std::ostream &os) final; // NOLINT(*)
+  void Dispatch_(const prim::MaxObj *op,
+                 std::ostream &os) final; // NOLINT(*)
 
-  void Dispatch_(const EvaluateObj* op) final;    // NOLINT(*)
-  void Dispatch_(const AssertStmtObj* op) final;  // NOLINT(*)
-  void Dispatch_(const RegionStmtObj* op) final;  // NOLINT(*)
+  void Dispatch_(const EvaluateObj *op) final;   // NOLINT(*)
+  void Dispatch_(const AssertStmtObj *op) final; // NOLINT(*)
+  void Dispatch_(const RegionStmtObj *op) final; // NOLINT(*)
 
-  void GenerateForwardFunctionDeclarations(
-      ffi::String global_symbol, const ffi::Array<tvm::Type>& arg_types,
-      const tvm::Type& ret_type) override;
+  void
+  GenerateForwardFunctionDeclarations(ffi::String global_symbol,
+                                      const ffi::Array<tvm::Type> &arg_types,
+                                      const tvm::Type &ret_type) override;
   ffi::Array<ffi::String> GetFunctionNames() { return function_names_; }
 
- protected:
-  void EmitFrameCleanup(const std::string& scratch_result = {});
+protected:
+  void EmitFrameCleanup(const std::string &scratch_result = {});
   void DeclareFrameCleanup();
-  void InitFuncState(const tvm::tirx::Function& func) final;
+  void InitFuncState(const tvm::tirx::Function &func) final;
   // Plain C has no address-space qualifiers. Buffer storage scopes still
   // control allocation lowering, but are not part of emitted pointer types.
   bool IsScopePartOfType() const final { return false; }
 
- private:
+private:
   std::string object_frame_ = "NULL";
   std::string any_frame_ = "NULL";
   int64_t object_frame_count_ = 0;
   int64_t any_frame_count_ = 0;
   bool managed_cleanup_declared_ = false;
 
-  void CheckRuntimeStatus(const std::string& call,
-                          const std::string& scratch_result = {});
-  void EmitAllocObjectFrame(const CallObj* op, std::ostream& os);
-  void EmitAllocAnyFrame(const CallObj* op, std::ostream& os);
-  void EmitRetainAnySlot(const CallObj* op, std::ostream& os);
-  void EmitDropObjectSlot(const CallObj* op, std::ostream& os);
-  void EmitDropAnySlot(const CallObj* op, std::ostream& os);
-  std::string EmitClearSlot(const CallObj* op, const char* type,
-                            const char* empty);
-  void EmitConditionalDecRef(const std::string& object,
-                             const std::string& condition);
-  std::string EmitFrameArray(const char* name, const char* type,
-                             const char* empty, int64_t count);
+  void CheckRuntimeStatus(const std::string &call,
+                          const std::string &scratch_result = {});
+  void EmitAllocObjectFrame(const CallObj *op, std::ostream &os);
+  void EmitAllocAnyFrame(const CallObj *op, std::ostream &os);
+  void EmitRetainAnySlot(const CallObj *op, std::ostream &os);
+  void EmitDropObjectSlot(const CallObj *op, std::ostream &os);
+  void EmitDropAnySlot(const CallObj *op, std::ostream &os);
+  std::string EmitClearSlot(const CallObj *op, const char *type,
+                            const char *empty);
+  void EmitConditionalDecRef(const std::string &object,
+                             const std::string &condition);
+  std::string EmitFrameArray(const char *name, const char *type,
+                             const char *empty, int64_t count);
 
   std::string module_name_;
   struct PackedGlobalNames {
@@ -118,17 +119,16 @@ class TL_DLL CodeGenCHost : public tvm::tl::codegen::CodeGenTileLangCBase {
   bool emit_fwd_func_decl_{false};
   bool is_in_metal_context{false};
 
-  std::string PrintGetFuncFromBackend(const std::string& func_name);
-  void PrintCallPacked(const CallObj* op, std::ostream& os);
+  std::string PrintGetFuncFromBackend(const std::string &func_name);
+  void PrintCallPacked(const CallObj *op, std::ostream &os);
   /*!
    * \brief Print min/max, propagating floating-point NaNs and selecting rhs on
    * ties. Forces the operands to be in SSA form.
    */
-  void PrintMinMax(const PrimExpr& lhs, const PrimExpr& rhs, bool is_min,
-                   std::ostream& os);  // NOLINT(*)
+  void PrintMinMax(const PrimExpr &lhs, const PrimExpr &rhs, bool is_min,
+                   std::ostream &os); // NOLINT(*)
 
-  template <typename... Args>
-  void PrintLine(Args&&... args) {
+  template <typename... Args> void PrintLine(Args &&...args) {
     this->PrintIndent();
     (this->stream << ... << args) << '\n';
   }
@@ -141,7 +141,7 @@ class TL_DLL CodeGenCHost : public tvm::tl::codegen::CodeGenTileLangCBase {
 TL_DLL ffi::Module BuildTileLangCHost(::tvm::IRModule mod,
                                       ::tvm::Target target);
 
-}  // namespace tl
-}  // namespace tvm
+} // namespace tl
+} // namespace tvm
 
-#endif  // TVM_TL_CODEGEN_C_HOST_H_
+#endif // TVM_TL_CODEGEN_C_HOST_H_

@@ -42,10 +42,10 @@ struct Fill {
       PrimExpr fill_value = prim::cast(op.value, op.dst.dtype());
       ffi::Array<Stmt> stmts;
       for (int i = 0; i < num_tiles; i++) {
-        stmts.push_back(Evaluate(
-            Call(PrimType::Void(), cooperative_tensor_fill(),
-                 {op.dst.data(), IntImm::Int32(i), fill_value,
-                  IntImm::Int32(kTileM), IntImm::Int32(kTileN)})));
+        stmts.push_back(
+            Evaluate(Call(PrimType::Void(), cooperative_tensor_fill(),
+                          {op.dst.data(), IntImm::Int32(i), fill_value,
+                           IntImm::Int32(kTileM), IntImm::Int32(kTileN)})));
       }
       if (stmts.size() == 1) {
         return stmts[0];
@@ -69,10 +69,10 @@ struct Fill {
       PrimExpr fill_value = prim::cast(op.value, op.dst.dtype());
       ffi::Array<Stmt> stmts;
       for (int i = 0; i < num_matrices; i++) {
-        stmts.push_back(Evaluate(
-            Call(PrimType::Void(), tl::make_filled_simdgroup_matrix(),
-                 {op.dst.data(), IntImm::Int32(i), fill_value, IntImm::Int32(8),
-                  IntImm::Int32(8)})));
+        stmts.push_back(
+            Evaluate(Call(PrimType::Void(), tl::make_filled_simdgroup_matrix(),
+                          {op.dst.data(), IntImm::Int32(i), fill_value,
+                           IntImm::Int32(8), IntImm::Int32(8)})));
       }
       if (stmts.size() == 1) {
         return stmts[0];

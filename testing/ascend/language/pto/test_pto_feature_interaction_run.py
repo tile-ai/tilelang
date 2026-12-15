@@ -35,6 +35,7 @@ from contextlib import contextmanager
 
 import pytest
 import torch
+
 torch_npu = pytest.importorskip("torch_npu")  # noqa: F401,E402  (must import before tilelang/ptodsl)
 
 import tvm_ffi

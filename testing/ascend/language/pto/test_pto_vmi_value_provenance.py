@@ -673,9 +673,7 @@ def _allocations(fn):
         fn.body,
         lambda node: (
             found.append(node)
-            if isinstance(node, ir.Bind)
-            and isinstance(node.value, ir.Call)
-            and getattr(node.value.op, "name", "") == "tirx.alloc_tensor"
+            if isinstance(node, ir.Bind) and isinstance(node.value, ir.Call) and getattr(node.value.op, "name", "") == "tirx.alloc_tensor"
             else None
         ),
         order="post",

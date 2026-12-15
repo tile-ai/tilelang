@@ -30,7 +30,7 @@ using namespace ffi;
 namespace {
 
 class ReducerConsumedChecker : public StmtExprVisitor {
- public:
+public:
   using StmtExprVisitor::Visit;
   using StmtExprVisitor::Visit_;
 
@@ -98,7 +98,7 @@ void CheckFunc(const tirx::Function &f) {
   checker->Visit(f->body);
 }
 
-}  // namespace
+} // namespace
 
 using namespace tirx::transform;
 
@@ -118,5 +118,5 @@ TVM_FFI_STATIC_INIT_BLOCK() {
                         VerifyReducerConsumed);
 }
 
-}  // namespace tl
-}  // namespace tvm
+} // namespace tl
+} // namespace tvm

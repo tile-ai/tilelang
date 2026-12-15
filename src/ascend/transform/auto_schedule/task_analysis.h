@@ -44,10 +44,10 @@
 #include "ascend/transform/attr.h"
 #include "op/copy.h"
 #include "op/fill.h"
+#include "op/tl_ops.h"
 #include "op/utils.h"
 #include "support/analyzer_context.h"
 #include "support/check.h"
-#include "op/tl_ops.h"
 #include "support/prim_expr_utils.h"
 #include "transform/common/assume.h"
 #include "transform/common/attr.h"
@@ -63,7 +63,8 @@ using namespace tirx;
 inline ffi::Optional<Bind> GetFlatTaskBind(const Stmt &stmt) {
   if (const auto *bind = stmt.as<BindObj>())
     return ffi::GetRef<Bind>(bind);
-  if (const auto *seq = stmt.as<SeqStmtObj>(); seq != nullptr && seq->size() == 1U)
+  if (const auto *seq = stmt.as<SeqStmtObj>();
+      seq != nullptr && seq->size() == 1U)
     return GetFlatTaskBind(seq->seq[0]);
   const auto *reg = stmt.as<RegionStmtObj>();
   if (reg != nullptr && reg->op.same_as(tl::region_op::code_block()) &&
@@ -76,7 +77,8 @@ inline ffi::Optional<Bind> GetFlatTaskBind(const Stmt &stmt) {
 inline Stmt ReplaceFlatTaskBind(const Stmt &stmt, const Bind &replacement) {
   if (stmt.as<BindObj>())
     return replacement;
-  if (const auto *seq = stmt.as<SeqStmtObj>(); seq != nullptr && seq->size() == 1U)
+  if (const auto *seq = stmt.as<SeqStmtObj>();
+      seq != nullptr && seq->size() == 1U)
     return SeqStmt({ReplaceFlatTaskBind(seq->seq[0], replacement)}, seq->loc);
   const auto *reg = stmt.as<RegionStmtObj>();
   ICHECK(reg != nullptr && reg->op.same_as(tl::region_op::code_block()) &&
@@ -151,17 +153,16 @@ EstimateRegionElementUpperBound(const tirx::TensorVar &buffer,
     if (auto extent_int = tl::AsConstInt(extent_expr)) {
       extent = *extent_int;
     } else {
-      auto shape_extent =
-          i < buffer.shape().size() ? tl::AsConstInt(buffer.shape()[i])
-                                    : std::nullopt;
+      auto shape_extent = i < buffer.shape().size()
+                              ? tl::AsConstInt(buffer.shape()[i])
+                              : std::nullopt;
       sym::ConstIntBound bound = analyzer->ConstIntBound(extent_expr);
 
       AnalyzerContext unconstrained_analyzer;
       PrimVar unconstrained_extent("unconstrained_extent",
                                    extent_expr.ty().as_or_throw<PrimType>());
       int64_t unconstrained_max =
-          unconstrained_analyzer.ConstIntBound(unconstrained_extent)
-              ->max_value;
+          unconstrained_analyzer.ConstIntBound(unconstrained_extent)->max_value;
       bool has_finite_bound = bound->max_value >= 0 &&
                               bound->max_value != sym::ConstIntBound::kPosInf;
       bool has_useful_bound =
@@ -251,8 +252,7 @@ inline uint16_t GetHbmResourceMask(const tirx::TensorVar &src,
   return 0;
 }
 
-inline SpecialRegister
-SpecialRegisterForCrossCorePipe(const Expr &pipe_arg) {
+inline SpecialRegister SpecialRegisterForCrossCorePipe(const Expr &pipe_arg) {
   const auto *pipe = pipe_arg.as<StringImmObj>();
   ICHECK(pipe != nullptr)
       << "Cross-core synchronization pipe must be a constant string, got "
@@ -579,8 +579,8 @@ public:
                                  const TaskNode *reader = nullptr) const {
     if (!expr.defined())
       return kCoreAll;
-    const TensorStorageRootMap *roots =
-        reader && reader->GetStorageRoots() ? reader->GetStorageRoots().get()
+    const TensorStorageRootMap *roots = reader && reader->GetStorageRoots()
+                                            ? reader->GetStorageRoots().get()
                                             : nullptr;
     return GetAccessCoreMask(
         AnalyzeTaskAccesses(Evaluate(expr), {},
@@ -657,8 +657,8 @@ public:
 private:
   using WriterMap = std::unordered_map<Var, std::vector<const TaskNode *>,
                                        ffi::ObjectPtrHash, ffi::ObjectPtrEqual>;
-  using CoreMap =
-      std::unordered_map<Var, CoreMask, ffi::ObjectPtrHash, ffi::ObjectPtrEqual>;
+  using CoreMap = std::unordered_map<Var, CoreMask, ffi::ObjectPtrHash,
+                                     ffi::ObjectPtrEqual>;
   CoreMask GetValueInputCoreMask(const TaskNode *task) const {
     CoreMask result = kCoreAll;
     for (const Var &var : task->GetReadVars())

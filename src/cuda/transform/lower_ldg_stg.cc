@@ -214,9 +214,8 @@ public:
               } else {
                 int bits = tv.value().dtype().bits();
                 if (bits == 32 || bits == 64 || bits == 128 || bits == 256) {
-                  return LowerToLDGPredicated(tv.value(), load_ty,
-                                              load->indices[0], bits,
-                                              condition);
+                  return LowerToLDGPredicated(
+                      tv.value(), load_ty, load->indices[0], bits, condition);
                 }
               }
             }
@@ -236,7 +235,8 @@ private:
   static bool CanEvaluateStoreValueOutsidePredicate(const PrimExpr &value) {
     bool safe = true;
     ffi::StructuralWalk<ffi::WalkOrder::kPreOrder>(
-        value, [&](const TensorLoadObj *load) -> ffi::Expected<ffi::WalkResult> {
+        value,
+        [&](const TensorLoadObj *load) -> ffi::Expected<ffi::WalkResult> {
           if (!safe) {
             return ffi::WalkResult::Interrupt();
           }

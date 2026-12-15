@@ -60,11 +60,11 @@
 #include "op/copy.h"
 #include "op/gemm.h"
 #include "op/operator.h"
+#include "op/tl_ops.h"
 #include "op/utils.h"
 #include "span_utils.h"
 #include "support/analyzer_context.h"
 #include "support/check.h"
-#include "op/tl_ops.h"
 #include "support/prim_expr_utils.h"
 
 namespace tvm {
@@ -218,9 +218,10 @@ bool ShapesEqual(const Array<PrimExpr> &lhs, const Array<PrimExpr> &rhs,
   return true;
 }
 
-tl::Layout ExpandAnnotatedLayoutForMultiVersionedBuffer(
-    const tl::Layout &layout, const TensorVar &old_tensor,
-    const TensorVar &new_tensor) {
+tl::Layout
+ExpandAnnotatedLayoutForMultiVersionedBuffer(const tl::Layout &layout,
+                                             const TensorVar &old_tensor,
+                                             const TensorVar &new_tensor) {
   if (!layout.defined() ||
       new_tensor.shape().size() <= old_tensor.shape().size()) {
     return tl::Layout();
@@ -405,9 +406,8 @@ bool UpdateAllRegionAttrsForRemappedAllocs(
   changed =
       UpdateExpandedLayoutMapForRemappedAllocs(remapped_allocs, annotations) ||
       changed;
-  changed =
-      UpdateBarrierInitForRemappedAllocs(remapped_allocs, annotations) ||
-      changed;
+  changed = UpdateBarrierInitForRemappedAllocs(remapped_allocs, annotations) ||
+            changed;
   changed = UpdateVarMapAnnotationForRemappedAllocs<String>(
                 kDtypeTagsAttr, remapped_allocs, annotations) ||
             changed;
@@ -719,8 +719,8 @@ private:
       if (*step_val > 0) {
         loop_dom = sym::IntSet::FromRange(Range(op->begin, op->end));
       } else if (*step_val < 0) {
-        loop_dom = sym::IntSet::Interval(op->end + MakeOne(op->end.ty()),
-                                         op->begin);
+        loop_dom =
+            sym::IntSet::Interval(op->end + MakeOne(op->end.ty()), op->begin);
       }
     }
     Optional<sym::IntSet> prev = dom_map_.Get(op->var);
@@ -911,8 +911,7 @@ private:
     }
 
     if (op->op.same_as(tl::access_ptr()) && op->args.size() == 3) {
-      int mask =
-          GetConservativeAccessMask(op->args[2].as_or_throw<PrimExpr>());
+      int mask = GetConservativeAccessMask(op->args[2].as_or_throw<PrimExpr>());
       if (const auto *load = op->args[0].as<TensorLoadObj>()) {
         if (auto tv = load->source.as<TensorVar>()) {
           RecordFullAccess(tv.value(), (mask & kAccessRead) != 0,
@@ -1590,8 +1589,8 @@ private:
             offset_val = ((*imm % 2) + 2) % 2;
           }
           PrimExpr offset = MakeConst(parity_cycle_.ty(), offset_val);
-          PrimExpr new_parity =
-              floormod(parity_cycle_ + offset, MakeConst(parity_cycle_.ty(), 2));
+          PrimExpr new_parity = floormod(parity_cycle_ + offset,
+                                         MakeConst(parity_cycle_.ty(), 2));
           if (new_parity.ty() != user_parity.ty()) {
             new_parity = prim::Cast(user_parity.ty(), new_parity);
           }
@@ -1802,11 +1801,11 @@ Optional<TensorVar> RewritePipelineTmaBarriers(
     {
       PrimExpr barrier_ref = MakeBarrierRef(barrier_buf, IntImm::Int32(0));
       PrimExpr ns = MakeConst(loop_var.ty(), num_stages);
-      PrimExpr parity =
-          floormod(floordiv(loop_var - loop_min, ns), MakeConst(loop_var.ty(), 2));
-      wait_stmts.push_back(Evaluate(Call(PtrType::VoidPtrType(),
-                                         tl::mbarrier_wait_parity(),
-                                         {barrier_ref, parity})));
+      PrimExpr parity = floormod(floordiv(loop_var - loop_min, ns),
+                                 MakeConst(loop_var.ty(), 2));
+      wait_stmts.push_back(
+          Evaluate(Call(PtrType::VoidPtrType(), tl::mbarrier_wait_parity(),
+                        {barrier_ref, parity})));
     }
     wait_stmts.push_back(original_order[i].body);
     original_order[i].body = SeqStmt(std::move(wait_stmts));
@@ -1979,9 +1978,9 @@ private:
             Type ptr_ty = op->args[0]->ty.as<PtrTypeObj>() != nullptr
                               ? op->args[0]->ty
                               : Type(new_tensor.ty()->DataPtrType());
-            Expr new_base = MakePtrByteOffset(
-                ptr_ty, new_tensor.data(), std::move(total_byte_off),
-                op->args[0]->loc);
+            Expr new_base =
+                MakePtrByteOffset(ptr_ty, new_tensor.data(),
+                                  std::move(total_byte_off), op->args[0]->loc);
             Expr new_extent =
                 Mutate(op->args[1], mode).ValueOrUnchanged(op->args[1]);
             Expr new_rw_mask =
@@ -2050,9 +2049,10 @@ private:
 };
 
 // Rewrite a TensorRegion for stage reads/writes analysis.
-TensorRegion RewritePipelineBlockRegion(
-    const TensorRegion &region, const Map<TensorVar, TensorVar> &buffer_remap,
-    const For &pipeline_loop, bool access_all_versions) {
+TensorRegion
+RewritePipelineBlockRegion(const TensorRegion &region,
+                           const Map<TensorVar, TensorVar> &buffer_remap,
+                           const For &pipeline_loop, bool access_all_versions) {
   auto tv_opt = region->source.as<TensorVar>();
   if (!tv_opt.has_value()) {
     return region;
@@ -2148,9 +2148,9 @@ public:
     PrimExpr max_stage_begin =
         MakeConst(pipeline_loop_->begin.ty(), max_stage_);
     PrimExpr max_stage_end = MakeConst(pipeline_loop_->end.ty(), max_stage_);
-    Stmt prologue = EmitImpl(pipeline_loop_->begin,
-                             pipeline_loop_->begin + max_stage_begin, true,
-                             true);
+    Stmt prologue =
+        EmitImpl(pipeline_loop_->begin, pipeline_loop_->begin + max_stage_begin,
+                 true, true);
     Stmt body = EmitImpl(pipeline_loop_->begin + max_stage_begin,
                          pipeline_loop_->end, false, false);
     Stmt epilogue = EmitImpl(pipeline_loop_->end,
@@ -2170,9 +2170,8 @@ public:
     relaxed_pipeline_parts =
         RelaxTrailingConsumerWaits(std::move(relaxed_pipeline_parts),
                                    PipelinedRetainGroups(pipeline_num_stages));
-    stmt = relaxed_pipeline_parts.size() == 1
-               ? relaxed_pipeline_parts[0]
-               : SeqStmt(relaxed_pipeline_parts);
+    stmt = relaxed_pipeline_parts.size() == 1 ? relaxed_pipeline_parts[0]
+                                              : SeqStmt(relaxed_pipeline_parts);
 
     // Step 3: Wrap in a lexical_alloc_scope RegionStmt only when the rewritten
     // pipeline owns local allocations (e.g., loop-local alloc_tensor or
@@ -2315,8 +2314,8 @@ private:
         val = SubstituteMap(val, replay_remap);
       }
       Stmt bind_stmt = Bind(binding.var, val, binding.loc);
-      bind_stmt =
-          PipelineBodyRewriter::Rewrite(bind_stmt, buffer_remap_, pipeline_loop_);
+      bind_stmt = PipelineBodyRewriter::Rewrite(bind_stmt, buffer_remap_,
+                                                pipeline_loop_);
       bind_stmt = SubstituteStmtWithCallAttrs(
           bind_stmt, {{pipeline_loop_->var, access_index}});
       Bind rewritten = bind_stmt.as_or_throw<Bind>();
@@ -2446,8 +2445,8 @@ private:
           for (const tirx::Iter &it : tile->shard) {
             new_shard.push_back(it);
           }
-          new_layout =
-              tirx::TileLayout(std::move(new_shard), tile->replica, tile->offset);
+          new_layout = tirx::TileLayout(std::move(new_shard), tile->replica,
+                                        tile->offset);
         }
       }
     }
@@ -2558,7 +2557,8 @@ private:
   };
 
   static bool IsAsyncCommitQueueScope(const RegionStmtObj *region) {
-    return region != nullptr && region->attrs->dict.count(kAsyncCommitQueueScope);
+    return region != nullptr &&
+           region->attrs->dict.count(kAsyncCommitQueueScope);
   }
 
   static bool IsAsyncWaitQueueScope(const RegionStmtObj *region) {
@@ -2706,7 +2706,8 @@ private:
     if (auto wc = region->attrs->dict.Get(kAsyncWaitInflightCount)) {
       PrimExpr old_wait = wc.value().as_or_throw<PrimExpr>();
       Map<String, Any> new_dict = region->attrs->dict;
-      new_dict.Set(kAsyncWaitInflightCount, MakeConst(old_wait.ty(), new_wait_n));
+      new_dict.Set(kAsyncWaitInflightCount,
+                   MakeConst(old_wait.ty(), new_wait_n));
       return RegionStmt(region->op, region->args, region->body_params,
                         DictAttrs(std::move(new_dict)), region->body,
                         region->result_vars, region->loc);
@@ -2718,11 +2719,10 @@ private:
           Map<String, Any> inner_dict = inner->attrs->dict;
           inner_dict.Set(kAsyncWaitInflightCount,
                          MakeConst(old_wait.ty(), new_wait_n));
-          Stmt new_inner = RegionStmt(inner->op, inner->args,
-                                      inner->body_params,
-                                      DictAttrs(std::move(inner_dict)),
-                                      inner->body, inner->result_vars,
-                                      inner->loc);
+          Stmt new_inner =
+              RegionStmt(inner->op, inner->args, inner->body_params,
+                         DictAttrs(std::move(inner_dict)), inner->body,
+                         inner->result_vars, inner->loc);
           return RegionStmt(region->op, region->args, region->body_params,
                             region->attrs, SeqStmt({std::move(new_inner)}),
                             region->result_vars, region->loc);
@@ -3355,9 +3355,9 @@ private:
       if (num_commit_group == 0) {
         ICHECK(!dep_local_state.producer_head.has_value());
         const auto &global_state = async_states_[producer_stage_idx];
-        PrimExpr tail_start = analyzer_.Simplify(
-            pipeline_loop_->end -
-            MakeConst(pipeline_loop_->end.ty(), max_stage_));
+        PrimExpr tail_start =
+            analyzer_.Simplify(pipeline_loop_->end -
+                               MakeConst(pipeline_loop_->end.ty(), max_stage_));
         bool is_tail_consumer =
             ana_normalized->CanProve(new_stmts[i].access_index >= tail_start);
         if (is_tail_consumer && global_state.commit_group_count > 0) {
@@ -3372,8 +3372,7 @@ private:
             if (!tv_opt.has_value() || !global_state.writes(tv_opt.value())) {
               continue;
             }
-            auto it =
-                global_state.buffer_to_commit_group.find(tv_opt.value());
+            auto it = global_state.buffer_to_commit_group.find(tv_opt.value());
             if (it == global_state.buffer_to_commit_group.end()) {
               handled = false;
               break;
@@ -3599,9 +3598,9 @@ private:
         GetPipelineNumStages(pipeline_loop_.get());
     // Written against the original loop var; the per-block Substitute below
     // specializes it into each op's logical iteration parity.
-    PrimExpr mbar_phase = analyzer_.Simplify(
-        floormod(pipeline_loop_->var - pipeline_loop_->begin,
-                 MakeConst(pipeline_loop_->var.ty(), 2)));
+    PrimExpr mbar_phase =
+        analyzer_.Simplify(floormod(pipeline_loop_->var - pipeline_loop_->begin,
+                                    MakeConst(pipeline_loop_->var.ty(), 2)));
     auto make_nop = []() -> Stmt { return Evaluate(0); };
 
     if (unroll_loop) {
@@ -3699,8 +3698,8 @@ private:
         continue;
       }
 
-      Map<Var, PrimExpr> loop_var_sub{{pipeline_loop_->var,
-                                       normalized_access_index}};
+      Map<Var, PrimExpr> loop_var_sub{
+          {pipeline_loop_->var, normalized_access_index}};
       new_body = SubstituteStmtWithCallAttrs(new_body, loop_var_sub);
       for (size_t ri = 0; ri < new_reads.size(); ++ri) {
         new_reads.Set(ri, SubstituteTensorRegion(new_reads[ri], loop_var_sub));
@@ -3733,8 +3732,8 @@ private:
         if (prim::IsOne(inbound)) {
           rewritten_stmt = new_body;
         } else {
-          rewritten_stmt = If(inbound, SeqStmt(new_body), std::nullopt,
-                              block.loc);
+          rewritten_stmt =
+              If(inbound, SeqStmt(new_body), std::nullopt, block.loc);
         }
       }
 
@@ -3746,7 +3745,8 @@ private:
           auto it = local_state.annotated_group_to_commit_group.find(
               pipeline_anno.async_group_id);
           if (it == local_state.annotated_group_to_commit_group.end()) {
-            commit_group_id = static_cast<int>(local_state.commit_groups.size());
+            commit_group_id =
+                static_cast<int>(local_state.commit_groups.size());
             local_state.commit_groups.push_back({new_stmts.size()});
             local_state.annotated_group_to_commit_group.emplace(
                 pipeline_anno.async_group_id, commit_group_id);
@@ -3875,15 +3875,15 @@ private:
   std::map<int, AsyncStateGlobal> async_states_;
 };
 
-PipelineRewriteResult RewritePipeline(
-    const Array<TensorVar> &pipeline_allocs,
-    const Array<TensorVar> &local_allocs,
-    const Map<TensorVar, Bind> &local_alloc_binds,
-    const Array<Stmt> &local_decl_stmts, const For &pipeline_loop,
-    const std::vector<PipelineBlock> &scheduled_order,
-    const std::vector<PipelineAnnotation> &pipeline_info,
-    const std::vector<PipelineBlock> &scalar_binding_blocks,
-    Optional<Target> target, Map<Var, sym::IntSet> thread_domains) {
+PipelineRewriteResult
+RewritePipeline(const Array<TensorVar> &pipeline_allocs,
+                const Array<TensorVar> &local_allocs,
+                const Map<TensorVar, Bind> &local_alloc_binds,
+                const Array<Stmt> &local_decl_stmts, const For &pipeline_loop,
+                const std::vector<PipelineBlock> &scheduled_order,
+                const std::vector<PipelineAnnotation> &pipeline_info,
+                const std::vector<PipelineBlock> &scalar_binding_blocks,
+                Optional<Target> target, Map<Var, sym::IntSet> thread_domains) {
   PipelineRewriter rewriter(pipeline_allocs, local_allocs, local_alloc_binds,
                             local_decl_stmts, pipeline_loop, scheduled_order,
                             pipeline_info, scalar_binding_blocks,
@@ -3978,9 +3978,8 @@ private:
         Array<Range> bounds = node->region;
         if (bounds.size() < dst.shape().size()) {
           ICHECK_EQ(bounds.size() + 1, dst.shape().size());
-          bounds.insert(bounds.begin(),
-                        Range::FromMinExtent(IntImm::Int32(0),
-                                             IntImm::Int32(1)));
+          bounds.insert(bounds.begin(), Range::FromMinExtent(IntImm::Int32(0),
+                                                             IntImm::Int32(1)));
         }
         return TensorRegion(dst, std::move(bounds), node->ty, node->loc);
       }
@@ -4046,8 +4045,8 @@ private:
                 ICHECK_EQ(new_indices.size() + 1, dst.shape().size());
                 new_indices.insert(new_indices.begin(), IntImm::Int32(0));
               }
-              new_annos.Set(
-                  k, TensorLoad(dst, std::move(new_indices), load->loc));
+              new_annos.Set(k,
+                            TensorLoad(dst, std::move(new_indices), load->loc));
               anno_changed = true;
             }
           }
@@ -4183,8 +4182,9 @@ private:
    *    For a dependency from A to B:
    *      stage(A) < stage(B), OR (stage(A) == stage(B) && order(A) < order(B)).
    */
-  void ValidatePipelineBody(const std::vector<PipelineAnnotation> &pipeline_info,
-                            const std::vector<PipelineBlock> &original_order) {
+  void
+  ValidatePipelineBody(const std::vector<PipelineAnnotation> &pipeline_info,
+                       const std::vector<PipelineBlock> &original_order) {
     std::unordered_set<int> used_orders;
     for (size_t i = 0; i < original_order.size(); ++i) {
       const PipelineBlock &block = original_order[i];
@@ -4351,8 +4351,8 @@ private:
 
     TensorVar allocation =
         pending_buffer_remap_.Get(old_buffer).value_or(expanded);
-    auto exp_dim0 =
-        expanded.shape().empty() ? std::nullopt : AsConstInt(expanded.shape()[0]);
+    auto exp_dim0 = expanded.shape().empty() ? std::nullopt
+                                             : AsConstInt(expanded.shape()[0]);
     auto alloc_dim0 = allocation.shape().empty()
                           ? std::nullopt
                           : AsConstInt(allocation.shape()[0]);
@@ -4548,8 +4548,7 @@ private:
           ICHECK(bind != nullptr);
           LOG(FATAL) << "Function " << global_symbol_.value_or("")
                      << " marks scalar Bind '" << bind->var
-                     << "' as replayable via "
-                     << kPipelineReplayableScalarBinds
+                     << "' as replayable via " << kPipelineReplayableScalarBinds
                      << ", but the Bind has an unsupported type, has side "
                         "effects, or reads a buffer written by the pipeline "
                         "and cannot be replayed safely";
@@ -4582,9 +4581,9 @@ private:
     } else if (pipeline_stages.size() == original_order.size()) {
       annotations_include_replayable_binds = true;
     } else {
-      LOG(FATAL) << "Function " << global_symbol_.value_or("")
-                 << " has " << scheduled_order.size()
-                 << " schedulable statements and " << original_order.size()
+      LOG(FATAL) << "Function " << global_symbol_.value_or("") << " has "
+                 << scheduled_order.size() << " schedulable statements and "
+                 << original_order.size()
                  << " original statements, but software_pipeline_stage has "
                  << pipeline_stages.size() << " entries";
     }
@@ -4650,8 +4649,8 @@ private:
               : (pipeline_async_stages.count(stage) > 0);
       // Stages that already carry pipeline async control attrs keep that
       // ownership; the injector only annotates plain producer stages.
-      bool is_async = is_async_candidate &&
-                      !ContainsPipelineAsyncControlAttrs(scheduled_order[i].body);
+      bool is_async = is_async_candidate && !ContainsPipelineAsyncControlAttrs(
+                                                scheduled_order[i].body);
       PipelineAnnotation stage_order{
           stage,
           /*order=*/static_cast<int>(pipeline_orders[annotation_index]),
@@ -4889,7 +4888,8 @@ private:
   bool any_pipeline_injected_{false};
 };
 
-tirx::Function InjectPipeline(tirx::Function func, bool *out_modified = nullptr) {
+tirx::Function InjectPipeline(tirx::Function func,
+                              bool *out_modified = nullptr) {
   return PipelineInjector::Inject(std::move(func), out_modified);
 }
 
@@ -4909,7 +4909,8 @@ tvm::transform::Pass InjectSoftwarePipeline() {
     f = software_pipeline::InjectPipeline(std::move(f), &modified);
     if (modified) {
       GlobalVar tmp_gvar("main");
-      IRModule tmp_mod(ffi::Map<GlobalVar, BaseFunc>({{tmp_gvar, std::move(f)}}));
+      IRModule tmp_mod(
+          ffi::Map<GlobalVar, BaseFunc>({{tmp_gvar, std::move(f)}}));
       tmp_mod = tirx::transform::ConvertSSA()(std::move(tmp_mod));
       tmp_mod = tirx::transform::MakeStmtUnique()(std::move(tmp_mod));
       f = tmp_mod->Lookup(tmp_gvar).as_or_throw<tirx::Function>();

@@ -37,7 +37,8 @@ inline tvm::PrimExpr ElemOffsetToByteOffset(const tvm::PrimExpr &elem_offset,
   ICHECK_EQ(8 % bits, 0) << "Sub-byte element width must divide 8, got "
                          << dtype;
   int elems_per_byte = 8 / bits;
-  return tvm::floordiv(elem_offset, MakeConst(elem_offset.ty(), elems_per_byte));
+  return tvm::floordiv(elem_offset,
+                       MakeConst(elem_offset.ty(), elems_per_byte));
 }
 
 /*! \brief Convert a byte offset into a logical element offset for \p dtype. */
@@ -67,7 +68,8 @@ GetPtrElementPrimType(const tvm::Type &ty) {
   return std::nullopt;
 }
 
-/*! \brief Add two integer offsets, widening to the wider integer type if needed. */
+/*! \brief Add two integer offsets, widening to the wider integer type if
+ * needed. */
 inline tvm::PrimExpr AddByteOffsets(const tvm::PrimExpr &lhs,
                                     const tvm::PrimExpr &rhs) {
   if (IsConstInt(lhs, 0)) {
@@ -104,14 +106,15 @@ inline tvm::Expr MakePtrByteOffset(const tvm::Type &ret_ty,
     if ((inner->op.same_as(tvm::tirx::ptr_byte_offset_op()) ||
          inner->op.same_as(tvm::tirx::handle_add_byte_offset_op())) &&
         inner->args.size() == 2U) {
-      total_off =
-          AddByteOffsets(inner->args[1].as_or_throw<tvm::PrimExpr>(), total_off);
+      total_off = AddByteOffsets(inner->args[1].as_or_throw<tvm::PrimExpr>(),
+                                 total_off);
       root = inner->args[0];
       continue;
     }
     break;
   }
-  if (IsConstInt(total_off, 0) && tvm::ffi::StructuralEqual()(root->ty, ret_ty)) {
+  if (IsConstInt(total_off, 0) &&
+      tvm::ffi::StructuralEqual()(root->ty, ret_ty)) {
     return root;
   }
   return tvm::Call(ret_ty, tvm::tirx::ptr_byte_offset_op(),
@@ -171,8 +174,8 @@ inline UnpackedPointerExpr UnpackPointerExpr(const tvm::Expr &expr) {
 /*!
  * \brief Extract the underlying buffer/tensor Var from any pointer or access
  *        expression (Var, TensorLoad, tl.access_ptr, tirx.address_of,
- *        tirx.tensor_data_ptr, tirx.ptr_byte_offset, tirx.handle_add_byte_offset,
- *        tirx.reinterpret).
+ *        tirx.tensor_data_ptr, tirx.ptr_byte_offset,
+ * tirx.handle_add_byte_offset, tirx.reinterpret).
  */
 inline tvm::ffi::Optional<tvm::Var>
 ExtractPointerRootVar(const tvm::Expr &expr) {
@@ -202,12 +205,14 @@ ExtractPointerRootVar(const tvm::Expr &expr) {
   return std::nullopt;
 }
 
-/*! \brief Build a Form 2 tl.access_ptr(ptr_byte_offset(tv.data(), byte_off), extent, rw_mask). */
-inline tvm::Expr MakeAccessPtrFromByteOffset(
-    const tvm::tirx::TensorVar &tensor, const tvm::PrimExpr &byte_offset,
-    const tvm::PrimExpr &extent, int rw_mask,
-    tvm::ffi::Optional<tvm::Type> ret_ty = std::nullopt,
-    tvm::Location loc = tvm::UnknownLoc()) {
+/*! \brief Build a Form 2 tl.access_ptr(ptr_byte_offset(tv.data(), byte_off),
+ * extent, rw_mask). */
+inline tvm::Expr
+MakeAccessPtrFromByteOffset(const tvm::tirx::TensorVar &tensor,
+                            const tvm::PrimExpr &byte_offset,
+                            const tvm::PrimExpr &extent, int rw_mask,
+                            tvm::ffi::Optional<tvm::Type> ret_ty = std::nullopt,
+                            tvm::Location loc = tvm::UnknownLoc()) {
   tvm::Type ptr_ty = ret_ty.value_or(tensor.ty()->DataPtrType());
   tvm::Expr base = MakePtrByteOffset(ptr_ty, tensor.data(), byte_offset, loc);
   return tvm::Call(ptr_ty, tl::access_ptr(),
@@ -221,10 +226,11 @@ inline tvm::Expr MakeAccessPtrFromByteOffset(
  * Uses Form 1 (TensorLoad) when tensor is 1D or offset is constant 0, and
  * Form 2 (ptr_byte_offset) for non-zero linear offsets on multi-dim tensors.
  */
-inline tvm::Expr MakeAccessPtrFromElemOffset(
-    const tvm::tirx::TensorVar &tensor, const tvm::PrimExpr &elem_offset,
-    const tvm::PrimExpr &extent, int rw_mask,
-    tvm::Location loc = tvm::UnknownLoc()) {
+inline tvm::Expr
+MakeAccessPtrFromElemOffset(const tvm::tirx::TensorVar &tensor,
+                            const tvm::PrimExpr &elem_offset,
+                            const tvm::PrimExpr &extent, int rw_mask,
+                            tvm::Location loc = tvm::UnknownLoc()) {
   tvm::Type ptr_ty = tensor.ty()->DataPtrType();
   const size_t ndim = tensor.shape().size();
   if (ndim == 1U) {
@@ -258,8 +264,7 @@ tvm::TensorLoad VisitAccessPtrBase(const tvm::Expr &expr,
   const auto *base_load_node = expr.as<tvm::TensorLoadObj>();
   ICHECK(base_load_node) << "tl.access_ptr base must be TensorLoad, but got "
                          << expr;
-  tvm::TensorLoad base_load =
-      tvm::ffi::GetRef<tvm::TensorLoad>(base_load_node);
+  tvm::TensorLoad base_load = tvm::ffi::GetRef<tvm::TensorLoad>(base_load_node);
 
   tvm::ffi::Array<tvm::PrimExpr> indices;
   indices.reserve(base_load->indices.size());

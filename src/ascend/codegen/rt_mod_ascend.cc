@@ -70,8 +70,8 @@ std::vector<tl::TLKernelMeta> ExtractAscendFuncInfo(const IRModule &mod) {
 
     tl::TLKernelMeta meta;
     auto global_symbol = f->GetAttr(tvm::attr::kGlobalSymbol);
-    meta.name = global_symbol.has_value() ? global_symbol.value()
-                                          : gvar->name_hint;
+    meta.name =
+        global_symbol.has_value() ? global_symbol.value() : gvar->name_hint;
 
     for (const Var &param : f->params) {
       Type pty = param->ty;
@@ -133,7 +133,8 @@ ffi::Module BuildTileLangAscendWithoutCompile(IRModule mod, Target target) {
   // Source-only module used by the cython adapter / inspect_source. The cython
   // path compiles host+device together with bisheng, so no runnable module is
   // needed here.
-  return tl::codegen::CSourceModuleCreate(code, "asc", ffi::Array<ffi::String>());
+  return tl::codegen::CSourceModuleCreate(code, "asc",
+                                          ffi::Array<ffi::String>());
 }
 
 TVM_FFI_STATIC_INIT_BLOCK() {

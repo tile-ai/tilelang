@@ -243,7 +243,8 @@ public:
 
   static SeqStmt Rewrite(const SeqStmt &body, Target target) {
     auto rewriter = ffi::make_object<SharedTmemRewriter>(std::move(target));
-    return rewriter->Mutate(body, InplaceMode::kDisallow).ValueOrUnchanged(body);
+    return rewriter->Mutate(body, InplaceMode::kDisallow)
+        .ValueOrUnchanged(body);
   }
 
 private:
@@ -328,7 +329,8 @@ private:
     }
 
     if (op->attrs.defined() && op->attrs->dict.count(attr::kLayoutMap)) {
-      if (auto lm = op->attrs->dict.at(attr::kLayoutMap).try_cast<LayoutMap>()) {
+      if (auto lm =
+              op->attrs->dict.at(attr::kLayoutMap).try_cast<LayoutMap>()) {
         layout_map_ = lm.value();
       }
     }
@@ -472,12 +474,12 @@ private:
           this->Mutate(seq[i], inplace_mode).ValueOrUnchanged(seq[i]));
     }
 
-    new_seq.push_back(If(warp_zero, SeqStmt(Array<Stmt>(
-                                        init_mtmem_calls.begin(),
-                                        init_mtmem_calls.end()))));
-    new_seq.push_back(Evaluate(Call(PrimType::Int(32),
-                                    tirx::gpu_storage_sync_op(),
-                                    {StringImm("shared")})));
+    new_seq.push_back(
+        If(warp_zero, SeqStmt(Array<Stmt>(init_mtmem_calls.begin(),
+                                          init_mtmem_calls.end()))));
+    new_seq.push_back(
+        Evaluate(Call(PrimType::Int(32), tirx::gpu_storage_sync_op(),
+                      {StringImm("shared")})));
 
     for (int i = last_tmem_bind_idx + 1; i < static_cast<int>(seq.size());
          ++i) {
@@ -490,19 +492,18 @@ private:
         new_seq.push_back(
             Evaluate(Call(PrimType::Void(), tl::cluster_sync(), {})));
       }
-      new_seq.push_back(If(warp_zero, SeqStmt(Array<Stmt>(
-                                          dealloc_tmem_calls.begin(),
-                                          dealloc_tmem_calls.end()))));
+      new_seq.push_back(
+          If(warp_zero, SeqStmt(Array<Stmt>(dealloc_tmem_calls.begin(),
+                                            dealloc_tmem_calls.end()))));
     }
 
     Map<String, Any> new_attrs =
         op->attrs.defined() ? op->attrs->dict : Map<String, Any>();
     new_attrs.erase(attr::kLayoutMap);
 
-    return RegionStmt(op->op, op->args, op->body_params,
-                      DictAttrs(std::move(new_attrs)),
-                      SeqStmt(std::move(new_seq), op->body->loc),
-                      op->result_vars, op->loc);
+    return RegionStmt(
+        op->op, op->args, op->body_params, DictAttrs(std::move(new_attrs)),
+        SeqStmt(std::move(new_seq), op->body->loc), op->result_vars, op->loc);
   }
 
   static PrimExpr GetTmemOffset(const TensorVar &buffer,
@@ -532,8 +533,7 @@ private:
     return analyzer.Simplify(offset);
   }
 
-  UnchangedOr<Stmt> Mutate_(const BindObj *op,
-                            InplaceMode inplace_mode) final {
+  UnchangedOr<Stmt> Mutate_(const BindObj *op, InplaceMode inplace_mode) final {
     if (const auto *call = op->value.as<CallObj>();
         call != nullptr && call->op.same_as(tirx::decl_tensor_op()) &&
         !call->args.empty()) {
@@ -636,9 +636,8 @@ private:
             new_args.Set(0,
                          TensorLoad(arena_tv, {IntImm::Int32(0)}, load->loc));
             for (size_t i = 1; i < new_args.size(); ++i) {
-              new_args.Set(
-                  i, this->Mutate(new_args[i], inplace_mode)
-                         .ValueOrUnchanged(new_args[i]));
+              new_args.Set(i, this->Mutate(new_args[i], inplace_mode)
+                                  .ValueOrUnchanged(new_args[i]));
             }
             return Call(arena_tv.ty()->DataPtrType(), op->op,
                         std::move(new_args), op->attrs, op->ty_args, op->loc);
@@ -653,9 +652,8 @@ private:
             Array<Expr> new_args = op->args;
             new_args.Set(0, arena_tv.data());
             for (size_t i = 1; i < new_args.size(); ++i) {
-              new_args.Set(
-                  i, this->Mutate(new_args[i], inplace_mode)
-                         .ValueOrUnchanged(new_args[i]));
+              new_args.Set(i, this->Mutate(new_args[i], inplace_mode)
+                                  .ValueOrUnchanged(new_args[i]));
             }
             return Call(arena_tv.ty()->DataPtrType(), op->op,
                         std::move(new_args), op->attrs, op->ty_args, op->loc);
@@ -723,8 +721,8 @@ private:
         }
       }
       if (!remapped_arena.has_value()) {
-        args.push_back(
-            this->Mutate(op->args[i], inplace_mode).ValueOrUnchanged(op->args[i]));
+        args.push_back(this->Mutate(op->args[i], inplace_mode)
+                           .ValueOrUnchanged(op->args[i]));
         continue;
       }
 
@@ -743,8 +741,8 @@ private:
                                   ? Expr(remapped_arena.value())
                                   : remapped_arena.value().data();
       args.push_back(std::move(base_replacement));
-      args.push_back(col_offset == 0 ? offset
-                                     : offset + IntImm(offset.ty(), col_offset));
+      args.push_back(
+          col_offset == 0 ? offset : offset + IntImm(offset.ty(), col_offset));
       ++i;
     }
     return Call(op->ty, op->op, std::move(args), op->attrs, op->ty_args,

@@ -253,8 +253,7 @@ int PtoRequiredVectorDim(const For &root, const PrimVar &iv, const PrimVar &jv,
       PrimExpr off = raw[0];
       Array<PrimExpr> start_indices;
       for (const auto &idx : indices_after) {
-        start_indices.push_back(
-            SubstituteVar(idx, lane.get(), MakeZero(dt)));
+        start_indices.push_back(SubstituteVar(idx, lane.get(), MakeZero(dt)));
       }
       PrimExpr start = access.buffer.ty()->ElemOffset(start_indices)[0];
       AnalyzerContext probe;
@@ -378,8 +377,8 @@ Fragment InferPtoParallelLayout(const For &root, const Range &lane_bounds) {
            "extents, got "
         << iv.dom->extent << " for loop " << iv.var->name;
     ICHECK(prim::IsZero(iv.dom->begin))
-        << "[PTO layout inference] requires loop min = 0, got "
-        << iv.dom->begin << " for loop " << iv.var->name;
+        << "[PTO layout inference] requires loop min = 0, got " << iv.dom->begin
+        << " for loop " << iv.var->name;
     if (*ext < 0) {
       std::ostringstream oss;
       oss << "[PTO layout inference] loop extent must be non-negative, got "
@@ -465,21 +464,19 @@ Fragment InferPtoParallelLayout(const For &root, const Range &lane_bounds) {
     const int64_t P_M = select_inner ? M : P_sel;
     const int64_t P_N = select_inner ? P_sel : N;
     frag_input_size = {IntImm(frag_dtype, P_M), IntImm(frag_dtype, P_N)};
-    PrimVar i_frag = (i_var.ty() == frag_dtype)
-                         ? i_var
-                         : PrimVar(i_var->name, frag_dtype);
-    PrimVar j_frag = (j_var.ty() == frag_dtype)
-                         ? j_var
-                         : PrimVar(j_var->name, frag_dtype);
+    PrimVar i_frag =
+        (i_var.ty() == frag_dtype) ? i_var : PrimVar(i_var->name, frag_dtype);
+    PrimVar j_frag =
+        (j_var.ty() == frag_dtype) ? j_var : PrimVar(j_var->name, frag_dtype);
     frag_vars = {i_frag, j_frag};
     flattened = select_inner ? i_frag * IntImm(frag_dtype, P_sel) + j_frag
                              : j_frag * IntImm(frag_dtype, P_sel) + i_frag;
   }
   PrimExpr lane = prim::FloorMod(flattened, IntImm(frag_dtype, lanes));
   PrimExpr chunk = prim::FloorDiv(flattened, IntImm(frag_dtype, lanes));
-  auto fragment = Fragment(frag_input_size, frag_vars, {chunk}, lane,
-                           IntImm(frag_dtype, 1))
-                      ->BindThreadRange(lane_bounds);
+  auto fragment =
+      Fragment(frag_input_size, frag_vars, {chunk}, lane, IntImm(frag_dtype, 1))
+          ->BindThreadRange(lane_bounds);
 
   // The fragment must not only be forward-injective: Vectorize consumes it
   // through Fragment::InverseWithLevel, so a layout that cannot be inverted

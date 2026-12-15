@@ -41,160 +41,172 @@ using namespace tirx;
 /*!
  * \brief Self-hosted C-family code generator base class.
  */
-class TL_DLL CodeGenC : public tvm::ExprFunctor<void(const Expr&, std::ostream&)>,
-                        public StmtFunctor<void(const Stmt&)>,
-                        public CodeGenSourceBase {
- public:
-  using tvm::ExprFunctor<void(const Expr&, std::ostream&)>::Dispatch;
-  using tvm::ExprFunctor<void(const Expr&, std::ostream&)>::Dispatch_;
+class TL_DLL CodeGenC
+    : public tvm::ExprFunctor<void(const Expr &, std::ostream &)>,
+      public StmtFunctor<void(const Stmt &)>,
+      public CodeGenSourceBase {
+public:
+  using tvm::ExprFunctor<void(const Expr &, std::ostream &)>::Dispatch;
+  using tvm::ExprFunctor<void(const Expr &, std::ostream &)>::Dispatch_;
   using StmtFunctor::Dispatch;
   using StmtFunctor::Dispatch_;
 
   void Init(bool output_ssa);
 
-  virtual void DeclareFunction(const GlobalVar& gvar, const Function& func);
-  virtual void AddFunction(const GlobalVar& gvar, const Function& func);
-  ffi::String GetFunctionName(const GlobalVar& gvar);
+  virtual void DeclareFunction(const GlobalVar &gvar, const Function &func);
+  virtual void AddFunction(const GlobalVar &gvar, const Function &func);
+  ffi::String GetFunctionName(const GlobalVar &gvar);
   virtual std::string Finish();
 
-  void PrintStmt(const Stmt& n) { Dispatch(n); }
-  void PrintExpr(const PrimExpr& n, std::ostream& os);
-  void PrintExpr(const Expr& n, std::ostream& os);
-  std::string PrintExpr(const PrimExpr& n) {
+  void PrintStmt(const Stmt &n) { Dispatch(n); }
+  void PrintExpr(const PrimExpr &n, std::ostream &os);
+  void PrintExpr(const Expr &n, std::ostream &os);
+  std::string PrintExpr(const PrimExpr &n) {
     std::ostringstream os;
     PrintExpr(n, os);
     return os.str();
   }
-  std::string PrintExpr(const Expr& n) {
+  std::string PrintExpr(const Expr &n) {
     std::ostringstream os;
     PrintExpr(n, os);
     return os.str();
   }
 
-  virtual void PrintFunctionSignature(const ffi::String& function_name, const Function& func,
-                                      std::ostream& os);
-  virtual void PrintFuncPrefix(std::ostream& os);
-  virtual void PrintExtraAttrs(const Function& f, std::ostream& os);
-  virtual void PreFunctionBody(const Function& f) {}
-  virtual void InitFuncState(const Function& f);
+  virtual void PrintFunctionSignature(const ffi::String &function_name,
+                                      const Function &func, std::ostream &os);
+  virtual void PrintFuncPrefix(std::ostream &os);
+  virtual void PrintExtraAttrs(const Function &f, std::ostream &os);
+  virtual void PreFunctionBody(const Function &f) {}
+  virtual void InitFuncState(const Function &f);
 
-  bool RegisterFunctionName(const GlobalVar& gvar, const Function& func);
-  void PrintFunctionParameters(const Function& func, std::ostream& os);
+  bool RegisterFunctionName(const GlobalVar &gvar, const Function &func);
+  void PrintFunctionParameters(const Function &func, std::ostream &os);
 
   // Expression visitors
-  void Dispatch_(const VarObj* op, std::ostream& os) override;
-  void Dispatch_(const TensorLoadObj* op, std::ostream& os) override;
-  void Dispatch_(const prim::LetObj* op, std::ostream& os) override;
-  void Dispatch_(const CallObj* op, std::ostream& os) override;
-  void Dispatch_(const prim::AddObj* op, std::ostream& os) override;
-  void Dispatch_(const prim::SubObj* op, std::ostream& os) override;
-  void Dispatch_(const prim::MulObj* op, std::ostream& os) override;
-  void Dispatch_(const prim::DivObj* op, std::ostream& os) override;
-  void Dispatch_(const prim::ModObj* op, std::ostream& os) override;
-  void Dispatch_(const prim::MinObj* op, std::ostream& os) override;
-  void Dispatch_(const prim::MaxObj* op, std::ostream& os) override;
-  void Dispatch_(const prim::EQObj* op, std::ostream& os) override;
-  void Dispatch_(const prim::NEObj* op, std::ostream& os) override;
-  void Dispatch_(const prim::LTObj* op, std::ostream& os) override;
-  void Dispatch_(const prim::LEObj* op, std::ostream& os) override;
-  void Dispatch_(const prim::GTObj* op, std::ostream& os) override;
-  void Dispatch_(const prim::GEObj* op, std::ostream& os) override;
-  void Dispatch_(const prim::AndObj* op, std::ostream& os) override;
-  void Dispatch_(const prim::OrObj* op, std::ostream& os) override;
-  void Dispatch_(const prim::CastObj* op, std::ostream& os) override;
-  void Dispatch_(const prim::NotObj* op, std::ostream& os) override;
-  void Dispatch_(const prim::LShiftObj* op, std::ostream& os) override;
-  void Dispatch_(const prim::RShiftObj* op, std::ostream& os) override;
-  void Dispatch_(const prim::BitwiseAndObj* op, std::ostream& os) override;
-  void Dispatch_(const prim::BitwiseOrObj* op, std::ostream& os) override;
-  void Dispatch_(const prim::BitwiseXorObj* op, std::ostream& os) override;
-  void Dispatch_(const prim::BitwiseNotObj* op, std::ostream& os) override;
-  void Dispatch_(const prim::SelectObj* op, std::ostream& os) override;
-  void Dispatch_(const prim::RampObj* op, std::ostream& os) override;
-  void Dispatch_(const prim::ShuffleObj* op, std::ostream& os) override;
-  void Dispatch_(const prim::BroadcastObj* op, std::ostream& os) override;
-  void Dispatch_(const IntImmObj* op, std::ostream& os) override;
-  void Dispatch_(const FloatImmObj* op, std::ostream& os) override;
-  void Dispatch_(const StringImmObj* op, std::ostream& os) override;
+  void Dispatch_(const VarObj *op, std::ostream &os) override;
+  void Dispatch_(const TensorLoadObj *op, std::ostream &os) override;
+  void Dispatch_(const prim::LetObj *op, std::ostream &os) override;
+  void Dispatch_(const CallObj *op, std::ostream &os) override;
+  void Dispatch_(const prim::AddObj *op, std::ostream &os) override;
+  void Dispatch_(const prim::SubObj *op, std::ostream &os) override;
+  void Dispatch_(const prim::MulObj *op, std::ostream &os) override;
+  void Dispatch_(const prim::DivObj *op, std::ostream &os) override;
+  void Dispatch_(const prim::ModObj *op, std::ostream &os) override;
+  void Dispatch_(const prim::MinObj *op, std::ostream &os) override;
+  void Dispatch_(const prim::MaxObj *op, std::ostream &os) override;
+  void Dispatch_(const prim::EQObj *op, std::ostream &os) override;
+  void Dispatch_(const prim::NEObj *op, std::ostream &os) override;
+  void Dispatch_(const prim::LTObj *op, std::ostream &os) override;
+  void Dispatch_(const prim::LEObj *op, std::ostream &os) override;
+  void Dispatch_(const prim::GTObj *op, std::ostream &os) override;
+  void Dispatch_(const prim::GEObj *op, std::ostream &os) override;
+  void Dispatch_(const prim::AndObj *op, std::ostream &os) override;
+  void Dispatch_(const prim::OrObj *op, std::ostream &os) override;
+  void Dispatch_(const prim::CastObj *op, std::ostream &os) override;
+  void Dispatch_(const prim::NotObj *op, std::ostream &os) override;
+  void Dispatch_(const prim::LShiftObj *op, std::ostream &os) override;
+  void Dispatch_(const prim::RShiftObj *op, std::ostream &os) override;
+  void Dispatch_(const prim::BitwiseAndObj *op, std::ostream &os) override;
+  void Dispatch_(const prim::BitwiseOrObj *op, std::ostream &os) override;
+  void Dispatch_(const prim::BitwiseXorObj *op, std::ostream &os) override;
+  void Dispatch_(const prim::BitwiseNotObj *op, std::ostream &os) override;
+  void Dispatch_(const prim::SelectObj *op, std::ostream &os) override;
+  void Dispatch_(const prim::RampObj *op, std::ostream &os) override;
+  void Dispatch_(const prim::ShuffleObj *op, std::ostream &os) override;
+  void Dispatch_(const prim::BroadcastObj *op, std::ostream &os) override;
+  void Dispatch_(const IntImmObj *op, std::ostream &os) override;
+  void Dispatch_(const FloatImmObj *op, std::ostream &os) override;
+  void Dispatch_(const StringImmObj *op, std::ostream &os) override;
 
   // Statement visitors
-  void Dispatch_(const BindObj* op) override;
-  void Dispatch_(const TensorStoreObj* op) override;
-  void Dispatch_(const ForObj* op) override;
-  void Dispatch_(const WhileObj* op) override;
-  void Dispatch_(const ReturnObj* op) override;
-  void Dispatch_(const BreakObj* op) override;
-  void Dispatch_(const ContinueObj* op) override;
-  void Dispatch_(const IfObj* op) override;
-  void DispatchAllocTensor(const BindObj* op, const CallObj* buffer_call);
-  void Dispatch_(const RegionStmtObj* op) override;
-  void Dispatch_(const AssertStmtObj* op) override;
-  void Dispatch_(const EvaluateObj* op) override;
-  void Dispatch_(const SeqStmtObj* op) override;
-  void DispatchDeclTensor(const BindObj* op, const CallObj* buffer_call);
+  void Dispatch_(const BindObj *op) override;
+  void Dispatch_(const TensorStoreObj *op) override;
+  void Dispatch_(const ForObj *op) override;
+  void Dispatch_(const WhileObj *op) override;
+  void Dispatch_(const ReturnObj *op) override;
+  void Dispatch_(const BreakObj *op) override;
+  void Dispatch_(const ContinueObj *op) override;
+  void Dispatch_(const IfObj *op) override;
+  void DispatchAllocTensor(const BindObj *op, const CallObj *buffer_call);
+  void Dispatch_(const RegionStmtObj *op) override;
+  void Dispatch_(const AssertStmtObj *op) override;
+  void Dispatch_(const EvaluateObj *op) override;
+  void Dispatch_(const SeqStmtObj *op) override;
+  void DispatchDeclTensor(const BindObj *op, const CallObj *buffer_call);
 
-  virtual void BindThreadIndex(const PrimVar& var, const ffi::String& thread_tag);
-  virtual void PrintStorageScope(const runtime::MemoryScope& scope, std::ostream& os);
-  virtual void PrintStorageSync(const CallObj* op);
-  virtual void PrintVecBinaryOp(const std::string& op, const PrimType& op_type, PrimExpr lhs,
-                                PrimExpr rhs, std::ostream& os);
-  virtual std::string GetVecLoad(const PrimType& t, const VarObj* buffer, PrimExpr base);
-  virtual void PrintVecStore(const VarObj* buffer, const PrimType& t, PrimExpr base,
-                             const std::string& value);
-  virtual void PrintVecElemLoad(const std::string& vec, const PrimType& t, int i,
-                                std::ostream& os);
-  virtual void PrintVecElemStore(const std::string& vec, const PrimType& t, int i,
-                                 const std::string& value);
-  virtual void PrintVecConstructor(const PrimType& t, std::ostream& os);
-  virtual std::string CastFromTo(std::string value, const PrimType& from, const PrimType& target);
-  virtual void PrintVecElemLoadExpr(const PrimType& t, int i, const std::string& value,
-                                    std::ostream& os);
-  virtual void PrintRestrict(const Var& v, std::ostream& os);
+  virtual void BindThreadIndex(const PrimVar &var,
+                               const ffi::String &thread_tag);
+  virtual void PrintStorageScope(const runtime::MemoryScope &scope,
+                                 std::ostream &os);
+  virtual void PrintStorageSync(const CallObj *op);
+  virtual void PrintVecBinaryOp(const std::string &op, const PrimType &op_type,
+                                PrimExpr lhs, PrimExpr rhs, std::ostream &os);
+  virtual std::string GetVecLoad(const PrimType &t, const VarObj *buffer,
+                                 PrimExpr base);
+  virtual void PrintVecStore(const VarObj *buffer, const PrimType &t,
+                             PrimExpr base, const std::string &value);
+  virtual void PrintVecElemLoad(const std::string &vec, const PrimType &t,
+                                int i, std::ostream &os);
+  virtual void PrintVecElemStore(const std::string &vec, const PrimType &t,
+                                 int i, const std::string &value);
+  virtual void PrintVecConstructor(const PrimType &t, std::ostream &os);
+  virtual std::string CastFromTo(std::string value, const PrimType &from,
+                                 const PrimType &target);
+  virtual void PrintVecElemLoadExpr(const PrimType &t, int i,
+                                    const std::string &value, std::ostream &os);
+  virtual void PrintRestrict(const Var &v, std::ostream &os);
 
- protected:
-  std::string PrintExprToSSA(const Expr& expr);
-  void PrintEscapedCString(const std::string& str, std::ostream& os);
-  std::string GetStructRef(const Type& t, const Expr& buffer, const PrimExpr& index, int kind);
-  virtual std::string GetBufferRef(const PrimType& t, const VarObj* buffer, PrimExpr index);
+protected:
+  std::string PrintExprToSSA(const Expr &expr);
+  void PrintEscapedCString(const std::string &str, std::ostream &os);
+  std::string GetStructRef(const Type &t, const Expr &buffer,
+                           const PrimExpr &index, int kind);
+  virtual std::string GetBufferRef(const PrimType &t, const VarObj *buffer,
+                                   PrimExpr index);
 
-  virtual void HandleVolatileLoads(const std::string& value, const TensorLoadObj* op,
-                                   std::ostream& os) {
+  virtual void HandleVolatileLoads(const std::string &value,
+                                   const TensorLoadObj *op, std::ostream &os) {
     os << value;
   }
   virtual bool IsScopePartOfType() const { return true; }
-  virtual void GenerateForwardFunctionDeclarations(ffi::String global_symbol,
-                                                   const ffi::Array<Type>& arg_types,
-                                                   const Type& ret_type) {}
+  virtual void
+  GenerateForwardFunctionDeclarations(ffi::String global_symbol,
+                                      const ffi::Array<Type> &arg_types,
+                                      const Type &ret_type) {}
   virtual void PrintCallExtern(Type ret_type, ffi::String global_symbol,
-                               const ffi::Array<Expr>& args, bool skip_first_arg,
-                               std::ostream& os);
+                               const ffi::Array<Expr> &args,
+                               bool skip_first_arg, std::ostream &os);
 
-  bool HandleTypeMatch(const VarObj* buf_var, const PrimType& t) const;
-  void RegisterHandleType(const VarObj* buf_var, const PrimType& t);
-  void RegisterHandleTypeFromPointer(const tvm::Var& var, const Expr* value);
-  void PrintSSAAssign(const std::string& target, const std::string& src, const Type& t) override;
+  bool HandleTypeMatch(const VarObj *buf_var, const PrimType &t) const;
+  void RegisterHandleType(const VarObj *buf_var, const PrimType &t);
+  void RegisterHandleTypeFromPointer(const tvm::Var &var, const Expr *value);
+  void PrintSSAAssign(const std::string &target, const std::string &src,
+                      const Type &t) override;
   void ReserveKeywordsAsUnique();
 
-  bool IsVolatile(const VarObj* buf_var) const { return volatile_buf_.count(buf_var) != 0; }
-  void MarkVolatile(const VarObj* buf_var) { volatile_buf_.insert(buf_var); }
+  bool IsVolatile(const VarObj *buf_var) const {
+    return volatile_buf_.count(buf_var) != 0;
+  }
+  void MarkVolatile(const VarObj *buf_var) { volatile_buf_.insert(buf_var); }
 
   std::string restrict_keyword_{""};
   std::unordered_map<std::string, PrimExpr> thread_extents_;
-  std::unordered_map<const VarObj*, runtime::MemoryScope> alloc_storage_scope_;
-  std::unordered_map<const VarObj*, PrimType> handle_data_type_;
-  std::unordered_set<const VarObj*> pointer_offset_vars_;
-  decltype(Op::GetAttrMap(tvm::tirx::op_attr::kGlobalSymbol)) op_attr_global_symbol_ =
+  std::unordered_map<const VarObj *, runtime::MemoryScope> alloc_storage_scope_;
+  std::unordered_map<const VarObj *, PrimType> handle_data_type_;
+  std::unordered_set<const VarObj *> pointer_offset_vars_;
+  decltype(Op::GetAttrMap(
+      tvm::tirx::op_attr::kGlobalSymbol)) op_attr_global_symbol_ =
       Op::GetAttrMap(tvm::tirx::op_attr::kGlobalSymbol);
-  const Op& builtin_call_extern_ = tirx::call_extern_op();
-  const Op& builtin_call_pure_extern_ = tirx::call_pure_extern_op();
+  const Op &builtin_call_extern_ = tirx::call_extern_op();
+  const Op &builtin_call_pure_extern_ = tirx::call_pure_extern_op();
   bool print_ssa_form_{false};
   bool has_tvm_ffi_main_func_{false};
   UniqueNameSupply func_name_supply_;
 
- private:
-  std::unordered_set<const VarObj*> volatile_buf_;
+private:
+  std::unordered_set<const VarObj *> volatile_buf_;
   prim::ExprDeepEqual deep_equal_;
-  std::unordered_map<Var, const prim::LetObj*> let_binding_;
+  std::unordered_map<Var, const prim::LetObj *> let_binding_;
   std::unordered_map<GlobalVar, ffi::String> internal_functions_;
 };
 
@@ -203,7 +215,7 @@ class TL_DLL CodeGenC : public tvm::ExprFunctor<void(const Expr&, std::ostream&)
  *        C-like code generators (uses tvm::Location / SourceLocObj).
  */
 class TL_DLL CodeGenTileLangCBase : public CodeGenC {
- public:
+public:
   static constexpr int kStatementLevel = 1;
   static constexpr int kPerLineLevel = 2;
 
@@ -216,7 +228,7 @@ class TL_DLL CodeGenTileLangCBase : public CodeGenC {
     }
   }
 
-  void InitFuncState(const Function& f) override {
+  void InitFuncState(const Function &f) override {
     CodeGenC::InitFuncState(f);
     if (line_directive_level_ < kPerLineLevel) {
       return;
@@ -227,25 +239,29 @@ class TL_DLL CodeGenTileLangCBase : public CodeGenC {
     in_function_ = true;
   }
 
-  void Dispatch(const Stmt& n) override {
+  void Dispatch(const Stmt &n) override {
     Location saved_enclosing = enclosing_loc_;
     if (line_directive_level_ >= kPerLineLevel) {
       if (ExtractSourceLoc_(n->loc) != nullptr) {
         enclosing_loc_ = n->loc;
         last_loc_ = n->loc;
-      } else if (!n.as<SeqStmtObj>() && ExtractSourceLoc_(enclosing_loc_) == nullptr &&
+      } else if (!n.as<SeqStmtObj>() &&
+                 ExtractSourceLoc_(enclosing_loc_) == nullptr &&
                  ExtractSourceLoc_(function_loc_) != nullptr) {
-        enclosing_loc_ = ExtractSourceLoc_(last_loc_) != nullptr ? last_loc_ : function_loc_;
+        enclosing_loc_ =
+            ExtractSourceLoc_(last_loc_) != nullptr ? last_loc_ : function_loc_;
       }
-    } else if (line_directive_level_ >= kStatementLevel && ExtractSourceLoc_(n->loc) != nullptr) {
+    } else if (line_directive_level_ >= kStatementLevel &&
+               ExtractSourceLoc_(n->loc) != nullptr) {
       EmitLocDirective_(n->loc);
     }
     DispatchStmtImpl_(n);
     enclosing_loc_ = saved_enclosing;
   }
 
-  void PreFunctionBody(const Function& f) override {
-    if (line_directive_level_ == kStatementLevel && ExtractSourceLoc_(f->loc) != nullptr) {
+  void PreFunctionBody(const Function &f) override {
+    if (line_directive_level_ == kStatementLevel &&
+        ExtractSourceLoc_(f->loc) != nullptr) {
       EmitLocDirective_(f->loc);
     }
   }
@@ -260,8 +276,8 @@ class TL_DLL CodeGenTileLangCBase : public CodeGenC {
     return code.str();
   }
 
- protected:
-  virtual void EmitPreamble_(std::ostream&) const {}
+protected:
+  virtual void EmitPreamble_(std::ostream &) const {}
   bool HasImportedC() const { return has_imported_c_; }
 
   void BeginRawSource() {
@@ -278,17 +294,20 @@ class TL_DLL CodeGenTileLangCBase : public CodeGenC {
 
   std::ostringstream preamble_stream_;
 
- private:
-  static constexpr const char* kGeneratedSourceDirective = "#line 1 \"<tilelang-generated>\"\n";
+private:
+  static constexpr const char *kGeneratedSourceDirective =
+      "#line 1 \"<tilelang-generated>\"\n";
 
-  static const SourceLocObj* ExtractSourceLoc_(const Location& loc) {
-    if (const auto* sl = loc.as<SourceLocObj>()) return sl;
-    if (const auto* cs = loc.as<CallSiteLocObj>()) return ExtractSourceLoc_(cs->callee);
+  static const SourceLocObj *ExtractSourceLoc_(const Location &loc) {
+    if (const auto *sl = loc.as<SourceLocObj>())
+      return sl;
+    if (const auto *cs = loc.as<CallSiteLocObj>())
+      return ExtractSourceLoc_(cs->callee);
     return nullptr;
   }
 
-  void DispatchStmtImpl_(const Stmt& n) {
-    if (const auto* region = n.as<RegionStmtObj>()) {
+  void DispatchStmtImpl_(const Stmt &n) {
+    if (const auto *region = n.as<RegionStmtObj>()) {
       if (region->op.same_as(tl::region_op::code_block())) {
         if (auto src_val = region->attrs->dict.Get("pragma_import_c")) {
           auto src = src_val.value().cast<ffi::String>();
@@ -303,54 +322,61 @@ class TL_DLL CodeGenTileLangCBase : public CodeGenC {
   }
 
   std::string NextLineDirective_() const {
-    const Location anchor = ExtractSourceLoc_(enclosing_loc_) != nullptr ? enclosing_loc_
-                                                                         : function_loc_;
+    const Location anchor = ExtractSourceLoc_(enclosing_loc_) != nullptr
+                                ? enclosing_loc_
+                                : function_loc_;
     if (ExtractSourceLoc_(anchor) != nullptr) {
       return FormatLocDirective_(anchor);
     }
     return in_function_ ? kGeneratedSourceDirective : std::string();
   }
 
-  std::string FormatLocDirective_(const Location& loc) const {
-    const SourceLocObj* sl = ExtractSourceLoc_(loc);
+  std::string FormatLocDirective_(const Location &loc) const {
+    const SourceLocObj *sl = ExtractSourceLoc_(loc);
     if (sl == nullptr || sl->start_line <= 0) {
       return std::string();
     }
     std::string directive = "#line " + std::to_string(sl->start_line) + " \"";
     for (char c : static_cast<std::string>(sl->source_name->name)) {
-      if (c == '\\' || c == '"') directive += '\\';
+      if (c == '\\' || c == '"')
+        directive += '\\';
       directive += c;
     }
     return directive + "\"\n";
   }
 
-  void EmitLocDirective_(const Location& loc) {
+  void EmitLocDirective_(const Location &loc) {
     const std::string directive = FormatLocDirective_(loc);
-    if (directive.empty()) return;
-    if (directive == last_directive_ && stream.tellp() == last_directive_pos_) return;
+    if (directive.empty())
+      return;
+    if (directive == last_directive_ && stream.tellp() == last_directive_pos_)
+      return;
     stream << directive;
     last_directive_ = directive;
     last_directive_pos_ = stream.tellp();
   }
 
   class LineAnchoringBuf final : public std::streambuf {
-   public:
-    void Install(std::ostream* stream, CodeGenTileLangCBase* owner) {
-      if (stream_ != nullptr) return;
+  public:
+    void Install(std::ostream *stream, CodeGenTileLangCBase *owner) {
+      if (stream_ != nullptr)
+        return;
       stream_ = stream;
       owner_ = owner;
       target_ = stream->rdbuf();
       stream->rdbuf(this);
     }
     void Restore() {
-      if (stream_ == nullptr) return;
+      if (stream_ == nullptr)
+        return;
       FlushIndent_();
       stream_->rdbuf(target_);
       stream_ = nullptr;
     }
     ~LineAnchoringBuf() override { Restore(); }
     void BeginRawSource() {
-      if (suspended_) return;
+      if (suspended_)
+        return;
       FlushIndent_();
       WriteRaw_(owner_->NextLineDirective_());
       at_line_start_ = true;
@@ -358,18 +384,21 @@ class TL_DLL CodeGenTileLangCBase : public CodeGenC {
     }
     void EndRawSource() { suspended_ = false; }
 
-   protected:
-    std::streamsize xsputn(const char* data, std::streamsize size) override {
+  protected:
+    std::streamsize xsputn(const char *data, std::streamsize size) override {
       if (suspended_) {
         WriteRaw_(data, size);
-        if (size > 0) at_line_start_ = data[size - 1] == '\n';
+        if (size > 0)
+          at_line_start_ = data[size - 1] == '\n';
         return size;
       }
-      for (std::streamsize i = 0; i < size; ++i) Put_(data[i]);
+      for (std::streamsize i = 0; i < size; ++i)
+        Put_(data[i]);
       return size;
     }
     int_type overflow(int_type ch) override {
-      if (traits_type::eq_int_type(ch, traits_type::eof())) return traits_type::not_eof(ch);
+      if (traits_type::eq_int_type(ch, traits_type::eof()))
+        return traits_type::not_eof(ch);
       const char c = traits_type::to_char_type(ch);
       if (suspended_) {
         WriteRaw_(&c, 1);
@@ -381,7 +410,7 @@ class TL_DLL CodeGenTileLangCBase : public CodeGenC {
     }
     int sync() override { return target_ == nullptr ? 0 : target_->pubsync(); }
 
-   private:
+  private:
     void Put_(char c) {
       if (!at_line_start_) {
         WriteRaw_(&c, 1);
@@ -408,16 +437,17 @@ class TL_DLL CodeGenTileLangCBase : public CodeGenC {
         indent_.clear();
       }
     }
-    void WriteRaw_(const char* data, std::streamsize size) {
-      if (target_ != nullptr && size > 0) target_->sputn(data, size);
+    void WriteRaw_(const char *data, std::streamsize size) {
+      if (target_ != nullptr && size > 0)
+        target_->sputn(data, size);
     }
-    void WriteRaw_(const std::string& text) {
+    void WriteRaw_(const std::string &text) {
       WriteRaw_(text.data(), static_cast<std::streamsize>(text.size()));
     }
 
-    std::ostream* stream_{nullptr};
-    std::streambuf* target_{nullptr};
-    CodeGenTileLangCBase* owner_{nullptr};
+    std::ostream *stream_{nullptr};
+    std::streambuf *target_{nullptr};
+    CodeGenTileLangCBase *owner_{nullptr};
     bool at_line_start_{true};
     bool suspended_{false};
     std::string indent_;
@@ -435,8 +465,8 @@ class TL_DLL CodeGenTileLangCBase : public CodeGenC {
   bool has_imported_c_{false};
 };
 
-}  // namespace codegen
-}  // namespace tl
-}  // namespace tvm
+} // namespace codegen
+} // namespace tl
+} // namespace tvm
 
-#endif  // TILELANG_BACKEND_COMMON_CODEGEN_CODEGEN_C_BASE_H_
+#endif // TILELANG_BACKEND_COMMON_CODEGEN_CODEGEN_C_BASE_H_

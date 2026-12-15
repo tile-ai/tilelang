@@ -282,10 +282,9 @@ bool IsCudaVectorizableCast(PrimType from_ty, PrimType target_ty) {
 
 TVM_FFI_STATIC_INIT_BLOCK() {
   if (auto cuda_kind = TargetKind::Get("cuda");
-      cuda_kind.has_value() &&
-      !TargetKindRegistry::Global()
-           ->ListTargetKindOptions(cuda_kind.value())
-           .count("code")) {
+      cuda_kind.has_value() && !TargetKindRegistry::Global()
+                                    ->ListTargetKindOptions(cuda_kind.value())
+                                    .count("code")) {
     TargetKindDef("cuda").def_option<ffi::Array<ffi::String>>("code");
   }
   namespace refl = tvm::ffi::reflection;

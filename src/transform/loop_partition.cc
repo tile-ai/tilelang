@@ -50,38 +50,44 @@ using namespace ffi;
 namespace {
 
 class BufferIndiceSimplify : public StmtExprMutator {
- public:
+public:
   using StmtExprMutator::Mutate;
   using StmtExprMutator::Mutate_;
 
-  explicit BufferIndiceSimplify(AnalyzerContext* analyzer) : analyzer_(analyzer) {}
+  explicit BufferIndiceSimplify(AnalyzerContext *analyzer)
+      : analyzer_(analyzer) {}
 
- private:
-  UnchangedOr<Stmt> Mutate_(const BindObj* node, InplaceMode mode) final {
+private:
+  UnchangedOr<Stmt> Mutate_(const BindObj *node, InplaceMode mode) final {
     Stmt orig = GetRef<Stmt>(node);
     Stmt stmt = StmtExprMutator::Mutate_(node, mode).ValueOrUnchanged(orig);
-    if (const auto* bind = stmt.as<BindObj>()) {
+    if (const auto *bind = stmt.as<BindObj>()) {
       if (auto prim_val = bind->value.as<PrimExpr>()) {
         if (SideEffect(prim_val.value()) <= CallEffectKind::kPure) {
-          // Refresh let aliases from the substituted IR before simplifying uses.
-          // The analyzer may still bind them to the original loop indices.
+          // Refresh let aliases from the substituted IR before simplifying
+          // uses. The analyzer may still bind them to the original loop
+          // indices.
           analyzer_->Bind(bind->var, prim_val.value(), /*allow_override=*/true);
         }
       }
     }
-    return stmt.same_as(orig) ? UnchangedOr<Stmt>(Unchanged()) : UnchangedOr<Stmt>(std::move(stmt));
+    return stmt.same_as(orig) ? UnchangedOr<Stmt>(Unchanged())
+                              : UnchangedOr<Stmt>(std::move(stmt));
   }
 
-  UnchangedOr<PrimExpr> Mutate_(const TensorLoadObj* node, InplaceMode mode) final {
+  UnchangedOr<PrimExpr> Mutate_(const TensorLoadObj *node,
+                                InplaceMode mode) final {
     PrimExpr orig = GetRef<PrimExpr>(node);
-    TensorLoad load =
-        StmtExprMutator::Mutate_(node, mode).ValueOrUnchanged(orig).as_or_throw<TensorLoad>();
+    TensorLoad load = StmtExprMutator::Mutate_(node, mode)
+                          .ValueOrUnchanged(orig)
+                          .as_or_throw<TensorLoad>();
     Array<PrimExpr> new_indices;
     new_indices.reserve(load->indices.size());
     bool changed = false;
-    for (const PrimExpr& e : load->indices) {
+    for (const PrimExpr &e : load->indices) {
       PrimExpr simp = analyzer_->Simplify(e);
-      if (!simp.same_as(e)) changed = true;
+      if (!simp.same_as(e))
+        changed = true;
       new_indices.push_back(std::move(simp));
     }
     if (!changed) {
@@ -91,26 +97,30 @@ class BufferIndiceSimplify : public StmtExprMutator {
     return TensorLoad(load->source, std::move(new_indices), load->loc);
   }
 
-  UnchangedOr<Stmt> Mutate_(const TensorStoreObj* node, InplaceMode mode) final {
+  UnchangedOr<Stmt> Mutate_(const TensorStoreObj *node,
+                            InplaceMode mode) final {
     Stmt orig = GetRef<Stmt>(node);
-    TensorStore store =
-        StmtExprMutator::Mutate_(node, mode).ValueOrUnchanged(orig).as_or_throw<TensorStore>();
+    TensorStore store = StmtExprMutator::Mutate_(node, mode)
+                            .ValueOrUnchanged(orig)
+                            .as_or_throw<TensorStore>();
     Array<PrimExpr> new_indices;
     new_indices.reserve(store->indices.size());
     bool changed = false;
-    for (const PrimExpr& e : store->indices) {
+    for (const PrimExpr &e : store->indices) {
       PrimExpr simp = analyzer_->Simplify(e);
-      if (!simp.same_as(e)) changed = true;
+      if (!simp.same_as(e))
+        changed = true;
       new_indices.push_back(std::move(simp));
     }
     if (!changed) {
       return store.same_as(orig) ? UnchangedOr<Stmt>(Unchanged())
                                  : UnchangedOr<Stmt>(std::move(store));
     }
-    return TensorStore(store->dest, std::move(new_indices), store->value, store->loc);
+    return TensorStore(store->dest, std::move(new_indices), store->value,
+                       store->loc);
   }
 
-  AnalyzerContext* analyzer_;
+  AnalyzerContext *analyzer_;
 };
 
 // Lower generic `tl.parallel_multiplicity` markers: the marked side effect
@@ -120,11 +130,11 @@ class BufferIndiceSimplify : public StmtExprMutator {
 // mutator understands only execution multiplicity — it knows nothing about
 // what the marked statement does.
 class MultiplicityMarkerLowerer : public StmtExprMutator {
- public:
+public:
   using StmtExprMutator::Mutate;
   using StmtExprMutator::Mutate_;
 
-  static Stmt Rewrite(Stmt stmt, const Optional<PrimExpr>& replica_guard) {
+  static Stmt Rewrite(Stmt stmt, const Optional<PrimExpr> &replica_guard) {
     auto lowerer = make_object<MultiplicityMarkerLowerer>(replica_guard);
     return lowerer->Mutate(stmt, InplaceMode::kDisallow).ValueOrUnchanged(stmt);
   }
@@ -132,29 +142,32 @@ class MultiplicityMarkerLowerer : public StmtExprMutator {
   explicit MultiplicityMarkerLowerer(Optional<PrimExpr> replica_guard)
       : replica_guard_(std::move(replica_guard)) {}
 
- private:
+private:
   UnchangedOr<Any> Mutate(AnyView input, InplaceMode mode) final {
-    if (input.as<ExprObj>()) return Unchanged();
+    if (input.as<ExprObj>())
+      return Unchanged();
     return StmtExprMutator::Mutate(input, mode);
   }
 
-  UnchangedOr<Stmt> Mutate_(const RegionStmtObj* op, InplaceMode mode) final {
+  UnchangedOr<Stmt> Mutate_(const RegionStmtObj *op, InplaceMode mode) final {
     bool is_marker_op = op->op->name == attr::kParallelMultiplicity;
-    bool has_marker_attr =
-        op->attrs.defined() && op->attrs->dict.count(attr::kParallelMultiplicity);
+    bool has_marker_attr = op->attrs.defined() &&
+                           op->attrs->dict.count(attr::kParallelMultiplicity);
     if (is_marker_op || has_marker_attr) {
       SeqStmt body = Mutate(op->body, mode).ValueOrUnchanged(op->body);
-      Stmt lowered_body =
-          replica_guard_.has_value()
-              ? Stmt(If(replica_guard_.value(), std::move(body), std::nullopt, op->loc))
-              : Stmt(std::move(body));
-      if (is_marker_op || !op->attrs.defined() || op->attrs->dict.size() <= 1U) {
+      Stmt lowered_body = replica_guard_.has_value()
+                              ? Stmt(If(replica_guard_.value(), std::move(body),
+                                        std::nullopt, op->loc))
+                              : Stmt(std::move(body));
+      if (is_marker_op || !op->attrs.defined() ||
+          op->attrs->dict.size() <= 1U) {
         return lowered_body;
       }
       Map<String, Any> new_attrs = op->attrs->dict;
       new_attrs.erase(attr::kParallelMultiplicity);
-      return RegionStmt(op->op, op->args, op->body_params, DictAttrs(std::move(new_attrs)),
-                        SeqStmt(std::move(lowered_body)), op->result_vars, op->loc);
+      return RegionStmt(
+          op->op, op->args, op->body_params, DictAttrs(std::move(new_attrs)),
+          SeqStmt(std::move(lowered_body)), op->result_vars, op->loc);
     }
     return StmtExprMutator::Mutate_(op, mode);
   }
@@ -163,14 +176,14 @@ class MultiplicityMarkerLowerer : public StmtExprMutator {
 };
 
 class LoopPragmaUnroller : public StmtExprMutator {
- public:
+public:
   using StmtExprMutator::Mutate;
   using StmtExprMutator::Mutate_;
 
   LoopPragmaUnroller() = default;
 
- private:
-  UnchangedOr<Stmt> Mutate_(const ForObj* node, InplaceMode mode) final {
+private:
+  UnchangedOr<Stmt> Mutate_(const ForObj *node, InplaceMode mode) final {
     if (node->kind == ForKind::kDefault) {
       sym::Analyzer analyzer;
       PrimExpr extent = Range::GetExtentFromBeginEnd(node->begin, node->end);
@@ -178,7 +191,7 @@ class LoopPragmaUnroller : public StmtExprMutator {
         return StmtExprMutator::Mutate_(node, mode);
       }
       For new_for = GetRef<For>(node);
-      auto* for_ptr = new_for.CopyOnWrite();
+      auto *for_ptr = new_for.CopyOnWrite();
       for_ptr->kind = ForKind::kUnrolled;
       return new_for;
     }
@@ -187,13 +200,13 @@ class LoopPragmaUnroller : public StmtExprMutator {
 };
 
 class LoopPartitioner : public StmtExprVisitor {
- public:
+public:
   using StmtExprVisitor::Visit;
   using StmtExprVisitor::Visit_;
 
   LoopPartitioner() = default;
 
-  Fragment Partition(const For& op, int num_thread, int vectorize_size) {
+  Fragment Partition(const For &op, int num_thread, int vectorize_size) {
     this->Visit(op);
     PrimType dtype = PrimType::Int(32);
     if (!loop_vars_.empty()) {
@@ -215,40 +228,47 @@ class LoopPartitioner : public StmtExprVisitor {
     }
     PrimExpr access_idx = prim::FloorDiv(flattened, vector_extent);
     PrimExpr thd = prim::FloorMod(access_idx, thread_extent_const);
-    PrimExpr idx = prim::FloorDiv(access_idx, thread_extent_const) * vector_extent +
-                   prim::FloorMod(flattened, vector_extent);
+    PrimExpr idx =
+        prim::FloorDiv(access_idx, thread_extent_const) * vector_extent +
+        prim::FloorMod(flattened, vector_extent);
 
-    auto fragment = Fragment(loop_extents_, loop_vars_, {idx}, thd, MakeConst(dtype, 1));
+    auto fragment =
+        Fragment(loop_extents_, loop_vars_, {idx}, thd, MakeConst(dtype, 1));
     if (has_fragment_) {
       // for fragment buffer, we don't need to replicate the loop layout
       auto thread_extent_opt = AsConstInt(fragment->ThreadExtent());
       ICHECK(thread_extent_opt.has_value() && *thread_extent_opt > 0)
-          << "Expected positive constant thread extent, got " << fragment->ThreadExtent();
-      int num_thread_fragment = static_cast<int>(num_thread / *thread_extent_opt);
+          << "Expected positive constant thread extent, got "
+          << fragment->ThreadExtent();
+      int num_thread_fragment =
+          static_cast<int>(num_thread / *thread_extent_opt);
       fragment = fragment->Replicate(num_thread_fragment);
     }
     return fragment;
   }
 
- private:
-  Optional<VisitInterrupt> Visit_(const TensorLoadObj* op) final {
-    if (auto tv = op->source.as<TensorVar>(); tv.has_value() && IsFragmentBuffer(tv.value())) {
+private:
+  Optional<VisitInterrupt> Visit_(const TensorLoadObj *op) final {
+    if (auto tv = op->source.as<TensorVar>();
+        tv.has_value() && IsFragmentBuffer(tv.value())) {
       has_fragment_ = true;
     }
     return StmtExprVisitor::Visit_(op);
   }
 
-  Optional<VisitInterrupt> Visit_(const TensorStoreObj* op) final {
-    if (auto tv = op->dest.as<TensorVar>(); tv.has_value() && IsFragmentBuffer(tv.value())) {
+  Optional<VisitInterrupt> Visit_(const TensorStoreObj *op) final {
+    if (auto tv = op->dest.as<TensorVar>();
+        tv.has_value() && IsFragmentBuffer(tv.value())) {
       has_fragment_ = true;
     }
     return StmtExprVisitor::Visit_(op);
   }
 
-  Optional<VisitInterrupt> Visit_(const ForObj* node) final {
+  Optional<VisitInterrupt> Visit_(const ForObj *node) final {
     if (node->kind == ForKind::kParallel) {
       loop_vars_.push_back(node->var);
-      loop_extents_.push_back(Range::GetExtentFromBeginEnd(node->begin, node->end));
+      loop_extents_.push_back(
+          Range::GetExtentFromBeginEnd(node->begin, node->end));
     }
     return StmtExprVisitor::Visit_(node);
   }
@@ -258,11 +278,11 @@ class LoopPartitioner : public StmtExprVisitor {
   Array<PrimExpr> loop_extents_;
 };
 
-}  // namespace
+} // namespace
 
 // Rewrite the parallel loop into a common loop, which is mapped to threads
-For PartitionLoop(For op, PrimExpr thread_index, AnalyzerContext* analyzer,
-                  const Fragment& loop_layout, bool require_padding_guard) {
+For PartitionLoop(For op, PrimExpr thread_index, AnalyzerContext *analyzer,
+                  const Fragment &loop_layout, bool require_padding_guard) {
   ICHECK(loop_layout.defined());
   ICHECK(thread_index.defined());
   ICHECK(analyzer != nullptr);
@@ -296,7 +316,7 @@ For PartitionLoop(For op, PrimExpr thread_index, AnalyzerContext* analyzer,
   }
   Array<PrimExpr> forward_inputs;
   forward_inputs.reserve(vars.size() + 1);
-  for (const PrimVar& v : vars) {
+  for (const PrimVar &v : vars) {
     forward_inputs.push_back(v);
   }
   forward_inputs.push_back(normalized_thread_index);
@@ -310,9 +330,10 @@ For PartitionLoop(For op, PrimExpr thread_index, AnalyzerContext* analyzer,
   Layout inv_loop = loop_layout->InverseWithLevel(require_padding_guard).first;
   auto indices = inv_loop->Forward(forward_inputs);
   for (int i = 0; i < old_loop_depth; i++) {
-    const ForObj* loop = body.as<ForObj>();
+    const ForObj *loop = body.as<ForObj>();
     if (loop == nullptr) {
-      if (const auto* seq = body.as<SeqStmtObj>(); seq != nullptr && seq->size() == 1U) {
+      if (const auto *seq = body.as<SeqStmtObj>();
+          seq != nullptr && seq->size() == 1U) {
         loop = seq->seq[0].as<ForObj>();
       }
     }
@@ -320,7 +341,8 @@ For PartitionLoop(For op, PrimExpr thread_index, AnalyzerContext* analyzer,
         << "No extra statements are allowed between nested parallel loops.";
     vmap.Set(loop->var, indices[i]);
     loop_mins.push_back(loop->begin);
-    loop_extents.push_back(Range::GetExtentFromBeginEnd(loop->begin, loop->end));
+    loop_extents.push_back(
+        Range::GetExtentFromBeginEnd(loop->begin, loop->end));
     body = loop->body;
   }
   // substitute and re-construct the serial loop
@@ -355,8 +377,8 @@ For PartitionLoop(For op, PrimExpr thread_index, AnalyzerContext* analyzer,
     // logical iteration and the markers are simply stripped.
     Optional<PrimExpr> replica_guard;
     if (indices.size() > static_cast<size_t>(old_loop_depth)) {
-      PrimExpr is_replica_zero = analyzer->Simplify(
-          prim::EQ(indices[old_loop_depth], MakeZero(indices[old_loop_depth].ty())));
+      PrimExpr is_replica_zero = analyzer->Simplify(prim::EQ(
+          indices[old_loop_depth], MakeZero(indices[old_loop_depth].ty())));
       if (!analyzer->CanProve(is_replica_zero)) {
         replica_guard = is_replica_zero;
       }
@@ -376,39 +398,47 @@ For PartitionLoop(For op, PrimExpr thread_index, AnalyzerContext* analyzer,
     }
     body = For(vars[i], MakeZero(vars[i].ty()), loop_end, MakeOne(vars[i].ty()),
                ForKind::kDefault, SeqStmt(std::move(body)), {}, op_loc);
-    analyzer->Bind(vars[i], Range::FromMinExtent(MakeZero(vars[i].ty()), loop_end),
+    analyzer->Bind(vars[i],
+                   Range::FromMinExtent(MakeZero(vars[i].ty()), loop_end),
                    /*allow_override=*/true);
   }
 
   auto simplifier = make_object<BufferIndiceSimplify>(analyzer);
-  body = simplifier->Mutate(body, InplaceMode::kDisallow).ValueOrUnchanged(body);
+  body =
+      simplifier->Mutate(body, InplaceMode::kDisallow).ValueOrUnchanged(body);
 
   return body.as_or_throw<For>();
 }
 
-Fragment PlanLoopPartition(const For& op, size_t num_thread, int vectorize_size) {
+Fragment PlanLoopPartition(const For &op, size_t num_thread,
+                           int vectorize_size) {
   auto partitioner = make_object<LoopPartitioner>();
-  return partitioner->Partition(op, static_cast<int>(num_thread), vectorize_size);
+  return partitioner->Partition(op, static_cast<int>(num_thread),
+                                vectorize_size);
 }
 
-Fragment PlanLoopPartition(const For& op, int vectorize_size, const Range& thread_range) {
+Fragment PlanLoopPartition(const For &op, int vectorize_size,
+                           const Range &thread_range) {
   auto num_thread_opt = AsConstInt(thread_range->extent);
   ICHECK(num_thread_opt.has_value())
       << "Expected constant thread_range extent, got " << thread_range->extent;
   size_t num_thread = static_cast<size_t>(*num_thread_opt);
   auto partitioner = make_object<LoopPartitioner>();
-  Fragment fragment = partitioner->Partition(op, static_cast<int>(num_thread), vectorize_size);
+  Fragment fragment =
+      partitioner->Partition(op, static_cast<int>(num_thread), vectorize_size);
   return fragment->BindThreadRange(thread_range);
 }
 
 For PragmaUnrollLoop(For stmt) {
   auto unroller = make_object<LoopPragmaUnroller>();
-  Stmt unrolled = unroller->Mutate(stmt, InplaceMode::kDisallow).ValueOrUnchanged(stmt);
+  Stmt unrolled =
+      unroller->Mutate(stmt, InplaceMode::kDisallow).ValueOrUnchanged(stmt);
   return unrolled.as_or_throw<For>();
 }
 
-Stmt LowerParallelLoop(For loop, const Fragment& loop_layout, PrimExpr thread_index,
-                       const AnalyzerContext* analyzer, const LayoutMap& layout_map,
+Stmt LowerParallelLoop(For loop, const Fragment &loop_layout,
+                       PrimExpr thread_index, const AnalyzerContext *analyzer,
+                       const LayoutMap &layout_map,
                        Optional<PrimExpr> predicate, bool parallel_loop,
                        bool require_padding_guard, Optional<Target> target) {
   For result_loop = loop;
@@ -419,7 +449,8 @@ Stmt LowerParallelLoop(For loop, const Fragment& loop_layout, PrimExpr thread_in
   // from leaking into subsequent transforms.
   result_loop.CopyOnWrite()->annotations.erase(attr::kParallelLoopLayout);
   result_loop.CopyOnWrite()->annotations.erase(attr::kParallelLoopPredicate);
-  result_loop.CopyOnWrite()->annotations.erase(attr::kParallelLoopRequiresPaddingGuard);
+  result_loop.CopyOnWrite()->annotations.erase(
+      attr::kParallelLoopRequiresPaddingGuard);
 
   // Step 1: Partition the loop based on the layout (if this is a parallel loop)
   if (parallel_loop) {
@@ -440,11 +471,12 @@ Stmt LowerParallelLoop(For loop, const Fragment& loop_layout, PrimExpr thread_in
 
   // Step 3: Wrap with predicate if provided and this is a parallel loop
   if (predicate.has_value() && parallel_loop) {
-    return If(predicate.value(), SeqStmt(std::move(result_loop)), std::nullopt, loop->loc);
+    return If(predicate.value(), SeqStmt(std::move(result_loop)), std::nullopt,
+              loop->loc);
   }
 
   return result_loop;
 }
 
-}  // namespace tl
-}  // namespace tvm
+} // namespace tl
+} // namespace tvm

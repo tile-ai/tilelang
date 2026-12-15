@@ -308,9 +308,9 @@ MemoryPlan BuildAliasMemoryPlan(const AllocationMap &allocations,
       dynamic.push_back(var);
       continue;
     }
-    constant.push_back(
-        {var, bytes.value(), std::max(align_bytes, AscendScopeAlignBytes(tv)),
-         index});
+    constant.push_back({var, bytes.value(),
+                        std::max(align_bytes, AscendScopeAlignBytes(tv)),
+                        index});
   }
 
   MemoryPlan plan;
@@ -552,8 +552,8 @@ public:
         func.CopyOnWrite()->attrs = DictAttrs(std::move(dict));
       }
     }
-    Stmt new_body = Mutate(func->body, InplaceMode::kDisallow)
-                        .ValueOrUnchanged(func->body);
+    Stmt new_body =
+        Mutate(func->body, InplaceMode::kDisallow).ValueOrUnchanged(func->body);
     if (!new_body.same_as(func->body)) {
       func.CopyOnWrite()->body = std::move(new_body);
     }
@@ -614,8 +614,9 @@ private:
   UnchangedOr<Stmt> Mutate_(const RegionStmtObj *op, InplaceMode mode) final {
     auto res = StmtExprMutator::Mutate_(op, mode);
     const bool body_unchanged = res.IsUnchanged();
-    RegionStmt region =
-        std::move(res).ValueOrUnchanged(GetRef<Stmt>(op)).as_or_throw<RegionStmt>();
+    RegionStmt region = std::move(res)
+                            .ValueOrUnchanged(GetRef<Stmt>(op))
+                            .as_or_throw<RegionStmt>();
     if (region->attrs.defined()) {
       Map<String, Any> dict = region->attrs->dict;
       bool changed = false;
@@ -653,8 +654,8 @@ private:
 };
 
 tirx::Function MergeUBAllocations(tirx::Function func, int align_bytes,
-                                    bool verbose, bool disable_reuse,
-                                    Optional<Target> target) {
+                                  bool verbose, bool disable_reuse,
+                                  Optional<Target> target) {
   auto extractor = make_object<BufferAliasContractExtractor>(target);
   func = extractor->Extract(std::move(func));
   const bool found_contract = extractor->FoundContract();
@@ -677,8 +678,7 @@ tirx::Function MergeUBAllocations(tirx::Function func, int align_bytes,
     std::unordered_map<std::string, BufferAddresses> scope_addresses;
     for (const auto &[storage, address] : extractor->Addresses().value()) {
       auto scope_opt = GetVarScope(storage.get());
-      ICHECK(scope_opt.has_value())
-          << "Missing storage scope for " << storage;
+      ICHECK(scope_opt.has_value()) << "Missing storage scope for " << storage;
       const String scope_str = scope_opt.value();
       std::string scope(scope_str.data(), scope_str.size());
       placed_scopes.insert(scope);
@@ -695,10 +695,10 @@ tirx::Function MergeUBAllocations(tirx::Function func, int align_bytes,
       const AllocationOrder &order = scope == "shared.dyn"
                                          ? collector->dyn_shmem_order
                                          : collector->ascend_scope_order[scope];
-      placed_plans.emplace(
-          scope, BuildPlacedMemoryPlan(allocations, order, addresses, scope,
-                                       align_bytes, target, has_simt_vf,
-                                       aiv_storages));
+      placed_plans.emplace(scope,
+                           BuildPlacedMemoryPlan(allocations, order, addresses,
+                                                 scope, align_bytes, target,
+                                                 has_simt_vf, aiv_storages));
     }
   }
   const bool allow_reuse = found_contract && !disable_reuse;
@@ -726,7 +726,8 @@ tirx::Function MergeUBAllocations(tirx::Function func, int align_bytes,
     std::array<AllocationOrder, 3> orders;
     for (const auto &[storage, allocation] : allocations) {
       auto sid = aiv_storages.Get(GetRef<Var>(storage));
-      int group = sid.has_value() ? static_cast<int>(IntImmVal(sid.value())) : 2;
+      int group =
+          sid.has_value() ? static_cast<int>(IntImmVal(sid.value())) : 2;
       groups[group].emplace(storage, allocation);
     }
     for (const auto *storage : allocation_order) {
@@ -791,9 +792,8 @@ Pass MergeUBAllocations(int align_bytes = 16, bool disable_reuse = false) {
   auto pass_func = [align_bytes, disable_reuse](tirx::Function func,
                                                 const IRModule &,
                                                 PassContext context) {
-    bool verbose =
-        context->GetConfig<bool>(kDebugMergeSharedMemoryAllocations)
-            .value_or(false);
+    bool verbose = context->GetConfig<bool>(kDebugMergeSharedMemoryAllocations)
+                       .value_or(false);
     // A missing or non-Ascend target disables the capacity check.
     Optional<Target> target = func->GetAttr(tvm::attr::kTarget);
     return tl::MergeUBAllocations(std::move(func), align_bytes, verbose,

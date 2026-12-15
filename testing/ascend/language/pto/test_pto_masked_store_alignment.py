@@ -49,6 +49,7 @@ from contextlib import contextmanager
 
 import pytest
 import torch
+
 try:
     import torch_npu  # noqa: F401,E402  (must import before tilelang/ptodsl)
 except ImportError:

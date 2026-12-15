@@ -56,8 +56,7 @@ NormalizeEmptyUnitAxesForMTE(const ffi::Array<Range> &ranges,
     const Range &range = ranges[i];
     PrimExpr extent = analyzer->Simplify(range->extent);
     PrimExpr one = MakeOne(extent.ty());
-    if (analyzer->CanProve(extent <= one,
-                           sym::ProofStrength::kSymbolicBound)) {
+    if (analyzer->CanProve(extent <= one, sym::ProofStrength::kSymbolicBound)) {
       normalized.Set(i, Range::FromMinExtent(range->begin, one));
     }
   }
@@ -70,17 +69,19 @@ NormalizeEmptyUnitAxesForMTE(const ffi::Array<Range> &ranges,
 
 /// A single mode in the strided layout: size elements, separated by stride.
 struct Mode {
-  PrimExpr size{ffi::UnsafeInit{}};   ///< Number of elements along this dimension
-  PrimExpr stride{ffi::UnsafeInit{}}; ///< Stride in elements between consecutive positions
-  int axis{-1};                       ///< Original buffer axis, or -1 for a synthetic mode
+  PrimExpr size{ffi::UnsafeInit{}}; ///< Number of elements along this dimension
+  PrimExpr stride{
+      ffi::UnsafeInit{}}; ///< Stride in elements between consecutive positions
+  int axis{-1};           ///< Original buffer axis, or -1 for a synthetic mode
 };
 
 /// A simplified layout description: an ordered list of modes (innermost first)
 /// plus a base offset in elements.
 struct StridedLayout {
   std::vector<Mode> modes; ///< From innermost (stride smallest) to outermost
-  PrimExpr offset{ffi::UnsafeInit{}}; ///< Flat element offset to the first accessed element
-  int elem_bits{0};                   ///< Size of one element in bits
+  PrimExpr offset{
+      ffi::UnsafeInit{}}; ///< Flat element offset to the first accessed element
+  int elem_bits{0};       ///< Size of one element in bits
 
   /// Construct a StridedLayout from a TensorVar and the access Range.
   ///
@@ -105,9 +106,8 @@ struct StridedLayout {
                        << buf->name;
 
     auto matched = tirx::MatchShapeStridePattern(buf.ty());
-    ICHECK(matched.has_value())
-        << "Unsupported non-strided layout on tensor " << buf->name << ": "
-        << buf.ty()->layout;
+    ICHECK(matched.has_value()) << "Unsupported non-strided layout on tensor "
+                                << buf->name << ": " << buf.ty()->layout;
     auto [matched_shape, matched_strides, matched_offset] = matched.value();
     (void)matched_shape;
     ICHECK_EQ(matched_strides.size(), range.size())
@@ -122,8 +122,7 @@ struct StridedLayout {
     // Offsets are relative to buf.data(), including any buffer view offset.
     PrimExpr offset = matched_offset;
     for (int i = 0; i < ndim; ++i) {
-      PrimExpr term =
-          prim::cast(range[i]->begin, strides[i].ty()) * strides[i];
+      PrimExpr term = prim::cast(range[i]->begin, strides[i].ty()) * strides[i];
       if (offset.ty() != term.ty()) {
         term = prim::cast(term, offset.ty());
       }
@@ -285,11 +284,9 @@ inline StridedLayout NormalizeMTE2DLayout(const tirx::TensorVar &buf,
 
 /// Normalize a region whose hardware layout assigns matrix semantics to the
 /// trailing two axes (L1/L0 buffers). Leading axes may only select one plane.
-inline StridedLayout
-NormalizeTrailingMTE2DLayout(const tirx::TensorVar &buf,
-                             const ffi::Array<Range> &range,
-                             AnalyzerContext *analyzer,
-                             const std::string &context) {
+inline StridedLayout NormalizeTrailingMTE2DLayout(
+    const tirx::TensorVar &buf, const ffi::Array<Range> &range,
+    AnalyzerContext *analyzer, const std::string &context) {
   StridedLayout layout = NormalizeMTE2DLayout(buf, range, analyzer, context);
   ffi::Array<PrimExpr> shape = buf.shape();
   int ndim = static_cast<int>(range.size());
@@ -327,12 +324,10 @@ TryNormalizeBatchedMTELayout(const tirx::TensorVar &buf,
   return layout;
 }
 
-inline std::pair<StridedLayout, StridedLayout>
-NormalizeGMToL1Copy(const tirx::TensorVar &src,
-                    const ffi::Array<Range> &src_range,
-                    const tirx::TensorVar &dst,
-                    const ffi::Array<Range> &dst_range,
-                    AnalyzerContext *analyzer) {
+inline std::pair<StridedLayout, StridedLayout> NormalizeGMToL1Copy(
+    const tirx::TensorVar &src, const ffi::Array<Range> &src_range,
+    const tirx::TensorVar &dst, const ffi::Array<Range> &dst_range,
+    AnalyzerContext *analyzer) {
   auto src_matrix = TryNormalizeMTE2DLayout(src, src_range, analyzer);
   auto dst_matrix = TryNormalizeMTE2DLayout(dst, dst_range, analyzer);
   int dst_ndim = static_cast<int>(dst_range.size());
@@ -387,11 +382,10 @@ inline MTECopy2D PlanMTECopy(const StridedLayout &src_raw,
       << "PlanMTECopy: >2D strided copy not yet supported. " << "src has "
       << src.modes.size() << " modes, " << "dst has " << dst.modes.size()
       << " modes after coalesce.";
-  ICHECK(
-      analyzer->CanProveEqual(src.modes[0].stride,
-                              MakeOne(src.modes[0].stride.ty())) &&
-      analyzer->CanProveEqual(dst.modes[0].stride,
-                              MakeOne(dst.modes[0].stride.ty())))
+  ICHECK(analyzer->CanProveEqual(src.modes[0].stride,
+                                 MakeOne(src.modes[0].stride.ty())) &&
+         analyzer->CanProveEqual(dst.modes[0].stride,
+                                 MakeOne(dst.modes[0].stride.ty())))
       << "PlanMTECopy: innermost MTE modes must be contiguous, got src stride "
       << src.modes[0].stride << " and dst stride " << dst.modes[0].stride
       << ".";

@@ -182,7 +182,8 @@ private:
     public:
       bool external_effect{false};
 
-      ffi::Optional<ffi::VisitInterrupt> Visit_(const TensorStoreObj *op) final {
+      ffi::Optional<ffi::VisitInterrupt>
+      Visit_(const TensorStoreObj *op) final {
         external_effect |=
             !IsRegisterRegion(TensorRegion(op->dest, {}, TensorRegionType()));
         return StmtExprVisitor::Visit_(op);
@@ -285,8 +286,8 @@ private:
       changed |= AddDemand(&var_demand_, var, demand);
     for (const TensorRegion &region : task->GetReadRegions()) {
       if (IsRegisterRegion(region)) {
-        changed |=
-            AddDemand(&register_demand_, region->source.as_or_throw<Var>(), demand);
+        changed |= AddDemand(&register_demand_,
+                             region->source.as_or_throw<Var>(), demand);
       }
     }
     return changed;
@@ -300,8 +301,8 @@ private:
       changed |= AddDemand(&var_demand_, var, demand);
     for (const TensorRegion &region : accesses.read_regions) {
       if (IsRegisterRegion(region)) {
-        changed |=
-            AddDemand(&register_demand_, region->source.as_or_throw<Var>(), demand);
+        changed |= AddDemand(&register_demand_,
+                             region->source.as_or_throw<Var>(), demand);
       }
     }
     return changed;

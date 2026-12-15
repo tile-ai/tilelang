@@ -19,9 +19,8 @@ struct PTXAsyncCopyInjectResult {
  * a lowered parallel loop) rather than the whole Function. Callers decide
  * whether a region should use async-copy lowering before invoking this helper.
  */
-TL_DLL PTXAsyncCopyInjectResult
-InjectPTXAsyncCopy(const tvm::Stmt &body,
-                   bool async_without_async_commit_wait = false);
+TL_DLL PTXAsyncCopyInjectResult InjectPTXAsyncCopy(
+    const tvm::Stmt &body, bool async_without_async_commit_wait = false);
 
 } // namespace tl
 } // namespace tvm

@@ -42,11 +42,11 @@
 #include "backend/common/target_utils.h"
 #include "op/builtin.h"
 #include "op/operator.h"
+#include "op/tl_ops.h"
 #include "op/utils.h"
 #include "rocm/op/builtin.h"
 #include "rocm/target_utils.h"
 #include "support/check.h"
-#include "op/tl_ops.h"
 #include "support/prim_expr_utils.h"
 #include "transform/common/access_ptr_utils.h"
 
@@ -169,8 +169,7 @@ public:
 
   UnchangedOr<PrimExpr> Mutate_(const prim::RampObj *op,
                                 InplaceMode inplace_mode) final {
-    PrimExpr base =
-        Mutate(op->base, inplace_mode).ValueOrUnchanged(op->base);
+    PrimExpr base = Mutate(op->base, inplace_mode).ValueOrUnchanged(op->base);
     PrimExpr stride =
         Mutate(op->stride, inplace_mode).ValueOrUnchanged(op->stride);
     return base + stride * IntImm(stride.ty(), lane_);
@@ -248,15 +247,15 @@ public:
           PrimExpr packed = tl::MakeZero(result_bits_dtype);
           for (int i = 0; i < source_lanes_per_result; ++i) {
             int source_lane = lane_ * source_lanes_per_result + i;
-            auto scalarizer = ffi::make_object<VectorLaneScalarizer>(source_lane);
+            auto scalarizer =
+                ffi::make_object<VectorLaneScalarizer>(source_lane);
             PrimExpr source_value = scalarizer->Scalarize(arg0);
             PrimExpr source_bits =
                 as_unsigned_bits(source_value, source_bits_dtype);
             PrimExpr widened = prim::Cast(result_bits_dtype, source_bits);
             packed = prim::BitwiseOr(
-                packed, prim::LShift(widened,
-                                     IntImm(result_bits_dtype,
-                                            i * source_dtype.bits())));
+                packed, prim::LShift(widened, IntImm(result_bits_dtype,
+                                                     i * source_dtype.bits())));
           }
           return from_unsigned_bits(packed, result_element_dtype);
         }
@@ -354,8 +353,8 @@ public:
           ICHECK_EQ(source_lane, 0);
           return Mutate(vector, inplace_mode).ValueOrUnchanged(vector);
         }
-        auto scalarizer =
-            ffi::make_object<VectorLaneScalarizer>(static_cast<int>(source_lane));
+        auto scalarizer = ffi::make_object<VectorLaneScalarizer>(
+            static_cast<int>(source_lane));
         return scalarizer->Scalarize(vector);
       }
       source_lane -= lanes;
@@ -486,8 +485,7 @@ void CodeGenTileLangHIP::InitFuncState(const tirx::Function &f) {
   if (auto opt = f->GetAttr<ffi::Map<Var, ffi::String>>(tl::kDtypeTagsAttr)) {
     dtype_tags_ = opt.value();
   }
-  if (auto opt =
-          f->GetAttr<ffi::Map<Var, PrimExpr>>(tl::attr::kLocalVarInit)) {
+  if (auto opt = f->GetAttr<ffi::Map<Var, PrimExpr>>(tl::attr::kLocalVarInit)) {
     local_var_init_map_ = opt.value();
   }
 }
@@ -500,9 +498,8 @@ void CodeGenTileLangHIP::PrintExtraAttrs(const tirx::Function &f,
                                          std::ostream &os) {
   LaunchConfigInfo launch = ExtractLaunchConfig(f);
   sym::Analyzer analyzer;
-  PrimExpr threadIdx_ext = analyzer->Simplify(launch.threadIdx_x_ext *
-                                              launch.threadIdx_y_ext *
-                                              launch.threadIdx_z_ext);
+  PrimExpr threadIdx_ext = analyzer->Simplify(
+      launch.threadIdx_x_ext * launch.threadIdx_y_ext * launch.threadIdx_z_ext);
   if (const IntImmObj *const threadIdx_ext_int =
           threadIdx_ext.as<IntImmObj>()) {
     int64_t ext_val = tl::IntImmVal(threadIdx_ext_int);
@@ -964,8 +961,8 @@ void CodeGenTileLangHIP::PrintVecElemLoad(const std::string &vec,
     }
   } else if (IsFloat8(t)) {
     if (t.lanes() == 2) {
-      os << "tl_fp8x2_get_lane<" << GetFP8Type(tl::ElementOf(t)) << ">("
-         << vec << ", " << i << ")";
+      os << "tl_fp8x2_get_lane<" << GetFP8Type(tl::ElementOf(t)) << ">(" << vec
+         << ", " << i << ")";
       return;
     }
     std::string element = vec;
@@ -1101,8 +1098,7 @@ void CodeGenTileLangHIP::PrintVecElemStore(const std::string &vec,
       lane %= group_size;
       lanes = group_size;
     }
-    stream << element << (lane == 0 ? ".set_x(" : ".set_y(") << value
-           << ");\n";
+    stream << element << (lane == 0 ? ".set_x(" : ".set_y(") << value << ");\n";
   } else if (t.lanes() > 4 && t.lanes() <= 8) {
     std::string type_name;
     if (t.bits() == 16) {
@@ -1260,8 +1256,8 @@ void CodeGenTileLangHIP::EmitCast_(const PrimExpr &value,
   }
 
   // FP4 -> float32
-  if (IsFloat4E2M1FN(from_ty) && IsFloat(target_ty) &&
-      target_ty.bits() == 32 && fp4_pair_cast) {
+  if (IsFloat4E2M1FN(from_ty) && IsFloat(target_ty) && target_ty.bits() == 32 &&
+      fp4_pair_cast) {
     std::string sret = name_supply_->FreshName("_");
     this->PrintIndent();
     this->PrintType(target_ty, stream);
@@ -1282,8 +1278,8 @@ void CodeGenTileLangHIP::EmitCast_(const PrimExpr &value,
   }
 
   // FP4 -> double
-  if (IsFloat4E2M1FN(from_ty) && IsFloat(target_ty) &&
-      target_ty.bits() == 64 && fp4_pair_cast) {
+  if (IsFloat4E2M1FN(from_ty) && IsFloat(target_ty) && target_ty.bits() == 64 &&
+      fp4_pair_cast) {
     std::string sret = name_supply_->FreshName("_");
     this->PrintIndent();
     this->PrintType(target_ty, stream);
@@ -1459,9 +1455,9 @@ void CodeGenTileLangHIP::PrintCallExtern(Type ret_type,
           for (size_t j = 0; j < sargs.size(); ++j) {
             if (j > 0)
               scall << ", ";
-            PrintVecElemLoad(
-                sargs[j], args[arg_begin + j].as_or_throw<PrimExpr>().ty(), i,
-                scall);
+            PrintVecElemLoad(sargs[j],
+                             args[arg_begin + j].as_or_throw<PrimExpr>().ty(),
+                             i, scall);
           }
           scall << ")";
           PrintVecElemStore(sret, ret_dtype, i, scall.str());
@@ -1605,15 +1601,18 @@ void CodeGenTileLangHIP::Dispatch_(const CallObj *op, std::ostream &os) {
       const PrimExpr byte_off = op->args[1].as_or_throw<PrimExpr>();
       if (tl::IsConstInt(byte_off, 0)) {
         os << "((";
-        if (is_vol) os << "volatile ";
+        if (is_vol)
+          os << "volatile ";
         os << "fp4_e2_2_t*)";
         this->PrintExpr(op->args[0], os);
         os << ")";
       } else {
         os << "((";
-        if (is_vol) os << "volatile ";
+        if (is_vol)
+          os << "volatile ";
         os << "fp4_e2_2_t*)(((";
-        if (is_vol) os << "volatile ";
+        if (is_vol)
+          os << "volatile ";
         os << "char*)";
         this->PrintExpr(op->args[0], os);
         os << ") + ";
@@ -1639,10 +1638,9 @@ void CodeGenTileLangHIP::Dispatch_(const CallObj *op, std::ostream &os) {
       PrimType dtype = tv.dtype();
       auto fp4_it = fp4_packed_buffers_.find(tv);
       bool is_fp4_packed = (fp4_it != fp4_packed_buffers_.end());
-      bool is_subbyte_4bit =
-          dtype.IsScalar() &&
-          (IsFloat4E2M1FN(dtype) || dtype == PrimType::Int(4) ||
-           dtype == PrimType::UInt(4));
+      bool is_subbyte_4bit = dtype.IsScalar() && (IsFloat4E2M1FN(dtype) ||
+                                                  dtype == PrimType::Int(4) ||
+                                                  dtype == PrimType::UInt(4));
       if (is_fp4_packed || is_subbyte_4bit) {
         PrimExpr idx = load->indices[0];
         if (const auto *ramp = idx.as<prim::RampObj>()) {
@@ -1652,8 +1650,7 @@ void CodeGenTileLangHIP::Dispatch_(const CallObj *op, std::ostream &os) {
           sym::Analyzer analyzer;
           idx = analyzer->Simplify(truncdiv(idx, 2));
         }
-        std::string vid =
-            is_fp4_packed ? fp4_it->second : GetVarID(buffer_var);
+        std::string vid = is_fp4_packed ? fp4_it->second : GetVarID(buffer_var);
         bool is_vol = IsVolatile(buffer_var);
         bool type_matches =
             !is_fp4_packed && !is_vol && HandleTypeMatch(buffer_var, dtype);
@@ -1752,8 +1749,7 @@ void CodeGenTileLangHIP::Dispatch_(const CallObj *op, std::ostream &os) {
   } else if (op->op.same_as(tl::ptx_stmatrix())) {
     int trans = static_cast<int>(GetIntImmArg(op->args[0]));
     int num = static_cast<int>(GetIntImmArg(op->args[1]));
-    bool has_shape =
-        op->args.size() >= 4 && op->args.back().as<StringImmObj>();
+    bool has_shape = op->args.size() >= 4 && op->args.back().as<StringImmObj>();
     if (has_shape) {
       ICHECK_EQ(GetStringImmArg(op->args.back()), "m8n8")
           << "HIP stmatrix codegen only supports m8n8";
@@ -1888,7 +1884,8 @@ void CodeGenTileLangHIP::Dispatch_(const CallObj *op, std::ostream &os) {
     this->PrintExpr(op->args[5], os);
     os << ")";
   } else if (const auto *op_node = op->op.as<OpObj>();
-             op_node != nullptr && op_node->name == "tirx.gpu_load_matrix_sync") {
+             op_node != nullptr &&
+             op_node->name == "tirx.gpu_load_matrix_sync") {
     need_mma_h_ = true;
     ICHECK_EQ(op->args.size(), 8U);
     os << "nvcuda::wmma::load_matrix_sync(";
@@ -1901,7 +1898,8 @@ void CodeGenTileLangHIP::Dispatch_(const CallObj *op, std::ostream &os) {
     this->PrintExpr(op->args[6], os);
     os << ")";
   } else if (const auto *op_node = op->op.as<OpObj>();
-             op_node != nullptr && op_node->name == "tirx.gpu_store_matrix_sync") {
+             op_node != nullptr &&
+             op_node->name == "tirx.gpu_store_matrix_sync") {
     need_mma_h_ = true;
     ICHECK_EQ(op->args.size(), 8U);
     os << "nvcuda::wmma::store_matrix_sync(";
@@ -2028,7 +2026,8 @@ void CodeGenTileLangHIP::Dispatch_(const CallObj *op, std::ostream &os) {
         << "CodeGenTileLangHIP target is not set";
     int rdna_gen = tvm::tl::TargetGetRDNAGeneration(current_target_.value());
     ICHECK(rdna_gen == 11 || rdna_gen == 12)
-        << "Unsupported RDNA target for WMMA: " << current_target_.value()->str();
+        << "Unsupported RDNA target for WMMA: "
+        << current_target_.value()->str();
 
     std::string wmma_builtin = "__builtin_amdgcn_wmma_" + shape;
 
@@ -2254,7 +2253,8 @@ void CodeGenTileLangHIP::Dispatch_(const RegionStmtObj *op) {
                "panel_size)";
         func_name = static_cast<std::string>(name_node->value);
         panel_size = static_cast<int>(tl::IntImmVal(size_node));
-      } else if (auto arr = swizzle_val.value().try_cast<ffi::Array<ffi::Any>>();
+      } else if (auto arr =
+                     swizzle_val.value().try_cast<ffi::Array<ffi::Any>>();
                  arr.has_value() && arr.value().size() >= 2U) {
         if (const auto *s = arr.value()[0].as<StringImmObj>()) {
           func_name = static_cast<std::string>(s->value);

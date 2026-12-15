@@ -37,9 +37,9 @@
 #include "ascend/target_utils.h"
 #include "op/builtin.h"
 #include "op/operator.h"
+#include "op/tl_ops.h"
 #include "op/utils.h"
 #include "support/analyzer_context.h"
-#include "op/tl_ops.h"
 #include "support/prim_expr_utils.h"
 #include "transform/common/access_ptr_utils.h"
 #include "transform/common/assume.h"
@@ -165,8 +165,8 @@ std::optional<PrimExpr> ExtractBroadcastScalar(const PrimExpr &expr,
 }
 
 bool CanProveUnitStrideCastSafe(const PrimExpr &base, int lanes,
-                                 const PrimType &dst_elem_ty,
-                                 tl::AnalyzerContext &analyzer) {
+                                const PrimType &dst_elem_ty,
+                                tl::AnalyzerContext &analyzer) {
   PrimType src_ty = base.ty();
   if (src_ty == dst_elem_ty) {
     return true;
@@ -184,11 +184,10 @@ bool CanProveUnitStrideCastSafe(const PrimExpr &base, int lanes,
     if (src_bits > 64) {
       return false;
     }
-    int64_t src_max = (src_bits == 64)
-                          ? std::numeric_limits<int64_t>::max()
-                          : ((int64_t{1} << (src_bits - 1)) - 1);
-    if (!analyzer.CanProve(
-            base <= tl::MakeConst(src_ty, src_max - (lanes - 1)))) {
+    int64_t src_max = (src_bits == 64) ? std::numeric_limits<int64_t>::max()
+                                       : ((int64_t{1} << (src_bits - 1)) - 1);
+    if (!analyzer.CanProve(base <=
+                           tl::MakeConst(src_ty, src_max - (lanes - 1)))) {
       return false;
     }
     if (tl::IsUIntType(dst_elem_ty) &&
@@ -200,14 +199,13 @@ bool CanProveUnitStrideCastSafe(const PrimExpr &base, int lanes,
       return false;
     }
     int64_t src_max = static_cast<int64_t>((uint64_t{1} << src_bits) - 1);
-    if (!analyzer.CanProve(
-            base <= tl::MakeConst(src_ty, src_max - (lanes - 1)))) {
+    if (!analyzer.CanProve(base <=
+                           tl::MakeConst(src_ty, src_max - (lanes - 1)))) {
       return false;
     }
   }
-  if (dst_bits < src_bits ||
-      (dst_bits == src_bits && tl::IsUIntType(src_ty) &&
-       tl::IsIntType(dst_elem_ty))) {
+  if (dst_bits < src_bits || (dst_bits == src_bits && tl::IsUIntType(src_ty) &&
+                              tl::IsIntType(dst_elem_ty))) {
     if (tl::IsIntType(dst_elem_ty)) {
       int64_t dst_min = -(int64_t{1} << (dst_bits - 1));
       int64_t dst_max = (int64_t{1} << (dst_bits - 1)) - 1;
@@ -215,8 +213,8 @@ bool CanProveUnitStrideCastSafe(const PrimExpr &base, int lanes,
           !analyzer.CanProve(base >= tl::MakeConst(src_ty, dst_min))) {
         return false;
       }
-      if (!analyzer.CanProve(
-              base <= tl::MakeConst(src_ty, dst_max - (lanes - 1)))) {
+      if (!analyzer.CanProve(base <=
+                             tl::MakeConst(src_ty, dst_max - (lanes - 1)))) {
         return false;
       }
     } else {
@@ -224,8 +222,8 @@ bool CanProveUnitStrideCastSafe(const PrimExpr &base, int lanes,
         return false;
       }
       int64_t dst_max = static_cast<int64_t>((uint64_t{1} << dst_bits) - 1);
-      if (!analyzer.CanProve(
-              base <= tl::MakeConst(src_ty, dst_max - (lanes - 1)))) {
+      if (!analyzer.CanProve(base <=
+                             tl::MakeConst(src_ty, dst_max - (lanes - 1)))) {
         return false;
       }
     }
@@ -274,7 +272,7 @@ std::optional<LinearRamp> ExtractLinearRamp(const PrimExpr &expr,
     res.is_unit_stride = inner->is_unit_stride;
     if (inner->unit_stride_base.has_value() &&
         CanProveUnitStrideCastSafe(*inner->unit_stride_base, res.lanes,
-                                    dst_elem_ty, analyzer)) {
+                                   dst_elem_ty, analyzer)) {
       PrimExpr base = *inner->unit_stride_base;
       res.unit_stride_base =
           (base.ty() == dst_elem_ty) ? base : prim::cast(base, dst_elem_ty);
@@ -288,9 +286,9 @@ std::optional<LinearRamp> ExtractLinearRamp(const PrimExpr &expr,
   }
 
   if (const auto *add = expr.as<prim::AddObj>()) {
-    auto combine_add = [&](const PrimExpr &ramp_expr,
-                           const PrimExpr &bcast_expr)
-        -> std::optional<LinearRamp> {
+    auto combine_add =
+        [&](const PrimExpr &ramp_expr,
+            const PrimExpr &bcast_expr) -> std::optional<LinearRamp> {
       auto inner = ExtractLinearRamp(ramp_expr, analyzer);
       if (!inner.has_value()) {
         return std::nullopt;
@@ -920,8 +918,7 @@ Expr CodeGenTileLangAscend::UnwrapHandleCarrierReinterpret_(
       call != nullptr && call->op.same_as(tirx::reinterpret_op()) &&
       call->args.size() == 1U) {
     if (const auto *prim = call->ty.as<PrimTypeObj>();
-        prim != nullptr &&
-        ffi::GetRef<PrimType>(prim) == PrimType::UInt(64) &&
+        prim != nullptr && ffi::GetRef<PrimType>(prim) == PrimType::UInt(64) &&
         IsHandleExpr(call->args[0])) {
       return call->args[0];
     }
@@ -963,8 +960,8 @@ void CodeGenTileLangAscend::InitFuncState(const tirx::Function &f) {
             }
           }
           if (src != nullptr && (src->name.empty() || src->name == "v") &&
-              src->ty.as<PtrTypeObj>() != nullptr &&
-              !bind->var->name.empty() && bind->var->name != "v") {
+              src->ty.as<PtrTypeObj>() != nullptr && !bind->var->name.empty() &&
+              bind->var->name != "v") {
             preferred_ptr_names_.emplace(
                 src, static_cast<std::string>(bind->var->name));
           }
@@ -1225,9 +1222,8 @@ CodeGenTileLangAscend::CollectVFCaptures(const RegionStmtObj *op) const {
           << "` has unsupported dtype `" << dtype
           << "`. Only scalar int/uint/float/bool/handle are supported.";
     } else {
-      ICHECK(is_ptr)
-          << block_name << " capture variable `" << var
-          << "` has unsupported type `" << var->ty << "`";
+      ICHECK(is_ptr) << block_name << " capture variable `" << var
+                     << "` has unsupported type `" << var->ty << "`";
     }
 
     std::string resolved_name = resolve_capture_name(var);
@@ -1350,9 +1346,8 @@ void CodeGenTileLangAscend::EmitVFFunction(const RegionStmtObj *op,
     auto pit = vf_param_name.find(v.get());
     std::string vname =
         (pit != vf_param_name.end()) ? pit->second : resolve_var_name(v);
-    const bool is_ptr =
-        (v->ty.as<TensorTypeObj>() != nullptr) ||
-        (v->ty.as<PtrTypeObj>() != nullptr);
+    const bool is_ptr = (v->ty.as<TensorTypeObj>() != nullptr) ||
+                        (v->ty.as<PtrTypeObj>() != nullptr);
     if (!is_ptr) {
       PrintType(v->ty, decl_stream);
       decl_stream << " " << vname;
@@ -1507,9 +1502,8 @@ void CodeGenTileLangAscend::Dispatch_(const RegionStmtObj *op) {
         if (i != 0)
           stream << ", ";
         auto it = var_idmap_.find(captures[i].get());
-        stream << (it != var_idmap_.end()
-                       ? it->second
-                       : std::string(captures[i]->name));
+        stream << (it != var_idmap_.end() ? it->second
+                                          : std::string(captures[i]->name));
       }
       stream << ");\n";
       return;
@@ -1579,9 +1573,8 @@ void CodeGenTileLangAscend::Dispatch_(const RegionStmtObj *op) {
       for (size_t i = 0; i < captures.size(); ++i) {
         auto it = var_idmap_.find(captures[i].get());
         stream << ", "
-               << (it != var_idmap_.end()
-                       ? it->second
-                       : std::string(captures[i]->name));
+               << (it != var_idmap_.end() ? it->second
+                                          : std::string(captures[i]->name));
       }
       stream << ");\n";
       return;
@@ -1599,8 +1592,8 @@ void CodeGenTileLangAscend::Dispatch_(const RegionStmtObj *op) {
             unroll_factor_.insert_or_assign(GetRef<Var>(loop_var),
                                             GetRef<IntImm>(imm));
           } else if (auto factor = val.value().try_cast<int64_t>()) {
-            unroll_factor_.insert_or_assign(
-                GetRef<Var>(loop_var), IntImm(PrimType::Int(32), *factor));
+            unroll_factor_.insert_or_assign(GetRef<Var>(loop_var),
+                                            IntImm(PrimType::Int(32), *factor));
           }
         }
       }
@@ -1655,7 +1648,7 @@ void CodeGenTileLangAscend::Dispatch_(const RegionStmtObj *op) {
 }
 
 void CodeGenTileLangAscend::Dispatch_(const prim::BroadcastObj *op,
-                                       std::ostream &os) { // NOLINT(*)
+                                      std::ostream &os) { // NOLINT(*)
   PrimType op_ty = op->ty.as_or_throw<PrimType>();
   auto lanes_opt = tl::AsConstInt(op->lanes);
   ICHECK(lanes_opt.has_value()) << "Broadcast lanes must be constant";
@@ -1826,7 +1819,7 @@ void CodeGenTileLangAscend::Dispatch_(const prim::BroadcastObj *op,
 }
 
 void CodeGenTileLangAscend::Dispatch_(const prim::RampObj *op,
-                                       std::ostream &os) { // NOLINT(*)
+                                      std::ostream &os) { // NOLINT(*)
   PrimType op_ty = op->ty.as_or_throw<PrimType>();
   auto lanes_opt = tl::AsConstInt(op->lanes);
   ICHECK(lanes_opt.has_value()) << "Ramp lanes must be constant";
@@ -2076,8 +2069,7 @@ void CodeGenTileLangAscend::EmitPipeBarrier_(const CallObj *op) {
   }
 }
 
-void CodeGenTileLangAscend::EmitHardEventSync_(const CallObj *op,
-                                               bool notify) {
+void CodeGenTileLangAscend::EmitHardEventSync_(const CallObj *op, bool notify) {
   const char *intrinsic = notify ? "tl.ascend_set_flag" : "tl.ascend_wait_flag";
   ICHECK_EQ(op->args.size(), 2)
       << intrinsic
@@ -2093,8 +2085,7 @@ void CodeGenTileLangAscend::EmitHardEventSync_(const CallObj *op,
          << "));\n";
 }
 
-void CodeGenTileLangAscend::EmitCrossCoreSync_(const CallObj *op,
-                                               bool arrive) {
+void CodeGenTileLangAscend::EmitCrossCoreSync_(const CallObj *op, bool arrive) {
   const char *intrinsic = arrive ? "tl.ascend_cross_core_set_flag"
                                  : "tl.ascend_cross_core_wait_flag";
   ICHECK_EQ(op->args.size(), 3)
@@ -2513,7 +2504,7 @@ bool CodeGenTileLangAscend::EmitAscendMemoryCall_(const CallObj *op) {
 }
 
 void CodeGenTileLangAscend::Dispatch_(const prim::BitwiseNotObj *op,
-                                       std::ostream &os) {
+                                      std::ostream &os) {
   PrimType op_ty = op->ty.as_or_throw<PrimType>();
   if (op_ty.lanes() > 1) {
     RejectGenericVectorInSimd("bitwise Not", op_ty);
@@ -2547,8 +2538,7 @@ void CodeGenTileLangAscend::Dispatch_(const CallObj *op, std::ostream &os) {
   if (op->op.same_as(tirx::reinterpret_op())) {
     if (const auto *ptr_ty = op->ty.as<PtrTypeObj>()) {
       const auto *elem_prim = ptr_ty->element_type.as<PrimTypeObj>();
-      if (elem_prim != nullptr &&
-          ffi::GetRef<PrimType>(elem_prim).IsVoid() &&
+      if (elem_prim != nullptr && ffi::GetRef<PrimType>(elem_prim).IsVoid() &&
           ptr_ty->scope.name() == "global" && op->args.size() == 1U) {
         if (const auto *load = op->args[0].as<TensorLoadObj>()) {
           if (const auto *buf_var = load->source.as<VarObj>();
@@ -2812,10 +2802,10 @@ void CodeGenTileLangAscend::Dispatch_(const CallObj *op, std::ostream &os) {
             ramp.has_value()
                 ? ramp->lane_index(0)
                 : ExtractBroadcastScalar(index, lanes).value_or(index);
-        PrimExpr byte_idx =
-            lanes > 1 ? analyzer_.Simplify(tvm::floordiv(
-                            base, tl::MakeConst(base.ty(), lanes)))
-                      : base;
+        PrimExpr byte_idx = lanes > 1
+                                ? analyzer_.Simplify(tvm::floordiv(
+                                      base, tl::MakeConst(base.ty(), lanes)))
+                                : base;
         os << "(&(((";
         PrintStorageScope(mem_scope, os);
         os << "float4_e2m1x2_t*)" << GetVarID(buf_var) << ")[";
@@ -2858,10 +2848,9 @@ void CodeGenTileLangAscend::Dispatch_(const CallObj *op, std::ostream &os) {
     // flushes any SSA statements (e.g. from if_then_else) to this->stream
     // before returning the expression text, so they land ahead of the call
     // line instead of being injected into the argument list.
-    std::string ptr =
-        GetGmBypassPtr(load->ty.as_or_throw<PrimType>(),
-                       load->source.as_or_throw<TensorVar>().get(),
-                       load->indices[0]);
+    std::string ptr = GetGmBypassPtr(
+        load->ty.as_or_throw<PrimType>(),
+        load->source.as_or_throw<TensorVar>().get(), load->indices[0]);
     std::string value = this->PrintExpr(op->args[1]);
     this->PrintIndent();
     this->stream << "tl::write_gm_bypass_dcache(" << ptr << ", " << value
@@ -2920,8 +2909,8 @@ void CodeGenTileLangAscend::Dispatch_(const CallObj *op, std::ostream &os) {
   // --- SimdVF runtime tail predicate: (value, width) ---
   else if (op->op.same_as(tl::simd_update_mask())) {
     ICHECK_EQ(op->args.size(), 2);
-    int width = static_cast<int>(
-        tl::IntImmVal(op->args[1].as_or_throw<IntImm>()));
+    int width =
+        static_cast<int>(tl::IntImmVal(op->args[1].as_or_throw<IntImm>()));
     os << "simd_inst::update_mask_b" << width << "(";
     PrintExpr(op->args[0], os); // value
     os << ")";
@@ -2938,8 +2927,8 @@ void CodeGenTileLangAscend::Dispatch_(const CallObj *op, std::ostream &os) {
            op->op.same_as(tl::simd_pdintlv())) {
     ICHECK_EQ(op->args.size(), 3);
     const char *name = op->op.same_as(tl::simd_pintlv()) ? "pintlv" : "pdintlv";
-    int width = static_cast<int>(
-        tl::IntImmVal(op->args[2].as_or_throw<IntImm>()));
+    int width =
+        static_cast<int>(tl::IntImmVal(op->args[2].as_or_throw<IntImm>()));
     os << "simd_inst::" << name << "_b" << width << "(";
     PrintExpr(op->args[0], os); // src0
     os << ", ";
@@ -3013,7 +3002,7 @@ void CodeGenTileLangAscend::Dispatch_(const CallObj *op, std::ostream &os) {
     os << "simd_inst::vci<";
     PrintType(elem, os);
     os << ">(";
-    PrintExpr(op->args[0], os);                                           // index
+    PrintExpr(op->args[0], os);                                       // index
     os << ", " << op->args[1].as_or_throw<StringImm>()->value << ")"; // order
   }
   // --- SimdVF compare: (src0, src1, mask, op) -> vcmp_<op>(...) ---
@@ -3050,8 +3039,8 @@ void CodeGenTileLangAscend::Dispatch_(const CallObj *op, std::ostream &os) {
   else if (op->op.same_as(tl::simd_pair_get())) {
     ICHECK_EQ(op->args.size(), 2);
     PrintExpr(op->args[0], os); // pair
-    int idx = static_cast<int>(
-        tl::IntImmVal(op->args[1].as_or_throw<IntImm>()));
+    int idx =
+        static_cast<int>(tl::IntImmVal(op->args[1].as_or_throw<IntImm>()));
     os << (idx == 0 ? ".v0" : ".v1");
   }
   // --- SimdVF register pack: (src, part) ---
@@ -3243,10 +3232,9 @@ void CodeGenTileLangAscend::Dispatch_(const CallObj *op, std::ostream &os) {
   else if (op->op.same_as(tl::simd_vsstb())) {
     ICHECK(op->args.size() == 4 || op->args.size() == 5);
     bool post_update = op->args.size() == 5;
-    const bool ret_is_handle =
-        op->ty.as<PtrTypeObj>() != nullptr ||
-        (op->ty.as<PrimTypeObj>() != nullptr &&
-         IsPrimHandle(op->ty.as_or_throw<PrimType>()));
+    const bool ret_is_handle = op->ty.as<PtrTypeObj>() != nullptr ||
+                               (op->ty.as<PrimTypeObj>() != nullptr &&
+                                IsPrimHandle(op->ty.as_or_throw<PrimType>()));
     ICHECK_EQ(ret_is_handle, post_update);
     PrimType dtype = tl::ElementOf(op->args[0]->ty.as_or_throw<PrimType>());
     // Capture operands first so SSA temporaries (e.g. from reinterpret) are
@@ -3258,8 +3246,8 @@ void CodeGenTileLangAscend::Dispatch_(const CallObj *op, std::ostream &os) {
     if (post_update) {
       // Keep POST_UPDATE as an expression so the frontend can write the
       // advanced pointer back into its mutable handle carrier.
-      std::string post = static_cast<std::string>(
-          op->args[4].as_or_throw<StringImm>()->value);
+      std::string post =
+          static_cast<std::string>(op->args[4].as_or_throw<StringImm>()->value);
       ICHECK_EQ(post, "POST_UPDATE");
       os << "simd_inst::vsstb(" << src << ", (__ubuf__ " << CCEUBufType(dtype)
          << "*)" << base << ", " << stride << ", " << mask << ", " << post
@@ -3295,7 +3283,7 @@ void CodeGenTileLangAscend::Dispatch_(const CallObj *op, std::ostream &os) {
     os << ">(";
     PrintExpr(op->args[0], os); // scalar
     os << ", ";
-    PrintExpr(op->args[1], os); // mask
+    PrintExpr(op->args[1], os);                                       // mask
     os << ", " << op->args[2].as_or_throw<StringImm>()->value << ")"; // mode
   }
   // --- SimdVF cast: (src, mask, ...extra) ---
@@ -3408,7 +3396,7 @@ void CodeGenTileLangAscend::Dispatch_(const CallObj *op, std::ostream &os) {
 }
 
 void CodeGenTileLangAscend::Dispatch_(const prim::NotObj *op,
-                                       std::ostream &os) {
+                                      std::ostream &os) {
   PrimType op_ty = op->ty.as_or_throw<PrimType>();
   if (op_ty.lanes() > 1) {
     RejectGenericVectorInSimd("Not", op_ty);
@@ -3438,7 +3426,7 @@ std::string CodeGenTileLangAscend::GetGmBypassPtr(const PrimType &dtype,
 }
 
 void CodeGenTileLangAscend::Dispatch_(const TensorLoadObj *op,
-                                       std::ostream &os) {
+                                      std::ostream &os) {
   PrimType value_dtype = op->ty.as_or_throw<PrimType>();
   TensorVar buf = op->source.as_or_throw<TensorVar>();
   const VarObj *buf_var = buf.get();
@@ -3548,8 +3536,8 @@ void CodeGenTileLangAscend::EmitScalarizedLoad(const TensorLoadObj *op,
         ramp.has_value()
             ? ramp->lane_index(i)
             : (broadcast_scalar.has_value() ? *broadcast_scalar : index);
-    std::string lane_ref = GetBufferRef(elem_dtype, buf.get(),
-                                        analyzer_.Simplify(lane_index));
+    std::string lane_ref =
+        GetBufferRef(elem_dtype, buf.get(), analyzer_.Simplify(lane_index));
     init << lane_ref;
   }
   init << "}";
@@ -3564,10 +3552,9 @@ void CodeGenTileLangAscend::Dispatch_(const TensorStoreObj *op) {
   {
     auto scope_it = alloc_storage_scope_.find(buf_var);
     std::string buffer_scope(buf.scope().name());
-    bool is_local_var_scope =
-        buffer_scope == "local.var" ||
-        (scope_it != alloc_storage_scope_.end() &&
-         scope_it->second.name() == "local.var");
+    bool is_local_var_scope = buffer_scope == "local.var" ||
+                              (scope_it != alloc_storage_scope_.end() &&
+                               scope_it->second.name() == "local.var");
     if (is_local_var_scope && IsHandleLocalVar(buf_var, element_dtype)) {
       ICHECK_EQ(op->indices.size(), 1U);
       Expr unwrapped = UnwrapHandleCarrierReinterpret_(op->value);
@@ -3595,11 +3582,11 @@ void CodeGenTileLangAscend::Dispatch_(const TensorStoreObj *op) {
     const auto *broadcast_index = index_expr.as<prim::BroadcastObj>();
     auto scope_it = alloc_storage_scope_.find(buf_var);
     std::string buffer_scope(buf.scope().name());
-    bool is_local_scope =
-        buffer_scope == "local" || buffer_scope == "local.var" ||
-        (scope_it != alloc_storage_scope_.end() &&
-         (scope_it->second.name() == "local" ||
-          scope_it->second.name() == "local.var"));
+    bool is_local_scope = buffer_scope == "local" ||
+                          buffer_scope == "local.var" ||
+                          (scope_it != alloc_storage_scope_.end() &&
+                           (scope_it->second.name() == "local" ||
+                            scope_it->second.name() == "local.var"));
     if (broadcast_index && is_local_scope) {
       auto lanes_opt = tl::AsConstInt(broadcast_index->lanes);
       if (lanes_opt.has_value() && value_dtype.lanes() == *lanes_opt) {
@@ -3711,8 +3698,7 @@ bool CodeGenTileLangAscend::EmitScalarizedStore(const TensorStoreObj *op) {
     ICHECK(ramp.has_value() && ramp->unit_stride_base.has_value());
     PrimExpr base = *ramp->unit_stride_base;
     TensorStore normalized(
-        buf,
-        {prim::Ramp(base, tl::MakeOne(base.ty()), lanes, op->loc)},
+        buf, {prim::Ramp(base, tl::MakeOne(base.ty()), lanes, op->loc)},
         op->value, op->loc);
     CodeGenC::Dispatch_(normalized.get());
     return true;
@@ -3742,7 +3728,7 @@ bool CodeGenTileLangAscend::EmitScalarizedStore(const TensorStoreObj *op) {
 }
 
 void CodeGenTileLangAscend::Dispatch_(const prim::SelectObj *op,
-                                       std::ostream &os) { // NOLINT(*)
+                                      std::ostream &os) { // NOLINT(*)
   PrimType cond_ty = op->condition.ty();
   PrimType op_ty = op->ty.as_or_throw<PrimType>();
   if (!cond_ty.IsFixedLengthVector()) {
@@ -3784,7 +3770,7 @@ void CodeGenTileLangAscend::Dispatch_(const prim::SelectObj *op,
 }
 
 void CodeGenTileLangAscend::Dispatch_(const prim::ShuffleObj *op,
-                                       std::ostream &os) { // NOLINT(*)
+                                      std::ostream &os) { // NOLINT(*)
   PrimType op_ty = op->ty.as_or_throw<PrimType>();
   for (const PrimExpr &vector : op->vectors) {
     if (vector.ty().lanes() > 1) {
@@ -3903,7 +3889,7 @@ void CodeGenTileLangAscend::Dispatch_(const SeqStmtObj *op) {
 }
 
 void CodeGenTileLangAscend::DispatchAllocTensorAscend_(const BindObj *op,
-                                                        const CallObj *call) {
+                                                       const CallObj *call) {
   TensorType tensor_ty = call->ty_args[0].as_or_throw<TensorType>();
   TensorVar buffer = op->var.as_or_throw<TensorVar>();
   runtime::MemoryScope mem_scope = tensor_ty->scope;
@@ -4217,7 +4203,7 @@ inline void PrintConst(const FloatImmObj *op, std::ostream &os,
 }
 
 void CodeGenTileLangAscend::Dispatch_(const FloatImmObj *op,
-                                       std::ostream &os) { // NOLINT(*)
+                                      std::ostream &os) { // NOLINT(*)
   PrintConst(op, os, this);
 }
 
@@ -4454,12 +4440,12 @@ void CodeGenTileLangAscend::EmitCast_(const PrimExpr &value,
 }
 
 void CodeGenTileLangAscend::Dispatch_(const prim::CastObj *op,
-                                       std::ostream &os) { // NOLINT(*)
+                                      std::ostream &os) { // NOLINT(*)
   EmitCast_(op->value, op->ty.as_or_throw<PrimType>(), os);
 }
 
 void CodeGenTileLangAscend::Dispatch_(const VarObj *op,
-                                       std::ostream &os) { // NOLINT(*)
+                                      std::ostream &os) { // NOLINT(*)
   // block_idx / blockIdx.* / threadIdx.* map to ASC thread builtins,
   // which are unsigned (uint32). The IR binds them to a signed-int loop var
   // (IterVar forbids a uint var, see materialize_kernel_launch.cc). Without a
@@ -4473,8 +4459,7 @@ void CodeGenTileLangAscend::Dispatch_(const VarObj *op,
     if (const auto *prim = op->ty.as<PrimTypeObj>()) {
       PrimType dtype = ffi::GetRef<PrimType>(prim);
       if (tl::IsIntType(dtype) &&
-          (it->second == "block_idx" ||
-           it->second.rfind("blockIdx.", 0) == 0 ||
+          (it->second == "block_idx" || it->second.rfind("blockIdx.", 0) == 0 ||
            it->second.rfind("threadIdx.", 0) == 0)) {
         os << "((";
         PrintType(dtype, os);

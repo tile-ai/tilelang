@@ -61,9 +61,7 @@ def _count_attrs_and_calls(func):
 
 def _collect_call_annotation_values(root, op_name, annotation_key):
     return [
-        call.attrs[annotation_key]
-        for call in collect_calls(root, op=op_name)
-        if call.attrs is not None and annotation_key in call.attrs
+        call.attrs[annotation_key] for call in collect_calls(root, op=op_name) if call.attrs is not None and annotation_key in call.attrs
     ]
 
 

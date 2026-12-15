@@ -41,9 +41,9 @@
 #include "ascend/op/copy.h"
 #include "ascend/op/utils.h"
 #include "op/copy.h"
+#include "op/tl_ops.h"
 #include "op/utils.h"
 #include "support/check.h"
-#include "op/tl_ops.h"
 #include "support/prim_expr_utils.h"
 #include "transform/common/attr.h"
 
@@ -72,8 +72,8 @@ Expr RewriteRegion(const Expr &region_expr, int split_axis,
     new_ranges.reserve(ranges.size());
     for (size_t dimension = 0; dimension < ranges.size(); ++dimension) {
       if (static_cast<int>(dimension) == split_axis) {
-        new_ranges.push_back(
-            Range::FromMinExtent(ranges[dimension]->begin + offset, split_extent));
+        new_ranges.push_back(Range::FromMinExtent(
+            ranges[dimension]->begin + offset, split_extent));
       } else {
         new_ranges.push_back(ranges[dimension]);
       }
@@ -104,8 +104,8 @@ Expr RewriteRegion(const Expr &region_expr, int split_axis,
               region_call->attrs, region_call->ty_args, region_call->loc);
 }
 
-Optional<Attrs>
-StripDualCopyAnnotations(const Optional<Attrs> &attrs, bool strip_double) {
+Optional<Attrs> StripDualCopyAnnotations(const Optional<Attrs> &attrs,
+                                         bool strip_double) {
   Map<String, ffi::Any> annotations = GetCallAnnotations(nullptr);
   if (attrs.has_value()) {
     if (const auto *dict = attrs.value().as<DictAttrsObj>()) {
@@ -183,7 +183,8 @@ void ValidateStaticSplitConstraints(const AscendCopy &copy, DualCopyPath path,
   int source_axis = SplitAxis(copy->src_range, dual_control, path);
   int destination_axis = SplitAxis(copy->dst_range, dual_control, path);
   auto source_extent = AsConstInt(copy->src_range[source_axis]->extent);
-  auto destination_extent = AsConstInt(copy->dst_range[destination_axis]->extent);
+  auto destination_extent =
+      AsConstInt(copy->dst_range[destination_axis]->extent);
   if (!source_extent.has_value() || !destination_extent.has_value())
     return;
 
@@ -315,9 +316,8 @@ private:
       sid_extent_ = std::nullopt;
       Stmt inner = std::move(body_res).ValueOrUnchanged(ffi::GetRef<Stmt>(op));
       return Stmt(RegionStmt(tirx::launch_thread_op(),
-                             {StringImm("cthread"), extent}, {sid},
-                             DictAttrs(), SeqStmt(std::move(inner)), {},
-                             op->loc));
+                             {StringImm("cthread"), extent}, {sid}, DictAttrs(),
+                             SeqStmt(std::move(inner)), {}, op->loc));
     }
 
     return StmtExprMutator::Mutate_(op, mode);
@@ -371,18 +371,16 @@ private:
     int destination_axis = SplitAxis(copy->dst_range, dual_control, path);
     if (path == DualCopyPath::kSoftwareGMToUB) {
       PrimExpr split_extent = copy->dst_range[destination_axis]->extent;
-      PrimExpr sid_expr =
-          sid.as_or_throw<PrimExpr>();
+      PrimExpr sid_expr = sid.as_or_throw<PrimExpr>();
       if (sid_expr.ty() != split_extent.ty()) {
         sid_expr = prim::cast(sid_expr, split_extent.ty());
       }
       Expr source = RewriteRegion(call->args[0], source_axis,
                                   sid_expr * split_extent, split_extent);
-      return Stmt(Evaluate(
-          Call(call->ty, call->op, {source, call->args[1]},
-               StripDualCopyAnnotations(call->attrs, false), call->ty_args,
-               call->loc),
-          evaluate->loc));
+      return Stmt(Evaluate(Call(call->ty, call->op, {source, call->args[1]},
+                                StripDualCopyAnnotations(call->attrs, false),
+                                call->ty_args, call->loc),
+                           evaluate->loc));
     }
 
     PrimExpr split_extent = copy->src_range[source_axis]->extent;
@@ -392,11 +390,10 @@ private:
     }
     Expr destination = RewriteRegion(call->args[1], destination_axis,
                                      sid_expr * split_extent, split_extent);
-    return Stmt(Evaluate(
-        Call(call->ty, call->op, {call->args[0], destination},
-             StripDualCopyAnnotations(call->attrs, true), call->ty_args,
-             call->loc),
-        evaluate->loc));
+    return Stmt(Evaluate(Call(call->ty, call->op, {call->args[0], destination},
+                              StripDualCopyAnnotations(call->attrs, true),
+                              call->ty_args, call->loc),
+                         evaluate->loc));
   }
 
   Var RequireSid(const Call &call) const {

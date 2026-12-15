@@ -39,9 +39,9 @@
 #include "op/gemm.h"
 #include "op/gemm_blockscaled.h"
 #include "op/operator.h"
+#include "op/tl_ops.h"
 #include "op/utils.h"
 #include "support/check.h"
-#include "op/tl_ops.h"
 #include "support/prim_expr_utils.h"
 #include "transform/common/attr.h"
 #include "transform/common/mbarrier.h"
@@ -156,8 +156,7 @@ private:
 
 using BufferDataToBufferMap =
     std::unordered_map<Var, TensorVar, ObjectPtrHash, ObjectPtrEqual>;
-using BufferSet =
-    std::unordered_set<TensorVar, ObjectPtrHash, ObjectPtrEqual>;
+using BufferSet = std::unordered_set<TensorVar, ObjectPtrHash, ObjectPtrEqual>;
 using VarSet = std::unordered_set<Var, ObjectPtrHash, ObjectPtrEqual>;
 using StmtRewriteMap =
     std::unordered_map<Stmt, Stmt, ObjectPtrHash, ObjectPtrEqual>;
@@ -208,9 +207,9 @@ void MergeLocalAccessSummary(LocalAccessSummary *dst,
 TensorVar CloneBranchPrivateBuffer(const TensorVar &buffer,
                                    const std::string &suffix) {
   TensorType old_ty = buffer.ty();
-  runtime::MemoryScope new_scope =
-      IsFragmentBuffer(buffer) ? runtime::MemoryScope::Get("local")
-                               : old_ty->scope;
+  runtime::MemoryScope new_scope = IsFragmentBuffer(buffer)
+                                       ? runtime::MemoryScope::Get("local")
+                                       : old_ty->scope;
   TensorType new_ty(old_ty->shape, old_ty->dtype, new_scope,
                     old_ty->data_alignment, old_ty->layout, old_ty->loc);
   return TensorVar(String(std::string(buffer->name) + suffix),
@@ -775,8 +774,8 @@ struct PreludeTmaLoadPlan {
   int wait_pos{-1};
 };
 
-BufferDataAccessInfo
-AnalyzeBufferDataAccess(const Stmt &stmt, const Var &buffer_data) {
+BufferDataAccessInfo AnalyzeBufferDataAccess(const Stmt &stmt,
+                                             const Var &buffer_data) {
   class BufferDataAccessDetector : public StmtExprVisitor {
   public:
     using StmtExprVisitor::Visit;
@@ -884,9 +883,8 @@ CollectPreludeStmtsToPipelineLoopImpl(const Stmt &stmt,
     return CollectPreludeStmtsToPipelineLoopImpl(region->body, pipeline_loop);
   }
   if (const auto *if_node = stmt.as<IfObj>()) {
-    Optional<Array<Stmt>> then_prelude =
-        CollectPreludeStmtsToPipelineLoopImpl(if_node->then_case,
-                                              pipeline_loop);
+    Optional<Array<Stmt>> then_prelude = CollectPreludeStmtsToPipelineLoopImpl(
+        if_node->then_case, pipeline_loop);
     if (then_prelude.has_value()) {
       return then_prelude;
     }
@@ -1250,13 +1248,14 @@ private:
                         loop_body_condition, pipeline_under_outer_for);
   }
 
-  Stmt BuildWSBlock(
-      const RegionStmt &orig_region, const For &pipeline_loop, int num_stages,
-      const Array<Stmt> &flat_stmts, const std::vector<TileStmtKind> &kinds,
-      const std::vector<std::pair<Var, Expr>> &outer_leading_bindings,
-      const std::vector<std::pair<Var, Expr>> &inner_leading_bindings,
-      Optional<PrimExpr> loop_body_condition = std::nullopt,
-      bool pipeline_under_outer_for = false) {
+  Stmt
+  BuildWSBlock(const RegionStmt &orig_region, const For &pipeline_loop,
+               int num_stages, const Array<Stmt> &flat_stmts,
+               const std::vector<TileStmtKind> &kinds,
+               const std::vector<std::pair<Var, Expr>> &outer_leading_bindings,
+               const std::vector<std::pair<Var, Expr>> &inner_leading_bindings,
+               Optional<PrimExpr> loop_body_condition = std::nullopt,
+               bool pipeline_under_outer_for = false) {
     PrimVar loop_var = pipeline_loop->var;
     PrimExpr loop_begin = pipeline_loop->begin;
     PrimExpr loop_end = pipeline_loop->end;
@@ -1274,10 +1273,9 @@ private:
     PrimExpr two = MakeConst(linear_idx.ty(), 2);
     PrimExpr parity_raw =
         prim::FloorMod(prim::FloorDiv(linear_idx, stages), two);
-    PrimExpr base_parity_expr =
-        parity_raw.ty() == PrimType::Int(32)
-            ? parity_raw
-            : prim::cast(parity_raw, PrimType::Int(32));
+    PrimExpr base_parity_expr = parity_raw.ty() == PrimType::Int(32)
+                                    ? parity_raw
+                                    : prim::cast(parity_raw, PrimType::Int(32));
 
     bool needs_phase_counter =
         loop_body_condition.has_value() || pipeline_under_outer_for;
@@ -1589,10 +1587,9 @@ private:
       int wait_pos = prelude_tma_plans[i].wait_pos;
       ICHECK_GE(wait_pos, 0);
       ICHECK_LT(wait_pos, static_cast<int>(consumer_compute_stmts.size()));
-      prelude_waits_before_consumer[wait_pos].push_back(
-          If(prelude_wait_guard,
-             SeqStmt(MakeParityWait(barrier_buf, barrier_id,
-                                    IntImm::Int32(0)))));
+      prelude_waits_before_consumer[wait_pos].push_back(If(
+          prelude_wait_guard,
+          SeqStmt(MakeParityWait(barrier_buf, barrier_id, IntImm::Int32(0)))));
     }
 
     // --- Build producer body ---
@@ -1648,16 +1645,16 @@ private:
             producer_is_single_warp &&
             (!can_merge_tma_barriers || tma_idx == last_tma_idx);
 
-        Call tma_call = (tile_op.defined() && tile_op.as<CopyNode>())
-                            ? RewriteCopyToTmaCopy(tile_call, barrier_buf, fwd_id)
-                            : AnnotateTileOpBarrier(tile_call, barrier_buf,
-                                                    fwd_id);
+        Call tma_call =
+            (tile_op.defined() && tile_op.as<CopyNode>())
+                ? RewriteCopyToTmaCopy(tile_call, barrier_buf, fwd_id)
+                : AnnotateTileOpBarrier(tile_call, barrier_buf, fwd_id);
         if (emit_arrive_on_this) {
           Map<String, Any> annos = GetCallAnnotations(tma_call.get());
           annos.Set("emit_arrive", IntImm::Int32(1));
-          tma_call = Call(tma_call->ty, tma_call->op, tma_call->args,
-                          MakeCallAttrs(annos), tma_call->ty_args,
-                          tma_call->loc);
+          tma_call =
+              Call(tma_call->ty, tma_call->op, tma_call->args,
+                   MakeCallAttrs(annos), tma_call->ty_args, tma_call->loc);
         }
         producer_stmts.push_back(Evaluate(std::move(tma_call)));
         ++tma_idx;
@@ -1676,9 +1673,9 @@ private:
         if (!has_async_producer) {
           producer_stmts.push_back(MakeArriveBarrier(barrier_buf, fwd_id));
         } else if (!has_producer_prefix) {
-          producer_stmts.push_back(Evaluate(
-              Call(PrimType::Void(), tl::ptx_cp_async_barrier_noinc(),
-                   {MakeBarrierRef(barrier_buf, fwd_id)})));
+          producer_stmts.push_back(
+              Evaluate(Call(PrimType::Void(), tl::ptx_cp_async_barrier_noinc(),
+                            {MakeBarrierRef(barrier_buf, fwd_id)})));
         } else {
           producer_stmts.push_back(
               Evaluate(Call(PrimType::Void(), tl::ptx_cp_async_barrier(),
@@ -1758,12 +1755,10 @@ private:
       return SeqStmt(std::move(seq));
     };
 
-    SeqStmt producer_body =
-        prepend_bindings(SeqStmt(std::move(producer_stmts)),
-                         inner_leading_bindings);
-    SeqStmt consumer_body =
-        prepend_bindings(SeqStmt(std::move(consumer_stmts)),
-                         inner_leading_bindings);
+    SeqStmt producer_body = prepend_bindings(SeqStmt(std::move(producer_stmts)),
+                                             inner_leading_bindings);
+    SeqStmt consumer_body = prepend_bindings(SeqStmt(std::move(consumer_stmts)),
+                                             inner_leading_bindings);
 
     if (loop_body_condition.has_value()) {
       producer_body = SeqStmt(If(loop_body_condition.value(), producer_body));
@@ -1818,10 +1813,9 @@ private:
           consumer_phase_counter->WrapLoopWithAlloc(final_consumer_loop);
     }
 
-    PrimExpr typed_prod_ext =
-        producer_extent.ty() == tx.ty()
-            ? producer_extent
-            : prim::cast(producer_extent, tx.ty());
+    PrimExpr typed_prod_ext = producer_extent.ty() == tx.ty()
+                                  ? producer_extent
+                                  : prim::cast(producer_extent, tx.ty());
 
     Stmt rewritten_producer = final_producer_loop;
     if (producer_is_single_warp) {
@@ -1854,9 +1848,8 @@ private:
         IntImm::Int32(static_cast<int>(*cons_ext_imm))};
 
     Stmt dummy_ws = MakeWSScopeRegion(
-        ws_partition,
-        If(tx < typed_prod_ext, SeqStmt(rewritten_producer),
-           SeqStmt(rewritten_consumer)));
+        ws_partition, If(tx < typed_prod_ext, SeqStmt(rewritten_producer),
+                         SeqStmt(rewritten_consumer)));
     Optional<Stmt> replaced = ReplacePipelineLoopInStmt(
         orig_region->body, pipeline_loop, dummy_ws, typed_prod_ext);
     ICHECK(replaced.has_value())
@@ -1887,10 +1880,9 @@ private:
             LocalAccessCollector::Collect(stmt, buffer_data_to_buffer_));
       }
       for (const auto &guard : guarded_producer_prelude_) {
-        MergeLocalAccessSummary(
-            &producer_access,
-            LocalAccessCollector::Collect(guard->then_case,
-                                          buffer_data_to_buffer_));
+        MergeLocalAccessSummary(&producer_access,
+                                LocalAccessCollector::Collect(
+                                    guard->then_case, buffer_data_to_buffer_));
       }
       auto maybe_clone = [&](const TensorVar &buffer) {
         if (!buffer.defined() ||
@@ -1988,8 +1980,8 @@ private:
                           .ValueOrUnchanged(replaced_stmt);
     }
 
-    Stmt new_block_body = SinkGuardedConsumerPostlude::Rewrite(
-        replaced_stmt, tx, typed_prod_ext);
+    Stmt new_block_body =
+        SinkGuardedConsumerPostlude::Rewrite(replaced_stmt, tx, typed_prod_ext);
 
     // Prepend newly allocated TensorVar declarations at the top of the
     // kernel_root region so they strictly dominate all uses.
@@ -2025,11 +2017,11 @@ private:
     num_threads_ = consumer_extent + producer_extent;
     ws_transformed_ = true;
 
-    return RegionStmt(orig_region->op, orig_region->args,
-                      orig_region->body_params, DictAttrs(std::move(ann)),
-                      SeqStmt(std::move(final_region_stmts),
-                              orig_region->body->loc),
-                      orig_region->result_vars, orig_region->loc);
+    return RegionStmt(
+        orig_region->op, orig_region->args, orig_region->body_params,
+        DictAttrs(std::move(ann)),
+        SeqStmt(std::move(final_region_stmts), orig_region->body->loc),
+        orig_region->result_vars, orig_region->loc);
   }
 
   class PipelineLoopFinder : public StmtExprVisitor {
@@ -2143,7 +2135,8 @@ private:
       return true;
     }
 
-    bool IsGuardedConsumerStmt(const Stmt &stmt, Optional<SeqStmt> *body) const {
+    bool IsGuardedConsumerStmt(const Stmt &stmt,
+                               Optional<SeqStmt> *body) const {
       const auto *if_node = stmt.as<IfObj>();
       if (!if_node || if_node->else_case.has_value()) {
         return false;
@@ -2163,8 +2156,7 @@ private:
       return true;
     }
 
-    static SeqStmt AppendToSeq(const SeqStmt &stmt,
-                               const Array<Stmt> &suffix) {
+    static SeqStmt AppendToSeq(const SeqStmt &stmt, const Array<Stmt> &suffix) {
       if (suffix.empty()) {
         return stmt;
       }
@@ -2358,8 +2350,8 @@ private:
 
     Stmt GuardConsumerOnly(const Stmt &stmt) const {
       PrimVar tx = rewriter_->thread_var_.value();
-      Stmt rewritten = PCThreadIdxRewriter::Rewrite(
-          stmt, tx, tx - producer_extent_);
+      Stmt rewritten =
+          PCThreadIdxRewriter::Rewrite(stmt, tx, tx - producer_extent_);
       return If(tx >= producer_extent_, SeqStmt(std::move(rewritten)));
     }
 
@@ -2448,19 +2440,18 @@ private:
           continue;
         }
         auto build_producer_stmt = [&](const Stmt &s) -> Stmt {
-          Stmt prod_stmt =
-              rewriter_->producer_prelude_var_remap_.empty()
-                  ? s
-                  : SubstituteStmtWithCallAttrs(
-                        s, rewriter_->producer_prelude_var_remap_);
+          Stmt prod_stmt = rewriter_->producer_prelude_var_remap_.empty()
+                               ? s
+                               : SubstituteStmtWithCallAttrs(
+                                     s, rewriter_->producer_prelude_var_remap_);
           if (duplicated) {
             Stmt renewed = RenewStmtDefs(prod_stmt);
             if (const auto *orig_bind = prod_stmt.as<BindObj>()) {
               if (const auto *new_bind = renewed.as<BindObj>()) {
                 if (!new_bind->var.same_as(orig_bind->var)) {
                   if (auto new_pv = new_bind->var.as<PrimExpr>()) {
-                    rewriter_->producer_prelude_var_remap_.Set(
-                        orig_bind->var, new_pv.value());
+                    rewriter_->producer_prelude_var_remap_.Set(orig_bind->var,
+                                                               new_pv.value());
                   }
                 }
               }
@@ -2695,8 +2686,8 @@ tvm::transform::Pass ProducerConsumerWarpSpecialized() {
       DLOG(WARNING) << "[WS] rewriter did not fire, falling back";
       auto stripper = ffi::make_object<StripPipelineAnnotation>();
       auto stripped = stripper->Mutate(
-          original_f->body, original_f.unique() ? InplaceMode::kAllow
-                                                : InplaceMode::kDisallow);
+          original_f->body,
+          original_f.unique() ? InplaceMode::kAllow : InplaceMode::kDisallow);
       if (!stripped.UnchangedOrSameAs(original_f->body)) {
         original_f.CopyOnWrite()->body = std::move(stripped).ValueUnchecked();
       }

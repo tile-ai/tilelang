@@ -113,7 +113,7 @@ PrimExpr ForExtent(const ForObj *op) {
 /*! \brief Per-tensor access census: shallowest in-nest depth of plain
  * loads/stores, owning annotated nest(s), and outside/opaque/store flags. */
 class GridAccessAnalysis : public StmtExprVisitor {
- public:
+public:
   using StmtExprVisitor::Visit;
   using StmtExprVisitor::Visit_;
 
@@ -189,7 +189,7 @@ class GridAccessAnalysis : public StmtExprVisitor {
             non_restrict_data_.count(root_rhs));
   }
 
- private:
+private:
   Optional<VisitInterrupt> Visit_(const ForObj *op) override {
     bool grid = HasGridAnnotation(op);
     if (grid) {
@@ -237,7 +237,8 @@ class GridAccessAnalysis : public StmtExprVisitor {
       }
       Touch(data);
       for (const PrimExpr &idx : op->indices) {
-        if (auto r = Visit(idx)) return r;
+        if (auto r = Visit(idx))
+          return r;
       }
       return Visit(op->value);
     }
@@ -248,7 +249,8 @@ class GridAccessAnalysis : public StmtExprVisitor {
     if (const auto *src_var = op->source.as<VarObj>()) {
       Touch(ResolveAlias(GetRef<Var>(src_var)));
       for (const PrimExpr &idx : op->indices) {
-        if (auto r = Visit(idx)) return r;
+        if (auto r = Visit(idx))
+          return r;
       }
       return std::nullopt;
     }
@@ -277,10 +279,12 @@ class GridAccessAnalysis : public StmtExprVisitor {
           }
         }
         for (const PrimExpr &idx : load->indices) {
-          if (auto r = Visit(idx)) return r;
+          if (auto r = Visit(idx))
+            return r;
         }
         for (size_t i = 1; i < op->args.size(); ++i) {
-          if (auto r = Visit(op->args[i])) return r;
+          if (auto r = Visit(op->args[i]))
+            return r;
         }
         return std::nullopt;
       }
@@ -354,7 +358,7 @@ PrimExpr ScalarizedIndex(const PrimExpr &index,
 /*! \brief Normalize lossless integer variable casts for DetectIterMap.
  * Narrowing is allowed only when the bound fits the destination dtype. */
 class CastVarFreshener : public StmtExprMutator {
- public:
+public:
   using StmtExprMutator::Mutate;
   using StmtExprMutator::Mutate_;
 
@@ -402,7 +406,7 @@ class CastVarFreshener : public StmtExprMutator {
     return StmtExprMutator::Mutate_(op, inplace_mode);
   }
 
- private:
+private:
   AnalyzerContext *analyzer_;
   bool valid_ = true;
   std::unordered_map<Var, PrimVar, ObjectPtrHash, ObjectPtrEqual> fresh_;
@@ -448,15 +452,15 @@ bool ProveInjectiveIndex(const PrimExpr &index,
       norm_ranges.Set(var, range);
     }
   }
-  auto res = sym::DetectIterMap({normalized}, norm_ranges,
-                                /*predicate=*/IntImm::Bool(true),
-                                sym::IterMapLevel::Bijective,
-                                analyzer.RawAnalyzer());
+  auto res =
+      sym::DetectIterMap({normalized}, norm_ranges,
+                         /*predicate=*/IntImm::Bool(true),
+                         sym::IterMapLevel::Bijective, analyzer.RawAnalyzer());
   return res->errors.empty();
 }
 
 class SameBufferLoadFinder : public StmtExprVisitor {
- public:
+public:
   using StmtExprVisitor::Visit;
   using StmtExprVisitor::Visit_;
 
@@ -475,7 +479,7 @@ class SameBufferLoadFinder : public StmtExprVisitor {
 
   bool found{false};
 
- private:
+private:
   const GridAccessAnalysis &analysis_;
   const VarObj *target_;
 };
@@ -608,7 +612,7 @@ std::optional<size_t> FullRewriteScope(const TensorStore &op,
  * covering loop completes, and never propagate it out of a possibly empty
  * loop or conditional region. */
 class IterationPrivacyChecker : public StmtExprVisitor {
- public:
+public:
   using StmtExprVisitor::Visit;
   using StmtExprVisitor::Visit_;
 
@@ -619,7 +623,7 @@ class IterationPrivacyChecker : public StmtExprVisitor {
     return reads_previous_.count(data) > 0;
   }
 
- private:
+private:
   using VarSet = std::unordered_set<Var, ObjectPtrHash, ObjectPtrEqual>;
 
   Optional<VisitInterrupt> Visit_(const ForObj *op) override {
@@ -667,9 +671,11 @@ class IterationPrivacyChecker : public StmtExprVisitor {
     // Visit value and indices first (so reads in RHS are checked before this
     // store marks the buffer initialized).
     for (const PrimExpr &idx : op->indices) {
-      if (auto r = Visit(idx)) return r;
+      if (auto r = Visit(idx))
+        return r;
     }
-    if (auto r = Visit(op->value)) return r;
+    if (auto r = Visit(op->value))
+      return r;
 
     const auto *dest_var = op->dest.as<VarObj>();
     if (dest_var == nullptr) {
@@ -713,12 +719,13 @@ class IterationPrivacyChecker : public StmtExprVisitor {
 };
 
 class UnsafeCallFinder : public StmtExprVisitor {
- public:
+public:
   using StmtExprVisitor::Visit;
   using StmtExprVisitor::Visit_;
 
   Optional<VisitInterrupt> Visit_(const CallObj *call) final {
-    static const auto effect_map = Op::GetAttrMap(tvm::op_attr::kCallEffectKind);
+    static const auto effect_map =
+        Op::GetAttrMap(tvm::op_attr::kCallEffectKind);
     auto op = call->op.as<Op>();
     if (!op.has_value() || !effect_map.count(op.value()) ||
         static_cast<int>(effect_map[op.value()]) >
@@ -742,7 +749,7 @@ Optional<Call> FindUnsafeCall(const Stmt &body) {
 }
 
 class NestedParallelFinder : public StmtExprVisitor {
- public:
+public:
   using StmtExprVisitor::Visit;
   using StmtExprVisitor::Visit_;
 
@@ -775,7 +782,7 @@ bool ContainsParallelLoop(const Stmt &body) {
  * parameter noalias guarantee, including its non-restrict exceptions.
  * Read-only buffers are always fine. */
 class OverlapStoreChecker : public StmtExprVisitor {
- public:
+public:
   using StmtExprVisitor::Visit;
   using StmtExprVisitor::Visit_;
 
@@ -831,8 +838,8 @@ class OverlapStoreChecker : public StmtExprVisitor {
           break;
         }
         auto ranges = rec.ranges;
-        if (!ProveInjectiveIndex(
-                ScalarizedIndex(rec.index.value(), &ranges), ranges)) {
+        if (!ProveInjectiveIndex(ScalarizedIndex(rec.index.value(), &ranges),
+                                 ranges)) {
           fail = true; // colliding write across grid iterations
           reason_ = "write addresses collide across grid iterations";
           break;
@@ -858,7 +865,7 @@ class OverlapStoreChecker : public StmtExprVisitor {
     }
   }
 
- private:
+private:
   struct StoreRec {
     Optional<PrimExpr> index;
     ffi::Map<PrimVar, Range> ranges;
@@ -915,13 +922,14 @@ class OverlapStoreChecker : public StmtExprVisitor {
     if (auto tv = op->dest.as<tirx::TensorVar>()) {
       if (!analysis_.HasAllocation(tv.value())) {
         BufAccess &acc = RecordAccess_(tv.value());
-        acc.stores.push_back(
-            {op->indices.size() == 1 ? Optional<PrimExpr>(op->indices[0])
-                                     : std::nullopt,
-             CurrentRanges()});
+        acc.stores.push_back({op->indices.size() == 1
+                                  ? Optional<PrimExpr>(op->indices[0])
+                                  : std::nullopt,
+                              CurrentRanges()});
       }
       for (const PrimExpr &idx : op->indices) {
-        if (auto r = Visit(idx)) return r;
+        if (auto r = Visit(idx))
+          return r;
       }
       return Visit(op->value);
     }
@@ -932,12 +940,13 @@ class OverlapStoreChecker : public StmtExprVisitor {
     if (auto tv = op->source.as<tirx::TensorVar>()) {
       if (!analysis_.HasAllocation(tv.value())) {
         BufAccess &acc = RecordAccess_(tv.value());
-        acc.load_indices.push_back(
-            op->indices.size() == 1 ? Optional<PrimExpr>(op->indices[0])
-                                    : std::nullopt);
+        acc.load_indices.push_back(op->indices.size() == 1
+                                       ? Optional<PrimExpr>(op->indices[0])
+                                       : std::nullopt);
       }
       for (const PrimExpr &idx : op->indices) {
-        if (auto r = Visit(idx)) return r;
+        if (auto r = Visit(idx))
+          return r;
       }
       return std::nullopt;
     }
@@ -972,10 +981,12 @@ class OverlapStoreChecker : public StmtExprVisitor {
           }
         }
         for (const PrimExpr &idx : load->indices) {
-          if (auto r = Visit(idx)) return r;
+          if (auto r = Visit(idx))
+            return r;
         }
         for (size_t i = 1; i < op->args.size(); ++i) {
-          if (auto r = Visit(op->args[i])) return r;
+          if (auto r = Visit(op->args[i]))
+            return r;
         }
         return std::nullopt;
       }
@@ -1001,9 +1012,8 @@ class OverlapStoreChecker : public StmtExprVisitor {
     // A bare data var of a parameter/global buffer in a call argument is an
     // unanalyzable opaque use (call_extern / access_ptr). Create the entry
     // on demand: the buffer may have no plain load/store inside the nest.
-    if (in_call_ > 0 &&
-        (op->ty.as<TensorTypeObj>() != nullptr ||
-         op->ty.as<PtrTypeObj>() != nullptr)) {
+    if (in_call_ > 0 && (op->ty.as<TensorTypeObj>() != nullptr ||
+                         op->ty.as<PtrTypeObj>() != nullptr)) {
       Var root = analysis_.ResolveAlias(GetRef<Var>(op));
       if (!analysis_.HasAllocation(root)) {
         BufAccess &acc = access_[root];
@@ -1026,7 +1036,7 @@ class OverlapStoreChecker : public StmtExprVisitor {
 };
 
 class GridRewriter : public StmtExprMutator {
- public:
+public:
   using StmtExprMutator::Mutate;
   using StmtExprMutator::Mutate_;
 
@@ -1111,12 +1121,13 @@ class GridRewriter : public StmtExprMutator {
                       "stays serial";
       SeqStmt body = Mutate(op->body, inplace_mode).ValueOrUnchanged(op->body);
       return For(op->var, op->begin, op->end, op->step, ForKind::kDefault,
-                 std::move(body), StripGridAnnotation(op->annotations), op->loc);
+                 std::move(body), StripGridAnnotation(op->annotations),
+                 op->loc);
     }
     return ConvertThenVisit(op, {});
   }
 
- private:
+private:
   //! Convert the nest headed by `head`, rebuilding transparent wrappers.
   Stmt ConvertNestElement(const Stmt &elem, const ForObj *head,
                           std::vector<Stmt> sunk) {
@@ -1189,10 +1200,9 @@ class GridRewriter : public StmtExprMutator {
       return {};
     }
 
-    int sink_depth =
-        static_cast<int>(SinkIndex(CollectChain(grid_head),
-                                   collapse_all_dims_)) +
-        1;
+    int sink_depth = static_cast<int>(SinkIndex(CollectChain(grid_head),
+                                                collapse_all_dims_)) +
+                     1;
     std::vector<Stmt> sunk;
     std::unordered_set<const VarObj *> sunk_vars;
     Array<Stmt> kept;
@@ -1333,9 +1343,9 @@ class GridRewriter : public StmtExprMutator {
         bool parallel_dim =
             collapse_all_dims_ || static_cast<size_t>(i) == parallel_idx;
         (parallel_dim ? parallel_scope : outer_serial)
-            .emplace_back(loops[i]->var,
-                          Range::FromMinExtent(loops[i]->begin,
-                                               ForExtent(loops[i])));
+            .emplace_back(
+                loops[i]->var,
+                Range::FromMinExtent(loops[i]->begin, ForExtent(loops[i])));
       }
       auto overlap = ffi::make_object<OverlapStoreChecker>(
           analysis_, std::move(parallel_scope), std::move(outer_serial));
@@ -1345,8 +1355,8 @@ class GridRewriter : public StmtExprMutator {
         LOG(WARNING) << "tl.cpu_parallel: buffer `" << overlap->buffer_name()
                      << "` cannot be proven race-free across grid iterations "
                         "("
-                     << overlap->reason() << "); grid loop `"
-                     << head->var->name << "` stays serial";
+                     << overlap->reason() << "); grid loop `" << head->var->name
+                     << "` stays serial";
         return rebuild_serial();
       }
     }
@@ -1471,8 +1481,7 @@ tvm::transform::Pass MaterializeCPUParallelGrid() {
     auto analysis = ffi::make_object<GridAccessAnalysis>(func);
     analysis->Visit(func->body);
 
-    int64_t min_trip =
-        ctx->GetConfig<int64_t>(kCPUParallelMinTrip).value_or(0);
+    int64_t min_trip = ctx->GetConfig<int64_t>(kCPUParallelMinTrip).value_or(0);
 
     bool force_serial =
         func->GetAttr<bool>(attr::kCPUHadAtomics).value_or(false);

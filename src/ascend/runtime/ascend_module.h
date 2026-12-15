@@ -18,14 +18,15 @@ namespace tvm {
 namespace ascend {
 
 /*!
- * \brief Construct a runnable Ascend Module backed by libascendcl / libstub_ascendcl.
+ * \brief Construct a runnable Ascend Module backed by libascendcl /
+ * libstub_ascendcl.
  */
-TL_DLL ffi::Module AscendModuleCreate(
-    ffi::Bytes code, ffi::String fmt,
-    std::vector<tl::TLKernelMeta> kernels,
-    ffi::Map<ffi::String, ffi::String> source);
+TL_DLL ffi::Module
+AscendModuleCreate(ffi::Bytes code, ffi::String fmt,
+                   std::vector<tl::TLKernelMeta> kernels,
+                   ffi::Map<ffi::String, ffi::String> source);
 
-}  // namespace ascend
-}  // namespace tvm
+} // namespace ascend
+} // namespace tvm
 
-#endif  // TILELANG_ASCEND_RUNTIME_ASCEND_MODULE_H_
+#endif // TILELANG_ASCEND_RUNTIME_ASCEND_MODULE_H_

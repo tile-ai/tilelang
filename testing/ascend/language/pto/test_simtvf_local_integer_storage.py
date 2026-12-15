@@ -20,6 +20,7 @@ import re
 
 import pytest
 import torch  # noqa: F401  (torch/torch_npu before tilelang/ptodsl)
+
 try:
     import torch_npu  # noqa: F401
 except ImportError:

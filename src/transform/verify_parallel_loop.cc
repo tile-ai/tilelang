@@ -104,8 +104,9 @@ struct ParallelLoopVerifier : public ConstrVisitor {
     for (const auto &var : parallel_loop_vars_) {
       auto it = subs.find(var);
       if (it != subs.end()) {
-        same_iteration = prim::And(
-            same_iteration, prim::EQ(var.as_or_throw<PrimExpr>(), (*it).second));
+        same_iteration =
+            prim::And(same_iteration,
+                      prim::EQ(var.as_or_throw<PrimExpr>(), (*it).second));
         parallel_var_pairs.push_back(var);
       }
     }
@@ -191,6 +192,6 @@ TVM_FFI_STATIC_INIT_BLOCK() {
   refl::GlobalDef().def("tl.transform.VerifyParallelLoop", VerifyParallelLoop);
 }
 
-}  // namespace
+} // namespace
 
-}  // namespace tvm::tl
+} // namespace tvm::tl

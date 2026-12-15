@@ -53,8 +53,8 @@
 #include "./task_annotations.h"
 #include "ascend/transform/attr.h"
 #include "op/builtin.h"
-#include "op/utils.h"
 #include "op/tl_ops.h"
+#include "op/utils.h"
 #include "transform/common/assume.h"
 #include "transform/common/attr.h"
 #include "transform/common/stmt_attr_utils.h"
@@ -104,9 +104,8 @@ inline bool CanRewriteMultiBufferAttrNode(const ffi::String &attr_key,
 // Keep this predicate shared by the early owner planner and PrepareMultiBuffer
 // so automatic annotation never accepts a task that coverage validation later
 // rejects.
-inline bool
-CanBroadcastFillToStorage(const Stmt &stmt, const Var &storage,
-                          const TensorStorageRootMap &roots = {}) {
+inline bool CanBroadcastFillToStorage(const Stmt &stmt, const Var &storage,
+                                      const TensorStorageRootMap &roots = {}) {
   class Detector : public StmtExprVisitor {
   public:
     using StmtExprVisitor::Visit;
@@ -126,8 +125,7 @@ CanBroadcastFillToStorage(const Stmt &stmt, const Var &storage,
       return StmtExprVisitor::Visit_(op);
     }
 
-    ffi::Optional<ffi::VisitInterrupt>
-    Visit_(const TensorStoreObj *op) final {
+    ffi::Optional<ffi::VisitInterrupt> Visit_(const TensorStoreObj *op) final {
       if (ResolveTensorStorageRoot(op->dest.as_or_throw<Var>(), roots_)
               .same_as(storage_))
         valid = false;
@@ -146,8 +144,7 @@ CanBroadcastFillToStorage(const Stmt &stmt, const Var &storage,
       return std::nullopt;
     }
 
-    ffi::Optional<ffi::VisitInterrupt>
-    Visit_(const TensorRegionObj *op) final {
+    ffi::Optional<ffi::VisitInterrupt> Visit_(const TensorRegionObj *op) final {
       if (ResolveTensorStorageRoot(op->source.as_or_throw<Var>(), roots_)
               .same_as(storage_))
         valid = false;
@@ -174,8 +171,8 @@ CanBroadcastFillToStorage(const Stmt &stmt, const Var &storage,
         if (tr != nullptr ||
             (region_call != nullptr && region_call->op.same_as(region_op))) {
           TensorRegion buffer_region = tl::NormalizeToBufferRegion(op->args[0]);
-          if (ResolveTensorStorageRoot(
-                  buffer_region->source.as_or_throw<Var>(), roots_)
+          if (ResolveTensorStorageRoot(buffer_region->source.as_or_throw<Var>(),
+                                       roots_)
                   .same_as(storage_)) {
             found = true;
             for (const Range &range : buffer_region->region) {
@@ -366,11 +363,10 @@ inline void AddMultiBufferBroadcastFill(TaskNode *task, const Var &storage) {
   metadata.Set(kMultiBufferBroadcastFill, std::move(storages));
   ffi::Map<ffi::String, ffi::Any> attrs = semantic_task->attrs->dict;
   attrs.Set(attr_key, std::move(metadata));
-  task->stmt =
-      RegionStmt(semantic_task->op, semantic_task->args,
-                 semantic_task->body_params, DictAttrs(std::move(attrs)),
-                 semantic_task->body, semantic_task->result_vars,
-                 semantic_task->loc);
+  task->stmt = RegionStmt(semantic_task->op, semantic_task->args,
+                          semantic_task->body_params,
+                          DictAttrs(std::move(attrs)), semantic_task->body,
+                          semantic_task->result_vars, semantic_task->loc);
 }
 
 inline void ClearMultiBufferBroadcastFills(TaskNode *task) {
@@ -384,11 +380,10 @@ inline void ClearMultiBufferBroadcastFills(TaskNode *task) {
   metadata.erase(kMultiBufferBroadcastFill);
   ffi::Map<ffi::String, ffi::Any> attrs = semantic_task->attrs->dict;
   attrs.Set(attr_key, std::move(metadata));
-  task->stmt =
-      RegionStmt(semantic_task->op, semantic_task->args,
-                 semantic_task->body_params, DictAttrs(std::move(attrs)),
-                 semantic_task->body, semantic_task->result_vars,
-                 semantic_task->loc);
+  task->stmt = RegionStmt(semantic_task->op, semantic_task->args,
+                          semantic_task->body_params,
+                          DictAttrs(std::move(attrs)), semantic_task->body,
+                          semantic_task->result_vars, semantic_task->loc);
 }
 
 inline MultiBufferOwnerMap
@@ -401,8 +396,7 @@ CollectMultiBufferOwners(const std::vector<std::shared_ptr<IRStructure>> &root,
     auto *control = static_cast<ControlNode *>(node);
     auto annotation = control->control->annotations.Get(kMultiBufferEligible);
     if (annotation.has_value()) {
-      for (const Var &storage :
-           annotation.value().cast<ffi::Array<Var>>()) {
+      for (const Var &storage : annotation.value().cast<ffi::Array<Var>>()) {
         ffi::Array<Var> members = groups.Members(storage);
         if (std::any_of(members.begin(), members.end(), [&](const Var &member) {
               return control->BodyTouchesStorage(member);
@@ -559,8 +553,7 @@ public:
             const int *domain_id =
                 FindStorageBinding(counter_bindings_, storage, owner->loop);
             ICHECK(domain_id != nullptr)
-                << "Missing counter epoch domain for storage "
-                << storage->name;
+                << "Missing counter epoch domain for storage " << storage->name;
             return *domain_id;
           }
         }
@@ -597,7 +590,8 @@ private:
     for (const EpochDomain &domain : domains_) {
       if (domain.kind != kind || domain.owner != owner)
         continue;
-      if (counter.has_value() && !domain.counter.value().same_as(counter.value()))
+      if (counter.has_value() &&
+          !domain.counter.value().same_as(counter.value()))
         continue;
       if (!counter.has_value() && domain.counter.has_value())
         continue;
@@ -799,15 +793,14 @@ private:
     ICHECK(bindings != nullptr);
     auto [_, inserted] = (*bindings)[storage].emplace(owner, domain_id);
     (void)_;
-    ICHECK(inserted) << "Duplicate storage epoch binding for "
-                     << storage->name;
+    ICHECK(inserted) << "Duplicate storage epoch binding for " << storage->name;
   }
 
-  const int *FindStorageBinding(
-      const std::unordered_map<Var,
-                               std::unordered_map<const ControlNode *, int>,
-                               ffi::ObjectPtrHash, ffi::ObjectPtrEqual> &bindings,
-      const Var &storage, const ControlNode *owner) const {
+  const int *
+  FindStorageBinding(const std::unordered_map<
+                         Var, std::unordered_map<const ControlNode *, int>,
+                         ffi::ObjectPtrHash, ffi::ObjectPtrEqual> &bindings,
+                     const Var &storage, const ControlNode *owner) const {
     auto storage_it = bindings.find(storage);
     if (storage_it == bindings.end())
       return nullptr;

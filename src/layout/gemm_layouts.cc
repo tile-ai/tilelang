@@ -613,13 +613,13 @@ Layout MakeGemmVoltaABLayoutCrosswise(int stride, int continuous) {
   PrimExpr vec_contiguous_idx = prim::FloorDiv(j, 4);
   PrimExpr vec_strided_within_tile = prim::FloorMod(vec_contiguous_idx, 8);
 
-  PrimExpr bit2 = prim::FloorMod(
-      prim::FloorDiv(prim::FloorMod(i, 32), 16) +
-          prim::FloorDiv(prim::FloorMod(i, 16), 8) +
-          prim::FloorDiv(vec_strided_within_tile, 4),
-      2);
-  PrimExpr bit1 = xor2x2(prim::FloorDiv(prim::FloorMod(i, 8), 4),
-                         prim::FloorDiv(prim::FloorMod(vec_strided_within_tile, 4), 2));
+  PrimExpr bit2 = prim::FloorMod(prim::FloorDiv(prim::FloorMod(i, 32), 16) +
+                                     prim::FloorDiv(prim::FloorMod(i, 16), 8) +
+                                     prim::FloorDiv(vec_strided_within_tile, 4),
+                                 2);
+  PrimExpr bit1 =
+      xor2x2(prim::FloorDiv(prim::FloorMod(i, 8), 4),
+             prim::FloorDiv(prim::FloorMod(vec_strided_within_tile, 4), 2));
   PrimExpr permuted_vec_contiguous =
       prim::FloorDiv(i, 16) * 16 + prim::FloorMod(i, 4) * 4 + bit2 * 2 + bit1;
 
@@ -760,13 +760,12 @@ Layout MakeTensorOpMultiplicand(int mat_stride, int mat_continuous,
   // Then swizzle
   //
 
-  PrimExpr permuted_vec_contiguous_within_partition = xor4x4(
-      partition_contiguous_residual,
-      prim::FloorMod(partition_strided_residual, 4));
+  PrimExpr permuted_vec_contiguous_within_partition =
+      xor4x4(partition_contiguous_residual,
+             prim::FloorMod(partition_strided_residual, 4));
 
-  PrimExpr permuted_partition_contiguous_within_tile =
-      xor2x2(partition_contiguous_idx,
-             prim::FloorMod(partition_strided_idx, 2));
+  PrimExpr permuted_partition_contiguous_within_tile = xor2x2(
+      partition_contiguous_idx, prim::FloorMod(partition_strided_idx, 2));
 
   //
   // Compute final element location
@@ -837,9 +836,8 @@ Layout MakeGemmABLayoutHopper(int mat_stride, int mat_continuous,
       return makeGemmABLayoutF64_Kinner(mat_stride, mat_continuous);
     // fallback for float64 when stride % 8 != 0
     if (mat_stride % 8 != 0)
-      return MakeLinearLayout(
-          Array<PrimExpr>{IntImm::Int32(mat_stride),
-                          IntImm::Int32(mat_continuous)});
+      return MakeLinearLayout(Array<PrimExpr>{IntImm::Int32(mat_stride),
+                                              IntImm::Int32(mat_continuous)});
     return MakeQuarterBankSwizzleLayout2D(mat_stride, mat_continuous,
                                           element_size);
   }
