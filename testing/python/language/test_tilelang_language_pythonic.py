@@ -40,7 +40,7 @@ def forbid_device_iteration(monkeypatch):
     def unexpected_iteration(self):
         pytest.fail("Device values must be rejected before acquiring a Python iterator")
 
-    monkeypatch.setattr(ir.Var, "__iter__", unexpected_iteration)
+    monkeypatch.setattr(ir.Var, "__iter__", unexpected_iteration, raising=False)
 
 
 def test_comprehensions(check_kernel):

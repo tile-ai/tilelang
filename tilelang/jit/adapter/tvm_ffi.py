@@ -30,11 +30,7 @@ from tilelang.language.dtypes import dtype
 
 COMPILE_ARGS = {}
 
-if sys.platform == "darwin":
-    from torch.utils import cpp_extension
-
-    COMPILE_ARGS["options"] = ["-x", "objective-c++", "-g", "-std=gnu++17"] + ["-I" + i for i in cpp_extension.include_paths()]
-elif sys.platform == "win32":
+if sys.platform == "win32":
     from tilelang.contrib.msvc import create_shared as _msvc_create_shared
 
     COMPILE_ARGS["fcompile"] = _msvc_create_shared
@@ -95,6 +91,16 @@ class TVMFFIKernelAdapter(BaseKernelAdapter):
         if device is not None and device.type == "cuda" and device.index != torch.cuda.current_device():
             with torch.cuda.device(device):
                 return executable(*args)
+        if device is not None and device.type == "mps":
+            # PyTorch MPS and tvm-tirx's MetalWorkspace use separate command queues,
+            # and tvm-tirx batches compute dispatches until stream sync. Sync MPS
+            # before launch so prior PyTorch writes are visible, then flush and wait
+            # on TVM's Metal stream before returning to PyTorch.
+            torch.mps.synchronize()
+            try:
+                return executable(*args)
+            finally:
+                tvm.metal(device.index or 0).sync()
         return executable(*args)
 
     # Stream/device functors are inherited from BaseKernelAdapter

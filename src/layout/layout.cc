@@ -1636,7 +1636,11 @@ FragmentNode::DetectInjective(bool require_padding_guard) const {
 PrimExpr FragmentNode::ThreadExtent() const {
   AnalyzerContext analyzer;
   UpdateAnalyzer(&analyzer);
-  auto ist = analyzer.IntSet(forward_thread_ + 1);
+  Map<Var, sym::IntSet> dom_map;
+  for (const auto &[var, dom] : GetVarMap()) {
+    dom_map.Set(var, sym::IntSet::FromRange(dom));
+  }
+  auto ist = analyzer.IntSet(forward_thread_ + 1, dom_map);
   return ist.max();
 }
 

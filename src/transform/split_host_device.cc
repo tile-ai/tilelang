@@ -531,6 +531,34 @@ public:
     return StmtExprMutator::Mutate_(op, inplace_mode);
   }
 
+  UnchangedOr<Stmt> Mutate_(const BindObj *op, InplaceMode inplace_mode) final {
+    if (const auto *call = op->value.as<CallObj>();
+        call != nullptr && call->op.same_as(tirx::decl_tensor_op()) &&
+        !call->args.empty()) {
+      Expr base = call->args[0];
+      while (const auto *inner = base.as<CallObj>()) {
+        if ((inner->op.same_as(tirx::tensor_data_ptr_op()) ||
+             inner->op.same_as(tirx::reinterpret_op()) ||
+             inner->op.same_as(tirx::ptr_byte_offset_op())) &&
+            !inner->args.empty()) {
+          base = inner->args[0];
+        } else {
+          break;
+        }
+      }
+      if (const auto *src_var = base.as<VarObj>()) {
+        const VarObj *root = src_var;
+        for (auto it = host_alias_origin_.find(root);
+             it != host_alias_origin_.end();
+             it = host_alias_origin_.find(root)) {
+          root = it->second;
+        }
+        host_alias_origin_[op->var.get()] = root;
+      }
+    }
+    return StmtExprMutator::Mutate_(op, inplace_mode);
+  }
+
   UnchangedOr<Stmt> Mutate_(const EvaluateObj *op,
                             InplaceMode inplace_mode) final {
     Stmt stmt = GetRef<Stmt>(op);
@@ -788,17 +816,46 @@ private:
     }
     SeqStmt device_body(std::move(device_stmts));
 
+    // Map original host TensorVars (before FlattenBuffer decl_tensor aliases)
+    // to their device kernel parameters and tensors.
+    std::unordered_map<const VarObj *, std::vector<Var>> origin_to_data_params;
+    std::unordered_map<const VarObj *, std::vector<TensorVar>>
+        origin_to_tensors;
+    for (const auto &[old_var_ptr, data_param] : tensor_data_params) {
+      if (auto it = host_alias_origin_.find(old_var_ptr);
+          it != host_alias_origin_.end()) {
+        origin_to_data_params[it->second].push_back(data_param);
+      }
+    }
+    for (const auto &[old_var_ptr, kernel_tensor] : remapped_tensors) {
+      if (auto it = host_alias_origin_.find(old_var_ptr);
+          it != host_alias_origin_.end()) {
+        origin_to_tensors[it->second].push_back(kernel_tensor);
+      }
+    }
+
     // Remap non_restrict_params to the device kernel parameters.
     Array<Var> remapped_non_restrict_params;
+    std::unordered_set<const VarObj *> remapped_non_restrict_seen;
+    auto push_non_restrict = [&](const Var &v) {
+      if (remapped_non_restrict_seen.insert(v.get()).second) {
+        remapped_non_restrict_params.push_back(v);
+      }
+    };
     for (const Var &old_var : non_restrict_params_) {
       if (auto dp = tensor_data_params.find(old_var.get());
           dp != tensor_data_params.end()) {
-        remapped_non_restrict_params.push_back(dp->second);
+        push_non_restrict(dp->second);
+      } else if (auto orig = origin_to_data_params.find(old_var.get());
+                 orig != origin_to_data_params.end()) {
+        for (const Var &dp_var : orig->second) {
+          push_non_restrict(dp_var);
+        }
       } else if (auto it = full_var_remap.find(old_var.get());
                  it != full_var_remap.end()) {
-        remapped_non_restrict_params.push_back(it->second);
+        push_non_restrict(it->second);
       } else {
-        remapped_non_restrict_params.push_back(old_var);
+        push_non_restrict(old_var);
       }
     }
 
@@ -825,6 +882,17 @@ private:
           if (auto dp = tensor_data_params.find(var.get());
               dp != tensor_data_params.end()) {
             remapped_tags.Set(dp->second, tag);
+          }
+        } else if (auto orig_kt = origin_to_tensors.find(var.get());
+                   orig_kt != origin_to_tensors.end()) {
+          for (const TensorVar &kt_var : orig_kt->second) {
+            remapped_tags.Set(kt_var, tag);
+          }
+          if (auto orig_dp = origin_to_data_params.find(var.get());
+              orig_dp != origin_to_data_params.end()) {
+            for (const Var &dp_var : orig_dp->second) {
+              remapped_tags.Set(dp_var, tag);
+            }
           }
         } else if (auto it = full_var_remap.find(var.get());
                    it != full_var_remap.end()) {
@@ -943,6 +1011,7 @@ private:
   Map<Var, Array<Var>> buffer_alias_map_;
   bool has_buffer_alias_map_{false};
   std::vector<HostAssumeInfo> host_assumes_;
+  std::unordered_map<const VarObj *, const VarObj *> host_alias_origin_;
 };
 
 } // namespace

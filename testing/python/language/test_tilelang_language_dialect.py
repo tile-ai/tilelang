@@ -119,8 +119,8 @@ def test_rocm_language_composes_common_and_rocm_symbols():
 @pytest.mark.parametrize(
     ("emitter_name", "method_name", "mcpu", "expected_call"),
     [
-        ("MatrixCoreIntrinEmitter", "mfma", "gfx942", "T.tvm_mfma"),
-        ("WMMAIntrinEmitter", "wmma", "gfx1100", "T.tvm_rdna_wmma"),
+        ("MatrixCoreIntrinEmitter", "mfma", "gfx942", "tl.tvm_mfma"),
+        ("WMMAIntrinEmitter", "wmma", "gfx1100", "tl.tvm_rdna_wmma"),
     ],
 )
 def test_rocm_emitters_resolve_backend_tir_intrinsics(emitter_name, method_name, mcpu, expected_call):

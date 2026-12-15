@@ -64,9 +64,9 @@ public:
   void Dispatch_(const prim::MaxObj *op,
                  std::ostream &os) final; // NOLINT(*)
 
+  void Dispatch_(const BindObj *op) final;       // NOLINT(*)
   void Dispatch_(const EvaluateObj *op) final;   // NOLINT(*)
   void Dispatch_(const AssertStmtObj *op) final; // NOLINT(*)
-  void Dispatch_(const RegionStmtObj *op) final; // NOLINT(*)
 
   void
   GenerateForwardFunctionDeclarations(ffi::String global_symbol,
@@ -117,7 +117,6 @@ private:
   /*! \brief whether to emit forwarded function declarations in the resulting C
    * code */
   bool emit_fwd_func_decl_{false};
-  bool is_in_metal_context{false};
 
   std::string PrintGetFuncFromBackend(const std::string &func_name);
   void PrintCallPacked(const CallObj *op, std::ostream &os);
@@ -127,16 +126,10 @@ private:
    */
   void PrintMinMax(const PrimExpr &lhs, const PrimExpr &rhs, bool is_min,
                    std::ostream &os); // NOLINT(*)
-
-  template <typename... Args> void PrintLine(Args &&...args) {
-    this->PrintIndent();
-    (this->stream << ... << args) << '\n';
-  }
 };
 
 /*!
  * \brief Build a TileLang C host module for the given IRModule and target.
- * Also handles Metal target through is_in_metal_context flag in IR.
  */
 TL_DLL ffi::Module BuildTileLangCHost(::tvm::IRModule mod,
                                       ::tvm::Target target);

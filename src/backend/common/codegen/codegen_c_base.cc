@@ -902,34 +902,22 @@ void CodeGenC::Dispatch_(const CallObj *op, std::ostream &os) { // NOLINT(*)
         is_vol = IsVolatile(root_var.value().get());
       }
       const PrimExpr byte_off = op->args[1].as_or_throw<PrimExpr>();
-      if (tl::IsConstInt(byte_off, 0)) {
-        os << "((";
-        if (is_vol)
-          os << "volatile ";
-        if (IsScopePartOfType())
-          PrintStorageScope(pointer_type->scope, os);
-        PrintType(pointer_type->element_type, os);
-        os << "*)";
-        this->PrintExpr(op->args[0], os);
-        os << ")";
-      } else {
-        os << "((";
-        if (is_vol)
-          os << "volatile ";
-        if (IsScopePartOfType())
-          PrintStorageScope(pointer_type->scope, os);
-        PrintType(pointer_type->element_type, os);
-        os << "*)(((";
-        if (is_vol)
-          os << "volatile ";
-        if (IsScopePartOfType())
-          PrintStorageScope(pointer_type->scope, os);
-        os << "char*)";
-        this->PrintExpr(op->args[0], os);
-        os << ") + ";
-        this->PrintExpr(byte_off, os);
-        os << "))";
-      }
+      os << "((";
+      if (is_vol)
+        os << "volatile ";
+      if (IsScopePartOfType())
+        PrintStorageScope(pointer_type->scope, os);
+      PrintType(pointer_type->element_type, os);
+      os << "*)(((";
+      if (is_vol)
+        os << "volatile ";
+      if (IsScopePartOfType())
+        PrintStorageScope(pointer_type->scope, os);
+      os << "char*)";
+      this->PrintExpr(op->args[0], os);
+      os << ") + ";
+      this->PrintExpr(byte_off, os);
+      os << "))";
     } else if (op->op.same_as(tirx::handle_add_byte_offset_op())) {
       TVM_FFI_ICHECK_EQ(op->args.size(), 2U);
       os << "((void*)((char*)";

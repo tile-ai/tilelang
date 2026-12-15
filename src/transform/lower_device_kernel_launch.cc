@@ -26,6 +26,7 @@
 #include <unordered_map>
 #include <unordered_set>
 #include <utility>
+#include <vector>
 
 #include "op/builtin.h"
 #include "support/check.h"
@@ -456,6 +457,52 @@ public:
   }
 
 private:
+  UnchangedOr<Stmt> Mutate_(const EvaluateObj *op,
+                            InplaceMode inplace_mode) override {
+    std::vector<Stmt> saved;
+    saved.swap(pending_launch_asserts_);
+    auto res = Parent::Mutate_(op, inplace_mode);
+    std::vector<Stmt> asserts;
+    asserts.swap(pending_launch_asserts_);
+    pending_launch_asserts_.swap(saved);
+    if (asserts.empty()) {
+      return res;
+    }
+    Stmt mutated = res.UnchangedOrSameAs(ffi::GetRef<Stmt>(op))
+                       ? ffi::GetRef<Stmt>(op)
+                       : std::move(res).ValueUnchecked();
+    Array<Stmt> seq;
+    seq.reserve(asserts.size() + 1);
+    for (Stmt &a : asserts) {
+      seq.push_back(std::move(a));
+    }
+    seq.push_back(std::move(mutated));
+    return SeqStmt(std::move(seq), op->loc);
+  }
+
+  UnchangedOr<Stmt> Mutate_(const BindObj *op,
+                            InplaceMode inplace_mode) override {
+    std::vector<Stmt> saved;
+    saved.swap(pending_launch_asserts_);
+    auto res = Parent::Mutate_(op, inplace_mode);
+    std::vector<Stmt> asserts;
+    asserts.swap(pending_launch_asserts_);
+    pending_launch_asserts_.swap(saved);
+    if (asserts.empty()) {
+      return res;
+    }
+    Stmt mutated = res.UnchangedOrSameAs(ffi::GetRef<Stmt>(op))
+                       ? ffi::GetRef<Stmt>(op)
+                       : std::move(res).ValueUnchecked();
+    Array<Stmt> seq;
+    seq.reserve(asserts.size() + 1);
+    for (Stmt &a : asserts) {
+      seq.push_back(std::move(a));
+    }
+    seq.push_back(std::move(mutated));
+    return SeqStmt(std::move(seq), op->loc);
+  }
+
   UnchangedOr<Expr> Mutate_(const CallObj *op,
                             InplaceMode inplace_mode) override {
     auto res = Parent::Mutate_(op, inplace_mode);
@@ -530,10 +577,32 @@ private:
         return Any(*std::move(repl));
       return Unchanged();
     };
-    for (const PrimExpr &launch_arg : dev_info.launch_args) {
-      call_args.push_back(
-          StructuralMap<WalkOrder::kPostOrder>(launch_arg, f_substitute)
-              .as_or_throw<PrimExpr>());
+    size_t launch_arg_idx = 0;
+    for (const String &param : dev_info.launch_params) {
+      if (param == kUseProgramaticDependentLaunch ||
+          param == kUseCooperativeLaunch ||
+          param == kUseRequiredBlockDimension) {
+        continue;
+      }
+      ICHECK_LT(launch_arg_idx, dev_info.launch_args.size());
+      PrimExpr subst_arg =
+          StructuralMap<WalkOrder::kPostOrder>(
+              dev_info.launch_args[launch_arg_idx++], f_substitute)
+              .as_or_throw<PrimExpr>();
+      std::string param_str(param);
+      if (param_str.rfind("blockIdx.", 0) == 0 ||
+          param_str.rfind("threadIdx.", 0) == 0) {
+        auto const_dim = AsConstInt(subst_arg);
+        if (!const_dim.has_value() || *const_dim <= 0) {
+          pending_launch_asserts_.push_back(
+              AssertStmt(prim::GT(subst_arg, MakeZero(subst_arg.ty())),
+                         StringImm("RuntimeError"),
+                         {StringImm("Invalid launch dimension " + param_str +
+                                    ": must be positive")},
+                         op->loc));
+        }
+      }
+      call_args.push_back(std::move(subst_arg));
     }
 
     Type ret_ty = IsVoidType(node->ty) ? PrimType::Void() : node->ty;
@@ -545,6 +614,7 @@ private:
   std::unordered_map<const GlobalVarObj *, KernelInfo> device_info_map_;
   std::unordered_set<const GlobalVarObj *> device_kernel_launch_;
   std::unordered_set<const GlobalVarObj *> extern_function_call_;
+  std::vector<Stmt> pending_launch_asserts_;
 };
 
 } // namespace

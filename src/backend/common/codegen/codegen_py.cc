@@ -170,7 +170,6 @@ void CodeGenTileLangPY::ReserveKeywordsAsUnique_() {
 void CodeGenTileLangPY::PrintSSAAssign(const std::string &target,
                                        const std::string &src, const Type &t) {
   (void)t;
-  PrintIndent();
   stream << target << " = " << RemoveOutermostParentheses(src) << "\n";
 }
 

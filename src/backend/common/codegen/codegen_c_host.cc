@@ -49,6 +49,34 @@ inline FloatNaNStatus GetFloatNaNStatus(const PrimExpr &expr) {
                                   : FloatNaNStatus::kKnownNotNaN;
 }
 
+inline bool IsOpaqueHostPtr(const PtrTypeObj *ptr) {
+  if (ptr == nullptr) {
+    return false;
+  }
+  if (ptr->scope == runtime::MemoryScope::Get("grid_constant")) {
+    return true;
+  }
+  if (const auto *elem = ptr->element_type.as<PrimTypeObj>()) {
+    const DLDataType dt = elem->dtype;
+    if (dt.lanes != 1) {
+      return true;
+    }
+    if (dt.code == DLDataTypeCode::kDLFloat) {
+      return dt.bits != 32 && dt.bits != 64;
+    }
+    if (dt.code == DLDataTypeCode::kDLInt ||
+        dt.code == DLDataTypeCode::kDLUInt) {
+      return dt.bits != 8 && dt.bits != 16 && dt.bits != 32 && dt.bits != 64;
+    }
+    if (dt.code == DLDataTypeCode::kDLBool ||
+        dt.code == DLDataTypeCode::kDLOpaqueHandle) {
+      return false;
+    }
+    return true;
+  }
+  return false;
+}
+
 } // namespace
 
 CodeGenCHost::CodeGenCHost() {
@@ -77,16 +105,6 @@ void CodeGenCHost::Init(bool output_ssa, bool emit_asserts,
   preamble_stream_ << "#define TL_ALIGN(N) __declspec(align(N))\n";
   preamble_stream_ << "#else\n";
   preamble_stream_ << "#define TL_ALIGN(N) __attribute__((aligned(N)))\n";
-  preamble_stream_ << "#endif\n";
-
-  preamble_stream_ << "#ifdef __OBJC__\n";
-  preamble_stream_ << "#include \"tvm/runtime/device_api.h\"\n";
-  preamble_stream_ << "#include \"tvm/ffi/function.h\"\n";
-
-  preamble_stream_ << "#include <Metal/Metal.h>\n";
-  preamble_stream_ << "#include <Foundation/Foundation.h>\n";
-
-  preamble_stream_ << "#include <torch/mps.h>\n";
   preamble_stream_ << "#endif\n";
 
   CodeGenCHost::InitGlobalContext();
@@ -263,11 +281,9 @@ void CodeGenCHost::PrintType(const Type &type, std::ostream &os) {
     os << "TVMFFIObjectHandle";
   } else if (type.as<AnyTypeObj>()) {
     os << "TVMFFIAny";
-  } else if (const auto *ptr = type.as<PtrTypeObj>();
-             ptr != nullptr &&
-             ptr->scope == runtime::MemoryScope::Get("grid_constant")) {
-    // Host C code treats grid_constant descriptors (e.g. CUtensorMap /
-    // uint8x128) as opaque pointers passed through TVMFFIAny / packed calls.
+  } else if (IsOpaqueHostPtr(type.as<PtrTypeObj>())) {
+    // Host C stubs only include standard C ABI headers and pass device data
+    // pointers (e.g. half/bfloat16/fp8/fp4/grid_constant) opaquely.
     os << "void*";
   } else {
     tvm::tl::codegen::CodeGenC::PrintType(type, os);
@@ -417,29 +433,7 @@ void CodeGenCHost::PrintCallPacked(const CallObj *op, std::ostream &os) {
                           std::to_string(end - begin) + ", " + result + ")";
   std::string scratch_result = op->args[1].same_as(op->args[4]) ? result : "";
 
-  if (is_in_metal_context) {
-    std::string metal_result = name_supply_->FreshName("metal_ret");
-    this->PrintLine("__block int ", metal_result, " = 0;");
-    this->PrintLine("auto serialQueue = torch::mps::get_dispatch_queue();");
-    this->PrintLine("dispatch_sync(serialQueue, ^() {");
-    int metal_scope = this->BeginScope();
-    this->PrintLine("const id<MTLCommandBuffer> commandBuffer = "
-                    "torch::mps::get_command_buffer();");
-    this->PrintLine(
-        "const auto f = tvm::ffi::Function::GetGlobal(\"metal.SetStream\");");
-    this->PrintLine("(*f)(static_cast<TVMStreamHandle>(commandBuffer));");
-    this->PrintLine(metal_result, " = ", call_expr, ";");
-    this->EndScope(metal_scope);
-    this->PrintLine("});");
-    this->PrintLine("if (", metal_result, " != 0) {");
-    int err_scope = this->BeginScope();
-    EmitFrameCleanup(scratch_result);
-    this->PrintLine("return ", metal_result, ";");
-    this->EndScope(err_scope);
-    this->PrintLine("}");
-  } else {
-    CheckRuntimeStatus(call_expr, scratch_result);
-  }
+  CheckRuntimeStatus(call_expr, scratch_result);
 
   if (!IsVoidType(op->ty) &&
       !(op->ty.as<PrimType>() && op->ty.as_or_throw<PrimType>().IsVoid())) {
@@ -596,6 +590,11 @@ void CodeGenCHost::Dispatch_(const CallObj *op,
     os << "((";
     PrintType(op->ty, os);
     os << ")" << stack_name << ")";
+  } else if (op->op.same_as(tirx::reinterpret_op()) &&
+             IsOpaqueHostPtr(op->ty.as<PtrTypeObj>())) {
+    os << "((void*)";
+    this->PrintExpr(op->args[0], os);
+    os << ")";
   } else if (op->op.same_as(tirx::call_packed_lowered_op()) ||
              op->op.same_as(tirx::call_cpacked_lowered_op())) {
     this->PrintCallPacked(op, os);
@@ -606,6 +605,29 @@ void CodeGenCHost::Dispatch_(const CallObj *op,
   } else {
     tvm::tl::codegen::CodeGenC::Dispatch_(op, os);
   }
+}
+
+void CodeGenCHost::Dispatch_(const BindObj *op) { // NOLINT(*)
+  if (const auto *call = op->value.as<CallObj>();
+      call != nullptr && (call->op.same_as(tirx::alloc_tensor_op()) ||
+                          call->op.same_as(tirx::decl_tensor_op()))) {
+    tvm::tl::codegen::CodeGenC::Dispatch_(op);
+    return;
+  }
+  if (IsOpaqueHostPtr(op->var->ty.as<PtrTypeObj>())) {
+    RegisterHandleTypeFromPointer(op->var, &op->value);
+    std::string value = PrintExpr(op->value);
+    if (print_ssa_form_) {
+      TVM_FFI_ICHECK(!var_idmap_.count(op->var.get()));
+      var_idmap_[op->var.get()] = value;
+    } else {
+      PrintIndent();
+      stream << "void* " << AllocVarID(op->var.get()) << " = (void*)" << value
+             << ";\n";
+    }
+    return;
+  }
+  tvm::tl::codegen::CodeGenC::Dispatch_(op);
 }
 
 void CodeGenCHost::Dispatch_(const EvaluateObj *op) { // NOLINT(*)
@@ -688,20 +710,6 @@ void CodeGenCHost::Dispatch_(const AssertStmtObj *op) { // NOLINT(*)
     PrintIndent();
     stream << "}\n";
   }
-}
-
-void CodeGenCHost::Dispatch_(const RegionStmtObj *op) { // NOLINT(*)
-  bool enter_metal_ctx = (op->op->name == "tl.metal_context") ||
-                         (op->op.same_as(tl::region_op::code_block()) &&
-                          op->attrs->dict.count("metal_context"));
-  if (enter_metal_ctx) {
-    ICHECK(!is_in_metal_context) << "Nested metal context";
-    is_in_metal_context = true;
-    this->PrintStmt(op->body);
-    is_in_metal_context = false;
-    return;
-  }
-  tvm::tl::codegen::CodeGenC::Dispatch_(op);
 }
 
 void CodeGenCHost::Dispatch_(const FloatImmObj *op,

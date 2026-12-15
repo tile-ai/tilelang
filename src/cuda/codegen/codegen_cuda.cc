@@ -2693,42 +2693,6 @@ void CodeGenTileLangCUDA::Dispatch_(const CallObj *op, std::ostream &os) {
     os << GetVarID(buffer_var);
     return;
   }
-  if (op->op.same_as(tirx::ptr_byte_offset_op()) && op->args.size() == 2U) {
-    const auto &pointer_type = op->ty.as_or_throw<PtrType>();
-    if (auto elem_ty = pointer_type->element_type.as<PrimType>();
-        elem_ty.has_value() && IsFloat4E2M1FN(elem_ty.value()) &&
-        elem_ty.value().IsScalar()) {
-      enable_fp4_ = true;
-      bool is_vol = false;
-      if (auto root_var = tl::ExtractPointerRootVar(op->args[0])) {
-        is_vol = IsVolatile(root_var.value().get());
-      }
-      const PrimExpr byte_off = op->args[1].as_or_throw<PrimExpr>();
-      if (tl::IsConstInt(byte_off, 0)) {
-        os << "((";
-        if (is_vol)
-          os << "volatile ";
-        os << "fp4_e2_2_t*)";
-        this->PrintExpr(op->args[0], os);
-        os << ")";
-      } else {
-        os << "((";
-        if (is_vol)
-          os << "volatile ";
-        os << "fp4_e2_2_t*)(((";
-        if (is_vol)
-          os << "volatile ";
-        os << "char*)";
-        this->PrintExpr(op->args[0], os);
-        os << ") + ";
-        this->PrintExpr(byte_off, os);
-        os << "))";
-      }
-      return;
-    }
-    CodeGenC::Dispatch_(op, os);
-    return;
-  }
   if (op->op.same_as(tirx::address_of_op()) && op->args.size() == 1U) {
     if (const auto *var = op->args[0].as<VarObj>()) {
       if (const auto *ptr = var->ty.as<PtrTypeObj>();

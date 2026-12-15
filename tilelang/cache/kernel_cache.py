@@ -67,12 +67,7 @@ class KernelCache:
 
             return {"fcompile": msvc_create_shared}
 
-        if sys.platform != "darwin":
-            return {}
-
-        from torch.utils import cpp_extension
-
-        return {"options": ["-x", "objective-c++", "-g", "-std=gnu++17"] + ["-I" + i for i in cpp_extension.include_paths()]}
+        return {}
 
     @staticmethod
     @functools.cache
