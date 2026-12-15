@@ -98,16 +98,6 @@ def _normalize_copy_regions(
     if isinstance(src, tirx.Buffer) and isinstance(dst, tirx.Buffer):
         ir.assert_structural_equal(src.shape, dst.shape)
 
-    def resolve_let_operand(operand: BufferLikeType | tirx.Var) -> BufferLikeType:
-        """Unwrap a let-bound region alias (e.g. ``tile = A[0:8]``)."""
-        if isinstance(operand, tirx.Var) and has_let_value(operand):
-            value = get_let_value(operand)
-            operand = value
-        return operand
-
-    src = resolve_let_operand(src)
-    dst = resolve_let_operand(dst)
-
     src_extent = get_extent(src)
     dst_extent = get_extent(dst)
 
@@ -121,6 +111,13 @@ def _normalize_copy_regions(
 
     assert src_extent or dst_extent, "Can't deduce copy extents from args. Both src and dst miss extents info."
 
+    def resolve_let_operand(operand: BufferLikeType | tirx.Var) -> BufferLikeType:
+        """Unwrap a let-bound region alias (e.g. ``tile = A[0:8]``)."""
+        if isinstance(operand, tirx.Var) and has_let_value(operand):
+            value = get_let_value(operand)
+            operand = value
+        return operand
+
     def logical_shape(operand: BufferLikeType, extent):
         if extent is None:
             return None
@@ -129,6 +126,9 @@ def _normalize_copy_regions(
         # Get the slice axes
         axes = getattr(operand, "_slice_axes", range(len(extent)))
         return [extent[i] for i in axes]
+
+    src = resolve_let_operand(src)
+    dst = resolve_let_operand(dst)
 
     src_shape = logical_shape(src, src_extent)
     dst_shape = logical_shape(dst, dst_extent)

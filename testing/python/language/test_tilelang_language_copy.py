@@ -360,12 +360,6 @@ def test_tilelang_copy_buffer_load_with_parallel():
     run_tilelang_copy_buffer_load_with_parallel(M=1024, N=1024, block_M=128, block_N=128)
 
 
-@T.macro
-def copy_ref_macro(src: T.Ref, dst: T.Ref):
-    """Copy through ``T.Ref`` arguments so a macro round-trips BufferRegions."""
-    T.copy(src, dst)
-
-
 def tilelang_copy_fixed_indices(dtype=T.float16):
     @T.prim_func
     def main(A: T.Tensor((2, 8, 2, 16), dtype), B: T.Tensor((8, 16), dtype)):
@@ -380,19 +374,19 @@ def tilelang_copy_fixed_indices(dtype=T.float16):
     return main
 
 
+def run_tilelang_copy_fixed_indices(dtype=T.float16):
+    program = tilelang_copy_fixed_indices(dtype)
+    tilelang.compile(program, out_idx=[1])
+
+
 def tilelang_copy_singleton_slice_mismatch(dtype=T.float16):
     @T.prim_func
     def main(A: T.Tensor((2, 8, 2, 16), dtype), B: T.Tensor((8, 16), dtype)):
         with T.Kernel(1, threads=128):
-            # A rank-1 singleton slice cannot be copied into a rank-2 buffer.
+            # ERROR logic shape [1, 8, 16] -> [8, 16]
             T.copy(A[0:1, :, 1, :], B)
 
     return main
-
-
-def run_tilelang_copy_fixed_indices(dtype=T.float16):
-    program = tilelang_copy_fixed_indices(dtype)
-    tilelang.compile(program, out_idx=[1])
 
 
 def test_copy_fixed_indices_and_singleton_slices():
@@ -431,6 +425,12 @@ def test_copy_let_bound_region_alias():
     run_tilelang_copy_let_bound_region_alias()
     with pytest.raises(ValueError, match=r"equal logical shapes, got source \[1, 8\] and destination \[8\]"):
         tilelang_copy_singleton_region_alias()
+
+
+@T.macro
+def copy_ref_macro(src: T.Ref, dst: T.Ref):
+    """Copy through ``T.Ref`` arguments so a macro round-trips BufferRegions."""
+    T.copy(src, dst)
 
 
 def tilelang_copy_via_ref_macro(dtype=T.float16):
@@ -489,6 +489,92 @@ def test_copy_symbolic_region_via_ref_macro():
     run_tilelang_copy_symbolic_via_ref_macro()
     with pytest.raises(ValueError, match=r"equal logical shapes, got source \[n \* 2\] and destination \[n \* 2 \+ 1\]"):
         tilelang_copy_mismatched_symbolic_via_ref_macro()
+
+
+def tilelang_copy_let_chain_extent(extra, dtype=T.float16):
+    @T.prim_func
+    def main(A: T.Tensor((1024,), dtype), B: T.Tensor((1024,), dtype), n: T.int32):
+        with T.Kernel(1, threads=128):
+            # Shared dependencies: resolving outer bindings before inner ones
+            # expands exponentially and stops before reaching ``89 * n + 55``.
+            x0 = n
+            x1 = n + 1
+            x2 = x1 + x0
+            x3 = x2 + x1
+            x4 = x3 + x2
+            x5 = x4 + x3
+            x6 = x5 + x4
+            x7 = x6 + x5
+            x8 = x7 + x6
+            x9 = x8 + x7
+            x10 = x9 + x8
+            T.copy(A[:x10], B[: 89 * n + 55 + extra])
+
+    return main
+
+
+def test_copy_let_chain_extent():
+    tilelang_copy_let_chain_extent(0)
+    with pytest.raises(ValueError, match=r"equal logical shapes, got source \[x0 \* 89 \+ 55\] and destination \[x0 \* 89 \+ 56\]"):
+        tilelang_copy_let_chain_extent(1)
+
+
+def tilelang_copy_symbolic_equal_bare_buffers(dtype=T.float16):
+    n = T.dynamic("n")
+
+    @T.prim_func
+    def main(A: T.Tensor((n * 2,), dtype), B: T.Tensor((n + n,), dtype)):
+        with T.Kernel(1, threads=128):
+            # Structurally different but provably equal shapes.
+            T.copy(A, B)
+
+    return main
+
+
+def tilelang_copy_let_bound_scalar(dtype=T.int32):
+    @T.prim_func
+    def main(A: T.Tensor((8,), dtype), B: T.Tensor((8,), dtype)):
+        with T.Kernel(1, threads=128):
+            x = A[0]
+            A[0] = 42
+            T.copy(x, B[0])
+
+    return main
+
+
+def test_copy_rejects_let_bound_scalar():
+    with pytest.raises(AssertionError, match=r"Can't deduce copy extents from args. Both src and dst miss extents info."):
+        tilelang_copy_let_bound_scalar()
+
+
+def tilelang_copy_let_bound_unit_extent(dtype=T.float32):
+    @T.prim_func
+    def main(A: T.Tensor((4, 8), dtype), B: T.Tensor((4, 8), dtype)):
+        with T.Kernel(1, threads=128):
+            A_shared = T.alloc_shared((1, 8), dtype)
+            unit = T.int64(1)
+            T.copy(A[:unit, :8], A_shared[:1, :8])
+            T.copy(A_shared, B[:1, :8])
+
+    return main
+
+
+@tilelang.testing.requires_cuda
+@pytest.mark.parametrize("enable_let_inline", [True, False])
+def test_copy_let_bound_unit_extent(enable_let_inline):
+    # With let inlining disabled `unit` survives into lowering, so T.copy must
+    # emit the proven unit extent as a literal one on both operands.
+    program = tilelang_copy_let_bound_unit_extent()
+    kernel = tilelang.compile(
+        program,
+        out_idx=[1],
+        pass_configs={
+            tilelang.PassConfigKey.TL_SIMPLIFY: {tilelang.PassConfigKey.TL_SIMPLIFY_ENABLE_LET_INLINE: enable_let_inline},
+        },
+    )
+    a = torch.randn(4, 8, device="cuda", dtype=torch.float32)
+    b = kernel(a)
+    torch.testing.assert_close(b[0], a[0])
 
 
 def tilelang_copy_open_slice_to_start_address(scope, dtype=T.float16):
