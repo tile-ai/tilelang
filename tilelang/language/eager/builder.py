@@ -9,8 +9,7 @@ import inspect
 import logging
 import re
 import threading
-from typing import TYPE_CHECKING, Any, ForwardRef, Generic, Literal, ParamSpec, TypeVar, _eval_type, get_origin
-from typing_extensions import Self
+from typing import TYPE_CHECKING, Any, ForwardRef, Generic, Literal, ParamSpec, Self, TypeVar, _eval_type, get_origin
 
 import tvm_ffi
 from tvm_tirx import ir, prim, sym

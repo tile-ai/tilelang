@@ -13,9 +13,9 @@
 #include <string>
 #include <vector>
 
+#include "../../op/copy.h"
 #include "cuda/op/tma_layout.h"
 #include "layout/cute_layout.h"
-#include "op/copy.h"
 #include "op/operator.h"
 #include "support/analyzer_context.h"
 #include "support/check.h"

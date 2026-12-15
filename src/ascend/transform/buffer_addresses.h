@@ -9,12 +9,14 @@
 #include <string>
 
 #include <tvm/ffi/container/map.h>
+#include <tvm/ffi/optional.h>
 #include <tvm/runtime/logging.h>
 #include <tvm/runtime/memory_scope.h>
+#include <tvm/target/target.h>
 #include <tvm/tirx/expr.h>
 #include <tvm/tirx/type.h>
 
-#include "ascend/target_utils.h"
+#include "ascend/transform/onchip_memory_limits.h"
 #include "support/check.h"
 #include "support/prim_expr_utils.h"
 
@@ -29,17 +31,22 @@ struct BufferPlacementInfo {
   int64_t capacity;
 };
 
-inline BufferPlacementInfo GetBufferPlacementInfo(const std::string &scope) {
-  if (scope == "shared.dyn")
-    return {32, kAscendUBMemoryBytes};
-  if (scope == "shared.l1")
-    return {512, kAscendL1MemoryBytes};
-  if (scope == "shared.l0a" || scope == "shared.l0b")
-    return {512, kAscendL0ABMemoryBytes};
-  if (scope == "shared.l0c")
-    return {1024, kAscendL0CMemoryBytes};
-  if (scope == "shared.ss")
-    return {32, kAscendSSMemoryBytes};
+inline bool IsPlaceableOnChipScope(const std::string &scope) {
+  return scope == "shared.dyn" || scope == "shared.l1" ||
+         scope == "shared.l0a" || scope == "shared.l0b" ||
+         scope == "shared.l0c" || scope == "shared.ss";
+}
+
+inline BufferPlacementInfo
+GetBufferPlacementInfo(const std::string &scope,
+                       const ffi::Optional<Target> &target = std::nullopt,
+                       bool has_simt_vf = false) {
+  if (IsPlaceableOnChipScope(scope)) {
+    if (auto spec =
+            ascend::GetOnChipMemoryPoolSpec(scope, target, has_simt_vf)) {
+      return {spec->alignment, spec->capacity};
+    }
+  }
   LOG(FATAL)
       << kBufferAddresses << " does not support storage scope " << scope
       << "; expected UB, L1, L0A, L0B, L0C or SS allocations. "
@@ -47,7 +54,9 @@ inline BufferPlacementInfo GetBufferPlacementInfo(const std::string &scope) {
   return {};
 }
 
-inline BufferAddresses ParseBufferAddresses(const ffi::Any &value) {
+inline BufferAddresses
+ParseBufferAddresses(const ffi::Any &value,
+                     const ffi::Optional<Target> &target = std::nullopt) {
   auto addresses = value.try_cast<BufferAddresses>();
   ICHECK(addresses.has_value())
       << kBufferAddresses
@@ -65,7 +74,7 @@ inline BufferAddresses ParseBufferAddresses(const ffi::Any &value) {
                  << " must have TensorType or PtrType, got "
                  << storage->ty.GetTypeKey();
     }
-    auto info = GetBufferPlacementInfo(scope);
+    auto info = GetBufferPlacementInfo(scope, target);
     auto addr_opt = tl::AsConstInt(address);
     ICHECK(tl::IsIntType(address.ty()) && addr_opt.has_value() &&
            *addr_opt >= 0 && *addr_opt % info.alignment == 0)

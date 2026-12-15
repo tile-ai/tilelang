@@ -11,7 +11,7 @@
 #include <limits>
 #include <utility>
 
-#include "op/utils.h"
+#include "../../op/utils.h"
 
 namespace tvm {
 namespace tl {

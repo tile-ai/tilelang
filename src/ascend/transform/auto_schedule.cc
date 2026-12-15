@@ -69,6 +69,8 @@
 #include "ascend/target_utils.h"
 #include "ascend/transform/buffer_addresses.h"
 #include "ascend/transform/buffer_version.h"
+#include "ascend/transform/onchip_memory_limits.h"
+#include "backend/common/target_utils.h"
 #include "op/utils.h"
 #include "support/analyzer_context.h"
 #include "support/check.h"
@@ -85,66 +87,6 @@ using namespace tirx;
 using namespace ascend;
 
 namespace {
-
-// AutoSchedule target resource limits.
-
-// Check whether a kernel body contains any SIMT_VF regions. SIMT_VF
-// (asc_vf_call) reserves 32 KB of the physical 248 KB Unified Buffer for
-// thread context, so the usable shared memory depends on its presence.
-class SimtVFDetector : public tirx::StmtExprVisitor {
-public:
-  bool found = false;
-
-  ffi::Optional<ffi::VisitInterrupt> Visit_(const RegionStmtObj *op) final {
-    if (op->op.same_as(tl::region_op::code_block())) {
-      if (auto bname = op->attrs->dict.Get(tl::kBlockNameAttr);
-          bname.has_value() && bname.value().cast<ffi::String>() == "SIMT_VF") {
-        found = true;
-        return ffi::VisitInterrupt{};
-      }
-    }
-    return tirx::StmtExprVisitor::Visit_(op);
-  }
-};
-
-inline bool HasSimtVF(const Stmt &stmt) {
-  auto detector = ffi::make_object<SimtVFDetector>();
-  detector->Visit(stmt);
-  return detector->found;
-}
-
-inline int64_t GetSharedMemoryLimit(const Stmt &kernel_body) {
-  return HasSimtVF(kernel_body) ? kAscendUBMemoryBytes - kAscendSimtContextBytes
-                                : kAscendUBMemoryBytes;
-}
-
-inline int64_t GetL1MemoryLimit(const ffi::Optional<Target> &target) {
-  if (target.has_value() && TargetIsAscend(*target)) {
-    return kAscendL1MemoryBytes;
-  }
-  return 0;
-}
-
-inline int64_t GetL0CMemoryLimit(const ffi::Optional<Target> &target) {
-  if (target.has_value() && TargetIsAscend(*target)) {
-    return kAscendL0CMemoryBytes;
-  }
-  return 0;
-}
-
-inline int64_t GetL0AMemoryLimit(const ffi::Optional<Target> &target) {
-  if (target.has_value() && TargetIsAscend(*target)) {
-    return kAscendL0ABMemoryBytes;
-  }
-  return 0;
-}
-
-inline int64_t GetL0BMemoryLimit(const ffi::Optional<Target> &target) {
-  if (target.has_value() && TargetIsAscend(*target)) {
-    return kAscendL0ABMemoryBytes;
-  }
-  return 0;
-}
 
 // Scheduler.
 
@@ -1720,19 +1662,21 @@ static void ScheduleSingleKernel(const Stmt &kernel_body,
   metadata.manual_buffer_versions = ExpandL0StorageGroupValues(
       metadata.manual_buffer_versions, groups, "manual version counts");
   unit_builder.SetStorageGroups(groups);
-  int64_t shared_mem_limit = GetSharedMemoryLimit(kernel_body);
+  const bool has_simt_vf = HasSimtVF(kernel_body);
+  int64_t shared_mem_limit =
+      GetOnChipMemoryPoolSpec("shared", target, has_simt_vf)->capacity;
   unit_builder.SetMemoryLimit("shared", shared_mem_limit);
   if (auto value = metadata.kernel_root->attrs->dict.Get(kAivStorageMap)) {
     unit_builder.SetAivStorages(value.value().cast<AivStorageMap>());
     unit_builder.SetMemoryLimit("shared.aiv0", shared_mem_limit);
     unit_builder.SetMemoryLimit("shared.aiv1", shared_mem_limit);
   }
-  unit_builder.SetMemoryLimit("shared.l1", GetL1MemoryLimit(target));
-  unit_builder.SetMemoryLimit("shared.l0c", GetL0CMemoryLimit(target));
-  unit_builder.SetMemoryLimit("shared.l0a", GetL0AMemoryLimit(target));
-  unit_builder.SetMemoryLimit("shared.l0b", GetL0BMemoryLimit(target));
   // One SS pool is shared by AIC and both AIVs, unlike per-AIV UB storage.
-  unit_builder.SetMemoryLimit("shared.ss", kAscendSSMemoryBytes);
+  for (const char *scope :
+       {"shared.l1", "shared.l0c", "shared.l0a", "shared.l0b", "shared.ss"}) {
+    unit_builder.SetMemoryLimit(
+        scope, GetOnChipMemoryPoolSpec(scope, target)->capacity);
+  }
   constexpr int64_t kUnlimitedMemory = 1LL << 40;
   for (const ffi::String &scope : metadata.unlimit_memory_scopes) {
     unit_builder.SetMemoryLimit(scope, kUnlimitedMemory);
@@ -1768,6 +1712,11 @@ tvm::transform::Pass AutoSchedule() {
                       const tvm::transform::PassContext &) -> tirx::Function {
     // Get target from tirx::Function attribute for GemmInst determination
     ffi::Optional<Target> target = func->GetAttr(tvm::attr::kTarget);
+    if (target.has_value()) {
+      ICHECK(TargetIsAscend(target.value()))
+          << "tl.AutoSchedule requires an Ascend target, got "
+          << target.value();
+    }
     return RewriteTilelangKernels(
         std::move(func), "AutoSchedule",
         [&](const TilelangKernelContext &context) {
@@ -1777,7 +1726,7 @@ tvm::transform::Pass AutoSchedule() {
               scheduled_tir.metadata.buffer_versions;
           BufferAddresses addresses;
           if (auto value = context.root->attrs->dict.Get(kBufferAddresses)) {
-            addresses = ParseBufferAddresses(value.value());
+            addresses = ParseBufferAddresses(value.value(), target);
             // Validate before AutoSchedule replaces frontend overrides with
             // inferred counts. A mode-only annotation does not fix storage
             // size.

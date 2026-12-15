@@ -21,9 +21,12 @@ __all__ = [
 _VALID_BUFFER_VERSION_MODES = ("auto", "iteration", "counter", "write_counter")
 
 
-# Physical pools on dav-3510: (base alignment, capacity), in bytes.
+# Physical pools on dav-3510: (base alignment, physical capacity), in bytes.
+# UB checks against the full 256 KiB hardware capacity at script-build time;
+# effective UB reserves (248 KiB default, +6/+2 KiB via compile flags, -32 KiB
+# for SIMT_VF) are enforced during C++ lowering once PassContext is active.
 _BUFFER_PLACEMENT_SCOPES = {
-    "shared.dyn": (32, 248 * 1024),
+    "shared.dyn": (32, 256 * 1024),
     "shared.l1": (512, 512 * 1024),
     "shared.l0a": (512, 64 * 1024),
     "shared.l0b": (512, 64 * 1024),

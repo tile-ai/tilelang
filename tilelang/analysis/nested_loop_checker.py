@@ -62,11 +62,10 @@ def NestedLoopChecker():
                     return visitor.default_visit(op)
                 finally:
                     in_parallel_context = False
-            elif is_pipelined_for(op):
-                if in_parallel_context:
-                    raise ValueError(
-                        "[Tilelang Semantic Check] Pipelined loop cannot be nested inside a parallel loop. Please check your loop structure."
-                    )
+            elif in_parallel_context and is_pipelined_for(op):
+                raise ValueError(
+                    "[Tilelang Semantic Check] Pipelined loop cannot be nested inside a parallel loop. Please check your loop structure."
+                )
             return visitor.default_visit(op)
 
         def on_call(op: Call, visitor):

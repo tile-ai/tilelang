@@ -3,11 +3,11 @@ from __future__ import annotations
 # TODO: Add more documentation for each pass config
 
 import warnings
-from enum import Enum
+from enum import StrEnum
 from typing import Any
 
 
-class PassConfigKey(str, Enum):
+class PassConfigKey(StrEnum):
     """Pass configuration keys for TileLang compiler."""
 
     SYM_Z3_RLIMIT = "sym.z3_rlimit"

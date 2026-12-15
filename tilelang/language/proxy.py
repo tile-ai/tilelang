@@ -3,9 +3,8 @@
 from __future__ import annotations
 
 from collections.abc import Sequence
-from typing import Any, TYPE_CHECKING
+from typing import Any, Self, TYPE_CHECKING
 
-from typing_extensions import Self
 import tvm_ffi
 from tvm_tirx import ir, tirx
 from tvm_tirx.ir import Expr, Var
