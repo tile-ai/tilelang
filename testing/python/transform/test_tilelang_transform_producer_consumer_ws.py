@@ -838,6 +838,56 @@ def test_tiled_ws_does_not_clone_local_var_into_producer_branch():
     _run_grouped_gemm_ws(kernel, batch_sizes)
 
 
+def guarded_page_table_gather(store_first):
+    """Guarded pipelined gather with a local flag store next to a page lookup."""
+
+    @T.prim_func
+    def main(
+        pages: T.Tensor((8, 64, 64), T.float16),
+        ids: T.Tensor((4,), T.int32),
+        table: T.Tensor((8,), T.int32),
+        out: T.Tensor((4, 64, 64), T.float16),
+        seen: T.Tensor((1,), T.int32),
+    ):
+        with T.Kernel(1, threads=128):
+            tile = T.alloc_shared((64, 64), T.float16)
+            valid = T.alloc_var(T.int32)
+            valid = 0
+            for k in T.Pipelined(4, num_stages=2):
+                idx = ids[k]
+                if idx >= 0:
+                    if store_first:
+                        valid = 1
+                        page = table[idx]
+                    else:
+                        page = table[idx]
+                        valid = 1
+                    T.copy(pages[page, :, :], tile)
+                    T.copy(tile, out[k, :, :])
+            if T.get_thread_binding() == 0:
+                seen[0] = valid
+
+    return main
+
+
+@tilelang.testing.requires_cuda
+def test_tiled_ws_guarded_page_table_binding_after_local_store():
+    """A local store before a page-table lookup must not strand the binding.
+
+    Regression test for #5349: with `valid = 1` before `page = table[idx]`
+    inside the guard, warp specialization left `page` unbound in the
+    producer and lowering failed in MakePackedAPI. Both statement orders
+    must lower, with the producer reading the page table for its TMA load.
+    """
+    target = tvm.target.Target({"kind": "cuda", "arch": "sm_100a"})
+    for store_first in (True, False):
+        with target:
+            artifact = tilelang.lower(guarded_page_table_gather(store_first), target=target)
+        source = artifact.kernel_source
+        assert "tl::tma_load(" in source
+        assert "table[" in source
+
+
 def _wide_linear_reduce_kernel(rows, mids, width, batches, rows_per_batch, dtype, num_stages=2):
     """A grad_w-style batched reduction: each pipelined iteration TMA-loads a
     (rows_per_batch, width) slice (fixed middle index, strided rows) into a

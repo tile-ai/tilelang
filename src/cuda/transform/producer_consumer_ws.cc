@@ -557,6 +557,57 @@ static bool IsProducerMovableLoopPrefixStmt(const Stmt &stmt, Target target) {
   return has_allowed_work && !has_disallowed;
 }
 
+// A simple local/fragment store (e.g. `valid = 1` for an alloc_var flag) is
+// not producer-movable, but it also does not need to block producer-prefix
+// movement: it can stay in the consumer while later bindings the producer
+// needs (e.g. `page = table[idx]`) are still collected. Only stores whose
+// value/indices are free of calls and shared-buffer loads qualify, so every
+// access they make is tracked by LocalAccessSummary and can be checked for
+// conflicts against the statements moved to the producer.
+static bool IsSkippableLocalStoreStmt(const Stmt &stmt) {
+  const auto *store = stmt.as<BufferStoreNode>();
+  if (store == nullptr) {
+    return false;
+  }
+  if (!IsFragmentBuffer(store->buffer) && !IsLocalBuffer(store->buffer, true)) {
+    return false;
+  }
+  bool skippable = true;
+  PostOrderVisit(stmt, [&](const ObjectRef &node) {
+    if (!skippable) {
+      return;
+    }
+    if (node.as<CallNode>()) {
+      skippable = false;
+      return;
+    }
+    if (const auto *ld = node.as<BufferLoadNode>()) {
+      if (IsSharedBuffer(ld->buffer)) {
+        skippable = false;
+      }
+    }
+  });
+  return skippable;
+}
+
+// True when two tracked local/fragment access summaries conflict: a write in
+// one against a read or write of the same buffer in the other. Read/read is
+// not a conflict.
+static bool LocalAccessConflicts(const LocalAccessSummary &a,
+                                 const LocalAccessSummary &b) {
+  for (const auto &buf : a.write_buffers) {
+    if (b.read_buffers.count(buf) || b.write_buffers.count(buf)) {
+      return true;
+    }
+  }
+  for (const auto &buf : b.write_buffers) {
+    if (a.read_buffers.count(buf)) {
+      return true;
+    }
+  }
+  return false;
+}
+
 // ---------------------------------------------------------------------------
 // Helpers: create barrier IR nodes
 // ---------------------------------------------------------------------------
@@ -1346,10 +1397,13 @@ private:
           LocalAccessCollector::Collect(stmt, buffer_data_to_buffer_));
     }
     LocalLiveSet producer_body_live;
+    LocalAccessSummary producer_body_summary;
     for (size_t i = 0; i < flat_stmts.size(); ++i) {
       if (IsProducer(kinds[i])) {
-        producer_body_live.AddUses(LocalAccessCollector::Collect(
-            flat_stmts[i], buffer_data_to_buffer_));
+        LocalAccessSummary summary = LocalAccessCollector::Collect(
+            flat_stmts[i], buffer_data_to_buffer_);
+        producer_body_live.AddUses(summary);
+        MergeLocalAccessSummary(&producer_body_summary, summary);
       }
     }
     int compute_cursor = 0;
@@ -1360,6 +1414,9 @@ private:
         continue;
       }
       bool all_movable = true;
+      // Simple local/fragment stores in the prefix stay in the consumer
+      // instead of blocking movement of the bindings behind them.
+      std::vector<bool> keep_in_consumer(consumer_compute_stmts.size(), false);
       LocalLiveSet movable_probe_live = producer_body_live;
       for (int ci = compute_cursor; ci < wait_pos; ++ci) {
         const LocalAccessSummary &summary = consumer_compute_summaries[ci];
@@ -1371,15 +1428,22 @@ private:
           movable_probe_live.AddUses(summary);
           continue;
         }
-        if (!IsProducerMovableLoopPrefixStmt(consumer_compute_stmts[ci],
-                                             target_)) {
-          all_movable = false;
-          break;
+        if (IsProducerMovableLoopPrefixStmt(consumer_compute_stmts[ci],
+                                            target_)) {
+          movable_probe_live.AddUses(summary);
+          continue;
         }
-        movable_probe_live.AddUses(summary);
+        if (IsSkippableLocalStoreStmt(consumer_compute_stmts[ci])) {
+          keep_in_consumer[ci] = true;
+          continue;
+        }
+        all_movable = false;
+        break;
       }
       if (all_movable) {
         std::vector<bool> add_to_producer(consumer_compute_stmts.size(), false);
+        std::vector<bool> move_from_consumer(consumer_compute_stmts.size(),
+                                             false);
         LocalLiveSet producer_live = producer_body_live;
         LocalLiveSet consumer_live;
         for (int ci = wait_pos;
@@ -1390,11 +1454,17 @@ private:
         }
         for (int ci = wait_pos - 1; ci >= compute_cursor; --ci) {
           const LocalAccessSummary &summary = consumer_compute_summaries[ci];
+          if (keep_in_consumer[ci]) {
+            // Executed once, in the consumer; only its uses keep earlier
+            // bindings alive on the consumer side.
+            consumer_live.AddUses(summary);
+            continue;
+          }
           const bool is_bind =
               consumer_compute_stmts[ci].as<BindNode>() != nullptr;
           if (!is_bind) {
             add_to_producer[ci] = true;
-            moved_compute_stmts[ci] = true;
+            move_from_consumer[ci] = true;
             producer_live.AddUses(summary);
             continue;
           }
@@ -1408,13 +1478,43 @@ private:
           if (!producer_needs || consumer_needs) {
             consumer_live.AddUses(summary);
           } else {
-            moved_compute_stmts[ci] = true;
+            move_from_consumer[ci] = true;
           }
         }
-        for (int ci = compute_cursor; ci < wait_pos; ++ci) {
-          if (add_to_producer[ci]) {
-            producer_loop_prefix_stmts[ti].push_back(
-                consumer_compute_stmts[ci]);
+        // A kept store now runs concurrently with the producer branch, so
+        // refuse the whole movement if it conflicts on tracked
+        // local/fragment buffers with the producer body or with any
+        // statement moved into the producer prefix (e.g. a binding that
+        // reads the buffer the store writes). Refusing preserves the
+        // previous behavior for such prefixes.
+        bool kept_store_conflicts = false;
+        for (int ci = compute_cursor; ci < wait_pos && !kept_store_conflicts;
+             ++ci) {
+          if (!keep_in_consumer[ci]) {
+            continue;
+          }
+          const LocalAccessSummary &kept = consumer_compute_summaries[ci];
+          if (LocalAccessConflicts(kept, producer_body_summary)) {
+            kept_store_conflicts = true;
+            break;
+          }
+          for (int cj = compute_cursor; cj < wait_pos; ++cj) {
+            if (add_to_producer[cj] &&
+                LocalAccessConflicts(kept, consumer_compute_summaries[cj])) {
+              kept_store_conflicts = true;
+              break;
+            }
+          }
+        }
+        if (!kept_store_conflicts) {
+          for (int ci = compute_cursor; ci < wait_pos; ++ci) {
+            if (move_from_consumer[ci]) {
+              moved_compute_stmts[ci] = true;
+            }
+            if (add_to_producer[ci]) {
+              producer_loop_prefix_stmts[ti].push_back(
+                  consumer_compute_stmts[ci]);
+            }
           }
         }
       }
