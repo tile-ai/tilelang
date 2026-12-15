@@ -1345,12 +1345,18 @@ def test_tiled_ws_access_ptr_init_matches_view_read():
     clone, with the view remapped) before the page binding.
     """
     script = _producer_consumer_ws_script(guarded_page_table_gather_access_ptr_init())
-    consumer_branch = _find_after(script, "else:")
-    page_bind = _find_after(script, "page: T.int32 = table[V[0]]")
-    producer_init = _find_after(script, "init_page")
-    assert producer_init < page_bind < consumer_branch
-    # The producer's view must point at the clone the initializer wrote.
-    assert "data=B_producer_ws.data" in script[:consumer_branch]
+    producer_branch = _find_after(script, "if tx < 128:")
+    consumer_branch = _find_after(script, "else:", producer_branch)
+    producer = script[producer_branch:consumer_branch]
+    # Scope every check to the producer branch: an initializer left in
+    # the common prelude writing the original allocation must not pass,
+    # and the view the initializer writes through must be the same
+    # cloned storage the page binding reads.
+    clone_view = _find_after(producer, "data=B_producer_ws.data")
+    producer_init = _find_after(producer, "init_page", clone_view)
+    page_bind = _find_after(producer, "page: T.int32 = table[V[0]]", producer_init)
+    assert clone_view < producer_init < page_bind
+    assert "init_page" not in script[:producer_branch]
 
 
 def guarded_page_table_gather_mixed_cp_async():
@@ -1404,6 +1410,65 @@ def test_tiled_ws_mixed_cp_async_after_page_binding():
     tma_copy = _find_after(script, "T.tma_copy(")
     assert page_bind < cp_async < tma_copy < consumer_branch
     assert script.count("valid[0] = 1") == 1
+
+
+def guarded_page_table_gather_shared_index_reorder():
+    """Prefix updates a shared index a cp.async reads with the page."""
+
+    @T.prim_func
+    def main(
+        pages: T.Tensor((8, 64, 64), T.float16),
+        ids: T.Tensor((4,), T.int32),
+        table: T.Tensor((8,), T.int32),
+        aux: T.Tensor((8, 8), T.float16),
+        sel: T.Tensor((4, 1), T.int32),
+        out: T.Tensor((4, 64, 64), T.float16),
+        seen: T.Tensor((1,), T.int32),
+    ):
+        with T.Kernel(1, threads=128):
+            tile = T.alloc_shared((64, 64), T.float16)
+            aux_shared = T.alloc_shared((8,), T.float16)
+            S = T.alloc_shared((1,), T.int32)
+            valid = T.alloc_var(T.int32)
+            valid = 0
+            S[0] = 0
+            for k in T.Pipelined(4, num_stages=2):
+                idx = ids[k]
+                if idx >= 0:
+                    valid = 1
+                    page = table[idx]
+                    T.ptx_cp_async(
+                        T.access_ptr(aux_shared[0], "w", 8),
+                        T.access_ptr(aux[page + S[0], 0], "r", 8),
+                        8,
+                    )
+                    T.copy(sel[k : k + 1, :], S)
+                    T.copy(pages[page, :, :], tile)
+                    T.copy(tile, out[k, :, :])
+                    seen[0] = aux_shared[0]
+            if T.get_thread_binding() == 0:
+                seen[0] = valid
+
+    return main
+
+
+@tilelang.testing.requires_cuda
+def test_tiled_ws_shared_index_conflict_declines_ws():
+    """Early prefix emission must not reorder shared-memory accesses.
+
+    The cp.async reads `aux[page + S[0], 0]` before the synchronous
+    copy updates the shared index `S`. Emitting the producer prefix
+    (page binding plus that copy) ahead of the cp.async made it copy
+    the row selected by the updated index. Local-access summaries
+    cannot see shared memory, so the conflict gate missed it; warp
+    specialization must decline for this loop instead.
+    """
+    func = guarded_page_table_gather_shared_index_reorder()
+    script = _producer_consumer_ws_script(func)
+    assert "kWarpSpecializationScope" not in script
+    target = tvm.target.Target({"kind": "cuda", "arch": "sm_100a"})
+    with target:
+        tilelang.lower(func, target=target)
 
 
 def _wide_linear_reduce_kernel(rows, mids, width, batches, rows_per_batch, dtype, num_stages=2):

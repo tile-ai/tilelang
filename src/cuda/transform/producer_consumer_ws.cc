@@ -631,6 +631,152 @@ static bool LocalAccessConflicts(const LocalAccessSummary &a,
   return false;
 }
 
+// Shared-memory accesses are invisible to LocalAccessSummary (which only
+// tracks branch-private local/fragment storage), but reordering producer
+// statements around SIMT/cp.async producers can still change semantics
+// through shared memory: e.g. emitting the first prefix early moves a
+// synchronous copy updating a shared index `S[0]` ahead of a cp.async that
+// reads `aux[page + S[0], 0]`, so the cp.async copies the row selected by
+// the updated index instead of the original one. Collect shared reads and
+// writes (identified by data Var, so views alias correctly) for every
+// statement shape that can appear in a producer prefix or a SIMT/cp.async
+// producer, so such reorderings can be declined instead.
+struct SharedAccessSummary {
+  VarSet read_vars;
+  VarSet write_vars;
+  bool has_sync = false;
+};
+
+class SharedAccessCollector : public StmtExprVisitor {
+public:
+  static SharedAccessSummary Collect(const Stmt &stmt,
+                                     const BufferDataToBufferMap &buffer_map) {
+    SharedAccessCollector collector(buffer_map);
+    collector.VisitStmt(stmt);
+    return std::move(collector.summary_);
+  }
+
+private:
+  explicit SharedAccessCollector(const BufferDataToBufferMap &buffer_map)
+      : buffer_data_to_buffer_(buffer_map) {}
+
+  void TrackRead(const Buffer &buffer) {
+    if (IsSharedBuffer(buffer)) {
+      summary_.read_vars.insert(buffer->data);
+    }
+  }
+
+  void TrackWrite(const Buffer &buffer) {
+    if (IsSharedBuffer(buffer)) {
+      summary_.write_vars.insert(buffer->data);
+    }
+  }
+
+  void VisitExpr_(const BufferLoadNode *op) final {
+    TrackRead(op->buffer);
+    StmtExprVisitor::VisitExpr_(op);
+  }
+
+  void VisitStmt_(const BufferStoreNode *op) final {
+    TrackWrite(op->buffer);
+    StmtExprVisitor::VisitStmt_(op);
+  }
+
+  void VisitExpr_(const CallNode *op) final {
+    if (op->op.same_as(builtin::tvm_storage_sync())) {
+      summary_.has_sync = true;
+      return;
+    }
+    if (auto tile_op = ParseOperator(GetRef<Call>(op)); tile_op.defined()) {
+      if (const auto *copy = tile_op.as<CopyNode>()) {
+        TrackRead(copy->src);
+        TrackWrite(copy->dst);
+      } else if (const auto *fill = tile_op.as<FillNode>()) {
+        TrackWrite(fill->dst);
+      } else if (const auto *gemm = tile_op.as<GemmNode>()) {
+        TrackRead(gemm->aRegion_->buffer);
+        TrackRead(gemm->bRegion_->buffer);
+        TrackWrite(gemm->cRegion_->buffer);
+        if (!is_one(gemm->clearAccum_)) {
+          TrackRead(gemm->cRegion_->buffer);
+        }
+        if (const auto *bs = AsGemmBlockScaled(*gemm)) {
+          TrackRead(bs->sfaRegion_->buffer);
+          TrackRead(bs->sfbRegion_->buffer);
+        }
+      }
+      // Fall through so index expressions (e.g. a shared index load in a
+      // copy region) are visited as ordinary BufferLoads.
+    }
+    if (op->op.same_as(tl::access_ptr())) {
+      ICHECK_EQ(op->args.size(), 3);
+      const auto *base_load = op->args[0].as<BufferLoadNode>();
+      ICHECK(base_load);
+      int rw_mask = 3;
+      if (const int64_t *imm = as_const_int(op->args[2])) {
+        rw_mask = static_cast<int>(*imm);
+      }
+      if (rw_mask & 1) {
+        TrackRead(base_load->buffer);
+      }
+      if (rw_mask & 2) {
+        TrackWrite(base_load->buffer);
+      }
+      for (const auto &index : base_load->indices) {
+        VisitExpr(index);
+      }
+      VisitExpr(op->args[1]);
+      return;
+    }
+    if (op->op.same_as(builtin::tvm_access_ptr())) {
+      ICHECK_EQ(op->args.size(), 5);
+      const auto *var = op->args[1].as<VarNode>();
+      ICHECK(var);
+      auto it = buffer_data_to_buffer_.find(GetRef<Var>(var));
+      if (it != buffer_data_to_buffer_.end()) {
+        int rw_mask = 3;
+        if (const int64_t *imm = as_const_int(op->args[4])) {
+          rw_mask = static_cast<int>(*imm);
+        }
+        if (rw_mask & 1) {
+          TrackRead(it->second);
+        }
+        if (rw_mask & 2) {
+          TrackWrite(it->second);
+        }
+      }
+      VisitExpr(op->args[2]);
+      VisitExpr(op->args[3]);
+      return;
+    }
+    StmtExprVisitor::VisitExpr_(op);
+  }
+
+  const BufferDataToBufferMap &buffer_data_to_buffer_;
+  SharedAccessSummary summary_;
+};
+
+static bool SharedAccessConflicts(const SharedAccessSummary &a,
+                                  const SharedAccessSummary &b) {
+  // A storage sync in the (reordered) prefix must not move across the
+  // SIMT/cp.async producers; a sync inside the SIMT block itself keeps
+  // its relative order and is fine.
+  if (a.has_sync) {
+    return true;
+  }
+  for (const auto &var : a.write_vars) {
+    if (b.read_vars.count(var) || b.write_vars.count(var)) {
+      return true;
+    }
+  }
+  for (const auto &var : b.write_vars) {
+    if (a.read_vars.count(var)) {
+      return true;
+    }
+  }
+  return false;
+}
+
 // ---------------------------------------------------------------------------
 // Helpers: create barrier IR nodes
 // ---------------------------------------------------------------------------
@@ -1813,6 +1959,41 @@ private:
       for (int group = 1; group < num_producer_groups; ++group) {
         if (simt_live.NeedsAnyDef(prefix_summary(group))) {
           return DeclineWSBlock(orig_realize, pipeline_loop);
+        }
+      }
+      // The SIMT/cp.async block and every producer prefix are emitted in
+      // an order chosen by this pass, not necessarily the original one
+      // (the first prefix may move ahead of the SIMT block, and the SIMT
+      // block always precedes later groups' prefixes). Local-access
+      // summaries cannot see shared memory, so a prefix updating a
+      // shared index that a cp.async reads (or vice versa) would
+      // silently change which row is copied. Decline when any prefix
+      // conflicts with the SIMT block on shared storage, or carries a
+      // storage sync that would move across it.
+      {
+        SharedAccessSummary simt_shared;
+        for (const auto &stmt : simt_producer_stmts) {
+          SharedAccessSummary summary =
+              SharedAccessCollector::Collect(stmt, buffer_data_to_buffer_);
+          simt_shared.read_vars.insert(summary.read_vars.begin(),
+                                       summary.read_vars.end());
+          simt_shared.write_vars.insert(summary.write_vars.begin(),
+                                        summary.write_vars.end());
+        }
+        for (int group = 0; group < num_producer_groups; ++group) {
+          SharedAccessSummary prefix_shared;
+          for (const auto &stmt : producer_loop_prefix_stmts[group]) {
+            SharedAccessSummary summary =
+                SharedAccessCollector::Collect(stmt, buffer_data_to_buffer_);
+            prefix_shared.read_vars.insert(summary.read_vars.begin(),
+                                           summary.read_vars.end());
+            prefix_shared.write_vars.insert(summary.write_vars.begin(),
+                                            summary.write_vars.end());
+            prefix_shared.has_sync |= summary.has_sync;
+          }
+          if (SharedAccessConflicts(prefix_shared, simt_shared)) {
+            return DeclineWSBlock(orig_realize, pipeline_loop);
+          }
         }
       }
       LocalAccessSummary first_prefix_summary = prefix_summary(0);
