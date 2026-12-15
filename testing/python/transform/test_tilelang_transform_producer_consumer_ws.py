@@ -1301,6 +1301,111 @@ def test_tiled_ws_view_alias_read_gets_producer_init():
         tilelang.lower(func, target=target)
 
 
+def guarded_page_table_gather_access_ptr_init():
+    """Page binding reads a view initialized through access_ptr pre-loop."""
+
+    @T.prim_func
+    def main(
+        pages: T.Tensor((8, 64, 64), T.float16),
+        ids: T.Tensor((4,), T.int32),
+        table: T.Tensor((8,), T.int32),
+        out: T.Tensor((4, 64, 64), T.float16),
+        seen: T.Tensor((1,), T.int32),
+    ):
+        with T.Kernel(1, threads=128):
+            tile = T.alloc_shared((64, 64), T.float16)
+            B = T.alloc_local((2,), T.int32)
+            V = T.view(B, (2,))
+            valid = T.alloc_var(T.int32)
+            T.evaluate(T.call_extern("void", "init_page", T.access_ptr(V[0], "w", 1)))
+            valid = 0
+            for k in T.Pipelined(4, num_stages=2):
+                idx = ids[k]
+                if idx >= 0:
+                    valid = B[0]
+                    page = table[V[0]]
+                    T.copy(pages[page, :, :], tile)
+                    T.copy(tile, out[k, :, :])
+            if T.get_thread_binding() == 0:
+                seen[0] = valid
+
+    return main
+
+
+@tilelang.testing.requires_cuda
+def test_tiled_ws_access_ptr_init_matches_view_read():
+    """access_ptr writes must share the view read's canonical storage.
+
+    The pre-loop initializer writes through `T.access_ptr(V, "w")` while
+    the producer page binding reads `V[0]`. Recording the alias handle
+    for the pointer write separated it from the canonical read key, so
+    the initializer stayed in the shared prelude, `B` was cloned for
+    the producer anyway, and the producer read uninitialized cloned
+    storage. The initializer must reach the producer branch (on the
+    clone, with the view remapped) before the page binding.
+    """
+    script = _producer_consumer_ws_script(guarded_page_table_gather_access_ptr_init())
+    consumer_branch = _find_after(script, "else:")
+    page_bind = _find_after(script, "page: T.int32 = table[V[0]]")
+    producer_init = _find_after(script, "init_page")
+    assert producer_init < page_bind < consumer_branch
+    # The producer's view must point at the clone the initializer wrote.
+    assert "data=B_producer_ws.data" in script[:consumer_branch]
+
+
+def guarded_page_table_gather_mixed_cp_async():
+    """Mixed cp.async + TMA producer using the moved page binding."""
+
+    @T.prim_func
+    def main(
+        pages: T.Tensor((8, 64, 64), T.float16),
+        ids: T.Tensor((4,), T.int32),
+        table: T.Tensor((8,), T.int32),
+        aux: T.Tensor((8, 8), T.float16),
+        out: T.Tensor((4, 64, 64), T.float16),
+        seen: T.Tensor((1,), T.int32),
+    ):
+        with T.Kernel(1, threads=128):
+            tile = T.alloc_shared((64, 64), T.float16)
+            aux_shared = T.alloc_shared((8,), T.float16)
+            valid = T.alloc_var(T.int32)
+            valid = 0
+            for k in T.Pipelined(4, num_stages=2):
+                idx = ids[k]
+                if idx >= 0:
+                    valid = 1
+                    page = table[idx]
+                    T.ptx_cp_async(
+                        T.access_ptr(aux_shared[0], "w", 8),
+                        T.access_ptr(aux[page, 0], "r", 8),
+                        8,
+                    )
+                    T.copy(pages[page, :, :], tile)
+                    T.copy(tile, out[k, :, :])
+            if T.get_thread_binding() == 0:
+                seen[0] = valid
+
+    return main
+
+
+@tilelang.testing.requires_cuda
+def test_tiled_ws_mixed_cp_async_after_page_binding():
+    """Required bindings must dominate SIMT/cp.async producer uses.
+
+    `valid = 1` stays in the consumer and `page = table[idx]` moves to
+    the producer prefix, but SIMT/cp.async statements were emitted
+    before that prefix, so the cp.async read `aux[page, 0]` before
+    `page` was defined in the producer branch.
+    """
+    script = _producer_consumer_ws_script(guarded_page_table_gather_mixed_cp_async())
+    consumer_branch = _find_after(script, "else:")
+    page_bind = _find_after(script, "page: T.int32 = table[idx]")
+    cp_async = _find_after(script, "T.ptx_cp_async(")
+    tma_copy = _find_after(script, "T.tma_copy(")
+    assert page_bind < cp_async < tma_copy < consumer_branch
+    assert script.count("valid[0] = 1") == 1
+
+
 def _wide_linear_reduce_kernel(rows, mids, width, batches, rows_per_batch, dtype, num_stages=2):
     """A grad_w-style batched reduction: each pipelined iteration TMA-loads a
     (rows_per_batch, width) slice (fixed middle index, strided rows) into a

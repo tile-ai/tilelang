@@ -394,14 +394,17 @@ private:
       ICHECK_EQ(op->args.size(), 3);
       const auto *base_load = op->args[0].as<BufferLoadNode>();
       ICHECK(base_load);
-      if (IsBranchPrivateBuffer(base_load->buffer)) {
-        int rw_mask = GetConstAccessMask(op->args[2]);
-        if (rw_mask & 1) {
-          summary_.read_buffers.insert(base_load->buffer);
-        }
-        if (rw_mask & 2) {
-          summary_.write_buffers.insert(base_load->buffer);
-        }
+      // Canonicalize like BufferLoad/BufferStore: a T.view alias shares
+      // the base allocation's data Var, so recording the alias handle
+      // would separate a producer read through the view from an
+      // initializer that writes through access_ptr (and vice versa),
+      // leaving the producer reading uninitialized cloned storage.
+      int rw_mask = GetConstAccessMask(op->args[2]);
+      if (rw_mask & 1) {
+        TrackRead(base_load->buffer);
+      }
+      if (rw_mask & 2) {
+        TrackWrite(base_load->buffer);
       }
       for (const auto &index : base_load->indices) {
         VisitExpr(index);
@@ -1779,6 +1782,51 @@ private:
       }
     }
 
+    // SIMT/cp.async producers are emitted right after the first
+    // back-pressure wait, before the first TMA group's prefix. If they
+    // use a definition from that prefix (e.g. `page = table[idx]` moved
+    // past a kept consumer store, then `cp.async(..., aux[page, 0])`),
+    // the prefix must be emitted first or the use precedes its
+    // definition. A use of a later group's prefix cannot be hoisted
+    // past that group's back-pressure wait, and a prefix that itself
+    // depends on the SIMT statements cannot move before them; decline
+    // warp specialization for those loops instead of emitting an
+    // invalid producer body.
+    bool emit_first_prefix_before_simt = false;
+    if (!simt_producer_stmts.empty() && num_producer_groups > 0) {
+      LocalAccessSummary simt_summary;
+      for (const auto &stmt : simt_producer_stmts) {
+        MergeLocalAccessSummary(
+            &simt_summary,
+            LocalAccessCollector::Collect(stmt, buffer_data_to_buffer_));
+      }
+      LocalLiveSet simt_live;
+      simt_live.AddUses(simt_summary);
+      auto prefix_summary = [&](int group) {
+        LocalAccessSummary summary;
+        for (const auto &stmt : producer_loop_prefix_stmts[group]) {
+          MergeLocalAccessSummary(&summary, LocalAccessCollector::Collect(
+                                                stmt, buffer_data_to_buffer_));
+        }
+        return summary;
+      };
+      for (int group = 1; group < num_producer_groups; ++group) {
+        if (simt_live.NeedsAnyDef(prefix_summary(group))) {
+          return DeclineWSBlock(orig_realize, pipeline_loop);
+        }
+      }
+      LocalAccessSummary first_prefix_summary = prefix_summary(0);
+      if (simt_live.NeedsAnyDef(first_prefix_summary)) {
+        LocalLiveSet prefix_live;
+        prefix_live.AddUses(first_prefix_summary);
+        if (prefix_live.NeedsAnyDef(simt_summary) ||
+            LocalAccessConflicts(first_prefix_summary, simt_summary)) {
+          return DeclineWSBlock(orig_realize, pipeline_loop);
+        }
+        emit_first_prefix_before_simt = true;
+      }
+    }
+
     // Second pass: build the producer body with correct ordering.
     Array<Stmt> producer_stmts;
     int tma_idx = 0;
@@ -1803,6 +1851,11 @@ private:
         // followed immediately by commit_group so the hardware can start
         // the async transfers as early as possible, overlapping with TMA.
         if (!simt_stmts_emitted && !simt_producer_stmts.empty()) {
+          if (emit_first_prefix_before_simt) {
+            for (const auto &stmt : producer_loop_prefix_stmts[0]) {
+              producer_stmts.push_back(stmt);
+            }
+          }
           for (const auto &s : simt_producer_stmts) {
             producer_stmts.push_back(s);
           }
@@ -1815,8 +1868,10 @@ private:
           simt_stmts_emitted = true;
         }
 
-        for (const auto &stmt : producer_loop_prefix_stmts[tma_idx]) {
-          producer_stmts.push_back(stmt);
+        if (!(tma_idx == 0 && emit_first_prefix_before_simt)) {
+          for (const auto &stmt : producer_loop_prefix_stmts[tma_idx]) {
+            producer_stmts.push_back(stmt);
+          }
         }
         // Convert copy → tma_copy with barrier, or annotate non-copy
         // TMA tile-ops (e.g. im2col) with barrier reference.
