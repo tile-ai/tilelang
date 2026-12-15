@@ -837,9 +837,9 @@ class MatrixCoreScaledIntrinEmitter(MatrixCoreIntrinEmitter):
 
     Data operands use the native 256-bit per-lane carrier.  Scale operands are
     row-major uint8 E8M0 values with one byte per 32 K elements; each lane
-    loads the byte for its ``lane // 16`` K group and replicates it across the
-    packed dword.  Replication keeps K=128 tails safe while retaining the ISA
-    selector contract (16-tile parity plus 128-K-half parity).
+    loads the byte for its ``lane // 16`` K group into byte 0 of its scale
+    dword, and the instruction's scale-byte selectors are always 0.  Packing
+    several scales per dword (selectors > 0) is not implemented yet.
     """
 
     MFMA_SHAPE = (16, 16, 128)
@@ -900,7 +900,7 @@ class MatrixCoreScaledIntrinEmitter(MatrixCoreIntrinEmitter):
         SFB_buf: Buffer | BufferRegion,
         ki: PrimExpr = 0,
     ):
-        """Load one packed E8M0 dword per 16x16 output atom.
+        """Load one E8M0 scale (in byte 0 of a dword) per 16x16 output atom.
 
         ``SFA_buf`` and ``SFB_buf`` are physical staged scale windows.  Their
         region K minima locate the first scale for the current A/B tile, so
@@ -927,14 +927,14 @@ class MatrixCoreScaledIntrinEmitter(MatrixCoreIntrinEmitter):
                     SFA_data[tuple(SFA_other) + (SFA_base_m + scale_m, SFA_base_k + scale_k)],
                     "uint32",
                 )
-                SFA_local_buf[i] = scale * 0x01010101
+                SFA_local_buf[i] = scale
             for j in T.unroll(warp_cols, explicit=True):
                 scale_n = warp_n * warp_col_tiles + j * self.micro_size_y + lane_mn
                 scale = T.cast(
                     SFB_data[tuple(SFB_other) + (SFB_base_n + scale_n, SFB_base_k + scale_k)],
                     "uint32",
                 )
-                SFB_local_buf[j] = scale * 0x01010101
+                SFB_local_buf[j] = scale
 
         return _warp_ldscale(SFA_local_buf, SFB_local_buf, SFA_data, SFB_data, thread_binding)
 
@@ -945,8 +945,6 @@ class MatrixCoreScaledIntrinEmitter(MatrixCoreIntrinEmitter):
         C_local_buf: Buffer,
         SFA_local_buf: Buffer,
         SFB_local_buf: Buffer,
-        k_inner: PrimExpr = 0,
-        k_start: PrimExpr = 0,
     ):
         from tilelang.rocm.language.tir import tvm_mfma_scale
 
@@ -963,7 +961,6 @@ class MatrixCoreScaledIntrinEmitter(MatrixCoreIntrinEmitter):
         compute_out_dtype = f"{out_dtype}x{local_size_out}"
         format_a = self.format_code(a_dtype)
         format_b = self.format_code(b_dtype)
-        k_half = (k_start // self.micro_size_k + k_inner) % 2
 
         @T.macro
         def _warp_mfma_scale(A_local_buf, B_local_buf, C_local_buf, SFA_local_buf, SFB_local_buf):
@@ -986,9 +983,9 @@ class MatrixCoreScaledIntrinEmitter(MatrixCoreIntrinEmitter):
                         i,
                         C_local_buf.data,
                         i * warp_cols + j,
-                        j % 2 + 2 * k_half,
+                        0,
                         SFB_local_buf[j],
-                        i % 2 + 2 * k_half,
+                        0,
                         SFA_local_buf[i],
                         dtype=compute_out_dtype,
                     )

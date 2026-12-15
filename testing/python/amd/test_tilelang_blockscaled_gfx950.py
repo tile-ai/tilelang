@@ -54,6 +54,7 @@ def _make_blockscaled_op(
     scale_dtype="uint8",
     scale_scope="shared",
     scale_rank=2,
+    scale_stage_extent=1,
     scale_row_extent=None,
     scale_k_extent=None,
     scale_row_min=0,
@@ -86,6 +87,14 @@ def _make_blockscaled_op(
             sfb,
             _ranges((scale_row_min, scale_k_min), (n, scale_k_extent)),
         )
+    elif scale_rank == 3:
+        # Multi-versioned scale buffer, as produced by T.Pipelined: stage 1 of 2.
+        scale_shape = (2, max(scale_row_extent, n), scale_k_extent)
+        sfa = tirx.decl_buffer(scale_shape, scale_dtype, name="SFA", scope=scale_scope)
+        sfb = tirx.decl_buffer(scale_shape, scale_dtype, name="SFB", scope=scale_scope)
+        stage_min = 2 - scale_stage_extent
+        sfa_arg = tirx.BufferRegion(sfa, _ranges((stage_min, 0, 0), (scale_stage_extent, scale_row_extent, scale_k_extent)))
+        sfb_arg = tirx.BufferRegion(sfb, _ranges((stage_min, 0, 0), (scale_stage_extent, n, scale_k_extent)))
     else:
         sfa = tirx.decl_buffer((scale_k_extent,), scale_dtype, name="SFA", scope=scale_scope)
         sfb = tirx.decl_buffer((scale_k_extent,), scale_dtype, name="SFB", scope=scale_scope)
@@ -204,14 +213,15 @@ def test_blockscaled_dispatch_is_gfx950_only():
     [
         ({"sf_layout": "columnmajor"}, "sf_layout='rowmajor' only"),
         ({"sf_a_granularity_k": 16}, "sf_a_granularity_k=sf_b_granularity_k=32"),
-        ({"k_start": 64}, "constant k_start aligned to 128"),
-        ({"k_start": tirx.Var("k_start", "int32")}, "constant k_start aligned to 128"),
+        ({"k_start": 64}, "k_start aligned to 128"),
+        ({"k_start": tirx.Var("ko", "int32") * 128 + 64}, "k_start aligned to 128"),
         ({"k": 192}, "K a multiple of 128"),
         ({"a_scope": "local.fragment"}, "shared-memory A and B"),
         ({"c_dtype": "float16"}, "requires float32 C"),
         ({"scale_dtype": "uint32"}, "requires uint8 E8M0"),
         ({"scale_scope": "global"}, "requires SFA in shared memory"),
-        ({"scale_rank": 1}, "requires 2D SFA"),
+        ({"scale_rank": 1}, r"requires SFA\[\.\.\., row, k/32\]"),
+        ({"scale_rank": 3, "scale_stage_extent": 2}, "unit extents in the leading SFA dimensions"),
         ({"scale_row_extent": 31}, "requires at least 32 SFA rows"),
         ({"scale_k_extent": 7}, "requires at least 8 SFA scale columns"),
     ],
@@ -220,6 +230,19 @@ def test_blockscaled_operand_validation(kwargs, message):
     impl = GemmMFMABlockScaled(_make_blockscaled_op(**kwargs))
     with pytest.raises(ValueError, match=message):
         impl._validate_operands()
+
+
+@pytest.mark.parametrize(
+    "kwargs",
+    [
+        {"k_start": tirx.Var("k_start", "int32")},
+        {"k_start": tirx.Var("ko", "int32") * 128},
+        {"scale_rank": 3},
+    ],
+    ids=["symbolic_k_start", "tiled_k_start", "staged_3d_scales"],
+)
+def test_blockscaled_operand_validation_accepts(kwargs):
+    GemmMFMABlockScaled(_make_blockscaled_op(**kwargs))._validate_operands()
 
 
 def _enumerate_expr(expr, func, fixed=None):
@@ -242,7 +265,7 @@ def _enumerate_expr(expr, func, fixed=None):
     return values
 
 
-def test_scale_regions_use_physical_window_but_selectors_use_global_k_start():
+def test_scale_regions_use_physical_window_and_byte0_selectors():
     op = _make_blockscaled_op(scale_row_min=2, scale_k_min=5, k_start=256)
     impl = GemmMFMABlockScaled(op)
     impl._validate_operands()
@@ -265,7 +288,8 @@ def test_scale_regions_use_physical_window_but_selectors_use_global_k_start():
 
     # The staged scale region starts at physical K column 5.  The two K=128
     # atoms therefore read columns 5 and 9 for lane 0, independent of the
-    # logical global k_start=256.
+    # logical global k_start=256.  Each lane holds its scale in byte 0, so
+    # every scale-byte selector is 0.
     for loads in scale_loads.values():
         assert loads
         observed = set()
@@ -273,13 +297,8 @@ def test_scale_regions_use_physical_window_but_selectors_use_global_k_start():
             observed.update(_enumerate_expr(load.indices[-1], func, {tx: tirx.const(0, "int32")}))
         assert observed == {5, 9}
 
-    a_selectors = set()
-    b_selectors = set()
-    for call in calls:
-        a_selectors.update(_enumerate_expr(call.args[14], func))
-        b_selectors.update(_enumerate_expr(call.args[16], func))
-    assert a_selectors == {0, 1, 2, 3}
-    assert b_selectors == {0, 1, 2, 3}
+    assert {int(call.args[14]) for call in calls} == {0}
+    assert {int(call.args[16]) for call in calls} == {0}
 
 
 def _raw_scaled_mfma_kernel(a_layout="row", b_layout="row"):
@@ -383,6 +402,53 @@ def _blockscaled_runtime_kernel(m, n, k, dtype, block_m=32, block_n=32):
     return main
 
 
+def _blockscaled_pipelined_kernel(m, n, k, dtype, block_m=32, block_n=32, block_k=128, num_stages=2):
+    """Tiled K-loop with a symbolic k_start and multi-versioned scale buffers.
+
+    Passing ``k=None`` makes K dynamic, which exercises packed FP4 vector
+    copies whose base is not provably aligned in codegen.
+    """
+
+    K = T.dynamic("K") if k is None else k
+
+    @T.prim_func
+    def main(
+        A: T.Tensor((m, K), dtype),
+        B: T.Tensor((K, n), dtype),
+        SFA: T.Tensor((m, K // 32), T.uint8),
+        SFB: T.Tensor((n, K // 32), T.uint8),
+        C: T.Tensor((m, n), T.float32),
+    ):
+        T.assume(K % block_k == 0)
+        with T.Kernel(n // block_n, m // block_m, threads=64) as (bx, by):
+            A_shared = T.alloc_shared((block_m, block_k), dtype)
+            B_shared = T.alloc_shared((block_k, block_n), dtype)
+            SFA_shared = T.alloc_shared((block_m, block_k // 32), T.uint8)
+            SFB_shared = T.alloc_shared((block_n, block_k // 32), T.uint8)
+            C_local = T.alloc_fragment((block_m, block_n), T.float32)
+
+            T.clear(C_local)
+            for ko in T.Pipelined(T.ceildiv(K, block_k), num_stages=num_stages):
+                T.copy(A[by * block_m, ko * block_k], A_shared)
+                T.copy(B[ko * block_k, bx * block_n], B_shared)
+                T.copy(SFA[by * block_m, ko * (block_k // 32)], SFA_shared)
+                T.copy(SFB[bx * block_n, ko * (block_k // 32)], SFB_shared)
+                T.gemm_blockscaled(
+                    A_shared,
+                    B_shared,
+                    C_local,
+                    SFA_shared,
+                    SFB_shared,
+                    k_start=ko * block_k,
+                    sf_a_granularity_k=32,
+                    sf_b_granularity_k=32,
+                    annotations={"sf_layout": "rowmajor"},
+                )
+            T.copy(C_local, C[by * block_m, bx * block_n])
+
+    return main
+
+
 def _fp4_decode_tensor(packed, rows, cols):
     import torch
 
@@ -457,9 +523,14 @@ def test_scaled_mfma_codegen_requires_both_row_major(a_layout, b_layout):
 def test_blockscaled_gemm_generates_native_gfx950_builtin(dtype):
     source = _hip_source(_blockscaled_codegen_kernel(dtype))
     assert "__builtin_amdgcn_mfma_scale_f32_16x16x128_f8f6f4" in source
+    assert "0x01010101" not in source
     if dtype == "float4_e2m1fn":
         assert "fp4_e2_32_t" in source
         assert "tl_mfma_fp4_operand" in source
+        assert "alignas(16) fp4_e2_2_t" in source
+    else:
+        assert "tl_mfma_fp8_operand" in source
+        assert "(const int32x8*)" not in source
 
 
 @pytest.mark.parametrize("dtype", ["float8_e4m3", "float8_e5m2", "float4_e2m1fn"])
@@ -467,6 +538,13 @@ def test_tiled_blockscaled_gemm_codegen(dtype):
     source = _hip_source(_blockscaled_runtime_kernel(64, 64, 256, dtype))
     assert "__builtin_amdgcn_mfma_scale_f32_16x16x128_f8f6f4" in source
     assert source.count("__builtin_amdgcn_mfma_scale_f32_16x16x128_f8f6f4") >= 8
+
+
+@pytest.mark.parametrize("k", [512, None], ids=["static_k", "dynamic_k"])
+@pytest.mark.parametrize("dtype", ["float8_e4m3", "float8_e5m2", "float4_e2m1fn"])
+def test_pipelined_blockscaled_gemm_codegen(dtype, k):
+    source = _hip_source(_blockscaled_pipelined_kernel(64, 64, k, dtype))
+    assert "__builtin_amdgcn_mfma_scale_f32_16x16x128_f8f6f4" in source
 
 
 @tilelang.testing.requires_gfx950
@@ -478,6 +556,21 @@ def test_blockscaled_gemm_runtime_correctness(dtype):
     program = _blockscaled_runtime_kernel(m, n, k, dtype)
     kernel = tilelang.compile(program, target={"kind": "hip", "mcpu": "gfx950"})
     A, B, SFA, SFB, A_ref, B_ref = _make_runtime_inputs(dtype, m, n, k)
+    C = torch.empty((m, n), device="cuda", dtype=torch.float32)
+    kernel(A, B, SFA, SFB, C)
+    torch.testing.assert_close(C, _blockscaled_reference(A_ref, B_ref, SFA, SFB), rtol=0, atol=1e-4)
+
+
+@tilelang.testing.requires_gfx950
+@pytest.mark.parametrize("k", [512, None], ids=["static_k", "dynamic_k"])
+@pytest.mark.parametrize("dtype", ["float8_e4m3", "float8_e5m2", "float4_e2m1fn"])
+def test_pipelined_blockscaled_gemm_runtime_correctness(dtype, k):
+    import torch
+
+    m, n, k_run = 64, 64, 512
+    program = _blockscaled_pipelined_kernel(m, n, k, dtype)
+    kernel = tilelang.compile(program, target={"kind": "hip", "mcpu": "gfx950"})
+    A, B, SFA, SFB, A_ref, B_ref = _make_runtime_inputs(dtype, m, n, k_run)
     C = torch.empty((m, n), device="cuda", dtype=torch.float32)
     kernel(A, B, SFA, SFB, C)
     torch.testing.assert_close(C, _blockscaled_reference(A_ref, B_ref, SFA, SFB), rtol=0, atol=1e-4)
@@ -507,6 +600,13 @@ def test_fp4_mfma_operand_zero_extends_128bit_payload():
     header = (repo_root / "src/tl_templates/hip/hip_fp4.h").read_text()
     assert "int32x8 result = {0, 0, 0, 0, 0, 0, 0, 0};" in header
     assert "__builtin_memcpy(&result, src, 16);" in header
+
+
+def test_fp8_mfma_operand_avoids_underaligned_dereference():
+    repo_root = Path(__file__).resolve().parents[3]
+    header = (repo_root / "src/tl_templates/hip/common.h").read_text()
+    assert "TL_DEVICE int32x8 tl_mfma_fp8_operand(const void *src)" in header
+    assert "__builtin_memcpy(&result, src, 32);" in header
 
 
 if __name__ == "__main__":

@@ -34,11 +34,15 @@ bool IsValidCPAsyncTransferBytes(int64_t bytes) {
   return bytes == 4 || bytes == 8 || bytes == 16;
 }
 
-bool IsProvablyDivisible(const PrimExpr &expr, int64_t divisor) {
+// Codegen has no T.assume or loop-bound context, so an unconstrained symbolic
+// base (e.g. a dynamic K) cannot be proven aligned here.  Trust the alignment
+// VectorizeLoop established with its scoped analyzer, and reject only bases
+// that are provably misaligned.
+bool IsProvablyMisaligned(const PrimExpr &expr, int64_t divisor) {
   ICHECK_GT(divisor, 0);
   arith::Analyzer analyzer;
-  arith::ModularSet modular_set = analyzer.modular_set(expr);
-  return modular_set->coeff % divisor == 0 && modular_set->base % divisor == 0;
+  return analyzer.CanProve(
+      floormod(expr, tirx::make_const(expr.dtype(), divisor)) != 0);
 }
 
 std::optional<DataType> GetAccessPtrElementType(const PrimExpr &expr) {
@@ -1483,7 +1487,16 @@ std::string CodeGenTileLangHIP::GetBufferRef(DataType t,
   }
 
   std::string index_str = PrintExpr(index);
-  if (t.bits() == 4 || (t.bits() == 1 && t.is_int())) {
+  if (t.is_float4_e2m1fn() && t.lanes() > 1 &&
+      buffer_element_dtype.is_float4_e2m1fn() &&
+      buffer_element_dtype.is_scalar()) {
+    // Packed FP4 storage holds two logical elements per byte.  Address the
+    // vector by byte offset (as the CUDA backend does) instead of
+    // `index / lanes`, which silently truncates when index % lanes != 0.
+    index_str = PrintExpr(arith::Analyzer().Simplify(truncdiv(index, 2)));
+    os << "*" << ptr_cast(t) << "((unsigned char*)" << vid << " + " << index_str
+       << ")";
+  } else if (t.bits() == 4 || (t.bits() == 1 && t.is_int())) {
     // This is a special case, because CodegenCUDA::PrintType()
     // returns "int" for bool and for 4-bit integers. In most cases,
     // we divide by the number of lanes to determine the index.
@@ -1524,10 +1537,10 @@ void CodeGenTileLangHIP::VisitExpr_(const BufferLoadNode *op,
   const int lanes = value_dtype.lanes();
   const bool is_aligned_unit_stride =
       arith::ramp(base, 1, lanes).Match(op->indices[0]) &&
-      IsProvablyDivisible(base.Eval(), lanes);
+      !IsProvablyMisaligned(base.Eval(), lanes);
   ICHECK(is_aligned_unit_stride)
-      << "Packed FP4 vector loads require a unit-stride ramp with a logical "
-         "base provably divisible by the vector lane count, but got "
+      << "Packed FP4 vector loads require a unit-stride ramp whose logical "
+         "base is a multiple of the vector lane count, but got "
       << op->indices[0];
 
   std::string ref = GetVecLoad(value_dtype, op->buffer.get(), base.Eval());
@@ -1557,6 +1570,28 @@ void CodeGenTileLangHIP::VisitExpr_(const CallNode *op, std::ostream &os) {
     os << ", ";
     this->PrintExpr(op->args[0], os);
     os << ")";
+  } else if (op->op.same_as(builtin::address_of()) &&
+             op->args[0].as<BufferLoadNode>() &&
+             op->args[0]
+                 .as<BufferLoadNode>()
+                 ->buffer->dtype.is_float4_e2m1fn() &&
+             op->args[0].as<BufferLoadNode>()->buffer->dtype.is_scalar() &&
+             op->args[0].as<BufferLoadNode>()->dtype.is_scalar()) {
+    // Scalar FP4 elements are nibbles, so `&buf[i]` cannot go through
+    // GetBufferRef (tl_fp4_packed_load returns by value).  Return the byte
+    // that holds element i; callers (cp.async) only use it as a pointer to
+    // byte-aligned data.
+    const auto *load = op->args[0].as<BufferLoadNode>();
+    ICHECK_EQ(load->indices.size(), 1)
+        << "Load from non-flat memory not supported.";
+    Var buffer_var = load->buffer->data;
+    auto packed_it = fp4_packed_buffers_.find(buffer_var);
+    std::string vid = packed_it != fp4_packed_buffers_.end()
+                          ? packed_it->second
+                          : GetVarID(buffer_var.get());
+    os << "((void*)((unsigned char*)" << vid << " + "
+       << PrintExpr(arith::Analyzer().Simplify(truncdiv(load->indices[0], 2)))
+       << "))";
   } else if (op->op.same_as(builtin::ptx_cp_async())) {
     // args[0] = dst_access_ptr, args[1] = src_access_ptr, args[2] = bytes,
     // args[3] = predicate (optional)
@@ -1951,7 +1986,8 @@ void CodeGenTileLangHIP::VisitExpr_(const CallNode *op, std::ostream &os) {
         return "tl_mfma_fp4_operand((const unsigned char*)(" + base +
                ") + 16 * (" + bias + "))";
       }
-      return "*((const int32x8*)(" + base + ") + (" + bias + "))";
+      return "tl_mfma_fp8_operand((const unsigned char*)(" + base +
+             ") + 32 * (" + bias + "))";
     };
 
     std::string a = operand_expr(op->args[8], op->args[9], A_dtype);
@@ -2277,8 +2313,10 @@ void CodeGenTileLangHIP::VisitStmt_(const AllocBufferNode *op) {
       // can emit tl_fp4_packed_load / tl_fp4_packed_store calls.
       enable_fp4_ = true;
       auto vid_packed = vid + "_packed";
-      stream << "fp4_e2_2_t " << vid_packed << '[' << (constant_size + 1) / 2
-             << "];\n";
+      // alignas(16): packed vector accesses reinterpret this array as
+      // fp4_e2_32_t (aligned(16)).
+      stream << "alignas(16) fp4_e2_2_t " << vid_packed << '['
+             << (constant_size + 1) / 2 << "];\n";
       fp4_packed_buffers_[op->buffer->data] = vid_packed;
     } else if (scope == "local.var") {
       // Single-element variable: emit an initializer so the value is defined.
@@ -2319,11 +2357,10 @@ void CodeGenTileLangHIP::VisitStmt_(const BufferStoreNode *op) {
     const int lanes = value_dtype.lanes();
     const bool is_aligned_unit_stride =
         arith::ramp(base, 1, lanes).Match(op->indices[0]) &&
-        IsProvablyDivisible(base.Eval(), lanes);
+        !IsProvablyMisaligned(base.Eval(), lanes);
     ICHECK(is_aligned_unit_stride)
-        << "Packed FP4 vector stores require a unit-stride ramp with a "
-           "logical base provably divisible by the vector lane count, but "
-           "got "
+        << "Packed FP4 vector stores require a unit-stride ramp whose logical "
+           "base is a multiple of the vector lane count, but got "
         << op->indices[0];
     std::string value = this->PrintExpr(op->value);
     this->PrintVecStore(op->buffer.get(), value_dtype, base.Eval(), value);
