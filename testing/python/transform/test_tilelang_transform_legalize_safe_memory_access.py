@@ -896,5 +896,81 @@ def test_producer_load_index_guard_preserves_lazy_evaluation():
     assert collect_nodes(guarded.indices[0], tvm.tirx.ProducerLoad)
 
 
+def test_cp_async_unaligned_tail_checks_full_extent():
+    @T.prim_func
+    def main(A: T.Tensor((16,), T.float16)):
+        A_shared = T.alloc_buffer((16,), dtype=T.float16, scope="shared")
+        for i in T.serial(4):
+            T.ptx_cp_async(
+                T.access_ptr(A_shared[i * 4], "w", 4),
+                T.access_ptr(A[i * 4 + 6], "r", 4),
+                4,
+            )
+        T.ptx_commit_group()
+        T.ptx_wait_group(0)
+
+    @T.prim_func
+    def expected(A: T.Tensor((16,), T.float16)):
+        A_shared = T.alloc_buffer((16,), dtype=T.float16, scope="shared")
+        for i in T.serial(4):
+            T.ptx_cp_async(
+                T.access_ptr(A_shared[i * 4], "w", 4),
+                T.access_ptr(A[i * 4 + 6], "r", 4),
+                4,
+                i < 2,
+            )
+        T.ptx_commit_group()
+        T.ptx_wait_group(0)
+
+    _assert_legalize_matches_expected(main, expected)
+
+
+def test_atomic_addx2_return_unaligned_tail_checks_pair_extent():
+    @T.prim_func
+    def main(
+        A: T.Tensor((16,), T.float32),
+        B: T.Tensor((8,), T.float32),
+        out: T.Tensor((8,), T.float32),
+    ):
+        for i in T.serial(4):
+            out[i * 2 : i * 2 + 2] = T.atomic_addx2(A[i * 4 + 11], B[i * 2], return_prev=True)
+
+    @T.prim_func
+    def expected(
+        A: T.Tensor((16,), T.float32),
+        B: T.Tensor((8,), T.float32),
+        out: T.Tensor((8,), T.float32),
+    ):
+        for i in T.serial(4):
+            out[i * 2 : i * 2 + 2] = T.if_then_else(
+                i < 1,
+                T.atomic_addx2(A[i * 4 + 11], B[i * 2], return_prev=True),
+                T.Broadcast(T.float32(0), 2),
+            )
+
+    _assert_legalize_matches_expected(main, expected)
+
+
+def test_call_extern_access_ptr_multi_element_extent_oob():
+    @T.prim_func
+    def main(A: T.Tensor((16,), T.int32)):
+        for i in T.serial(4):
+            T.call_extern(
+                "handle",
+                "use_vec4",
+                T.access_ptr(A[i * 4 + 6], "rw", 4),
+            )
+
+    mod = tvm.IRModule({"main": main})
+    transformed = tl.transform.LegalizeSafeMemoryAccess()(mod)
+    body = transformed["main"].body
+    loops = collect_nodes(body, tvm.tirx.For)
+    guards = collect_nodes(body, tvm.tirx.IfThenElse)
+    assert len(loops) == 1 and len(guards) == 1
+    analyzer = tvm.arith.Analyzer()
+    analyzer.bind(loops[0].loop_var, tvm.ir.Range.from_min_extent(0, 4))
+    tvm.ir.assert_structural_equal(analyzer.simplify(guards[0].condition), loops[0].loop_var < 2)
+
+
 if __name__ == "__main__":
     tilelang.testing.main()

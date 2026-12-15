@@ -42,6 +42,29 @@ bool AccessMaskMayUse(const PrimExpr &expr, int required_mask) {
   return (GetConstAccessMask(expr) & required_mask) != 0;
 }
 
+int MinAtomicAccessElements(const Op &op) {
+  if (op == atomic_addx2_elem_op() || op == atomic_addx2_ret_elem_op()) {
+    return 2;
+  }
+  if (op == atomic_addx4_elem_op() || op == atomic_addx4_ret_elem_op()) {
+    return 4;
+  }
+  return 1;
+}
+
+PrimExpr EffectiveAccessExtent(const PrimExpr &extent, int min_elements) {
+  if (min_elements <= 1) {
+    return extent;
+  }
+  if (const int64_t *imm = as_const_int(extent)) {
+    if (*imm < min_elements) {
+      return make_const(extent.dtype(), min_elements);
+    }
+    return extent;
+  }
+  return tirx::Max(extent, make_const(extent.dtype(), min_elements));
+}
+
 // Extract a scalar lane from vector expressions used in bounds predicates.
 // This intentionally expands Ramp/Broadcast/Shuffle by structure instead of
 // using Shuffle::ExtractElement, because the arithmetic prover handles the
@@ -106,9 +129,11 @@ struct SafeMemChecker : public StmtExprVisitor {
 
   bool disableOOBWarning = false;
 
-  SafeMemChecker(arith::Analyzer *analyzer, bool recursively_collect_conds)
+  SafeMemChecker(arith::Analyzer *analyzer, bool recursively_collect_conds,
+                 const Map<Var, Buffer> *buffer_data_to_buffer = nullptr)
       : analyzer_(analyzer),
-        recursively_collect_conds_(recursively_collect_conds) {
+        recursively_collect_conds_(recursively_collect_conds),
+        buffer_data_to_buffer_(buffer_data_to_buffer) {
     disableOOBWarning =
         tvm::transform::PassContext::Current()
             ->GetConfig(kDisableOutOfBoundWarning, Optional<Bool>())
@@ -129,33 +154,71 @@ struct SafeMemChecker : public StmtExprVisitor {
   }
 
   void VisitExpr_(const CallNode *op) final {
-    if (!op->op.same_as(tl::access_ptr())) {
-      StmtExprVisitor::VisitExpr_(op);
+    if (op->op.same_as(tl::access_ptr())) {
+      ICHECK_EQ(op->args.size(), 3U)
+          << "tl.access_ptr expects 3 arguments, but got " << op->args;
+      const auto *base_load = op->args[0].as<BufferLoadNode>();
+      ICHECK(base_load) << "tl.access_ptr base must be BufferLoad, but got "
+                        << op->args[0];
+
+      int rw_mask = GetConstAccessMask(op->args[2]);
+      PrimExpr extent = EffectiveAccessExtent(op->args[1], current_min_extent_);
+      CheckAccessPtrIndices(base_load->buffer, base_load->indices, extent,
+                            /*is_load=*/(rw_mask & kAccessRead) != 0,
+                            !disableOOBWarning &&
+                                !IsGlobalBuffer(base_load->buffer));
+
+      if (recursively_collect_conds_) {
+        int saved_min_extent = current_min_extent_;
+        current_min_extent_ = 1;
+        for (const PrimExpr &index : base_load->indices) {
+          VisitExpr(index);
+        }
+        if (base_load->predicate.defined()) {
+          VisitExpr(base_load->predicate.value());
+        }
+        VisitExpr(op->args[1]);
+        VisitExpr(op->args[2]);
+        current_min_extent_ = saved_min_extent;
+      }
       return;
     }
 
-    ICHECK_EQ(op->args.size(), 3U)
-        << "tl.access_ptr expects 3 arguments, but got " << op->args;
-    const auto *base_load = op->args[0].as<BufferLoadNode>();
-    ICHECK(base_load) << "tl.access_ptr base must be BufferLoad, but got "
-                      << op->args[0];
-
-    int rw_mask = GetConstAccessMask(op->args[2]);
-    CheckBufferIndices(base_load->buffer, base_load->indices,
-                       /*is_load=*/(rw_mask & kAccessRead) != 0,
-                       !disableOOBWarning &&
-                           !IsGlobalBuffer(base_load->buffer));
-
-    if (recursively_collect_conds_) {
-      for (const PrimExpr &index : base_load->indices) {
-        VisitExpr(index);
+    if (op->op.same_as(builtin::tvm_access_ptr()) &&
+        buffer_data_to_buffer_ != nullptr) {
+      ICHECK_EQ(op->args.size(), 5U)
+          << "tvm_access_ptr expects 5 arguments, but got " << op->args;
+      if (const auto *var = op->args[1].as<VarNode>()) {
+        Var buffer_data = Downcast<Var>(op->args[1]);
+        if (buffer_data_to_buffer_->count(buffer_data)) {
+          Buffer flat =
+              (*buffer_data_to_buffer_)[buffer_data].GetFlattenedBuffer();
+          int rw_mask = GetConstAccessMask(op->args[4]);
+          PrimExpr extent =
+              EffectiveAccessExtent(op->args[3], current_min_extent_);
+          CheckAccessPtrIndices(flat, {op->args[2]}, extent,
+                                /*is_load=*/(rw_mask & kAccessRead) != 0,
+                                !disableOOBWarning && !IsGlobalBuffer(flat));
+        }
       }
-      if (base_load->predicate.defined()) {
-        VisitExpr(base_load->predicate.value());
+      if (recursively_collect_conds_) {
+        int saved_min_extent = current_min_extent_;
+        current_min_extent_ = 1;
+        StmtExprVisitor::VisitExpr_(op);
+        current_min_extent_ = saved_min_extent;
       }
-      VisitExpr(op->args[1]);
-      VisitExpr(op->args[2]);
+      return;
     }
+
+    int saved_min_extent = current_min_extent_;
+    if (op->op.as<OpNode>()) {
+      int min_elems = MinAtomicAccessElements(Downcast<Op>(op->op));
+      if (min_elems > 1) {
+        current_min_extent_ = std::max(current_min_extent_, min_elems);
+      }
+    }
+    StmtExprVisitor::VisitExpr_(op);
+    current_min_extent_ = saved_min_extent;
   }
 
   void VisitStmt_(const BufferStoreNode *op) final {
@@ -212,10 +275,85 @@ struct SafeMemChecker : public StmtExprVisitor {
     _conditions.push_back(cond);
   }
 
+  void CheckUpperBoundExpr(const Buffer &buffer, const PrimExpr &upper_expr,
+                           const PrimExpr &shape_dim, bool throw_warning) {
+    if (throw_warning && HasAnalyzerFragilePattern(upper_expr)) {
+      return;
+    }
+    PrimExpr upper_bound_cond = upper_expr < shape_dim;
+    bool can_prove_upper = false;
+    try {
+      can_prove_upper = analyzer_->CanProve(
+          upper_bound_cond, arith::ProofStrength::kSymbolicBound);
+    } catch (const std::exception &) {
+      can_prove_upper = false;
+    }
+
+    if (!can_prove_upper) {
+      arith::ConstIntBound index_bound = analyzer_->const_int_bound(upper_expr);
+      arith::ConstIntBound shape_bound = analyzer_->const_int_bound(shape_dim);
+      if (index_bound->max_value < shape_bound->min_value) {
+        can_prove_upper = true;
+      }
+    }
+
+    if (!can_prove_upper) {
+      if (throw_warning) {
+        LOG(WARNING) << "Index access may exceed buffer bounds: " << upper_expr
+                     << " >= " << shape_dim
+                     << "; Buffer name: " << buffer->name;
+      }
+      if (IsGlobalBuffer(buffer)) {
+        PushCondition(upper_bound_cond);
+      }
+    }
+  }
+
+  void CheckLowerBoundExpr(const Buffer &buffer, const PrimExpr &lower_expr,
+                           bool throw_warning) {
+    if (throw_warning && HasAnalyzerFragilePattern(lower_expr)) {
+      return;
+    }
+    PrimExpr lower_bound_cond = lower_expr >= 0;
+    bool can_prove_lower = false;
+    try {
+      can_prove_lower = analyzer_->CanProve(
+          lower_bound_cond, arith::ProofStrength::kSymbolicBound);
+    } catch (const std::exception &) {
+      can_prove_lower = false;
+    }
+
+    if (!can_prove_lower) {
+      arith::ConstIntBound index_bound = analyzer_->const_int_bound(lower_expr);
+      if (index_bound->min_value >= 0) {
+        can_prove_lower = true;
+      }
+    }
+
+    if (!can_prove_lower) {
+      if (throw_warning) {
+        LOG(WARNING) << "Index access may be negative: " << lower_expr << " < 0"
+                     << "; Buffer name: " << buffer->name;
+      }
+      if (IsGlobalBuffer(buffer)) {
+        PushCondition(lower_bound_cond);
+      }
+    }
+  }
+
+  static bool IsConstantIndexExpr(const PrimExpr &expr) {
+    bool is_constant = true;
+    PostOrderVisit(expr, [&](const ObjectRef &obj) {
+      if (obj.as<VarNode>() || obj.as<BufferLoadNode>()) {
+        is_constant = false;
+      }
+    });
+    return is_constant;
+  }
+
   // Check each index against the buffer shape dimensions
   void CheckBufferIndices(const Buffer &buffer, const Array<PrimExpr> &indices,
                           bool is_load, bool throw_warning) {
-    // Ensure indices count matches buffer dimension
     if (indices.size() != buffer->shape.size()) {
       LOG(WARNING) << "Buffer access dimension mismatch: indices size ("
                    << indices.size() << ") vs. shape size ("
@@ -225,98 +363,98 @@ struct SafeMemChecker : public StmtExprVisitor {
 
     for (size_t i = 0; i < indices.size(); i++) {
       PrimExpr index = indices[i];
-      PrimExpr shape_dim = buffer->shape[i];
-
-      bool is_index_constant = true;
-      PostOrderVisit(index, [&](const ObjectRef &obj) {
-        if (const VarNode *v = obj.as<VarNode>()) {
-          is_index_constant = false;
-        }
-        if (const BufferLoadNode *v = obj.as<BufferLoadNode>()) {
-          is_index_constant = false;
-        }
-      });
-      if (is_index_constant) {
-        // If index is a constant, we can skip the check
+      if (IsConstantIndexExpr(index)) {
         continue;
       }
+      CheckUpperBoundExpr(buffer, index, buffer->shape[i], throw_warning);
+      CheckLowerBoundExpr(buffer, index, throw_warning);
+    }
+  }
 
-      // Shared/local warning checks are best-effort only. Some swizzled
-      // indices generated by tile-op lowering contain floor-div/mod and
-      // bitwise arithmetic that the interval analyzer cannot robustly handle.
-      // Do not let warning-only analysis turn into a hard compilation error.
-      if (throw_warning && HasAnalyzerFragilePattern(index)) {
+  // Check contiguous access_ptr span [base, base + extent - 1] against buffer.
+  void CheckAccessPtrIndices(const Buffer &buffer,
+                             const Array<PrimExpr> &indices,
+                             const PrimExpr &extent, bool is_load,
+                             bool throw_warning) {
+    if (is_one(extent)) {
+      CheckBufferIndices(buffer, indices, is_load, throw_warning);
+      return;
+    }
+    if (indices.size() != buffer->shape.size() || indices.empty()) {
+      CheckBufferIndices(buffer, indices, is_load, throw_warning);
+      return;
+    }
+
+    auto cast_to = [](const PrimExpr &expr, DataType dtype) {
+      return expr.dtype() == dtype ? expr : Cast(dtype, expr);
+    };
+
+    if (indices.size() == 1) {
+      PrimExpr base = indices[0];
+      DataType idx_dtype = base.dtype();
+      PrimExpr shape_dim = cast_to(buffer->shape[0], idx_dtype);
+      PrimExpr ext = cast_to(extent, idx_dtype);
+      PrimExpr one = make_const(idx_dtype, 1);
+      PrimExpr end_index = base + ext - one;
+      bool ext_positive = false;
+      try {
+        ext_positive = analyzer_->CanProve(
+            ext >= one, arith::ProofStrength::kSymbolicBound);
+      } catch (const std::exception &) {
+        ext_positive = false;
+      }
+      if (!ext_positive) {
+        CheckUpperBoundExpr(buffer, base, shape_dim, throw_warning);
+      }
+      CheckUpperBoundExpr(buffer, end_index, shape_dim, throw_warning);
+      CheckLowerBoundExpr(buffer, base, throw_warning);
+      return;
+    }
+
+    for (size_t i = 0; i + 1 < indices.size(); ++i) {
+      PrimExpr index = indices[i];
+      if (IsConstantIndexExpr(index)) {
         continue;
       }
+      CheckUpperBoundExpr(buffer, index, buffer->shape[i], throw_warning);
+      CheckLowerBoundExpr(buffer, index, throw_warning);
+    }
 
-      // We want to check if index < shape_dim can be proven.
-      // If analyzer->CanProve(index < shape_dim) returns false,
-      // it means we cannot prove the access is within bounds.
-      PrimExpr upper_bound_cond = index < shape_dim;
-      bool can_prove_upper = false;
+    PrimExpr last_idx = indices[indices.size() - 1];
+    DataType idx_dtype = last_idx.dtype();
+    PrimExpr last_shape = cast_to(buffer->shape[indices.size() - 1], idx_dtype);
+    PrimExpr ext = cast_to(extent, idx_dtype);
+    PrimExpr one = make_const(idx_dtype, 1);
+    bool fits_in_single_row = !buffer->strides.empty();
+    if (!fits_in_single_row) {
       try {
-        can_prove_upper = analyzer_->CanProve(
-            upper_bound_cond, arith::ProofStrength::kSymbolicBound);
-      } catch (const std::exception &e) {
-        // Some layout-lowered sparse/global indices contain arithmetic that
-        // defeats interval reasoning.  Safe-memory legalization should remain
-        // conservative in that case and emit an explicit runtime guard instead
-        // of hard-failing compilation.
-        can_prove_upper = false;
-      }
-
-      if (!can_prove_upper) {
-        // Fallback: use const_int_bound directly.
-        // CanProve's kSymbolicBound strategy uses int_set, which only tracks
-        // Var-keyed constraints. const_int_bound tracks PrimExpr-keyed
-        // constraints (including BufferLoad), so it can leverage bounds
-        // from an enclosing if-condition like `if bin_id < N`.
-        arith::ConstIntBound index_bound = analyzer_->const_int_bound(index);
-        arith::ConstIntBound shape_bound =
-            analyzer_->const_int_bound(shape_dim);
-        if (index_bound->max_value < shape_bound->min_value) {
-          can_prove_upper = true;
-        }
-      }
-
-      if (!can_prove_upper) {
-        if (throw_warning) {
-          LOG(WARNING) << "Index access may exceed buffer bounds: " << index
-                       << " >= " << shape_dim
-                       << "; Buffer name: " << buffer->name;
-        }
-        if (IsGlobalBuffer(buffer)) {
-          PushCondition(upper_bound_cond);
-        }
-      }
-      // Check if index >= 0 can be proven.
-      PrimExpr lower_bound_cond = index >= 0;
-      bool can_prove_lower = false;
-      try {
-        can_prove_lower = analyzer_->CanProve(
-            lower_bound_cond, arith::ProofStrength::kSymbolicBound);
-      } catch (const std::exception &e) {
-        can_prove_lower = false;
-      }
-
-      if (!can_prove_lower) {
-        // Same fallback as above for the lower bound.
-        arith::ConstIntBound index_bound = analyzer_->const_int_bound(index);
-        if (index_bound->min_value >= 0) {
-          can_prove_lower = true;
-        }
-      }
-
-      if (!can_prove_lower) {
-        if (throw_warning) {
-          LOG(WARNING) << "Index access may be negative: " << index << " < 0"
-                       << "; Buffer name: " << buffer->name;
-        }
-        if (IsGlobalBuffer(buffer)) {
-          PushCondition(lower_bound_cond);
-        }
+        fits_in_single_row = analyzer_->CanProve(
+            ext <= last_shape, arith::ProofStrength::kSymbolicBound);
+      } catch (const std::exception &) {
+        fits_in_single_row = false;
       }
     }
+
+    if (fits_in_single_row) {
+      CheckUpperBoundExpr(buffer, last_idx + ext - one, last_shape,
+                          throw_warning);
+      CheckLowerBoundExpr(buffer, last_idx, throw_warning);
+      return;
+    }
+
+    if (!IsConstantIndexExpr(last_idx)) {
+      CheckUpperBoundExpr(buffer, last_idx, last_shape, throw_warning);
+    }
+    CheckLowerBoundExpr(buffer, last_idx, throw_warning);
+    PrimExpr linear_index = make_const(idx_dtype, 0);
+    PrimExpr total_elements = make_const(idx_dtype, 1);
+    for (size_t i = 0; i < indices.size(); ++i) {
+      PrimExpr dim = cast_to(buffer->shape[i], idx_dtype);
+      linear_index = linear_index * dim + cast_to(indices[i], idx_dtype);
+      total_elements = total_elements * dim;
+    }
+    CheckUpperBoundExpr(buffer, linear_index + ext - one, total_elements,
+                        throw_warning);
   }
 
   static bool HasAnalyzerFragilePattern(const PrimExpr &expr) {
@@ -347,6 +485,8 @@ private:
   Array<PrimExpr> _conditions;
   arith::Analyzer *analyzer_;
   bool recursively_collect_conds_;
+  const Map<Var, Buffer> *buffer_data_to_buffer_{nullptr};
+  int current_min_extent_{1};
 };
 
 class SafeMemorysRewriter : public IRMutatorWithAnalyzer {
@@ -369,6 +509,7 @@ public:
 private:
   struct AccessPtrInfo {
     BufferLoad base_load;
+    PrimExpr extent;
     PrimExpr rw_mask;
   };
 
@@ -542,6 +683,7 @@ private:
                         << ptr_call->args[0];
       return AccessPtrInfo{
           Downcast<BufferLoad>(ptr_call->args[0]),
+          ptr_call->args[1],
           ptr_call->args[2],
       };
     }
@@ -559,6 +701,7 @@ private:
       Buffer flat = buffer_data_to_buffer_[buffer_data].GetFlattenedBuffer();
       return AccessPtrInfo{
           BufferLoad(flat, Array<PrimExpr>{ptr_call->args[2]}),
+          ptr_call->args[3],
           ptr_call->args[4],
       };
     }
@@ -575,26 +718,32 @@ private:
   }
 
   Array<PrimExpr> CollectAccessPtrConditions(const PrimExpr &expr,
-                                             int required_mask) {
+                                             int required_mask,
+                                             int min_elements = 1) {
     Array<PrimExpr> conditions;
     std::optional<AccessPtrInfo> info = TryGetAccessPtrInfo(expr);
     if (!info.has_value() || !AccessMaskMayUse(info->rw_mask, required_mask)) {
       return conditions;
     }
 
-    SafeMemChecker checker(analyzer_, /*recursively_collect_conds=*/false);
+    SafeMemChecker checker(analyzer_, /*recursively_collect_conds=*/false,
+                           &buffer_data_to_buffer_);
     bool is_load = (GetConstAccessMask(info->rw_mask) & kAccessRead) != 0;
-    checker.CheckBufferIndices(info->base_load->buffer,
-                               info->base_load->indices, is_load,
-                               /*throw_warning=*/false);
+    PrimExpr extent = EffectiveAccessExtent(info->extent, min_elements);
+    checker.CheckAccessPtrIndices(info->base_load->buffer,
+                                  info->base_load->indices, extent, is_load,
+                                  /*throw_warning=*/false);
     return checker.GetConditions();
   }
 
   Array<PrimExpr> CollectCallAccessPtrConditions(const Call &call) {
     Array<PrimExpr> conditions;
+    int min_elements = call->op.as<OpNode>()
+                           ? MinAtomicAccessElements(Downcast<Op>(call->op))
+                           : 1;
     for (const PrimExpr &arg : call->args) {
       for (const PrimExpr &cond :
-           CollectAccessPtrConditions(arg, kAccessReadWrite)) {
+           CollectAccessPtrConditions(arg, kAccessReadWrite, min_elements)) {
         conditions.push_back(cond);
       }
     }
@@ -616,10 +765,28 @@ private:
       return conditions;
     }
 
-    SafeMemChecker checker(analyzer_, /*recursively_collect_conds=*/false);
-    checker.CheckBufferIndices(src_info.base_load->buffer,
-                               src_info.base_load->indices,
-                               /*is_load=*/true, /*throw_warning=*/false);
+    PrimExpr extent = src_info.extent;
+    if (call->op.same_as(tl::ptx_cp_async())) {
+      if (const int64_t *num_elems = as_const_int(call->args[2])) {
+        if (*num_elems > 1) {
+          extent = EffectiveAccessExtent(extent, static_cast<int>(*num_elems));
+        }
+      }
+    } else if (call->op.same_as(builtin::ptx_cp_async())) {
+      int elem_bytes = src_info.base_load->buffer->dtype.bytes() *
+                       src_info.base_load->buffer->dtype.lanes();
+      if (const int64_t *num_bytes = as_const_int(call->args[2]);
+          num_bytes && elem_bytes > 0 && (*num_bytes / elem_bytes) > 1) {
+        extent = EffectiveAccessExtent(
+            extent, static_cast<int>(*num_bytes / elem_bytes));
+      }
+    }
+
+    SafeMemChecker checker(analyzer_, /*recursively_collect_conds=*/false,
+                           &buffer_data_to_buffer_);
+    checker.CheckAccessPtrIndices(src_info.base_load->buffer,
+                                  src_info.base_load->indices, extent,
+                                  /*is_load=*/true, /*throw_warning=*/false);
     return checker.GetConditions();
   }
 
@@ -760,7 +927,8 @@ private:
         if (conditions.empty()) {
           // Fallback when we cannot recover the underlying buffer access
           // directly from the access_ptr arguments.
-          SafeMemChecker checker(analyzer_, /*recursively_collect_conds=*/true);
+          SafeMemChecker checker(analyzer_, /*recursively_collect_conds=*/true,
+                                 &buffer_data_to_buffer_);
           checker(call);
           conditions = checker.GetConditions();
         }
@@ -771,7 +939,8 @@ private:
         // For side-effect calls (extern/atomic), recursively collect
         // conditions from all children. We avoid rewriting BufferLoad in call
         // arguments directly to prevent nullptr issues in downstream lowering.
-        SafeMemChecker checker(analyzer_, /*recursively_collect_conds=*/true);
+        SafeMemChecker checker(analyzer_, /*recursively_collect_conds=*/true,
+                               &buffer_data_to_buffer_);
         checker(call);
         Array<PrimExpr> conditions = checker.GetConditions();
         return WrapEvaluateWithConditions(evaluate, conditions);
