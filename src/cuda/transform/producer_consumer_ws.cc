@@ -1421,6 +1421,27 @@ private:
         MergeLocalAccessSummary(&producer_body_summary, summary);
       }
     }
+    // The peeled leading bindings and the loop-body guard are also
+    // duplicated into the producer branch (see the branch assembly below),
+    // so their local accesses belong in the producer conflict summary too.
+    // Otherwise a kept consumer store updating local state read by a peeled
+    // binding (e.g. `idx = state[0]`) or by the guard would be invisible to
+    // the kept-store conflict gate, and the producer's copy of that state
+    // would never advance.
+    for (const auto &bindings :
+         {outer_leading_bindings, inner_leading_bindings}) {
+      for (const auto &[var, value] : bindings) {
+        MergeLocalAccessSummary(&producer_body_summary,
+                                LocalAccessCollector::Collect(
+                                    Bind(var, value), buffer_data_to_buffer_));
+      }
+    }
+    if (loop_body_condition.defined()) {
+      MergeLocalAccessSummary(
+          &producer_body_summary,
+          LocalAccessCollector::Collect(Evaluate(loop_body_condition.value()),
+                                        buffer_data_to_buffer_));
+    }
     int compute_cursor = 0;
     for (int ti = 0; ti < num_producer_groups; ++ti) {
       int wait_pos = wait_insert_pos[ti];

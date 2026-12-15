@@ -954,6 +954,71 @@ def test_tiled_ws_local_store_skip_conflict_fallback():
         assert "page: T.int32 = state" not in script
 
 
+def guarded_page_table_gather_stateful(variant):
+    """Guarded gather where a kept store updates state read outside flat_stmts.
+
+    The local `state` is read by a peeled leading binding (`outer`/`inner`)
+    or by the loop-body guard itself (`condition`), and a kept consumer
+    store increments it each iteration.
+    """
+
+    @T.prim_func
+    def main(
+        pages: T.Tensor((8, 64, 64), T.float16),
+        ids: T.Tensor((4,), T.int32),
+        table: T.Tensor((8,), T.int32),
+        out: T.Tensor((4, 64, 64), T.float16),
+    ):
+        with T.Kernel(1, threads=128):
+            tile = T.alloc_shared((64, 64), T.float16)
+            state = T.alloc_local((2,), T.int32)
+            state[0] = 0
+            for k in T.Pipelined(4, num_stages=2):
+                if variant == "outer":
+                    idx = state[0]
+                    if idx >= 0:
+                        state[0] = state[0] + 1
+                        page = table[idx]
+                        T.copy(pages[page, :, :], tile)
+                        T.copy(tile, out[k, :, :])
+                elif variant == "inner":
+                    if ids[k] >= 0:
+                        idx = state[0]
+                        state[0] = state[0] + 1
+                        page = table[idx]
+                        T.copy(pages[page, :, :], tile)
+                        T.copy(tile, out[k, :, :])
+                else:  # condition
+                    if state[0] >= 0:
+                        state[0] = state[0] + 1
+                        page = table[ids[k]]
+                        T.copy(pages[page, :, :], tile)
+                        T.copy(tile, out[k, :, :])
+
+    return main
+
+
+@tilelang.testing.requires_cuda
+def test_tiled_ws_local_store_skip_peeled_state_conflict():
+    """A kept store updating peeled/guard-read state must refuse the skip.
+
+    The peeled leading bindings and the loop-body guard are duplicated
+    into the producer, so if a kept consumer store updates the local state
+    they read, moving the page binding into the producer would leave the
+    producer's copy of that state stale (never incremented). Prefix
+    movement must be refused and the page binding stays in the consumer,
+    after the store. The independent-flag case that should still move is
+    covered by test_tiled_ws_guarded_page_table_binding_after_local_store.
+    """
+    for variant in ("outer", "inner", "condition"):
+        script = _producer_consumer_ws_script(guarded_page_table_gather_stateful(variant))
+        consumer_branch = _find_after(script, "else:")
+        state_store = _find_after(script, "state[0] = state[0] + 1", consumer_branch)
+        page_bind = _find_after(script, "page = table[", consumer_branch)
+        assert consumer_branch < state_store < page_bind
+        assert "page: T.int32 = table[" not in script
+
+
 def _wide_linear_reduce_kernel(rows, mids, width, batches, rows_per_batch, dtype, num_stages=2):
     """A grad_w-style batched reduction: each pipelined iteration TMA-loads a
     (rows_per_batch, width) slice (fixed middle index, strided rows) into a
