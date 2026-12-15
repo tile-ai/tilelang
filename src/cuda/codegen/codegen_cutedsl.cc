@@ -3986,15 +3986,25 @@ void CodeGenTileLangCuTeDSL::PrintVecBinaryOp_(const std::string &opstr,
   std::string vlhs = print_operand(lhs);
   std::string vrhs = print_operand(rhs);
 
+  auto is_narrow_unaligned_vec = [](const PrimType &t) {
+    return !IsBool(t) && t.bits() < 32 && t.lanes() > 1 &&
+           (t.bits() * t.lanes()) % 32 != 0;
+  };
+  // Narrow unaligned loads and casts (e.g. uint8x2, int8x2) materialize a
+  // padded rmem _Tensor rather than a lanes-element TensorSSA, so vector-level
+  // operators on vlhs/vrhs fail; unpack elementwise instead.
+  bool unpack_narrow =
+      is_narrow_unaligned_vec(lhs.ty()) || is_narrow_unaligned_vec(rhs.ty());
+
   const std::string one_char_op{"+-*%<>^|&"};
   const std::string two_char_op{"// == != <= >="};
-  if (opstr == "tl.truncdiv") {
+  if (!unpack_narrow && opstr == "tl.truncdiv") {
     PrintIndent();
     stream << sret << ".store(tl.truncdiv(" << vlhs << ", " << vrhs << "))\n";
-  } else if ((opstr.size() == 1 &&
-              one_char_op.find(opstr) != std::string::npos) ||
-             (opstr.size() == 2 &&
-              two_char_op.find(opstr) != std::string::npos)) {
+  } else if (!unpack_narrow && ((opstr.size() == 1 && one_char_op.find(opstr) !=
+                                                          std::string::npos) ||
+                                (opstr.size() == 2 && two_char_op.find(opstr) !=
+                                                          std::string::npos))) {
     PrintIndent();
     stream << sret << ".store(" << vlhs << " " << opstr << " " << vrhs << ")\n";
   } else {
