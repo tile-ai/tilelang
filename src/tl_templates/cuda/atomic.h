@@ -103,6 +103,48 @@ template <typename T> TL_DEVICE T UnpackBits16(unsigned short val) {
   return *reinterpret_cast<T *>(&val);
 }
 
+// libcu++ before CCCL 2.8 cannot lower atomic_ref min/max for bfloat16_t.
+#if (!defined(CCCL_VERSION) || CCCL_VERSION < 2008000) &&                      \
+    (!defined(__CUDA_ARCH__) || __CUDA_ARCH__ >= 700)
+constexpr bool kBf16MinMaxNeedsCas = true;
+#else
+constexpr bool kBf16MinMaxNeedsCas = false;
+#endif
+
+template <typename T>
+constexpr bool kUseBf16MinMaxCas =
+    kBf16MinMaxNeedsCas && std::is_same_v<T, bfloat16_t>;
+
+template <bool IsMax>
+TL_DEVICE bfloat16_t Bf16MinMaxCas(bfloat16_t *address, bfloat16_t val,
+                                   int memory_order) {
+  if (memory_order == int(cuda::memory_order_seq_cst)) {
+    cuda::atomic_thread_fence(cuda::memory_order_seq_cst,
+                              cuda::thread_scope_device);
+  } else if (IsReleaseMemoryOrder(memory_order) ||
+             memory_order == int(cuda::memory_order_acq_rel)) {
+    cuda::atomic_thread_fence(cuda::memory_order_release,
+                              cuda::thread_scope_device);
+  }
+  auto *bits = reinterpret_cast<unsigned short *>(address);
+  unsigned short old_bits = 0;
+  unsigned short expected_bits;
+  do {
+    expected_bits = old_bits;
+    const auto old = UnpackBits16<bfloat16_t>(expected_bits);
+    const bool update = IsMax ? val > old : val < old;
+    // Even an unchanged value needs an RMW to carry the requested ordering.
+    old_bits = atomicCAS(bits, expected_bits,
+                         update ? PackBits16(val) : expected_bits);
+  } while (old_bits != expected_bits);
+  if (IsAcquireLikeMemoryOrder(memory_order) ||
+      IsAcqRelLikeMemoryOrder(memory_order)) {
+    cuda::atomic_thread_fence(cuda::memory_order_acquire,
+                              cuda::thread_scope_device);
+  }
+  return UnpackBits16<bfloat16_t>(old_bits);
+}
+
 TL_DEVICE void tl_atomic_add_f16(unsigned short &ret, unsigned long long addr,
                                  unsigned short val, int memory_order) {
   if (IsReleaseMemoryOrder(memory_order)) {
@@ -344,8 +386,11 @@ TL_DEVICE void AtomicMax(T1 *ref, T2 val,
                          int memory_order = int(cuda::memory_order_relaxed)) {
   using NT1 = typename normalize_atomic_type<T1>::type;
   T1 *address = ref;
-  if constexpr (std::is_same_v<NT1, half> ||
-                std::is_same_v<NT1, __nv_bfloat16>) {
+  if constexpr (tl_atomic_detail::kUseBf16MinMaxCas<NT1>) {
+    tl_atomic_detail::Bf16MinMaxCas<true>(address, cuda_cast<T1>(val),
+                                          memory_order);
+  } else if constexpr (std::is_same_v<NT1, half> ||
+                       std::is_same_v<NT1, __nv_bfloat16>) {
     // There is no implementation of atomicMax for half and bf16 in cuda.
     // We simulate this process by atomicCAS loop.
     unsigned short *address_as_ushort =
@@ -376,8 +421,11 @@ TL_DEVICE T1 AtomicMaxRet(T1 *ref, T2 val,
                           int memory_order = int(cuda::memory_order_relaxed)) {
   using NT1 = typename normalize_atomic_type<T1>::type;
   T1 *address = ref;
-  if constexpr (std::is_same_v<NT1, half> ||
-                std::is_same_v<NT1, __nv_bfloat16>) {
+  if constexpr (tl_atomic_detail::kUseBf16MinMaxCas<NT1>) {
+    return tl_atomic_detail::Bf16MinMaxCas<true>(address, cuda_cast<T1>(val),
+                                                 memory_order);
+  } else if constexpr (std::is_same_v<NT1, half> ||
+                       std::is_same_v<NT1, __nv_bfloat16>) {
     unsigned short *address_as_ushort =
         reinterpret_cast<unsigned short *>(address);
     unsigned short val_as_ushort =
@@ -407,8 +455,11 @@ TL_DEVICE void AtomicMin(T1 *ref, T2 val,
                          int memory_order = int(cuda::memory_order_relaxed)) {
   using NT1 = typename normalize_atomic_type<T1>::type;
   T1 *address = ref;
-  if constexpr (std::is_same_v<NT1, half> ||
-                std::is_same_v<NT1, __nv_bfloat16>) {
+  if constexpr (tl_atomic_detail::kUseBf16MinMaxCas<NT1>) {
+    tl_atomic_detail::Bf16MinMaxCas<false>(address, cuda_cast<T1>(val),
+                                           memory_order);
+  } else if constexpr (std::is_same_v<NT1, half> ||
+                       std::is_same_v<NT1, __nv_bfloat16>) {
     // There is no implementation of atomicMin for half and bf16 in cuda.
     // We simulate this process by atomicCAS loop.
     unsigned short *address_as_ushort =
@@ -439,8 +490,11 @@ TL_DEVICE T1 AtomicMinRet(T1 *ref, T2 val,
                           int memory_order = int(cuda::memory_order_relaxed)) {
   using NT1 = typename normalize_atomic_type<T1>::type;
   T1 *address = ref;
-  if constexpr (std::is_same_v<NT1, half> ||
-                std::is_same_v<NT1, __nv_bfloat16>) {
+  if constexpr (tl_atomic_detail::kUseBf16MinMaxCas<NT1>) {
+    return tl_atomic_detail::Bf16MinMaxCas<false>(address, cuda_cast<T1>(val),
+                                                  memory_order);
+  } else if constexpr (std::is_same_v<NT1, half> ||
+                       std::is_same_v<NT1, __nv_bfloat16>) {
     unsigned short *address_as_ushort =
         reinterpret_cast<unsigned short *>(address);
     unsigned short val_as_ushort =
