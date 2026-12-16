@@ -339,6 +339,19 @@ TVM_DLL const Op &any_sync();
 TVM_DLL const Op &all_sync();
 
 /*!
+ * \brief Broadcast a value across the warp/wavefront so the backend treats
+ * it as warp-uniform (Uniform Register / SGPR), similar to
+ * `cute.arch.make_warp_uniform`.
+ *
+ * CUDA: `tl::make_warp_uniform(val)` (`__shfl_sync(0xffffffff, val, 0)`).
+ * CuTeDSL: `cute.arch.make_warp_uniform(val)`.
+ * HIP: `__builtin_amdgcn_readfirstlane(val)`.
+ *
+ * T make_warp_uniform(T val)
+ */
+TVM_DLL const Op &make_warp_uniform();
+
+/*!
  * \brief Warp-ballot: bitmask of lanes in the mask with non-zero predicate.
  *
  * CUDA: `__ballot_sync(mask, predicate)` returns `uint32`; the codegen

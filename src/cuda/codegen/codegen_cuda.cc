@@ -4761,6 +4761,9 @@ void CodeGenTileLangCUDA::VisitExpr_(const CallNode *op, std::ostream &os) {
     ICHECK_EQ(op->args.size(), 2U) << "tl.all_sync expects <mask, predicate>.";
     os << "__all_sync(" << PrintExpr(op->args[0]) << ", "
        << PrintExpr(op->args[1]) << ")";
+  } else if (op->op.same_as(tl::make_warp_uniform())) {
+    ICHECK_EQ(op->args.size(), 1U) << "tl.make_warp_uniform expects <value>.";
+    os << "tl::make_warp_uniform(" << PrintExpr(op->args[0]) << ")";
   } else if (op->op.same_as(tl::ballot_sync())) {
     ICHECK_EQ(op->args.size(), 2U)
         << "tl.ballot_sync expects <mask, predicate>.";

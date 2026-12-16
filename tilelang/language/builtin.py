@@ -1019,6 +1019,37 @@ def shfl_sync(
     return tirx.call_intrin(value.dtype, tirx.op.Op.get("tl.shfl_sync"), _as_uint32_mask(mask), value, srcLane, width)
 
 
+def make_warp_uniform(value: int | PrimExpr) -> PrimExpr:
+    """Mark an ``int32`` value as warp-uniform by broadcasting it across the warp.
+
+    Lowers to ``tl::make_warp_uniform(value)`` (``__shfl_sync(0xffffffff, value, 0)``)
+    on CUDA, ``cute.arch.make_warp_uniform(value)`` on CuTeDSL, and
+    ``__builtin_amdgcn_readfirstlane(value)`` on HIP.
+
+    Note that it is the programmer's responsibility to guarantee that ``value``
+    is warp-uniform (identical across all lanes in the warp) and that the call
+    is reached under warp-uniform control flow.
+
+    Args:
+        value: ``int32`` expression (or Python ``int`` constant) that is
+            warp-uniform (identical across all active lanes in the warp).
+            On CUDA, every lane of the warp must execute this call, because
+            the lowering shuffles from lane 0 with a full-warp mask.
+
+    Returns:
+        int32: Warp-uniform value broadcast from lane 0 (first active lane on HIP),
+        equal to ``value`` when ``value`` is warp-uniform.
+    """
+    if isinstance(value, int) and not isinstance(value, bool):
+        return tirx.IntImm("int32", value)
+    value = tirx.convert(value)
+    if str(value.dtype) != "int32":
+        raise TypeError(f"make_warp_uniform expects an int32 value, got {value.dtype}")
+    if isinstance(value, tirx.IntImm):
+        return value
+    return tirx.call_intrin("int32", tirx.op.Op.get("tl.make_warp_uniform"), value)
+
+
 # ---------------------------------------------------------------------------
 # Warp-vote / warp-ballot intrinsics
 #

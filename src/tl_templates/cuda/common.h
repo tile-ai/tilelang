@@ -1168,6 +1168,12 @@ TL_DEVICE void __named_barrier_arrive(int barrier_id, int thread_count) {
   asm volatile("bar.arrive %0, %1;" : : "r"(barrier_id), "r"(thread_count));
 }
 
+// Broadcast a value across the warp so ptxas keeps it in a
+// Uniform Register (UR), analogous to cute::arch::make_warp_uniform.
+template <typename T> TL_DEVICE T make_warp_uniform(T val) {
+  return __shfl_sync(0xffffffff, val, 0);
+}
+
 template <int layout_type = 0, int leading_byte_offset = 0,
           int stride_byte_offset = 0, typename T>
 TL_DEVICE void initialize_wgmma_descriptor(GmmaDescriptor &descriptor,
