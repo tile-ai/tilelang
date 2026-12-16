@@ -1562,6 +1562,78 @@ def test_tiled_ws_accumulator_clear_keeps_ws_and_tma():
         tilelang.lower(conflict, target=target)
 
 
+def guarded_gather_multigroup(segment_writes_tile=False):
+    """Two producer groups with the first tile consumed between copies.
+
+    Shape from the #5349 B200 follow-up: copy K, clear, GEMM reading
+    K_shared, then copy V and a second GEMM. The segment between the
+    K wait and the V wait reads K_shared, an asynchronous destination
+    of the earlier group.
+    """
+
+    @T.prim_func
+    def main(
+        pages: T.Tensor((8, 64, 64), T.float16),
+        ids: T.Tensor((4,), T.int32),
+        table: T.Tensor((8,), T.int32),
+        out: T.Tensor((4, 64, 64), T.float32),
+    ):
+        with T.Kernel(1, threads=128):
+            Q_shared = T.alloc_shared((64, 64), T.float16)
+            K_shared = T.alloc_shared((64, 64), T.float16)
+            V_shared = T.alloc_shared((64, 64), T.float16)
+            acc_s = T.alloc_fragment((64, 64), T.float32)
+            acc_o = T.alloc_fragment((64, 64), T.float32)
+            T.copy(pages[0, :, :], Q_shared)
+            for k in T.Pipelined(4, num_stages=2):
+                idx = ids[k]
+                if idx >= 0:
+                    page = table[idx]
+                    T.copy(pages[page, :, :], K_shared)
+                    T.clear(acc_s)
+                    T.gemm(Q_shared, K_shared, acc_s, transpose_B=True)
+                    if segment_writes_tile:
+                        for i, j in T.Parallel(64, 64):
+                            K_shared[i, j] = T.float16(0)
+                    T.copy(pages[page, :, :], V_shared)
+                    T.clear(acc_o)
+                    T.gemm(K_shared, V_shared, acc_o)
+                    T.copy(acc_o, out[k, :, :])
+
+    return main
+
+
+@tilelang.testing.requires_cuda
+def test_tiled_ws_multigroup_segment_read_keeps_ws_and_tma():
+    """A segment reading an earlier group's tile must not decline WS.
+
+    Regression test for the #5349 B200 retest: with two producer
+    groups, the segment between the K wait and the V wait contains
+    the first GEMM reading K_shared. The segment-vs-producer conflict
+    check treated the producer's TMA write to K_shared against that
+    read as a race and declined warp specialization for the whole
+    block, losing every TMA load, even though the read is ordered by
+    K's forward barrier wait and protected by stage versioning. Only
+    the producer-write -> segment-read direction is exempt for
+    asynchronous destinations; a segment writing the tile itself
+    must still decline.
+    """
+    func = guarded_gather_multigroup()
+    script = _producer_consumer_ws_script(func)
+    assert "kWarpSpecializationScope" in script
+    assert script.count("T.tma_copy(") >= 2
+    page_bind = _find_after(script, "page: T.int32 = table[idx]")
+    consumer_branch = _find_after(script, "else:")
+    assert page_bind < consumer_branch
+
+    target = tvm.target.Target({"kind": "cuda", "arch": "sm_100a"})
+    with target:
+        artifact = tilelang.lower(func, target=target)
+    assert artifact.kernel_source.count("tl::tma_load(") >= 2
+
+    _assert_ws_declined_and_lowers(guarded_gather_multigroup(segment_writes_tile=True))
+
+
 def _assert_ws_declined_and_lowers(func):
     script = _producer_consumer_ws_script(func)
     assert "kWarpSpecializationScope" not in script

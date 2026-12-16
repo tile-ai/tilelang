@@ -2125,6 +2125,48 @@ private:
     // segment-stays-in-consumer path passes an empty moved summary:
     // nothing moves for this group, but suffix writes must still be
     // checked against the producer body and earlier moved summaries.
+    // Vars whose producer writes the consumer may read without racing:
+    // asynchronous destinations (the intended producer->consumer
+    // channel, ordered by the forward barrier wait) and
+    // stage-versioned storage (ordered by versioning plus the
+    // back-pressure barrier). Shared by the suffix gate and the
+    // segment/resident gates below so the exemption cannot drift
+    // between them.
+    auto producer_channel_exempt = [&](const AllAccessSummary &consumer) {
+      VarSet exempt = async_producer_write_vars;
+      exempt.insert(consumer.staged_vars.begin(), consumer.staged_vars.end());
+      exempt.insert(producer_all_summary.staged_vars.begin(),
+                    producer_all_summary.staged_vars.end());
+      return exempt;
+    };
+    // Directional conflict check for a consumer segment that stays in
+    // the consumer branch (resident statements, or a whole segment
+    // that could not move) against the producer body. Consumer writes
+    // against producer reads/writes are checked in full: a segment
+    // writing shared state the producer reads, or writing an
+    // asynchronous destination itself, still races. Only the
+    // producer-write -> consumer-read direction is exempt for
+    // channel vars: the segment sits before this group's wait, so a
+    // read of an asynchronous destination there can only be an
+    // earlier group's tile whose wait already ordered it (the wait
+    // is inserted at the destination's first consumer read, so the
+    // segment cannot contain the first read of this or a later
+    // group's tile). Producer synchronous writes (prefix sync
+    // copies, non-async SIMT writes) against segment reads still
+    // conflict.
+    auto consumer_segment_vs_producer_conflicts =
+        [&](const AllAccessSummary &segment) {
+          if (AllAccessWriteReadConflict(segment, producer_all_summary)) {
+            return true;
+          }
+          for (const auto &var : segment.write_vars) {
+            if (producer_all_summary.write_vars.count(var)) {
+              return true;
+            }
+          }
+          return AllAccessWriteReadConflict(producer_all_summary, segment,
+                                            producer_channel_exempt(segment));
+        };
     auto check_suffix_conflicts = [&](int wait_pos,
                                       const AllAccessSummary &moved_summary,
                                       bool *suffix_producer_conflicts,
@@ -2137,10 +2179,7 @@ private:
           continue;
         }
         const AllAccessSummary &suffix = consumer_all_summaries[ci];
-        VarSet exempt = async_producer_write_vars;
-        exempt.insert(suffix.staged_vars.begin(), suffix.staged_vars.end());
-        exempt.insert(producer_all_summary.staged_vars.begin(),
-                      producer_all_summary.staged_vars.end());
+        VarSet exempt = producer_channel_exempt(suffix);
         if (AllAccessWriteReadConflict(suffix, producer_all_summary, exempt) ||
             AllAccessWriteReadConflict(producer_all_summary, suffix, exempt)) {
           *suffix_producer_conflicts = true;
@@ -2305,9 +2344,12 @@ private:
           }
         }
         // Resident segment vs producer body: unsafe whether or not any
-        // statement moves, since the branches run concurrently.
+        // statement moves, since the branches run concurrently. The
+        // directional check exempts only producer-write -> resident
+        // reads of channel vars (an earlier group's tile read after
+        // its wait); resident writes are checked in full.
         bool resident_producer_conflicts =
-            AllAccessConflicts(resident_all_summary, producer_all_summary);
+            consumer_segment_vs_producer_conflicts(resident_all_summary);
         // Moved statements must not read an asynchronous destination
         // whose transfer has not completed (e.g. `offset = tile1[0, 0]`
         // between two TMA copies, or a binding reading a cp.async
@@ -2379,15 +2421,21 @@ private:
         // The segment stays in the consumer and runs concurrently with
         // the producer branch. If it writes storage the producer reads
         // or writes (e.g. a shared fill initializing an index the TMA
-        // copy reads directly), or reads storage the producer writes,
-        // warp specialization would race; the local producer-needs-def
-        // check above cannot see shared/global storage.
+        // copy reads directly), or reads storage the producer writes
+        // synchronously, warp specialization would race; the local
+        // producer-needs-def check above cannot see shared/global
+        // storage. Reading an earlier producer group's asynchronous
+        // destination here (e.g. the first GEMM reading K_shared
+        // between the K and V copies) is the intended channel: that
+        // tile's forward wait precedes the segment and stage
+        // versioning protects reuse, so the directional check exempts
+        // it instead of declining the whole block.
         AllAccessSummary segment_all_summary;
         for (int ci = compute_cursor; ci < wait_pos; ++ci) {
           MergeAllAccessSummary(&segment_all_summary,
                                 consumer_all_summaries[ci]);
         }
-        if (AllAccessConflicts(segment_all_summary, producer_all_summary)) {
+        if (consumer_segment_vs_producer_conflicts(segment_all_summary)) {
           return DeclineWSBlock(orig_realize, pipeline_loop);
         }
         for (const auto &earlier_moved : earlier_moved_all_summaries) {
