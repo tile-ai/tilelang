@@ -33,6 +33,36 @@ size_t SourceAxisForDestinationAxis(size_t dst_axis, size_t rank) {
   return dst_axis;
 }
 
+/// Reject a transpose whose source and destination provably overlap.
+///
+/// Transpose lowers to a single parallel loop `dst[j, i] = src[i, j]` with no
+/// separate read phase, so overlapping regions race: a thread can overwrite an
+/// element before the thread that reads it has loaded it. Only regions of the
+/// same buffer share coordinates, and only a provable overlap is rejected, so
+/// disjoint regions with symbolic offsets and aliasing views stay accepted.
+void CheckTransposeNotOverlapping(const Buffer &src,
+                                  const Array<Range> &src_range,
+                                  const Buffer &dst,
+                                  const Array<Range> &dst_range) {
+  if (!src.same_as(dst) || src_range.size() != dst_range.size())
+    return;
+  arith::Analyzer analyzer;
+  bool overlaps = true;
+  for (size_t i = 0; i < src_range.size() && overlaps; i++) {
+    const Range &s = src_range[i];
+    const Range &d = dst_range[i];
+    overlaps = analyzer.CanProve(s->extent > 0) &&
+               analyzer.CanProve(d->extent > 0) &&
+               analyzer.CanProve(s->min < d->min + d->extent) &&
+               analyzer.CanProve(d->min < s->min + s->extent);
+  }
+  CHECK(!overlaps, ValueError)
+      << "T.transpose does not support in-place or overlapping source and "
+         "destination regions (buffer `"
+      << src->name << "`): the transpose is lowered to parallel writes that "
+      << "race with the reads. Transpose into a separate buffer instead.";
+}
+
 std::vector<int> MakeSourceAxisToIterVarMap(Array<Range> ranges,
                                             size_t iv_count) {
   std::vector<int> source_axis_to_iv(ranges.size(), -1);
@@ -89,6 +119,8 @@ Transpose::Transpose(Array<PrimExpr> args, Map<String, ObjectRef> annotations) {
   node->dst = dst_access.region->buffer;
   node->src_range = src_access.region->region;
   node->dst_range = dst_access.region->region;
+  CheckTransposeNotOverlapping(node->src, node->src_range, node->dst,
+                               node->dst_range);
   node->SetAccessRegions({src_access, dst_access});
   data_ = std::move(node);
 }
