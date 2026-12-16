@@ -2,6 +2,8 @@
 
 import re
 
+import pytest
+
 import tilelang
 import tilelang.language as T
 import tilelang.testing
@@ -436,6 +438,7 @@ def test_tiled_ws_places_producer_in_first_warp_group():
     script = mod["main"].script()
 
     assert "tl_tiled_ws_applied" in script
+    assert tvm.tirx.analysis.verify_ssa(mod["main"])
     branch = _find_after(script, "if tx < 128:")
     producer_tma = _find_after(script, "T.tma_copy", branch)
     consumer_branch = _find_after(script, "else:", producer_tma)
@@ -482,7 +485,8 @@ def _run_grouped_gemm_ws(kernel, batch_sizes, K=128, N=128, block_M=64, dtype="f
 
 @tilelang.testing.requires_cuda
 @tilelang.testing.requires_cuda_compute_version(9, 0)
-def test_tiled_ws_stage1_dynamic_loop_start():
+@pytest.mark.parametrize("window_tiles", [1, 2])
+def test_tiled_ws_stage1_dynamic_loop_start(window_tiles):
     """Stage-1 tiled WS should handle dynamic pipeline loop bounds."""
     import torch
 
@@ -496,7 +500,7 @@ def test_tiled_ws_stage1_dynamic_loop_start():
         block_K,
         block_N,
         num_stages=1,
-        window_tiles=2,
+        window_tiles=window_tiles,
     )
     target = determine_target()
     kernel = tilelang.compile(func, target=target, out_idx=[2])
@@ -512,7 +516,7 @@ def test_tiled_ws_stage1_dynamic_loop_start():
     num_k_tiles = (K + block_K - 1) // block_K
     num_n_tiles = (N + block_N - 1) // block_N
     for bx in range(num_n_tiles):
-        start = max(0, bx - 1)
+        start = max(0, bx - (window_tiles - 1))
         end = min(num_k_tiles, bx + 1)
         n_slice = slice(bx * block_N, min((bx + 1) * block_N, N))
         acc = torch.zeros(M, n_slice.stop - n_slice.start, dtype=torch.float32, device="cuda")
@@ -916,7 +920,8 @@ if __name__ == "__main__":
     test_tiled_ws_skips_device_bound_tma_descriptor_base()
     test_tiled_ws_places_producer_in_first_warp_group()
     test_tiled_ws_accepts_int64_pipeline_indices()
-    test_tiled_ws_stage1_dynamic_loop_start()
+    test_tiled_ws_stage1_dynamic_loop_start(1)
+    test_tiled_ws_stage1_dynamic_loop_start(2)
     test_tiled_ws_correctness()
     test_tiled_ws_stage3()
     test_tiled_ws_dual_gemm_shared_accumulator_correctness()
