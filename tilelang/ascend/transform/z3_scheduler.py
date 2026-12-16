@@ -115,7 +115,8 @@ def z3_schedule_python(
         print(f"[Python Z3] Resource dependencies: {resource_deps}")
         print(f"[Python Z3] Owner exclusions: {owner_exclusion_deps}")
 
-    assert Z3_AVAILABLE, "z3-solver package is required but not installed"
+    if not Z3_AVAILABLE:
+        raise ImportError("z3-solver package is required but not installed")
 
     # Use a private Z3 context so this solve is isolated from global-context
     # state accumulated by other solves in the same process (see the loop
@@ -407,7 +408,8 @@ def z3_schedule_loop_python(
         print(f"[Python Z3 Loop] Manual schedule: {manual_schedule}, stages: {manual_stages}")
         print(f"[Python Z3 Loop] Buffer sizes: {buffer_sizes} within groups {memory_groups}")
 
-    assert Z3_AVAILABLE, "z3-solver package is required but not installed"
+    if not Z3_AVAILABLE:
+        raise ImportError("z3-solver package is required but not installed")
 
     # Use a private Z3 context so this solve is isolated from any global-context
     # state accumulated by other solves in the same process. Sharing the global
