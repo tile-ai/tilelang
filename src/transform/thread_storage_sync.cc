@@ -1778,6 +1778,30 @@ private:
         return false;
       }
     }
+    int lhs_elem_bytes = lhs.dtype.bytes() * lhs.dtype.lanes();
+    int rhs_elem_bytes = rhs.dtype.bytes() * rhs.dtype.lanes();
+    ICHECK_GT(lhs_elem_bytes, 0);
+    ICHECK_GT(rhs_elem_bytes, 0);
+    DataType common_dtype =
+        (lhs_min.dtype().bits() > 32 || lhs_max.dtype().bits() > 32 ||
+         rhs_min.dtype().bits() > 32 || rhs_max.dtype().bits() > 32 ||
+         lhs_min.dtype() != lhs_max.dtype() ||
+         lhs_min.dtype() != rhs_min.dtype() ||
+         rhs_min.dtype() != rhs_max.dtype())
+            ? DataType::Int(64)
+            : lhs_min.dtype();
+    auto to_common = [&](PrimExpr expr) {
+      return expr.dtype() == common_dtype ? expr
+                                          : tirx::Cast(common_dtype, expr);
+    };
+    PrimExpr one = make_const(common_dtype, 1);
+    PrimExpr lhs_bytes = make_const(common_dtype, lhs_elem_bytes);
+    PrimExpr rhs_bytes = make_const(common_dtype, rhs_elem_bytes);
+    PrimExpr lhs_byte_min = to_common(lhs_min) * lhs_bytes;
+    PrimExpr lhs_byte_max = (to_common(lhs_max) + one) * lhs_bytes - one;
+    PrimExpr rhs_byte_min = to_common(rhs_min) * rhs_bytes;
+    PrimExpr rhs_byte_max = (to_common(rhs_max) + one) * rhs_bytes - one;
+
     Map<Var, PrimExpr> prev_sub, curr_sub;
     for (unsigned idx = 0; idx != 3; ++idx) {
       auto &info = thread_vars[idx];
@@ -1793,21 +1817,21 @@ private:
                                      /*rename_ranges=*/false);
     curr_cset = curr_cset.RenameFrom("<CURR>", curr_sub, std::nullopt,
                                      /*rename_ranges=*/false);
-    lhs_min = Substitute(lhs_min, prev_sub);
-    lhs_max = Substitute(lhs_max, prev_sub);
-    rhs_min = Substitute(rhs_min, curr_sub);
-    rhs_max = Substitute(rhs_max, curr_sub);
+    lhs_byte_min = Substitute(lhs_byte_min, prev_sub);
+    lhs_byte_max = Substitute(lhs_byte_max, prev_sub);
+    rhs_byte_min = Substitute(rhs_byte_min, curr_sub);
+    rhs_byte_max = Substitute(rhs_byte_max, curr_sub);
     // Lower to predicates before merging so that a variable bound to different
     // values on the two sides does not trip the analyzer's re-bind check.
     prev_cset.ToConstraints()
         .Merge(curr_cset.ToConstraints())
         .Populate(analyzer);
 
-    if (analyzer.CanProve(lhs_max < rhs_min,
+    if (analyzer.CanProve(lhs_byte_max < rhs_byte_min,
                           arith::ProofStrength::kSymbolicBound)) {
       return true;
     }
-    if (analyzer.CanProve(rhs_max < lhs_min,
+    if (analyzer.CanProve(rhs_byte_max < lhs_byte_min,
                           arith::ProofStrength::kSymbolicBound)) {
       return true;
     }
