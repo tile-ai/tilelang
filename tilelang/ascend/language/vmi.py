@@ -815,13 +815,16 @@ def vci(base, *, size, order=None, loc=None, ip=None):
     return _call_vmi("vci", result_dtype, base, size=size, order=order, loc=loc, ip=ip)
 
 
-def _binary_same_dtype(name):
+def _binary_same_dtype(name, *, require_integer: bool = False):
     @_scope_guarded
     def wrapper(lhs, rhs, mask=None, *, pmode=None, loc=None, ip=None):
-        result_dtype = _require_same_vreg_type(lhs, rhs, context=f"T.vmi.{name}(...)")
+        context = f"T.vmi.{name}(...)"
+        result_dtype = _require_same_vreg_type(lhs, rhs, context=context)
+        if require_integer:
+            _require_integer_vector(rhs, context=context)
         args = [lhs, rhs]
         if mask is not None:
-            args.append(_require_compatible_mask(mask, _lanes_of(lhs), context=f"T.vmi.{name}(...)"))
+            args.append(_require_compatible_mask(mask, _lanes_of(lhs), context=context))
         return _call_vmi(name, result_dtype, *args, pmode=pmode, loc=loc, ip=ip)
 
     return wrapper
@@ -867,8 +870,8 @@ vmin = _binary_same_dtype("vmin")
 vand = _binary_same_dtype("vand")
 vor = _binary_same_dtype("vor")
 vxor = _binary_same_dtype("vxor")
-vshl = _binary_same_dtype("vshl")
-vshr = _binary_same_dtype("vshr")
+vshl = _binary_same_dtype("vshl", require_integer=True)
+vshr = _binary_same_dtype("vshr", require_integer=True)
 
 vabs = _unary_same_dtype("vabs")
 vneg = _unary_same_dtype("vneg")
