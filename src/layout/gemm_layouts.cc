@@ -537,7 +537,18 @@ Layout makeMatrixCoreSwizzleLayout(int stride, int continuous, int element_size,
 
   const int elemsPerOneBanksRow = (numBanks * bankBitWidth) / typeWidthInBit;
   const int perPhase = std::max(1, elemsPerOneBanksRow / innerDimLength);
-  const int maxPhase = std::min(SIMDWidth / perPhase, innerDimLength / vecSize);
+  // XOR with phase in [0, maxPhase) stays in [0, numVecs) iff maxPhase is a
+  // power of two dividing numVecs (maxPhase = 1 when innerDimLength < vecSize
+  // or not divisible by vecSize, avoiding % 0).
+  int maxPhase = 1;
+  if (innerDimLength >= vecSize && innerDimLength % vecSize == 0) {
+    const int numVecs = innerDimLength / vecSize;
+    const int lowBit = numVecs & -numVecs;
+    const int limit = std::min(SIMDWidth / perPhase, lowBit);
+    while ((maxPhase << 1) <= limit) {
+      maxPhase <<= 1;
+    }
+  }
 
   IterVar row = MakeIterVar("row", stride);
   IterVar col = MakeIterVar("col", continuous);

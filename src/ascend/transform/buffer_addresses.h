@@ -10,9 +10,10 @@
 
 #include <tvm/ffi/container/map.h>
 #include <tvm/runtime/logging.h>
+#include <tvm/target/target.h>
 #include <tvm/tirx/expr.h>
 
-#include "ascend/target_utils.h"
+#include "ascend/transform/onchip_memory_limits.h"
 #include "support/check.h"
 #include "tir/transforms/ir_utils.h"
 
@@ -27,17 +28,22 @@ struct BufferPlacementInfo {
   int64_t capacity;
 };
 
-inline BufferPlacementInfo GetBufferPlacementInfo(const std::string &scope) {
-  if (scope == "shared.dyn")
-    return {32, kAscendUBMemoryBytes};
-  if (scope == "shared.l1")
-    return {512, kAscendL1MemoryBytes};
-  if (scope == "shared.l0a" || scope == "shared.l0b")
-    return {512, kAscendL0ABMemoryBytes};
-  if (scope == "shared.l0c")
-    return {1024, kAscendL0CMemoryBytes};
-  if (scope == "shared.ss")
-    return {32, kAscendSSMemoryBytes};
+inline bool IsPlaceableOnChipScope(const std::string &scope) {
+  return scope == "shared.dyn" || scope == "shared.l1" ||
+         scope == "shared.l0a" || scope == "shared.l0b" ||
+         scope == "shared.l0c" || scope == "shared.ss";
+}
+
+inline BufferPlacementInfo
+GetBufferPlacementInfo(const std::string &scope,
+                       const Target &target = Target(),
+                       bool has_simt_vf = false) {
+  if (IsPlaceableOnChipScope(scope)) {
+    if (auto spec =
+            ascend::GetOnChipMemoryPoolSpec(scope, target, has_simt_vf)) {
+      return {spec->alignment, spec->capacity};
+    }
+  }
   LOG(FATAL)
       << kBufferAddresses << " does not support storage scope " << scope
       << "; expected UB, L1, L0A, L0B, L0C or SS allocations. "
@@ -45,7 +51,8 @@ inline BufferPlacementInfo GetBufferPlacementInfo(const std::string &scope) {
   return {};
 }
 
-inline BufferAddresses ParseBufferAddresses(const ffi::Any &value) {
+inline BufferAddresses ParseBufferAddresses(const ffi::Any &value,
+                                            const Target &target = Target()) {
   auto addresses = value.try_cast<BufferAddresses>();
   ICHECK(addresses.has_value())
       << kBufferAddresses
@@ -54,7 +61,7 @@ inline BufferAddresses ParseBufferAddresses(const ffi::Any &value) {
       << kBufferAddresses << " must not be empty";
   for (const auto &[storage, address] : addresses.value()) {
     std::string scope = GetPtrStorageScope(storage);
-    auto info = GetBufferPlacementInfo(scope);
+    auto info = GetBufferPlacementInfo(scope, target);
     ICHECK(address->dtype.is_int() && address->value >= 0 &&
            address->value % info.alignment == 0)
         << kBufferAddresses << " requires non-negative, " << info.alignment
