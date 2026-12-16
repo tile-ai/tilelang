@@ -102,6 +102,64 @@ def test_rocm_arch_detection_reads_current_device(monkeypatch):
     assert probed == [1]
 
 
+def test_rocm_auto_detect_skips_non_hip_torch(monkeypatch):
+    import torch
+
+    import tilelang.backend.target as target_registry
+    import tilelang.cuda.target as cuda_target
+    import tilelang.rocm.target as rocm_target
+
+    monkeypatch.setattr(torch.version, "hip", None)
+    monkeypatch.setattr(torch.cuda, "is_available", lambda: True)
+    monkeypatch.setattr(rocm_target, "check_hip_availability", lambda: True)
+    monkeypatch.setattr(cuda_target, "check_cuda_availability", lambda: True)
+    monkeypatch.setattr(cuda_target, "_detect_torch_cuda_arch", lambda: "sm_89")
+
+    assert rocm_target._detect_rocm_target() is None
+
+    old_detectors = dict(target_registry._TARGET_DETECTORS)
+    try:
+        target_registry._TARGET_DETECTORS.clear()
+        target_registry.register_target_detector("hip", rocm_target._detect_rocm_target, override=True)
+        target_registry.register_target_detector("cuda", cuda_target._detect_cuda_target, override=True)
+
+        target = determine_target("auto", return_object=True)
+        assert target.kind.name == "cuda"
+        assert str(target.attrs["arch"]) == "sm_89"
+    finally:
+        target_registry._TARGET_DETECTORS.clear()
+        target_registry._TARGET_DETECTORS.update(old_detectors)
+
+
+def test_rocm_auto_detect_requires_available_device(monkeypatch):
+    import torch
+
+    import tilelang.rocm.target as rocm_target
+
+    monkeypatch.setattr(torch.version, "hip", "7.2")
+    monkeypatch.setattr(rocm_target, "check_hip_availability", lambda: True)
+    monkeypatch.setattr(torch.cuda, "is_available", lambda: False)
+
+    assert rocm_target._detect_rocm_target() is None
+
+
+def test_rocm_auto_detect_returns_hip_target_for_hip_torch(monkeypatch):
+    import torch
+
+    import tilelang.rocm.target as rocm_target
+
+    monkeypatch.setattr(torch.version, "hip", "7.2")
+    monkeypatch.setattr(rocm_target, "check_hip_availability", lambda: True)
+    monkeypatch.setattr(torch.cuda, "is_available", lambda: True)
+    monkeypatch.setattr(rocm_target, "_detect_rocm_arch", lambda: "gfx942")
+
+    target = rocm_target._detect_rocm_target()
+    assert isinstance(target, Target)
+    assert target.kind.name == "hip"
+    assert target_get_mcpu(target) == "gfx942"
+    assert int(target.attrs["thread_warp_size"]) == 64
+
+
 def test_rdna_gfx1151_target_classification():
     target = _hip_target("gfx1151")
     assert target_is_rdna(target)
