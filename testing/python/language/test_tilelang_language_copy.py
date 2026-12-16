@@ -652,6 +652,12 @@ def test_tma_hint_requires_explicit_reshape():
         tilelang_copy_tma_without_reshape()
 
 
+@tilelang.testing.requires_cuda
+@tilelang.testing.requires_cuda_compute_version_ge(9, 0)
+def test_tma_hint_requires_explicit_reshape_compilation():
+    tilelang.compile(tilelang_copy_tma_with_reshape())
+
+
 def run_tilelang_copy_fp8_e8m0(M=1024, N=1024, block_M=128, block_N=128, src_dtype=T.float8_e8m0fnu, dst_dtype=T.float8_e8m0fnu):
     program = tilelang_copy(M, N, block_M, block_N, src_dtype=src_dtype, dst_dtype=dst_dtype)
     kernel = tilelang.compile(
