@@ -4,7 +4,7 @@ import inspect
 from unittest.mock import patch
 
 import pytest
-import tvm_tirx as tvm
+import tvm_tirx
 import tilelang.ascend.language as T
 from tilelang.ascend import transform
 from tilelang.ascend.transform import z3_scheduler
@@ -89,7 +89,7 @@ def test_projected_special_register_writers_keep_their_subcore(operation):
         before["main"].body,
         [],
     )
-    before = tvm.IRModule({"main": before["main"].with_body(ir.SeqStmt([launch]))})
+    before = tvm_tirx.IRModule({"main": before["main"].with_body(ir.SeqStmt([launch]))})
     assigned = transform.AssignCore()(before)
     for mod, masks in ((assigned, {0: 3, 1: 6}), (transform.ResolveCore()(assigned), {0: 1, 1: 4})):
         writers = [
@@ -200,7 +200,7 @@ def test_cube_mode_schedule_preserves_iteration_order(mode, enable_offset, start
     children = _outer_loop_children(after)
     assert [int(child.attrs["tl.schedule_unit"]["stage"]) for child in children] == stages
     for child, index in zip(children, order):
-        tvm.ir.assert_structural_equal(child.body.seq[0].body, _as_seq(operations[index]))
+        tvm_tirx.ir.assert_structural_equal(child.body.seq[0].body, _as_seq(operations[index]))
 
 
 @pytest.mark.parametrize("stages", [(0, 0), (0, 1), (6, 10), (1, 0)], ids=["same", "ascending", "nonadjacent", "descending"])
@@ -216,7 +216,7 @@ def test_manual_scalar_issue_order_survives_stage_ties(stages):
     children = _outer_loop_children(after)
     assert [int(child.attrs["tl.schedule_unit"]["stage"]) for child in children] == list(stages)
     for child, op in zip(children, operations):
-        tvm.ir.assert_structural_equal(child.body.seq[0].body, _as_seq(op))
+        tvm_tirx.ir.assert_structural_equal(child.body.seq[0].body, _as_seq(op))
 
 
 @pytest.mark.parametrize("cores", [(1, 4), (1, 2), (2, 4)], ids=["aiv0-aiv1", "aiv0-aic", "aic-aiv1"])
@@ -329,7 +329,7 @@ def test_manual_cube_mode_regions_use_physical_order(mode, stages):
     children = _outer_loop_children(after)
     assert [int(child.attrs["tl.schedule_unit"]["stage"]) for child in children] == stages
     for child, operation in zip(children, operations):
-        tvm.ir.assert_structural_equal(child.body.seq[0].body, _as_seq(operation))
+        tvm_tirx.ir.assert_structural_equal(child.body.seq[0].body, _as_seq(operation))
 
 
 @pytest.mark.parametrize("mode", ["hf32", "mmad-direction"])
@@ -451,7 +451,7 @@ def test_manual_configuration_generations_use_one_physical_state(mode, stages, r
     children = _outer_loop_children(after)
     assert [int(child.attrs["tl.schedule_unit"]["stage"]) for child in children] == stages
     for child, operation in zip(children, operations):
-        tvm.ir.assert_structural_equal(child.body.seq[0].body, _as_seq(operation))
+        tvm_tirx.ir.assert_structural_equal(child.body.seq[0].body, _as_seq(operation))
 
 
 def test_manual_scalar_buffers_keep_logical_dependencies():

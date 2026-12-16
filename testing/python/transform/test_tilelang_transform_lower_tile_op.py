@@ -7,15 +7,15 @@ import tilelang as tl
 import tilelang.language as T
 import tilelang.testing
 from tilelang.testing.ir import assert_call_count, collect_calls, collect_nodes
-import tvm_tirx as tvm
+import tvm_tirx
 from tvm_tirx import ir, sym
 
 
-def _count_calls(func: tvm.tirx.Function):
-    return Counter(str(call.op.name) for call in collect_nodes(func, ir.Call) if isinstance(call.op, tvm.ir.Op))
+def _count_calls(func: tvm_tirx.tirx.Function):
+    return Counter(str(call.op.name) for call in collect_nodes(func, ir.Call) if isinstance(call.op, tvm_tirx.ir.Op))
 
 
-def _find_loop_with_annotation(func: tvm.tirx.Function, annotation: str):
+def _find_loop_with_annotation(func: tvm_tirx.tirx.Function, annotation: str):
     loops = [loop for loop in collect_nodes(func, ir.For) if annotation in loop.annotations]
     assert len(loops) == 1, f"Expected one loop with {annotation}, got {len(loops)}"
     return loops[0]
@@ -23,7 +23,7 @@ def _find_loop_with_annotation(func: tvm.tirx.Function, annotation: str):
 
 @tilelang.testing.requires_cuda
 def test_lower_tile_op_respects_copy_annotation_for_pipeline_managed_cp_async():
-    target = tvm.target.Target({"kind": "cuda", "arch": "sm_80"})
+    target = tvm_tirx.target.Target({"kind": "cuda", "arch": "sm_80"})
 
     @T.prim_func
     def before(
@@ -41,8 +41,8 @@ def test_lower_tile_op_respects_copy_annotation_for_pipeline_managed_cp_async():
         )
         B[tx] = S[tx]
 
-    mod = tvm.IRModule.from_expr(before)
-    mod = tvm.tirx.transform.BindTarget(target)(mod)
+    mod = tvm_tirx.IRModule.from_expr(before)
+    mod = tvm_tirx.tirx.transform.BindTarget(target)(mod)
     mod = tl.transform.LowerTileOp()(mod)
     calls = _count_calls(mod["main"])
 
@@ -53,7 +53,7 @@ def test_lower_tile_op_respects_copy_annotation_for_pipeline_managed_cp_async():
 
 @tilelang.testing.requires_cuda
 def test_lower_tile_op_respects_copy_annotation_for_explicit_async_copy():
-    target = tvm.target.Target({"kind": "cuda", "arch": "sm_80"})
+    target = tvm_tirx.target.Target({"kind": "cuda", "arch": "sm_80"})
 
     @T.prim_func
     def before(
@@ -71,8 +71,8 @@ def test_lower_tile_op_respects_copy_annotation_for_explicit_async_copy():
         )
         B[tx] = S[tx]
 
-    mod = tvm.IRModule.from_expr(before)
-    mod = tvm.tirx.transform.BindTarget(target)(mod)
+    mod = tvm_tirx.IRModule.from_expr(before)
+    mod = tvm_tirx.tirx.transform.BindTarget(target)(mod)
     mod = tl.transform.LowerTileOp()(mod)
     calls = _count_calls(mod["main"])
 
@@ -89,7 +89,7 @@ def test_lower_tile_op_respects_copy_annotation_for_explicit_async_copy():
 )
 def test_lower_tile_op_async_copy_with_partitioned_layout(cols, vector_size, dtype, enable_let_inline):
     """Simplify inverse-layout indices enough to prove cp.async contiguity."""
-    target = tvm.target.Target({"kind": "cuda", "arch": "sm_80"})
+    target = tvm_tirx.target.Target({"kind": "cuda", "arch": "sm_80"})
     layout = T.Fragment(
         (4, cols),
         forward_fn=lambda i, j: (
@@ -108,9 +108,9 @@ def test_lower_tile_op_async_copy_with_partitioned_layout(cols, vector_size, dty
             T.copy(shared, B)
 
     config = {tl.PassConfigKey.TL_SIMPLIFY: {tl.PassConfigKey.TL_SIMPLIFY_ENABLE_LET_INLINE: enable_let_inline}}
-    with tvm.transform.PassContext(config=config):
-        mod = tvm.IRModule.from_expr(main)
-        mod = tvm.tirx.transform.BindTarget(target)(mod)
+    with tvm_tirx.transform.PassContext(config=config):
+        mod = tvm_tirx.IRModule.from_expr(main)
+        mod = tvm_tirx.tirx.transform.BindTarget(target)(mod)
         mod = tl.transform.MaterializeKernelLaunch()(mod)
         mod = tl.transform.Simplify()(mod)
         mod = tl.transform.LayoutInference()(mod)
@@ -129,7 +129,7 @@ def test_lower_tile_op_async_copy_with_partitioned_layout(cols, vector_size, dty
 @tilelang.testing.requires_cuda
 @pytest.mark.parametrize("num_stages", [2, 3])
 def test_pipelined_tma_copy_compiler_generated_barrier_uses_emitted_loop_epoch(num_stages):
-    target = tvm.target.Target({"kind": "cuda", "arch": "sm_90a"})
+    target = tvm_tirx.target.Target({"kind": "cuda", "arch": "sm_90a"})
 
     @T.prim_func
     def before(
@@ -150,8 +150,8 @@ def test_pipelined_tma_copy_compiler_generated_barrier_uses_emitted_loop_epoch(n
                 T.copy(A[i, 0:16], shared, prefer_instruction="tma")
                 T.copy(shared, B[i, 0:16], prefer_instruction="sync")
 
-    mod = tvm.IRModule.from_expr(before.with_attr("global_symbol", "main"))
-    mod = tvm.tirx.transform.BindTarget(target)(mod)
+    mod = tvm_tirx.IRModule.from_expr(before.with_attr("global_symbol", "main"))
+    mod = tvm_tirx.tirx.transform.BindTarget(target)(mod)
     mod = tl.transform.InjectSoftwarePipeline()(mod)
     copy_calls = collect_calls(mod["main"], op="tl.tileop.copy")
     assert all("tl.pipeline_mbar_phase_expr" not in (call.attrs or {}) for call in copy_calls)
@@ -177,7 +177,7 @@ def test_pipelined_tma_copy_compiler_generated_barrier_uses_emitted_loop_epoch(n
 @tilelang.testing.requires_cuda
 @pytest.mark.parametrize("num_stages", [2, 3])
 def test_pipelined_tma_copy_explicit_mbar_uses_logical_epoch(num_stages):
-    target = tvm.target.Target({"kind": "cuda", "arch": "sm_90a"})
+    target = tvm_tirx.target.Target({"kind": "cuda", "arch": "sm_90a"})
 
     @T.prim_func
     def before(
@@ -204,8 +204,8 @@ def test_pipelined_tma_copy_explicit_mbar_uses_logical_epoch(num_stages):
                 )
                 T.copy(shared, B[i, 0:16], prefer_instruction="sync")
 
-    mod = tvm.IRModule.from_expr(before.with_attr("global_symbol", "main"))
-    mod = tvm.tirx.transform.BindTarget(target)(mod)
+    mod = tvm_tirx.IRModule.from_expr(before.with_attr("global_symbol", "main"))
+    mod = tvm_tirx.tirx.transform.BindTarget(target)(mod)
     mod = tl.transform.InjectSoftwarePipeline()(mod)
     mod = tl.transform.LayoutInference()(mod)
     mod = tl.transform.LowerTileOp()(mod)
@@ -227,7 +227,7 @@ def test_pipelined_tma_copy_explicit_mbar_uses_logical_epoch(num_stages):
 
 
 def test_lower_tile_op_respects_parallel_loop_async_annotation_without_pipeline_context():
-    target = tvm.target.Target({"kind": "cuda", "arch": "sm_80"})
+    target = tvm_tirx.target.Target({"kind": "cuda", "arch": "sm_80"})
 
     @T.prim_func
     def before(
@@ -245,8 +245,8 @@ def test_lower_tile_op_respects_parallel_loop_async_annotation_without_pipeline_
             S[i] = A[i]
         B[tx] = S[tx]
 
-    mod = tvm.IRModule.from_expr(before)
-    mod = tvm.tirx.transform.BindTarget(target)(mod)
+    mod = tvm_tirx.IRModule.from_expr(before)
+    mod = tvm_tirx.tirx.transform.BindTarget(target)(mod)
     mod = tl.transform.LayoutInference()(mod)
     mod = tl.transform.LowerTileOp()(mod)
     calls = _count_calls(mod["main"])
@@ -260,7 +260,7 @@ def test_lower_tile_op_respects_parallel_loop_async_annotation_without_pipeline_
 def test_lower_tile_op_rejects_shifted_modulo_fragment_index():
     """Reject #2948 instead of silently dropping a fragment index rotation."""
     size = 128
-    target = tvm.target.Target({"kind": "cuda", "arch": "sm_80"})
+    target = tvm_tirx.target.Target({"kind": "cuda", "arch": "sm_80"})
 
     @T.prim_func
     def before(
@@ -273,8 +273,8 @@ def test_lower_tile_op_rejects_shifted_modulo_fragment_index():
             for i in T.Parallel(size):
                 B[i] = fragment[(i + 1) % size]
 
-    mod = tvm.IRModule.from_expr(before)
-    mod = tvm.tirx.transform.BindTarget(target)(mod)
+    mod = tvm_tirx.IRModule.from_expr(before)
+    mod = tvm_tirx.tirx.transform.BindTarget(target)(mod)
     mod = tl.transform.MaterializeKernelLaunch()(mod)
     mod = tl.transform.LayoutInference()(mod)
     with pytest.raises(Exception, match="Cannot absorb left padding|non-round-tripping inverse"):
@@ -282,7 +282,7 @@ def test_lower_tile_op_rejects_shifted_modulo_fragment_index():
 
 
 def test_lower_tile_op_preserves_ragged_parallel_padding_guard():
-    target = tvm.target.Target({"kind": "cuda", "arch": "sm_80"})
+    target = tvm_tirx.target.Target({"kind": "cuda", "arch": "sm_80"})
 
     @T.prim_func
     def before(B: T.Tensor((8, 384), T.int32)):
@@ -292,8 +292,8 @@ def test_lower_tile_op_preserves_ragged_parallel_padding_guard():
         for row, col in T.Parallel(8, 384):
             B[row, col] = T.if_then_else(col < 264, col, 2147483647)
 
-    mod = tvm.IRModule.from_expr(before)
-    mod = tvm.tirx.transform.BindTarget(target)(mod)
+    mod = tvm_tirx.IRModule.from_expr(before)
+    mod = tvm_tirx.tirx.transform.BindTarget(target)(mod)
     mod = tl.transform.LayoutInference()(mod)
     assert "parallel_loop_requires_padding_guard" in mod.script(show_meta=True)
     tl.transform.LowerTileOp()(mod)
@@ -312,11 +312,11 @@ def _vars_of(node) -> list:
     return collect_nodes(node, ir.Var)
 
 
-def _collect_var_names(func: tvm.tirx.Function):
+def _collect_var_names(func: tvm_tirx.tirx.Function):
     return {_var_name(var) for var in _vars_of(func.body)}
 
 
-def _for_predicate_annotations(func: tvm.tirx.Function) -> list:
+def _for_predicate_annotations(func: tvm_tirx.tirx.Function) -> list:
     """Every parallel_loop_predicate annotation expression in the function.
 
     Generic statement visitors do not traverse annotation payloads, so the
@@ -330,7 +330,7 @@ def _for_predicate_annotations(func: tvm.tirx.Function) -> list:
     return predicates
 
 
-def _thread_extent_vars(func: tvm.tirx.Function) -> list:
+def _thread_extent_vars(func: tvm_tirx.tirx.Function) -> list:
     """Vars bound by threadIdx.x tirx.launch_thread regions (real thread bindings)."""
     launch_op = ir.Op.get("tirx.launch_thread")
     return [
@@ -340,23 +340,23 @@ def _thread_extent_vars(func: tvm.tirx.Function) -> list:
     ]
 
 
-def _assert_no_unexpected_free_vars(func: tvm.tirx.Function):
+def _assert_no_unexpected_free_vars(func: tvm_tirx.tirx.Function):
     """Every free var must belong to params; nothing synthetic may leak."""
-    unexpected = list(tvm.tirx.analysis.undefined_vars(func.body, func.params))
+    unexpected = list(tvm_tirx.tirx.analysis.undefined_vars(func.body, func.params))
     assert not unexpected, f"unexpected free variables: {unexpected}"
 
 
-def _cpu_target(with_host: bool = False) -> tvm.target.Target:
-    host = tvm.target.Target("llvm") if with_host else None
-    return tvm.target.Target("c", host) if with_host else tvm.target.Target("c")
+def _cpu_target(with_host: bool = False) -> tvm_tirx.target.Target:
+    host = tvm_tirx.target.Target("llvm") if with_host else None
+    return tvm_tirx.target.Target("c", host) if with_host else tvm_tirx.target.Target("c")
 
 
 @pytest.mark.parametrize("target_kind", ["cuda", "hip"])
 @pytest.mark.parametrize("rows,cols,threads,thread_start", [(1, 2, 2, 0), (2, 8, 4, 0), (3, 5, 8, 0), (2, 8, 8, 4)])
 def test_lower_tile_op_parallel_let_indices(target_kind, rows, cols, threads, thread_start):
-    if target_kind == "hip" and "hip" not in tvm.target.Target.list_kinds():
+    if target_kind == "hip" and "hip" not in tvm_tirx.target.Target.list_kinds():
         pytest.skip("HIP target is not enabled")
-    target = tvm.target.Target({"kind": "cuda", "arch": "sm_80"} if target_kind == "cuda" else {"kind": "hip", "mcpu": "gfx1100"})
+    target = tvm_tirx.target.Target({"kind": "cuda", "arch": "sm_80"} if target_kind == "cuda" else {"kind": "hip", "mcpu": "gfx1100"})
     size = 2 * rows * cols + 8
 
     @T.prim_func
@@ -373,9 +373,9 @@ def test_lower_tile_op_parallel_let_indices(target_kind, rows, cols, threads, th
                     B[idx] = B[idx] + 5
 
     config = {tl.PassConfigKey.TL_SIMPLIFY: {tl.PassConfigKey.TL_SIMPLIFY_ENABLE_LET_INLINE: False}}
-    with tvm.transform.PassContext(config=config):
-        mod = tvm.IRModule.from_expr(main)
-        mod = tvm.tirx.transform.BindTarget(target)(mod)
+    with tvm_tirx.transform.PassContext(config=config):
+        mod = tvm_tirx.IRModule.from_expr(main)
+        mod = tvm_tirx.tirx.transform.BindTarget(target)(mod)
         mod = tl.transform.MaterializeKernelLaunch()(mod)
         mod = tl.transform.Simplify()(mod)
         mod = tl.transform.LayoutInference()(mod)
@@ -401,9 +401,9 @@ def _cpu_while_kernel_module(with_host: bool = False):
 
             out[0] = state[0]
 
-    mod = tvm.IRModule.from_expr(main)
+    mod = tvm_tirx.IRModule.from_expr(main)
     target = _cpu_target(with_host)
-    mod = tvm.tirx.transform.BindTarget(target)(mod)
+    mod = tvm_tirx.tirx.transform.BindTarget(target)(mod)
     mod = tl.transform.MaterializeKernelLaunch(lower_thread_binding=False)(mod)
     return mod, target
 
@@ -427,9 +427,9 @@ def _cpu_parallel_kernel_module():
             for i in T.Parallel(16):
                 B[i] = frag[i]
 
-    mod = tvm.IRModule.from_expr(main)
+    mod = tvm_tirx.IRModule.from_expr(main)
     target = _cpu_target()
-    mod = tvm.tirx.transform.BindTarget(target)(mod)
+    mod = tvm_tirx.tirx.transform.BindTarget(target)(mod)
     mod = tl.transform.MaterializeKernelLaunch(lower_thread_binding=False)(mod)
     return mod, target
 
@@ -470,9 +470,9 @@ def test_layout_inference_metal_parallel_predicate_uses_real_thread_var():
             for i in T.Parallel(8):
                 B[i] = A[i] * 2.0
 
-    mod = tvm.IRModule.from_expr(main)
-    target = tvm.target.Target("metal")
-    mod = tvm.tirx.transform.BindTarget(target)(mod)
+    mod = tvm_tirx.IRModule.from_expr(main)
+    target = tvm_tirx.target.Target("metal")
+    mod = tvm_tirx.tirx.transform.BindTarget(target)(mod)
     mod = tl.transform.MaterializeKernelLaunch()(mod)
     mod = tl.transform.LayoutInference()(mod)
     func = mod["main"]
@@ -563,9 +563,9 @@ def test_cpu_legitimate_v_thread_param_is_preserved():
             out[0] = state[0]
 
     original_param = main.params[0]
-    mod = tvm.IRModule.from_expr(main)
+    mod = tvm_tirx.IRModule.from_expr(main)
     target = _cpu_target()
-    mod = tvm.tirx.transform.BindTarget(target)(mod)
+    mod = tvm_tirx.tirx.transform.BindTarget(target)(mod)
     mod = tl.transform.MaterializeKernelLaunch(lower_thread_binding=False)(mod)
     mod = tl.transform.LayoutInference()(mod)
     mod = tl.transform.LowerTileOp()(mod)

@@ -3,7 +3,7 @@ import pytest
 import tilelang
 import tilelang.language as T
 import tilelang.testing
-import tvm_tirx as tvm
+import tvm_tirx
 from tilelang.engine import lower
 
 
@@ -18,7 +18,7 @@ def test_clamp_symmetric_codegen(arch, threads, dtype):
             for i in T.Parallel(128):
                 C[i] = T.clamp_symmetric(A[i], 1.0)
 
-    target = tvm.target.Target({"kind": "cuda", "arch": arch})
+    target = tvm_tirx.target.Target({"kind": "cuda", "arch": arch})
     if arch == "sm_80":
         with pytest.raises(Exception, match="requires CUDA SM86 or newer"):
             lower(main, target=target)

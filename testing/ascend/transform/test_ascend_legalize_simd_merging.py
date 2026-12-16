@@ -1,6 +1,6 @@
 import pytest
 import tvm_ffi
-import tvm_tirx as tvm
+import tvm_tirx
 from tvm_tirx import ir
 
 import tilelang
@@ -65,7 +65,7 @@ def merging_without_mutable_destination(
 
 
 def _as_module(func):
-    return tvm.IRModule.from_expr(func.with_attr("global_symbol", "main"))
+    return tvm_tirx.IRModule.from_expr(func.with_attr("global_symbol", "main"))
 
 
 def test_legalize_simd_merging_marks_destination_read_write():

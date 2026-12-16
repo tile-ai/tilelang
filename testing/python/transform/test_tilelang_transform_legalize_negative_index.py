@@ -1,4 +1,4 @@
-import tvm_tirx as tvm
+import tvm_tirx
 from tvm_tirx import ir, tirx
 import pytest
 import tilelang as tl
@@ -9,10 +9,10 @@ import tilelang.testing
 def _check(original, expected):
     """Helper function to verify structural equality after transformations"""
     func = original
-    mod = tvm.IRModule.from_expr(func.with_attr("global_symbol", "main"))
+    mod = tvm_tirx.IRModule.from_expr(func.with_attr("global_symbol", "main"))
     mod = tl.transform.LegalizeNegativeIndex()(mod)
-    expected = tvm.IRModule.from_expr(expected.with_attr("global_symbol", "main"))
-    tvm.ir.assert_structural_equal(mod["main"], expected["main"], True)
+    expected = tvm_tirx.IRModule.from_expr(expected.with_attr("global_symbol", "main"))
+    tvm_tirx.ir.assert_structural_equal(mod["main"], expected["main"], True)
 
 
 def test_buffer_load_negative_index_legalized():
@@ -563,7 +563,7 @@ def test_out_of_range_negative_index_in_runtime_branch_is_rejected(branch_kind):
                 B[0] = A[-10]
 
     with pytest.raises(ValueError, match="out of range"):
-        tl.transform.LegalizeNegativeIndex()(tvm.IRModule.from_expr(before))
+        tl.transform.LegalizeNegativeIndex()(tvm_tirx.IRModule.from_expr(before))
 
 
 @pytest.mark.parametrize("use_if_then_else", [False, True])
@@ -582,7 +582,7 @@ def test_out_of_range_negative_index_in_provable_condition_is_rejected(use_if_th
                     B[j] = A[-2]
 
     with pytest.raises(ValueError, match="out of range"):
-        tl.transform.LegalizeNegativeIndex()(tvm.IRModule.from_expr(before))
+        tl.transform.LegalizeNegativeIndex()(tvm_tirx.IRModule.from_expr(before))
 
 
 def test_out_of_range_constant_negative_index_is_rejected():
@@ -602,7 +602,7 @@ def test_out_of_range_constant_negative_index_is_rejected():
     # The index comes from the program under compilation, so the failure is reported
     # as a user-facing ValueError rather than an internal invariant.
     with pytest.raises(ValueError, match="out of range"):
-        mod = tvm.IRModule.from_expr(before.with_attr("global_symbol", "main"))
+        mod = tvm_tirx.IRModule.from_expr(before.with_attr("global_symbol", "main"))
         tl.transform.LegalizeNegativeIndex()(mod)
 
 

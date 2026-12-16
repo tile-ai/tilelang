@@ -6,7 +6,7 @@ already prepared input should call that pass directly instead.
 """
 
 import tvm_ffi
-import tvm_tirx as tvm
+import tvm_tirx
 from tvm_tirx import ir, tirx
 
 import tilelang
@@ -47,14 +47,14 @@ def kernel(body, *, buffers=(), params=(), annotations=None):
         list(params),
         ir.SeqStmt([root]),
         None,
-        ir.DictAttrs({"global_symbol": "main", "target": tvm.target.Target("ascend")}),
+        ir.DictAttrs({"global_symbol": "main", "target": tvm_tirx.target.Target("ascend")}),
     )
-    return tvm.IRModule({"main": func})
+    return tvm_tirx.IRModule({"main": func})
 
 
 def nodes(ir_node, kind):
     found = []
-    if isinstance(ir_node, tvm.IRModule):
+    if isinstance(ir_node, tvm_tirx.IRModule):
         for func in ir_node.functions.values():
             if isinstance(func, tirx.Function):
                 tvm_ffi.structural_walk(
@@ -123,7 +123,7 @@ def schedule_snapshots(program, pass_names, *, auto_schedule=True, infer_layouts
                 )
             return node
 
-        return tvm.IRModule(
+        return tvm_tirx.IRModule(
             {gvar: func.with_body(tvm_ffi.structural_map(func.body, (ir.RegionStmt, assign_stage))) for gvar, func in mod.functions.items()}
         )
 
@@ -134,8 +134,8 @@ def schedule_snapshots(program, pass_names, *, auto_schedule=True, infer_layouts
     if not requested <= available:
         raise ValueError(f"Unknown or disabled scheduling passes: {sorted(requested - available)}")
     snapshots = {}
-    target = tvm.target.Target("ascend")
-    mod = tvm.IRModule({"main": program.with_attr("global_symbol", "main")})
+    target = tvm_tirx.target.Target("ascend")
+    mod = tvm_tirx.IRModule({"main": program.with_attr("global_symbol", "main")})
     mod = tirx.transform.BindTarget(target)(mod)
     mod = tilelang.transform.MaterializeKernelLaunch(
         lower_grid_binding=True,
@@ -171,7 +171,7 @@ def schedule(program, through="InsertSync", *, auto_schedule=True, infer_layouts
 
 def statements(ir_node, ancestors=()):
     """Yield statements with their lexical parents, without inspecting text."""
-    if isinstance(ir_node, tvm.IRModule):
+    if isinstance(ir_node, tvm_tirx.IRModule):
         ir_node = ir_node["main"].body
     elif isinstance(ir_node, tirx.Function):
         ir_node = ir_node.body

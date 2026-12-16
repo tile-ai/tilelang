@@ -6,7 +6,7 @@ Only these tests deliberately exercise multiple compiler stages.
 
 import pytest
 import tvm_ffi
-import tvm_tirx as tvm
+import tvm_tirx
 import tilelang
 import tilelang.testing
 import tilelang.ascend.language as T
@@ -207,13 +207,13 @@ def make_multi_kernel_program():
 def test_sibling_l0_rings_survive_layout_lowering(k_tiles):
     snapshots = {}
 
-    @tvm.transform.pass_instrument
+    @tvm_tirx.transform.pass_instrument
     class Capture:
         def run_after_pass(self, mod, info):
             if info.name in ("tl.PrepareMultiBuffer", "tl.MaterializeMultiBuffer", "tl.AscendLowerTileOp"):
                 snapshots[info.name] = mod
 
-    with tvm.transform.PassContext(instruments=[Capture()]):
+    with tvm_tirx.transform.PassContext(instruments=[Capture()]):
         artifact = tilelang.lower(_make_shared_l0_ring_program(k_tiles), target="ascend")
     prepared = snapshots["tl.PrepareMultiBuffer"]
     a, b = allocated_buffer(prepared, "l0a"), allocated_buffer(prepared, "l0b")
@@ -246,7 +246,7 @@ def test_sibling_l0_rings_survive_layout_lowering(k_tiles):
             offsets.append(call.args[1])
     # Stale logical layout entries must not erase the automatic version axis
     # while decoding flat DMA/MMAD pointers into physical fractal coordinates.
-    assert offsets and any(not tvm.sym.Analyzer().can_prove_equal(offset, 0) for offset in offsets)
+    assert offsets and any(not tvm_tirx.sym.Analyzer().can_prove_equal(offset, 0) for offset in offsets)
     assert artifact.kernel_source and artifact.device_mod
 
 
@@ -326,13 +326,13 @@ def test_oob_copy_padding_does_not_serialize_mte2():
 
     snapshots = {}
 
-    @tvm.transform.pass_instrument
+    @tvm_tirx.transform.pass_instrument
     class Capture:
         def run_after_pass(self, mod, info):
             if info.name == "tl.InsertSync":
                 snapshots[info.name] = mod
 
-    with tvm.transform.PassContext(instruments=[Capture()]):
+    with tvm_tirx.transform.PassContext(instruments=[Capture()]):
         tilelang.lower(main, target="ascend", enable_device_compile=False)
     after = snapshots["tl.InsertSync"]
     assert calls(after, "tl.tileop.fill"), "The last tile must still be zero padded"
@@ -397,13 +397,13 @@ def test_per_core_mx_copy_padding_survives_lowering(dtype, transpose, explicit_t
 
     snapshots = {}
 
-    @tvm.transform.pass_instrument
+    @tvm_tirx.transform.pass_instrument
     class Capture:
         def run_after_pass(self, mod, info):
             if info.name in ("tl.AscendInsertOOBPadding", "tl.MaterializeScheduleUnits", "tl.InsertSync"):
                 snapshots[info.name] = mod
 
-    with tvm.transform.PassContext(instruments=[Capture()]):
+    with tvm_tirx.transform.PassContext(instruments=[Capture()]):
         artifact = tilelang.lower(main, target="ascend", enable_device_compile=False)
     assert artifact.kernel_source and artifact.device_mod
     needs_fill = transpose or dtype == "float8_e4m3fn"
@@ -507,13 +507,13 @@ def _make_subcore_gemm(pattern, steps, unit_flag=0):
 def test_subcore_roles_survive_complete_lowering(pattern):
     snapshots = {}
 
-    @tvm.transform.pass_instrument
+    @tvm_tirx.transform.pass_instrument
     class Capture:
         def run_after_pass(self, mod, info):
             if info.name in ("tl.ResolveCore", "tl.MaterializeMultiBuffer"):
                 snapshots[info.name] = mod
 
-    with tvm.transform.PassContext(instruments=[Capture()]):
+    with tvm_tirx.transform.PassContext(instruments=[Capture()]):
         artifact = tilelang.lower(_make_subcore_gemm(pattern, 5), target="ascend")
     assert artifact.kernel_source and artifact.device_mod
     resolved = snapshots["tl.ResolveCore"]
@@ -860,13 +860,13 @@ def test_subcore_mutable_scalar_is_replicated_with_its_guard():
 def test_mixed_kernel_uses_requested_vector_count(sids):
     snapshots = {}
 
-    @tvm.transform.pass_instrument
+    @tvm_tirx.transform.pass_instrument
     class Capture:
         def run_after_pass(self, mod, info):
             if info.name in ("tl.AssignCore", "tl.InsertSync", "tl.LowerScheduledTIR"):
                 snapshots[info.name] = mod
 
-    with tvm.transform.PassContext(instruments=[Capture()]):
+    with tvm_tirx.transform.PassContext(instruments=[Capture()]):
         artifact = tilelang.lower(_make_epilogue_program(sids), target="ascend")
     vector_mask = 1 if sids == 1 else 5
     assigned = [task for task in nodes(snapshots["tl.AssignCore"], ir.RegionStmt) if "tl.ascend_task" in task.attrs]
@@ -877,7 +877,7 @@ def test_mixed_kernel_uses_requested_vector_count(sids):
     # AIC flags address exactly the participating AIV banks. The uniform AIV
     # body and its synchronization stay shared when both subcores participate.
     cube_banks = set()
-    analyzer = tvm.sym.Analyzer()
+    analyzer = tvm_tirx.sym.Analyzer()
     for task in nodes(snapshots["tl.InsertSync"], ir.RegionStmt):
         if "tl.ascend_task" not in task.attrs:
             continue
@@ -901,14 +901,14 @@ def test_mixed_kernel_uses_requested_vector_count(sids):
 def test_every_kernel_is_scheduled_and_called_in_program_order():
     snapshots = {}
 
-    @tvm.transform.pass_instrument
+    @tvm_tirx.transform.pass_instrument
     class Capture:
         def run_after_pass(self, mod, info):
             if info.name in ("tl.InsertSync", "tl.LowerScheduledTIR"):
                 snapshots[info.name] = mod
 
     program = make_multi_kernel_program()
-    with tvm.transform.PassContext(instruments=[Capture()]):
+    with tvm_tirx.transform.PassContext(instruments=[Capture()]):
         artifact = tilelang.lower(program, target="ascend")
     for mod in snapshots.values():
         roots = [reg for reg in nodes(mod, ir.RegionStmt) if reg.op.name == "tl.kernel_root"]
@@ -1004,7 +1004,7 @@ def test_single_version_sibling_protocol_survives_reuse_and_lowering():
 
     snapshots = {}
 
-    @tvm.transform.pass_instrument
+    @tvm_tirx.transform.pass_instrument
     class Capture:
         def run_after_pass(self, mod, info):
             if info.name in ("tl.InsertSync", "tl.MaterializeMultiBuffer", "tl.LowerScheduledTIR", "tl.MergeUBAllocations"):
@@ -1012,7 +1012,7 @@ def test_single_version_sibling_protocol_survives_reuse_and_lowering():
 
     # This integration boundary protects the single-version counter cleanup
     # together with the alias contract produced by InsertSync and consumed by packing.
-    with tvm.transform.PassContext(instruments=[Capture()]):
+    with tvm_tirx.transform.PassContext(instruments=[Capture()]):
         artifact = tilelang.lower(main, target="ascend")
     inserted = snapshots["tl.InsertSync"]
     ub = allocated_buffer(inserted, "ub")
@@ -1109,7 +1109,7 @@ def test_sf_group_owners_survive_a_plain_gemm_sibling(versions):
 
     snapshots = {}
 
-    @tvm.transform.pass_instrument
+    @tvm_tirx.transform.pass_instrument
     class Capture:
         def run_after_pass(self, mod, info):
             if info.name in ("tl.InsertSync", "tl.MaterializeMultiBuffer"):
@@ -1117,7 +1117,7 @@ def test_sf_group_owners_survive_a_plain_gemm_sibling(versions):
 
     # Owner and counter metadata must survive Prepare -> ResolveCore -> Sync
     # and reconstruct the same physical ring in MaterializeMultiBuffer.
-    with tvm.transform.PassContext(instruments=[Capture()]):
+    with tvm_tirx.transform.PassContext(instruments=[Capture()]):
         artifact = tilelang.lower(main, target="ascend")
     prepared = snapshots["tl.InsertSync"]
     for data_name, sf_name in [("a0", "sa"), ("b0", "sb")]:
@@ -1185,13 +1185,13 @@ def _placed_versioned_kernel(b_address, unlimit=False, rows=16):
 def test_pipeline_preserves_addresses_across_versions_layout_remap_and_flatten():
     snapshots = {}
 
-    @tvm.transform.pass_instrument
+    @tvm_tirx.transform.pass_instrument
     class Capture:
         def run_after_pass(self, mod, info):
             if info.name in ("tl.MaterializeMultiBuffer", "tl.LowerScheduledTIR", "tl.AscendLowerTileOp", "tl.MergeUBAllocations"):
                 snapshots[info.name] = mod
 
-    with tvm.transform.PassContext(instruments=[Capture()]):
+    with tvm_tirx.transform.PassContext(instruments=[Capture()]):
         artifact = tilelang.lower(_placed_versioned_kernel(262144), target="ascend")
     physical = snapshots["tl.MaterializeMultiBuffer"]
     buffers = [buffer for buffer in _allocs(physical) if buffer.ty.scope.name == "shared.l1"]
@@ -1241,7 +1241,7 @@ def test_holes_and_versions_cannot_exceed_physical_capacity(unlimit):
 def test_unscheduled_pipeline_rejects_placement_instead_of_dropping_it():
     with (
         pytest.raises(RuntimeError, match="requires the Ascend scheduled pipeline"),
-        tvm.transform.PassContext(config={tilelang.PassConfigKey.TL_ENABLE_AUTO_SCHEDULE: False}),
+        tvm_tirx.transform.PassContext(config={tilelang.PassConfigKey.TL_ENABLE_AUTO_SCHEDULE: False}),
     ):
         tilelang.lower(_placed_versioned_kernel(262144), target="ascend")
 
@@ -1299,13 +1299,13 @@ def test_ub_placement_keeps_only_active_subcore_storage(owner):
 
     snapshots = {}
 
-    @tvm.transform.pass_instrument
+    @tvm_tirx.transform.pass_instrument
     class Capture:
         def run_after_pass(self, mod, info):
             if info.name == "tl.AssignCore":
                 snapshots[info.name] = mod
 
-    with tvm.transform.PassContext(instruments=[Capture()]):
+    with tvm_tirx.transform.PassContext(instruments=[Capture()]):
         artifact = tilelang.lower(main, target="ascend")
     (root,) = [reg for reg in nodes(snapshots["tl.AssignCore"], ir.RegionStmt) if "tl.ascend_buffer_addresses" in reg.attrs]
     (buffer,) = [buffer for buffer in _allocs(root) if buffer.ty.scope.name == "shared.dyn"]
@@ -1340,13 +1340,13 @@ def test_placement_drops_eliminated_allocations(place_live, dead_use):
 
     snapshots = {}
 
-    @tvm.transform.pass_instrument
+    @tvm_tirx.transform.pass_instrument
     class Capture:
         def run_after_pass(self, mod, info):
             if info.name == "tl.AscendRemoveNoOp":
                 snapshots[info.name] = mod
 
-    with tvm.transform.PassContext(instruments=[Capture()]):
+    with tvm_tirx.transform.PassContext(instruments=[Capture()]):
         artifact = tilelang.lower(main, target="ascend")
     after = snapshots["tl.AscendRemoveNoOp"]
     addresses = [
@@ -1386,13 +1386,13 @@ def test_placement_rewrites_extern_storage_pointers(pointer_kind, address, dtype
 
     snapshots = {}
 
-    @tvm.transform.pass_instrument
+    @tvm_tirx.transform.pass_instrument
     class Capture:
         def run_after_pass(self, mod, info):
             if info.name == "tl.MergeUBAllocations":
                 snapshots[info.name] = mod
 
-    with tvm.transform.PassContext(instruments=[Capture()]):
+    with tvm_tirx.transform.PassContext(instruments=[Capture()]):
         artifact = tilelang.lower(main, target="ascend")
     merged = snapshots["tl.MergeUBAllocations"]
     (allocation,) = [buffer for func in merged.functions.values() for buffer in _allocs(func) if buffer.ty.scope.name == "shared.dyn"]
@@ -1413,7 +1413,7 @@ def test_placement_rewrites_extern_storage_pointers(pointer_kind, address, dtype
             assert pointer.op.name == "tirx.ptr_byte_offset"
             assert pointer.args[0].op.name == "tirx.tensor_data_ptr"
             assert pointer.args[0].args[0].same_as(allocation)
-            assert int(tvm.sym.Analyzer().simplify(pointer.args[1])) == address
+            assert int(tvm_tirx.sym.Analyzer().simplify(pointer.args[1])) == address
     else:
         assert pointer.op.name == "tl.access_ptr"
         base = pointer.args[0]
@@ -1425,7 +1425,7 @@ def test_placement_rewrites_extern_storage_pointers(pointer_kind, address, dtype
             assert view_bind.value.op.name == "tirx.decl_tensor"
             assert view_bind.value.args[0].op.name == "tirx.tensor_data_ptr"
             assert view_bind.value.args[0].args[0].same_as(allocation)
-        assert int(tvm.sym.Analyzer().simplify(base.indices[0])) * tvm_ffi.dtype(dtype).bits // 8 == address
+        assert int(tvm_tirx.sym.Analyzer().simplify(base.indices[0])) * tvm_ffi.dtype(dtype).bits // 8 == address
     assert artifact.kernel_source
 
 

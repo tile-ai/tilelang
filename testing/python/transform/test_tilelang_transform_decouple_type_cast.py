@@ -5,7 +5,7 @@ import tilelang
 import tilelang.language as T
 import tilelang.testing
 import tvm_ffi
-import tvm_tirx as tvm
+import tvm_tirx
 from tilelang.transform import DecoupleTypeCast
 from tvm_tirx import ir, tirx
 from tvm_tirx.script.ir_builder import tirx as T_ib
@@ -13,12 +13,12 @@ from tvm_tirx.script.ir_builder import tirx as T_ib
 
 def _check(original, transformed):
     """Apply DecoupleTypeCast pass and check IR matches expected output."""
-    mod = tvm.IRModule.from_expr(original.with_attr("global_symbol", "main"))
+    mod = tvm_tirx.IRModule.from_expr(original.with_attr("global_symbol", "main"))
     mod = DecoupleTypeCast()(mod)
 
-    transformed = tvm.IRModule.from_expr(transformed.with_attr("global_symbol", "main"))
+    transformed = tvm_tirx.IRModule.from_expr(transformed.with_attr("global_symbol", "main"))
 
-    tvm.ir.assert_structural_equal(mod["main"], transformed["main"], True)
+    tvm_tirx.ir.assert_structural_equal(mod["main"], transformed["main"], True)
 
 
 def test_local_to_memory():
@@ -161,8 +161,8 @@ def test_decouple_preserves_logical_loop_domain(loop_min):
     )
     expected = tirx.Function(before.params, scope, before.ret_type, before.attrs)
 
-    actual_mod = DecoupleTypeCast()(tvm.IRModule.from_expr(before))
-    tvm.ir.assert_structural_equal(actual_mod["main"], expected, True)
+    actual_mod = DecoupleTypeCast()(tvm_tirx.IRModule.from_expr(before))
+    tvm_tirx.ir.assert_structural_equal(actual_mod["main"], expected, True)
 
 
 @pytest.mark.parametrize("decouple", [False, True])
@@ -186,17 +186,17 @@ def test_nonzero_min_loop_execution(decouple, index_dtype, start, extent, values
         ir.TensorStore(a, [index], value),
     )
     func = tirx.Function([a], loop, ir.PrimType("void")).with_attr("global_symbol", "main")
-    mod = tvm.IRModule.from_expr(func)
-    mod = tvm.tirx.transform.BindTarget(tvm.target.Target("c"))(mod)
+    mod = tvm_tirx.IRModule.from_expr(func)
+    mod = tvm_tirx.tirx.transform.BindTarget(tvm_tirx.target.Target("c"))(mod)
     if decouple:
         mod = DecoupleTypeCast()(mod)
     mod = tilelang.transform.LegalizeVectorizedLoop()(mod)
     mod = tilelang.transform.LowerOpaqueBlock()(mod)
     mod = tilelang.transform.UnwrapLexicalAllocScope()(mod)
     # Execute the legalized domains with scalar C codegen.
-    with tvm.transform.PassContext(config={"tirx.disable_vectorize": True}):
-        executable = tvm.compile(mod["main"], target="c")
-    output = tvm.runtime.tensor(np.full(8, -1, dtype="float32"))
+    with tvm_tirx.transform.PassContext(config={"tirx.disable_vectorize": True}):
+        executable = tvm_tirx.compile(mod["main"], target="c")
+    output = tvm_tirx.runtime.tensor(np.full(8, -1, dtype="float32"))
     executable(output)
     expected = np.full(8, -1, dtype="float32")
     expected[: len(values)] += values
@@ -220,10 +220,10 @@ def test_nonunit_step_remains_scalar(step):
     expected = tirx.Function(params, ir.For(i, 2, 6, step, ir.ForKind.DEFAULT, body), ir.PrimType("void")).with_attr(
         "global_symbol", "main"
     )
-    mod = tvm.IRModule.from_expr(before)
+    mod = tvm_tirx.IRModule.from_expr(before)
     mod = DecoupleTypeCast()(mod)
     mod = tilelang.transform.LegalizeVectorizedLoop()(mod)
-    tvm.ir.assert_structural_equal(mod["main"], expected, True)
+    tvm_tirx.ir.assert_structural_equal(mod["main"], expected, True)
 
 
 def test_no_transform_same_dtype():
@@ -313,7 +313,7 @@ def test_rmw_same_buffer_different_indices():
                 T.float8_e4m3fn,
             )
 
-    mod = tvm.IRModule.from_expr(before.with_attr("global_symbol", "main"))
+    mod = tvm_tirx.IRModule.from_expr(before.with_attr("global_symbol", "main"))
     mod = DecoupleTypeCast()(mod)
 
     # Sanity checks: pass ran, two distinct cast buffers were created, and the
@@ -481,7 +481,7 @@ def test_cast_buffers_wrapped_in_lexical_alloc_scope():
         for i in T.vectorized(16):
             b[i] = b_frag[i]
 
-    mod = tvm.IRModule.from_expr(before.with_attr("global_symbol", "main"))
+    mod = tvm_tirx.IRModule.from_expr(before.with_attr("global_symbol", "main"))
     mod = DecoupleTypeCast()(mod)
 
     annotated_blocks = [0]
@@ -918,7 +918,7 @@ def test_nested_guard_preserves_conditional_evaluation():
                 if 16 // i > 2:
                     b[i] = local[i]
 
-    mod = DecoupleTypeCast()(tvm.IRModule.from_expr(before))
+    mod = DecoupleTypeCast()(tvm_tirx.IRModule.from_expr(before))
     copy_conditions = []
 
     def collect(node):

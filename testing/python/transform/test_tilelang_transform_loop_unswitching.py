@@ -1,6 +1,6 @@
 import numpy as np
 
-import tvm_tirx as tvm
+import tvm_tirx
 from tvm_tirx import ir, tirx
 import tilelang as tl
 import tilelang.language as T
@@ -10,17 +10,17 @@ from tilelang.transform import PassConfigKey
 
 def _check(original, transformed):
     func = original
-    mod = tvm.IRModule.from_expr(func.with_attr("global_symbol", "main"))
+    mod = tvm_tirx.IRModule.from_expr(func.with_attr("global_symbol", "main"))
     mod = tl.transform.LoopUnswitching()(mod)
-    tvm.ir.assert_structural_equal(mod["main"], transformed.with_attr("global_symbol", "main"), map_free_vars=True)
+    tvm_tirx.ir.assert_structural_equal(mod["main"], transformed.with_attr("global_symbol", "main"), map_free_vars=True)
 
 
 def _check_with_config(original, transformed, config):
     func = original
-    mod = tvm.IRModule.from_expr(func.with_attr("global_symbol", "main"))
-    with tvm.transform.PassContext(config=config):
+    mod = tvm_tirx.IRModule.from_expr(func.with_attr("global_symbol", "main"))
+    with tvm_tirx.transform.PassContext(config=config):
         mod = tl.transform.LoopUnswitching()(mod)
-    tvm.ir.assert_structural_equal(mod["main"], transformed.with_attr("global_symbol", "main"), map_free_vars=True)
+    tvm_tirx.ir.assert_structural_equal(mod["main"], transformed.with_attr("global_symbol", "main"), map_free_vars=True)
 
 
 def test_basic_hoist():
@@ -75,12 +75,12 @@ def test_hoist_preserves_non_unit_loop_step():
         ir.PrimType("void"),
     ).with_attr("global_symbol", "main")
 
-    mod = tvm.IRModule.from_expr(before)
+    mod = tvm_tirx.IRModule.from_expr(before)
     mod = tl.transform.LoopUnswitching()(mod)
-    executable = tvm.compile(mod["main"], target="c")
+    executable = tvm_tirx.compile(mod["main"], target="c")
 
-    output = tvm.runtime.tensor(np.zeros(6, dtype="int32"))
-    cond = tvm.runtime.tensor(np.ones(1, dtype="int32"))
+    output = tvm_tirx.runtime.tensor(np.zeros(6, dtype="int32"))
+    cond = tvm_tirx.runtime.tensor(np.ones(1, dtype="int32"))
     executable(output, cond)
 
     np.testing.assert_array_equal(output.numpy(), np.array([0, 1, 0, 1, 0, 1], dtype="int32"))
@@ -338,12 +338,12 @@ def test_unswitch_restores_ssa_after_simplify_keeps_bind():
             if condition:
                 out[i] = 1
 
-    mod = tvm.IRModule.from_expr(before.with_attr("global_symbol", "main"))
+    mod = tvm_tirx.IRModule.from_expr(before.with_attr("global_symbol", "main"))
     mod = tl.transform.Simplify()(mod)
     mod = tl.transform.LoopUnswitching()(mod)
 
-    assert tvm.tirx.analysis.check_well_formed(mod["main"])
-    tvm.tirx.transform.RenormalizeSplitPattern()(mod)
+    assert tvm_tirx.tirx.analysis.check_well_formed(mod["main"])
+    tvm_tirx.tirx.transform.RenormalizeSplitPattern()(mod)
 
 
 def test_unswitch_freshens_non_condition_bind_definitions():
@@ -356,11 +356,11 @@ def test_unswitch_freshens_non_condition_bind_definitions():
             if enabled > 0:
                 out[i] = value
 
-    mod = tvm.IRModule.from_expr(before.with_attr("global_symbol", "main"))
+    mod = tvm_tirx.IRModule.from_expr(before.with_attr("global_symbol", "main"))
     mod = tl.transform.LoopUnswitching()(mod)
 
-    assert tvm.tirx.analysis.check_well_formed(mod["main"])
-    tvm.tirx.transform.RenormalizeSplitPattern()(mod)
+    assert tvm_tirx.tirx.analysis.check_well_formed(mod["main"])
+    tvm_tirx.tirx.transform.RenormalizeSplitPattern()(mod)
 
 
 def test_multiple_identical_conditions():

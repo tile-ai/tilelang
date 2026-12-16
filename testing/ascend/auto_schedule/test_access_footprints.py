@@ -2,7 +2,7 @@
 
 import pytest
 import tvm_ffi
-import tvm_tirx as tvm
+import tvm_tirx
 from tvm_tirx import ir, tirx
 import tilelang
 import tilelang.ascend.language as T
@@ -13,8 +13,8 @@ from testing.ascend.auto_schedule._reuse_utils import _insert_sync_alias_pairs, 
 
 def _infer_fractal_layouts(program):
     """Prepare the physical layouts expected at the scheduling boundary."""
-    mod = tvm.IRModule({"main": program.with_attr("target", tvm.target.Target("ascend"))})
-    mod = tirx.transform.BindTarget(tvm.target.Target("ascend"))(mod)
+    mod = tvm_tirx.IRModule({"main": program.with_attr("target", tvm_tirx.target.Target("ascend"))})
+    mod = tirx.transform.BindTarget(tvm_tirx.target.Target("ascend"))(mod)
     mod = tilelang.transform.MaterializeKernelLaunch()(mod)
     mod = tilelang.ascend.transform.AscendLayoutInference()(mod)
     mod = tilelang.ascend.transform.NormalizeAscendFractalStorage()(mod)
@@ -607,8 +607,8 @@ def test_nz_column_slice_keeps_unmodified_rows_live(explicit, overwrite_rows):
                 else:
                     T.copy(a[:64, 16:32], dst)
 
-    mod = tvm.IRModule({"main": main.with_attr("target", tvm.target.Target("ascend"))})
-    mod = tirx.transform.BindTarget(tvm.target.Target("ascend"))(mod)
+    mod = tvm_tirx.IRModule({"main": main.with_attr("target", tvm_tirx.target.Target("ascend"))})
+    mod = tirx.transform.BindTarget(tvm_tirx.target.Target("ascend"))(mod)
     mod = tilelang.transform.MaterializeKernelLaunch()(mod)
     mod = tilelang.ascend.transform.AscendLayoutInference()(mod)
     mod = tilelang.ascend.transform.NormalizeAscendFractalStorage()(mod)
@@ -639,8 +639,8 @@ def test_nd2nz_scatter_keeps_partial_vector_tail_live(cols):
                 T.fill(a[:16, :], T.float32(300))
                 T.copy(a[:16, :], dst[:16, :])
 
-    mod = tvm.IRModule({"main": main.with_attr("target", tvm.target.Target("ascend"))})
-    mod = tirx.transform.BindTarget(tvm.target.Target("ascend"))(mod)
+    mod = tvm_tirx.IRModule({"main": main.with_attr("target", tvm_tirx.target.Target("ascend"))})
+    mod = tirx.transform.BindTarget(tvm_tirx.target.Target("ascend"))(mod)
     mod = tilelang.transform.MaterializeKernelLaunch()(mod)
     mod = tilelang.ascend.transform.AscendLayoutInference()(mod)
     mod = tilelang.ascend.transform.NormalizeAscendFractalStorage()(mod)
@@ -667,7 +667,7 @@ def test_nd2nz_statement_intrinsics_keep_source_alias_eligibility():
                     T.simd.vsts(other[0, 0], T.simd.vdup(T.float32(200), "float32"))
                 out[0] = other[0, 0]
 
-    mod = tvm.IRModule({"main": _infer_fractal_layouts(main)})
+    mod = tvm_tirx.IRModule({"main": _infer_fractal_layouts(main)})
     mod = tilelang.ascend.transform.InsertNd2Nz()(mod)
     assert ("dst", "src") in _insert_sync_alias_pairs(mod["main"])
 

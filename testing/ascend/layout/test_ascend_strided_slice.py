@@ -2,7 +2,7 @@
 
 import pytest
 
-import tvm_tirx as tvm
+import tvm_tirx
 from tvm_tirx import ir, tirx
 from tilelang.language import proxy
 from tilelang.layout import Layout, make_strided_slice
@@ -27,7 +27,7 @@ def test_strided_slice_accumulates_base_offsets(strides, symbolic, first_offset,
         [ir.Range.from_min_extent(1, 1), ir.Range.from_min_extent(1, 2)],
     )
 
-    analyzer = tvm.sym.Analyzer()
+    analyzer = tvm_tirx.sym.Analyzer()
     for result, shape, relative_offset in [(view, (2, 4), first_offset), (nested, (1, 2), second_offset)]:
         assert result.dtype == physical.dtype
         assert result.scope() == physical.scope()

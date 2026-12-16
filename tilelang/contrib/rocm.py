@@ -25,7 +25,7 @@ import os
 from os.path import join, exists
 
 import tvm_ffi
-import tvm_tirx as tvm
+import tvm_tirx
 from tvm_tirx.support import utils
 
 from .cc import _py_str
@@ -53,7 +53,7 @@ def find_lld(required=True):
     matches the major llvm version that built with tvm
     """
     lld_list = []
-    major = tvm.codegen.llvm.version_major(allow_none=True)
+    major = tvm_tirx.codegen.llvm.version_major(allow_none=True)
     if major is not None:
         lld_list += [f"ld.lld-{major}.0"]
         lld_list += [f"ld.lld-{major}"]
@@ -218,8 +218,8 @@ def have_matrixcore(compute_version=None):
         True if MatrixCore support is provided, False otherwise
     """
     if compute_version is None:
-        if tvm.rocm(0).exist:
-            compute_version = tvm.rocm(0).compute_version
+        if tvm_tirx.rocm(0).exist:
+            compute_version = tvm_tirx.rocm(0).compute_version
         else:
             raise RuntimeError("No ROCm runtime found")
     major, _ = parse_compute_version(compute_version)

@@ -1,5 +1,5 @@
 import tvm_ffi
-import tvm_tirx as tvm
+import tvm_tirx
 import tilelang as tl
 from tilelang.cuda import transform as cuda_transform
 from tilelang.backend.target import determine_target
@@ -8,7 +8,7 @@ import tilelang.testing
 from tilelang.testing.ir import assert_call_count, collect_calls, collect_extern_calls, collect_nodes
 from tvm_tirx import ir, tirx
 
-auto_target = tvm.target.Target(determine_target("auto"))
+auto_target = tvm_tirx.target.Target(determine_target("auto"))
 
 
 def _assert_shared_barrier_init(func):
@@ -22,7 +22,7 @@ def _assert_shared_barrier_init(func):
     (alloc,) = [b for b in collect_nodes(body, ir.Bind) if isinstance(b.value, ir.Call) and b.value.op.same_as(alloc_op)]
     assert str(alloc.var.ty.scope) == "shared.barrier"
     assert str(alloc.var.ty.dtype) == "uint64"
-    tvm.ir.assert_structural_equal(alloc.var.ty.shape, tvm_ffi.convert([ir.IntImm("int32", 4)]))
+    tvm_tirx.ir.assert_structural_equal(alloc.var.ty.shape, tvm_ffi.convert([ir.IntImm("int32", 4)]))
 
     (guard,) = collect_nodes(body, ir.If)
     # Direct siblings establish execution order; traversal order does not.
@@ -51,7 +51,7 @@ def _assert_shared_barrier_init(func):
             ir.Evaluate(ir.Call(ir.Op.get("tirx.gpu_storage_sync"), [ir.StringImm("shared")], ty=ir.PrimType("int32"))),
         ]
     )
-    tvm.ir.assert_structural_equal(ir.SeqStmt(seq.seq[1:4]), expected)
+    tvm_tirx.ir.assert_structural_equal(ir.SeqStmt(seq.seq[1:4]), expected)
 
 
 def _assert_tma_descriptor_init_after_alloc(func, original_call):
@@ -66,14 +66,14 @@ def _assert_tma_descriptor_init_after_alloc(func, original_call):
     stack_alloca_op = ir.Op.get("tirx.stack_alloca")
     (alloc,) = [b for b in collect_nodes(body, ir.Bind) if isinstance(b.value, ir.Call) and b.value.op.same_as(alloc_op)]
     assert str(alloc.var.ty.scope) == "global" and str(alloc.var.ty.dtype) == "float16"
-    tvm.ir.assert_structural_equal(alloc.var.ty.shape, tvm_ffi.convert([ir.IntImm("int32", 32)]))
+    tvm_tirx.ir.assert_structural_equal(alloc.var.ty.shape, tvm_ffi.convert([ir.IntImm("int32", 32)]))
     assert alloc.var.same_as(original_call.args[2].args[0])
     (bind,) = [b for b in collect_nodes(body, ir.Bind) if isinstance(b.value, ir.Call) and b.value.op.same_as(stack_alloca_op)]
     descriptor = bind.var
     assert str(descriptor.ty.scope) == "grid_constant"
     init_args = tvm_ffi.convert([ir.StringImm("__tvm_tensormap_create_tiled"), descriptor, *original_call.args])
     (init_call,) = collect_calls(body, op="tirx.call_packed")
-    tvm.ir.assert_structural_equal(init_call.args, init_args)
+    tvm_tirx.ir.assert_structural_equal(init_call.args, init_args)
     assert init_call.args[4].args[0].same_as(alloc.var)
     assert_call_count(body, op="tirx.stack_alloca", count=1)
 
@@ -85,7 +85,7 @@ def _assert_tma_descriptor_init_after_alloc(func, original_call):
             ir.Evaluate(ir.Call(ir.Op.get("tirx.call_packed"), init_args, ty=ir.PrimType("int32"))),
         ]
     )
-    tvm.ir.assert_structural_equal(ir.SeqStmt(seq.seq[1:3]), expected_init)
+    tvm_tirx.ir.assert_structural_equal(ir.SeqStmt(seq.seq[1:3]), expected_init)
     # The launch follows initialization in the same scope; the prefetch is
     # guarded inside that launch and uses the very same descriptor Var.
     launch = seq.seq[3]
@@ -101,10 +101,10 @@ def _assert_tma_descriptor_init_after_alloc(func, original_call):
             ir.Evaluate(descriptor),
         ]
     )
-    tvm.ir.assert_structural_equal(launch.body, expected_body)
+    tvm_tirx.ir.assert_structural_equal(launch.body, expected_body)
     (metadata_descriptor,) = list(func.attrs["tma_descriptor_args"])
     assert metadata_descriptor.same_as(descriptor)
-    tvm.ir.assert_structural_equal(func.attrs["tma_descriptor_args"][descriptor], init_args)
+    tvm_tirx.ir.assert_structural_equal(func.attrs["tma_descriptor_args"][descriptor], init_args)
 
 
 @tilelang.testing.requires_cuda
@@ -121,8 +121,8 @@ def test_lower_shared_barrier():
         with T.Kernel(8, threads=128):
             mbarrier = T.alloc_barrier([128, 128, 128, 128])  # noqa: F841
 
-    mod = tvm.IRModule.from_expr(before.with_attr("global_symbol", "main"))
-    mod = tvm.tirx.transform.BindTarget(auto_target)(mod)
+    mod = tvm_tirx.IRModule.from_expr(before.with_attr("global_symbol", "main"))
+    mod = tvm_tirx.tirx.transform.BindTarget(auto_target)(mod)
     mod = tl.transform.MaterializeKernelLaunch()(mod)
     mod = cuda_transform.LowerSharedBarrier()(mod)
     mod = tl.transform.LowerOpaqueBlock()(mod)
@@ -165,8 +165,8 @@ def test_tma_descriptor_init_after_alloc_global():
                 )
             )
 
-    mod = tvm.IRModule.from_expr(before.with_attr("global_symbol", "main"))
-    mod = tvm.tirx.transform.BindTarget(auto_target)(mod)
+    mod = tvm_tirx.IRModule.from_expr(before.with_attr("global_symbol", "main"))
+    mod = tvm_tirx.tirx.transform.BindTarget(auto_target)(mod)
     mod = tl.transform.MaterializeKernelLaunch()(mod)
     (original_call,) = collect_calls(mod["main"].body, op="tl.create_tma_descriptor")
     mod = cuda_transform.LowerHopperIntrin()(mod)

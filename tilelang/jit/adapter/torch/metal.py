@@ -3,7 +3,7 @@ from functools import wraps
 from collections.abc import Callable
 
 import torch
-import tvm_tirx as tvm
+import tvm_tirx
 from tvm_tirx import tirx
 
 from ..base import BaseKernelAdapter
@@ -16,9 +16,9 @@ class MetalKernelAdapter(BaseKernelAdapter):
         params: list[KernelParam],
         result_idx: list[int],
         #  target: Union[str, Target],
-        func_or_mod: tirx.Function | tvm.IRModule,
+        func_or_mod: tirx.Function | tvm_tirx.IRModule,
         #  host_mod: Optional[tvm.IRModule] = None,
-        device_mod: tvm.IRModule | None = None,
+        device_mod: tvm_tirx.IRModule | None = None,
         kernel_global_source: str | None = None,
         verbose: bool = False,
         #  pass_configs: Optional[Dict[str, Any]] = None,

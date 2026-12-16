@@ -14,10 +14,10 @@ import tvm_ffi
 import tilelang
 import tilelang.language as T
 import tilelang.testing
-import tvm_tirx as tvm
+import tvm_tirx
 from tilelang.transform.pass_config import normalize_pass_configs
 
-ir, tirx = tvm.ir, tvm.tirx
+ir, tirx = tvm_tirx.ir, tvm_tirx.tirx
 
 N = 128
 TILE = 256
@@ -70,7 +70,7 @@ def cond_add(A: T.Tensor((4 * TILE,), "float32"), B: T.Tensor((4 * TILE,), "floa
 
 
 def _lowered_source(func, level: int) -> str:
-    with tvm.transform.PassContext(opt_level=3, config={LEVEL: level}):
+    with tvm_tirx.transform.PassContext(opt_level=3, config={LEVEL: level}):
         artifact = tilelang.lower(func, target="c")
     assert artifact.kernel_source is not None, "CPU C codegen produced no kernel source"
     return artifact.kernel_source
@@ -81,9 +81,9 @@ def _host_source(func_or_module, config) -> str:
     build = tvm_ffi.get_global_func("target.build.tilelang_c_host", allow_missing=True)
     if build is None:
         pytest.skip("c_host codegen is not built")
-    module = func_or_module if isinstance(func_or_module, tvm.IRModule) else tvm.IRModule.from_expr(func_or_module)
-    with tvm.transform.PassContext(config=config):
-        return build(module, tvm.target.Target("c")).inspect_source()
+    module = func_or_module if isinstance(func_or_module, tvm_tirx.IRModule) else tvm_tirx.IRModule.from_expr(func_or_module)
+    with tvm_tirx.transform.PassContext(config=config):
+        return build(module, tvm_tirx.target.Target("c")).inspect_source()
 
 
 def _marker_line(marker: str) -> int:
@@ -155,13 +155,13 @@ def test_statements_are_mapped():
 def test_line_directives_disabled():
     """Level 0 and an absent config key both emit nothing."""
     assert "#line" not in _lowered_source(vec_add, 0)
-    with tvm.transform.PassContext(opt_level=3):
+    with tvm_tirx.transform.PassContext(opt_level=3):
         source = tilelang.lower(vec_add, target="c").kernel_source
     assert source is not None and "#line" not in source, source
 
 
 def _device_directives(target) -> list[tuple[int, str]]:
-    with tvm.transform.PassContext(opt_level=3, config={LEVEL: 1}):
+    with tvm_tirx.transform.PassContext(opt_level=3, config={LEVEL: 1}):
         artifact = tilelang.lower(vec_add_device, target=target)
     assert artifact.kernel_source is not None, f"{target} codegen produced no kernel source"
     return _line_directives(artifact.kernel_source)
@@ -252,7 +252,7 @@ def test_functions_do_not_inherit_anchors():
         None,
         ir.DictAttrs({"global_symbol": "second_kernel"}),
     )
-    source = _host_source(tvm.IRModule({"first_kernel": first, "second_kernel": second}), {LEVEL: 2})
+    source = _host_source(tvm_tirx.IRModule({"first_kernel": first, "second_kernel": second}), {LEVEL: 2})
 
     assert _location_of(source, "consume(1);") == ("/tmp/first.py", 23), source
     tail = source[source.index("first_kernel() {") :]
@@ -330,8 +330,8 @@ def test_function_span_anchors_signature_and_closing_brace(codegen):
         attrs["calling_conv"] = int(ir.CallingConv.DEVICE_KERNEL_LAUNCH)
         attrs["tirx.kernel_launch_params"] = []
     func = tirx.Function([], body, None, ir.DictAttrs(attrs), loc=entry_loc)
-    with tvm.transform.PassContext(config={LEVEL: 2}):
-        source = build(tvm.IRModule.from_expr(func), tvm.target.Target(target)).inspect_source()
+    with tvm_tirx.transform.PassContext(config={LEVEL: 2}):
+        source = build(tvm_tirx.IRModule.from_expr(func), tvm_tirx.target.Target(target)).inspect_source()
 
     locations = _effective_locations(source)
     signature = next(i for i, (_, _, text) in enumerate(locations) if "line_kernel(" in text and ";" not in text)
@@ -348,7 +348,7 @@ def test_every_line_anchors_multiline_cuda_statements(kernel):
     """One TIR statement can print several CUDA lines (a packed binary op or a
     lowered conditional store); each line needs its own directive."""
     target = {"kind": "cuda"}
-    with tvm.transform.PassContext(opt_level=3, config={LEVEL: 2}):
+    with tvm_tirx.transform.PassContext(opt_level=3, config={LEVEL: 2}):
         artifact = tilelang.lower(kernel, target=target)
     assert artifact.kernel_source is not None, "CUDA codegen produced no kernel source"
     unanchored = _unanchored_statement_lines(artifact.kernel_source)
@@ -382,8 +382,8 @@ def test_host_and_metal_line_directives(codegen, target, emit):
         attrs["calling_conv"] = int(ir.CallingConv.DEVICE_KERNEL_LAUNCH)
         attrs["tirx.kernel_launch_params"] = []
     func = tirx.Function([], body, None, ir.DictAttrs(attrs), loc=entry_loc)
-    with tvm.transform.PassContext(config={LEVEL: emit}):
-        source = build(tvm.IRModule.from_expr(func), tvm.target.Target(target)).inspect_source()
+    with tvm_tirx.transform.PassContext(config={LEVEL: emit}):
+        source = build(tvm_tirx.IRModule.from_expr(func), tvm_tirx.target.Target(target)).inspect_source()
 
     directives = _line_directives(source)
     if emit:

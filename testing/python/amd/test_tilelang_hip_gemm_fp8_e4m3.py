@@ -7,7 +7,7 @@ import tvm_ffi
 import tilelang
 import tilelang.testing
 import tilelang.language as T
-import tvm_tirx as tvm
+import tvm_tirx
 from tilelang.language.fp8 import determine_fp8_type
 
 
@@ -34,7 +34,7 @@ def test_gemm_fp8_e4m3_lower(mcpu, dtype):
     if tvm_ffi.get_global_func("target.build.tilelang_hip_without_compile", allow_missing=True) is None:
         pytest.skip("TileLang HIP codegen is not enabled")
     target = {"kind": "hip", "mcpu": mcpu}
-    with tvm.transform.PassContext(opt_level=3):
+    with tvm_tirx.transform.PassContext(opt_level=3):
         artifact = tilelang.lower(_gemm(64, 64, 32, dtype), target=target)
     src = artifact.kernel_source
     assert "__builtin_amdgcn_mfma_f32_16x16x32_fp8_fp8(*(((long*)" in src

@@ -4,7 +4,7 @@ import ast
 
 import pytest
 import tvm_ffi
-import tvm_tirx as tvm
+import tvm_tirx
 from tvm_tirx import ir, tirx
 
 import tilelang
@@ -46,10 +46,10 @@ def _codegen(body_builder):
 
     allocs = [ir.Bind(buf, ir.Call(ir.Op.get("tirx.alloc_tensor"), [], ty_args=[buf.ty], ty=buf.ty)) for buf in (a, b, c, value)]
     body = ir.SeqStmt(allocs + body_builder(flag, value, mad))
-    target = tvm.target.Target({"kind": "ascend", "keys": ["pto"]})
+    target = tvm_tirx.target.Target({"kind": "ascend", "keys": ["pto"]})
     func = tirx.Function([flag], body, None, ir.DictAttrs({"global_symbol": "main", "target": target}))
     build = tvm_ffi.get_global_func("target.build.tilelang_pto_without_compile")
-    source = build(tvm.IRModule({"main": func}), target).inspect_source()
+    source = build(tvm_tirx.IRModule({"main": func}), target).inspect_source()
     ast.parse(source)
     return source
 
@@ -263,9 +263,11 @@ def test_nz_post_copy_uses_independent_storage_pitches():
     )
     allocs = [ir.Bind(buf, ir.Call(ir.Op.get("tirx.alloc_tensor"), [], ty_args=[buf.ty], ty=buf.ty)) for buf in (src, dst)]
     body = ir.SeqStmt([*allocs, call])
-    target = tvm.target.Target({"kind": "ascend", "keys": ["pto"]})
+    target = tvm_tirx.target.Target({"kind": "ascend", "keys": ["pto"]})
     func = tirx.Function([], body, None, ir.DictAttrs({"global_symbol": "main", "target": target}))
-    source = tvm_ffi.get_global_func("target.build.tilelang_pto_without_compile")(tvm.IRModule({"main": func}), target).inspect_source()
+    source = tvm_ffi.get_global_func("target.build.tilelang_pto_without_compile")(
+        tvm_tirx.IRModule({"main": func}), target
+    ).inspect_source()
     ast.parse(source)
     assert ", 8, nburst=(4, 56, 56))" in source
 

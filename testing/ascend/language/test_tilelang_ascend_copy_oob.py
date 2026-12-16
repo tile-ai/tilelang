@@ -5,7 +5,7 @@ import torch
 import tilelang
 import tilelang.ascend.language as T
 import tilelang.testing
-import tvm_tirx as tvm
+import tvm_tirx
 from tvm_tirx import ir
 from testing.ascend._ir import calls, nodes
 
@@ -134,13 +134,13 @@ def test_mx_dynamic_k_tail_prepares_each_operand(transpose, k_alloc):
 
     snapshots = {}
 
-    @tvm.transform.pass_instrument
+    @tvm_tirx.transform.pass_instrument
     class Capture:
         def run_after_pass(self, mod, info):
             if info.name in ("tl.AscendInsertOOBPadding", "tl.InsertSync"):
                 snapshots[info.name] = mod
 
-    with tvm.transform.PassContext(instruments=[Capture()]):
+    with tvm_tirx.transform.PassContext(instruments=[Capture()]):
         tilelang.lower(main, target="ascend", enable_device_compile=False)
     tasks = [node for node in nodes(snapshots["tl.AscendInsertOOBPadding"], ir.RegionStmt) if "tl.ascend_task" in node.attrs]
     assert len(tasks) == 2

@@ -6,7 +6,7 @@ import tvm_ffi
 import tilelang
 import tilelang.testing
 import tilelang.language as T
-import tvm_tirx as tvm
+import tvm_tirx
 from tilelang import _ffi_api
 from tilelang.language.dtypes import (
     DTYPE_TAGS_ATTR,
@@ -42,11 +42,11 @@ def test_float4_e2m1_unpacked_tir_dtype_tag():
         T_lang.evaluate(T_lang.float4_e2m1_unpacked(0.0))
 
     stmt = main.body[0]
-    assert isinstance(stmt, tvm.ir.Evaluate)
+    assert isinstance(stmt, tvm_tirx.ir.Evaluate)
     call = stmt.value
-    assert isinstance(call, tvm.ir.Call)
-    assert call.op == tvm.ir.Op.get("tl.cast")
-    assert call.ty == tvm.ir.PrimType("uint8")
+    assert isinstance(call, tvm_tirx.ir.Call)
+    assert call.op == tvm_tirx.ir.Op.get("tl.cast")
+    assert call.ty == tvm_tirx.ir.PrimType("uint8")
     assert call.attrs["tl.cast_dtype"] == FLOAT4_E2M1_UNPACKED_TAG
 
     @T_lang.prim_func
@@ -58,10 +58,10 @@ def test_float4_e2m1_unpacked_tir_dtype_tag():
     kernel_roots = []
 
     def collect_kernel_root(node):
-        if node.op == tvm.ir.Op.get("tl.kernel_root"):
+        if node.op == tvm_tirx.ir.Op.get("tl.kernel_root"):
             kernel_roots.append(node)
 
-    tvm_ffi.structural_walk(alloc_kernel.body, (tvm.ir.RegionStmt, collect_kernel_root))
+    tvm_ffi.structural_walk(alloc_kernel.body, (tvm_tirx.ir.RegionStmt, collect_kernel_root))
     assert len(kernel_roots) == 1
     dtype_tags = kernel_roots[0].attrs[DTYPE_TAGS_ATTR]
     alloc_vars = [v for v in dtype_tags if v.name == "A_shared"]

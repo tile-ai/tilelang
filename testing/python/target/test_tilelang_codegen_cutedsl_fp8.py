@@ -5,7 +5,7 @@ import tvm_ffi
 
 import tilelang.language as T
 import tilelang.testing
-import tvm_tirx as tvm
+import tvm_tirx
 from tilelang.engine import lower
 
 BUILD = "target.build.tilelang_cutedsl_without_compile"
@@ -38,7 +38,7 @@ def _source(dtype, op, lanes=4):
     from tilelang.cuda.target import normalize_cutedsl_target
 
     target = normalize_cutedsl_target({"kind": "cutedsl", "arch": "sm_80"})
-    cuda_target = tvm.target.Target({"kind": "cuda", "arch": "sm_80"})
+    cuda_target = tvm_tirx.target.Target({"kind": "cuda", "arch": "sm_80"})
     artifact = lower(_op_kernel(dtype, op, lanes), target=cuda_target)
     return tvm_ffi.get_global_func(BUILD)(artifact.device_mod, target).inspect_source()
 

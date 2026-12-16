@@ -4,7 +4,7 @@ import math
 
 import pytest
 import tvm_ffi
-import tvm_tirx as tvm
+import tvm_tirx
 from tvm_tirx import ir, prim, tirx
 from tilelang import transform as tl_transform
 from tilelang.ascend import language as T, transform
@@ -64,11 +64,11 @@ def _lower(src, dst, src_region=None, dst_region=None, *, layouts=None, bindings
         ir.SeqStmt([*allocs, *body_stmts]),
         [],
     )
-    target = tvm.target.Target("ascend")
+    target = tvm_tirx.target.Target("ascend")
     params = list(globals_)
     params += [v for v in tirx.analysis.undefined_vars(root, params) if not any(v.same_as(p) for p in params)]
     func = tirx.Function(params, ir.SeqStmt([root]), None, ir.DictAttrs({"global_symbol": "main", "target": target}))
-    mod = tvm.IRModule({"main": func})
+    mod = tvm_tirx.IRModule({"main": func})
     if normalize:
         mod = transform.NormalizeAscendFractalStorage()(mod)
     return tl_transform.LowerAccessPtr()(transform.AscendLowerTileOp()(mod))
@@ -76,7 +76,7 @@ def _lower(src, dst, src_region=None, dst_region=None, *, layouts=None, bindings
 
 def _equal(actual, expected):
     assert len(actual) == len(expected)
-    analyzer = tvm.sym.Analyzer()
+    analyzer = tvm_tirx.sym.Analyzer()
     for a, b in zip(actual, expected):
         assert analyzer.can_prove_equal(a, b), (a, b)
 
@@ -257,7 +257,7 @@ def test_dynamic_rows_keep_the_stride_across_a_fixed_middle_axis():
     (guard,) = nodes(after, ir.If)
     for count in (0, 1, 4):
         condition = _subst(guard.condition, {rows: count})
-        assert bool(tvm.sym.Analyzer().simplify(condition)) == (count > 0)
+        assert bool(tvm_tirx.sym.Analyzer().simplify(condition)) == (count > 0)
 
 
 def test_fixed_outer_axis_affects_the_pointer_but_not_the_l1_row_pitch():
@@ -547,8 +547,8 @@ def test_pad_value_is_set_before_the_padded_dma():
         dst = T.alloc_shared((4, 32), "float32")
         T.copy(src, dst[:, :30], pad_value=0.0)
 
-    target = tvm.target.Target("ascend")
-    after = transform.AscendLowerTileOp()(tvm.IRModule({"main": before.with_attr("target", target)}))
+    target = tvm_tirx.target.Target("ascend")
+    after = transform.AscendLowerTileOp()(tvm_tirx.IRModule({"main": before.with_attr("target", target)}))
     (copy,) = calls(after, "tl.ascend_copy_gm_to_ubuf")
     _equal([copy.args[i] for i in (3, 4, 5, 6, 7, 9, 10)], [4, 120, 0, 2, 1, 120, 128])
     body = after["main"].body
@@ -617,7 +617,7 @@ def test_alignment_checks_only_nonempty_iterations_but_preserves_the_guard(axis,
         assert calls(guard.then_case, "tl.ascend_load_cbuf_to_ca")
         for iteration in range(4):
             condition = _subst(guard.condition, {i: iteration})
-            assert bool(tvm.sym.Analyzer().simplify(condition)) == (iteration < 3)
+            assert bool(tvm_tirx.sym.Analyzer().simplify(condition)) == (iteration < 3)
 
 
 def test_simt_copy_is_lowered_per_thread_and_does_not_change_later_dma():

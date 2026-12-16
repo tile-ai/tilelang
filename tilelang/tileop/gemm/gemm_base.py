@@ -1,7 +1,7 @@
 from __future__ import annotations
 
 from dataclasses import dataclass
-import tvm_tirx as tvm
+import tvm_tirx
 from tvm_tirx.target import Target
 from tvm_tirx.ir import Expr, Node, Range, TensorLoad, Var
 from tilelang import language as T
@@ -157,7 +157,7 @@ class GemmBase:
 
     @property
     def mbarptr(self) -> Expr:
-        return getattr(self.gemm_node, "mbarPtr", tvm.tirx.const(0, T.uint32))
+        return getattr(self.gemm_node, "mbarPtr", tvm_tirx.tirx.const(0, T.uint32))
 
     @property
     def mbar(self) -> TensorLoad | None:
@@ -167,7 +167,7 @@ class GemmBase:
     def C_coords(self):
         coords = getattr(self.gemm_node, "cCoords", None)
         if coords is None or len(coords) == 0:
-            zero = tvm.tirx.const(0, T.int32)
+            zero = tvm_tirx.tirx.const(0, T.int32)
             return [zero, zero]
         return [coords[i] for i in range(len(coords))]
 

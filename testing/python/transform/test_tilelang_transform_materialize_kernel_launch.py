@@ -13,7 +13,7 @@ import tilelang as tl
 import tilelang.language as T
 import tilelang
 import tilelang.testing
-import tvm_tirx as tvm
+import tvm_tirx
 from tilelang.testing.ir import collect_nodes
 from tvm_tirx import ir, prim
 
@@ -50,8 +50,8 @@ def _root_block(func):
 
 
 def _materialize(func, target: str, **kwargs):
-    mod = tvm.IRModule.from_expr(func)
-    mod = tvm.tirx.transform.BindTarget(tvm.target.Target(target))(mod)
+    mod = tvm_tirx.IRModule.from_expr(func)
+    mod = tvm_tirx.tirx.transform.BindTarget(tvm_tirx.target.Target(target))(mod)
     mod = tl.transform.MaterializeKernelLaunch(**kwargs)(mod)
     return mod[func.attrs["global_symbol"]]
 
@@ -125,7 +125,7 @@ def test_materialize_launch_preserves_existing_grid_annotations():
 
 
 def test_materialize_launch_does_not_read_cpu_parallel_config():
-    with tvm.transform.PassContext(config={"tl.cpu_parallel": True}):
+    with tvm_tirx.transform.PassContext(config={"tl.cpu_parallel": True}):
         materialized = _materialize(_parallel_kernel(), "c", lower_thread_binding=False)
     assert all("tl.cpu_grid_dim" not in loop.annotations for loop in _collect(materialized, ir.For))
 

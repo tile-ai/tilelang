@@ -5,7 +5,7 @@ from typing import Any
 from collections.abc import Callable
 
 import torch
-import tvm_tirx as tvm
+import tvm_tirx
 from tvm_tirx import ir, tirx
 from tvm_tirx.target import Target
 
@@ -31,9 +31,9 @@ class CuTeDSLKernelAdapter(BaseKernelAdapter):
         params: list[KernelParam],
         result_idx: list[int],
         target: str | dict[str, object] | Target,
-        func_or_mod: tirx.Function | tvm.IRModule,
-        host_mod: tvm.IRModule | None = None,
-        device_mod: tvm.IRModule | None = None,
+        func_or_mod: tirx.Function | tvm_tirx.IRModule,
+        host_mod: tvm_tirx.IRModule | None = None,
+        device_mod: tvm_tirx.IRModule | None = None,
         host_kernel_source: str | None = None,
         device_kernel_source: str | None = None,
         verbose: bool = False,
@@ -54,7 +54,7 @@ class CuTeDSLKernelAdapter(BaseKernelAdapter):
             gsym = func_or_mod.attrs.get("global_symbol")
             if gsym is None:
                 raise ValueError("Function is missing required attr 'global_symbol'")
-            self.ir_module = tvm.IRModule({gsym: func_or_mod})
+            self.ir_module = tvm_tirx.IRModule({gsym: func_or_mod})
         else:
             self.ir_module = func_or_mod
 
@@ -112,7 +112,7 @@ class CuTeDSLKernelAdapter(BaseKernelAdapter):
         params: list[KernelParam],
         result_idx: list[int],
         target: str | dict[str, object] | Target,
-        func_or_mod: tirx.Function | tvm.IRModule,
+        func_or_mod: tirx.Function | tvm_tirx.IRModule,
         host_kernel_source: CachedTextSource,
         device_kernel_source: CachedTextSource,
         kernel_lib_path: str,
@@ -133,7 +133,7 @@ class CuTeDSLKernelAdapter(BaseKernelAdapter):
             gsym = func_or_mod.attrs.get("global_symbol")
             if gsym is None:
                 raise ValueError("Function is missing required attr 'global_symbol'")
-            adapter.ir_module = tvm.IRModule({gsym: func_or_mod})
+            adapter.ir_module = tvm_tirx.IRModule({gsym: func_or_mod})
         else:
             adapter.ir_module = func_or_mod
 

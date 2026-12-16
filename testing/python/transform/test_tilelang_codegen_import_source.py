@@ -11,10 +11,10 @@ import pytest
 import tvm_ffi
 
 import tilelang.testing
-import tvm_tirx as tvm
+import tvm_tirx
 
-ir = tvm.ir
-tirx = tvm.tirx
+ir = tvm_tirx.ir
+tirx = tvm_tirx.tirx
 
 CODEGENS = [
     pytest.param("c", "c", 'extern "C"', id="cpu-c"),
@@ -58,7 +58,7 @@ def _generate_source(codegen, target, imports):
     build = tvm_ffi.get_global_func(f"target.build.tilelang_{codegen}", allow_missing=True)
     if build is None:
         pytest.skip(f"{codegen} codegen is not built")
-    target = tvm.target.Target(target)
+    target = tvm_tirx.target.Target(target)
     body = ir.SeqStmt([ir.Evaluate(tirx.call_extern("call_helper", 1, ty="int32"))])
     for source in reversed(imports):
         body = ir.SeqStmt([ir.RegionStmt(ir.Op.get("tl.code_block"), [], [], ir.DictAttrs({"pragma_import_c": source}), body, [])])
@@ -67,7 +67,7 @@ def _generate_source(codegen, target, imports):
         attrs["calling_conv"] = int(ir.CallingConv.DEVICE_KERNEL_LAUNCH)
         attrs["tirx.kernel_launch_params"] = []
     func = tirx.Function([], body, None, ir.DictAttrs(attrs))
-    return build(tvm.IRModule.from_expr(func), target).inspect_source()
+    return build(tvm_tirx.IRModule.from_expr(func), target).inspect_source()
 
 
 @pytest.mark.parametrize(("codegen", "target", "qualifier"), CODEGENS)

@@ -1,16 +1,16 @@
 import tilelang as tl
 import tilelang.language as T
 import tilelang.testing
-import tvm_tirx as tvm
+import tvm_tirx
 from tilelang.cuda.pipeline import CUDAPassPipelineBodyPrologue
 from tilelang.testing.ir import collect_nodes
 from tvm_tirx import ir
 
 
-def _apply_plan_update(func: tvm.tirx.Function) -> tvm.IRModule:
-    target = tvm.target.Target("cuda")
-    mod = tvm.IRModule.from_expr(func.with_attr("global_symbol", "main"))
-    mod = tvm.tirx.transform.BindTarget(target)(mod)
+def _apply_plan_update(func: tvm_tirx.tirx.Function) -> tvm_tirx.IRModule:
+    target = tvm_tirx.target.Target("cuda")
+    mod = tvm_tirx.IRModule.from_expr(func.with_attr("global_symbol", "main"))
+    mod = tvm_tirx.tirx.transform.BindTarget(target)(mod)
     mod = CUDAPassPipelineBodyPrologue(mod, target)
     mod = tl.cuda.transform.LowerSharedTmem()(mod)
     mod = tl.transform.IfStmtBinding()(mod)

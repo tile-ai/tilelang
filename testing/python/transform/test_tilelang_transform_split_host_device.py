@@ -4,7 +4,7 @@
 
 import tvm_ffi
 
-import tvm_tirx as tvm
+import tvm_tirx
 import tilelang as tl
 import tilelang.language as T
 import tilelang.testing
@@ -13,15 +13,15 @@ from tvm_tirx import ir, tirx
 
 def run_split_host_device_passes(func: tirx.Function):
     """Run the necessary passes before and including SplitHostDevice."""
-    mod = tvm.IRModule({func.attrs["global_symbol"]: func})
-    mod = tvm.tirx.transform.BindTarget(tvm.target.Target("cuda", "c"))(mod)
+    mod = tvm_tirx.IRModule({func.attrs["global_symbol"]: func})
+    mod = tvm_tirx.tirx.transform.BindTarget(tvm_tirx.target.Target("cuda", "c"))(mod)
     mod = tl.transform.MaterializeKernelLaunch()(mod)
     mod = tl.transform.InjectAssumes()(mod)
     mod = tl.transform.SplitHostDevice()(mod)
     return mod
 
 
-def get_device_func(mod: tvm.IRModule):
+def get_device_func(mod: tvm_tirx.IRModule):
     """Get the device kernel function from the module."""
     for gvar, func in mod.functions.items():
         if "kernel" in gvar.name_hint:
@@ -29,7 +29,7 @@ def get_device_func(mod: tvm.IRModule):
     return None
 
 
-def get_host_func(mod: tvm.IRModule):
+def get_host_func(mod: tvm_tirx.IRModule):
     """Get the host function from the module."""
     for gvar, func in mod.functions.items():
         if "kernel" not in gvar.name_hint:

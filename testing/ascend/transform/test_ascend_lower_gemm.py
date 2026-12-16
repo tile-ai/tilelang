@@ -3,7 +3,7 @@
 import math
 
 import pytest
-import tvm_tirx as tvm
+import tvm_tirx
 from tvm_tirx import ir, tirx
 from tilelang import transform as tl_transform
 from tilelang.ascend import language as T, transform
@@ -53,7 +53,7 @@ def test_mad_uses_region_geometry_without_shrinking_storage(blockscaled, symboli
     k = 128 if blockscaled else 24
     after = _lower(m, n, k, blockscaled=blockscaled)
     (mad,) = calls(after, "tl.ascend_mad_mx" if blockscaled else "tl.ascend_mad")
-    analyzer = tvm.sym.Analyzer()
+    analyzer = tvm_tirx.sym.Analyzer()
     for actual, expected in zip(mad.args[3:6], [m, k, n]):
         assert analyzer.can_prove_equal(actual, expected)
     for name in ("a", "b"):
@@ -113,7 +113,7 @@ def test_invalid_binding_and_slice_are_rejected(case, diagnostic):
 def test_matching_leading_indices_and_compact_regions(case):
     after = tl_transform.LowerAccessPtr()(tl_transform.FlattenBuffer()(transform.AscendLowerTileOp()(_sf_gemm(case))))
     (mad,) = calls(after, "tl.ascend_mad_mx")
-    analyzer = tvm.sym.Analyzer()
+    analyzer = tvm_tirx.sym.Analyzer()
     assert mad.args[1].op.name == "tirx.address_of"
     assert analyzer.can_prove_equal(mad.args[1].args[0].indices[0], 5 * 32 * 128)
     assert analyzer.can_prove_equal(mad.args[4], 64 if case == "compact" else 128)

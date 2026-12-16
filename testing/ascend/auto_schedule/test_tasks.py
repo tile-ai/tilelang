@@ -2,7 +2,7 @@
 
 import pytest
 import tvm_ffi
-import tvm_tirx as tvm
+import tvm_tirx
 import tilelang.ascend.language as T
 from tilelang.ascend import transform
 from tvm_tirx import ir, tirx
@@ -54,7 +54,7 @@ def test_invalid_atomic_task(case, message):
                         T.copy(A, ub)
 
     with pytest.raises(RuntimeError, match=message):
-        transform.MaterializeScheduleUnits()(tvm.IRModule({"main": before}))
+        transform.MaterializeScheduleUnits()(tvm_tirx.IRModule({"main": before}))
 
 
 @pytest.mark.parametrize("explicit, mixed", [(True, False), (False, False), (True, True)], ids=["explicit", "inferred", "mixed"])
@@ -77,7 +77,7 @@ def test_per_core_candidates_preserve_conditions(explicit, mixed):
                     else:
                         T.copy(B, l1)
 
-    after = transform.MaterializeScheduleUnits()(tvm.IRModule({"main": before}))
+    after = transform.MaterializeScheduleUnits()(tvm_tirx.IRModule({"main": before}))
     groups = [node for node in nodes(after, ir.RegionStmt) if "tl.ascend_per_core_task" in node.attrs]
     assert len(groups) == 1
     candidates = [node for node in nodes(groups[0].body, ir.RegionStmt) if "tl.ascend_task" in node.attrs]
@@ -100,11 +100,11 @@ def test_per_core_candidate_preserves_internal_condition(copy_first):
                     T.copy(A, l1)
 
     (original,) = [node for node in nodes(before, ir.RegionStmt) if "tl.ascend_task" in node.attrs]
-    after = transform.MaterializeScheduleUnits()(tvm.IRModule({"main": before}))
+    after = transform.MaterializeScheduleUnits()(tvm_tirx.IRModule({"main": before}))
     (group,) = [node for node in nodes(after, ir.RegionStmt) if "tl.ascend_per_core_task" in node.attrs]
     (candidate,) = [node for node in nodes(group.body, ir.RegionStmt) if "tl.ascend_task" in node.attrs]
     assert len(group.body.seq) == 1 and group.body.seq[0].same_as(candidate)
-    tvm.ir.assert_structural_equal(candidate.body, original.body)
+    tvm_tirx.ir.assert_structural_equal(candidate.body, original.body)
 
 
 @pytest.mark.parametrize(
@@ -138,7 +138,7 @@ def test_per_core_candidate_validates_internal_branches(case, message):
                     T.ascend_sync_inter_arrive("PIPE_MTE2", 3)
 
     with pytest.raises(RuntimeError, match=message):
-        transform.MaterializeScheduleUnits()(tvm.IRModule({"main": before}))
+        transform.MaterializeScheduleUnits()(tvm_tirx.IRModule({"main": before}))
 
 
 @pytest.mark.parametrize("routing", ["constant", "parameter", "local"])
@@ -184,7 +184,7 @@ def test_per_core_fixpipe_candidates_keep_separate_routes(routing, bound_guard, 
         before["main"].body,
         [],
     )
-    before = tvm.IRModule({"main": before["main"].with_body(ir.SeqStmt([launch]))})
+    before = tvm_tirx.IRModule({"main": before["main"].with_body(ir.SeqStmt([launch]))})
     if side_effect and routing == "local":
         with pytest.raises(RuntimeError, match="Fixpipe routing.*external side effects"):
             transform.AssignCore()(before)
@@ -197,7 +197,7 @@ def test_per_core_fixpipe_candidates_keep_separate_routes(routing, bound_guard, 
         if isinstance(stmt, ir.RegionStmt) and "tl.ascend_per_core_task" in stmt.attrs
     ]
     assert len(groups) == 2
-    analyzer = tvm.sym.Analyzer()
+    analyzer = tvm_tirx.sym.Analyzer()
     for group, parents in groups:
         projected_sid = int(group.attrs["tl.ascend_per_core_task"]["subcore"])
         assert int(group.attrs["tl.ascend_per_core_task"]["core_mask"]) == 2
@@ -245,7 +245,7 @@ def test_per_core_vector_candidates_project_to_distinct_aivs(direction):
         before["main"].body,
         [],
     )
-    before = tvm.IRModule({"main": before["main"].with_body(ir.SeqStmt([launch]))})
+    before = tvm_tirx.IRModule({"main": before["main"].with_body(ir.SeqStmt([launch]))})
     after = transform.AssignCore()(before)
     groups = [node for node in nodes(after, ir.RegionStmt) if "tl.ascend_per_core_task" in node.attrs]
     assert len(groups) == 2
@@ -259,7 +259,7 @@ def test_per_core_vector_candidates_project_to_distinct_aivs(direction):
             source, destination = [operand.args[0] for operand in operation.args]
             global_access, local_access = (source, destination) if direction == "load" else (destination, source)
             assert global_access.source.same_as(gm)
-            assert int(tvm.sym.Analyzer().simplify(global_access.indices[0])) == index * 128 + projected_sid * 64
+            assert int(tvm_tirx.sym.Analyzer().simplify(global_access.indices[0])) == index * 128 + projected_sid * 64
             if index == 0:
                 storages.append(local_access.source)
             else:
@@ -321,7 +321,7 @@ def test_per_core_fixpipe_sync_requires_single_execution(routing, sync_inside, s
         before["main"].body,
         [],
     )
-    before = tvm.IRModule({"main": before["main"].with_body(ir.SeqStmt([launch]))})
+    before = tvm_tirx.IRModule({"main": before["main"].with_body(ir.SeqStmt([launch]))})
     if sync_inside and sids == 2 and routing in ("mixed", "implicit", "local", "sid", "sid-expression"):
         with pytest.raises(RuntimeError, match="PerCoreTask.*explicit synchronization.*Fixpipe.*outside"):
             transform.AssignCore()(before)
@@ -336,7 +336,7 @@ def test_per_core_fixpipe_sync_requires_single_execution(routing, sync_inside, s
         for operation in ("set", "wait")
     }
     assert events["set"] and events["wait"]
-    analyzer = tvm.sym.Analyzer()
+    analyzer = tvm_tirx.sym.Analyzer()
     for block_id in range(4):
         selected = {}
         for operation, candidates in events.items():
@@ -353,7 +353,7 @@ def test_per_core_fixpipe_sync_requires_single_execution(routing, sync_inside, s
                 if int(active):
                     active_events.append(event)
             (selected[operation],) = active_events
-        tvm.ir.assert_structural_equal(selected["set"].args, selected["wait"].args)
+        tvm_tirx.ir.assert_structural_equal(selected["set"].args, selected["wait"].args)
 
 
 @pytest.mark.parametrize("conditional_padding", [False, True], ids=["copy", "copy-then-conditional-fill"])
@@ -406,8 +406,8 @@ def test_sync_set_is_migrated_into_each_per_core_candidate(conditional_padding):
             assert sequence.seq[0].same_as(candidate)
             assert len(calls(candidate, "tl.tileop.fill")) == int(conditional_padding)
     assert len(guards) == 2
-    assert tvm.sym.Analyzer().can_prove(tirx.Or(*guards))
-    assert all(tvm.sym.Analyzer().can_prove_equal(event.args[1], waits[0].args[1]) for event in sets)
+    assert tvm_tirx.sym.Analyzer().can_prove(tirx.Or(*guards))
+    assert all(tvm_tirx.sym.Analyzer().can_prove_equal(event.args[1], waits[0].args[1]) for event in sets)
 
 
 def test_guarded_per_core_task_keeps_wider_sync_outside_candidates():

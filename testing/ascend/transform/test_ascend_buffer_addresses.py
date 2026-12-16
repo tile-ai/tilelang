@@ -3,7 +3,7 @@
 import pytest
 
 import tilelang.ascend.language as T
-import tvm_tirx as tvm
+import tvm_tirx
 from tvm_tirx import ir, tirx
 from tilelang.ascend import transform
 from testing.ascend._ir import nodes, seq
@@ -59,7 +59,7 @@ def _allocation_program(buffers, addresses=None, *, aliases=True, aiv_storages=N
         ir.SeqStmt([root]),
         [],
     )
-    return tvm.IRModule({"main": tirx.Function(list(params), ir.SeqStmt([launch]), None, ir.DictAttrs({"global_symbol": "main"}))})
+    return tvm_tirx.IRModule({"main": tirx.Function(list(params), ir.SeqStmt([launch]), None, ir.DictAttrs({"global_symbol": "main"}))})
 
 
 def _buffer(name, size=512, scope="shared.l1"):
@@ -67,7 +67,7 @@ def _buffer(name, size=512, scope="shared.l1"):
 
 
 def _store_offsets(after):
-    return [int(tvm.sym.Analyzer().simplify(store.indices[0])) * 4 for store in nodes(after, ir.TensorStore)]
+    return [int(tvm_tirx.sym.Analyzer().simplify(store.indices[0])) * 4 for store in nodes(after, ir.TensorStore)]
 
 
 @pytest.mark.parametrize("scope,alignment,capacity", SCOPES)
@@ -254,10 +254,10 @@ def test_ub_placement_honors_released_ub_reserves():
         before = _allocation_program([buf], {buf: addr})
         with pytest.raises(RuntimeError, match="capacity of 253952 bytes"):
             transform.MergeUBAllocations()(before)
-        with tvm.transform.PassContext(config=flag_cfg):
+        with tvm_tirx.transform.PassContext(config=flag_cfg):
             assert _store_offsets(transform.MergeUBAllocations()(before)) == [addr]
-            pto_before = tvm.IRModule(
-                {"main": before["main"].with_attr("target", tvm.target.Target({"kind": "ascend", "keys": ["pto", "ascend"]}))}
+            pto_before = tvm_tirx.IRModule(
+                {"main": before["main"].with_attr("target", tvm_tirx.target.Target({"kind": "ascend", "keys": ["pto", "ascend"]}))}
             )
             with pytest.raises(RuntimeError, match="capacity of 253952 bytes"):
                 transform.MergeUBAllocations()(pto_before)

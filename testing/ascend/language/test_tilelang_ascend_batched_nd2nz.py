@@ -2,7 +2,7 @@
 
 import pytest
 import tvm_ffi
-import tvm_tirx as tvm
+import tvm_tirx
 import tilelang
 import tilelang.testing
 from tilelang.ascend import language as T
@@ -28,7 +28,7 @@ def batch_copy(num_batches, rows, padded_rows, cols, dtype, interleaved=False, c
 @pytest.mark.parametrize("interleaved", [False, True])
 @pytest.mark.parametrize("dtype", ["float32", "bfloat16"])
 def test_batched_nd2nz_descriptor(interleaved, dtype):
-    with tvm.transform.PassContext(config={"tl.enable_auto_schedule": False}):
+    with tvm_tirx.transform.PassContext(config={"tl.enable_auto_schedule": False}):
         source = tilelang.lower(batch_copy(4, 24, 32, 128, dtype, interleaved), target="ascend").kernel_source
     elem_bytes = tvm_ffi.dtype(dtype).bits // 8
     assert source.count("asc_copy_gm2l1_nd2nz(") == 1
@@ -39,7 +39,7 @@ def test_batched_nd2nz_descriptor(interleaved, dtype):
 
 
 def test_batched_nd2nz_matrix_tail_padding():
-    with tvm.transform.PassContext(config={"tl.enable_auto_schedule": False}):
+    with tvm_tirx.transform.PassContext(config={"tl.enable_auto_schedule": False}):
         source = tilelang.lower(batch_copy(3, 20, 32, 32, "bfloat16", copy_rows=24), target="ascend").kernel_source
     assert "asc_fill_l1(" in source
     assert "asc_set_gm2l1_nz_para(3, 1," in source
@@ -63,7 +63,7 @@ def batch_tail_copy(batch_begin, rows=16, copy_rows=16, cols=16, copy_cols=16, d
 
 @pytest.mark.parametrize("batch_begin", [0, 2, 3, 5])
 def test_batched_nd2nz_skips_batch_tail(batch_begin):
-    with tvm.transform.PassContext(config={"tl.enable_auto_schedule": False}):
+    with tvm_tirx.transform.PassContext(config={"tl.enable_auto_schedule": False}):
         source = tilelang.lower(batch_tail_copy(batch_begin), target="ascend").kernel_source
     assert "asc_fill_l1(" not in source
     valid_batches = max(3 - batch_begin, 0)
@@ -75,7 +75,7 @@ def test_batched_nd2nz_skips_batch_tail(batch_begin):
 
 
 def test_batched_nd2nz_batch_and_matrix_tails():
-    with tvm.transform.PassContext(config={"tl.enable_auto_schedule": False}):
+    with tvm_tirx.transform.PassContext(config={"tl.enable_auto_schedule": False}):
         source = tilelang.lower(batch_tail_copy(1, 20, 32, 20, 32, dst_begin=1), target="ascend").kernel_source
     assert "asc_set_gm2l1_nz_para(2, 1," in source
     assert ", 20, 20," in source
@@ -90,7 +90,7 @@ def test_batched_nd2nz_dynamic_batch_tail(auto_schedule):
             target = T.alloc_l1((4, 16, 16), T.bfloat16)
             T.copy(source[block_idx * 2 : block_idx * 2 + 4, :, :], target)
 
-    with tvm.transform.PassContext(config={"tl.enable_auto_schedule": auto_schedule}):
+    with tvm_tirx.transform.PassContext(config={"tl.enable_auto_schedule": auto_schedule}):
         source = tilelang.lower(main, target="ascend").kernel_source
     assert "asc_copy_gm2l1_nd2nz(" in source
     assert "asc_fill_l1(" not in source
@@ -122,7 +122,7 @@ def test_single_matrix_nonleading_singleton(singleton_axis, rows):
             with T.Cube():
                 T.copy(source[:32, :, :], target)
 
-    with tvm.transform.PassContext(config={"tl.enable_auto_schedule": False}):
+    with tvm_tirx.transform.PassContext(config={"tl.enable_auto_schedule": False}):
         source = tilelang.lower(main, target="ascend").kernel_source
     assert source.count("asc_copy_gm2l1_nd2nz(") == 1
     assert "asc_set_gm2l1_nz_para(1, 1," in source
@@ -143,7 +143,7 @@ def test_batched_nd2nz_rejects_smaller_destination(dst_batches):
 
 
 def test_batched_nd2nz_single_row_matrix():
-    with tvm.transform.PassContext(config={"tl.enable_auto_schedule": False}):
+    with tvm_tirx.transform.PassContext(config={"tl.enable_auto_schedule": False}):
         source = tilelang.lower(batch_copy(4, 1, 16, 32, "bfloat16"), target="ascend").kernel_source
     assert "asc_set_gm2l1_nz_para(4, 1," in source
 

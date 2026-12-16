@@ -1,7 +1,7 @@
 """Minimal task input shared by scheduling and latency tests."""
 
 import tvm_ffi
-import tvm_tirx as tvm
+import tvm_tirx
 from tvm_tirx import ir, tirx
 
 import tilelang.ascend.language as T
@@ -22,7 +22,7 @@ def _make_program(latency=None, ii=None):
 
 
 def _bind_target(program):
-    mod = tvm.IRModule.from_expr(program.with_attr("global_symbol", "main"))
+    mod = tvm_tirx.IRModule.from_expr(program.with_attr("global_symbol", "main"))
     return tirx.transform.BindTarget(determine_target("ascend"))(mod)
 
 

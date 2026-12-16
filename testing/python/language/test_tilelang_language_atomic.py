@@ -6,7 +6,7 @@ import tilelang.layout
 import tilelang.language as T
 import torch
 import tvm_ffi
-import tvm_tirx as tvm
+import tvm_tirx
 
 
 # ======================= Thread-level atomic add =======================
@@ -336,7 +336,7 @@ def tma_atomic_add_compile_program(dtype, shape=(16, 16), explicit_layout=False)
 
 
 def lower_tma_atomic_add(dtype, arch="sm_90", shape=(16, 16), explicit_layout=False):
-    target = tvm.target.Target({"kind": "cuda", "arch": arch})
+    target = tvm_tirx.target.Target({"kind": "cuda", "arch": arch})
     return tilelang.lower(
         tma_atomic_add_compile_program(dtype, shape=shape, explicit_layout=explicit_layout),
         target=target,
@@ -377,7 +377,7 @@ def region_atomic_target(request):
     if tvm_ffi.get_global_func(f"target.build.tilelang_{kind}_without_compile", allow_missing=True) is None:
         pytest.skip(f"TileLang {kind} codegen is not enabled")
     config = {"kind": "cuda", "arch": "sm_89"} if kind == "cuda" else {"kind": "hip", "mcpu": "gfx942"}
-    return tvm.target.Target(config)
+    return tvm_tirx.target.Target(config)
 
 
 @pytest.mark.parametrize("operation", ["add", "max", "min"])

@@ -5,7 +5,7 @@ import pytest
 import tvm_ffi
 
 import tilelang.testing
-import tvm_tirx as tvm
+import tvm_tirx
 from tvm_tirx import tirx
 from tvm_tirx.ir import Range
 
@@ -111,7 +111,7 @@ def test_size_and_product():
     assert cute.product((2, (2, 2))) == 8
     assert cute.product(5) == 5
     # Both thread PrimExprs for dynamic extents.
-    n = tvm.tirx.Var("n", "int32")
+    n = tvm_tirx.tirx.Var("n", "int32")
     assert tvm_ffi.structural_equal(cute.product((n, 4)), n * 4)
     assert tvm_ffi.structural_equal(cute.size(cute.make_layout((n, 4), stride=(1, n))), n * 4)
 
@@ -158,12 +158,12 @@ def test_eval_tuple_coord():
 
 def test_eval_dynamic_shape_and_stride():
     # Neither shape nor stride need be constant: crd2idx threads PrimExprs.
-    s = tvm.tirx.Var("s", "int32")
+    s = tvm_tirx.tirx.Var("s", "int32")
     L = cute.make_layout((4,), stride=(s,))
     assert tvm_ffi.structural_equal(L(2), 2 * s)
     assert tvm_ffi.structural_equal(L((3,)), 3 * s)
     # Dynamic extent: the mode is sized by a Var.
-    n = tvm.tirx.Var("n", "int32")
+    n = tvm_tirx.tirx.Var("n", "int32")
     D = cute.make_layout((n, 4), stride=(1, n))
     assert tvm_ffi.structural_equal(D((2, 1)), 2 + n)
 
@@ -435,7 +435,7 @@ def test_composition_scaled_basis_routing():
 def test_composition_scaled_basis_dynamic_strides():
     # Identity RHS routes each mode into the matching LHS axis, so the result
     # strides are the LHS's dynamic strides s_m, s_n (the is_scaled_basis branch).
-    s_m, s_n = tvm.tirx.Var("s_m", "int32"), tvm.tirx.Var("s_n", "int32")
+    s_m, s_n = tvm_tirx.tirx.Var("s_m", "int32"), tvm_tirx.tirx.Var("s_n", "int32")
     R = cute.composition(cute.make_layout((16, 16), stride=(s_m, s_n)), cute.make_identity_layout((4, 4)))
     assert R.shape == (4, 4)
     sm, sn = R.stride
@@ -474,7 +474,7 @@ def test_filter_drops_trivial_modes():
 
 
 def test_filter_keeps_dynamic_modes():
-    s = tvm.tirx.Var("s", "int32")
+    s = tvm_tirx.tirx.Var("s", "int32")
     # A const-0 stride mode is dropped; the dynamic-stride mode survives.
     _assert_struct(cute.filter(cute.make_layout((4, 1, 8), stride=(s, 0, 1))), (4, 8), (s, 1))
 
@@ -502,12 +502,12 @@ def test_coshape_basis_strides_is_per_axis():
 
 
 def test_cosize_dynamic_is_symbolic():
-    s = tvm.tirx.Var("s", "int32")
+    s = tvm_tirx.tirx.Var("s", "int32")
     # cosize = 1 + (4-1)*|s| + (8-1)*1 = 3*|s| + 8 ; stays a PrimExpr, and the
     # |stride| term emits CuTe's abs(stride). Check by substituting s.
     got = cute.cosize(cute.make_layout((4, 8), stride=(s, 1)))
-    assert isinstance(got, tvm.ir.Expr)
-    ana = tvm.sym.Analyzer()
+    assert isinstance(got, tvm_tirx.ir.Expr)
+    ana = tvm_tirx.sym.Analyzer()
     for sv, expect in [(5, 3 * 5 + 8), (-5, 3 * 5 + 8)]:
         vmap = {s: tirx.const(sv, "int32")}
         sub = tvm_ffi.structural_map(got, (tirx.Var, lambda v, vmap=vmap: vmap.get(v, v)))
@@ -547,17 +547,17 @@ def test_complement_matches_cute():
 
 
 def test_complement_rank1_dynamic():
-    s = tvm.tirx.Var("s", "int32")
+    s = tvm_tirx.tirx.Var("s", "int32")
     # complement((4):(s), 1024) = coalesce((s, ceil_div(1024, 4s)):(1, 4s)).
     comp = cute.complement(cute.make_layout(4, stride=s), 1024)
     assert comp.shape[0] == s and comp.stride[0] == 1
     # rest stride = 4*s ; rest extent = ceil_div(1024, 4*s) (symbolic).
-    ana = tvm.sym.Analyzer()
+    ana = tvm_tirx.sym.Analyzer()
     assert ana.simplify(comp.stride[1] - 4 * s) == 0
 
 
 def test_complement_rank_gt1_dynamic_rejected():
-    s = tvm.tirx.Var("s", "int32")
+    s = tvm_tirx.tirx.Var("s", "int32")
     # CuTe static_assert: dynamic-stride complement only for rank-1 layouts.
     with pytest.raises(Exception, match="rank-1"):
         cute.complement(cute.make_layout((4, 8), stride=(s, 1)), 1024)
@@ -581,12 +581,12 @@ def test_logical_divide_matches_cute():
 
 
 def test_logical_divide_dynamic_layout_stride():
-    s = tvm.tirx.Var("s", "int32")
+    s = tvm_tirx.tirx.Var("s", "int32")
     # Static shape (so size is concrete) but a dynamic stride: division still
     # works because complement is on the (static) tiler and composition handles
     # the dynamic layout stride. (8):(s) by (2):(1) -> (2, 4):(s, 2s).
     res = cute.logical_divide(cute.make_layout(8, stride=s), cute.make_layout(2, stride=1))
-    ana = tvm.sym.Analyzer()
+    ana = tvm_tirx.sym.Analyzer()
     # Result is hierarchical: shape (2, (4,)), stride (s, (2s,)).
     assert ana.simplify(res(0) - 0) == 0
     assert ana.simplify(res(1) - s) == 0  # next tile element: stride s
@@ -594,7 +594,7 @@ def test_logical_divide_dynamic_layout_stride():
 
 
 def test_compatible_is_directional_and_supports_symbolic_extents():
-    n = tvm.tirx.Var("n", "int32")
+    n = tvm_tirx.tirx.Var("n", "int32")
 
     # A terminal in the profile may cover an arbitrarily nested subtree.
     assert cute.compatible((2, 3), ((1, 2), 3))
@@ -746,7 +746,7 @@ def test_restrict_slices_basis_coordinate_layout():
     restride = cute.make_layout((128, 16384), stride=(cute.E(0), cute.E(1)))
     frag = cute.composition(restride, cute.make_layout(((16, 4), 32), stride=((1, 32), 128)))
     assert frag((16, 0)) == (32, 0)
-    offset, tile = cute.restrict(frag, [tvm.ir.Range.from_min_extent(0, 64), tvm.ir.Range.from_min_extent(8, 24)])
+    offset, tile = cute.restrict(frag, [tvm_tirx.ir.Range.from_min_extent(0, 64), tvm_tirx.ir.Range.from_min_extent(8, 24)])
     assert offset == (0, 8)
     assert tile((0, 3)) == (0, 3)
     for i in range(0, 64, 7):
@@ -782,7 +782,7 @@ def test_make_layout_nested_column_row_identity():
     assert I.shape == (2, (2, 2))
     assert [I(c) for c in range(8)] == [(c % 2, (c // 2 % 2, c // 4)) for c in range(8)]
     # Dynamic extents thread through the makers.
-    n = tvm.tirx.Var("n", "int32")
+    n = tvm_tirx.tirx.Var("n", "int32")
     assert tvm_ffi.structural_equal(cute.make_column_major_layout((n, 4)), cute.make_layout((n, 4), stride=(1, n)))
 
 
@@ -791,7 +791,7 @@ def test_scaled_basis_and_int_expr_strides():
     (sb,) = cute.make_layout((2,), stride=(64 * cute.E(1),)).stride
     assert isinstance(sb, cute.ScaledBasis) and sb.value == 64 and sb.mode == (1,)
     # A dynamic (PrimExpr) stride round-trips structurally.
-    s = tvm.tirx.Var("s", "int32")
+    s = tvm_tirx.tirx.Var("s", "int32")
     (leaf,) = cute.make_layout((8,), stride=(s,)).stride
     assert tvm_ffi.structural_equal(leaf, s)
 
@@ -1029,7 +1029,7 @@ def test_nonlinear_not_detectable():
 
 def test_non_constant_extent_rejected():
     # A symbolic extent has no fixed-width bit map; ICHECK requires constant.
-    n = tvm.tirx.Var("n", "int32")
+    n = tvm_tirx.tirx.Var("n", "int32")
     with pytest.raises(Exception, match="must be constant"):
         cute.ComposedLayout.from_tilelang(Layout((n, 8), lambda i, j: i * 8 + j))
 
@@ -1189,10 +1189,10 @@ def test_restrict_static_slice():
 
 
 def test_restrict_dynamic_slice_origin():
-    j = tvm.tirx.Var("j", "int32")
+    j = tvm_tirx.tirx.Var("j", "int32")
     L = cute.make_layout((64, 256), (256, 1))
     off, sub = cute.restrict(L, [Range.from_min_extent(0, 64), Range.from_min_extent(j * 64, 64)])
-    ana = tvm.sym.Analyzer()
+    ana = tvm_tirx.sym.Analyzer()
     assert ana.simplify(off - j * 64) == 0
     assert sub.shape == (64, 64)
     # Identity holds symbolically.
@@ -1208,10 +1208,10 @@ def test_restrict_rank_mismatch_rejected():
 def test_restrict_hierarchical_mode():
     # A hierarchical mode (a swizzle-split K dim, (64,4):(1,4096)) is addressed
     # by a single logical Range; with_shape flattens it to the j-th 64-wide tile.
-    j = tvm.tirx.Var("j", "int32")
+    j = tvm_tirx.tirx.Var("j", "int32")
     L = cute.make_layout((64, (64, 4)), (64, (1, 4096)))
     off, sub = cute.restrict(L, [Range.from_min_extent(0, 64), Range.from_min_extent(j * 64, 64)])
-    ana = tvm.sym.Analyzer()
+    ana = tvm_tirx.sym.Analyzer()
     # Logical K-origin j*64 maps through the split layout to physical j*4096.
     assert ana.simplify(off - j * 4096) == 0
     assert sub.shape == (64, 64)

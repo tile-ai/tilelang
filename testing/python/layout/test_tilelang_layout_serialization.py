@@ -9,7 +9,7 @@ import tilelang
 import tilelang.language as T
 import tilelang.testing
 from tilelang import _ffi_api
-import tvm_tirx as tvm
+import tvm_tirx
 from tilelang.layout import (
     Fragment,
     Layout,
@@ -37,7 +37,7 @@ def test_layout_pickle_and_json_roundtrip():
     layout_1d = Layout([32], lambda i: i)
     for restored in (
         _roundtrip_pickle_twice(layout_1d),
-        tvm.ir.load_json(tvm.ir.save_json(layout_1d)),
+        tvm_tirx.ir.load_json(tvm_tirx.ir.save_json(layout_1d)),
     ):
         assert list(restored.map_forward_index([7])) == [7]
         assert list(restored.get_output_shape()) == [32]
@@ -116,12 +116,12 @@ def test_layout_pickle_preserves_outer_symbolic_vars_with_placeholder_names():
     u_i, u_rep, u_layout, u_frag = pickle.loads(pickle.dumps(tvm_ffi.convert([outer_i, outer_rep, layout, frag])))
     assert u_layout.get_input_shape()[0].same_as(u_i)
     mapped_idx = u_layout.map_forward_index([7])[0]
-    assert tvm_ffi.structural_equal(mapped_idx, u_i + tvm.ir.IntImm("int32", 7))
+    assert tvm_ffi.structural_equal(mapped_idx, u_i + tvm_tirx.ir.IntImm("int32", 7))
     assert mapped_idx.a.same_as(u_i)
 
     # For replicate > 1, get_forward_vars() orders [_rep, _i].
     mapped_thread = u_frag.map_forward_thread([3, 5])[0]
-    assert tvm_ffi.structural_equal(mapped_thread, u_rep + tvm.ir.IntImm("int32", 3))
+    assert tvm_ffi.structural_equal(mapped_thread, u_rep + tvm_tirx.ir.IntImm("int32", 3))
     assert mapped_thread.a.same_as(u_rep)
 
 

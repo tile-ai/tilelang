@@ -75,14 +75,14 @@ provided passes in order:
 
 ```python
 import tilelang
-import tvm_tirx as tvm
+import tvm_tirx
 from tilelang.utils.pass_diff import pass_diff
 
 steps = pass_diff(
     func,
     [
-        ("AnnotateDeviceRegions", tvm.tirx.transform.AnnotateDeviceRegions()),
-        ("SplitHostDevice", tvm.tirx.transform.SplitHostDevice()),
+        ("AnnotateDeviceRegions", tvm_tirx.tirx.transform.AnnotateDeviceRegions()),
+        ("SplitHostDevice", tvm_tirx.tirx.transform.SplitHostDevice()),
         ("ThreadSync", tilelang.transform.ThreadSync("shared")),
     ],
     mode="both",

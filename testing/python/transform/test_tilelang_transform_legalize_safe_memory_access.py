@@ -6,7 +6,7 @@ import tvm_ffi
 import tilelang as tl
 import tilelang.language as T
 import tilelang.testing
-import tvm_tirx as tvm
+import tvm_tirx
 from tilelang.testing.ir import assert_call_count, collect_calls, collect_nodes
 from tvm_tirx import ir, prim
 
@@ -37,8 +37,8 @@ def _strip_block_reads_writes(stmt, strip_annotations: bool = False):
 def _materialize_launch(func):
     """Run the launch materialization the pipeline performs before
     LegalizeSafeMemoryAccess, so thread indices carry their extents."""
-    mod = tvm.IRModule({func.attrs["global_symbol"]: func})
-    mod = tvm.tirx.transform.BindTarget(tvm.target.Target("cuda"))(mod)
+    mod = tvm_tirx.IRModule({func.attrs["global_symbol"]: func})
+    mod = tvm_tirx.tirx.transform.BindTarget(tvm_tirx.target.Target("cuda"))(mod)
     mod = tl.transform.MaterializeKernelLaunch()(mod)
     return mod[func.attrs["global_symbol"]]
 
@@ -57,12 +57,12 @@ def _assert_tl_access_ptr_bases_are_buffer_loads(stmt):
 
 
 def _assert_legalize_matches_expected(before, expected, strip_annotations: bool = False):
-    mod = tvm.IRModule({before.attrs["global_symbol"]: before})
+    mod = tvm_tirx.IRModule({before.attrs["global_symbol"]: before})
     transformed = tl.transform.LegalizeSafeMemoryAccess()(mod)
 
     _assert_tl_access_ptr_bases_are_buffer_loads(before.body)
     _assert_tl_access_ptr_bases_are_buffer_loads(transformed["main"].body)
-    tvm.ir.assert_structural_equal(
+    tvm_tirx.ir.assert_structural_equal(
         _strip_block_reads_writes(transformed["main"].body, strip_annotations),
         _strip_block_reads_writes(expected.body, strip_annotations),
         True,
@@ -70,7 +70,7 @@ def _assert_legalize_matches_expected(before, expected, strip_annotations: bool 
 
 
 def _apply_negative_index_then_safe_memory(func):
-    mod = tvm.IRModule.from_expr(func.with_attr("global_symbol", "main"))
+    mod = tvm_tirx.IRModule.from_expr(func.with_attr("global_symbol", "main"))
     mod = tl.transform.LegalizeNegativeIndex()(mod)
     return tl.transform.LegalizeSafeMemoryAccess()(mod)
 
@@ -105,10 +105,10 @@ def vectorize_access_legalize(M: int = 64, N: int = 64, M_offset: int = 2, N_off
 def assert_vectorize_access(M: int = 64, N: int = 64):
     func, expected = vectorize_access_legalize(M, N)
     func, expected = _materialize_launch(func), _materialize_launch(expected)
-    mod = tvm.IRModule({func.attrs["global_symbol"]: func})
+    mod = tvm_tirx.IRModule({func.attrs["global_symbol"]: func})
     transformed = tl.transform.LegalizeSafeMemoryAccess()(mod)
 
-    tvm.ir.assert_structural_equal(
+    tvm_tirx.ir.assert_structural_equal(
         _strip_block_reads_writes(transformed["main"].body),
         _strip_block_reads_writes(expected.body),
         True,
@@ -150,11 +150,11 @@ def vectorize_access_with_atmoic_add_legalize(M: int = 64, N: int = 64, M_offset
 def assert_vectorize_access_with_atmoic_add(M: int = 64, N: int = 64):
     func, expected = vectorize_access_with_atmoic_add_legalize(M, N)
     func, expected = _materialize_launch(func), _materialize_launch(expected)
-    mod = tvm.IRModule({func.attrs["global_symbol"]: func})
+    mod = tvm_tirx.IRModule({func.attrs["global_symbol"]: func})
     transformed = tl.transform.LegalizeSafeMemoryAccess()(mod)
     print(transformed)
     print(expected)
-    tvm.ir.assert_structural_equal(
+    tvm_tirx.ir.assert_structural_equal(
         _strip_block_reads_writes(transformed["main"].body),
         _strip_block_reads_writes(expected.body),
         True,
@@ -189,9 +189,9 @@ def oob_store_legalize(M: int = 64, N: int = 64, M_offset: int = 2, N_offset: in
 def assert_oob_store_legalize(M: int = 64, N: int = 64):
     func, expected = oob_store_legalize(M, N)
     func, expected = _materialize_launch(func), _materialize_launch(expected)
-    mod = tvm.IRModule({func.attrs["global_symbol"]: func})
+    mod = tvm_tirx.IRModule({func.attrs["global_symbol"]: func})
     transformed = tl.transform.LegalizeSafeMemoryAccess()(mod)
-    tvm.ir.assert_structural_equal(
+    tvm_tirx.ir.assert_structural_equal(
         _strip_block_reads_writes(transformed["main"].body),
         _strip_block_reads_writes(expected.body),
         True,
@@ -235,7 +235,7 @@ def cp_async_access_ptr_legalize():
 
 def assert_cp_async_access_ptr_legalize():
     func, expected = cp_async_access_ptr_legalize()
-    mod = tvm.IRModule({func.attrs["global_symbol"]: func})
+    mod = tvm_tirx.IRModule({func.attrs["global_symbol"]: func})
     transformed = tl.transform.LegalizeSafeMemoryAccess()(mod)
     body = transformed["main"].body
     cp_async_calls = collect_calls(body, op="tl.ptx_cp_async")
@@ -477,7 +477,7 @@ def call_extern_multiple_access_ptrs_legalize():
 
 def assert_cp_async_access_ptr_nonzero_safe_value_legalize():
     func, expected = cp_async_access_ptr_nonzero_safe_value_legalize()
-    mod = tvm.IRModule({func.attrs["global_symbol"]: func})
+    mod = tvm_tirx.IRModule({func.attrs["global_symbol"]: func})
     transformed = tl.transform.LegalizeSafeMemoryAccess()(mod)
     body = transformed["main"].body
     cp_async_calls = collect_calls(body, op="tl.ptx_cp_async")
@@ -489,7 +489,7 @@ def assert_cp_async_access_ptr_nonzero_safe_value_legalize():
 
 def assert_atomic_load_access_ptr_legalize():
     func, expected = atomic_load_access_ptr_legalize()
-    mod = tvm.IRModule({func.attrs["global_symbol"]: func})
+    mod = tvm_tirx.IRModule({func.attrs["global_symbol"]: func})
     transformed = tl.transform.LegalizeSafeMemoryAccess()(mod)
     body = transformed["main"].body
 
@@ -520,7 +520,7 @@ def assert_atomic_store_access_ptr_legalize():
 
 def assert_call_extern_access_ptr_mask_legalize(access_type: str):
     func, expected = call_extern_access_ptr_mask_legalize(access_type)
-    mod = tvm.IRModule({func.attrs["global_symbol"]: func})
+    mod = tvm_tirx.IRModule({func.attrs["global_symbol"]: func})
     transformed = tl.transform.LegalizeSafeMemoryAccess()(mod)
     body = transformed["main"].body
 
@@ -558,7 +558,7 @@ def assert_runtime_unknown_sign_vector_negative_index_legalize():
                 ]
 
     transformed = _apply_negative_index_then_safe_memory(main)
-    tvm.ir.assert_structural_equal(
+    tvm_tirx.ir.assert_structural_equal(
         _strip_block_reads_writes(transformed["main"].body),
         _strip_block_reads_writes(expected.body),
         True,
@@ -600,7 +600,7 @@ def test_cp_async_signed_zero_safe_value_oob(safe_value):
         T.ptx_commit_group()
         T.ptx_wait_group(0)
 
-    mod = tl.transform.LegalizeSafeMemoryAccess()(tvm.IRModule.from_expr(main))
+    mod = tl.transform.LegalizeSafeMemoryAccess()(tvm_tirx.IRModule.from_expr(main))
     body = mod["main"].body
     calls = collect_calls(body, op="tl.ptx_cp_async")
     assert len(calls) == 1
@@ -663,7 +663,7 @@ def test_dynamic_index_load_store_conditions_are_combined():
         out[0] = A[index]
         A[index] = T.float32(1)
 
-    mod = tvm.IRModule.from_expr(main.with_attr("global_symbol", "main"))
+    mod = tvm_tirx.IRModule.from_expr(main.with_attr("global_symbol", "main"))
     transformed = tl.transform.LegalizeSafeMemoryAccess()(mod)
     body = transformed["main"].body
 
@@ -678,7 +678,7 @@ def test_dynamic_index_load_store_conditions_are_combined():
     assert len(store_guards) == 1
     assert isinstance(store_guards[0].condition, prim.And)
     assert isinstance(store_guards[0].then_case.seq[0], ir.TensorStore)
-    tvm.ir.assert_structural_equal(load_guards[0].args[0], store_guards[0].condition)
+    tvm_tirx.ir.assert_structural_equal(load_guards[0].args[0], store_guards[0].condition)
 
 
 def test_nested_buffer_load_index_is_safely_rewritten():
@@ -691,7 +691,7 @@ def test_nested_buffer_load_index_is_safely_rewritten():
     ):
         out[0] = A[B[index]]
 
-    mod = tvm.IRModule.from_expr(main.with_attr("global_symbol", "main"))
+    mod = tvm_tirx.IRModule.from_expr(main.with_attr("global_symbol", "main"))
     transformed = tl.transform.LegalizeSafeMemoryAccess()(mod)
     body = transformed["main"].body
     a_var = main.params[0]
@@ -741,7 +741,7 @@ def test_ramp_load_conditions_are_combined():
     ):
         out[T.Ramp(0, 1, lanes)] = A[T.Ramp(base, 1, lanes)]
 
-    mod = tvm.IRModule.from_expr(main.with_attr("global_symbol", "main"))
+    mod = tvm_tirx.IRModule.from_expr(main.with_attr("global_symbol", "main"))
     transformed = tl.transform.LegalizeSafeMemoryAccess()(mod)
     body = transformed["main"].body
 
@@ -830,7 +830,7 @@ def test_opaque_index_guard_preserves_lazy_evaluation():
             index,
         ]
 
-    mod = tvm.IRModule.from_expr(main.with_attr("global_symbol", "main"))
+    mod = tvm_tirx.IRModule.from_expr(main.with_attr("global_symbol", "main"))
     transformed = tl.transform.LegalizeSafeMemoryAccess()(mod)
     body = transformed["main"].body
     a_var = main.params[0]
@@ -852,7 +852,7 @@ def test_opaque_store_guard_preserves_lazy_evaluation():
             index,
         ] = T.float32(1)
 
-    mod = tvm.IRModule.from_expr(main.with_attr("global_symbol", "main"))
+    mod = tvm_tirx.IRModule.from_expr(main.with_attr("global_symbol", "main"))
     transformed = tl.transform.LegalizeSafeMemoryAccess()(mod)
     body = transformed["main"].body
     a_var = main.params[0]
@@ -864,16 +864,16 @@ def test_opaque_store_guard_preserves_lazy_evaluation():
 
 
 def test_producer_load_index_guard_preserves_lazy_evaluation():
-    producer = ir.Var("P", tvm.tirx.TensorType((4,), "int32", "shared"))
-    buffer = ir.Var("A", tvm.tirx.TensorType((4, 4), "float32", "global"))
-    output = ir.Var("out", tvm.tirx.TensorType((1,), "float32", "global"))
+    producer = ir.Var("P", tvm_tirx.tirx.TensorType((4,), "int32", "shared"))
+    buffer = ir.Var("A", tvm_tirx.tirx.TensorType((4, 4), "float32", "global"))
+    output = ir.Var("out", tvm_tirx.tirx.TensorType((1,), "float32", "global"))
     producer_index = ir.Var("producer_index", "int32")
     later_index = ir.Var("later_index", "int32")
     mutable_index = ir.TensorLoad(producer, [producer_index])
     load = ir.TensorLoad(buffer, [mutable_index, later_index])
     body = ir.SeqStmt([ir.TensorStore(output, [0], load)])
-    func = tvm.tirx.Function([producer, buffer, output, producer_index, later_index], body).with_attr("global_symbol", "main")
-    mod = tvm.IRModule.from_expr(func)
+    func = tvm_tirx.tirx.Function([producer, buffer, output, producer_index, later_index], body).with_attr("global_symbol", "main")
+    mod = tvm_tirx.IRModule.from_expr(func)
     transformed = tl.transform.LegalizeSafeMemoryAccess()(mod)
 
     guarded = transformed["main"].body[0].value

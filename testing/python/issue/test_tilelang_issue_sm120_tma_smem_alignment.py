@@ -39,7 +39,7 @@ import tvm_ffi
 import tilelang
 import tilelang.testing
 from tilelang import language as T
-import tvm_tirx as tvm
+import tvm_tirx
 from tilelang.engine.lower import lower as tilelang_lower
 
 
@@ -112,7 +112,7 @@ def _make_buggy_arena_kernel(M, N, K, BM, BN, BK):
 def _lower_for(arch: str):
     M, N, K = 128, 128, 256
     BM, BN, BK = 64, 64, 32
-    target = tvm.target.Target({"kind": "cuda", "arch": arch})
+    target = tvm_tirx.target.Target({"kind": "cuda", "arch": arch})
     with tilelang.testing.without_kernel_cache():
         artifact = tilelang_lower(
             _make_buggy_arena_kernel(M, N, K, BM, BN, BK),
@@ -122,7 +122,7 @@ def _lower_for(arch: str):
 
 
 def _is_op_call(node, op_name: str) -> bool:
-    return isinstance(node, tvm.ir.Call) and isinstance(node.op, tvm.ir.Op) and node.op.name == op_name
+    return isinstance(node, tvm_tirx.ir.Call) and isinstance(node.op, tvm_tirx.ir.Op) and node.op.name == op_name
 
 
 def _collect_tma_loads_and_aliases(mod):
@@ -130,37 +130,37 @@ def _collect_tma_loads_and_aliases(mod):
     decl_bindings = {}
 
     def _visit(node):
-        if isinstance(node, tvm.ir.Bind) and _is_op_call(node.value, "tirx.decl_tensor") and node.value.args:
+        if isinstance(node, tvm_tirx.ir.Bind) and _is_op_call(node.value, "tirx.decl_tensor") and node.value.args:
             decl_bindings[node.var] = node.value.args[0]
         elif _is_op_call(node, "tl.tma_load"):
             loads.append(node)
 
     for _, func in mod.functions.items():
-        if isinstance(func, tvm.tirx.Function):
+        if isinstance(func, tvm_tirx.tirx.Function):
             tvm_ffi.structural_walk(func.body, _visit, order="post")
     return loads, decl_bindings
 
 
 def _as_int64(expr):
     if isinstance(expr, int):
-        return tvm.ir.IntImm("int64", expr)
-    return expr if str(expr.ty) == "int64" else tvm.prim.Cast("int64", expr)
+        return tvm_tirx.ir.IntImm("int64", expr)
+    return expr if str(expr.ty) == "int64" else tvm_tirx.prim.Cast("int64", expr)
 
 
 def _resolve_ptr_byte_offset(expr, decl_bindings, seen=None):
     if seen is None:
         seen = set()
-    if isinstance(expr, tvm.ir.Var):
+    if isinstance(expr, tvm_tirx.ir.Var):
         if expr in decl_bindings and id(expr) not in seen:
             return _resolve_ptr_byte_offset(decl_bindings[expr], decl_bindings, seen | {id(expr)})
-        return tvm.ir.IntImm("int64", 0)
+        return tvm_tirx.ir.IntImm("int64", 0)
     if _is_op_call(expr, "tirx.tensor_data_ptr") and expr.args:
         return _resolve_ptr_byte_offset(expr.args[0], decl_bindings, seen)
     if (_is_op_call(expr, "tirx.ptr_byte_offset") or _is_op_call(expr, "tirx.handle_add_byte_offset")) and len(expr.args) == 2:
         return _resolve_ptr_byte_offset(expr.args[0], decl_bindings, seen) + _as_int64(expr.args[1])
     if _is_op_call(expr, "tirx.reinterpret") and expr.args:
         return _resolve_ptr_byte_offset(expr.args[0], decl_bindings, seen)
-    if _is_op_call(expr, "tirx.address_of") and len(expr.args) == 1 and isinstance(expr.args[0], tvm.ir.TensorLoad):
+    if _is_op_call(expr, "tirx.address_of") and len(expr.args) == 1 and isinstance(expr.args[0], tvm_tirx.ir.TensorLoad):
         load = expr.args[0]
         base_off = _resolve_ptr_byte_offset(load.source, decl_bindings, seen)
         assert len(load.indices) == 1, f"expected flattened 1D TensorLoad inside address_of, got: {load}"
@@ -168,9 +168,9 @@ def _resolve_ptr_byte_offset(expr, decl_bindings, seen=None):
         bits = dt.bits * dt.lanes
         idx_i64 = _as_int64(load.indices[0])
         if bits % 8 == 0:
-            elem_off_bytes = idx_i64 * tvm.ir.IntImm("int64", bits // 8)
+            elem_off_bytes = idx_i64 * tvm_tirx.ir.IntImm("int64", bits // 8)
         else:
-            elem_off_bytes = tvm.prim.floordiv(idx_i64, tvm.ir.IntImm("int64", 8 // bits))
+            elem_off_bytes = tvm_tirx.prim.floordiv(idx_i64, tvm_tirx.ir.IntImm("int64", 8 // bits))
         return base_off + elem_off_bytes
     raise AssertionError(f"unsupported TMA destination pointer expression: {expr}")
 
@@ -179,7 +179,7 @@ def _assert_tma_destinations_128_aligned(arch: str, mod):
     loads, decl_bindings = _collect_tma_loads_and_aliases(mod)
     assert loads, f"[{arch}] expected at least one tl.tma_load in generated TIR — the kernel layout should produce TMA loads"
 
-    analyzer = tvm.sym.Analyzer()
+    analyzer = tvm_tirx.sym.Analyzer()
     allowed_ops = ("tirx.address_of", "tirx.ptr_byte_offset", "tirx.tensor_data_ptr")
     for load in loads:
         assert len(load.args) >= 3, f"[{arch}] malformed tl.tma_load call: {load}"
@@ -188,9 +188,9 @@ def _assert_tma_destinations_128_aligned(arch: str, mod):
             f"[{arch}] expected tl.tma_load destination argument to be one of {allowed_ops}, got: {dst_ptr}"
         )
         byte_offset = analyzer.simplify(_resolve_ptr_byte_offset(dst_ptr, decl_bindings))
-        assert analyzer.can_prove(tvm.prim.floormod(byte_offset, tvm.ir.IntImm("int64", 128)) == tvm.ir.IntImm("int64", 0)), (
-            f"[{arch}] TMA load destination byte offset is not provably 128-byte aligned: {byte_offset}. dst_ptr={dst_ptr}"
-        )
+        assert analyzer.can_prove(
+            tvm_tirx.prim.floormod(byte_offset, tvm_tirx.ir.IntImm("int64", 128)) == tvm_tirx.ir.IntImm("int64", 0)
+        ), f"[{arch}] TMA load destination byte offset is not provably 128-byte aligned: {byte_offset}. dst_ptr={dst_ptr}"
 
 
 @tilelang.testing.requires_cuda

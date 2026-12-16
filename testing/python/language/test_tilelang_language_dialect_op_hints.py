@@ -19,9 +19,9 @@ import tilelang.language as T
 import tilelang.rocm.language as Trocm
 import tilelang.testing
 import tvm_ffi
-import tvm_tirx as tvm
+import tvm_tirx
 
-ir = tvm.ir
+ir = tvm_tirx.ir
 
 
 def _keywords(func) -> set[str]:

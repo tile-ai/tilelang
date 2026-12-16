@@ -5,7 +5,7 @@ from __future__ import annotations
 from dataclasses import dataclass
 import torch
 import tvm_ffi
-import tvm_tirx as tvm
+import tvm_tirx
 from tvm_tirx import ir, tirx
 from tvm_tirx.ir import Expr, IntImm, PrimType, Var
 import tilelang.language as T
@@ -160,13 +160,13 @@ class CompiledArtifact:
     Stores all necessary components for kernel execution in the TVM runtime.
     """
 
-    host_mod: tvm.IRModule  # Host-side TVM IR module for managing kernel execution
-    device_mod: tvm.IRModule  # Device-side TVM IR module containing the actual kernel code
+    host_mod: tvm_tirx.IRModule  # Host-side TVM IR module for managing kernel execution
+    device_mod: tvm_tirx.IRModule  # Device-side TVM IR module containing the actual kernel code
     params: list[KernelParam]  # List of parameters (tensors/scalars) used by the kernel
     kernel_source: str  # Raw source code of the generated kernel
     rt_mod: tvm_ffi.Module | None = None  # Runtime module for execution, may be lazily initialized
-    target: tvm.target.Target | None = None  # Normalized device target used for lowering
-    target_host: tvm.target.Target | None = None  # Normalized host target used for host codegen/export
+    target: tvm_tirx.target.Target | None = None  # Normalized device target used for lowering
+    target_host: tvm_tirx.target.Target | None = None  # Normalized host target used for host codegen/export
 
 
 def dump_kernel_params(params: list[KernelParam]) -> str:

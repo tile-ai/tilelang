@@ -1,7 +1,7 @@
 """The common allocator consumes pairwise compatibility without assuming transitivity."""
 
 import pytest
-import tvm_tirx as tvm
+import tvm_tirx
 from tvm_tirx import ir, tirx
 from tilelang.ascend import transform
 from testing.ascend._ir import nodes
@@ -38,11 +38,11 @@ def test_packer_respects_complete_allocation_conflicts(disable_reuse):
         body,
         [],
     )
-    before = tvm.IRModule({"main": tirx.Function([], ir.SeqStmt([root]), None, ir.DictAttrs({"global_symbol": "main"}))})
+    before = tvm_tirx.IRModule({"main": tirx.Function([], ir.SeqStmt([root]), None, ir.DictAttrs({"global_symbol": "main"}))})
     after = transform.MergeUBAllocations(disable_reuse=disable_reuse)(before)
     assert "tl.buffer_alias_map" not in after["main"].attrs
     assert not any(node.attrs is not None and "tl.buffer_alias_map" in node.attrs for node in nodes(after, ir.RegionStmt))
-    offsets = {int(store.value): int(tvm.sym.Analyzer().simplify(store.indices[0])) for store in nodes(after, ir.TensorStore)}
+    offsets = {int(store.value): int(tvm_tirx.sym.Analyzer().simplify(store.indices[0])) for store in nodes(after, ir.TensorStore)}
     assert offsets[1] + 32 <= offsets[2] or offsets[2] + 32 <= offsets[1]
     if disable_reuse:
         for left, left_size, right, right_size in [(0, 64, 1, 32), (0, 64, 2, 32)]:
@@ -86,12 +86,12 @@ def test_subcore_ub_allocations_have_independent_address_spaces(disable_reuse):
         [],
     )
     after = transform.MergeUBAllocations(disable_reuse=disable_reuse)(
-        tvm.IRModule({"main": tirx.Function([], ir.SeqStmt([launch]), None, ir.DictAttrs({"global_symbol": "main"}))})
+        tvm_tirx.IRModule({"main": tirx.Function([], ir.SeqStmt([launch]), None, ir.DictAttrs({"global_symbol": "main"}))})
     )
-    offsets = {int(store.value): int(tvm.sym.Analyzer().simplify(store.indices[0])) for store in nodes(after, ir.TensorStore)}
+    offsets = {int(store.value): int(tvm_tirx.sym.Analyzer().simplify(store.indices[0])) for store in nodes(after, ir.TensorStore)}
     assert set(offsets) == {0, 1, 2}
     (allocation,) = _allocs(after)
-    allocated_bytes = int(tvm.sym.Analyzer().simplify(allocation.var.shape[0])) * ir.PrimType(allocation.var.dtype).dtype.bits // 8
+    allocated_bytes = int(tvm_tirx.sym.Analyzer().simplify(allocation.var.shape[0])) * ir.PrimType(allocation.var.dtype).dtype.bits // 8
     # Private AIV storage shares numeric addresses, while the common buffer
     # must remain disjoint on both cores. Placement order is not the contract.
     assert allocated_bytes == (32 + max(128, 64)) * 4
@@ -129,10 +129,10 @@ def test_ss_allocations_remain_disjoint_and_aligned_even_with_alias_contract():
         ir.SeqStmt([root]),
         [],
     )
-    before = tvm.IRModule({"main": tirx.Function([], ir.SeqStmt([launch]), None, ir.DictAttrs({"global_symbol": "main"}))})
+    before = tvm_tirx.IRModule({"main": tirx.Function([], ir.SeqStmt([launch]), None, ir.DictAttrs({"global_symbol": "main"}))})
     after = transform.MergeUBAllocations(disable_reuse=False)(before)
     stores = nodes(after, ir.TensorStore)
-    offsets = [int(tvm.sym.Analyzer().simplify(store.indices[0])) * 4 for store in stores]
+    offsets = [int(tvm_tirx.sym.Analyzer().simplify(store.indices[0])) * 4 for store in stores]
     assert sorted(offsets) == [0, 32]
     allocations = _allocs(after)
     assert len(allocations) == 1

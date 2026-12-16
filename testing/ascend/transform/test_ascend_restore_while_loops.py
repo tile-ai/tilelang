@@ -1,4 +1,4 @@
-import tvm_tirx as tvm
+import tvm_tirx
 from tvm_tirx import ir, prim, tirx
 
 from tilelang.ascend import transform
@@ -23,7 +23,7 @@ def _restore(body, loop_var, output=None):
         None,
         ir.DictAttrs({"global_symbol": "main"}),
     )
-    restored = transform.RestoreWhileLoops()(tvm.IRModule({"main": func}))["main"].body
+    restored = transform.RestoreWhileLoops()(tvm_tirx.IRModule({"main": func}))["main"].body
     return restored.seq[0] if len(restored.seq) == 1 else restored
 
 

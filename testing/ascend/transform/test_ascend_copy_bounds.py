@@ -2,7 +2,7 @@
 
 import pytest
 import tvm_ffi
-import tvm_tirx as tvm
+import tvm_tirx
 from tvm_tirx import ir, prim, tirx
 from tilelang.ascend import language as T, transform
 from tilelang.layout import make_ascend_nz_layout, make_ascend_major_k_layout
@@ -57,7 +57,7 @@ def _copy_module(
     allocs = [ir.Bind(b, ir.Call(ir.Op.get("tirx.alloc_tensor"), [], ty_args=[b.ty], ty=b.ty)) for b in [dst, *extra_buffers]]
     root = ir.RegionStmt(ir.Op.get("tl.kernel_root"), [], [], ir.DictAttrs(attrs), ir.SeqStmt([*allocs, body]), [])
     params = [src, *[v for v in tirx.analysis.undefined_vars(root, [src]) if not v.same_as(src)]]
-    return tvm.IRModule({"main": tirx.Function(params, ir.SeqStmt([root]), None, ir.DictAttrs({"global_symbol": "main"}))})
+    return tvm_tirx.IRModule({"main": tirx.Function(params, ir.SeqStmt([root]), None, ir.DictAttrs({"global_symbol": "main"}))})
 
 
 @pytest.mark.parametrize("transpose", [False, True], ids=["direct", "transpose"])
@@ -78,7 +78,8 @@ def test_clamped_copy_and_padding_use_destination_axes(transpose, explicit_task)
     fills = calls(after, "tl.tileop.fill")
     regions = {
         tuple(
-            int(tvm.sym.Analyzer().simplify(x)) for x in [*[r.begin for r in call.args[0].region], *[r.extent for r in call.args[0].region]]
+            int(tvm_tirx.sym.Analyzer().simplify(x))
+            for x in [*[r.begin for r in call.args[0].region], *[r.extent for r in call.args[0].region]]
         )
         for call in fills
     }
@@ -136,7 +137,7 @@ def test_dynamic_copy_clamps_extents_without_guarding_the_first_write():
     root = next(r for r in nodes(after, ir.RegionStmt) if r.op.name == "tl.kernel_root")
     assert len(root.body.seq) == 2 and isinstance(root.body.seq[1], ir.Evaluate)
     for group_value, row_count in [(0, 0), (0, 5), (3, 16), (4, 5)]:
-        actual = [int(tvm.sym.Analyzer().simplify(_subst(x, {rows: row_count, group: group_value}))) for x in copy.args[0].args[2:]]
+        actual = [int(tvm_tirx.sym.Analyzer().simplify(_subst(x, {rows: row_count, group: group_value}))) for x in copy.args[0].args[2:]]
         assert actual == [int(group_value < 4), row_count, 64]
 
 
@@ -197,7 +198,7 @@ def _mx_operand_copy(layout, actual_k, k_alloc=128, dtype="float8_e4m3fn", *, ex
         [],
     )
     params = [a, *[v for v in tirx.analysis.undefined_vars(root, [a]) if not v.same_as(a)]]
-    return tvm.IRModule({"main": tirx.Function(params, ir.SeqStmt([root]), None, ir.DictAttrs({"global_symbol": "main"}))}), l1
+    return tvm_tirx.IRModule({"main": tirx.Function(params, ir.SeqStmt([root]), None, ir.DictAttrs({"global_symbol": "main"}))}), l1
 
 
 @pytest.mark.parametrize(
@@ -277,10 +278,10 @@ def test_single_matrix_symbolic_origin_preserves_legacy_behavior(rank):
         before = _copy_module((4, 16, 16), (4, 16, 16), [origin, 0, 0], [1, 16, 16], dst_min=[origin, 0, 0], dst_extent=[1, 16, 16])
     after = transform.AscendInsertOOBPadding()(before)
     (copy,) = calls(after, "tl.tileop.ascend_copy")
-    assert tvm.sym.Analyzer().can_prove_equal(copy.args[1].args[0].indices[0], dst_origin)
+    assert tvm_tirx.sym.Analyzer().can_prove_equal(copy.args[1].args[0].indices[0], dst_origin)
     assert not nodes(after, ir.If)
 
-    target = tvm.target.Target("ascend")
+    target = tvm_tirx.target.Target("ascend")
     after["main"] = after["main"].with_attr("target", target)
     lowered = transform.AscendLowerTileOp()(after)
     (dma,) = calls(lowered, "tl.ascend_copy_gm_to_cbuf")
@@ -331,7 +332,7 @@ def test_matrix_tail_fills_only_valid_batches(batch_begin, staged):
         if staged:
             assert int(indices[0]) == 1
         first_batch = _subst(indices[-3], {loop.var: 0})
-        assert int(tvm.sym.Analyzer().simplify(first_batch)) == 1
+        assert int(tvm_tirx.sym.Analyzer().simplify(first_batch)) == 1
 
 
 @pytest.mark.parametrize("layout", ["k-contiguous", "mn-contiguous", "transpose-to-k-contiguous"])
@@ -346,7 +347,7 @@ def test_mx_dynamic_tail_guard_stays_inside_copy_task(layout, explicit_task):
     assert isinstance(guard, ir.If)
     assert guard.then_case.seq[0].value.op.name == "tl.tileop.fill"
     assert guard.else_case is None
-    analyzer = tvm.sym.Analyzer()
+    analyzer = tvm_tirx.sym.Analyzer()
     for k in (32, 33, 64, 65, 96, 127, 128):
         condition = _subst(guard.condition, {actual_k: k})
         expected = k % 64 != 0 if layout == "mn-contiguous" else (k + 31) // 32 < 2 * ((k + 63) // 64)

@@ -1,7 +1,7 @@
 """Explicit unrolling expands host-side loops and preserves vector-function loops."""
 
 import pytest
-import tvm_tirx as tvm
+import tvm_tirx
 from tvm_tirx import ir, tirx
 
 from tilelang.ascend import transform
@@ -18,7 +18,7 @@ def _loop(body, *, kind=ir.ForKind.UNROLLED, explicit=True, extent=2, step=None)
 
 def _apply(body, output):
     body_seq = body if isinstance(body, ir.SeqStmt) else ir.SeqStmt([body])
-    before = tvm.IRModule({"main": tirx.Function([output], body_seq)})
+    before = tvm_tirx.IRModule({"main": tirx.Function([output], body_seq)})
     return transform.UnrollLoopSkipVF()(before)
 
 

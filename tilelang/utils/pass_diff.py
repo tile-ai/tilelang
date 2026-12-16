@@ -48,11 +48,11 @@ _RESET = "\033[0m"
 
 def _to_mod(func_or_mod) -> IRModule:
     """Convert a tirx.Function or IRModule to IRModule."""
-    import tvm_tirx as tvm
+    import tvm_tirx
 
-    if isinstance(func_or_mod, tvm.IRModule):
+    if isinstance(func_or_mod, tvm_tirx.IRModule):
         return func_or_mod
-    return tvm.IRModule({"main": func_or_mod})
+    return tvm_tirx.IRModule({"main": func_or_mod})
 
 
 def _get_script(mod: IRModule) -> str:

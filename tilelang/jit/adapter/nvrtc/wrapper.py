@@ -17,7 +17,7 @@ from __future__ import annotations
 from typing import Any, ClassVar
 
 import tvm_ffi
-import tvm_tirx as tvm
+import tvm_tirx
 from tvm_tirx import IRModule, ir, tirx
 from tvm_tirx.target import Target
 
@@ -403,7 +403,7 @@ class TLNVRTCSourceWrapper(TLCUDASourceWrapper):
                 break
 
         desc_name_map: dict[str, str] = {}
-        desc_name_var_map: dict[str, tvm.tirx.Var] = {}
+        desc_name_var_map: dict[str, tvm_tirx.tirx.Var] = {}
         device_index = 0
         kernel_launch_code = """"""
         if has_l2_persistent_map:
@@ -531,7 +531,7 @@ class TLNVRTCSourceWrapper(TLCUDASourceWrapper):
 
         return PDL_SYNC_PY
 
-    def generate_tma_descriptor_args(self, desc_name_map: dict[str, str], desc_name_var_map: dict[str, tvm.tirx.Var]) -> str:
+    def generate_tma_descriptor_args(self, desc_name_map: dict[str, str], desc_name_var_map: dict[str, tvm_tirx.tirx.Var]) -> str:
         """Generate Python code to initialize TMA descriptors.
 
         TMA (Tensor Memory Accelerator) descriptors are opaque CUDA objects

@@ -1,7 +1,7 @@
 import tilelang as tl
 import tilelang.testing
 from tilelang import ir as tl_ir
-import tvm_tirx as tvm
+import tvm_tirx
 from tvm_tirx import ir, tirx
 
 
@@ -18,7 +18,7 @@ def _make_parallel_store(*, injective_indices: bool, varying_value: bool = True)
     body = ir.SeqStmt([ir.Bind(i, ti), ir.Bind(j, tj), store])
     body = ir.For(tj, 0, 128, 1, ir.ForKind.PARALLEL, body)
     body = ir.For(ti, 0, 32, 1, ir.ForKind.PARALLEL, body)
-    return tvm.IRModule.from_expr(tirx.Function([output], body))
+    return tvm_tirx.IRModule.from_expr(tirx.Function([output], body))
 
 
 def _verify(mod, capfd):
@@ -52,7 +52,7 @@ def _make_two_racy_stores():
     store_b = ir.TensorStore(out_b, [0], ti)
     body = ir.SeqStmt([store_a, store_b])
     body = ir.For(ti, 0, 32, 1, ir.ForKind.PARALLEL, body)
-    mod = tvm.IRModule.from_expr(tirx.Function([out_a, out_b], body))
+    mod = tvm_tirx.IRModule.from_expr(tirx.Function([out_a, out_b], body))
     return mod, store_a, store_b
 
 

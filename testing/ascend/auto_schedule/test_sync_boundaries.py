@@ -2,7 +2,7 @@
 
 import pytest
 import tvm_ffi
-import tvm_tirx as tvm
+import tvm_tirx
 from tilelang.ascend import transform
 from tvm_tirx import ir, tirx
 from testing.ascend._ir import copy, kernel, seq, statements
@@ -132,7 +132,7 @@ def test_narrow_child_handshake_cannot_replace_wider_parent_dependency():
             guards = [parent.condition for parent in parents if isinstance(parent, ir.If)]
             active = tirx.all(*guards) if guards else ir.const(True, "bool")
             active = tvm_ffi.structural_map(active, (ir.Var, lambda v: {p: ir.const(False, "bool"), q: ir.const(True, "bool")}.get(v, v)))
-            if tvm.sym.Analyzer().can_prove(active):
+            if tvm_tirx.sym.Analyzer().can_prove(active):
                 covering.append(call)
         assert covering, "The child-only ordering does not cover the parent access"
 

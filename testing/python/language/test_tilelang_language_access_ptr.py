@@ -1,17 +1,17 @@
 import tvm_ffi
 
 import tilelang
-import tvm_tirx as tvm
+import tvm_tirx
 import tilelang.language as T
 import tilelang.transform
 
-ir = tvm.ir
-sym = tvm.sym
-tirx = tvm.tirx
-op = tvm.ir.op
-Axis = tvm.tirx.layout.Axis
-Iter = tvm.tirx.layout.Iter
-TileLayout = tvm.tirx.layout.TileLayout
+ir = tvm_tirx.ir
+sym = tvm_tirx.sym
+tirx = tvm_tirx.tirx
+op = tvm_tirx.ir.op
+Axis = tvm_tirx.tirx.layout.Axis
+Iter = tvm_tirx.tirx.layout.Iter
+TileLayout = tvm_tirx.tirx.layout.TileLayout
 
 
 def test_access_ptr_builds_tl_access_ptr_from_bufferload_1d():
@@ -68,7 +68,7 @@ def test_lower_access_ptr_rewrites_to_address_of():
     ptr = T.access_ptr(load, "w", 4, 5)
 
     func = tirx.Function([buf], ir.SeqStmt([ir.Evaluate(ptr)]), ir.PrimType("void"), ir.DictAttrs({"global_symbol": "main"}))
-    mod = tvm.IRModule.from_expr(func)
+    mod = tvm_tirx.IRModule.from_expr(func)
     lowered = tilelang.transform.LowerAccessPtr()(mod)
 
     calls: list[ir.Call] = []
@@ -94,7 +94,7 @@ def test_lower_access_ptr_reinterpreted_preserves_buffer_element_offset():
     ptr = ir.Call(op.Op.get("tl.access_ptr"), [load, ir.IntImm("int32", 1), ir.IntImm("int32", 1)], ty=reinterp_ty)
 
     func = tirx.Function([buf], ir.SeqStmt([ir.Evaluate(ptr)]), ir.PrimType("void"), ir.DictAttrs({"global_symbol": "main"}))
-    mod = tvm.IRModule.from_expr(func)
+    mod = tvm_tirx.IRModule.from_expr(func)
     lowered = tilelang.transform.LowerAccessPtr()(mod)
 
     calls = []
@@ -114,7 +114,7 @@ def test_lower_access_ptr_form2_ptr_byte_offset():
     ptr = ir.Call(op.Op.get("tl.access_ptr"), [base, ir.IntImm("int32", 20), ir.IntImm("int32", 2)], ty=buf.data.ty)
 
     func = tirx.Function([buf], ir.SeqStmt([ir.Evaluate(ptr)]), ir.PrimType("void"), ir.DictAttrs({"global_symbol": "main"}))
-    mod = tvm.IRModule.from_expr(func)
+    mod = tvm_tirx.IRModule.from_expr(func)
     lowered = tilelang.transform.LowerAccessPtr()(mod)
 
     calls = []

@@ -9,16 +9,16 @@ from such loops so they lower as plain sequential loops.
 
 import tvm_ffi
 
-import tvm_tirx as tvm
+import tvm_tirx
 import tilelang as tl
 import tilelang.testing
 import tilelang.language as T
 
-ir, tirx = tvm.ir, tvm.tirx
+ir, tirx = tvm_tirx.ir, tvm_tirx.tirx
 
-sm89_target = tvm.target.Target({"kind": "cuda", "arch": "sm_89"})
+sm89_target = tvm_tirx.target.Target({"kind": "cuda", "arch": "sm_89"})
 # Warp specialization needs TMA (sm_90+); used for the ordering tests below.
-sm90_target = tvm.target.Target({"kind": "cuda", "arch": "sm_90"})
+sm90_target = tvm_tirx.target.Target({"kind": "cuda", "arch": "sm_90"})
 _AUTO_WS_CONFIG = {tl.PassConfigKey.TL_ENABLE_AUTO_WARP_SPECIALIZATION.value: "role_based"}
 
 
@@ -27,8 +27,8 @@ def _run_prologue(func, target=sm90_target, pass_config=None):
     # pipeline planning) and returns the lowered function as a string.
     from tilelang.cuda.pipeline import CUDAPassPipelineBodyPrologue
 
-    mod = tvm.IRModule.from_expr(func.with_attr("global_symbol", "main"))
-    with tvm.transform.PassContext(config=pass_config or {}):
+    mod = tvm_tirx.IRModule.from_expr(func.with_attr("global_symbol", "main"))
+    with tvm_tirx.transform.PassContext(config=pass_config or {}):
         mod = CUDAPassPipelineBodyPrologue(mod, target)
     return str(mod["main"])
 
@@ -101,7 +101,7 @@ def _make_nested_break():
 
 
 def _run(func, target=sm89_target):
-    mod = tvm.IRModule.from_expr(func.with_attr("global_symbol", "main"))
+    mod = tvm_tirx.IRModule.from_expr(func.with_attr("global_symbol", "main"))
     mod = tirx.transform.BindTarget(target)(mod)
     mod = tl.transform.IfStmtBinding()(mod)
     mod = tl.transform.DisablePipelineForIrregularLoop()(mod)

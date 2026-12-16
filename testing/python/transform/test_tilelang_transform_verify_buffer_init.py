@@ -5,7 +5,7 @@ import tilelang
 import tilelang as tl
 import tilelang.language as T
 import tilelang.testing
-import tvm_tirx as tvm
+import tvm_tirx
 
 BC, BK, NB = 16, 64, 16
 MESSAGE = "Buffer read before initialization"
@@ -53,7 +53,7 @@ def _gemm_kernel(init_mode):
 
 def _verify(func, capfd):
     """Run the pass on ``func`` and return whatever it wrote to stderr."""
-    mod = tvm.IRModule.from_expr(func)
+    mod = tvm_tirx.IRModule.from_expr(func)
     tl.transform.VerifyBufferInit()(mod)
     return capfd.readouterr().err
 

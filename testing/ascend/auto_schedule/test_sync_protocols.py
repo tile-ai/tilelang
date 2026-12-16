@@ -11,7 +11,7 @@ from collections import defaultdict
 
 import pytest
 import tvm_ffi
-import tvm_tirx as tvm
+import tvm_tirx
 from tilelang.ascend import transform
 from tvm_tirx import ir, tirx
 
@@ -365,7 +365,7 @@ def test_guarded_read_history_and_sync_placement(case, bind_guards):
         and stmt.value.op.name == "tl.tileop.ascend_copy"
         and stmt.value.args[1].args[0].source.name == "C"
     ]
-    analyzer = tvm.sym.Analyzer()
+    analyzer = tvm_tirx.sym.Analyzer()
     assert reader_guards
     guarded_syncs = 0
     for stmt, parents in in_loop:
@@ -400,7 +400,7 @@ def test_guarded_read_history_and_sync_placement(case, bind_guards):
                     lambda v, k, target=func.params[-1], value=value: value if k == tvm_ffi.DefRegionKind.NONE and v.same_as(target) else v,
                 ),
             )
-        streams = _streams(tvm.IRModule({"main": func.with_body(body)}), counters)
+        streams = _streams(tvm_tirx.IRModule({"main": func.with_body(body)}), counters)
         _check_all_interleavings(streams)
         commands = [command for stream in streams.values() for command in stream]
         writes = sum(command[0] == "copy" and command[1][0] == "A" for command in commands)
@@ -422,7 +422,7 @@ def test_write_only_dma_ring_fences_slot_reuse_and_completion():
             annotations=node.annotations,
         )
 
-    before = tvm.IRModule({"main": before["main"].with_body(tvm_ffi.structural_map(before["main"].body, (ir.For, remove_reader)))})
+    before = tvm_tirx.IRModule({"main": before["main"].with_body(tvm_ffi.structural_map(before["main"].body, (ir.For, remove_reader)))})
     after, counters = _physical(before)
     assert not calls(after, "tl.ascend_set_flag")
     # One guarded barrier before ring wrap, plus a final completion barrier.
@@ -437,7 +437,7 @@ def test_irregular_refresh_is_not_interpreted_as_an_iteration_distance():
     def mutate(node):
         return ir.If(tirx.any(i == 0, i == 1, i == 5), node.then_case, None)
 
-    before = tvm.IRModule({"main": before["main"].with_body(tvm_ffi.structural_map(before["main"].body, (ir.If, mutate)))})
+    before = tvm_tirx.IRModule({"main": before["main"].with_body(tvm_ffi.structural_map(before["main"].body, (ir.If, mutate)))})
     _check_all_interleavings(_streams(*_physical(before)))
 
 
@@ -750,7 +750,7 @@ def test_interleaved_update_with_an_ordinary_ring(ordinary_mode, versions):
             node.var, node.begin, node.end, node.step, node.kind, seq(*body[:2], *body[3:], *body[2:]), annotations=node.annotations
         )
 
-    before = tvm.IRModule({"main": before["main"].with_body(tvm_ffi.structural_map(before["main"].body, (ir.For, interleave)))})
+    before = tvm_tirx.IRModule({"main": before["main"].with_body(tvm_ffi.structural_map(before["main"].body, (ir.For, interleave)))})
     _check_all_interleavings(_streams(*_physical(before), coalesce_allocations=True))
 
 

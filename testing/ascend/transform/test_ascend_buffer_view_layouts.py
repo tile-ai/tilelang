@@ -3,7 +3,7 @@
 import pytest
 import tilelang
 import tilelang.testing
-import tvm_tirx as tvm
+import tvm_tirx
 from tvm_tirx import ir, tirx
 from tilelang.ascend import language as T, transform
 from tilelang.layout import Fragment, Layout, make_ascend_major_k_layout, make_ascend_major_mn_layout
@@ -204,7 +204,7 @@ def test_typed_pointers_use_each_view_layout_and_one_storage():
             stride = stride * dim
         return offset
 
-    analyzer = tvm.sym.Analyzer()
+    analyzer = tvm_tirx.sym.Analyzer()
     assert analyzer.can_prove_equal(_linear_offset(loads[0]), 3 * 16 + 5)
     assert analyzer.can_prove_equal(_linear_offset(loads[1]), 5 * 8 + 3)
 

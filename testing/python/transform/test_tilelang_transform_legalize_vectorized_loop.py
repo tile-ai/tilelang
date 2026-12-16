@@ -1,7 +1,7 @@
 import pytest
 import torch
 
-import tvm_tirx as tvm
+import tvm_tirx
 import tilelang as tl
 import tilelang.language as T
 import tilelang.testing
@@ -40,10 +40,10 @@ def vectorize_access_legalize(M: int = 64, N: int = 64):
 
 def assert_vectorize_access(M: int = 64, N: int = 64):
     func, expected = vectorize_access_legalize(M, N)
-    mod = tvm.IRModule({func.attrs["global_symbol"]: func})
-    mod = tvm.tirx.transform.BindTarget(tvm.target.Target("cuda"))(mod)
+    mod = tvm_tirx.IRModule({func.attrs["global_symbol"]: func})
+    mod = tvm_tirx.tirx.transform.BindTarget(tvm_tirx.target.Target("cuda"))(mod)
     transformed = tl.transform.LegalizeVectorizedLoop()(mod)
-    tvm.ir.assert_structural_equal(transformed["main"].body, expected.body, True)
+    tvm_tirx.ir.assert_structural_equal(transformed["main"].body, expected.body, True)
 
 
 def test_vectorize_access():
@@ -69,22 +69,22 @@ def test_vectorized_nonzero_min_uses_aligned_vector_width():
             for vec in T.vectorized(2):
                 B[2 + (value_outer * 2 + vec)] = A[2 + (value_outer * 2 + vec)] + 1
 
-    mod = tvm.IRModule.from_expr(before)
-    mod = tvm.tirx.transform.BindTarget(tvm.target.Target("cuda"))(mod)
+    mod = tvm_tirx.IRModule.from_expr(before)
+    mod = tvm_tirx.tirx.transform.BindTarget(tvm_tirx.target.Target("cuda"))(mod)
     transformed = tl.transform.LegalizeVectorizedLoop()(mod)
-    tvm.ir.assert_structural_equal(transformed["before"].body, expected.body, True)
+    tvm_tirx.ir.assert_structural_equal(transformed["before"].body, expected.body, True)
 
 
 @tilelang.testing.requires_cuda
 def test_vectorized_split_preserves_large_int64_extent():
-    tir = tvm.tirx
+    tir = tvm_tirx.tirx
     start, extent = 2, 1 << 32
     a = ir.Var("A", tir.TensorType((start + extent,), "int32"))
     i = ir.Var("i", "int64")
     body = ir.SeqStmt([ir.TensorStore(a, [i], ir.TensorLoad(a, [i]) + 1)])
     loop = ir.For(i, start, start + extent, ir.IntImm("int64", 1), ir.ForKind.VECTORIZED, body)
     func = tir.Function([a], ir.SeqStmt([loop])).with_attr("global_symbol", "main")
-    mod = tvm.tirx.transform.BindTarget(tvm.target.Target("cuda"))(tvm.IRModule.from_expr(func))
+    mod = tvm_tirx.tirx.transform.BindTarget(tvm_tirx.target.Target("cuda"))(tvm_tirx.IRModule.from_expr(func))
     mod = tl.transform.LegalizeVectorizedLoop()(mod)
     loops = collect_nodes(mod["main"].body, ir.For)
     assert len(loops) == 2
@@ -115,8 +115,8 @@ def _guarded_cast_store(memory_guard):
 @tilelang.testing.requires_cuda
 @pytest.mark.parametrize("memory_guard", [True, False])
 def test_guarded_cast_store_vector_width(memory_guard):
-    mod = tvm.IRModule.from_expr(_guarded_cast_store(memory_guard))
-    mod = tvm.tirx.transform.BindTarget(tvm.target.Target({"kind": "cuda", "arch": "sm_100"}))(mod)
+    mod = tvm_tirx.IRModule.from_expr(_guarded_cast_store(memory_guard))
+    mod = tvm_tirx.tirx.transform.BindTarget(tvm_tirx.target.Target({"kind": "cuda", "arch": "sm_100"}))(mod)
     mod = tl.transform.DecoupleTypeCast()(mod)
     mod = tl.transform.LegalizeVectorizedLoop()(mod)
 
@@ -134,7 +134,7 @@ def test_guarded_cast_store_vector_width(memory_guard):
 
 
 def _conditional_store_with_int64_guard(kind, in_dtype, group_size, bind_condition=False):
-    tir = tvm.tirx
+    tir = tvm_tirx.tirx
     a = ir.Var("A", tir.TensorType((32,), in_dtype))
     out = ir.Var("Out", tir.TensorType((32,), "bfloat16"))
     local = ir.Var("local", tir.TensorType((32,), in_dtype, "local"))
@@ -175,8 +175,8 @@ def _conditional_store_with_int64_guard(kind, in_dtype, group_size, bind_conditi
 @pytest.mark.parametrize("in_dtype,group_size,width", [("bfloat16", 16, 16), ("bfloat16", 8, 8), ("float32", 16, 8)])
 def test_uniform_int64_guard_preserves_data_vector_width(kind, in_dtype, group_size, width, bind_condition):
     func = _conditional_store_with_int64_guard(kind, in_dtype, group_size, bind_condition=bind_condition)
-    mod = tvm.IRModule.from_expr(func)
-    mod = tvm.tirx.transform.BindTarget(tvm.target.Target({"kind": "cuda", "arch": "sm_100"}))(mod)
+    mod = tvm_tirx.IRModule.from_expr(func)
+    mod = tvm_tirx.tirx.transform.BindTarget(tvm_tirx.target.Target({"kind": "cuda", "arch": "sm_100"}))(mod)
     if in_dtype == "bfloat16":
         mod = tl.transform.DecoupleTypeCast()(mod)
     mod = tl.transform.LegalizeVectorizedLoop()(mod)
@@ -187,11 +187,11 @@ def test_uniform_int64_guard_preserves_data_vector_width(kind, in_dtype, group_s
 
 
 def test_vector_predicate_keeps_condition_cast_constraint():
-    if "ascend" not in tvm.target.Target.list_kinds():
+    if "ascend" not in tvm_tirx.target.Target.list_kinds():
         pytest.skip("Ascend target is not enabled")
     func = _conditional_store_with_int64_guard("select", "bfloat16", 16)
-    mod = tvm.IRModule.from_expr(func)
-    mod = tvm.tirx.transform.BindTarget(tvm.target.Target({"kind": "ascend", "max_vector_bits": 256}))(mod)
+    mod = tvm_tirx.IRModule.from_expr(func)
+    mod = tvm_tirx.tirx.transform.BindTarget(tvm_tirx.target.Target({"kind": "ascend", "max_vector_bits": 256}))(mod)
     mod = tl.transform.LegalizeVectorizedLoop()(mod)
     widths = [int(node.end - node.begin) for node in collect_nodes(mod["main"].body, ir.For) if node.kind == ir.ForKind.VECTORIZED]
     # A target with lane-wise predicates can vectorize the condition itself.
@@ -200,7 +200,7 @@ def test_vector_predicate_keeps_condition_cast_constraint():
 
 @pytest.mark.parametrize("rbits_group", [1, 4, 16])
 def test_condition_cast_preserves_rbits_grouping(rbits_group):
-    tir = tvm.tirx
+    tir = tvm_tirx.tirx
     a = ir.Var("A", tir.TensorType((16,), "bfloat16"))
     out = ir.Var("Out", tir.TensorType((16,), "bfloat16"))
     i = ir.Var("i", "int32")
@@ -213,8 +213,8 @@ def test_condition_cast_preserves_rbits_grouping(rbits_group):
     )
     body = ir.SeqStmt([ir.If(rounded > ir.const(0, "bfloat16"), ir.SeqStmt([ir.TensorStore(out, [i], ir.TensorLoad(a, [i]))]), None)])
     func = tir.Function([a, out, value], ir.SeqStmt([ir.For(i, 0, 16, 1, ir.ForKind.VECTORIZED, body)])).with_attr("global_symbol", "main")
-    mod = tvm.IRModule.from_expr(func)
-    mod = tvm.tirx.transform.BindTarget(tvm.target.Target({"kind": "cuda", "arch": "sm_100a"}))(mod)
+    mod = tvm_tirx.IRModule.from_expr(func)
+    mod = tvm_tirx.tirx.transform.BindTarget(tvm_tirx.target.Target({"kind": "cuda", "arch": "sm_100a"}))(mod)
     mod = tl.transform.LegalizeVectorizedLoop()(mod)
     widths = [int(node.end - node.begin) for node in collect_nodes(mod["main"].body, ir.For) if node.kind == ir.ForKind.VECTORIZED]
     # A scalar data operand does not make lane-dependent rounding bits uniform.

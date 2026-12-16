@@ -10,7 +10,7 @@ import pytest
 import tilelang
 import tilelang.language as T
 import tilelang.testing
-import tvm_tirx as tvm
+import tvm_tirx
 from tilelang.ir import (
     get_buffer_span,
     get_stmt_span,
@@ -61,7 +61,7 @@ def _stmt_span_lines(func) -> dict[int, list[str]]:
             assert loc[0] == __file__
             lines.setdefault(loc[1], []).append(type(node).__name__)
 
-    tvm_ffi.structural_walk(func.body, (tvm.ir.Stmt, visit))
+    tvm_ffi.structural_walk(func.body, (tvm_tirx.ir.Stmt, visit))
     return lines
 
 
@@ -69,13 +69,13 @@ def _alloc_buffer_span_lines(func) -> dict[int, list[str]]:
     lines: dict[int, list[str]] = {}
 
     def visit(node):
-        if tvm.tirx.is_tensor_var(node.var):
+        if tvm_tirx.tirx.is_tensor_var(node.var):
             loc = span_to_location(get_buffer_span(node.var))
             if loc is not None:
                 assert loc[0] == __file__
                 lines.setdefault(loc[1], []).append(node.var.name)
 
-    tvm_ffi.structural_walk(func.body, (tvm.ir.Bind, visit))
+    tvm_ffi.structural_walk(func.body, (tvm_tirx.ir.Bind, visit))
     return lines
 
 
@@ -106,7 +106,7 @@ def test_span_disabled(monkeypatch):
 
 
 def test_span_not_in_structural_equal(monkeypatch):
-    assert_structural_equal = tvm.ir.assert_structural_equal
+    assert_structural_equal = tvm_tirx.ir.assert_structural_equal
 
     func_on = _make_kernel()
     monkeypatch.setenv("TILELANG_ENABLE_IR_SPAN", "0")
@@ -277,7 +277,7 @@ def _make_eager_jit_buffers():
 
 def test_eager_jit_param_and_empty_buffer_spans():
     func = _make_eager_jit_buffers()
-    locations = {buf.name: span_to_location(get_buffer_span(buf)) for buf in func.params if tvm.tirx.is_tensor_var(buf)}
+    locations = {buf.name: span_to_location(get_buffer_span(buf)) for buf in func.params if tvm_tirx.tirx.is_tensor_var(buf)}
     assert locations["A"] == (__file__, _marker_line("span_marker_eager_param"))
     assert locations["C"] == (__file__, _marker_line("span_marker_eager_empty"))
 

@@ -1,5 +1,5 @@
 import tilelang.language as T
-import tvm_tirx as tvm
+import tvm_tirx
 import tilelang.testing
 import tilelang as tl
 import pytest
@@ -82,22 +82,22 @@ def test_view_shape_mismatch():
 def test_view_subbyte_dtype_change():
     import tvm_ffi
 
-    IRBuilder = tvm.script.ir_builder.IRBuilder
-    T_ib = tvm.script.ir_builder.tirx
+    IRBuilder = tvm_tirx.script.ir_builder.IRBuilder
+    T_ib = tvm_tirx.script.ir_builder.tirx
 
     with IRBuilder() as ib, T_ib.function():
-        A = T_ib.arg_("A", tvm.tirx.TensorType((16, 32), "float4_e2m1fn", "global"))
+        A = T_ib.arg_("A", tvm_tirx.tirx.TensorType((16, 32), "float4_e2m1fn", "global"))
         A_viewed = T.view(A, (16, 16), dtype=T.uint8)
-        T_ib.func_ret_type_(tvm.ir.PrimType("void"))
+        T_ib.func_ret_type_(tvm_tirx.ir.PrimType("void"))
     func = ib.get()
     assert str(A_viewed.dtype) == "uint8"
     assert tuple(int(dim) for dim in A_viewed.shape) == (16, 16)
     decl_binds = []
-    tvm_ffi.structural_walk(func.body, (tvm.ir.Bind, lambda b: decl_binds.append(b)))
+    tvm_ffi.structural_walk(func.body, (tvm_tirx.ir.Bind, lambda b: decl_binds.append(b)))
     assert len(decl_binds) == 1
     assert decl_binds[0].var.same_as(A_viewed)
-    assert decl_binds[0].value.op.same_as(tvm.ir.Op.get("tirx.decl_tensor"))
-    tvm.ir.assert_structural_equal(decl_binds[0].value.args[0], A.data)
+    assert decl_binds[0].value.op.same_as(tvm_tirx.ir.Op.get("tirx.decl_tensor"))
+    tvm_tirx.ir.assert_structural_equal(decl_binds[0].value.args[0], A.data)
 
 
 def fp4_to_uint8_view_test(rows_per_cta=16, mask_k=256):

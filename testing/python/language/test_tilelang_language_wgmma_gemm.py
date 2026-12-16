@@ -3,10 +3,10 @@ import pytest
 import tilelang
 import tilelang.language as T
 import tilelang.testing
-import tvm_tirx as tvm
+import tvm_tirx
 from tilelang.layout import SwizzleMode
 
-ir, tirx = tvm.ir, tvm.tirx
+ir, tirx = tvm_tirx.ir, tvm_tirx.tirx
 from tilelang.layout.swizzle import (
     make_full_bank_swizzled_layout,
     make_half_bank_swizzled_layout,

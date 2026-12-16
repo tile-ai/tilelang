@@ -2,7 +2,7 @@ from __future__ import annotations
 from dataclasses import dataclass
 import logging
 import tvm_ffi
-import tvm_tirx as tvm
+import tvm_tirx
 from tvm_tirx import ir, tirx
 from tilelang.language.dtypes import get_tvm_dtype
 
@@ -25,7 +25,7 @@ class DeviceInfo:
         import torch
 
         if torch.version.hip is not None:
-            dev = tvm.runtime.rocm(0)
+            dev = tvm_tirx.runtime.rocm(0)
             if not dev.exist:
                 raise RuntimeError("Cannot find HIP device 0.")
             return cls(
@@ -74,7 +74,7 @@ class Analyzer:
             device: Optional target device information (defaults to current device).
         """
         if isinstance(fn, tirx.Function):
-            self.fn = tvm.IRModule({"main": fn})
+            self.fn = tvm_tirx.IRModule({"main": fn})
         else:
             self.fn = fn
         self.device = DeviceInfo.from_current_device() if device is None else device

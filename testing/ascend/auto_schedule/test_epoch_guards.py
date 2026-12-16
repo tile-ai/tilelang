@@ -2,7 +2,7 @@
 
 import pytest
 import tvm_ffi
-import tvm_tirx as tvm
+import tvm_tirx
 from tilelang.ascend import transform
 from tvm_tirx import ir, tirx
 from testing.ascend._ir import copy, kernel, nodes, seq, statements
@@ -56,7 +56,9 @@ def test_guard_equivalence_preserves_storage_epochs(relation, share_clock):
         ]
         assert len(updates) == 1
         expected = owner.annotations["tl.storage_epoch_guard_map"][storage]
-        assert any(isinstance(parent, ir.If) and tvm.sym.Analyzer().can_prove_equal(parent.condition, expected) for parent in updates[0][1])
+        assert any(
+            isinstance(parent, ir.If) and tvm_tirx.sym.Analyzer().can_prove_equal(parent.condition, expected) for parent in updates[0][1]
+        )
 
 
 @pytest.mark.parametrize("case", ["inner-guard", "mutated-bound"])
@@ -86,7 +88,7 @@ def test_nested_condition_cannot_escape_into_outer_epoch(case):
     )
     after = transform.PrepareMultiBuffer()(before)
     (owner,) = [loop for loop in nodes(after, ir.For) if loop.var.same_as(i)]
-    assert tvm.sym.Analyzer().can_prove(owner.annotations["tl.storage_epoch_guard_map"][ub])
+    assert tvm_tirx.sym.Analyzer().can_prove(owner.annotations["tl.storage_epoch_guard_map"][ub])
     clock = owner.annotations["tl.multi_buffer_counter_map"][ub]
     advances = [
         (stmt, parents)
@@ -114,7 +116,7 @@ def test_lexical_epoch_guard_is_available_at_first_access(case):
     (loop,) = nodes(after, ir.For)
     guard = loop.annotations["tl.storage_epoch_guard_map"].get(ub, ir.const(True, "bool"))
     expected = tirx.Or(p, q) if case == "union" else ir.const(True, "bool")
-    assert tvm.sym.Analyzer().can_prove_equal(guard, expected)
+    assert tvm_tirx.sym.Analyzer().can_prove_equal(guard, expected)
 
 
 @pytest.mark.parametrize("mode, owners", [("auto", 1), ("counter", 1), ("auto", 2)])

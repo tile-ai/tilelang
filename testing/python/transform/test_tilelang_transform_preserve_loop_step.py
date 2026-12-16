@@ -4,7 +4,7 @@ import numpy as np
 import tvm_ffi
 
 import tilelang as tl
-import tvm_tirx as tvm
+import tvm_tirx
 from tvm_tirx import ir, prim, tirx
 
 
@@ -21,10 +21,10 @@ def test_lower_opaque_block_preserves_non_unit_loop_step():
     )
     before = tirx.Function([output_buffer], ir.SeqStmt([loop])).with_attr("global_symbol", "main")
 
-    mod = tl.transform.LowerOpaqueBlock()(tvm.IRModule.from_expr(before))
-    executable = tvm.compile(mod["main"], target="c").jit(options=["-std=c++17"])
+    mod = tl.transform.LowerOpaqueBlock()(tvm_tirx.IRModule.from_expr(before))
+    executable = tvm_tirx.compile(mod["main"], target="c").jit(options=["-std=c++17"])
 
-    output = tvm.runtime.tensor(np.zeros(6, dtype="int32"))
+    output = tvm_tirx.runtime.tensor(np.zeros(6, dtype="int32"))
     executable["main"](output)
 
     np.testing.assert_array_equal(
@@ -50,10 +50,10 @@ def test_unroll_loop_preserves_non_unit_loop_step(rng, explicit):
     )
     before = tirx.Function([output_buffer], ir.SeqStmt([loop])).with_attr("global_symbol", "main")
 
-    mod = tl.transform.UnrollLoop()(tvm.IRModule.from_expr(before))
-    executable = tvm.compile(mod["main"], target="c").jit(options=["-std=c++17"])
+    mod = tl.transform.UnrollLoop()(tvm_tirx.IRModule.from_expr(before))
+    executable = tvm_tirx.compile(mod["main"], target="c").jit(options=["-std=c++17"])
 
-    output = tvm.runtime.tensor(np.zeros(8, dtype="int32"))
+    output = tvm_tirx.runtime.tensor(np.zeros(8, dtype="int32"))
     executable["main"](output)
 
     np.testing.assert_array_equal(
@@ -76,10 +76,10 @@ def test_unroll_loop_preserves_empty_non_unit_loop():
     )
     before = tirx.Function([output_buffer], ir.SeqStmt([loop])).with_attr("global_symbol", "main")
 
-    mod = tl.transform.UnrollLoop()(tvm.IRModule.from_expr(before))
-    executable = tvm.compile(mod["main"], target="c").jit(options=["-std=c++17"])
+    mod = tl.transform.UnrollLoop()(tvm_tirx.IRModule.from_expr(before))
+    executable = tvm_tirx.compile(mod["main"], target="c").jit(options=["-std=c++17"])
 
-    output = tvm.runtime.tensor(np.zeros(1, dtype="int32"))
+    output = tvm_tirx.runtime.tensor(np.zeros(1, dtype="int32"))
     executable["main"](output)
 
     np.testing.assert_array_equal(output.numpy(), np.zeros(1, dtype="int32"))
@@ -100,12 +100,12 @@ def _build_loop_source(backend, start, stop, step, kind, unroll_factor=None, lex
     func = tirx.Function(params, ir.SeqStmt([body]))
     func = func.with_attr("global_symbol", "loop_step")
     func = func.with_attr("calling_conv", ir.CallingConv.DEVICE_KERNEL_LAUNCH)
-    mod = tvm.IRModule({"loop_step": func})
+    mod = tvm_tirx.IRModule({"loop_step": func})
     build = tvm_ffi.get_global_func(f"target.build.tilelang_{backend}_without_compile", allow_missing=True)
     if build is None:
         pytest.skip(f"TileLang was built without the {backend} code generator")
     target_config = {"kind": "cuda", "arch": "sm_80"} if backend == "cuda" else {"kind": "hip", "mcpu": "gfx942"}
-    return build(mod, tvm.target.Target(target_config)).inspect_source()
+    return build(mod, tvm_tirx.target.Target(target_config)).inspect_source()
 
 
 @pytest.mark.parametrize("backend", ["cuda", "hip"])

@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 import tvm_ffi
-import tvm_tirx as tvm
+import tvm_tirx
 from tvm_tirx import ir
 from tvm_tirx.ir import Bind, Call, DictAttrs, Evaluate, Op, PtrType, SeqStmt, Var
 from tvm_tirx.tirx import Function
@@ -36,20 +36,20 @@ def test_cuda_codegen_bind_ptr_void_tensor_access_ptr():
 
 def test_c_and_c_host_codegen_bind_ptr_void():
     """C and C-host codegens emit valid void* bindings for Ptr(Void)."""
-    ptr_i32_ty = PtrType(ir.PrimType("int32"), tvm.runtime.MemoryScope("global"))
+    ptr_i32_ty = PtrType(ir.PrimType("int32"), tvm_tirx.runtime.MemoryScope("global"))
     out_buf = Var("out", ptr_i32_ty)
-    ptr_void_ty = PtrType(ir.PrimType("void"), tvm.runtime.MemoryScope("global"))
+    ptr_void_ty = PtrType(ir.PrimType("void"), tvm_tirx.runtime.MemoryScope("global"))
     p_var = Var("p_void", ptr_void_ty)
     c_ptr = Call(Op.get("tirx.call_extern"), [ir.StringImm("my_ptr_fn")], ty=ptr_void_ty)
     func = Function(
         [out_buf],
         SeqStmt([Bind(p_var, c_ptr), Evaluate(p_var)]),
         ir.PrimType("void"),
-        DictAttrs({"global_symbol": "f_void_ptr", "target": tvm.target.Target("c")}),
+        DictAttrs({"global_symbol": "f_void_ptr", "target": tvm_tirx.target.Target("c")}),
     )
-    mod = tvm.IRModule({"f_void_ptr": func})
-    c_src = tvm_ffi.get_global_func("target.build.tilelang_c")(mod, tvm.target.Target("c")).inspect_source()
-    h_src = tvm_ffi.get_global_func("target.build.tilelang_c_host")(mod, tvm.target.Target("c")).inspect_source()
+    mod = tvm_tirx.IRModule({"f_void_ptr": func})
+    c_src = tvm_ffi.get_global_func("target.build.tilelang_c")(mod, tvm_tirx.target.Target("c")).inspect_source()
+    h_src = tvm_ffi.get_global_func("target.build.tilelang_c_host")(mod, tvm_tirx.target.Target("c")).inspect_source()
     assert "void* p_void" in c_src
     assert "void* p_void" in h_src
 

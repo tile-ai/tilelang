@@ -4,7 +4,7 @@ import tilelang
 import tilelang.language as T
 import tilelang.testing
 import tvm_ffi
-import tvm_tirx as tvm
+import tvm_tirx
 
 
 @tilelang.jit
@@ -80,21 +80,21 @@ def _check_nonzero_min_nested_guards_staging(target, device):
 
     # Preserve the nested guards until decoupling; earlier simplification could
     # otherwise hide a missing guard in either generated copy direction.
-    mod = tilelang.transform.DecoupleTypeCast()(tvm.IRModule.from_expr(main))
-    analyzer = tvm.sym.Analyzer()
-    ctx = tvm.sym.ConstraintContext()
+    mod = tilelang.transform.DecoupleTypeCast()(tvm_tirx.IRModule.from_expr(main))
+    analyzer = tvm_tirx.sym.Analyzer()
+    ctx = tvm_tirx.sym.ConstraintContext()
 
     def bind_loop(node):
-        if isinstance(node, tvm.ir.For):
-            ctx.append(tvm.sym.RangeConstraint(node.var, tvm.ir.Range(node.begin, node.end)))
+        if isinstance(node, tvm_tirx.ir.For):
+            ctx.append(tvm_tirx.sym.RangeConstraint(node.var, tvm_tirx.ir.Range(node.begin, node.end)))
 
     tvm_ffi.structural_walk(mod["main"].body, bind_loop)
     analyzer.sync_constraint_context(ctx)
     buffers = {}
 
     def check_staging(node):
-        if isinstance(node, (tvm.ir.TensorLoad, tvm.ir.TensorStore)):
-            buf = node.source if isinstance(node, tvm.ir.TensorLoad) else node.dest
+        if isinstance(node, (tvm_tirx.ir.TensorLoad, tvm_tirx.ir.TensorStore)):
+            buf = node.source if isinstance(node, tvm_tirx.ir.TensorLoad) else node.dest
             if "_local_cast" in buf.name:
                 buffers[buf.name.split("_local_cast")[0]] = [int(dim) for dim in buf.shape]
                 for index, extent in zip(node.indices, buf.shape, strict=True):

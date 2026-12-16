@@ -1,6 +1,6 @@
 from itertools import product
 
-import tvm_tirx as tvm
+import tvm_tirx
 import tvm_ffi
 import pytest
 import tilelang.testing
@@ -74,7 +74,7 @@ def matmul(
 )
 def test_gemm_wmma_shared_layout_loads(in_dtype, wmma_dtype, a_linear, b_linear):
     """Check physical LDS addresses and lane ownership for both operands."""
-    target = tvm.target.Target({"kind": "hip", "mcpu": "gfx1200"})
+    target = tvm_tirx.target.Target({"kind": "hip", "mcpu": "gfx1200"})
     program = matmul(
         16,
         32,
@@ -92,7 +92,7 @@ def test_gemm_wmma_shared_layout_loads(in_dtype, wmma_dtype, a_linear, b_linear)
         a_layout=make_linear_layout if a_linear else None,
         b_layout=make_linear_layout if b_linear else None,
     )
-    with tvm.transform.PassContext(opt_level=3):
+    with tvm_tirx.transform.PassContext(opt_level=3):
         artifact = tilelang.lower(program, target=target)
     _check_wmma_shared_layout_loads(artifact, wmma_dtype, a_linear, b_linear)
 
@@ -104,16 +104,16 @@ def _check_wmma_shared_layout_loads(artifact, wmma_dtype, a_linear, b_linear):
     thread_vars = []
 
     def visit(node):
-        if isinstance(node, tvm.ir.For):
+        if isinstance(node, tvm_tirx.ir.For):
             domains[node.var] = range(int(node.begin), int(node.end))
-        elif isinstance(node, tvm.ir.RegionStmt) and str(getattr(node.op, "name", "")) == "tirx.launch_thread":
+        elif isinstance(node, tvm_tirx.ir.RegionStmt) and str(getattr(node.op, "name", "")) == "tirx.launch_thread":
             if str(node.args[0].value) == "threadIdx.x":
                 thread_var = node.body_params[0]
                 thread_vars.append(thread_var)
                 domains[thread_var] = range(int(node.args[1]))
-        elif isinstance(node, tvm.ir.TensorStore):
+        elif isinstance(node, tvm_tirx.ir.TensorStore):
             stores.append(node)
-        elif isinstance(node, tvm.ir.Call) and node.op == tvm.ir.Op.get("tl.tvm_rdna_wmma"):
+        elif isinstance(node, tvm_tirx.ir.Call) and node.op == tvm_tirx.ir.Op.get("tl.tvm_rdna_wmma"):
             wmma_calls.append(node)
 
     for func in artifact.device_mod.functions.values():
@@ -125,7 +125,7 @@ def _check_wmma_shared_layout_loads(artifact, wmma_dtype, a_linear, b_linear):
     assert len(domains[thread_var]) == 32
 
     def _unwrap_tensor_var(expr):
-        if isinstance(expr, tvm.ir.Call) and str(getattr(expr.op, "name", "")) == "tirx.tensor_data_ptr":
+        if isinstance(expr, tvm_tirx.ir.Call) and str(getattr(expr.op, "name", "")) == "tirx.tensor_data_ptr":
             return expr.args[0]
         return expr
 
@@ -136,9 +136,9 @@ def _check_wmma_shared_layout_loads(artifact, wmma_dtype, a_linear, b_linear):
     # must still be populated exactly once from the correct shared address.
     for sites in loads.values():
         assert sites
-        assert all(isinstance(store.value, tvm.ir.TensorLoad) for store in sites)
-    shared_vars = set(tvm.tirx.analysis.undefined_vars(loads["A"][0].value.indices[0])) & set(
-        tvm.tirx.analysis.undefined_vars(loads["B"][0].value.indices[0])
+        assert all(isinstance(store.value, tvm_tirx.ir.TensorLoad) for store in sites)
+    shared_vars = set(tvm_tirx.tirx.analysis.undefined_vars(loads["A"][0].value.indices[0])) & set(
+        tvm_tirx.tirx.analysis.undefined_vars(loads["B"][0].value.indices[0])
     )
     reduction_vars = shared_vars - {thread_var}
     assert len(reduction_vars) == 1
@@ -153,10 +153,10 @@ def _check_wmma_shared_layout_loads(artifact, wmma_dtype, a_linear, b_linear):
     def _subst(expr, bindings):
         return tvm_ffi.structural_map(
             expr,
-            lambda n: tvm.ir.IntImm(n.ty.dtype, bindings[n]) if isinstance(n, tvm.tirx.Var) and n in bindings else n,
+            lambda n: tvm_tirx.ir.IntImm(n.ty.dtype, bindings[n]) if isinstance(n, tvm_tirx.tirx.Var) and n in bindings else n,
         )
 
-    analyzer = tvm.sym.Analyzer()
+    analyzer = tvm_tirx.sym.Analyzer()
     for name, sites in loads.items():
         visited = set()
         for store in sites:
@@ -164,12 +164,12 @@ def _check_wmma_shared_layout_loads(artifact, wmma_dtype, a_linear, b_linear):
             lanes = load.ty.dtype.lanes
             index, destination = load.indices[0], store.indices[0]
             for expr in (index, destination):
-                if isinstance(expr, tvm.ir.prim.Ramp):
+                if isinstance(expr, tvm_tirx.ir.prim.Ramp):
                     assert int(expr.stride) == 1
                     assert expr.lanes == lanes
-            base = index.base if isinstance(index, tvm.ir.prim.Ramp) else index
-            local_base = destination.base if isinstance(destination, tvm.ir.prim.Ramp) else destination
-            variables = tvm.tirx.analysis.undefined_vars(base + local_base)
+            base = index.base if isinstance(index, tvm_tirx.ir.prim.Ramp) else index
+            local_base = destination.base if isinstance(destination, tvm_tirx.ir.prim.Ramp) else destination
+            variables = tvm_tirx.tirx.analysis.undefined_vars(base + local_base)
             for values in product(*(domains[var] for var in variables)):
                 bindings = dict(zip(variables, values))
                 lane, ki = bindings[thread_var], bindings[reduction_var]
@@ -364,9 +364,9 @@ def _wmma_shared_layout_composition(in_dtype, a_linear, b_linear):
 )
 def test_gemm_wmma_shared_layout_composition_lowering(in_dtype, a_linear, b_linear):
     """Protect layout compatibility even on runners without a gfx1200 GPU."""
-    target = tvm.target.Target({"kind": "hip", "mcpu": "gfx1200"})
+    target = tvm_tirx.target.Target({"kind": "hip", "mcpu": "gfx1200"})
     program = _wmma_shared_layout_composition(in_dtype, a_linear, b_linear)
-    with tvm.transform.PassContext(opt_level=3):
+    with tvm_tirx.transform.PassContext(opt_level=3):
         assert tilelang.lower(program, target=target).device_mod is not None
 
 
@@ -424,9 +424,9 @@ def test_gemm_wmma_rejects_incompatible_shared_layout(layout_kind, error, in_dty
         # check, but must still be rejected by the WMMA compatibility check.
         return Layout(buffer.shape, lambda i, j: j * buffer.shape[0] + i)
 
-    target = tvm.target.Target({"kind": "hip", "mcpu": "gfx1200"})
+    target = tvm_tirx.target.Target({"kind": "hip", "mcpu": "gfx1200"})
     program = matmul(16, 32, 32, 16, 32, 32, False, False, in_dtype, in_dtype, "float32", 0, 32, incompatible)
-    with tvm.transform.PassContext(opt_level=3), pytest.raises(Exception, match=error):
+    with tvm_tirx.transform.PassContext(opt_level=3), pytest.raises(Exception, match=error):
         tilelang.lower(program, target=target)
 
 
@@ -444,8 +444,8 @@ def _check_wmma_shared_accumulator_layout(in_dtype):
             T.gemm(A_shared, B_shared, C_shared)
             T.copy(C_shared, C)
 
-    target = tvm.target.Target({"kind": "hip", "mcpu": "gfx1200"})
-    with tvm.transform.PassContext(opt_level=3), pytest.raises(Exception, match="Get different layout for C_shared"):
+    target = tvm_tirx.target.Target({"kind": "hip", "mcpu": "gfx1200"})
+    with tvm_tirx.transform.PassContext(opt_level=3), pytest.raises(Exception, match="Get different layout for C_shared"):
         tilelang.lower(main, target=target)
 
 
@@ -551,8 +551,8 @@ def test_gemm_wmma_shared_layout_storage(operand, storage, in_dtype):
             else:
                 T.gemm(A_shared, B_shared, C_local)
 
-    target = tvm.target.Target({"kind": "hip", "mcpu": "gfx1200"})
-    with tvm.transform.PassContext(opt_level=3):
+    target = tvm_tirx.target.Target({"kind": "hip", "mcpu": "gfx1200"})
+    with tvm_tirx.transform.PassContext(opt_level=3):
         if storage == "aligned":
             assert tilelang.lower(main, target=target).device_mod is not None
         else:
@@ -564,10 +564,10 @@ def test_gemm_wmma_shared_layout_storage(operand, storage, in_dtype):
 @pytest.mark.parametrize("a_dtype,b_dtype", [("float16", "bfloat16"), ("bfloat16", "float16")])
 @pytest.mark.parametrize("linear", [False, True], ids=["default", "linear"])
 def test_gemm_wmma_shared_layout_rejects_mixed_dtypes(a_dtype, b_dtype, linear):
-    target = tvm.target.Target({"kind": "hip", "mcpu": "gfx1200"})
+    target = tvm_tirx.target.Target({"kind": "hip", "mcpu": "gfx1200"})
     # Check the dtype diagnostic with and without annotations. Same-dtype
     # positive controls are covered by the address/load tests for both layouts.
-    with tvm.transform.PassContext(opt_level=3), pytest.raises(Exception, match=f"Mixed-dtype GEMM.*got A={a_dtype}, B={b_dtype}"):
+    with tvm_tirx.transform.PassContext(opt_level=3), pytest.raises(Exception, match=f"Mixed-dtype GEMM.*got A={a_dtype}, B={b_dtype}"):
         program = matmul(
             16,
             32,
@@ -616,8 +616,8 @@ def test_gemm_wmma_shared_layout_rejects_mixed_scopes(in_dtype, shared_operand):
 
         return main
 
-    target = tvm.target.Target({"kind": "hip", "mcpu": "gfx1200"})
-    with tvm.transform.PassContext(opt_level=3):
+    target = tvm_tirx.target.Target({"kind": "hip", "mcpu": "gfx1200"})
+    with tvm_tirx.transform.PassContext(opt_level=3):
         # SR/RS remain supported with their default inferred layouts.
         assert tilelang.lower(program(False), target=target).device_mod is not None
         with pytest.raises(Exception, match="Get different layout"):
@@ -628,10 +628,10 @@ def test_gemm_wmma_shared_layout_rejects_mixed_scopes(in_dtype, shared_operand):
 @pytest.mark.parametrize("in_dtype", ["bfloat16", "float16"])
 @pytest.mark.parametrize("linear", [False, True], ids=["default", "linear"])
 def test_gemm_wmma_shared_layout_rejects_non_fp32_accum(in_dtype, linear):
-    target = tvm.target.Target({"kind": "hip", "mcpu": "gfx1200"})
+    target = tvm_tirx.target.Target({"kind": "hip", "mcpu": "gfx1200"})
     # Protect the public FP32-accumulation contract through the existing emitter
     # diagnostic. FP32 positive controls are in the address/load test family.
-    with tvm.transform.PassContext(opt_level=3), pytest.raises(Exception, match=f"Unsupported accum_dtype: {in_dtype}"):
+    with tvm_tirx.transform.PassContext(opt_level=3), pytest.raises(Exception, match=f"Unsupported accum_dtype: {in_dtype}"):
         program = matmul(
             16,
             32,
@@ -669,8 +669,8 @@ def test_gemm_shared_layout_unsupported_modes(arch, trans_A, trans_B, in_dtype, 
     from tilelang.rocm.language import gemm
 
     gemm = partial(gemm, k_pack=k_pack)
-    target = tvm.target.Target({"kind": "hip", "mcpu": arch})
-    with tvm.transform.PassContext(opt_level=3):
+    target = tvm_tirx.target.Target({"kind": "hip", "mcpu": arch})
+    with tvm_tirx.transform.PassContext(opt_level=3):
         default = matmul(32, 32, 32, 32, 32, 32, trans_A, trans_B, in_dtype, in_dtype, "float32", 0, 64, gemm=gemm)
         assert tilelang.lower(default, target=target).device_mod is not None
         linear = matmul(32, 32, 32, 32, 32, 32, trans_A, trans_B, in_dtype, in_dtype, "float32", 0, 64, make_linear_layout, gemm=gemm)
@@ -682,9 +682,9 @@ def test_gemm_shared_layout_unsupported_modes(arch, trans_A, trans_B, in_dtype, 
 @pytest.mark.parametrize("in_dtype,wmma_dtype", [("bfloat16", "bf16"), ("float16", "f16")])
 def test_gemm_wmma_linear_shared_layout_pipeline_fallback(in_dtype, wmma_dtype):
     """gfx1200 retains single-stage storage and valid WMMA operand loads."""
-    target = tvm.target.Target({"kind": "hip", "mcpu": "gfx1200"})
+    target = tvm_tirx.target.Target({"kind": "hip", "mcpu": "gfx1200"})
     shared_sizes = []
-    with tvm.transform.PassContext(opt_level=3):
+    with tvm_tirx.transform.PassContext(opt_level=3):
         for num_stages in (0, 2):
             program = matmul(16, 32, 64, 16, 32, 32, False, False, in_dtype, in_dtype, "float32", num_stages, 32, make_linear_layout)
             artifact = tilelang.lower(program, target=target)

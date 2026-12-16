@@ -1,7 +1,7 @@
 from __future__ import annotations
 from abc import ABC, abstractmethod
 import tvm_ffi
-import tvm_tirx as tvm
+import tvm_tirx
 from typing import Any
 from tvm_tirx import IRModule, ir, tirx
 from tvm_tirx.target import Target
@@ -357,7 +357,7 @@ class TLCUDASourceWrapper:
         if has_l2_persistent_map:
             kernel_launch_code += L2_PERSISTENT_MAP_CREATE_HANDLE
         desc_name_map: dict[str, str] = {}
-        desc_name_var_map: dict[str, tvm.tirx.Var] = {}
+        desc_name_var_map: dict[str, tvm_tirx.tirx.Var] = {}
         for function_name, function_info in function_informations.items():
             block_info = function_info["block_info"]
             grid_info = function_info["grid_info"]
@@ -442,7 +442,7 @@ class TLCUDASourceWrapper:
 
         return init_l2_persistent_map
 
-    def generate_tma_descriptor_args(self, desc_name_map: dict[str, str], desc_name_var_map: dict[str, tvm.tirx.Var]) -> str:
+    def generate_tma_descriptor_args(self, desc_name_map: dict[str, str], desc_name_var_map: dict[str, tvm_tirx.tirx.Var]) -> str:
         tma_descriptor_init = ""
         if self.tma_descriptor_args is None:
             return tma_descriptor_init

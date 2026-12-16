@@ -2,7 +2,7 @@ import tilelang
 import tilelang.language as T
 import tilelang.testing
 import torch
-import tvm_tirx as tvm
+import tvm_tirx
 
 
 @T.prim_func
@@ -23,7 +23,7 @@ def region_gemm(
 
 
 def test_region_offsets_lower_for_transposed_rhs():
-    with tvm.transform.PassContext():
+    with tvm_tirx.transform.PassContext():
         tilelang.lower(region_gemm, target="metal")
 
 

@@ -16,7 +16,7 @@ from __future__ import annotations
 from dataclasses import dataclass
 
 import numpy as np
-import tvm_tirx as tvm
+import tvm_tirx
 
 
 @dataclass
@@ -39,7 +39,7 @@ def eval_expr_grid(expr, env: dict) -> np.ndarray:
     additive offsets, same convention as the C++ model). Supported node
     family mirrors the model's; anything else raises Unenumerable.
     """
-    tirx = tvm.tirx
+    tirx = tvm_tirx.tirx
     if isinstance(expr, tirx.IntImm):
         return np.int64(expr.value)
     if isinstance(expr, tirx.Var):

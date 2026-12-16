@@ -7,7 +7,7 @@ import torch
 
 import tilelang
 import tilelang.ascend.language as T
-import tvm_tirx as tvm
+import tvm_tirx
 from tvm_tirx import ir, tirx
 from testing.ascend._ir import allocated_buffer, nodes
 
@@ -43,13 +43,13 @@ def _publish_to_cube(rounds=8, stage=0, versions=2, version_mode="auto"):
 def test_ss_codegen_materializes_versions_and_uses_mode4(versions, stage, version_mode):
     snapshots = {}
 
-    @tvm.transform.pass_instrument
+    @tvm_tirx.transform.pass_instrument
     class Capture:
         def run_after_pass(self, mod, info):
             if info.name == "tl.MaterializeMultiBuffer":
                 snapshots[info.name] = mod
 
-    with tvm.transform.PassContext(instruments=[Capture()]):
+    with tvm_tirx.transform.PassContext(instruments=[Capture()]):
         source = tilelang.lower(_publish_to_cube(versions=versions, stage=stage, version_mode=version_mode), target="ascend").kernel_source
     materialized = snapshots["tl.MaterializeMultiBuffer"]
     words = allocated_buffer(materialized, "words")

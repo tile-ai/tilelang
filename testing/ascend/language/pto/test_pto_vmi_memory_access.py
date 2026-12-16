@@ -68,7 +68,7 @@ except ImportError:
     torch_npu = None
 
 import tvm_ffi
-import tvm_tirx as tvm
+import tvm_tirx
 from tvm_tirx import ir, prim, sym, tirx
 
 import tilelang
@@ -162,7 +162,7 @@ def _lower_pto_traced(
     target = normalize_pto_target("pto") if target_name == "pto" else normalize_ascend_target("ascend")
     with (
         compile_pass_instrumentation(name=name, tools=[_TraceTool(observer)]),
-        tvm.transform.PassContext(
+        tvm_tirx.transform.PassContext(
             config={tilelang.PassConfigKey.TL_ENABLE_AUTO_SCHEDULE: auto_schedule},
             instruments=create_pass_instruments(context=name),
         ),
@@ -175,7 +175,7 @@ def _pto_source(func):
     """Generate PTODSL for *func* without compiling, through the real backend."""
     target = normalize_pto_target("pto")
     build = tvm_ffi.get_global_func("target.build.tilelang_pto_without_compile")
-    mod = tirx.transform.BindTarget(target)(tvm.IRModule({"main": func}))
+    mod = tirx.transform.BindTarget(target)(tvm_tirx.IRModule({"main": func}))
     return build(mod, target).inspect_source()
 
 

@@ -1,7 +1,7 @@
 """InsertNd2Nz recognizes physical layouts before scheduling."""
 
 import pytest
-import tvm_tirx as tvm
+import tvm_tirx
 from tvm_tirx import ir, tirx
 from tilelang.ascend import language as T, transform
 from tilelang.language import proxy
@@ -47,7 +47,7 @@ def test_scatter_regions_and_vf_boundary(case):
     assert [str(x.value) for x in scatter.args[5:]] == ["bfloat16_t", "float"]
     assert not calls(after, "tl.tileop.ascend_copy")
     # The destination footprint includes the bank-conflict padding row.
-    analyzer = tvm.sym.Analyzer()
+    analyzer = tvm_tirx.sym.Analyzer()
     assert int(analyzer.simplify(scatter.args[0].args[1])) == 16 * 128
     assert int(analyzer.simplify(scatter.args[1].args[1])) == ((128 // 8 - 1) * 17 + 16) * 8
     if case == "staged":
@@ -99,7 +99,7 @@ def test_partial_nz_copy_uses_complete_storage_pitches(padding, parts):
         assert [int(x) for x in call.args[2:6]] == [rows, 64, 64 + padding, 64]
         assert [int(x) for x in call.args[1].args[0].indices] == [1, i * rows, 16]
         assert [int(x) for x in call.args[0].args[0].indices] == [1, i * rows, 32]
-        assert int(tvm.sym.Analyzer().simplify(call.args[1].args[1])) == (3 * (64 + padding) + rows) * 16
+        assert int(tvm_tirx.sym.Analyzer().simplify(call.args[1].args[1])) == (3 * (64 + padding) + rows) * 16
 
 
 @pytest.mark.parametrize("padding", [0, 1, 7])

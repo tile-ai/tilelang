@@ -3,7 +3,7 @@
 import pytest
 import tilelang
 import tilelang.ascend.language as T
-import tvm_tirx as tvm
+import tvm_tirx
 from tilelang.ascend import transform
 from tvm_tirx import ir, prim, tirx
 
@@ -31,13 +31,13 @@ def test_subcore_selection_preserves_bindings_and_order(active):
     before = kernel(unit(loop, core=None))
     func = before["main"]
     launched = ir.RegionStmt(ir.Op.get("tirx.launch_thread"), [ir.StringImm("cthread"), 2], [sid], ir.DictAttrs({}), func.body, [])
-    before = tvm.IRModule({"main": func.with_body(launched)})
+    before = tvm_tirx.IRModule({"main": func.with_body(launched)})
     after = transform.LowerScheduledTIR()(before)
     assert tirx.analysis.check_well_formed(after["main"])
     (vector,) = [block for block in nodes(after, ir.RegionStmt) if block.attrs.get("tl.block_name") == "VECTOR"]
     (selection,) = [node for node in nodes(vector.body, ir.If) if any(var.same_as(sid) for var in nodes(node.condition, ir.Var))]
     assert isinstance(selection.condition, prim.EQ) and int(selection.condition.b) == 0
-    analyzer = tvm.sym.Analyzer()
+    analyzer = tvm_tirx.sym.Analyzer()
     for subcore, branch in enumerate((selection.then_case, selection.else_case)):
         assert branch is not None
         (loop,) = nodes(branch, ir.For)
@@ -79,7 +79,7 @@ def test_shared_simd_body_keeps_distinct_local_definitions():
 
     # VF-local bindings and loops live inside one atomic scheduling task, so
     # projecting only the outer schedule units must also freshen these locals.
-    with tvm.transform.PassContext(instruments=[Capture()]):
+    with tvm_tirx.transform.PassContext(instruments=[Capture()]):
         artifact = tilelang.lower(main, target="ascend")
     for mod in snapshots.values():
         assert tirx.analysis.check_well_formed(mod["main"])

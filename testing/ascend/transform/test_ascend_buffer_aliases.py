@@ -2,7 +2,7 @@
 
 import pytest
 import tilelang.ascend.language as T
-import tvm_tirx as tvm
+import tvm_tirx
 from tvm_tirx import ir, tirx
 from tilelang.ascend import transform
 from tilelang.utils.language import tensor_access_ptr
@@ -26,7 +26,7 @@ def _flags(pipe):
 
 def _module(buffers, body, gm):
     allocs = [ir.Bind(b, ir.Call(ir.Op.get("tirx.alloc_tensor"), [], ty_args=[b.ty], ty=b.ty)) for b in buffers]
-    return tvm.IRModule({"main": tirx.Function([gm], ir.SeqStmt([*allocs, *body]), None, ir.DictAttrs({"global_symbol": "main"}))})
+    return tvm_tirx.IRModule({"main": tirx.Function([gm], ir.SeqStmt([*allocs, *body]), None, ir.DictAttrs({"global_symbol": "main"}))})
 
 
 def _may_alias(after, a, b):

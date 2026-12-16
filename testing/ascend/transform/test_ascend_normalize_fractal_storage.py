@@ -2,7 +2,7 @@
 
 import pytest
 import tvm_ffi
-import tvm_tirx as tvm
+import tvm_tirx
 from tvm_tirx import ir, prim, tirx
 import tilelang
 from tilelang.ascend import language as T, transform
@@ -107,7 +107,7 @@ def test_pointer_base_is_reexpressed_in_canonical_indices(raw):
     load, extent, _ = pointer.args
     alloc = _allocs(after)[0].var
     assert _decl_roots(after).get(load.source, load.source).same_as(alloc)
-    analyzer = tvm.sym.Analyzer()
+    analyzer = tvm_tirx.sym.Analyzer()
     assert analyzer.can_prove_equal(load.indices[0], 1 if raw else row * 5)
     assert int(load.indices[1]) == 0 and int(extent) == 1
 
@@ -442,7 +442,7 @@ def test_l0c_to_ub_dynamic_tail_is_rounded_up():
     ir.assert_structural_equal(src_width, dst_width)
     for value in range(5):
         width = _subst(dst_width, {actual_n: value})
-        assert int(tvm.sym.Analyzer().simplify(width)) == (8 if value else 0)
+        assert int(tvm_tirx.sym.Analyzer().simplify(width)) == (8 if value else 0)
 
 
 @pytest.mark.parametrize("rows", [1, 4])
@@ -587,7 +587,7 @@ def test_l0c_to_ub_padding_preserves_an_empty_source():
     width = _region_extents(copy.args[0])[-1]
     for value in (0, 4):
         evaluated = _subst(width, {n: value})
-        assert int(tvm.sym.Analyzer().simplify(evaluated)) == (8 if value else 0)
+        assert int(tvm_tirx.sym.Analyzer().simplify(evaluated)) == (8 if value else 0)
 
 
 @pytest.mark.parametrize("dual,src_n,dst_n,expected_n", [(False, 4, 4, 8), (False, 10, 4, 8), (True, 10, 8, 16)])
@@ -671,7 +671,7 @@ def test_l0_copy_normalization_preserves_dynamic_empty_transfer(empty_operand):
     )
     after = _normalize(before)
     operation = _find_copy(after)
-    analyzer = tvm.sym.Analyzer()
+    analyzer = tvm_tirx.sym.Analyzer()
     for value in (-1, 0, 1, 24):
         extents = [analyzer.simplify(_subst(operand.args[2], {n: value})) for operand in operation.args[:2]]
         expected = 0 if value <= 0 else (32 if value == 24 and empty_operand == "source" else 16)

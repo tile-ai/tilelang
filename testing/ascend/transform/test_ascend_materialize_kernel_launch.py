@@ -17,7 +17,7 @@ the pass's ``launch_dim_tags`` rather than hard-coded in the pass.
 """
 
 import pytest
-import tvm_tirx as tvm
+import tvm_tirx
 from tvm_tirx import ir, tirx
 import tilelang
 import tilelang.ascend.language as TA
@@ -25,8 +25,8 @@ from testing.ascend._ir import nodes as _collect
 
 
 def _materialize(func, target: str = "ascend", **kwargs):
-    mod = tvm.IRModule.from_expr(func)
-    mod = tirx.transform.BindTarget(tvm.target.Target(target))(mod)
+    mod = tvm_tirx.IRModule.from_expr(func)
+    mod = tirx.transform.BindTarget(tvm_tirx.target.Target(target))(mod)
     mod = tilelang.transform.MaterializeKernelLaunch(**kwargs)(mod)
     return mod[func.attrs["global_symbol"]]
 

@@ -3,7 +3,7 @@ import tvm_ffi
 import tilelang
 import tilelang.testing
 
-import tvm_tirx as tvm
+import tvm_tirx
 from tvm_tirx import ir, prim, tirx
 
 
@@ -52,12 +52,12 @@ def _build_vector_select_source(
     body = ir.TensorStore(output_buffer, [ramp], selected)
     func = tirx.Function([mask_buffer, input_buffer, output_buffer], body)
     func = func.with_attr("global_symbol", "vector_select")
-    func = func.with_attr("calling_conv", tvm.ir.CallingConv.DEVICE_KERNEL_LAUNCH)
-    mod = tvm.IRModule({"vector_select": func})
+    func = func.with_attr("calling_conv", tvm_tirx.ir.CallingConv.DEVICE_KERNEL_LAUNCH)
+    mod = tvm_tirx.IRModule({"vector_select": func})
     build = tvm_ffi.get_global_func("target.build.tilelang_hip_without_compile", allow_missing=True)
     if build is None:
         pytest.skip("TileLang was built without the ROCm code generator")
-    return build(mod, tvm.target.Target("hip")).inspect_source()
+    return build(mod, tvm_tirx.target.Target("hip")).inspect_source()
 
 
 def _build_vector_select_with_vector_argument_source():
@@ -73,12 +73,12 @@ def _build_vector_select_with_vector_argument_source():
     body = ir.TensorStore(output_buffer, [ramp], selected)
     func = tirx.Function([value, mask_buffer, output_buffer], body)
     func = func.with_attr("global_symbol", "vector_select_argument")
-    func = func.with_attr("calling_conv", tvm.ir.CallingConv.DEVICE_KERNEL_LAUNCH)
-    mod = tvm.IRModule({"vector_select_argument": func})
+    func = func.with_attr("calling_conv", tvm_tirx.ir.CallingConv.DEVICE_KERNEL_LAUNCH)
+    mod = tvm_tirx.IRModule({"vector_select_argument": func})
     build = tvm_ffi.get_global_func("target.build.tilelang_hip_without_compile", allow_missing=True)
     if build is None:
         pytest.skip("TileLang was built without the ROCm code generator")
-    return build(mod, tvm.target.Target("hip")).inspect_source()
+    return build(mod, tvm_tirx.target.Target("hip")).inspect_source()
 
 
 def _make_lane_changing_reinterpret_select_module(source_dtype, source_lanes, result_dtype, result_lanes):
@@ -98,8 +98,8 @@ def _make_lane_changing_reinterpret_select_module(source_dtype, source_lanes, re
     body = ir.TensorStore(output_buffer, [mask_ramp], selected)
     func = tirx.Function([mask_buffer, input_buffer, output_buffer], body)
     func = func.with_attr("global_symbol", "lane_changing_reinterpret_select")
-    func = func.with_attr("calling_conv", tvm.ir.CallingConv.DEVICE_KERNEL_LAUNCH)
-    return tvm.IRModule({"lane_changing_reinterpret_select": func})
+    func = func.with_attr("calling_conv", tvm_tirx.ir.CallingConv.DEVICE_KERNEL_LAUNCH)
+    return tvm_tirx.IRModule({"lane_changing_reinterpret_select": func})
 
 
 def _build_lane_changing_reinterpret_select_source(source_dtype, source_lanes, result_dtype, result_lanes):
@@ -107,7 +107,7 @@ def _build_lane_changing_reinterpret_select_source(source_dtype, source_lanes, r
     build = tvm_ffi.get_global_func("target.build.tilelang_hip_without_compile", allow_missing=True)
     if build is None:
         pytest.skip("TileLang was built without the ROCm code generator")
-    return build(mod, tvm.target.Target("hip")).inspect_source()
+    return build(mod, tvm_tirx.target.Target("hip")).inspect_source()
 
 
 def _make_narrow_vector_select_module(dtype, lanes):
@@ -122,8 +122,8 @@ def _make_narrow_vector_select_module(dtype, lanes):
     )
     func = tirx.Function([on_true, on_false], ir.Evaluate(selected))
     func = func.with_attr("global_symbol", "narrow_vector_select")
-    func = func.with_attr("calling_conv", tvm.ir.CallingConv.DEVICE_KERNEL_LAUNCH)
-    return tvm.IRModule({"narrow_vector_select": func})
+    func = func.with_attr("calling_conv", tvm_tirx.ir.CallingConv.DEVICE_KERNEL_LAUNCH)
+    return tvm_tirx.IRModule({"narrow_vector_select": func})
 
 
 def _build_narrow_vector_select_source(dtype, lanes):
@@ -131,7 +131,7 @@ def _build_narrow_vector_select_source(dtype, lanes):
     build = tvm_ffi.get_global_func("target.build.tilelang_hip_without_compile", allow_missing=True)
     if build is None:
         pytest.skip("TileLang was built without the ROCm code generator")
-    return build(mod, tvm.target.Target("hip")).inspect_source()
+    return build(mod, tvm_tirx.target.Target("hip")).inspect_source()
 
 
 def _build_scalar_select_source():
@@ -147,12 +147,12 @@ def _build_scalar_select_source():
     body = ir.TensorStore(output_buffer, [0], selected)
     func = tirx.Function([mask_buffer, input_buffer, output_buffer], body)
     func = func.with_attr("global_symbol", "scalar_select")
-    func = func.with_attr("calling_conv", tvm.ir.CallingConv.DEVICE_KERNEL_LAUNCH)
-    mod = tvm.IRModule({"scalar_select": func})
+    func = func.with_attr("calling_conv", tvm_tirx.ir.CallingConv.DEVICE_KERNEL_LAUNCH)
+    mod = tvm_tirx.IRModule({"scalar_select": func})
     build = tvm_ffi.get_global_func("target.build.tilelang_hip_without_compile", allow_missing=True)
     if build is None:
         pytest.skip("TileLang was built without the ROCm code generator")
-    return build(mod, tvm.target.Target("hip")).inspect_source()
+    return build(mod, tvm_tirx.target.Target("hip")).inspect_source()
 
 
 def test_vector_condition_select_is_scalarized_in_hip_source():
@@ -395,7 +395,7 @@ def test_wide_bool_vector_results_use_packed_bit_access(lanes, carrier_type):
 def test_narrow_vector_select_compiles_with_packed_hip_carriers(dtype, lanes):
     mod = _make_narrow_vector_select_module(dtype, lanes)
     build = tvm_ffi.get_global_func("target.build.tilelang_hip")
-    build(mod, tvm.target.Target("hip"))
+    build(mod, tvm_tirx.target.Target("hip"))
 
 
 @tilelang.testing.requires_rocm
@@ -406,7 +406,7 @@ def test_narrow_vector_select_compiles_with_packed_hip_carriers(dtype, lanes):
 def test_lane_changing_reinterpret_select_compiles(source_dtype, source_lanes, result_dtype, result_lanes):
     mod = _make_lane_changing_reinterpret_select_module(source_dtype, source_lanes, result_dtype, result_lanes)
     build = tvm_ffi.get_global_func("target.build.tilelang_hip")
-    build(mod, tvm.target.Target("hip"))
+    build(mod, tvm_tirx.target.Target("hip"))
 
 
 if __name__ == "__main__":

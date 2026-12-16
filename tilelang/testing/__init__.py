@@ -226,11 +226,11 @@ def ascend_backend_compiled() -> bool:
     cheapest reliable probe: it is registered from src/ascend.
     """
     try:
-        import tvm_tirx as tvm
+        import tvm_tirx
 
         from tilelang.transform import PassConfigKey
 
-        with tvm.transform.PassContext(config={PassConfigKey.TL_ENABLE_AUTO_SCHEDULE: True}):
+        with tvm_tirx.transform.PassContext(config={PassConfigKey.TL_ENABLE_AUTO_SCHEDULE: True}):
             pass
         return True
     except Exception:

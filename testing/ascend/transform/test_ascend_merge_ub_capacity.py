@@ -8,7 +8,7 @@ UB uses the dav-3510 default 248 KiB budget, plus reserves released by
 """
 
 import pytest
-import tvm_tirx as tvm
+import tvm_tirx
 from tvm_tirx import ir, tirx
 
 from tilelang.ascend import transform
@@ -45,9 +45,9 @@ def module(buffers, body=None, contract=None, target="ascend", wrap=None, aiv=No
     if aiv is not None:
         attrs["tl.aiv_storage_map"] = {by_name[name]: sid for name, sid in aiv.items()}
     if target is not None:
-        attrs["target"] = tvm.target.Target(target)
+        attrs["target"] = tvm_tirx.target.Target(target)
     func = tirx.Function([], body if isinstance(body, ir.SeqStmt) else ir.SeqStmt([body]), None, ir.DictAttrs(attrs))
-    return tvm.IRModule({"main": func})
+    return tvm_tirx.IRModule({"main": func})
 
 
 def run(mod, **kwargs):
@@ -203,7 +203,7 @@ def test_asc_reserved_ub_flag_releases_two_kib():
     buffers = [("ub0", (63744,), "int32", "shared.dyn")]  # 249 KiB
     mod = module(buffers)
     assert_overflow(mod, "UB", 249 * 1024, UB_CAPACITY)
-    with tvm.transform.PassContext(config={PassConfigKey.TL_DEVICE_COMPILE_FLAGS: ["--cce-disable-asc-reserved-ubuf"]}):
+    with tvm_tirx.transform.PassContext(config={PassConfigKey.TL_DEVICE_COMPILE_FLAGS: ["--cce-disable-asc-reserved-ubuf"]}):
         run(mod)
 
 
@@ -227,7 +227,7 @@ def test_pto_target_ignores_bisheng_ub_reserve_flags():
 
     buffers = [("ub0", (64000,), "int32", "shared.dyn")]  # 250 KiB
     pto_mod = module(buffers, target={"kind": "ascend", "keys": ["pto", "ascend"]})
-    with tvm.transform.PassContext(config={PassConfigKey.TL_DEVICE_COMPILE_FLAGS: ["--cce-disable-vf-stack-reserved-ubuf"]}):
+    with tvm_tirx.transform.PassContext(config={PassConfigKey.TL_DEVICE_COMPILE_FLAGS: ["--cce-disable-vf-stack-reserved-ubuf"]}):
         assert_overflow(pto_mod, "UB", 250 * 1024, UB_CAPACITY)
 
 
@@ -268,6 +268,6 @@ def test_autoschedule_handles_missing_and_non_ascend_targets():
         [],
     )
     func = tirx.Function([a, c], ir.SeqStmt([root]), None, ir.DictAttrs({"global_symbol": "main"}))
-    transform.AutoSchedule()(tvm.IRModule({"main": func}))
+    transform.AutoSchedule()(tvm_tirx.IRModule({"main": func}))
     with pytest.raises(RuntimeError, match="requires an Ascend target"):
-        transform.AutoSchedule()(tvm.IRModule({"main": func.with_attr("target", tvm.target.Target("llvm"))}))
+        transform.AutoSchedule()(tvm_tirx.IRModule({"main": func.with_attr("target", tvm_tirx.target.Target("llvm"))}))

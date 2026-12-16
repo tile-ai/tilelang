@@ -3,7 +3,7 @@
 import pytest
 import tilelang.ascend.language as T
 import tilelang.testing
-import tvm_tirx as tvm
+import tvm_tirx
 from tilelang.ascend import transform
 from tvm_tirx import ir, prim, tirx
 from testing.ascend._ir import calls, copy, kernel, nodes, schedule, seq
@@ -67,7 +67,7 @@ def _generated_slots(mod, operation):
     ],
 )
 def test_generated_flags_do_not_collide_with_explicit_flags(reservation, reserved):
-    with tvm.transform.PassContext(config={"tl.Simplify": {"enable_simplify_let_inline": False}}):
+    with tvm_tirx.transform.PassContext(config={"tl.Simplify": {"enable_simplify_let_inline": False}}):
         before = schedule(_program(reservation), through="ResolveCore", auto_schedule=False, infer_layouts=True)
         mod = transform.InsertSync()(before)
     sets = _generated_slots(mod, "set")
@@ -170,7 +170,7 @@ def test_alternating_epilogue_uses_each_aiv_flag_bank(versions):
             continue
         core = int(task.attrs["tl.ascend_task"]["core_mask"])
         for call in calls(task.body, "tl.ascend_cross_core_set_flag") + calls(task.body, "tl.ascend_cross_core_wait_flag"):
-            analyzer = tvm.sym.Analyzer()
+            analyzer = tvm_tirx.sym.Analyzer()
             bound = analyzer.const_int_bound(analyzer.simplify(call.args[2]))
             assert bound.min_value >= 0
             assert bound.max_value < (32 if core == 2 else 16)
@@ -295,7 +295,7 @@ def test_ss_uses_standard_cross_core_sync(packed, to_cube, versions):
         for operation, events in endpoints.items():
             for call in calls(task.body, "tl.ascend_cross_core_" + operation + "_flag"):
                 assert int(call.args[0]) == 4 and call.args[1].value == "PIPE_S"
-                events.append((int(task.attrs["tl.ascend_task"]["core_mask"]), tvm.sym.Analyzer().simplify(call.args[2])))
+                events.append((int(task.attrs["tl.ascend_task"]["core_mask"]), tvm_tirx.sym.Analyzer().simplify(call.args[2])))
     if versions > 1:
         initial, drained = (
             {int(slot) + (16 if core == 4 else 0) for core, slot in endpoints[operation] if isinstance(slot, ir.IntImm)}
@@ -305,7 +305,7 @@ def test_ss_uses_standard_cross_core_sync(packed, to_cube, versions):
         for operation, events in endpoints.items():
             dynamic = [(core, slot) for core, slot in events if not isinstance(slot, ir.IntImm)]
             assert len(dynamic) == 4  # Publication and reuse, separately for both AIVs.
-            bases = [(core, tvm.sym.Analyzer().simplify(slot - i % versions)) for core, slot in dynamic]
+            bases = [(core, tvm_tirx.sym.Analyzer().simplify(slot - i % versions)) for core, slot in dynamic]
             assert all(isinstance(base, ir.IntImm) for _, base in bases)
             endpoints[operation] = [(core, int(base)) for core, base in bases]
         for sid, core in enumerate((1, 4)):

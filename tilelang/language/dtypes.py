@@ -25,7 +25,7 @@ from typing import Generic, TypeVar, TYPE_CHECKING
 import numpy as np
 import torch
 import tvm_ffi
-import tvm_tirx as tvm
+import tvm_tirx
 from tvm_tirx import ir, prim, tirx
 from tvm_tirx.ir._prim_expr_overload import EqualOp, NotEqualOp
 from tilelang import logger
@@ -383,7 +383,7 @@ def __dtype_bytes__(self: dtype) -> int:
 
 
 _FLOAT4_E2M1FN_BITS = 4
-_FLOAT4_E2M1FN_TYPE_CODE = _builtins.int(tvm.DataTypeCode.Float4E2M1FN)
+_FLOAT4_E2M1FN_TYPE_CODE = _builtins.int(tvm_tirx.DataTypeCode.Float4E2M1FN)
 
 
 def __dtype_is_float4_e2m1fn__(self: dtype) -> bool:

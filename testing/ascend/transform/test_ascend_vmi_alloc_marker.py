@@ -13,14 +13,14 @@ Compilation and device numerics live under ``testing/ascend/language/pto/``.
 """
 
 import pytest
-import tvm_tirx as tvm
+import tvm_tirx
 from tvm_tirx import ir, tirx
 
 import tilelang
 from tilelang.ascend import transform as ascend
 from testing.ascend._ir import nodes
 
-Target = tvm.target.Target
+Target = tvm_tirx.target.Target
 
 _MARKER = "tl.vmi.alloc_kind"
 _DATA = "data"
@@ -125,7 +125,7 @@ def _seq_statements(stmt):
 
 
 def _module(body):
-    return tvm.IRModule({"main": tirx.Function([], _seq(body))})
+    return tvm_tirx.IRModule({"main": tirx.Function([], _seq(body))})
 
 
 def _bind_module(body, target=_PTO_TARGET):
@@ -1322,7 +1322,7 @@ def test_flatten_preserves_array_marker_and_index():
     (allocation,) = _allocs(lowered)
     assert str(_alloc_attrs(allocation)[_MARKER]) == _DATA_ARRAY
 
-    mod = tvm.IRModule({"main": tirx.Function([], _seq(lowered))})
+    mod = tvm_tirx.IRModule({"main": tirx.Function([], _seq(lowered))})
     flat = tilelang.transform.FlattenBuffer()(mod)["main"].body
 
     (flat_allocation,) = _allocs(flat)

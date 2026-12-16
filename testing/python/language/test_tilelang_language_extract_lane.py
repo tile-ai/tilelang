@@ -4,11 +4,11 @@ import torch
 import tilelang
 import tilelang.language as T
 import tilelang.testing
-import tvm_tirx as tvm
+import tvm_tirx
 
-ir = tvm.ir
-prim = tvm.prim
-tirx = tvm.tirx
+ir = tvm_tirx.ir
+prim = tvm_tirx.prim
+tirx = tvm_tirx.tirx
 
 
 def test_shuffle_is_reexported_from_tir_ir():

@@ -1,7 +1,7 @@
 import torch
 import torch.backends
 import tilelang.testing
-import tvm_tirx as tvm
+import tvm_tirx
 import tilelang.language as T
 
 tilelang.testing.set_random_seed(0)
@@ -395,7 +395,7 @@ def assert_tl_matmul_with_ladder_weight_only_transform_block_reduce_int4_correct
     )
     lop3_permutate = bitblas.ops.LOP3Permutate(
         config=lop3_permutate_config,
-        target=tvm.target.Target("llvm"),
+        target=tvm_tirx.target.Target("llvm"),
     )
     QLB = ladder_permutate(qB.cpu()).cuda()
     QLB = lop3_permutate(QLB.cpu()).cuda()

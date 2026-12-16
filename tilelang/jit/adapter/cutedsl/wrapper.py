@@ -15,7 +15,7 @@ import re
 from typing import Any, ClassVar
 
 import tvm_ffi
-import tvm_tirx as tvm
+import tvm_tirx
 from tvm_tirx import IRModule, ir, tirx
 from tvm_tirx.target import Target
 
@@ -1278,7 +1278,7 @@ class TLCuTeDSLSourceWrapper(TLCUDASourceWrapper):
         function_args: list[dict],
         function_params: list,
         desc_name_map: dict[str, str] | None = None,
-        desc_name_var_map: dict[str, tvm.tirx.Var] | None = None,
+        desc_name_var_map: dict[str, tvm_tirx.tirx.Var] | None = None,
     ) -> list[tuple[str, str]]:
         """Extract function call arguments from Python function declaration."""
 
@@ -1913,7 +1913,7 @@ class TLCuTeDSLSourceWrapper(TLCUDASourceWrapper):
     def generate_tma_descriptor_args(
         self,
         desc_name_map: dict[str, str],
-        desc_name_var_map: dict[str, tvm.tirx.Var],
+        desc_name_var_map: dict[str, tvm_tirx.tirx.Var],
         tma_desc_code_map: dict[str, str],
     ) -> list[str]:
         """Generate TMA descriptor information for C++ code generation.
@@ -2051,7 +2051,7 @@ class TLCuTeDSLSourceWrapper(TLCUDASourceWrapper):
                     ]
             declaration = extract_python_func_declaration(code, function_name)
             desc_name_map: dict[str, str] = {}
-            desc_name_var_map: dict[str, tvm.tirx.Var] = {}
+            desc_name_var_map: dict[str, tvm_tirx.tirx.Var] = {}
             call_args = self._extract_func_call_args(
                 declaration,
                 function_args,

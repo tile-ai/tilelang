@@ -41,7 +41,7 @@ from tilelang.instrumentation import (
     compile_pass_instrumentation,
     create_pass_instruments,
 )
-import tvm_tirx as tvm
+import tvm_tirx
 
 _PTO_PARALLEL_PASSES = (
     "tl.VerifyParallelToPTO",
@@ -89,7 +89,7 @@ def _lower_with_trace(func, target_name: str):
     # context managers are entered in this order.
     with (
         compile_pass_instrumentation(name="pto-routing-test", tools=[_PassTraceTool(recorder)]),
-        tvm.transform.PassContext(instruments=create_pass_instruments(context="pto-routing-test")),
+        tvm_tirx.transform.PassContext(instruments=create_pass_instruments(context="pto-routing-test")),
     ):
         target = _resolve_target(target_name)
         artifact = _lower(func, target=target)

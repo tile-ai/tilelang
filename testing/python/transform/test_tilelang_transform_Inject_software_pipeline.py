@@ -3,7 +3,7 @@ from collections import Counter
 import pytest
 import tvm_ffi
 
-import tvm_tirx as tvm
+import tvm_tirx
 import tilelang as tl
 import tilelang.language as T
 from tilelang.layout import Layout
@@ -11,17 +11,17 @@ import tilelang.testing
 from tilelang.testing.ir import collect_calls, collect_nodes
 from tvm_tirx.tirx.layout import Iter, TileLayout
 
-ir, tirx = tvm.ir, tvm.tirx
+ir, tirx = tvm_tirx.ir, tvm_tirx.tirx
 
 
 def _check(original, transformed):
     func = original
-    mod = tvm.IRModule.from_expr(func.with_attr("global_symbol", "main"))
+    mod = tvm_tirx.IRModule.from_expr(func.with_attr("global_symbol", "main"))
     mod = tl.transform.InjectSoftwarePipeline()(mod)
     mod = tl.transform.Simplify()(mod)
     mod = tl.transform.LowerOpaqueBlock()(mod)
     mod = tl.transform.Simplify()(mod)
-    tvm.ir.assert_structural_equal(mod["main"], transformed.with_attr("global_symbol", "main"), True)
+    tvm_tirx.ir.assert_structural_equal(mod["main"], transformed.with_attr("global_symbol", "main"), True)
 
 
 @pytest.mark.parametrize("stages,orders", [([1, 0], [0, 1]), ([0, 0], [1, 0])])
@@ -38,7 +38,7 @@ def test_inject_software_pipeline_checks_cross_thread_raw_reordering(stages, ord
                 shared[tx] = k
                 B[k * 32 + tx] = shared[tx + offset]
 
-    mod = tvm.IRModule.from_expr(before)
+    mod = tvm_tirx.IRModule.from_expr(before)
     if thread_form != "unmaterialized":
         mod = tl.transform.MaterializeKernelLaunch(lower_thread_binding=True)(mod)
     # Without materialized thread bounds, even the two halves may overlap.
@@ -151,7 +151,7 @@ def test_async_pipeline_groups_multiple_copy_producers():
                 B_shared[tx, 0] = B[tx, i]
                 C[tx, i] = A_shared[tx, 0] + B_shared[tx, 0]
 
-    mod = tvm.IRModule.from_expr(before.with_attr("global_symbol", "main"))
+    mod = tvm_tirx.IRModule.from_expr(before.with_attr("global_symbol", "main"))
     mod = tl.transform.InjectSoftwarePipeline()(mod)
     mod = tl.transform.Simplify()(mod)
     mod = tl.transform.LowerOpaqueBlock()(mod)
@@ -196,7 +196,7 @@ def test_async_pipeline_waits_for_individual_physical_commit_group():
                 D_shared[tx, 0] = D[tx, i]
                 C[tx, i] = C[tx, i] + D_shared[tx, 0]
 
-    mod = tvm.IRModule.from_expr(before.with_attr("global_symbol", "main"))
+    mod = tvm_tirx.IRModule.from_expr(before.with_attr("global_symbol", "main"))
     mod = tl.transform.InjectSoftwarePipeline()(mod)
     mod = tl.transform.Simplify()(mod)
     mod = tl.transform.LowerOpaqueBlock()(mod)
@@ -250,7 +250,7 @@ def test_async_pipeline_only_wraps_producer_statements_from_explicit_group_annot
                 B_shared[tx, 0] = B[tx, i]
                 C[tx, i] = A_shared[tx, 0] + B_shared[tx, 0]
 
-    mod = tvm.IRModule.from_expr(before.with_attr("global_symbol", "main"))
+    mod = tvm_tirx.IRModule.from_expr(before.with_attr("global_symbol", "main"))
     mod = tl.transform.InjectSoftwarePipeline()(mod)
     mod = tl.transform.Simplify()(mod)
     mod = tl.transform.LowerOpaqueBlock()(mod)
@@ -286,7 +286,7 @@ def test_async_pipeline_marks_copy_ops_for_pipeline_managed_cp_async_sync():
                 T.copy(B[tx, i : i + 1], B_shared[tx, 0:1])
                 C[tx, i] = A_shared[tx, 0] + B_shared[tx, 0]
 
-    mod = tvm.IRModule.from_expr(before.with_attr("global_symbol", "main"))
+    mod = tvm_tirx.IRModule.from_expr(before.with_attr("global_symbol", "main"))
     mod = tl.transform.InjectSoftwarePipeline()(mod)
 
     annotated, total = _count_copy_calls_with_annotation(mod["main"], "no_implicit_async_commit_wait")
@@ -319,14 +319,14 @@ def test_pipeline_explicit_gemm_mbar_uses_logical_epoch(num_stages):
                 T.copy(B[i, 0:16, 0:16], B_shared)
                 T.gemm(A_shared, B_shared, C_local, mbar=mbar)
 
-    mod = tvm.IRModule.from_expr(before.with_attr("global_symbol", "main"))
+    mod = tvm_tirx.IRModule.from_expr(before.with_attr("global_symbol", "main"))
     mod = tl.transform.InjectSoftwarePipeline()(mod)
     loop = _find_pipelined_loop(mod["main"])
     phases = _collect_call_annotation_values(loop, "tl.tileop.gemm", "tl.pipeline_mbar_phase_expr")
 
     assert len(phases) == 1
     expected = (loop.var - loop.begin) % 2
-    assert tvm.sym.Analyzer().can_prove_equal(phases[0], expected)
+    assert tvm_tirx.sym.Analyzer().can_prove_equal(phases[0], expected)
 
 
 def test_async_pipeline_does_not_mark_non_cp_async_compatible_copy():
@@ -351,7 +351,7 @@ def test_async_pipeline_does_not_mark_non_cp_async_compatible_copy():
                 T.copy(A[tx, i : i + 1], S[tx, 0:1])
                 C[tx, i] = S[tx, 0]
 
-    mod = tvm.IRModule.from_expr(before.with_attr("global_symbol", "main"))
+    mod = tvm_tirx.IRModule.from_expr(before.with_attr("global_symbol", "main"))
     mod = tl.transform.InjectSoftwarePipeline()(mod)
 
     annotated, total = _count_copy_calls_with_annotation(mod["main"], "no_implicit_async_commit_wait")
@@ -378,7 +378,7 @@ def test_async_pipeline_relaxes_loop_wait_and_descends_trailing_drain():
             for j in range(4):
                 B[i * 4 + j] = S[j]
 
-    mod = tvm.IRModule.from_expr(before.with_attr("global_symbol", "main"))
+    mod = tvm_tirx.IRModule.from_expr(before.with_attr("global_symbol", "main"))
     mod = tl.transform.InjectSoftwarePipeline()(mod)
     mod = tl.transform.Simplify()(mod)
 
@@ -408,7 +408,7 @@ def test_degenerate_pipeline_with_single_stage_is_not_expanded():
                     scale[i] = split[i]
                     B[i] = scale[i]
 
-    mod = tvm.IRModule.from_expr(before.with_attr("global_symbol", "main"))
+    mod = tvm_tirx.IRModule.from_expr(before.with_attr("global_symbol", "main"))
     mod = tl.transform.InjectSoftwarePipeline()(mod)
     mod = tl.transform.Simplify()(mod)
 
@@ -437,7 +437,7 @@ def test_inject_software_pipeline_expands_annotated_layout():
                     for j in T.serial(16):
                         B[k, i, j] = shared[i, j]
 
-    mod = tvm.IRModule.from_expr(before.with_attr("global_symbol", "main"))
+    mod = tvm_tirx.IRModule.from_expr(before.with_attr("global_symbol", "main"))
     mod = tl.transform.InjectSoftwarePipeline()(mod)
 
     block = _find_block_with_layout_map(mod["main"])
@@ -480,7 +480,7 @@ def test_inject_software_pipeline_sibling_buffers(first, second):
             shared[0, 0] = A[0, 0, 0]
             B[0, 0, 0] = shared[0, 0]
 
-    mod = tvm.IRModule.from_expr(before.with_attr("global_symbol", "main"))
+    mod = tvm_tirx.IRModule.from_expr(before.with_attr("global_symbol", "main"))
     mod = tl.transform.InjectSoftwarePipeline()(mod)
     func = mod["main"]
     block = _find_block_with_layout_map(func)
@@ -492,7 +492,7 @@ def test_inject_software_pipeline_sibling_buffers(first, second):
     assert [int(dim) for dim in shared.shape] == [capacity, 8, 16]
     assert layout_map[shared_data].is_equal(layout.expand([capacity]))
 
-    analyzer = tvm.sym.Analyzer()
+    analyzer = tvm_tirx.sym.Analyzer()
     moduli = set()
     accesses = [
         node
@@ -507,7 +507,7 @@ def test_inject_software_pipeline_sibling_buffers(first, second):
         version = analyzer.simplify(node.indices[0])
         bound = analyzer.const_int_bound(version)
         assert 0 <= bound.min_value <= bound.max_value < capacity
-        if isinstance(version, tvm.prim.FloorMod):
+        if isinstance(version, tvm_tirx.prim.FloorMod):
             moduli.add(int(version.b))
 
     assert accesses
@@ -558,7 +558,7 @@ def test_inject_software_pipeline_replays_scalar_bind_without_annotation_slot():
                 shared[tx] = A[base + tx]
                 B[base + tx] = shared[tx]
 
-    mod = tvm.IRModule.from_expr(before.with_attr("global_symbol", "main"))
+    mod = tvm_tirx.IRModule.from_expr(before.with_attr("global_symbol", "main"))
     mod = tl.transform.InjectSoftwarePipeline()(mod)
 
     leading_binds = _collect_leading_bind_names(mod, {"shared", "B"})
@@ -595,7 +595,7 @@ def test_inject_software_pipeline_replays_readonly_bufferload_bind():
                 shared[tx] = A[idx + tx]
                 B[idx + tx] = shared[tx]
 
-    mod = tvm.IRModule.from_expr(before.with_attr("global_symbol", "main"))
+    mod = tvm_tirx.IRModule.from_expr(before.with_attr("global_symbol", "main"))
     mod = tl.transform.InjectSoftwarePipeline()(mod)
 
     leading_binds = _collect_leading_bind_names(mod, {"shared", "B"})
@@ -626,7 +626,7 @@ def test_inject_software_pipeline_rejects_side_effecting_replay_mask():
             out[i * 2] = pos
             out[i * 2 + 1] = pos
 
-    mod = tvm.IRModule.from_expr(before.with_attr("global_symbol", "main"))
+    mod = tvm_tirx.IRModule.from_expr(before.with_attr("global_symbol", "main"))
     with pytest.raises(RuntimeError, match="cannot be replayed safely"):
         tl.transform.InjectSoftwarePipeline()(mod)
 
@@ -654,7 +654,7 @@ def test_inject_software_pipeline_schedules_bind_that_reads_pipeline_buffer(repl
                 value: T.float32 = shared[tx] + T.cast(base, T.float32) if replay_input else shared[tx]
                 B[base + tx] = value
 
-    mod = tvm.IRModule.from_expr(before.with_attr("global_symbol", "main"))
+    mod = tvm_tirx.IRModule.from_expr(before.with_attr("global_symbol", "main"))
     mod = tl.transform.InjectSoftwarePipeline()(mod)
 
     leading_binds = _collect_leading_bind_names(mod, {"shared", "B"})
@@ -693,7 +693,7 @@ def test_inject_software_pipeline_ignores_legacy_scalar_bind_annotation_slot():
                 shared[tx] = A[base + tx]
                 B[base + tx] = shared[tx]
 
-    mod = tvm.IRModule.from_expr(before.with_attr("global_symbol", "main"))
+    mod = tvm_tirx.IRModule.from_expr(before.with_attr("global_symbol", "main"))
     mod = tl.transform.InjectSoftwarePipeline()(mod)
 
     leading_binds = _collect_leading_bind_names(mod, {"shared", "B"})
@@ -723,7 +723,7 @@ def test_inject_software_pipeline_replays_scalar_bind_dependencies():
                 shared[tx] = A[offset]
                 B[offset] = shared[tx]
 
-    mod = tvm.IRModule.from_expr(before.with_attr("global_symbol", "main"))
+    mod = tvm_tirx.IRModule.from_expr(before.with_attr("global_symbol", "main"))
     mod = tl.transform.InjectSoftwarePipeline()(mod)
 
     leading_binds = _collect_leading_bind_names(mod, {"shared", "B"})
@@ -772,7 +772,7 @@ def test_inject_software_pipeline_checks_physical_strided_regions(stages, orders
             loop,
         ]
     )
-    mod = tvm.IRModule.from_expr(tirx.Function([output], body, None, ir.DictAttrs({"global_symbol": "main"})))
+    mod = tvm_tirx.IRModule.from_expr(tirx.Function([output], body, None, ir.DictAttrs({"global_symbol": "main"})))
     if aliases:
         with pytest.raises(RuntimeError, match="later stage|cannot be reordered"):
             tl.transform.InjectSoftwarePipeline()(mod)
@@ -812,7 +812,7 @@ def test_inject_software_pipeline_checks_threaded_strided_regions(row_stride):
             ),
         ]
     )
-    mod = tvm.IRModule.from_expr(tirx.Function([output], body, None, ir.DictAttrs({"global_symbol": "main"})))
+    mod = tvm_tirx.IRModule.from_expr(tirx.Function([output], body, None, ir.DictAttrs({"global_symbol": "main"})))
     if row_stride < 32:
         with pytest.raises(RuntimeError, match="later stage"):
             tl.transform.InjectSoftwarePipeline()(mod)
@@ -832,7 +832,7 @@ def test_inject_software_pipeline_versions_thread_regions(offset, versions):
                 shared[tx] = A[k * 32 + tx]
                 B[k * 32 + tx] = shared[tx + offset]
 
-    mod = tl.transform.MaterializeKernelLaunch(lower_thread_binding=True)(tvm.IRModule.from_expr(before))
+    mod = tl.transform.MaterializeKernelLaunch(lower_thread_binding=True)(tvm_tirx.IRModule.from_expr(before))
     mod = tl.transform.InjectSoftwarePipeline()(mod)
     buffers = [b.var for b in collect_nodes(mod["before"], ir.Bind) if tirx.is_tensor_var(b.var)]
     (shared,) = [buffer for buffer in buffers if buffer.name == "shared"]

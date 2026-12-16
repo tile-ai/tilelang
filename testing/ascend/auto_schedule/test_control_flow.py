@@ -1,7 +1,7 @@
 """Control normalization snapshots mutable memory before scheduling splits tasks."""
 
 import pytest
-import tvm_tirx as tvm
+import tvm_tirx
 from tilelang.ascend import transform
 from tvm_tirx import ir, tirx
 from testing.ascend._ir import kernel, nodes
@@ -30,4 +30,4 @@ def test_control_read_is_snapshotted_before_body_mutates_it(control):
     root = next(r for r in nodes(after, ir.RegionStmt) if r.op.name == "tl.kernel_root")
     _, before_snapshot, after_snapshot = root.body.seq
     assert before_snapshot.same_as(snapshot)
-    tvm.ir.assert_structural_equal(nodes(after_snapshot, ir.TensorStore)[0], write)
+    tvm_tirx.ir.assert_structural_equal(nodes(after_snapshot, ir.TensorStore)[0], write)

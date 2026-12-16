@@ -2,7 +2,7 @@
 
 import pytest
 import tvm_ffi
-import tvm_tirx as tvm
+import tvm_tirx
 from tilelang.ascend import language as T, transform
 from tilelang.layout import make_ascend_major_k_layout, make_ascend_major_mn_layout
 from tvm_tirx import ir, tirx
@@ -23,7 +23,7 @@ def test_ring_flags_use_the_data_clock(mode, owners, guarded):
     before = copy_ring(mode=mode, owners=owners, guarded=guarded, prepared=True)
     after = transform.InsertSync()(before)
     clock = allocated_buffer(before, "epoch")[0] if mode == "counter" else nodes(before, ir.For)[0].var
-    analyzer = tvm.sym.Analyzer()
+    analyzer = tvm_tirx.sym.Analyzer()
     for pipe in ("MTE2_MTE3", "MTE3_MTE2"):
         for operation in ("set", "wait"):
             events = _events(after, operation, pipe)
@@ -79,7 +79,7 @@ def test_sync_respects_atomic_task_boundary(guard_inside_task):
             if guard_inside_task:
                 assert not guards
             if guards:
-                tvm.ir.assert_structural_equal(guards[-1], enabled)
+                tvm_tirx.ir.assert_structural_equal(guards[-1], enabled)
 
 
 def test_dma_issue_order_is_not_completion_order():
@@ -146,10 +146,10 @@ def test_manually_indexed_storage_keeps_the_lexical_clock_under_a_guard():
         ):
             continue
         assert not any(isinstance(parent, ir.If) for parent in parents)
-        assert isinstance(tvm.sym.Analyzer().simplify(call.args[1] - i % 2), ir.IntImm)
+        assert isinstance(tvm_tirx.sym.Analyzer().simplify(call.args[1] - i % 2), ir.IntImm)
         dynamic.append(call)
     assert len(dynamic) == 2
-    tvm.ir.assert_structural_equal(dynamic[0].args[1], dynamic[1].args[1])
+    tvm_tirx.ir.assert_structural_equal(dynamic[0].args[1], dynamic[1].args[1])
 
 
 @pytest.mark.parametrize("overlap", [False, True], ids=["disjoint-rows", "same-row"])
@@ -168,7 +168,7 @@ def test_dma_row_writes_only_serialize_overlapping_regions(overlap):
     releases = _events(after, "set", "MTE2_MTE3")
     waits = _events(after, "wait", "MTE2_MTE3")
     assert len(releases) == len(waits) == 1
-    tvm.ir.assert_structural_equal(releases[0].args[1], waits[0].args[1])
+    tvm_tirx.ir.assert_structural_equal(releases[0].args[1], waits[0].args[1])
 
 
 @pytest.mark.parametrize(

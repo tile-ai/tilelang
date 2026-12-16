@@ -9,7 +9,7 @@ import tvm_ffi
 import tilelang as tl
 import tilelang.language as T
 import tilelang.testing
-import tvm_tirx as tvm
+import tvm_tirx
 from tvm_tirx import ir
 
 
@@ -22,9 +22,9 @@ def make_reducer(**kwargs):
 
 
 def infer_reducer(model="register-count", factory=make_reducer, **kwargs):
-    target = tvm.target.Target({"kind": "cuda", "arch": "sm_90"})
-    mod = tvm.IRModule({"main": factory(**kwargs)})
-    mod = tvm.tirx.transform.BindTarget(target)(mod)
+    target = tvm_tirx.target.Target({"kind": "cuda", "arch": "sm_90"})
+    mod = tvm_tirx.IRModule({"main": factory(**kwargs)})
+    mod = tvm_tirx.tirx.transform.BindTarget(target)(mod)
     mod = tl.transform.MaterializeKernelLaunch()(mod)
     configs = {} if model is None else {"tl.layout_cost_model": model}
     with tl.transform.PassContext(config=configs):

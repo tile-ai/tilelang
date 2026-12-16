@@ -1,4 +1,4 @@
-import tvm_tirx as tvm
+import tvm_tirx
 import tilelang as tl
 import tilelang.testing
 import tilelang.language as T
@@ -38,21 +38,21 @@ def negative_index_symbolic_before(shift: T.int32, A: T.Tensor((16,), T.float32)
 
 
 def test_legalize_negative_index_scalar():
-    mod = tvm.IRModule.from_expr(negative_index_before.with_attr("global_symbol", "main"))
+    mod = tvm_tirx.IRModule.from_expr(negative_index_before.with_attr("global_symbol", "main"))
     transformed = tl.transform.LegalizeNegativeIndex()(mod)
-    tvm.ir.assert_structural_equal(transformed["main"], negative_index_expected.with_attr("global_symbol", "main"))
+    tvm_tirx.ir.assert_structural_equal(transformed["main"], negative_index_expected.with_attr("global_symbol", "main"))
 
 
 def test_legalize_negative_index_affine_expr():
-    mod = tvm.IRModule.from_expr(negative_index_loop_before.with_attr("global_symbol", "main"))
+    mod = tvm_tirx.IRModule.from_expr(negative_index_loop_before.with_attr("global_symbol", "main"))
     transformed = tl.transform.LegalizeNegativeIndex()(mod)
-    tvm.ir.assert_structural_equal(transformed["main"], negative_index_loop_expected.with_attr("global_symbol", "main"))
+    tvm_tirx.ir.assert_structural_equal(transformed["main"], negative_index_loop_expected.with_attr("global_symbol", "main"))
 
 
 def test_legalize_negative_index_symbolic_passthrough():
-    mod = tvm.IRModule.from_expr(negative_index_symbolic_before.with_attr("global_symbol", "main"))
+    mod = tvm_tirx.IRModule.from_expr(negative_index_symbolic_before.with_attr("global_symbol", "main"))
     transformed = tl.transform.LegalizeNegativeIndex()(mod)
-    tvm.ir.assert_structural_equal(transformed["main"], negative_index_symbolic_before.with_attr("global_symbol", "main"))
+    tvm_tirx.ir.assert_structural_equal(transformed["main"], negative_index_symbolic_before.with_attr("global_symbol", "main"))
 
 
 if __name__ == "__main__":

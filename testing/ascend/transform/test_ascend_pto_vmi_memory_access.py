@@ -12,7 +12,7 @@ These are host-only IR tests covering the contracts that must remain in-tree.
 
 import pytest
 import tvm_ffi
-import tvm_tirx as tvm
+import tvm_tirx
 from tvm_tirx import ir, prim, tirx
 
 import tilelang
@@ -20,7 +20,7 @@ from tilelang.ascend import transform as ascend
 from tilelang.language import proxy
 from testing.ascend._ir import calls, nodes
 
-_PTO_TARGET = tvm.target.Target({"kind": "ascend", "keys": ["pto", "ascend"]})
+_PTO_TARGET = tvm_tirx.target.Target({"kind": "ascend", "keys": ["pto", "ascend"]})
 
 
 # ---------------------------------------------------------------------------
@@ -117,7 +117,7 @@ def _evaluate(call):
 
 
 def _module(body, params=(), target=_PTO_TARGET):
-    mod = tvm.IRModule({"main": tirx.Function(list(params), _seq(body))})
+    mod = tvm_tirx.IRModule({"main": tirx.Function(list(params), _seq(body))})
     if target is not None:
         mod = tirx.transform.BindTarget(target)(mod)
     return mod
@@ -1139,7 +1139,7 @@ def test_indexed_dynamic_owner_capacity():
     base_n64, pointer_n64 = _descriptor(out, 0)
     assert base_n64.source.same_as(owner_n64)
     assert str(pointer_n64.args[1].ty) == "int64", pointer_n64.args[1]
-    folded = tvm.sym.Analyzer().simplify(
+    folded = tvm_tirx.sym.Analyzer().simplify(
         tvm_ffi.structural_map(pointer_n64.args[1], (ir.Var, lambda v: _int(67108865) if v.same_as(n) else v))
     )
     assert isinstance(folded, ir.IntImm) and int(folded.value) == 67108865 * 64, folded
@@ -1207,7 +1207,7 @@ def test_indexed_bound_pointer_snapshot():
     assert base.source.same_as(work)
     assert _constant(descriptor.args[1]) == 256
     assert _constant(descriptor.args[2]) == 1
-    assert tvm.sym.Analyzer().simplify(out.args[1]).same_as(k), out.args[1]
+    assert tvm_tirx.sym.Analyzer().simplify(out.args[1]).same_as(k), out.args[1]
 
     # A bound pointer whose coordinates contain a mutable read is not a stable
     # snapshot: rebuilding it would re-execute that read at the use point.
@@ -1431,7 +1431,7 @@ def test_passes_through_non_target_and_non_vmi():
     work = _buffer((64,))
     body = _evaluate(_vload(_load(work, [_int(0)]), size=64))
 
-    for target in (None, tvm.target.Target({"kind": "cuda"})):
+    for target in (None, tvm_tirx.target.Target({"kind": "cuda"})):
         mod = _module(body, target=target)
         after = ascend.LegalizePTOVMIMemoryAccess()(mod)
         assert after["main"].body.same_as(mod["main"].body)

@@ -2,7 +2,7 @@
 
 import pytest
 import tvm_ffi
-import tvm_tirx as tvm
+import tvm_tirx
 from tvm_tirx import ir
 
 import tilelang
@@ -46,13 +46,13 @@ def _nz_fixpipe_kernel(split, dtype="float32", n=64, alias=False):
 def test_nz_fixpipe_layout_survives_full_lowering(alias):
     snapshots = {}
 
-    @tvm.transform.pass_instrument
+    @tvm_tirx.transform.pass_instrument
     class Capture:
         def run_after_pass(self, mod, info):
             if info.name == "tl.AscendLowerTileOp":
                 snapshots[info.name] = mod
 
-    with tvm.transform.PassContext(instruments=[Capture()]):
+    with tvm_tirx.transform.PassContext(instruments=[Capture()]):
         tilelang.lower(_nz_fixpipe_kernel("m", alias=alias), target="ascend")
     (copy,) = calls(snapshots["tl.AscendLowerTileOp"], "tl.ascend_copy_matrix_cc_to_ub")
     assert int(copy.args[5]) == 48 * 16
@@ -99,13 +99,13 @@ def test_padded_alias_storage_sets_the_physical_version_pitch():
 
     snapshots = {}
 
-    @tvm.transform.pass_instrument
+    @tvm_tirx.transform.pass_instrument
     class Capture:
         def run_after_pass(self, mod, info):
             if info.name in {"tl.MaterializeMultiBuffer", "tl.FlattenBuffer"}:
                 snapshots[info.name] = mod
 
-    with tvm.transform.PassContext(instruments=[Capture()]):
+    with tvm_tirx.transform.PassContext(instruments=[Capture()]):
         tilelang.lower(main, target="ascend")
     assert int(allocated_buffer(snapshots["tl.MaterializeMultiBuffer"], "storage").ty.layout.shard[0].stride) == 256
     flat = snapshots["tl.FlattenBuffer"]
@@ -145,20 +145,20 @@ def test_dynamic_fixpipe_padding_survives_full_lowering():
 
     snapshots = {}
 
-    @tvm.transform.pass_instrument
+    @tvm_tirx.transform.pass_instrument
     class Capture:
         def run_after_pass(self, mod, info):
             if info.name == "tl.AscendLowerTileOp":
                 snapshots[info.name] = mod
 
-    with tvm.transform.PassContext(instruments=[Capture()]):
+    with tvm_tirx.transform.PassContext(instruments=[Capture()]):
         tilelang.lower(main, target="ascend")
     lowered = snapshots["tl.AscendLowerTileOp"]
     (copy,) = calls(lowered, "tl.ascend_copy_matrix_cc_to_ub")
     (parents,) = [ancestors for stmt, ancestors in statements(lowered) if isinstance(stmt, ir.Evaluate) and stmt.value.same_as(copy)]
     guard = next(parent.condition for parent in reversed(parents) if isinstance(parent, ir.If))
     n = lowered["main"].params[-1]
-    analyzer = tvm.sym.Analyzer()
+    analyzer = tvm_tirx.sym.Analyzer()
     for value in range(5):
         substitute = {n: ir.IntImm("int32", value)}
         assert int(analyzer.simplify(tvm_ffi.structural_map(copy.args[3], (ir.Var, lambda v, sub=substitute: sub.get(v, v))))) == (

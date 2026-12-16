@@ -33,7 +33,7 @@ from tilelang.ascend.target import normalize_pto_target
 from tilelang.engine.lower import lower as _lower
 from tilelang.layout.fragment import Fragment
 import tvm_ffi
-import tvm_tirx as tvm
+import tvm_tirx
 from tvm_tirx import ir
 
 _PTO_LAYOUT_ATTR = "pto_parallel_loop_layout"
@@ -184,7 +184,7 @@ def _rewrite_pto_layout_attr(mod, mutate):
 
     func = next(iter(mod.functions.values()))
     new_body = tvm_ffi.structural_map(func.body, (ir.For, postorder))
-    new_mod = tvm.IRModule({func.attrs["global_symbol"]: func.with_body(new_body)})
+    new_mod = tvm_tirx.IRModule({func.attrs["global_symbol"]: func.with_body(new_body)})
     return new_mod
 
 
@@ -497,7 +497,7 @@ def test_invalid_lane_annotation_is_rejected_by_verify():
         return node
 
     body = tvm_ffi.structural_map(func.body, (ir.RegionStmt, postorder))
-    broken_mod = tvm.IRModule({func.attrs["global_symbol"]: func.with_body(body)})
+    broken_mod = tvm_tirx.IRModule({func.attrs["global_symbol"]: func.with_body(body)})
     with pytest.raises(Exception, match="lanes must be one of"):
         _run_verify_directly(broken_mod)
 

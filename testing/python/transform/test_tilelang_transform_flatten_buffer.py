@@ -2,12 +2,12 @@ import tvm_ffi
 
 import tilelang
 import tilelang.testing
-import tvm_tirx as tvm
+import tvm_tirx
 from tvm_tirx import ir, sym, tirx
 import tilelang.language as T
 
 
-def _collect_access_ptr_form1_indices(func: tvm.tirx.Function):
+def _collect_access_ptr_form1_indices(func: tvm_tirx.tirx.Function):
     indices = []
 
     def _visit(node):
@@ -23,7 +23,7 @@ def _collect_access_ptr_form1_indices(func: tvm.tirx.Function):
     return indices
 
 
-def _collect_access_ptr_form2_byte_offsets(func: tvm.tirx.Function):
+def _collect_access_ptr_form2_byte_offsets(func: tvm_tirx.tirx.Function):
     offsets = []
 
     def _visit(node):
@@ -46,7 +46,7 @@ def test_flatten_buffer_flattens_access_ptr_form1_tensor_load():
     def before(A: T.Tensor((4, 8), "float16")):
         T.evaluate(T.access_ptr(A[2, 3], "r", 1))
 
-    mod = tvm.IRModule.from_expr(before.with_attr("global_symbol", "main"))
+    mod = tvm_tirx.IRModule.from_expr(before.with_attr("global_symbol", "main"))
     before_indices = _collect_access_ptr_form1_indices(mod["main"])
     assert len(before_indices) == 1
     assert len(before_indices[0]) == 2
@@ -66,7 +66,7 @@ def test_flatten_buffer_promotes_access_ptr_form1_offset_to_int64():
         for i in T.serial(1 << 30):
             T.evaluate(T.access_ptr(A[i * 4], "r", 1))
 
-    mod = tvm.IRModule.from_expr(before.with_attr("global_symbol", "main"))
+    mod = tvm_tirx.IRModule.from_expr(before.with_attr("global_symbol", "main"))
     before_indices = _collect_access_ptr_form1_indices(mod["main"])
     assert len(before_indices) == 1
     assert str(before_indices[0][0].ty) == "int32"
@@ -93,7 +93,7 @@ def test_flatten_buffer_promotes_access_ptr_form2_byte_offset_to_int64():
                 )
             )
 
-    mod = tvm.IRModule.from_expr(before.with_attr("global_symbol", "main"))
+    mod = tvm_tirx.IRModule.from_expr(before.with_attr("global_symbol", "main"))
     before_offsets = _collect_access_ptr_form2_byte_offsets(mod["main"])
     assert len(before_offsets) == 1
     assert str(before_offsets[0].ty) == "int32"
@@ -121,7 +121,7 @@ def test_flatten_buffer_keeps_safe_access_ptr_offsets_int32():
                 )
             )
 
-    mod = tvm.IRModule.from_expr(before.with_attr("global_symbol", "main"))
+    mod = tvm_tirx.IRModule.from_expr(before.with_attr("global_symbol", "main"))
     before_form1 = _collect_access_ptr_form1_indices(mod["main"])
     before_form2 = _collect_access_ptr_form2_byte_offsets(mod["main"])
     assert len(before_form1) == 1 and str(before_form1[0][0].ty) == "int32"

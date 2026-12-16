@@ -1,7 +1,7 @@
 """MaterializeMultiBuffer expands storage and all its views with one clock."""
 
 import pytest
-import tvm_tirx as tvm
+import tvm_tirx
 from tilelang.ascend import transform
 from tilelang.layout import Layout
 from tvm_tirx import ir, prim, tirx
@@ -23,7 +23,7 @@ def test_physical_versions_use_the_prepared_clock(mode, owners, guarded, version
     else:
         (loop,) = nodes(before, ir.For)
         clock = loop.var
-    analyzer = tvm.sym.Analyzer()
+    analyzer = tvm_tirx.sym.Analyzer()
     if versions > 1:
         assert all(analyzer.can_prove_equal(load.indices[0], clock % versions) for load in accesses)
     else:
@@ -101,7 +101,7 @@ def test_aliases_use_allocation_pitch(scope, base_dtype, shape, dtype, pitch, pr
     decl_binds = [b for b in nodes(after, ir.Bind) if b.var.same_as(alias_store.dest)]
     assert decl_binds and decl_binds[0].value.op.name == "tirx.decl_tensor"
     assert decl_binds[0].value.args[0].args[0].same_as(after_base)
-    tvm.ir.assert_structural_equal(alias_store.indices[0], base_store.indices[0])
+    tvm_tirx.ir.assert_structural_equal(alias_store.indices[0], base_store.indices[0])
     if prefix:
         root = next(block for block in nodes(after, ir.RegionStmt) if block.attrs.get("tl.block_name") == "tilelang_root")
         assert alias_store.dest not in root.attrs["layout_map"]
@@ -171,7 +171,7 @@ def test_storage_reads_in_guards_follow_the_owner_version(kind):
     assert len(expressions) == 1
     (load,) = nodes(expressions[0], ir.TensorLoad)
     assert len(load.indices) == 2
-    assert tvm.sym.Analyzer().can_prove_equal(load.indices[0], i % 2)
+    assert tvm_tirx.sym.Analyzer().can_prove_equal(load.indices[0], i % 2)
 
 
 @pytest.mark.parametrize("start, step", [(0, 1), (3, 2)])
@@ -195,7 +195,7 @@ def test_iteration_clock_counts_logical_trips_across_nested_loops(start, step):
     after = transform.MaterializeMultiBuffer()(before)
     (store,) = nodes(after, ir.TensorStore)
     expected = (outer * (4 // step) + (inner - start) // step) % 3
-    assert tvm.sym.Analyzer().can_prove_equal(store.indices[0], expected)
+    assert tvm_tirx.sym.Analyzer().can_prove_equal(store.indices[0], expected)
 
 
 @pytest.mark.parametrize("versions", [(1, 1), (1, 2)], ids=["unit-only-group", "mixed-group"])
@@ -240,7 +240,7 @@ def test_counter_group_survives_only_for_physical_versions(versions):
     if versions[1] > 1:
         assert len(counters) == 1 and len(updates) == 2
         assert len(y_store.indices) == 2
-        assert tvm.sym.Analyzer().can_prove_equal(y_store.indices[0], epoch[0] % versions[1])
+        assert tvm_tirx.sym.Analyzer().can_prove_equal(y_store.indices[0], epoch[0] % versions[1])
     else:
         assert not counters and not updates
         assert len(y_store.indices) == 1
@@ -306,5 +306,5 @@ def test_bound_data_and_sf_preserve_user_leading_dimensions_under_one_ring():
     stores = nodes(after, ir.TensorStore)
     assert len(stores) == 2
     for store in stores:
-        assert tvm.sym.Analyzer().can_prove_equal(store.indices[0], i % 2)
+        assert tvm_tirx.sym.Analyzer().can_prove_equal(store.indices[0], i % 2)
         assert [int(x) for x in store.indices[1:]] == [1, 2, 0, 0]

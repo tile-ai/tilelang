@@ -3,7 +3,7 @@
 import pytest
 import tvm_ffi
 
-import tvm_tirx as tvm
+import tvm_tirx
 import tilelang.testing
 from tilelang.testing.ir import collect_calls, collect_nodes
 from tvm_tirx import ir, prim, tirx
@@ -11,13 +11,13 @@ from tvm_tirx.script import tirx as T
 
 
 def run_passes(func: tirx.Function):
-    mod = tvm.IRModule.from_expr(func)
+    mod = tvm_tirx.IRModule.from_expr(func)
 
-    cuda_target = tvm.target.Target("cuda", host="llvm")
+    cuda_target = tvm_tirx.target.Target("cuda", host="llvm")
 
-    mod = tvm.tirx.transform.Apply(lambda f: f.with_attr({"global_symbol": "test", "target": cuda_target}))(mod)
+    mod = tvm_tirx.tirx.transform.Apply(lambda f: f.with_attr({"global_symbol": "test", "target": cuda_target}))(mod)
 
-    mod = tvm.tirx.transform.SplitHostDevice()(mod)
+    mod = tvm_tirx.tirx.transform.SplitHostDevice()(mod)
     return tilelang.transform.ThreadSync("shared")(mod)
 
 
@@ -146,7 +146,7 @@ def test_no_sync_between_atomic_adds_to_shared():
                                 )
                             )
 
-    mod = tvm.IRModule({"main": func})
+    mod = tvm_tirx.IRModule({"main": func})
     mod = tilelang.transform.ThreadSync("shared")(mod)
     assert not _storage_syncs(mod["main"])
 
@@ -175,7 +175,7 @@ def test_thread_sync_shared_dyn_alias_different_element_sizes():
                     y_local_1[T.Ramp(0, 1, 4)] = T.Cast("float8_e4m3fnx4", x_local_1[T.Ramp(0, 1, 4)])
                     y_ub_1[T.Ramp(tx * 4, 1, 4)] = y_local_1[T.Ramp(0, 1, 4)]
 
-    mod = tvm.IRModule({"main": func})
+    mod = tvm_tirx.IRModule({"main": func})
     mod = tilelang.transform.ThreadSync("shared.dyn")(mod)
     lowered = mod["main"]
     syncs = _storage_syncs(lowered, "shared.dyn")
@@ -226,7 +226,7 @@ def test_thread_sync_handles_int64_access_ptr_offset():
                             )
                         )
 
-    mod = tvm.IRModule({"main": func})
+    mod = tvm_tirx.IRModule({"main": func})
     mod = tilelang.transform.ThreadSync("shared.dyn")(mod)
     assert not _storage_syncs(mod["main"], "shared.dyn")
 
@@ -345,9 +345,9 @@ def test_sync_shared():
                         E_1 = T.decl_tensor(E.data, ty_args=[T.Tensor((16,), "float32")])
                         E_1[threadIdx_x] = D_1_1[threadIdx_x]
 
-    mod = tvm.IRModule({"main": func})
+    mod = tvm_tirx.IRModule({"main": func})
     mod = tilelang.transform.ThreadSync("shared")(mod)
-    tvm.ir.assert_structural_equal(mod["main"], expected)
+    tvm_tirx.ir.assert_structural_equal(mod["main"], expected)
 
 
 @tilelang.testing.requires_cuda
@@ -419,9 +419,9 @@ def test_sync_let_stmt():
                             (threadIdx_x,),
                         )
 
-    mod = tvm.IRModule({"main": func})
+    mod = tvm_tirx.IRModule({"main": func})
     mod = tilelang.transform.ThreadSync("shared")(mod)
-    tvm.ir.assert_structural_equal(mod["main"], expected)
+    tvm_tirx.ir.assert_structural_equal(mod["main"], expected)
 
 
 @tilelang.testing.requires_cuda
@@ -458,7 +458,7 @@ def test_sync_shared_dyn_stmatrix_loop_hoist():
                             )
                         )
 
-    mod = tvm.IRModule({"main": func})
+    mod = tvm_tirx.IRModule({"main": func})
     mod = tilelang.transform.ThreadSync("shared.dyn")(mod)
     lowered = mod["main"]
     syncs = _storage_syncs(lowered, "shared.dyn")
@@ -496,7 +496,7 @@ def test_loop_carry_no_dependency_same_index():
                         temp_shared[tx] = T.float32(i)
                         result_local[0] = result_local[0] + temp_shared[tx]
 
-    mod = tvm.IRModule({"main": func})
+    mod = tvm_tirx.IRModule({"main": func})
     mod = tilelang.transform.ThreadSync("shared")(mod)
     lowered = mod["main"]
     # Should NOT have sync inside the loop since A[tx] in iteration i
@@ -536,7 +536,7 @@ def test_loop_carry_with_cross_thread_dependency():
                             # Then reads from neighbor (creates cross-thread dependency)
                             result_local[0] = result_local[0] + temp_shared[(tx + 127) % 128]
 
-    mod = tvm.IRModule({"main": func})
+    mod = tvm_tirx.IRModule({"main": func})
     mod = tilelang.transform.ThreadSync("shared")(mod)
     lowered = mod["main"]
     # Should have sync because thread tx reads from thread (tx+127)%128's location
@@ -599,7 +599,7 @@ def test_loop_carry_respects_loop_step(start, stop, step, expected_syncs, canoni
                             temp_shared[i % 4, tx] = T.Cast("float32", i)
                             result_local[0] = result_local[0] + temp_shared[(i + 2) % 4, (tx + 1) % 32]
 
-    mod = tvm.IRModule({"main": func})
+    mod = tvm_tirx.IRModule({"main": func})
     mod = tilelang.transform.ThreadSync("shared")(mod)
     lowered = mod["main"]
     loops = collect_nodes(lowered, ir.For)
@@ -653,7 +653,7 @@ def test_loop_carry_non_unit_step_last_pair(canonicalize):
                             # Only i=9 -> i=12 aliases across neighboring threads.
                             result_local[0] = result_local[0] + temp_shared[21 - i, (tx + 1) % 32]
 
-    mod = tvm.IRModule({"main": func})
+    mod = tvm_tirx.IRModule({"main": func})
     mod = tilelang.transform.ThreadSync("shared")(mod)
     lowered = mod["main"]
     # The initialization loop must not count as a loop-carried barrier.
@@ -697,7 +697,7 @@ def test_loop_carry_modulo_buffering():
                             temp_shared[i % 2, tx] = T.float32(i)
                             result_local[0] = result_local[0] + temp_shared[i % 2, tx]
 
-    mod = tvm.IRModule({"main": func})
+    mod = tvm_tirx.IRModule({"main": func})
     mod = tilelang.transform.ThreadSync("shared")(mod)
     lowered = mod["main"]
     # Each thread owns both slots, including across iterations.
@@ -730,7 +730,7 @@ def test_loop_carry_different_indices():
                             temp_shared[i] = T.float32(i)
                             result_local[0] = result_local[0] + temp_shared[i + 1]
 
-    mod = tvm.IRModule({"main": func})
+    mod = tvm_tirx.IRModule({"main": func})
     mod = tilelang.transform.ThreadSync("shared")(mod)
     lowered = mod["main"]
     assert not _storage_syncs(lowered)
@@ -768,7 +768,7 @@ def test_sync_hoist_non_uniform_if_with_threadidx():
                             # the sync must be hoisted to before the if
                             result_local[0] = temp_shared[tx + 64]
 
-    mod = tvm.IRModule({"main": func})
+    mod = tvm_tirx.IRModule({"main": func})
     mod = tilelang.transform.ThreadSync("shared")(mod)
     lowered = mod["main"]
     guard = _guard(lowered, _thread_var(lowered) < 64)
@@ -808,7 +808,7 @@ def test_no_sync_for_thread_private_read_inside_non_uniform_if():
                             # Inside the if, we read from data_shared
                             result_local[0] = data_shared[tx]
 
-    mod = tvm.IRModule({"main": func})
+    mod = tvm_tirx.IRModule({"main": func})
     mod = tilelang.transform.ThreadSync("shared")(mod)
     lowered = mod["main"]
     assert not _storage_syncs(lowered)
@@ -839,7 +839,7 @@ def test_sync_inside_uniform_if_blockidx():
                             # will either all enter or all skip this branch
                             result_local[0] = temp_shared[(tx + 64) % 128]
 
-    mod = tvm.IRModule({"main": func})
+    mod = tvm_tirx.IRModule({"main": func})
     mod = tilelang.transform.ThreadSync("shared")(mod)
     lowered = mod["main"]
     # Should have sync (either inside or outside the if is fine for uniform condition)
@@ -863,7 +863,7 @@ def test_sync_inside_uniform_if_runtime_block_uniform_condition():
                             temp_shared[tx] = T.float32(tx)
                             result_local[0] = temp_shared[(tx + 64) % 128]
 
-    mod = tvm.IRModule({"main": func})
+    mod = tvm_tirx.IRModule({"main": func})
     mod = tilelang.transform.ThreadSync("shared")(mod)
     lowered = mod["main"]
     flags = lowered.params[0]
@@ -895,7 +895,7 @@ def test_sync_hoist_nested_non_uniform_if():
                                 # Sync needed here must be hoisted all the way out
                                 result_local[0] = temp_shared[tx + 64]
 
-    mod = tvm.IRModule({"main": func})
+    mod = tvm_tirx.IRModule({"main": func})
     mod = tilelang.transform.ThreadSync("shared")(mod)
     lowered = mod["main"]
     guard = _guard(lowered, _thread_var(lowered) < 64)
@@ -932,7 +932,7 @@ def test_no_sync_for_thread_private_read_inside_non_uniform_if_in_loop():
                             if token_ids[tx] != -1:
                                 result_local[0] = result_local[0] + data_shared[tx]
 
-    mod = tvm.IRModule({"main": func})
+    mod = tvm_tirx.IRModule({"main": func})
     mod = tilelang.transform.ThreadSync("shared")(mod)
     lowered = mod["main"]
     assert not _storage_syncs(lowered)
@@ -960,7 +960,7 @@ def test_no_sync_needed_uniform_accesses():
                         if tx < 64:
                             result_local[0] = temp_local[0]
 
-    mod = tvm.IRModule({"main": func})
+    mod = tvm_tirx.IRModule({"main": func})
     mod = tilelang.transform.ThreadSync("shared")(mod)
     lowered = mod["main"]
     # No sync needed - only local memory is accessed
@@ -990,7 +990,7 @@ def test_no_sync_for_thread_private_write_read_by_if_condition_in_loop():
                             if token_ids[tx] >= 0:
                                 result_local[0] = T.float32(1)
 
-    mod = tvm.IRModule({"main": func})
+    mod = tvm_tirx.IRModule({"main": func})
     mod = tilelang.transform.ThreadSync("shared")(mod)
     lowered = mod["main"]
     assert not _storage_syncs(lowered)
@@ -1100,7 +1100,7 @@ def test_partial_sync_non_warp_multiple_rejected():
                                 # Cross-thread read: planner must insert a sync here.
                                 acc[0] += S[47 - tx]
 
-    mod = tvm.IRModule({"main": func})
+    mod = tvm_tirx.IRModule({"main": func})
     with pytest.raises(Exception, match="not warp-uniform"):
         tilelang.transform.ThreadSync("shared")(mod)
 
@@ -1125,7 +1125,7 @@ def test_partial_sync_warp_multiple_still_lowered():
                                 S[tx] = T.float32(1)
                                 acc[0] += S[31 - tx]
 
-    mod = tvm.IRModule({"main": func})
+    mod = tvm_tirx.IRModule({"main": func})
     mod = tilelang.transform.ThreadSync("shared")(mod)
     lowered = mod["main"]
     guard = _guard(lowered, _thread_var(lowered) < 32)
@@ -1158,7 +1158,7 @@ def test_partial_sync_ids_across_storage_scopes(combined_scopes, same_threads):
                                 D[tx - dynamic_begin] = T.float32(1)
                                 acc[0] += D[dynamic_end - 1 - tx]
 
-    mod = tvm.IRModule({"main": func})
+    mod = tvm_tirx.IRModule({"main": func})
     if combined_scopes:
         mod = tilelang.transform.ThreadSync(["shared", "shared.dyn"])(mod)
     else:
@@ -1196,7 +1196,7 @@ def test_partial_sync_combined_scopes_reserve_explicit_ids():
                             D[tx - 32] = acc[0]
                             acc[0] = D[95 - tx]
 
-    mod = tilelang.transform.ThreadSync(("shared", "shared.dyn"))(tvm.IRModule({"main": func}))
+    mod = tilelang.transform.ThreadSync(("shared", "shared.dyn"))(tvm_tirx.IRModule({"main": func}))
     static_syncs = _storage_syncs(mod["main"], "shared", arg_count=3)
     dynamic_syncs = _storage_syncs(mod["main"], "shared.dyn", arg_count=3)
     _assert_partial_sync_params(static_syncs + dynamic_syncs, 64)
@@ -1247,7 +1247,7 @@ def test_partial_sync_distinct_sparse_groups_not_merged(predicate_form):
         return mutated
 
     func = func.with_body(tvm_ffi.structural_mutate(func.body, (ir.If, rewrite_guard)))
-    mod = tilelang.transform.ThreadSync(["shared", "shared.dyn"])(tvm.IRModule({"main": func}))
+    mod = tilelang.transform.ThreadSync(["shared", "shared.dyn"])(tvm_tirx.IRModule({"main": func}))
     static_syncs = _storage_syncs(mod["main"], "shared", arg_count=3)
     dynamic_syncs = _storage_syncs(mod["main"], "shared.dyn", arg_count=3)
     _assert_partial_sync_params(static_syncs + dynamic_syncs, 96)
@@ -1286,7 +1286,7 @@ def test_partial_sync_dense_proof_requires_uniform_bind(condition_source):
                                 T.gpu_storage_sync("shared")
                                 T.gpu_storage_sync("shared.dyn")
 
-    mod = tilelang.transform.ThreadSync(["shared", "shared.dyn"])(tvm.IRModule({"main": func}))
+    mod = tilelang.transform.ThreadSync(["shared", "shared.dyn"])(tvm_tirx.IRModule({"main": func}))
     syncs = _storage_syncs(mod["main"], "shared", arg_count=3)
     syncs += _storage_syncs(mod["main"], "shared.dyn", arg_count=3)
     _assert_partial_sync_params(syncs, 64)
@@ -1310,7 +1310,7 @@ def test_partial_sync_unproven_groups_with_different_counts_stay_isolated():
                             if tx < 96 and tx // 32 != 1:
                                 T.gpu_storage_sync("shared")
 
-    mod = tilelang.transform.ThreadSync(["shared", "shared.dyn"])(tvm.IRModule({"main": func}))
+    mod = tilelang.transform.ThreadSync(["shared", "shared.dyn"])(tvm_tirx.IRModule({"main": func}))
     syncs = _storage_syncs(mod["main"], "shared", arg_count=3)
     assert {int(call.args[2]) for call in syncs} == {64, 96}
     assert len({int(call.args[1]) for call in syncs}) == 2, "different participant counts share a barrier"
@@ -1332,7 +1332,7 @@ def test_partial_sync_pipeline_reuses_id_after_async_wait():
                     for j in TL.Parallel(128):
                         B[i, j] = shared[(j + 64) % 128]
 
-    target = tvm.target.Target({"kind": "cuda", "arch": "sm_80"})
+    target = tvm_tirx.target.Target({"kind": "cuda", "arch": "sm_80"})
     lowered = tilelang.lower(kernel, target=target)
     syncs = _storage_syncs(lowered.device_mod, "shared", arg_count=3)
     syncs += _storage_syncs(lowered.device_mod, "shared.dyn", arg_count=3)
@@ -1662,10 +1662,10 @@ def test_assume_serves_as_a_premise_like_an_assert():
                             s[tx] = T.Cast("float32", tx)
                             l[0] = s[(tx + 64) % 128]
 
-    mod = tvm.IRModule.from_expr(func)
-    cuda_target = tvm.target.Target("cuda", host="llvm")
-    mod = tvm.tirx.transform.Apply(lambda f: f.with_attr({"global_symbol": "test", "target": cuda_target}))(mod)
-    mod = tvm.tirx.transform.SplitHostDevice()(mod)
+    mod = tvm_tirx.IRModule.from_expr(func)
+    cuda_target = tvm_tirx.target.Target("cuda", host="llvm")
+    mod = tvm_tirx.tirx.transform.Apply(lambda f: f.with_attr({"global_symbol": "test", "target": cuda_target}))(mod)
+    mod = tvm_tirx.tirx.transform.SplitHostDevice()(mod)
     mod = tilelang.transform.InjectAssumes()(mod)
     lowered = _device_func(tilelang.transform.ThreadSync("shared")(mod))
 
@@ -1885,7 +1885,7 @@ def test_unbounded_atomic_touched_range_stays_conservative():
                                 )
                             )
 
-    mod = tvm.IRModule({"main": func})
+    mod = tvm_tirx.IRModule({"main": func})
     # Must not throw; the unprovable pair keeps its conservative barrier.
     mod = tilelang.transform.ThreadSync("shared")(mod)
     lowered = mod["main"]
@@ -1926,7 +1926,7 @@ def test_sync_grid_acts_as_shared_barrier():
                                 )
                             )
 
-    mod = tvm.IRModule({"main": func})
+    mod = tvm_tirx.IRModule({"main": func})
     mod = tilelang.transform.ThreadSync("shared")(mod)
     lowered = mod["main"]
     assert not _storage_syncs(lowered)
@@ -2111,7 +2111,7 @@ def test_full_sync_after_possibly_empty_thread_loop():
                         T.evaluate(T.gpu_storage_sync("shared"))
                         Out[bx, start] = shared[(start + 1) % 256]
 
-    lowered = tilelang.transform.ThreadSync("shared")(tvm.IRModule({"main": func}))["main"]
+    lowered = tilelang.transform.ThreadSync("shared")(tvm_tirx.IRModule({"main": func}))["main"]
     syncs = _storage_syncs(lowered)
     assert len(syncs) == 1
     stores = collect_nodes(lowered, ir.TensorStore)

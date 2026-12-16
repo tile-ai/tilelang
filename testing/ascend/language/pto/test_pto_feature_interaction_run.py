@@ -39,7 +39,7 @@ import torch
 torch_npu = pytest.importorskip("torch_npu")  # noqa: F401,E402  (must import before tilelang/ptodsl)
 
 import tvm_ffi
-import tvm_tirx as tvm
+import tvm_tirx
 from tvm_tirx import ir, prim, tirx
 
 import tilelang
@@ -154,7 +154,7 @@ def _constant_term(expr):
         expr,
         (ir.Var, lambda var: ir.IntImm(str(var.ty), 0) if isinstance(var.ty, ir.PrimType) else var),
     )
-    simplified = tvm.sym.Analyzer().simplify(zeroed)
+    simplified = tvm_tirx.sym.Analyzer().simplify(zeroed)
     assert isinstance(simplified, ir.IntImm), simplified
     return int(simplified.value)
 

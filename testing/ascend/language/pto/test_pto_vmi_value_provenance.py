@@ -45,7 +45,7 @@ except ImportError:
     torch_npu = None
 
 import tvm_ffi
-import tvm_tirx as tvm
+import tvm_tirx
 from tvm_tirx import ir, prim, tirx
 
 import tilelang
@@ -137,14 +137,14 @@ def _source_of(module):
 def _raw_source(body, params=()):
     """Codegen a raw PrimFunc without the TileLang lowering pipeline."""
     func = tirx.Function(list(params), body, None, ir.DictAttrs({"global_symbol": "main"}))
-    return _source_of(tvm.IRModule({"main": func}))
+    return _source_of(tvm_tirx.IRModule({"main": func}))
 
 
 def _codegen_device_fn(artifact, fn, global_symbol="main"):
     gvar = ir.GlobalVar(global_symbol)
     fn = fn.with_attr("global_symbol", global_symbol)
     target = _target()
-    module = tirx.transform.BindTarget(target)(tvm.IRModule({gvar: fn}))
+    module = tirx.transform.BindTarget(target)(tvm_tirx.IRModule({gvar: fn}))
     module = tilelang.transform.LowerIntrin()(module)
     module = tilelang.transform.HoistBroadcastValues()(module)
     return _source_of(module)
@@ -1143,7 +1143,7 @@ def test_vmi_allocation_table_resets_between_functions():
     target = _target()
     array_fn = tirx.Function([], array_body, None, ir.DictAttrs({"global_symbol": "a_array_fn", "target": target}))
     plain_fn = tirx.Function([], plain_body, None, ir.DictAttrs({"global_symbol": "b_plain_fn", "target": target}))
-    module = tvm.IRModule(
+    module = tvm_tirx.IRModule(
         {
             ir.GlobalVar("a_array_fn"): array_fn,
             ir.GlobalVar("b_plain_fn"): plain_fn,
@@ -1390,7 +1390,7 @@ def _two_function_reset_module(order):
     entries = [vmi_entry, scalar_entry]
     if order == "scalar-first":
         entries.reverse()
-    module = tirx.transform.BindTarget(target)(tvm.IRModule(dict(entries)))
+    module = tirx.transform.BindTarget(target)(tvm_tirx.IRModule(dict(entries)))
     module = tilelang.transform.LowerIntrin()(module)
     module = tilelang.transform.HoistBroadcastValues()(module)
     return _source_of(module), vmi_name, scalar_name

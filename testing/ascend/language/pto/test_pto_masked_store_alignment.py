@@ -58,7 +58,7 @@ except ImportError:
 import tilelang
 import tilelang.ascend.language as T
 import tvm_ffi
-import tvm_tirx as tvm
+import tvm_tirx
 from tvm_tirx import ir, prim, tirx
 from tilelang.ascend import transform as ascend_transform
 from tilelang.ascend.target import normalize_pto_target
@@ -176,7 +176,7 @@ def _func(body, params=(), target=None):
 
 
 def _run(func):
-    return _PASS(tvm.IRModule({"main_kernel": func}))
+    return _PASS(tvm_tirx.IRModule({"main_kernel": func}))
 
 
 def _accept(func):

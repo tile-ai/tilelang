@@ -10,14 +10,14 @@ from __future__ import annotations
 from functools import lru_cache
 
 import tvm_ffi
-import tvm_tirx as tvm
+import tvm_tirx
 from tvm_tirx import ir, tirx
 
 
 def _bodies(root, function, *, with_names=True):
     if function is not None and not isinstance(function, str):
         raise TypeError("function must be a global function name or None")
-    if isinstance(root, tvm.IRModule):
+    if isinstance(root, tvm_tirx.IRModule):
         functions = {var.name_hint: func for var, func in root.functions.items()}
         if function is not None:
             if function not in functions:

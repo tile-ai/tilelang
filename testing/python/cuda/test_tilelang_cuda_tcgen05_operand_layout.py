@@ -3,7 +3,7 @@
 import pytest
 
 import tilelang.language as T
-import tvm_tirx as tvm
+import tvm_tirx
 from tilelang.cuda.intrinsics.layout.mma_sm100_layout import (
     TCGEN05Meta,
     TCGEN05TmemAllocMode,
@@ -31,15 +31,15 @@ def _swizzle_128b(shape, plain_address):
 
 
 def _ranges(mins, extents):
-    return [tvm.ir.Range.from_min_extent(begin, extent) for begin, extent in zip(mins, extents, strict=True)]
+    return [tvm_tirx.ir.Range.from_min_extent(begin, extent) for begin, extent in zip(mins, extents, strict=True)]
 
 
 def _decl_tensor(shape, dtype, scope="global"):
-    return tvm.tirx.Var("buf", tvm.tirx.TensorType(shape, dtype, scope=scope))
+    return tvm_tirx.tirx.Var("buf", tvm_tirx.tirx.TensorType(shape, dtype, scope=scope))
 
 
 def _tensor_region(tensor, ranges):
-    return tvm.ir.TensorRegion(tensor, ranges, tvm.ir.TensorRegionType())
+    return tvm_tirx.ir.TensorRegion(tensor, ranges, tvm_tirx.ir.TensorRegionType())
 
 
 def _make_emitter():
@@ -302,7 +302,7 @@ def test_tcgen05_accumulator_regions_reject_partial_atom_extents(extents, messag
     a_region, b_region, _ = _valid_operand_regions()
     c_region = _tensor_region(
         _decl_tensor((256, 128), "float32", scope="shared.tmem"),
-        [tvm.ir.Range.from_min_extent(0, extent) for extent in extents],
+        [tvm_tirx.ir.Range.from_min_extent(0, extent) for extent in extents],
     )
     with pytest.raises(AssertionError, match=message):
         emitter.validate_tcgen05_operand_regions(a_region, b_region, c_region, is_ts=False)

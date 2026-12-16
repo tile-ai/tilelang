@@ -18,7 +18,7 @@ from __future__ import annotations
 
 import tilelang as tl
 import tilelang.language as T  # noqa: F401  (cases import via common)
-import tvm_tirx as tvm
+import tvm_tirx
 from tilelang.backend.target import determine_target
 from tilelang.layout import Fragment
 from tvm.tirx.stmt_functor import post_order_visit
@@ -30,12 +30,12 @@ COST_MODELS = ("register-count", "io-aware")
 def _run_passes(prim_func, cost_model: str, target=None):
     """The exact pass prefix LayoutInference sees in the real pipeline."""
     if target is None:
-        target = tvm.target.Target(determine_target("auto"))
-    mod = tvm.IRModule({"main": prim_func})
-    with tvm.target.Target(target):
-        mod = tvm.tirx.transform.BindTarget(target)(mod)
+        target = tvm_tirx.target.Target(determine_target("auto"))
+    mod = tvm_tirx.IRModule({"main": prim_func})
+    with tvm_tirx.target.Target(target):
+        mod = tvm_tirx.tirx.transform.BindTarget(target)(mod)
         mod = tl.transform.MaterializeKernelLaunch()(mod)
-        with tvm.transform.PassContext(config={"tl.layout_cost_model": cost_model}):
+        with tvm_tirx.transform.PassContext(config={"tl.layout_cost_model": cost_model}):
             mod = tl.transform.LayoutInference()(mod)
     return mod["main"]
 
@@ -59,7 +59,7 @@ def run_layout_inference_objects(prim_func, cost_model: str, target=None):
     buffers: dict[str, tuple] = {}
 
     def visit(node):
-        if isinstance(node, tvm.tirx.SBlock) and "layout_map" in node.annotations:
+        if isinstance(node, tvm_tirx.tirx.SBlock) and "layout_map" in node.annotations:
             for buf, layout in node.annotations["layout_map"].items():
                 buffers[buf.name] = (buf, layout)
 
@@ -78,16 +78,16 @@ def lower_and_extract_vector_widths(prim_func, target=None) -> dict[str, int]:
     emitted for the layout that won.
     """
     if target is None:
-        target = tvm.target.Target(determine_target("auto"))
-    with tvm.target.Target(target), tvm.transform.PassContext(config={"tl.layout_cost_model": "io-aware"}):
+        target = tvm_tirx.target.Target(determine_target("auto"))
+    with tvm_tirx.target.Target(target), tvm_tirx.transform.PassContext(config={"tl.layout_cost_model": "io-aware"}):
         artifact = tl.lower(prim_func, target=target, enable_device_compile=False)
     widths: dict[str, int] = {}
 
     def visit(node):
         buf, lanes = None, 0
-        if isinstance(node, tvm.tirx.BufferLoad):
+        if isinstance(node, tvm_tirx.tirx.BufferLoad):
             buf, lanes = node.buffer, node.dtype.lanes
-        elif isinstance(node, tvm.tirx.BufferStore):
+        elif isinstance(node, tvm_tirx.tirx.BufferStore):
             buf, lanes = node.buffer, node.value.dtype.lanes
         if buf is not None and buf.scope() == "global":
             widths[buf.name] = max(widths.get(buf.name, 1), lanes)
@@ -130,10 +130,10 @@ def _loop_key(for_node) -> str:
     """Name a parallel nest by its loop vars and extents: ``i,j[128x128]``."""
     names, extents = [], []
     cur = for_node
-    while cur is not None and cur.kind == tvm.tirx.ForKind.PARALLEL:
+    while cur is not None and cur.kind == tvm_tirx.tirx.ForKind.PARALLEL:
         names.append(cur.loop_var.name)
         extents.append(str(cur.extent))
-        cur = cur.body if isinstance(cur.body, tvm.tirx.For) else None
+        cur = cur.body if isinstance(cur.body, tvm_tirx.tirx.For) else None
     return f"{','.join(names)}[{'x'.join(extents)}]"
 
 
@@ -142,10 +142,10 @@ def extract_layouts(func) -> dict:
     loops: dict[str, dict] = {}
 
     def visit(node):
-        if isinstance(node, tvm.tirx.SBlock) and "layout_map" in node.annotations:
+        if isinstance(node, tvm_tirx.tirx.SBlock) and "layout_map" in node.annotations:
             for buf, layout in node.annotations["layout_map"].items():
                 buffers[buf.name] = layout_to_dict(layout)
-        elif isinstance(node, tvm.tirx.For) and "parallel_loop_layout" in node.annotations:
+        elif isinstance(node, tvm_tirx.tirx.For) and "parallel_loop_layout" in node.annotations:
             key = _loop_key(node)
             # Disambiguate identical nests (post-order visit is deterministic).
             if key in loops:

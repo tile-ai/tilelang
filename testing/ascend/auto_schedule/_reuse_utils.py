@@ -1,6 +1,6 @@
 """Shared buffer-reuse fixtures and alias-map inspection."""
 
-import tvm_tirx as tvm
+import tvm_tirx
 from tvm_tirx import ir
 
 import tilelang.ascend.language as T
@@ -34,7 +34,7 @@ def _make_cyclic_scalar_program(interleave: bool = False, versions: int = 1):
 
 
 def _insert_sync_alias_pairs(program, *, disable_reuse=False) -> set[tuple[str, str]]:
-    with tvm.transform.PassContext(config={"tl.disable_shared_memory_reuse": disable_reuse}):
+    with tvm_tirx.transform.PassContext(config={"tl.disable_shared_memory_reuse": disable_reuse}):
         before = schedule(program, through="ResolveCore", auto_schedule=False)
         mod = transform.InsertSync()(before)
     pairs = set()

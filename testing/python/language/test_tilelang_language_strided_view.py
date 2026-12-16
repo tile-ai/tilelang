@@ -2,12 +2,12 @@
 
 import pytest
 import tvm_ffi
-import tvm_tirx as tvm
+import tvm_tirx
 from tvm_tirx.script.ir_builder import IRBuilder, tirx as T_ib
 from tvm_tirx.tirx.layout import Axis, Iter, TileLayout
 import tilelang.language as T
 
-ir, tirx = tvm.ir, tvm.tirx
+ir, tirx = tvm_tirx.ir, tvm_tirx.tirx
 
 BATCH, ROWS, COLS_I8 = 2, 3, 16
 COLS_I32 = COLS_I8 // 4
@@ -86,7 +86,7 @@ def test_view_accepts_explicit_strides_for_rank_change():
         src = strided_buffer((BATCH, ROWS, COLS_I8), "int8", (stride0, stride1, 1))
         viewed = T.view(src, (BATCH * ROWS, COLS_I32), dtype=T.int32, strides=(stride1 // 4, 1))
 
-    analyzer = tvm.sym.Analyzer()
+    analyzer = tvm_tirx.sym.Analyzer()
     strides = [it.stride for it in viewed.layout.shard]
     assert analyzer.can_prove_equal(strides[0], stride1 // 4)
     assert int(strides[1]) == 1

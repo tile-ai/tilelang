@@ -4,7 +4,7 @@ import re
 from typing import Any, Literal
 from collections.abc import Callable, Iterable
 import tvm_ffi
-import tvm_tirx as tvm
+import tvm_tirx
 from tvm_tirx import ir, tirx
 from tvm_tirx.target import Target
 
@@ -493,7 +493,7 @@ def parse_function_call_args(
     function_args: list[dict[str, str]],
     function_params: list[Any],
     desc_name_map: dict[str, str] | None = None,
-    desc_name_var_map: dict[str, tvm.tirx.Var] | None = None,
+    desc_name_var_map: dict[str, tvm_tirx.tirx.Var] | None = None,
     transform_arg: Callable[[str, str], Any] | None = None,
 ) -> list[Any]:
     """
@@ -563,9 +563,9 @@ class TMADescriptorParams:
 
 
 def parse_tma_descriptor_args(
-    tma_descriptor_args: dict[tvm.tirx.Var, list[Any]],
+    tma_descriptor_args: dict[tvm_tirx.tirx.Var, list[Any]],
     desc_name_map: dict[str, str],
-    desc_name_var_map: dict[str, tvm.tirx.Var],
+    desc_name_var_map: dict[str, tvm_tirx.tirx.Var],
     pythonic_expr_func: Callable[[Any], str],
 ) -> list[TMADescriptorParams]:
     """

@@ -5,7 +5,7 @@ import tvm_ffi
 
 import tilelang
 import tilelang.cpu.language as T
-import tvm_tirx as tvm
+import tvm_tirx
 from tvm_tirx import ir
 
 
@@ -40,8 +40,8 @@ def test_cpu_launch_thread_count_is_per_kernel(parallel):
     assert sorted(int(block.attrs["tl.cpu_num_threads"]) for block in blocks) == [3, 5]
     assert all("tl.cpu_num_threads" not in loop.annotations for loop in _nodes(main, ir.For))
 
-    mod = tvm.IRModule.from_expr(main)
-    with tvm.transform.PassContext(config={"tl.cpu_parallel": parallel}):
+    mod = tvm_tirx.IRModule.from_expr(main)
+    with tvm_tirx.transform.PassContext(config={"tl.cpu_parallel": parallel}):
         prepared = tilelang.cpu.transform.LowerCPUKernelLaunch()(mod)
         materialized = tilelang.transform.MaterializeKernelLaunch(lower_thread_binding=False)(prepared)
         lowered = tilelang.transform.LowerOpaqueBlock()(materialized)
@@ -63,7 +63,7 @@ def test_cpu_launch_thread_count_is_per_kernel(parallel):
         assert serial.kind == ir.ForKind.DEFAULT
         assert serial.var.same_as(original.body_params[0])
         orig_annos = {k: v for k, v in original.attrs.items() if k != "thread_tag"}
-        tvm.ir.assert_structural_equal(orig_annos, dict(serial.annotations))
+        tvm_tirx.ir.assert_structural_equal(orig_annos, dict(serial.annotations))
 
 
 def test_cpu_launch_marks_only_grid_loops():
@@ -73,8 +73,8 @@ def test_cpu_launch_marks_only_grid_loops():
             for i in T.serial(2):
                 A[((bx * 3 + by) * 4 + bz) * 2 + i] = 1
 
-    with tvm.transform.PassContext(config={"tl.cpu_parallel": True}):
-        prepared = tilelang.cpu.transform.LowerCPUKernelLaunch()(tvm.IRModule.from_expr(main))
+    with tvm_tirx.transform.PassContext(config={"tl.cpu_parallel": True}):
+        prepared = tilelang.cpu.transform.LowerCPUKernelLaunch()(tvm_tirx.IRModule.from_expr(main))
         materialized = tilelang.transform.MaterializeKernelLaunch(lower_thread_binding=False)(prepared)
     grid_launch_op = ir.Op.get("tl.grid_launch")
     launches = [r for r in _nodes(prepared["main"], ir.RegionStmt) if r.op == grid_launch_op]
@@ -92,5 +92,5 @@ def test_cpu_launch_without_thread_count_is_unchanged():
         with T.Kernel(2) as bx:
             A[bx] = 1
 
-    result = tilelang.cpu.transform.LowerCPUKernelLaunch()(tvm.IRModule.from_expr(main))["main"]
-    tvm.ir.assert_structural_equal(main, result)
+    result = tilelang.cpu.transform.LowerCPUKernelLaunch()(tvm_tirx.IRModule.from_expr(main))["main"]
+    tvm_tirx.ir.assert_structural_equal(main, result)

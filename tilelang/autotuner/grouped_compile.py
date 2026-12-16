@@ -9,7 +9,7 @@ from __future__ import annotations
 from typing import Any
 from collections.abc import Callable
 
-import tvm_tirx as tvm
+import tvm_tirx
 from tvm_tirx.tirx import Function
 
 from tilelang.autotuner.param import CompileArgs
@@ -64,7 +64,7 @@ def compile_grouped_unit_tvm_ffi(
         base_pass_instruments = []
         if pass_configs.get(PassConfigKey.TL_ENABLE_DUMP_IR):
             dump_ir_path = pass_configs.get(PassConfigKey.TL_DUMP_IR_DIR, "./dump_ir")
-            base_pass_instruments.append(tvm.ir.transform.instrument.DumpIR(dump_dir=dump_ir_path))
+            base_pass_instruments.append(tvm_tirx.ir.transform.instrument.DumpIR(dump_dir=dump_ir_path))
 
         unit_results: list[CompileUnitResult] = []
         lowered_items: list[dict[str, Any]] = []
@@ -91,7 +91,7 @@ def compile_grouped_unit_tvm_ffi(
                     *create_pass_instruments(context=lower_context),
                     *base_pass_instruments,
                 ]
-                with tvm.transform.PassContext(opt_level=3, config=pass_configs, instruments=config_instruments):
+                with tvm_tirx.transform.PassContext(opt_level=3, config=pass_configs, instruments=config_instruments):
                     host_mod, device_mod, params, normalized_target, normalized_target_host = lower_to_host_device_ir(
                         program,
                         backend_context,
@@ -102,7 +102,7 @@ def compile_grouped_unit_tvm_ffi(
                     *create_pass_instruments(context=host_context),
                     *base_pass_instruments,
                 ]
-                with tvm.transform.PassContext(opt_level=3, config=pass_configs, instruments=host_instruments):
+                with tvm_tirx.transform.PassContext(opt_level=3, config=pass_configs, instruments=host_instruments):
                     host_rt_mod = host_codegen(host_mod, backend_context)
 
                 lowered_items.append(
@@ -139,7 +139,7 @@ def compile_grouped_unit_tvm_ffi(
                         )
                     merged_names.add(name_hint)
                     merged_funcs[global_var] = func
-            merged_device_mod = tvm.IRModule(merged_funcs, attrs=merged_attrs)
+            merged_device_mod = tvm_tirx.IRModule(merged_funcs, attrs=merged_attrs)
 
             grouped_config_indices = ",".join(str(item["idx"]) for item in lowered_items)
             device_context = f"stage=grouped-device, configs=[{grouped_config_indices}]"
@@ -147,7 +147,7 @@ def compile_grouped_unit_tvm_ffi(
                 *create_pass_instruments(context=device_context),
                 *base_pass_instruments,
             ]
-            with tvm.transform.PassContext(opt_level=3, config=pass_configs, instruments=device_instruments):
+            with tvm_tirx.transform.PassContext(opt_level=3, config=pass_configs, instruments=device_instruments):
                 grouped_device_rt_mod = device_codegen(merged_device_mod, backend_context)
 
             grouped_kernel_source = grouped_device_rt_mod.inspect_source()

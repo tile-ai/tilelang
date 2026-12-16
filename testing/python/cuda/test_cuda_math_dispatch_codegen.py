@@ -1,10 +1,10 @@
 import pytest
 
 import tilelang.testing
-import tvm_tirx as tvm
+import tvm_tirx
 import tvm_ffi
 
-tirx = tvm.tirx
+tirx = tvm_tirx.tirx
 
 
 FAST_MATH_OPS = ["exp", "exp10", "log", "log2", "log10", "tan", "cos", "sin"]
@@ -32,18 +32,18 @@ BINARY_OPS = [(tirx.Add, "add2"), (tirx.Sub, "sub2"), (tirx.Mul, "mul2"), (tirx.
 
 
 def _intrinsic(dtype, name, *arguments):
-    return tirx.call_intrin(tvm.ir.Op.get(name), *arguments, ty=dtype)
+    return tirx.call_intrin(tvm_tirx.ir.Op.get(name), *arguments, ty=dtype)
 
 
 def _source(expression, parameters, arch="sm_90"):
     build = tvm_ffi.get_global_func("target.build.tilelang_cuda_without_compile", allow_missing=True)
     if build is None:
         pytest.skip("CUDA codegen is not enabled")
-    function = tirx.Function(parameters, tvm.ir.Evaluate(expression))
+    function = tirx.Function(parameters, tvm_tirx.ir.Evaluate(expression))
     function = function.with_attr("global_symbol", "math_dispatch")
-    function = function.with_attr("calling_conv", tvm.ir.CallingConv.DEVICE_KERNEL_LAUNCH)
-    target = tvm.target.Target({"kind": "cuda", "arch": arch})
-    return build(tvm.IRModule({"math_dispatch": function}), target).inspect_source()
+    function = function.with_attr("calling_conv", tvm_tirx.ir.CallingConv.DEVICE_KERNEL_LAUNCH)
+    target = tvm_tirx.target.Target({"kind": "cuda", "arch": arch})
+    return build(tvm_tirx.IRModule({"math_dispatch": function}), target).inspect_source()
 
 
 @tilelang.testing.requires_cuda

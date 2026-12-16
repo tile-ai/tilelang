@@ -2,7 +2,7 @@
 
 import pytest
 import tvm_ffi
-import tvm_tirx as tvm
+import tvm_tirx
 import tilelang
 import tilelang.ascend.language as T
 import tilelang.testing
@@ -82,7 +82,7 @@ def _retimed_layout_views(qk_steps=4, pv_steps=4, alias_kind="view", transpose_p
 def test_storage_views_keep_layouts_and_share_one_version_clock(alias_kind, transpose_pv, annotation):
     snapshots = {}
 
-    @tvm.transform.pass_instrument
+    @tvm_tirx.transform.pass_instrument
     class Capture:
         def run_after_pass(self, mod, info):
             if info.name in (
@@ -93,7 +93,7 @@ def test_storage_views_keep_layouts_and_share_one_version_clock(alias_kind, tran
             ):
                 snapshots[info.name] = mod
 
-    with tvm.transform.PassContext(config={"tl.disable_shared_memory_reuse": True}, instruments=[Capture()]):
+    with tvm_tirx.transform.PassContext(config={"tl.disable_shared_memory_reuse": True}, instruments=[Capture()]):
         tilelang.lower(_retimed_layout_views(3, 2, alias_kind, transpose_pv, annotation), target="ascend", enable_device_compile=False)
 
     def l0b_layouts(mod):

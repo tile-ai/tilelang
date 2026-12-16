@@ -5,7 +5,7 @@ import tvm_ffi
 import tilelang
 import tilelang.testing
 import tilelang.language as T
-import tvm_tirx as tvm
+import tvm_tirx
 from tilelang.language.tir.ir import _VALID_CAST_ROUNDING_MODES
 
 # T.cast is provided by tilelang.language.tir.ir (and re-exported by
@@ -173,7 +173,7 @@ def _make_rs_prim_func(target_dtype: str, M: int = 128, threads: int = 128):
 
 
 def _lower_rs_prim_func(target_dtype: str, arch: str, *, enable_device_compile: bool = False):
-    target = tvm.target.Target({"kind": "cuda", "arch": arch})
+    target = tvm_tirx.target.Target({"kind": "cuda", "arch": arch})
     return tilelang.lower(
         _make_rs_prim_func(target_dtype),
         target=target,
@@ -204,7 +204,7 @@ def test_cast_rs_fp16_bf16_codegen(target_dtype, expected):
     ],
 )
 def test_cast_rs_fp16_bf16_packed_codegen(target_dtype, expected):
-    target = tvm.target.Target({"kind": "cuda", "arch": "sm_100a"})
+    target = tvm_tirx.target.Target({"kind": "cuda", "arch": "sm_100a"})
     artifact = tilelang.lower(_make_rs_prim_func(target_dtype, M=256), target=target)
 
     assert expected in artifact.kernel_source
@@ -228,7 +228,7 @@ def test_cast_rs_fp16_bf16_rejects_sat_false(target_dtype):
                 B_local[i] = T.cast(A_local[i], target_dtype, round="rs", sat=False, rbits=T.uint32(0x12345678))
             T.copy(B_local, B)
 
-    target = tvm.target.Target({"kind": "cuda", "arch": "sm_100a"})
+    target = tvm_tirx.target.Target({"kind": "cuda", "arch": "sm_100a"})
     with pytest.raises(Exception, match="sat=false is not supported"):
         tilelang.lower(main, target=target)
 
@@ -260,7 +260,7 @@ def test_cast_rs_fp16_bf16_per_element_rbits_codegen(target_dtype, expected):
                 B_local[i] = T.cast(A_local[i], target_dtype, round="rs", rbits=rbits[i])
             T.copy(B_local, B)
 
-    target = tvm.target.Target({"kind": "cuda", "arch": "sm_100a"})
+    target = tvm_tirx.target.Target({"kind": "cuda", "arch": "sm_100a"})
     artifact = tilelang.lower(main, target=target)
 
     assert expected in artifact.kernel_source
@@ -619,21 +619,21 @@ def test_tf32_rn_cast_lowers(arch, sat, lanes):
     build = tvm_ffi.get_global_func("target.build.tilelang_cuda_without_compile", allow_missing=True)
     if build is None:
         pytest.skip("TileLang was built without the CUDA code generator")
-    value = tvm.ir.Var("value", "float32" if lanes == 1 else f"float32x{lanes}")
+    value = tvm_tirx.ir.Var("value", "float32" if lanes == 1 else f"float32x{lanes}")
     dtype = T.tfloat32 if lanes == 1 else T.tfloat32x8
     converted = cast(cast(value, dtype, round="rn", sat=sat), value.ty)
-    func = tvm.tirx.Function(
+    func = tvm_tirx.tirx.Function(
         [value],
-        tvm.ir.SeqStmt([tvm.ir.Evaluate(converted)]),
-        tvm.ir.PrimType("void"),
-        tvm.ir.DictAttrs(
+        tvm_tirx.ir.SeqStmt([tvm_tirx.ir.Evaluate(converted)]),
+        tvm_tirx.ir.PrimType("void"),
+        tvm_tirx.ir.DictAttrs(
             {
                 "global_symbol": "tf32_rn",
-                "calling_conv": tvm.ir.CallingConv.DEVICE_KERNEL_LAUNCH,
+                "calling_conv": tvm_tirx.ir.CallingConv.DEVICE_KERNEL_LAUNCH,
             }
         ),
     )
-    source = build(tvm.IRModule({"tf32_rn": func}), tvm.target.Target({"kind": "cuda", "arch": arch})).inspect_source()
+    source = build(tvm_tirx.IRModule({"tf32_rn": func}), tvm_tirx.target.Target({"kind": "cuda", "arch": arch})).inspect_source()
     assert source.count(f"__tl_cvt_f32_to_tf32_rn<{str(sat).lower()}>") == lanes
 
 

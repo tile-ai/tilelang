@@ -15,7 +15,7 @@ import pytest
 import tilelang
 import tilelang.testing
 import tilelang.language as T
-import tvm_tirx as tvm
+import tvm_tirx
 from tilelang.env import env
 
 
@@ -58,7 +58,7 @@ def _noop_pass():
 
 def _transforming_pass():
     """A TVM pass that modifies the IR."""
-    return tvm.tirx.transform.UnrollLoop()
+    return tvm_tirx.tirx.transform.UnrollLoop()
 
 
 # ---------------------------------------------------------------------------
@@ -617,12 +617,12 @@ class TestThreadSyncPassDiff:
         from tilelang.utils.pass_diff import pass_diff
 
         func = _shared_rw_program()
-        cuda_target = tvm.target.Target("cuda", host="llvm")
-        mod = tvm.IRModule({"main": func})
-        mod = tvm.tirx.transform.Apply(lambda f: f.with_attr({"global_symbol": "test", "target": cuda_target}))(mod)
+        cuda_target = tvm_tirx.target.Target("cuda", host="llvm")
+        mod = tvm_tirx.IRModule({"main": func})
+        mod = tvm_tirx.tirx.transform.Apply(lambda f: f.with_attr({"global_symbol": "test", "target": cuda_target}))(mod)
 
         passes = [
-            ("SplitHostDevice", tvm.tirx.transform.SplitHostDevice()),
+            ("SplitHostDevice", tvm_tirx.tirx.transform.SplitHostDevice()),
             ("ThreadSync", tilelang.transform.ThreadSync("shared")),
         ]
         results = pass_diff(mod, passes, mode="terminal")
@@ -720,11 +720,11 @@ class TestHookLifecycle:
         assert pass_diff_hook.is_pass_diff_hook_installed()
 
         # Verify the PassInstrument actually observes passes inside PassContext
-        mod = tvm.IRModule({"main": _simple_program()})
+        mod = tvm_tirx.IRModule({"main": _simple_program()})
         with compile_pass_instrumentation(name="test-pass-diff"):
             instruments = create_pass_instruments()
-            with tvm.transform.PassContext(instruments=instruments):
-                tvm.tirx.transform.StmtSimplify()(mod)
+            with tvm_tirx.transform.PassContext(instruments=instruments):
+                tvm_tirx.tirx.transform.StmtSimplify()(mod)
         captured = capsys.readouterr()
         assert "StmtSimplify" in captured.out
 

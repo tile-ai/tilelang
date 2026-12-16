@@ -1,5 +1,5 @@
 import pytest
-import tvm_tirx as tvm
+import tvm_tirx
 from tvm_tirx import ir, prim, tirx
 
 import tilelang.testing
@@ -42,9 +42,9 @@ def _module(body, buffers=()):
         list(buffers),
         body_seq,
         None,
-        ir.DictAttrs({"global_symbol": "main", "target": tvm.target.Target("ascend")}),
+        ir.DictAttrs({"global_symbol": "main", "target": tvm_tirx.target.Target("ascend")}),
     )
-    return tvm.IRModule({"main": func})
+    return tvm_tirx.IRModule({"main": func})
 
 
 def _syncs(body):

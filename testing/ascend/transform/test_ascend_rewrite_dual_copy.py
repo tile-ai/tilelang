@@ -1,7 +1,7 @@
 """Dual-copy rewriting splits software regions and preserves hardware copies."""
 
 import pytest
-import tvm_tirx as tvm
+import tvm_tirx
 from tvm_tirx import ir, tirx
 
 from tilelang.ascend import transform
@@ -34,7 +34,7 @@ def _copy(src_scope, dst_scope, src_shape, dst_shape, *, split=1, double=False):
 
 def _module(body):
     body_seq = body if isinstance(body, ir.SeqStmt) else ir.SeqStmt([body])
-    return tvm.IRModule({"main": tirx.Function([], body_seq)})
+    return tvm_tirx.IRModule({"main": tirx.Function([], body_seq)})
 
 
 def _cthread(body, extent=2):

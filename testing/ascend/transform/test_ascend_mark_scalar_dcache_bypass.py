@@ -1,7 +1,7 @@
 """Writable GM uses scalar dcache bypass; read-only GM and VF accesses do not."""
 
 import pytest
-import tvm_tirx as tvm
+import tvm_tirx
 from tvm_tirx import ir, tirx
 from tilelang.ascend import transform
 from tilelang.utils.language import tensor_access_ptr
@@ -22,7 +22,7 @@ def test_only_writable_global_storage_bypasses_dcache(writer):
         # is the write footprint; transfer geometry is irrelevant here.
         write = ir.Evaluate(ir.Call(ir.Op.get(op), [tensor_access_ptr(writable, "w"), tensor_access_ptr(local, "r")], ty="void"))
     # Put the read first: writability is a property of the entire function.
-    before = tvm.IRModule(
+    before = tvm_tirx.IRModule(
         {"main": tirx.Function([writable, readonly], ir.SeqStmt([read, write]), None, ir.DictAttrs({"global_symbol": "main"}))}
     )
     after = transform.MarkScalarDcacheBypass()(before)
@@ -41,6 +41,6 @@ def test_vf_memory_operations_keep_their_own_access_path(kind):
     buffer = tirx.Var("buffer", tirx.TensorType((64,), "float32", "global"))
     body = ir.TensorStore(buffer, [0], buffer[0] + ir.const(1, "float32"))
     vf = ir.RegionStmt(ir.Op.get("tl.code_block"), [], [], ir.DictAttrs({"tl.block_name": kind}), ir.SeqStmt([body]), [])
-    before = tvm.IRModule({"main": tirx.Function([buffer], ir.SeqStmt([vf]), None, ir.DictAttrs({"global_symbol": "main"}))})
+    before = tvm_tirx.IRModule({"main": tirx.Function([buffer], ir.SeqStmt([vf]), None, ir.DictAttrs({"global_symbol": "main"}))})
     after = transform.MarkScalarDcacheBypass()(before)
     ir.assert_structural_equal(after, before)

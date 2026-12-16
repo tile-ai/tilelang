@@ -2,7 +2,7 @@
 
 import pytest
 import tvm_ffi
-import tvm_tirx as tvm
+import tvm_tirx
 from tilelang.ascend import transform
 from tilelang.language import proxy
 from tvm_tirx import ir, prim, tirx
@@ -16,7 +16,7 @@ def _tasks(mod):
 
 def _launch_cthread(func, sid):
     launched = ir.RegionStmt(ir.Op.get("tirx.launch_thread"), [ir.StringImm("cthread"), 2], [sid], ir.DictAttrs({}), func.body, [])
-    return tvm.IRModule({"main": func.with_body(launched)})
+    return tvm_tirx.IRModule({"main": func.with_body(launched)})
 
 
 @pytest.mark.parametrize("scope, expected", [("shared.dyn", 5), ("shared.l1", 2)])
@@ -97,7 +97,7 @@ def test_counter_updates_cover_all_protocol_cores(mixed):
             return node
 
         body = tvm_ffi.structural_map(body, (ir.RegionStmt, add_accum_alloc))
-        before = tvm.IRModule({"main": func.with_body(body)})
+        before = tvm_tirx.IRModule({"main": func.with_body(body)})
     after = transform.ResolveCore()(before)
     writes = [task for task in _tasks(after) if any(store.dest.same_as(counter) for store in nodes(task.body, ir.TensorStore))]
     assert len(writes) == 3
@@ -347,7 +347,7 @@ def test_nested_subcore_projection_reuses_binders_and_views(field):
             expression = result.shape[0]
         else:
             expression = result.ty.layout.shard[0].stride
-        tvm.ir.assert_structural_equal(expression, loop.var if field == "elem_offset" else loop.var + 1)
+        tvm_tirx.ir.assert_structural_equal(expression, loop.var if field == "elem_offset" else loop.var + 1)
 
 
 @pytest.mark.parametrize("field", ["shape", "strides", "elem_offset"])
@@ -494,7 +494,7 @@ def test_fixpipe_route_keeps_its_task_local_scope(route_kind):
             expected = nodes(task.body, ir.For)[0].var
         else:
             expected = nodes(task.body, ir.TensorStore)[0].dest[0]
-        tvm.ir.assert_structural_equal(branch.condition, expected == int(operation.attrs["sub_blockid"]))
+        tvm_tirx.ir.assert_structural_equal(branch.condition, expected == int(operation.attrs["sub_blockid"]))
 
 
 @pytest.mark.parametrize(

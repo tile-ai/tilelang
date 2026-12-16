@@ -2,7 +2,7 @@ import pytest
 
 
 import tilelang.testing
-import tvm_tirx as tvm
+import tvm_tirx
 from tvm_tirx.target import Target
 
 from tilelang.backend.target import determine_target
@@ -192,8 +192,8 @@ def test_rocm_device_existence_probe_does_not_raise():
     # Linux builds enable USE_ROCM with hip_stub even on hosts without ROCm
     # installed; probing tvm.rocm().exist (used at import time by requires_rocm)
     # must return a bool rather than throwing from the stub.
-    assert isinstance(tvm.rocm(0).exist, bool)
-    assert not tvm.rocm(-1).exist
+    assert isinstance(tvm_tirx.rocm(0).exist, bool)
+    assert not tvm_tirx.rocm(-1).exist
 
 
 if __name__ == "__main__":

@@ -11,7 +11,7 @@ import textwrap
 
 import numpy as np
 import pytest
-import tvm_tirx as tvm
+import tvm_tirx
 from tvm_tirx import ir
 
 import tilelang
@@ -71,7 +71,7 @@ def test_hip_lower_thread_allreduce_warp_codegen(target, nthreads):
             if tx == 0:
                 B[0] = r[0]
 
-    with tvm.transform.PassContext(config={tilelang.PassConfigKey.TL_DISABLE_BUFFER_INIT_CHECK: True}):
+    with tvm_tirx.transform.PassContext(config={tilelang.PassConfigKey.TL_DISABLE_BUFFER_INIT_CHECK: True}):
         artifact = tilelang.lower(allreduce_kern, target=target)
     src = artifact.kernel_source
     assert "uint mask[" not in src, f"32-bit mask truncates wave64:\n{src}"

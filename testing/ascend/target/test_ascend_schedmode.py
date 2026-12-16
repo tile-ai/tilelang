@@ -4,7 +4,7 @@ import re
 
 import pytest
 import tvm_ffi
-import tvm_tirx as tvm
+import tvm_tirx
 from tvm_tirx import ir, tirx
 
 
@@ -25,7 +25,7 @@ def _function(name, body):
 
 def _source(functions):
     build = tvm_ffi.get_global_func("target.build.tilelang_ascend_without_compile")
-    return build(tvm.IRModule(functions), tvm.target.Target("ascend")).inspect_source()
+    return build(tvm_tirx.IRModule(functions), tvm_tirx.target.Target("ascend")).inspect_source()
 
 
 @pytest.mark.parametrize("core", ["CUBE", "VECTOR"])

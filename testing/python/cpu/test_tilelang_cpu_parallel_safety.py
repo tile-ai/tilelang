@@ -6,7 +6,7 @@ import tvm_ffi
 
 import tilelang
 import tilelang.cpu.language as T
-import tvm_tirx as tvm
+import tvm_tirx
 from tvm_tirx import ir, tirx
 from tvm_tirx.runtime import MemoryScope
 from tvm_tirx.target import Target
@@ -45,7 +45,7 @@ def _compile_serial(func, out_idx=-1):
 
 
 def _parallel_loop_count(func, target):
-    with tvm.transform.PassContext(config={"tl.cpu_parallel": True}):
+    with tvm_tirx.transform.PassContext(config={"tl.cpu_parallel": True}):
         lowered = tilelang.lower(func, target=target)
     loops = []
     for mod in (lowered.host_mod, lowered.device_mod):
@@ -59,7 +59,7 @@ def _parallel_loop_count(func, target):
 
 
 def _lower_grid(func, target="c"):
-    mod = tvm.IRModule.from_expr(func.with_attr({"target": Target(target), "global_symbol": "main"}))
+    mod = tvm_tirx.IRModule.from_expr(func.with_attr({"target": Target(target), "global_symbol": "main"}))
     result = tilelang.cpu.transform.MaterializeCPUParallelGrid()(mod)["main"]
     grids = []
     tvm_ffi.structural_walk(
@@ -261,7 +261,7 @@ def test_parameter_alias_contract(target, alias_contract):
 @pytest.mark.usefixtures("fresh_compilation")
 @pytest.mark.parametrize(
     "target",
-    ["c", pytest.param("llvm", marks=pytest.mark.skipif(not tvm.runtime.enabled("llvm"), reason="LLVM support is not built"))],
+    ["c", pytest.param("llvm", marks=pytest.mark.skipif(not tvm_tirx.runtime.enabled("llvm"), reason="LLVM support is not built"))],
 )
 @pytest.mark.parametrize("view_dtype", [T.uint8, T.uint32], ids=str)
 def test_parameter_view_access_width(target, view_dtype, capfd):
@@ -380,7 +380,7 @@ def test_local_view_reset_covers_allocation(target, reset_kind):
 
 @pytest.mark.parametrize(
     "target",
-    ["c", pytest.param("llvm", marks=pytest.mark.skipif(not tvm.runtime.enabled("llvm"), reason="LLVM support is not built"))],
+    ["c", pytest.param("llvm", marks=pytest.mark.skipif(not tvm_tirx.runtime.enabled("llvm"), reason="LLVM support is not built"))],
 )
 @pytest.mark.parametrize("complete_reset", [False, True])
 def test_local_view_preserves_iteration_state(target, complete_reset):

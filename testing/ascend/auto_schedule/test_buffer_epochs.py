@@ -1,7 +1,7 @@
 """PrepareMultiBuffer chooses storage clocks and scopes their updates."""
 
 import pytest
-import tvm_tirx as tvm
+import tvm_tirx
 from tilelang.ascend import transform
 from tvm_tirx import ir, tirx
 from testing.ascend._ir import allocated_buffer, nodes, statements
@@ -30,7 +30,7 @@ def test_storage_clock(mode, guarded, owners, uses_counter, versions):
     after = transform.PrepareMultiBuffer()(before)
     # The clock kind is metadata consumed by later passes and must round-trip.
     if mode == "write_counter":
-        after = tvm.ir.load_json(tvm.ir.save_json(after))
+        after = tvm_tirx.ir.load_json(tvm_tirx.ir.save_json(after))
     ub = allocated_buffer(after, "ub")
     assert tuple(int(dim) for dim in ub.shape) == (64,)  # Preparation does not expand data.
     loops = [loop for loop in nodes(after, ir.For) if ub in loop.annotations.get("multi_buffer_eligible", [])]
@@ -50,7 +50,7 @@ def test_storage_clock(mode, guarded, owners, uses_counter, versions):
     assert len(resets) == 1 and int(resets[0][0].value) == (-1 if mode == "write_counter" else 0)
     assert not any(isinstance(parent, ir.For) for parent in resets[0][1])
     assert len(advances) == owners
-    analyzer = tvm.sym.Analyzer()
+    analyzer = tvm_tirx.sym.Analyzer()
     for store, parents in advances:
         assert analyzer.can_prove_equal(store.value, counter[0] + 1)
         owner = next(parent for parent in reversed(parents) if isinstance(parent, ir.For))
@@ -123,8 +123,8 @@ def test_bound_sf_and_data_share_counter_and_union_epoch_guard(owners, last_memb
         counters.append(mapping[data])
         guards = loop.annotations["tl.storage_epoch_guard_map"]
         expected = loop.var % 2 == 0 if index == owners - 1 and last_members == "sf" else ir.const(True, "bool")
-        assert tvm.sym.Analyzer().can_prove_equal(guards[data], expected)
-        assert tvm.sym.Analyzer().can_prove_equal(guards[data], guards[sf])
+        assert tvm_tirx.sym.Analyzer().can_prove_equal(guards[data], expected)
+        assert tvm_tirx.sym.Analyzer().can_prove_equal(guards[data], guards[sf])
     assert all(counter.same_as(counters[0]) for counter in counters)
     updates = [store for store in nodes(after, ir.TensorStore) if store.dest.same_as(counters[0])]
     assert len(updates) == owners + 1  # One reset, one increment per owner.

@@ -1,6 +1,6 @@
 from tilelang.language.eager.ast import BaseBuilder, mutate
 import tilelang.language as T
-import tvm_tirx as tvm
+import tvm_tirx
 import tvm_ffi
 from contextlib import nullcontext
 from types import FunctionType, SimpleNamespace
@@ -76,7 +76,7 @@ def test_macro_rebinds_captured_buffers():
             store(B, 7)
 
     stores = []
-    tvm_ffi.structural_walk(kernel.body, (tvm.ir.TensorStore, stores.append))
+    tvm_ffi.structural_walk(kernel.body, (tvm_tirx.ir.TensorStore, stores.append))
     assert len(stores) == 2
     for store, parameter, value in zip(stores, kernel.params, (3, 7)):
         assert store.dest.same_as(parameter)

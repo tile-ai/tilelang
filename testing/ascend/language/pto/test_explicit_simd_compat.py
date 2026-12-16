@@ -8,7 +8,7 @@ import tilelang.testing
 import tilelang.ascend.language as T
 from tilelang.ascend.language import simd as S
 import tvm_ffi
-import tvm_tirx as tvm
+import tvm_tirx
 from tvm_tirx import ir, tirx
 
 pytestmark = pytest.mark.pto
@@ -45,7 +45,7 @@ def test_explicit_simd_layout_preserves_loop_kind(with_lanes, automatic, serial_
     from tilelang.ascend import transform as ascend
     from tilelang.ascend.target import normalize_pto_target
 
-    mod = tvm.IRModule({"main": _kernel(mixed=True, automatic=automatic)})
+    mod = tvm_tirx.IRModule({"main": _kernel(mixed=True, automatic=automatic)})
     mod = tirx.transform.BindTarget(normalize_pto_target("pto"))(mod)
     lowered = tilelang.transform.MaterializeKernelLaunch(
         lower_grid_binding=True,
@@ -74,7 +74,7 @@ def test_explicit_simd_layout_preserves_loop_kind(with_lanes, automatic, serial_
                 )
             return node
 
-        lowered = tvm.IRModule(
+        lowered = tvm_tirx.IRModule(
             {"main": lowered["main"].with_body(tvm_ffi.structural_map(lowered["main"].body, (ir.RegionStmt, prepare_vf)))}
         )
     result = ascend.AscendLayoutInference()(lowered)
@@ -110,7 +110,7 @@ def test_automatic_parallel_inside_explicit_simd_parallel_rejected(automatic_sib
                     temp[k] = T.float32(3.0)
 
     target = normalize_pto_target("pto")
-    mod = tirx.transform.BindTarget(target)(tvm.IRModule({"main": kernel}))
+    mod = tirx.transform.BindTarget(target)(tvm_tirx.IRModule({"main": kernel}))
     with pytest.raises(RuntimeError, match="automatic T.Parallel nested inside an explicit SIMD T.Parallel.*not yet supported"):
         ascend.VerifyParallelToPTO()(mod)
 

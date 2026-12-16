@@ -16,7 +16,7 @@ import re
 
 import pytest
 
-import tvm_tirx as tvm
+import tvm_tirx
 import tilelang.testing
 import tilelang.language as T
 import tilelang
@@ -309,7 +309,7 @@ def _assert_two_box_tma_loop(source, instruction):
 def _lower_host_ir(program, pass_configs=None):
     if pass_configs:
         cfg = {k.value if hasattr(k, "value") else k: v for k, v in pass_configs.items()}
-        with tvm.transform.PassContext(config=cfg):
+        with tvm_tirx.transform.PassContext(config=cfg):
             artifact = tilelang.lower(program, target="cuda", enable_device_compile=False)
     else:
         artifact = tilelang.lower(program, target="cuda", enable_device_compile=False)
@@ -744,7 +744,7 @@ def test_device_bound_pointer_keeps_descriptorless_bulk1d():
             T.copy(src, src_shared, prefer_instruction="tma")
             T.copy(src_shared, out, prefer_instruction="sync")
 
-    target = tvm.target.Target({"kind": "cuda", "arch": "sm_90"})
+    target = tvm_tirx.target.Target({"kind": "cuda", "arch": "sm_90"})
     artifact = tilelang.lower(
         main,
         target=target,
@@ -770,12 +770,12 @@ def test_device_bound_descriptor_tma_is_rejected_when_ws_disabled():
             src_shared = T.alloc_shared((16, 16), T.float16)
             T.copy(src[0, 0], src_shared, prefer_instruction="tma")
 
-    target = tvm.target.Target({"kind": "cuda", "arch": "sm_90"})
+    target = tvm_tirx.target.Target({"kind": "cuda", "arch": "sm_90"})
     pass_configs = {
         tilelang.PassConfigKey.TL_DISABLE_WARP_SPECIALIZED.value: True,
     }
     with (
-        tvm.transform.PassContext(config=pass_configs),
+        tvm_tirx.transform.PassContext(config=pass_configs),
         pytest.raises(
             RuntimeError,
             match="bound inside the device function body",

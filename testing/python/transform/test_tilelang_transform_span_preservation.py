@@ -12,7 +12,7 @@ import tvm_ffi
 import tilelang
 import tilelang.language as T
 import tilelang.testing
-import tvm_tirx as tvm
+import tvm_tirx
 from tilelang.ir import get_stmt_span, span_to_location
 from tvm_tirx import ir, tirx
 from tvm_tirx.ir.transform import pass_instrument
@@ -91,7 +91,7 @@ def _make_gemm():
 
 def _lower_with_recorder(func, target: str) -> _SpanCoverageRecorder:
     recorder = _SpanCoverageRecorder()
-    with tvm.transform.PassContext(opt_level=3, instruments=[recorder]):
+    with tvm_tirx.transform.PassContext(opt_level=3, instruments=[recorder]):
         tilelang.lower(func, target=target)
     return recorder
 

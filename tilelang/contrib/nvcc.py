@@ -14,7 +14,7 @@ from tilelang.env import CUDA_HOME, CUTLASS_INCLUDE_DIR, TILELANG_TEMPLATE_PATH,
 import shutil
 import tempfile
 import tvm_ffi
-import tvm_tirx as tvm
+import tvm_tirx
 from tvm_tirx.ir.transform import PassContext
 from tvm_tirx.support import utils
 from tvm_tirx.target import Target
@@ -437,8 +437,8 @@ def get_target_compute_version(target=None):
             raise ValueError(f"Unsupported arch: {arch}")
 
     # 2. GPU compute version
-    if tvm.cuda(0).exist:
-        return tvm.cuda(0).compute_version
+    if tvm_tirx.cuda(0).exist:
+        return tvm_tirx.cuda(0).compute_version
 
     raise ValueError(
         "No CUDA architecture was specified or GPU detected. Specify it with a target config such as {'kind': 'cuda', 'arch': 'sm_90'}."
@@ -523,8 +523,8 @@ def have_tensorcore(compute_version=None, target=None):
         isn't specified.
     """
     if compute_version is None:
-        if tvm.cuda(0).exist:
-            compute_version = tvm.cuda(0).compute_version
+        if tvm_tirx.cuda(0).exist:
+            compute_version = tvm_tirx.cuda(0).compute_version
         else:
             if target is None or "arch" not in target.attrs:
                 warnings.warn(
