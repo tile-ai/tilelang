@@ -1603,7 +1603,13 @@ def guarded_gather_moved_binding_reads_tma_tile():
 
 
 def guarded_gather_kept_fill_later_segment():
-    """Kept fill in segment one, state-reading binding in segment two."""
+    """Kept fill in segment one, state-reading binding in segment two.
+
+    This shape trips two gates at once (see the test docstring): the
+    moved-binding async-destination gate on `offset = tile1[0, 0]` and
+    the earlier-kept gate on `page2 = table[state[0]]` vs the kept
+    fill. It is a combination fixture, not an isolation of either.
+    """
 
     @T.prim_func
     def main(
@@ -1646,6 +1652,20 @@ def test_tiled_ws_moved_binding_and_kept_fill_decline():
     table[0]. Both must decline warp specialization and still lower.
     The independent accumulator clear that must keep specializing is
     covered by test_tiled_ws_accumulator_clear_keeps_ws_and_tma.
+
+    The second shape alone does not isolate the earlier-kept gate: it
+    also contains the tile1 read, so the moved-binding async gate
+    rejects it on its own, and removing that read collapses it into a
+    single segment (the first tile is then dead, its wait is 0, and
+    the same-segment resident-vs-moved gate fires with the
+    earlier-kept summary still empty), while consuming tile1 in the
+    consumer makes the segment scan decline before the earlier-kept
+    check. The earlier-kept check is defense-in-depth that no
+    black-box shape isolates; coverage is by triangulation instead:
+    guarded_gather_moved_binding_reads_tma_tile exercises the async
+    gate alone, guarded_page_table_gather_fill_conflict exercises a
+    kept fill against a state-reading binding alone, and this fixture
+    covers their combination across segments.
     """
     _assert_ws_declined_and_lowers(guarded_gather_moved_binding_reads_tma_tile())
     _assert_ws_declined_and_lowers(guarded_gather_kept_fill_later_segment())
@@ -2009,10 +2029,12 @@ def test_tiled_ws_async_destination_reads_decline():
 
     A page binding reading a cp.async destination sits after the
     producer statement in the flat body; the wait pulled to its read
-    position used to leave it unselected, so the producer read `page`
-    unbound. A second TMA copy indexed directly by the first tile has
-    the same unfinished-transfer read without any binding. Both
-    decline and still lower.
+    position leaves the binding unselected, and the final needed-def
+    gate declines because the producer would read `page` unbound (the
+    moved-binding async-destination gate never sees it, since nothing
+    was selected). A second TMA copy indexed directly by the first
+    tile has the same unfinished-transfer read without any binding.
+    Both decline and still lower.
     """
     for variant in ("cp_async_dst", "tma_indexed_by_tile"):
         _assert_ws_declined_and_lowers(_async_destination_read_gather(variant))
@@ -2090,6 +2112,422 @@ def test_tiled_ws_wide_linear_smem_three_stages():
     assert "cp_async" not in src
     assert re.search(r"for \(int \w+ = 0; \w+ < 3; \+\+\w+\) \{\n\s*tl::tma_load\(", src)
     _run_wide_linear_reduce(kernel, 48, 2, 768, "float32")
+
+
+def _suffix_segment_gather(variant):
+    """Peeled/producer state read, unneeded segment binding, suffix write.
+
+    The `valid[0] = 1` store stops `x = ids[k]` being peeled as a
+    leading binding and the producer does not need `x`, so the segment
+    stays in the consumer (the not-all-movable path); the suffix then
+    updates the state the producer side reads.
+    """
+
+    @T.prim_func
+    def main_global(
+        pages: T.Tensor((8, 64, 64), T.int32),
+        ids: T.Tensor((4,), T.int32),
+        gstate: T.Tensor((1,), T.int32),
+        hstate: T.Tensor((1,), T.int32),
+        out: T.Tensor((4, 64, 64), T.int32),
+    ):
+        with T.Kernel(1, threads=128):
+            tile = T.alloc_shared((64, 64), T.int32)
+            valid = T.alloc_local((1,), T.int32)
+            for k in T.Pipelined(4, num_stages=2):
+                idx = gstate[0]
+                valid[0] = 1
+                if variant != "global_no_x":
+                    x = ids[k]
+                T.copy(pages[idx, :, :], tile)
+                T.copy(tile, out[k, :, :])
+                if variant == "global_independent":
+                    hstate[0] = hstate[0] + x
+                elif variant == "global_no_x":
+                    gstate[0] = gstate[0] + 1
+                else:
+                    gstate[0] = gstate[0] + x
+
+    @T.prim_func
+    def main_shared(
+        pages: T.Tensor((8, 64, 64), T.int32),
+        ids: T.Tensor((4,), T.int32),
+        out: T.Tensor((4, 64, 64), T.int32),
+    ):
+        with T.Kernel(1, threads=128):
+            tile = T.alloc_shared((64, 64), T.int32)
+            sstate = T.alloc_shared((1,), T.int32)
+            sstate[0] = 0
+            valid = T.alloc_local((1,), T.int32)
+            for k in T.Pipelined(4, num_stages=2):
+                idx = sstate[0]
+                valid[0] = 1
+                x = ids[k]
+                T.copy(pages[idx, :, :], tile)
+                T.copy(tile, out[k, :, :])
+                sstate[0] = sstate[0] + x
+
+    @T.prim_func
+    def main_local(
+        pages: T.Tensor((8, 64, 64), T.int32),
+        ids: T.Tensor((4,), T.int32),
+        out: T.Tensor((4, 64, 64), T.int32),
+    ):
+        with T.Kernel(1, threads=128):
+            tile = T.alloc_shared((64, 64), T.int32)
+            state = T.alloc_local((1,), T.int32)
+            state[0] = 0
+            valid = T.alloc_local((1,), T.int32)
+            for k in T.Pipelined(4, num_stages=2):
+                idx = state[0]
+                valid[0] = 1
+                x = ids[k]
+                T.copy(pages[idx, :, :], tile)
+                T.copy(tile, out[k, :, :])
+                state[0] = state[0] + x
+
+    @T.prim_func
+    def main_guard(
+        pages: T.Tensor((8, 64, 64), T.int32),
+        ids: T.Tensor((4,), T.int32),
+        gstate: T.Tensor((1,), T.int32),
+        out: T.Tensor((4, 64, 64), T.int32),
+    ):
+        with T.Kernel(1, threads=128):
+            tile = T.alloc_shared((64, 64), T.int32)
+            valid = T.alloc_local((1,), T.int32)
+            for k in T.Pipelined(4, num_stages=2):
+                idx = ids[k]
+                if gstate[0] >= 0:
+                    page = idx
+                    valid[0] = 1
+                    x = ids[k]
+                    T.copy(pages[page, :, :], tile)
+                    T.copy(tile, out[k, :, :])
+                    gstate[0] = gstate[0] + x
+
+    @T.prim_func
+    def main_producer_direct(
+        pages: T.Tensor((8, 64, 64), T.int32),
+        ids: T.Tensor((4,), T.int32),
+        gstate: T.Tensor((1,), T.int32),
+        out: T.Tensor((4, 64, 64), T.int32),
+    ):
+        with T.Kernel(1, threads=128):
+            tile = T.alloc_shared((64, 64), T.int32)
+            valid = T.alloc_local((1,), T.int32)
+            for k in T.Pipelined(4, num_stages=2):
+                valid[0] = 1
+                x = ids[k]
+                T.copy(pages[gstate[0], :, :], tile)
+                T.copy(tile, out[k, :, :])
+                gstate[0] = gstate[0] + x
+
+    return {
+        "global": main_global,
+        "global_no_x": main_global,
+        "global_independent": main_global,
+        "shared": main_shared,
+        "local": main_local,
+        "guard": main_guard,
+        "producer_direct": main_producer_direct,
+    }[variant]
+
+
+@tilelang.testing.requires_cuda
+def test_tiled_ws_suffix_gate_runs_when_segment_stays_in_consumer():
+    """Suffix writes must be checked on the not-all-movable path too.
+
+    When an unneeded segment binding keeps the segment in the
+    consumer, the suffix conflict gate used to be skipped entirely, so
+    a suffix update of global/shared/local state read by a peeled
+    binding, the guard, or the producer copy itself specialized on
+    stale state. All of those must decline and still lower; the
+    no-segment-binding control (all-movable path) declines as before,
+    and an independent suffix write the producer never reads must
+    keep specializing.
+    """
+    for variant in ("global", "global_no_x", "shared", "local", "guard", "producer_direct"):
+        _assert_ws_declined_and_lowers(_suffix_segment_gather(variant))
+
+    func = _suffix_segment_gather("global_independent")
+    script = _producer_consumer_ws_script(func)
+    assert "kWarpSpecializationScope" in script
+    assert "T.tma_copy(" in script
+    target = tvm.target.Target({"kind": "cuda", "arch": "sm_100a"})
+    with target:
+        artifact = tilelang.lower(func, target=target)
+    assert "tl::tma_load(" in artifact.kernel_source
+
+
+def _annotated_matmul(annotations):
+    """Pipelined GEMM whose loop carries hand-written annotations."""
+
+    @T.prim_func
+    def main(
+        A: T.Buffer((256, 256), "float16"),
+        B: T.Buffer((256, 256), "float16"),
+        C: T.Buffer((256, 256), "float16"),
+    ):
+        with T.Kernel(4, 4, threads=128) as (bx, by):
+            A_shared = T.alloc_shared((64, 32), "float16")
+            B_shared = T.alloc_shared((32, 64), "float16")
+            C_local = T.alloc_fragment((64, 64), "float32")
+            T.clear(C_local)
+            for ko in T.serial(8, annotations=annotations):
+                T.copy(A[by * 64, ko * 32], A_shared)
+                T.copy(B[ko * 32, bx * 64], B_shared)
+                T.gemm(A_shared, B_shared, C_local)
+            T.copy(C_local, C[by * 64, bx * 64])
+
+    return main
+
+
+def _pipeline_planning_script(func, inject=False):
+    func = func.with_attr("global_symbol", "main")
+    mod = tvm.IRModule.from_expr(func)
+    target = determine_target({"kind": "cuda", "arch": "sm_90"}, return_object=True)
+    mod = tvm.tirx.transform.BindTarget(target)(mod)
+    mod = tilelang.transform.MaterializeKernelLaunch()(mod)
+    mod = tilelang.transform.PipelinePlanning()(mod)
+    if inject:
+        mod = tilelang.transform.InjectSoftwarePipeline()(mod)
+    return mod["main"].script()
+
+
+@tilelang.testing.requires_cuda
+def test_tiled_ws_pod_int64_num_stages_versions_buffers():
+    """A POD int64 num_stages must version buffers like an IntImm.
+
+    T.serial(annotations={"num_stages": 2}) carries a POD int64 where
+    T.Pipelined emits an IntImm. The WS pass accepted both forms and
+    built stage barriers from the count, but the multi-version buffer
+    rewriter only recognized IntImm, leaving single-slot shared
+    buffers under a multi-stage barrier (a silent race). Both depths
+    must now specialize with versioned buffers and matching barriers.
+    """
+    for stages, barrier_count in ((2, 4), (3, 6)):
+        script = _producer_consumer_ws_script(_annotated_matmul({"num_stages": stages}))
+        assert "kWarpSpecializationScope" in script
+        assert f"A_shared = T.sblock_alloc_buffer(({stages}, 64, 32)" in script
+        assert f"B_shared = T.sblock_alloc_buffer(({stages}, 32, 64)" in script
+        assert f"mbarrier_1 = T.sblock_alloc_buffer(({barrier_count},)" in script
+
+
+@tilelang.testing.requires_cuda
+def test_tiled_ws_pod_num_stages_depth_consistent_with_stage_array():
+    """num_stages wins over a shallower stage array, consistently.
+
+    With num_stages=3 next to a software_pipeline_stage array spanning
+    depth 2, every reader (WS barriers, buffer versioning) must use
+    the same depth 3 rather than mixing depths.
+    """
+    func = _annotated_matmul(
+        {
+            "num_stages": 3,
+            "software_pipeline_order": [0, 1, 2],
+            "software_pipeline_stage": [0, 0, 1],
+        }
+    )
+    script = _producer_consumer_ws_script(func)
+    assert "kWarpSpecializationScope" in script
+    assert "A_shared = T.sblock_alloc_buffer((3, 64, 32)" in script
+    assert "mbarrier_1 = T.sblock_alloc_buffer((6,)" in script
+
+
+@tilelang.testing.requires_cuda
+def test_pipeline_num_stages_malformed_annotation_errors():
+    """Malformed stage counts must error clearly, not segfault.
+
+    String/float/bool/list forms and counts below 1 used to reach an
+    unchecked IntImmNode dereference in PipelinePlanning. Every
+    reader now goes through one parser that rejects them by name.
+    """
+    for bad in ("2", 2.0, True, [2], 0, -1):
+        try:
+            _pipeline_planning_script(_annotated_matmul({"num_stages": bad}))
+        except Exception as err:  # noqa: BLE001 - any clear error is fine
+            assert "num_stages" in str(err), (bad, err)
+        else:
+            raise AssertionError(f"num_stages={bad!r} was accepted")
+    try:
+        _producer_consumer_ws_script(_annotated_matmul({"num_stages": "2"}))
+    except Exception as err:  # noqa: BLE001
+        assert "num_stages" in str(err), err
+    else:
+        raise AssertionError("WS pass accepted a string num_stages")
+
+
+@tilelang.testing.requires_cuda
+def test_pipeline_planning_accepts_pod_int64_num_stages():
+    """Non-WS POD num_stages must pass planning and injection.
+
+    The same hand-written annotation without warp specialization goes
+    through PipelinePlanning/InjectSoftwarePipeline, which must read
+    the POD form, record tl_pipelined_num_stages, and version the
+    shared buffers to the same depth.
+    """
+    script = _pipeline_planning_script(_annotated_matmul({"num_stages": 2}), inject=True)
+    assert '"tl_pipelined_num_stages": 2' in script
+    assert "A_shared = T.sblock_alloc_buffer((2, 64, 32)" in script
+
+
+def _group_order_gather(pre="fill", groups=2, consume="last", async_kind="none", chain=False, sync_index=False):
+    """Guarded gather whose first tile is dead unless consume says so.
+
+    A kept statement before page1 blocks leading-binding peeling; with
+    tile1 unconsumed its wait is 0, so page1/page2 used to be selected
+    into a later group's prefix, emitted after the TMA copy reading
+    page1.
+    """
+
+    @T.prim_func
+    def main(
+        pages: T.Tensor((8, 64, 64), T.float16),
+        ids: T.Tensor((4,), T.int32),
+        table: T.Tensor((8,), T.int32),
+        aux: T.Tensor((8, 8), T.float16),
+        sel: T.Tensor((4, 1), T.int32),
+        out: T.Tensor((4, 64, 64), T.float32),
+        out2: T.Tensor((4, 64, 64), T.float16),
+        seen: T.Tensor((1,), T.int32),
+    ):
+        with T.Kernel(1, threads=128):
+            tile1 = T.alloc_shared((64, 64), T.float16)
+            tile2 = T.alloc_shared((64, 64), T.float16)
+            tile3 = T.alloc_shared((64, 64), T.float16)
+            aux_shared = T.alloc_shared((8,), T.float16)
+            S = T.alloc_shared((1,), T.int32)
+            acc = T.alloc_fragment((64, 64), T.float32)
+            state = T.alloc_local((1,), T.int32)
+            valid = T.alloc_var(T.int32)
+            valid = 0
+            state[0] = 0
+            S[0] = 0
+            for k in T.Pipelined(4, num_stages=2):
+                idx = ids[k]
+                if idx >= 0:
+                    if pre == "fill":
+                        T.fill(state, 1)
+                    elif pre == "store_valid":
+                        valid = 1
+                    elif pre == "clear":
+                        T.clear(acc)
+                    elif pre == "sync_copy":
+                        T.copy(sel[k : k + 1, :], S)
+                    if sync_index:
+                        T.copy(pages[S[0], :, :], tile1)
+                    elif chain:
+                        base = table[idx]
+                        page1 = table[base]
+                        T.copy(pages[page1, :, :], tile1)
+                    else:
+                        page1 = table[idx]
+                        T.copy(pages[page1, :, :], tile1)
+                    if groups >= 2:
+                        page2 = table[idx]
+                        T.copy(pages[page2, :, :], tile2)
+                    if groups >= 3:
+                        page3 = table[idx]
+                        T.copy(pages[page3, :, :], tile3)
+                    if async_kind == "cp_idx":
+                        T.ptx_cp_async(
+                            T.access_ptr(aux_shared[0], "w", 8),
+                            T.access_ptr(aux[idx, 0], "r", 8),
+                            8,
+                        )
+                    elif async_kind == "simt_idx":
+                        for i in T.Parallel(8):
+                            aux_shared[i] = aux[idx, i]
+                    if consume == "last":
+                        T.copy(tile3 if groups >= 3 else tile2, out2[k, :, :])
+                    elif consume == "gemm_last":
+                        T.gemm(tile2, tile2, acc)
+                        T.copy(acc, out[k, :, :])
+                    elif consume == "gemm_all":
+                        T.clear(acc)
+                        T.gemm(tile1, tile3 if groups >= 3 else tile2, acc)
+                        T.copy(acc, out[k, :, :])
+                    elif consume == "writeonly_suffix":
+                        T.copy(tile2, out2[k, :, :])
+                        for i, j in T.Parallel(64, 64):
+                            tile1[i, j] = T.float16(0)
+                    elif consume == "after_loop":
+                        T.copy(tile2, out2[k, :, :])
+                    if async_kind != "none":
+                        seen[0] = T.cast(aux_shared[0], T.int32)
+            if consume == "after_loop":
+                T.copy(tile1, out2[0, :, :])
+            if T.get_thread_binding() == 0:
+                seen[0] = valid
+
+    return main
+
+
+def _group_order_no_guard():
+    @T.prim_func
+    def main(
+        pages: T.Tensor((8, 64, 64), T.float16),
+        ids: T.Tensor((4,), T.int32),
+        table: T.Tensor((8,), T.int32),
+        out2: T.Tensor((4, 64, 64), T.float16),
+    ):
+        with T.Kernel(1, threads=128):
+            tile1 = T.alloc_shared((64, 64), T.float16)
+            tile2 = T.alloc_shared((64, 64), T.float16)
+            state = T.alloc_local((1,), T.int32)
+            state[0] = 0
+            for k in T.Pipelined(4, num_stages=2):
+                idx = ids[k]
+                T.fill(state, 1)
+                page1 = table[idx]
+                T.copy(pages[page1, :, :], tile1)
+                page2 = table[idx]
+                T.copy(pages[page2, :, :], tile2)
+                T.copy(tile2, out2[k, :, :])
+
+    return main
+
+
+@tilelang.testing.requires_cuda
+def test_tiled_ws_late_selected_prefix_definition_declines():
+    """A definition selected into a later group than its use declines.
+
+    With the first tile dead, its wait is 0 and the page bindings land
+    in a later segment; prefix[g] is emitted just before group g's TMA
+    copy, so group 0's copy read page1 before its definition (lowering
+    failed with page1 undefined, or, for a sync copy writing a shared
+    index, silently read the previous iteration's index). Every shape
+    below must decline warp specialization and still lower, while the
+    peeled and both-tiles-consumed controls keep specializing with
+    page1 defined before the first TMA copy.
+    """
+    declined = [
+        _group_order_gather(),
+        _group_order_gather(pre="store_valid"),
+        _group_order_gather(pre="clear", consume="gemm_last"),
+        _group_order_gather(pre="sync_copy"),
+        _group_order_no_guard(),
+        _group_order_gather(chain=True),
+        _group_order_gather(groups=3),
+        _group_order_gather(consume="writeonly_suffix"),
+        _group_order_gather(consume="after_loop"),
+        _group_order_gather(async_kind="cp_idx"),
+        _group_order_gather(async_kind="simt_idx"),
+        # Sync copy writes the shared index copy1 reads; selected into
+        # group 1's prefix it used to lower with a stale index.
+        _group_order_gather(pre="sync_copy", sync_index=True),
+    ]
+    for func in declined:
+        _assert_ws_declined_and_lowers(func)
+
+    for func in (_group_order_gather(pre="none"), _group_order_gather(consume="gemm_all")):
+        script = _producer_consumer_ws_script(func)
+        assert "kWarpSpecializationScope" in script
+        assert _find_after(script, "page1: T.int32 = table[idx]") < _find_after(script, "T.tma_copy(")
+        target = tvm.target.Target({"kind": "cuda", "arch": "sm_100a"})
+        with target:
+            tilelang.lower(func, target=target)
 
 
 if __name__ == "__main__":

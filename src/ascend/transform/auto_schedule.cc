@@ -75,6 +75,7 @@
 #include "tir/transforms/ir_utils.h"
 #include "transform/common/collector.h"
 #include "transform/common/constr_visitor.h"
+#include "transform/common/pipeline_utils.h"
 
 namespace tvm {
 namespace tl {
@@ -900,7 +901,8 @@ void ScheduleBuilder::Z3SchedulePythonLoop(ControlNode *ctrl,
   auto num_stages = 1;
   auto num_stages_val = ctrl->control.get()->annotations.Get("num_stages");
   if (num_stages_val.has_value()) {
-    num_stages = num_stages_val.value().cast<IntImm>()->value;
+    num_stages = static_cast<int>(
+        ParsePipelineNumStages(num_stages_val.value(), "num_stages"));
   }
 
   // When false, the Z3 loop scheduler keeps each resource's tasks within a

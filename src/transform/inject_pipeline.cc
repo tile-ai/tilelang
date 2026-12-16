@@ -3562,7 +3562,8 @@ private:
     Optional<Array<Integer>> replayable_bind_mask;
     if (auto replayable_bind_anno =
             op->annotations.Get(kPipelineReplayableScalarBinds)) {
-      auto mask = Downcast<Array<Integer>>(replayable_bind_anno.value());
+      auto mask = ParsePipelineAnnotationArray(replayable_bind_anno.value(),
+                                               kPipelineReplayableScalarBinds);
       if (mask.size() == original_order.size()) {
         bool valid_mask = true;
         for (size_t i = 0; i < original_order.size(); ++i) {
@@ -3612,10 +3613,12 @@ private:
         << "ValueError: The body of the software pipeline has no schedulable "
            "statements after removing replayable scalar Bind statements";
 
-    auto pipeline_stages = Downcast<Array<Integer>>(
-        op->annotations.at(s_tir::attr::software_pipeline_stage));
-    auto pipeline_orders = Downcast<Array<Integer>>(
-        op->annotations.at(s_tir::attr::software_pipeline_order));
+    auto pipeline_stages = ParsePipelineAnnotationArray(
+        op->annotations.at(s_tir::attr::software_pipeline_stage),
+        s_tir::attr::software_pipeline_stage);
+    auto pipeline_orders = ParsePipelineAnnotationArray(
+        op->annotations.at(s_tir::attr::software_pipeline_order),
+        s_tir::attr::software_pipeline_order);
     ICHECK_EQ(pipeline_stages.size(), pipeline_orders.size())
         << "PrimFunc " << global_symbol_
         << " has software_pipeline_stage annotation " << pipeline_stages
@@ -3665,15 +3668,17 @@ private:
     std::unordered_set<int> pipeline_async_stages;
     if (auto async_annot =
             op->annotations.Get(s_tir::attr::software_pipeline_async_stages)) {
-      for (const Integer &stage :
-           Downcast<Array<Integer>>(async_annot.value())) {
+      for (const Integer &stage : ParsePipelineAnnotationArray(
+               async_annot.value(),
+               s_tir::attr::software_pipeline_async_stages)) {
         pipeline_async_stages.insert(static_cast<int>(stage.IntValue()));
       }
     }
     Optional<Array<Integer>> pipeline_async_producers;
     if (auto async_producers_anno =
             op->annotations.Get(kPipelineAsyncProducers)) {
-      auto async_flags = Downcast<Array<Integer>>(async_producers_anno.value());
+      auto async_flags = ParsePipelineAnnotationArray(
+          async_producers_anno.value(), kPipelineAsyncProducers);
       ICHECK_EQ(async_flags.size(), expected_annotation_size)
           << "PrimFunc " << global_symbol_ << " has schedulable order "
           << scheduled_order.Map(
@@ -3685,8 +3690,8 @@ private:
     Optional<Array<Integer>> pipeline_async_producer_groups;
     if (auto async_groups_anno =
             op->annotations.Get(kPipelineAsyncProducerGroups)) {
-      auto async_group_ids =
-          Downcast<Array<Integer>>(async_groups_anno.value());
+      auto async_group_ids = ParsePipelineAnnotationArray(
+          async_groups_anno.value(), kPipelineAsyncProducerGroups);
       ICHECK_EQ(async_group_ids.size(), expected_annotation_size)
           << "PrimFunc " << global_symbol_ << " has schedulable order "
           << scheduled_order.Map(
@@ -3800,8 +3805,8 @@ private:
       pipeline_depth = std::max(pipeline_depth, 1);
       if (max_stage > 0) {
         if (auto tma_copies_anno = op->annotations.Get(kPipelineTmaCopies)) {
-          auto raw_tma_copies =
-              Downcast<Array<Integer>>(tma_copies_anno.value());
+          auto raw_tma_copies = ParsePipelineAnnotationArray(
+              tma_copies_anno.value(), kPipelineTmaCopies);
           Array<Integer> tma_copies;
           if (raw_tma_copies.size() == scheduled_order.size()) {
             tma_copies = raw_tma_copies;
@@ -3835,14 +3840,12 @@ private:
     // T.alloc_barrier, so that no late standalone barrier-only fixup is needed.
     // Must run BEFORE local_allocs is copied from block_local_allocs.
     {
+      // GetPipelineNumStages already covers "num_stages" (both
+      // annotation forms); no separate fallback reader here.
       Optional<Integer> pipelined_ns = GetPipelineNumStages(op);
       int barrier_depth = 1;
       if (pipelined_ns.defined()) {
         barrier_depth = static_cast<int>(pipelined_ns.value().IntValue());
-      } else if (op->annotations.count("num_stages")) {
-        barrier_depth = static_cast<int>(
-            Downcast<Integer>(op->annotations.Get("num_stages").value())
-                .IntValue());
       }
       Map<Buffer, Buffer> barrier_remap = ExpandPipelineBarriers(
           scheduled_order, pipeline_info, buffer_data_to_buffer_,

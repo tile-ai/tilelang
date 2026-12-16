@@ -33,6 +33,7 @@
 #include "ascend/transform/auto_schedule/kernel_rewriter.h"
 #include "ascend/transform/auto_schedule/task_analysis.h"
 #include "op/builtin.h"
+#include "transform/common/pipeline_utils.h"
 
 namespace tvm {
 namespace tl {
@@ -79,8 +80,8 @@ private:
       if (const auto *for_node = node.as<ForNode>()) {
         auto ns = for_node->annotations.Get("num_stages");
         if (ns.has_value()) {
-          max_stages =
-              std::max<int64_t>(max_stages, ns.value().cast<IntImm>()->value);
+          max_stages = std::max<int64_t>(
+              max_stages, ParsePipelineNumStages(ns.value(), "num_stages"));
         }
       }
     });

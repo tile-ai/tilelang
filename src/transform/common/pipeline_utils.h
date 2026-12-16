@@ -12,6 +12,7 @@
 #define TVM_TL_TRANSFORM_COMMON_PIPELINE_UTILS_H_
 
 #include "support/check.h"
+#include <limits>
 #include <tvm/arith/analyzer.h>
 #include <tvm/ir/cast.h>
 #include <tvm/s_tir/stmt.h>
@@ -174,35 +175,86 @@ PipelineRegionsMayConflict(const BufferRegion &lhs, const BufferRegion &rhs,
 // ---------------------------------------------------------------------------
 
 /*!
+ * \brief Parse a pipeline stage-count annotation value.
+ *
+ * The frontend emits an IntImm for T.Pipelined, but a hand-written
+ * T.serial(annotations={"num_stages": 2}) carries a POD int64 instead.
+ * Every reader must accept both forms through this helper: readers that
+ * only recognized IntImm used to skip buffer versioning while the WS
+ * pass built stage barriers from the same annotation (a silent race),
+ * and PipelinePlanning dereferenced a null IntImmNode for any other
+ * form (string/bool/list/...), segfaulting instead of reporting the
+ * invalid annotation.
+ *
+ * \return The stage count (>= 1); ICHECK-fails on any other form.
+ */
+inline int64_t ParsePipelineNumStages(const ffi::Any &value, const char *key) {
+  int64_t num_stages = 0;
+  if (const auto *imm = value.as<IntImmNode>()) {
+    num_stages = imm->value;
+  } else if (!value.as<bool>() && value.as<int64_t>()) {
+    num_stages = value.as<int64_t>().value();
+  } else {
+    ICHECK(false) << "Pipeline annotation '" << key
+                  << "' must be an integer stage count, got: " << value;
+  }
+  ICHECK_GE(num_stages, 1) << "Pipeline annotation '" << key
+                           << "' must be a stage count >= 1, got: "
+                           << num_stages;
+  ICHECK_LE(num_stages, std::numeric_limits<int>::max())
+      << "Pipeline annotation '" << key << "' is too large: " << num_stages;
+  return num_stages;
+}
+
+/*!
+ * \brief Parse a per-statement pipeline annotation array (order/stage
+ * and the internal software_pipeline_* arrays), ICHECK-failing with a
+ * clear message instead of an unchecked Downcast on malformed input.
+ */
+inline ffi::Array<Integer> ParsePipelineAnnotationArray(const ffi::Any &value,
+                                                        const char *key) {
+  auto array = value.try_cast<ffi::Array<Integer>>();
+  ICHECK(array.has_value()) << "Pipeline annotation '" << key
+                            << "' must be an array of integers, got: " << value;
+  return array.value();
+}
+
+/*!
  * \brief Extract the pipeline stage count from a For loop's annotations.
  *
  * Checks (in order):
  *   1. "num_stages" — user-provided stage count
- *   2. "tl_pipelined_num_stages" — set by InjectSoftwarePipeline
+ *   2. "tl_pipelined_num_stages" — set by PipelinePlanning /
+ *      InjectSoftwarePipeline
  *   3. s_tir::attr::software_pipeline_stage — max(stage) + 1
  *
  * \return The stage count, or nullopt if the loop is not pipelined.
+ * A present but malformed annotation ICHECK-fails (see
+ * ParsePipelineNumStages) rather than being silently ignored, so no
+ * reader can disagree with another about the same loop's depth.
  */
 inline ffi::Optional<Integer> GetPipelineNumStages(const ForNode *loop) {
   if (auto num_stages = loop->annotations.Get("num_stages")) {
-    if (const auto *imm = num_stages->as<IntImmNode>()) {
-      return Integer(static_cast<int>(imm->value));
-    }
+    return Integer(static_cast<int>(
+        ParsePipelineNumStages(num_stages.value(), "num_stages")));
   }
   if (auto num_stages = loop->annotations.Get("tl_pipelined_num_stages")) {
-    if (const auto *imm = num_stages->as<IntImmNode>()) {
-      return Integer(static_cast<int>(imm->value));
-    }
+    return Integer(static_cast<int>(
+        ParsePipelineNumStages(num_stages.value(), "tl_pipelined_num_stages")));
   }
   if (auto stages_anno =
           loop->annotations.Get(s_tir::attr::software_pipeline_stage)) {
-    auto stages = Downcast<ffi::Array<Integer>>(stages_anno.value());
-    int max_stage = -1;
+    auto stages = ParsePipelineAnnotationArray(
+        stages_anno.value(), s_tir::attr::software_pipeline_stage);
+    int64_t max_stage = -1;
     for (const auto &stage : stages) {
-      max_stage = std::max(max_stage, static_cast<int>(stage->value));
+      ICHECK_GE(stage->value, 0)
+          << "Pipeline annotation '" << s_tir::attr::software_pipeline_stage
+          << "' entries must be >= 0, got: " << stage->value;
+      max_stage = std::max(max_stage, stage->value);
     }
     if (max_stage >= 0) {
-      return Integer(max_stage + 1);
+      return Integer(static_cast<int>(max_stage + 1));
     }
   }
   return ffi::Optional<Integer>();

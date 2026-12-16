@@ -2529,7 +2529,9 @@ private:
     Map<String, Any> ann =
         FilterAnnotations(scope.orig_loop->annotations, [](const String &k) {
           return k != kWSOpIdKey && k != "num_stages" &&
-                 k.find("tl_pipeline_") != 0;
+                 k != "tl_pipelined_num_stages" &&
+                 k != "software_pipeline_order" &&
+                 k != "software_pipeline_stage" && k.find("tl_pipeline_") != 0;
         });
     PrimExpr loop_min =
         plan.shift > 0 ? PrimExpr(IntImm(DataType::Int(32), plan.shift)) : min;

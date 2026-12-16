@@ -1080,8 +1080,33 @@ private:
     auto stage_anno = loop->annotations.Get("tl_pipeline_stage");
     auto num_stages_anno = loop->annotations.Get("num_stages");
     if (order_anno && stage_anno) {
-      auto order_array = Downcast<Array<Integer>>(order_anno.value());
-      auto stage_array = Downcast<Array<Integer>>(stage_anno.value());
+      auto order_array =
+          ParsePipelineAnnotationArray(order_anno.value(), "tl_pipeline_order");
+      auto stage_array =
+          ParsePipelineAnnotationArray(stage_anno.value(), "tl_pipeline_stage");
+      ICHECK_EQ(order_array.size(), stage_array.size())
+          << "Pipeline annotations 'tl_pipeline_order' and "
+             "'tl_pipeline_stage' must have the same size, got "
+          << order_array.size() << " and " << stage_array.size();
+      int64_t stage_depth = 0;
+      for (const auto &stage : stage_array) {
+        ICHECK_GE(stage->value, 0)
+            << "Pipeline annotation 'tl_pipeline_stage' entries must be "
+               ">= 0, got: "
+            << stage->value;
+        stage_depth = std::max(stage_depth, stage->value + 1);
+      }
+      if (num_stages_anno) {
+        // An explicit num_stages may override the inferred depth, but
+        // never below the scheduled stage span: downstream readers
+        // take num_stages as the buffer-versioning depth.
+        int64_t num_stages =
+            ParsePipelineNumStages(num_stages_anno.value(), "num_stages");
+        ICHECK_GE(num_stages, stage_depth)
+            << "Pipeline annotation 'num_stages' (" << num_stages
+            << ") is smaller than the 'tl_pipeline_stage' depth ("
+            << stage_depth << ")";
+      }
 
       Map<String, Any> annotations;
       for (const auto &[key, value] : loop->annotations) {
@@ -1140,7 +1165,8 @@ private:
 
     if (!num_stages_anno)
       return StmtExprMutator::VisitStmt_(loop);
-    int num_stages = num_stages_anno->as<IntImmNode>()->value;
+    int num_stages = static_cast<int>(
+        ParsePipelineNumStages(num_stages_anno.value(), "num_stages"));
     // Skip software pipelining on ROCm targets where async-copy pipelining
     // has not been validated.  Currently only gfx950 (CDNA4 / MI350) supports
     // the full HIP async-copy pipeline path.  gfx942 (CDNA3 / MI300X) has

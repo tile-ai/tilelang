@@ -59,6 +59,7 @@
 #include "op/operator.h"
 #include "op/utils.h"
 #include "transform/common/constr_visitor.h"
+#include "transform/common/pipeline_utils.h"
 #include "transform/common/warp_specialize.h"
 
 namespace tvm {
@@ -160,10 +161,8 @@ int ScopeStages(const For &loop) {
   if (!loop.defined())
     return 1;
   if (auto value = loop->annotations.Get("num_stages")) {
-    if (auto integer = value.value().try_cast<Integer>())
-      return std::max<int64_t>(1, integer.value()->value);
-    if (const auto *imm = value.value().as<IntImmNode>())
-      return std::max<int64_t>(1, imm->value);
+    return static_cast<int>(
+        ParsePipelineNumStages(value.value(), "num_stages"));
   }
   return 1;
 }

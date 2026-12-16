@@ -22,6 +22,7 @@
 
 #include "support/check.h"
 #include <algorithm>
+#include <limits>
 #include <tvm/arith/analyzer.h>
 #include <tvm/ffi/extra/structural_equal.h>
 #include <tvm/ir/cast.h>
@@ -46,6 +47,7 @@
 #include "op/operator.h"
 #include "op/utils.h"
 #include "transform/common/mbarrier.h"
+#include "transform/common/pipeline_utils.h"
 #include "ws_analysis.h"
 
 namespace tvm {
@@ -1623,10 +1625,11 @@ private:
     auto num_stages_anno = pipeline_loop->annotations.Get("num_stages");
     if (!num_stages_anno)
       return StmtExprMutator::VisitStmt_(op);
-    int num_stages =
-        static_cast<int>(Downcast<Integer>(num_stages_anno.value())->value);
-    if (num_stages < 1)
-      return DeclineWSBlock(op, pipeline_loop);
+    // Same parser as every other stage-count reader (IntImm or POD
+    // int64, ICHECK on anything else / < 1), so the barrier depth
+    // built here always matches the MVB versioning depth.
+    int num_stages = static_cast<int>(
+        ParsePipelineNumStages(num_stages_anno.value(), "num_stages"));
     // The loop finder descends through every statement kind, but the WS block
     // can only be rebuilt through the kinds ReplacePipelineLoopInStmt handles
     // (no While yet). Decline so the pass falls back instead of failing.
@@ -1724,7 +1727,7 @@ private:
   }
 
   // Decline warp specialization for this loop, returning the original
-  // block with the loop's pipeline annotations stripped (the same five
+  // block with the loop's pipeline annotations stripped (the same six
   // keys the specialized path strips), so it cannot reach pipeline
   // planning as a non-WS TMA pipeline. If another loop
   // in the same PrimFunc specializes, Substitute falls back at function
@@ -1745,6 +1748,7 @@ private:
           annotations->erase("tl_pipeline_stage");
           annotations->erase("software_pipeline_order");
           annotations->erase("software_pipeline_stage");
+          annotations->erase("tl_pipelined_num_stages");
           return new_for;
         }
         return StmtExprMutator::VisitStmt_(op);
@@ -2103,6 +2107,80 @@ private:
     std::vector<AllAccessSummary> earlier_kept_all_summaries;
     std::vector<AllAccessSummary> earlier_moved_all_summaries;
     std::vector<bool> added_compute_stmts(consumer_compute_stmts.size(), false);
+    // Producer group whose prefix each added statement was selected
+    // into (-1 = not added); the final gate checks a selected
+    // definition is emitted no later than its earliest producer use.
+    std::vector<int> added_group(consumer_compute_stmts.size(), -1);
+    // Suffix conflict gate, shared by both segment paths: suffix
+    // statements (from wait_pos on, not already moved) run after this
+    // group's wait but concurrently with the producer's later
+    // iterations, so a suffix write against producer/moved reads or
+    // writes is loop-carried state the producer never observes.
+    // Reads of asynchronous destinations are the intended
+    // producer->consumer channel (ordered by the forward wait), and
+    // stage-versioned accesses are ordered by versioning plus the
+    // back-pressure barrier, so those vars are exempt on the read
+    // side; suffix writes to asynchronous destinations are likewise
+    // stage reuse guarded by the back-pressure arrive. The
+    // segment-stays-in-consumer path passes an empty moved summary:
+    // nothing moves for this group, but suffix writes must still be
+    // checked against the producer body and earlier moved summaries.
+    auto check_suffix_conflicts = [&](int wait_pos,
+                                      const AllAccessSummary &moved_summary,
+                                      bool *suffix_producer_conflicts,
+                                      bool *suffix_moved_conflicts) {
+      *suffix_producer_conflicts = false;
+      *suffix_moved_conflicts = false;
+      for (int ci = wait_pos;
+           ci < static_cast<int>(consumer_compute_stmts.size()); ++ci) {
+        if (moved_compute_stmts[ci]) {
+          continue;
+        }
+        const AllAccessSummary &suffix = consumer_all_summaries[ci];
+        VarSet exempt = async_producer_write_vars;
+        exempt.insert(suffix.staged_vars.begin(), suffix.staged_vars.end());
+        exempt.insert(producer_all_summary.staged_vars.begin(),
+                      producer_all_summary.staged_vars.end());
+        if (AllAccessWriteReadConflict(suffix, producer_all_summary, exempt) ||
+            AllAccessWriteReadConflict(producer_all_summary, suffix, exempt)) {
+          *suffix_producer_conflicts = true;
+        }
+        for (const auto &var : suffix.write_vars) {
+          if (!exempt.count(var) &&
+              producer_all_summary.write_vars.count(var)) {
+            *suffix_producer_conflicts = true;
+          }
+        }
+        VarSet moved_exempt = exempt;
+        moved_exempt.insert(moved_summary.staged_vars.begin(),
+                            moved_summary.staged_vars.end());
+        // Suffix writes vs moved reads/writes: loop-carried conflict.
+        // Suffix reads of moved writes are the producer channel.
+        if (AllAccessWriteReadConflict(suffix, moved_summary, moved_exempt)) {
+          *suffix_moved_conflicts = true;
+        }
+        for (const auto &var : suffix.write_vars) {
+          if (!moved_exempt.count(var) && moved_summary.write_vars.count(var)) {
+            *suffix_moved_conflicts = true;
+          }
+        }
+        for (const auto &earlier_moved : earlier_moved_all_summaries) {
+          VarSet earlier_exempt = moved_exempt;
+          earlier_exempt.insert(earlier_moved.staged_vars.begin(),
+                                earlier_moved.staged_vars.end());
+          if (AllAccessWriteReadConflict(suffix, earlier_moved,
+                                         earlier_exempt)) {
+            *suffix_moved_conflicts = true;
+          }
+          for (const auto &var : suffix.write_vars) {
+            if (!earlier_exempt.count(var) &&
+                earlier_moved.write_vars.count(var)) {
+              *suffix_moved_conflicts = true;
+            }
+          }
+        }
+      }
+    };
     int compute_cursor = 0;
     for (int ti = 0; ti < num_producer_groups; ++ti) {
       // Even when this group's wait is at or before the cursor (e.g. the
@@ -2265,69 +2343,11 @@ private:
             resident_producer_conflicts = true;
           }
         }
-        // Suffix statements: writes against producer/moved reads or
-        // writes are loop-carried state the producer never observes.
-        // Reads of asynchronous destinations are the intended
-        // producer->consumer channel (ordered by the forward wait), and
-        // stage-versioned accesses are ordered by versioning plus the
-        // back-pressure barrier, so those vars are exempt on the read
-        // side; suffix writes to asynchronous destinations are likewise
-        // stage reuse guarded by the back-pressure arrive.
         bool suffix_producer_conflicts = false;
         bool suffix_moved_conflicts = false;
-        for (int ci = wait_pos;
-             ci < static_cast<int>(consumer_compute_stmts.size()); ++ci) {
-          if (moved_compute_stmts[ci]) {
-            continue;
-          }
-          const AllAccessSummary &suffix = consumer_all_summaries[ci];
-          VarSet exempt = async_producer_write_vars;
-          exempt.insert(suffix.staged_vars.begin(), suffix.staged_vars.end());
-          exempt.insert(producer_all_summary.staged_vars.begin(),
-                        producer_all_summary.staged_vars.end());
-          if (AllAccessWriteReadConflict(suffix, producer_all_summary,
-                                         exempt) ||
-              AllAccessWriteReadConflict(producer_all_summary, suffix,
-                                         exempt)) {
-            suffix_producer_conflicts = true;
-          }
-          for (const auto &var : suffix.write_vars) {
-            if (!exempt.count(var) &&
-                producer_all_summary.write_vars.count(var)) {
-              suffix_producer_conflicts = true;
-            }
-          }
-          VarSet moved_exempt = exempt;
-          moved_exempt.insert(moved_all_summary.staged_vars.begin(),
-                              moved_all_summary.staged_vars.end());
-          // Suffix writes vs moved reads/writes: loop-carried conflict.
-          // Suffix reads of moved writes are the producer channel.
-          if (AllAccessWriteReadConflict(suffix, moved_all_summary,
-                                         moved_exempt)) {
-            suffix_moved_conflicts = true;
-          }
-          for (const auto &var : suffix.write_vars) {
-            if (!moved_exempt.count(var) &&
-                moved_all_summary.write_vars.count(var)) {
-              suffix_moved_conflicts = true;
-            }
-          }
-          for (const auto &earlier_moved : earlier_moved_all_summaries) {
-            VarSet earlier_exempt = moved_exempt;
-            earlier_exempt.insert(earlier_moved.staged_vars.begin(),
-                                  earlier_moved.staged_vars.end());
-            if (AllAccessWriteReadConflict(suffix, earlier_moved,
-                                           earlier_exempt)) {
-              suffix_moved_conflicts = true;
-            }
-            for (const auto &var : suffix.write_vars) {
-              if (!earlier_exempt.count(var) &&
-                  earlier_moved.write_vars.count(var)) {
-                suffix_moved_conflicts = true;
-              }
-            }
-          }
-        }
+        check_suffix_conflicts(wait_pos, moved_all_summary,
+                               &suffix_producer_conflicts,
+                               &suffix_moved_conflicts);
         if (resident_producer_conflicts || suffix_producer_conflicts) {
           return DeclineWSBlock(orig_realize, pipeline_loop);
         }
@@ -2342,6 +2362,7 @@ private:
             }
             if (add_to_producer[ci]) {
               added_compute_stmts[ci] = true;
+              added_group[ci] = ti;
               producer_loop_prefix_stmts[ti].push_back(
                   consumer_compute_stmts[ci]);
             }
@@ -2374,6 +2395,25 @@ private:
             return DeclineWSBlock(orig_realize, pipeline_loop);
           }
         }
+        // The suffix gate runs on this path too (with an empty moved
+        // summary): a suffix write to state the producer or an
+        // earlier moved binding reads is loop-carried regardless of
+        // whether this segment moved.
+        bool suffix_producer_conflicts = false;
+        bool suffix_moved_conflicts = false;
+        check_suffix_conflicts(wait_pos, AllAccessSummary{},
+                               &suffix_producer_conflicts,
+                               &suffix_moved_conflicts);
+        if (suffix_producer_conflicts || suffix_moved_conflicts) {
+          return DeclineWSBlock(orig_realize, pipeline_loop);
+        }
+        // Record the resident segment as earlier-kept so a binding
+        // moved for a later group is checked against the state this
+        // segment writes (the producer clone never observes it).
+        for (int ci = compute_cursor; ci < wait_pos; ++ci) {
+          earlier_kept_summaries.push_back(consumer_compute_summaries[ci]);
+          earlier_kept_all_summaries.push_back(consumer_all_summaries[ci]);
+        }
       }
       compute_cursor = wait_pos;
     }
@@ -2381,18 +2421,131 @@ private:
     {
       // Every definition the producer branch needs must actually have
       // been selected into a producer prefix (or be a peeled binding,
-      // duplicated into both branches). A binding the segment scan
-      // never reached -- e.g. `page = table[S[0]]` after a cp.async
-      // whose destination read pulls the wait to position 0 -- would
-      // otherwise leave the producer reading the value unbound.
-      LocalLiveSet needed_live = producer_body_live;
+      // duplicated into both branches), and the selecting segment's
+      // group must be no later than the using group: prefix[g] is
+      // emitted immediately before group g's TMA copy, so a definition
+      // selected into a later group's prefix (e.g. `page1` when the
+      // first tile is dead, its wait is 0, and both page bindings land
+      // in group 1's segment) would be read by group 0's copy before
+      // it is defined. Tag each needed definition with its earliest
+      // using group and walk the consumer statements backwards; a
+      // selected definition's own uses inherit its group. Peeled
+      // bindings and the guard are duplicated ahead of every prefix,
+      // so definitions they need may be selected into any group
+      // (matching the original order, where the segment followed
+      // them); SIMT/cp.async producers are emitted with group 0.
+      constexpr int kAnyGroup = std::numeric_limits<int>::max();
+      std::unordered_map<Buffer, int, ObjectPtrHash, ObjectPtrEqual>
+          needed_buffer_group;
+      std::unordered_map<Var, int, ObjectPtrHash, ObjectPtrEqual>
+          needed_var_group;
+      auto record_uses = [&](const LocalAccessSummary &summary, int group) {
+        for (const auto &buf : summary.read_buffers) {
+          auto [it, inserted] = needed_buffer_group.emplace(buf, group);
+          if (!inserted) {
+            it->second = std::min(it->second, group);
+          }
+        }
+        for (const auto &var : summary.read_vars) {
+          auto [it, inserted] = needed_var_group.emplace(var, group);
+          if (!inserted) {
+            it->second = std::min(it->second, group);
+          }
+        }
+      };
+      {
+        int tma_group = 0;
+        for (size_t i = 0; i < flat_stmts.size(); ++i) {
+          if (!IsProducer(kinds[i])) {
+            continue;
+          }
+          int group = kinds[i] == TileStmtKind::kTmaProducer ? tma_group++ : 0;
+          record_uses(LocalAccessCollector::Collect(flat_stmts[i],
+                                                    buffer_data_to_buffer_),
+                      group);
+        }
+        for (const auto &bindings :
+             {outer_leading_bindings, inner_leading_bindings}) {
+          for (const auto &[var, value] : bindings) {
+            record_uses(LocalAccessCollector::Collect(Bind(var, value),
+                                                      buffer_data_to_buffer_),
+                        kAnyGroup);
+          }
+        }
+        if (loop_body_condition.defined()) {
+          record_uses(LocalAccessCollector::Collect(
+                          Evaluate(loop_body_condition.value()),
+                          buffer_data_to_buffer_),
+                      kAnyGroup);
+        }
+      }
       for (int ci = static_cast<int>(consumer_compute_stmts.size()) - 1;
            ci >= 0; --ci) {
         const LocalAccessSummary &summary = consumer_compute_summaries[ci];
-        if (added_compute_stmts[ci]) {
-          needed_live.AddUses(summary);
-        } else if (needed_live.NeedsAnyDef(summary)) {
+        int use_group = kAnyGroup;
+        bool needed = false;
+        for (const auto &buf : summary.write_buffers) {
+          auto it = needed_buffer_group.find(buf);
+          if (it != needed_buffer_group.end()) {
+            needed = true;
+            use_group = std::min(use_group, it->second);
+          }
+        }
+        for (const auto &var : summary.def_vars) {
+          auto it = needed_var_group.find(var);
+          if (it != needed_var_group.end()) {
+            needed = true;
+            use_group = std::min(use_group, it->second);
+          }
+        }
+        if (!needed) {
+          continue;
+        }
+        if (!added_compute_stmts[ci] || added_group[ci] > use_group) {
           return DeclineWSBlock(orig_realize, pipeline_loop);
+        }
+        record_uses(summary, added_group[ci]);
+      }
+      // All-scope companion: a statement selected into a later
+      // group's prefix that writes storage an earlier producer group
+      // (or an earlier prefix) reads executes after that read in the
+      // producer branch, so the read observes the previous
+      // iteration's value (e.g. a sync copy writing a shared index
+      // selected past the TMA copy indexed by it). No staged
+      // exemption: the write is not ordered by versioning against a
+      // same-iteration read in an earlier group.
+      std::vector<AllAccessSummary> group_read_summaries(num_producer_groups);
+      {
+        int tma_group = 0;
+        for (size_t i = 0; i < flat_stmts.size(); ++i) {
+          if (!IsProducer(kinds[i])) {
+            continue;
+          }
+          int group = kinds[i] == TileStmtKind::kTmaProducer ? tma_group++ : 0;
+          if (group < num_producer_groups) {
+            MergeAllAccessSummary(&group_read_summaries[group],
+                                  AllAccessCollector::Collect(
+                                      flat_stmts[i], buffer_data_to_buffer_));
+          }
+        }
+        for (int ci = 0; ci < static_cast<int>(consumer_compute_stmts.size());
+             ++ci) {
+          if (added_compute_stmts[ci]) {
+            MergeAllAccessSummary(&group_read_summaries[added_group[ci]],
+                                  consumer_all_summaries[ci]);
+          }
+        }
+      }
+      for (int ci = 0; ci < static_cast<int>(consumer_compute_stmts.size());
+           ++ci) {
+        if (!added_compute_stmts[ci]) {
+          continue;
+        }
+        for (int group = 0; group < added_group[ci]; ++group) {
+          if (AllAccessWriteReadConflict(consumer_all_summaries[ci],
+                                         group_read_summaries[group])) {
+            return DeclineWSBlock(orig_realize, pipeline_loop);
+          }
         }
       }
     }
@@ -2809,7 +2962,8 @@ private:
     for (const auto &[key, value] : pipeline_loop->annotations) {
       if (key != "num_stages" && key != "tl_pipeline_order" &&
           key != "tl_pipeline_stage" && key != "software_pipeline_order" &&
-          key != "software_pipeline_stage") {
+          key != "software_pipeline_stage" &&
+          key != "tl_pipelined_num_stages") {
         loop_annos.Set(key, value);
       }
     }
@@ -3746,19 +3900,14 @@ private:
   void VisitStmt_(const ForNode *op) final {
     bool old = in_pipeline_;
     if (auto anno = op->annotations.Get("num_stages")) {
-      // The frontend emits IntImm for T.Pipelined but Integer for
-      // hand-written serial-loop annotations; accept both, or such a
-      // loop bypasses the pass (and its decline stripping) entirely.
-      int64_t num_stages = 0;
-      if (auto *imm = anno->as<IntImmNode>()) {
-        num_stages = imm->value;
-      } else if (auto integer = anno->as<int64_t>()) {
-        num_stages = integer.value();
-      }
-      if (num_stages >= 1) {
-        has_pipeline_loop_ = true;
-        in_pipeline_ = true;
-      }
+      // The frontend emits IntImm for T.Pipelined but a POD int64 for
+      // hand-written serial-loop annotations; parse both through the
+      // shared helper (malformed / < 1 ICHECK-fails there), or such a
+      // loop bypasses the pass (and its decline stripping) entirely
+      // while downstream readers disagree about its depth.
+      ParsePipelineNumStages(anno.value(), "num_stages");
+      has_pipeline_loop_ = true;
+      in_pipeline_ = true;
     }
     StmtExprVisitor::VisitStmt_(op);
     in_pipeline_ = old;
@@ -3866,6 +4015,7 @@ tvm::transform::Pass ProducerConsumerWarpSpecialized() {
             n->annotations.erase("tl_pipeline_stage");
             n->annotations.erase("software_pipeline_order");
             n->annotations.erase("software_pipeline_stage");
+            n->annotations.erase("tl_pipelined_num_stages");
             return std::move(new_for);
           }
           return stmt;
