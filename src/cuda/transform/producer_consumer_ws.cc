@@ -325,69 +325,38 @@ private:
 
   void VisitExpr_(const CallNode *op) final {
     if (auto tile_op = ParseOperator(GetRef<Call>(op)); tile_op.defined()) {
-      if (const auto *copy = tile_op.as<CopyNode>()) {
-        TrackRead(copy->src);
-        TrackWrite(copy->dst);
-        for (const auto &range : copy->src_range) {
+      // Every tile op reports its buffer accesses through
+      // GetAccessRegions() (copy/fill/gemm, but also reduce, scan,
+      // transpose, atomics, ...). Recording only a hand-picked subset
+      // left e.g. a suffix T.reduce writing local state invisible to
+      // the conflict gates, so the producer kept reading its stale
+      // clone. Region ranges are visited so index dependencies are
+      // captured; the call arguments are then visited with access_ptr
+      // tracking suppressed, since the regions already recorded those
+      // buffers with the correct direction and the arguments only add
+      // scalar/index expressions (fill value, clearAccum, ...).
+      AccessRegions regions = tile_op->GetAccessRegions();
+      for (const auto &region : regions.reads) {
+        TrackRead(region->buffer);
+        for (const auto &range : region->region) {
           VisitExpr(range->min);
           VisitExpr(range->extent);
         }
-        for (const auto &range : copy->dst_range) {
-          VisitExpr(range->min);
-          VisitExpr(range->extent);
-        }
-        return;
       }
-      if (const auto *fill = tile_op.as<FillNode>()) {
-        TrackWrite(fill->dst);
-        VisitExpr(fill->value);
-        for (const auto &range : fill->region) {
+      for (const auto &region : regions.writes) {
+        TrackWrite(region->buffer);
+        for (const auto &range : region->region) {
           VisitExpr(range->min);
           VisitExpr(range->extent);
         }
-        return;
       }
-      if (const auto *gemm = tile_op.as<GemmNode>()) {
-        // Mirrors GemmNode::GetAccessRegions(): a_/b_ (and the optional MX
-        // scale-factor regions) are reads, c_ is always a write and also a
-        // read unless clearAccum_ clears it first. Region mins/extents are
-        // revisited (rather than just offsetA_/offsetB_/cCoords_) so any
-        // loop-variable dependency in a sliced operand or accumulator
-        // sub-block is still captured after the early return below.
-        TrackRead(gemm->aRegion_->buffer);
-        for (const auto &range : gemm->aRegion_->region) {
-          VisitExpr(range->min);
-          VisitExpr(range->extent);
-        }
-        TrackRead(gemm->bRegion_->buffer);
-        for (const auto &range : gemm->bRegion_->region) {
-          VisitExpr(range->min);
-          VisitExpr(range->extent);
-        }
-        TrackWrite(gemm->cRegion_->buffer);
-        if (!is_one(gemm->clearAccum_)) {
-          TrackRead(gemm->cRegion_->buffer);
-        }
-        for (const auto &range : gemm->cRegion_->region) {
-          VisitExpr(range->min);
-          VisitExpr(range->extent);
-        }
-        if (const auto *bs = AsGemmBlockScaled(*gemm)) {
-          TrackRead(bs->sfaRegion_->buffer);
-          for (const auto &range : bs->sfaRegion_->region) {
-            VisitExpr(range->min);
-            VisitExpr(range->extent);
-          }
-          TrackRead(bs->sfbRegion_->buffer);
-          for (const auto &range : bs->sfbRegion_->region) {
-            VisitExpr(range->min);
-            VisitExpr(range->extent);
-          }
-          VisitExpr(bs->sfKStart_);
-        }
-        VisitExpr(gemm->clearAccum_);
-        return;
+      bool old_suppress = suppress_access_ptr_;
+      suppress_access_ptr_ = true;
+      for (const auto &arg : op->args) {
+        VisitExpr(arg);
       }
+      suppress_access_ptr_ = old_suppress;
+      return;
     }
 
     if (op->op.same_as(tl::access_ptr())) {
@@ -400,11 +369,13 @@ private:
       // initializer that writes through access_ptr (and vice versa),
       // leaving the producer reading uninitialized cloned storage.
       int rw_mask = GetConstAccessMask(op->args[2]);
-      if (rw_mask & 1) {
-        TrackRead(base_load->buffer);
-      }
-      if (rw_mask & 2) {
-        TrackWrite(base_load->buffer);
+      if (!suppress_access_ptr_) {
+        if (rw_mask & 1) {
+          TrackRead(base_load->buffer);
+        }
+        if (rw_mask & 2) {
+          TrackWrite(base_load->buffer);
+        }
       }
       for (const auto &index : base_load->indices) {
         VisitExpr(index);
@@ -418,7 +389,7 @@ private:
       const auto *var = op->args[1].as<VarNode>();
       ICHECK(var);
       auto it = buffer_data_to_buffer_.find(GetRef<Var>(var));
-      if (it != buffer_data_to_buffer_.end() &&
+      if (!suppress_access_ptr_ && it != buffer_data_to_buffer_.end() &&
           IsBranchPrivateBuffer(it->second)) {
         int rw_mask = GetConstAccessMask(op->args[4]);
         if (rw_mask & 1) {
@@ -446,6 +417,7 @@ private:
   const BufferDataToBufferMap &buffer_data_to_buffer_;
   LocalAccessSummary summary_;
   VarSet bound_vars_;
+  bool suppress_access_ptr_{false};
 };
 
 enum class PreludeStmtPlacement : uint8_t {
@@ -832,6 +804,321 @@ static bool SharedAccessConflicts(const SharedAccessSummary &a,
     }
   }
   return false;
+}
+
+// All-scope access summary: every buffer scope (local/fragment, shared,
+// global) identified by data Var, so T.view aliases and access_ptr forms
+// share one identity. The local summary above deliberately tracks only
+// branch-private storage for liveness/cloning; conflict gates between the
+// concurrently running producer and consumer branches need the full
+// picture: a suffix store incrementing a shared/global index, a kept fill
+// writing state a later segment's binding reads, or a moved binding
+// reading a tile whose TMA/cp.async transfer has not completed are all
+// invisible to the local summary. Tile ops report accesses through
+// GetAccessRegions(), covering reduce/scan/transpose/atomics as well as
+// copy/fill/gemm.
+struct AllAccessSummary {
+  VarSet read_vars;
+  VarSet write_vars;
+  // Vars accessed through a multi-versioned (stage-indexed) index; stage
+  // versioning plus the back-pressure barrier order producer writes
+  // against consumer reads of the same data Var.
+  VarSet staged_vars;
+  BufferSet read_buffers;
+  BufferSet write_buffers;
+  bool has_sync = false;
+  bool has_unknown_side_effect = false;
+};
+
+static void MergeAllAccessSummary(AllAccessSummary *dst,
+                                  const AllAccessSummary &src) {
+  dst->read_vars.insert(src.read_vars.begin(), src.read_vars.end());
+  dst->write_vars.insert(src.write_vars.begin(), src.write_vars.end());
+  dst->staged_vars.insert(src.staged_vars.begin(), src.staged_vars.end());
+  dst->read_buffers.insert(src.read_buffers.begin(), src.read_buffers.end());
+  dst->write_buffers.insert(src.write_buffers.begin(), src.write_buffers.end());
+  dst->has_sync |= src.has_sync;
+  dst->has_unknown_side_effect |= src.has_unknown_side_effect;
+}
+
+static bool ExprContainsMvbStageIndex(const PrimExpr &expr) {
+  bool found = false;
+  PostOrderVisit(expr, [&](const ObjectRef &node) {
+    if (const auto *call = node.as<CallNode>()) {
+      if (call->op.same_as(mvb_stage_index())) {
+        found = true;
+      }
+    }
+  });
+  return found;
+}
+
+class AllAccessCollector : public StmtExprVisitor {
+public:
+  static AllAccessSummary Collect(const Stmt &stmt,
+                                  const BufferDataToBufferMap &buffer_map) {
+    AllAccessCollector collector(buffer_map);
+    collector.VisitStmt(stmt);
+    return std::move(collector.summary_);
+  }
+
+  static AllAccessSummary CollectExpr(const PrimExpr &expr,
+                                      const BufferDataToBufferMap &buffer_map) {
+    AllAccessCollector collector(buffer_map);
+    collector.VisitExpr(expr);
+    return std::move(collector.summary_);
+  }
+
+private:
+  explicit AllAccessCollector(const BufferDataToBufferMap &buffer_map)
+      : buffer_data_to_buffer_(buffer_map) {}
+
+  void TrackRead(const Buffer &buffer, bool staged = false) {
+    summary_.read_vars.insert(buffer->data);
+    summary_.read_buffers.insert(buffer);
+    if (staged) {
+      summary_.staged_vars.insert(buffer->data);
+    }
+  }
+
+  void TrackWrite(const Buffer &buffer, bool staged = false) {
+    summary_.write_vars.insert(buffer->data);
+    summary_.write_buffers.insert(buffer);
+    if (staged) {
+      summary_.staged_vars.insert(buffer->data);
+    }
+  }
+
+  void VisitExpr_(const BufferLoadNode *op) final {
+    bool staged = false;
+    for (const auto &index : op->indices) {
+      staged |= ExprContainsMvbStageIndex(index);
+    }
+    TrackRead(op->buffer, staged);
+    StmtExprVisitor::VisitExpr_(op);
+  }
+
+  void VisitStmt_(const BufferStoreNode *op) final {
+    bool staged = false;
+    for (const auto &index : op->indices) {
+      staged |= ExprContainsMvbStageIndex(index);
+    }
+    TrackWrite(op->buffer, staged);
+    StmtExprVisitor::VisitStmt_(op);
+  }
+
+  void VisitExpr_(const CallNode *op) final {
+    if (op->op.same_as(builtin::tvm_storage_sync())) {
+      summary_.has_sync = true;
+      return;
+    }
+    if (auto tile_op = ParseOperator(GetRef<Call>(op)); tile_op.defined()) {
+      AccessRegions regions = tile_op->GetAccessRegions();
+      for (const auto &region : regions.reads) {
+        bool staged = false;
+        for (const auto &range : region->region) {
+          staged |= ExprContainsMvbStageIndex(range->min);
+          VisitExpr(range->min);
+          VisitExpr(range->extent);
+        }
+        TrackRead(region->buffer, staged);
+      }
+      for (const auto &region : regions.writes) {
+        bool staged = false;
+        for (const auto &range : region->region) {
+          staged |= ExprContainsMvbStageIndex(range->min);
+          VisitExpr(range->min);
+          VisitExpr(range->extent);
+        }
+        TrackWrite(region->buffer, staged);
+      }
+      // Arguments add scalar/index expressions; their access_ptr region
+      // roots are already recorded above with the correct direction.
+      bool old_suppress = suppress_access_ptr_;
+      suppress_access_ptr_ = true;
+      for (const auto &arg : op->args) {
+        VisitExpr(arg);
+      }
+      suppress_access_ptr_ = old_suppress;
+      return;
+    }
+    if (op->op.same_as(tl::access_ptr())) {
+      ICHECK_EQ(op->args.size(), 3);
+      const auto *base_load = op->args[0].as<BufferLoadNode>();
+      ICHECK(base_load);
+      if (!suppress_access_ptr_) {
+        int rw_mask = GetConservativeAccessMask(op->args[2]);
+        bool staged = false;
+        for (const auto &index : base_load->indices) {
+          staged |= ExprContainsMvbStageIndex(index);
+        }
+        if (rw_mask & 1) {
+          TrackRead(base_load->buffer, staged);
+        }
+        if (rw_mask & 2) {
+          TrackWrite(base_load->buffer, staged);
+        }
+      }
+      for (const auto &index : base_load->indices) {
+        VisitExpr(index);
+      }
+      VisitExpr(op->args[1]);
+      return;
+    }
+    if (op->op.same_as(builtin::tvm_access_ptr())) {
+      ICHECK_EQ(op->args.size(), 5);
+      const auto *var = op->args[1].as<VarNode>();
+      ICHECK(var);
+      if (!suppress_access_ptr_) {
+        // Record by data Var even when the allocation lives outside the
+        // collected blocks, so conflicts still match other accesses to
+        // the same storage.
+        int rw_mask = GetConservativeAccessMask(op->args[4]);
+        Var data_var = GetRef<Var>(var);
+        auto it = buffer_data_to_buffer_.find(data_var);
+        if (rw_mask & 1) {
+          summary_.read_vars.insert(data_var);
+          if (it != buffer_data_to_buffer_.end()) {
+            summary_.read_buffers.insert(it->second);
+          }
+        }
+        if (rw_mask & 2) {
+          summary_.write_vars.insert(data_var);
+          if (it != buffer_data_to_buffer_.end()) {
+            summary_.write_buffers.insert(it->second);
+          }
+        }
+      }
+      VisitExpr(op->args[2]);
+      VisitExpr(op->args[3]);
+      return;
+    }
+    if ((op->op.same_as(builtin::call_extern()) ||
+         op->op.same_as(builtin::tvm_call_packed())) &&
+        op->dtype.is_handle()) {
+      // Void extern/packed calls may have side effects beyond the
+      // pointer arguments visited below (pure math externs return a
+      // value and are not flagged).
+      summary_.has_unknown_side_effect = true;
+    }
+    StmtExprVisitor::VisitExpr_(op);
+  }
+
+  const BufferDataToBufferMap &buffer_data_to_buffer_;
+  AllAccessSummary summary_;
+  bool suppress_access_ptr_{false};
+};
+
+// Write-vs-read/write conflict between two all-scope summaries, ignoring
+// accesses to exempt vars (e.g. stage-versioned producer destinations
+// whose ordering the barriers already guarantee).
+static bool AllAccessConflicts(const AllAccessSummary &a,
+                               const AllAccessSummary &b,
+                               const VarSet &exempt_vars = {}) {
+  for (const auto &var : a.write_vars) {
+    if (!exempt_vars.count(var) &&
+        (b.read_vars.count(var) || b.write_vars.count(var))) {
+      return true;
+    }
+  }
+  for (const auto &var : b.write_vars) {
+    if (!exempt_vars.count(var) && a.read_vars.count(var)) {
+      return true;
+    }
+  }
+  return false;
+}
+
+// True when `writer` writes storage `reader` reads (exempt vars ignored).
+static bool AllAccessWriteReadConflict(const AllAccessSummary &writer,
+                                       const AllAccessSummary &reader,
+                                       const VarSet &exempt_vars = {}) {
+  for (const auto &var : writer.write_vars) {
+    if (!exempt_vars.count(var) && reader.read_vars.count(var)) {
+      return true;
+    }
+  }
+  return false;
+}
+
+static bool SummaryWritesSharedOrGlobal(const AllAccessSummary &summary) {
+  for (const auto &buffer : summary.write_buffers) {
+    if (IsSharedBuffer(buffer) || IsGlobalBuffer(buffer)) {
+      return true;
+    }
+  }
+  return false;
+}
+
+// True when a shared/global write in `stmt` is indexed by the thread
+// variable: executing it under the widened WS thread extent (or in only
+// one partition) changes which elements are written, e.g. `S[tx] = 1`
+// for a 128-element shared buffer writes out of bounds for tx >= 128.
+static bool HasThreadIndexedSharedOrGlobalWrite(const Stmt &stmt,
+                                                const Var &thread_var) {
+  bool found = false;
+  auto expr_uses_thread = [&](const PrimExpr &expr) {
+    bool uses = false;
+    PostOrderVisit(expr, [&](const ObjectRef &node) {
+      if (const auto *var = node.as<VarNode>()) {
+        if (GetRef<Var>(var).same_as(thread_var)) {
+          uses = true;
+        }
+      }
+    });
+    return uses;
+  };
+  PostOrderVisit(stmt, [&](const ObjectRef &node) {
+    if (found) {
+      return;
+    }
+    if (const auto *store = node.as<BufferStoreNode>()) {
+      if (IsSharedBuffer(store->buffer) || IsGlobalBuffer(store->buffer)) {
+        for (const auto &index : store->indices) {
+          found |= expr_uses_thread(index);
+        }
+      }
+      return;
+    }
+    const auto *call = node.as<CallNode>();
+    if (!call) {
+      return;
+    }
+    if (auto tile_op = ParseOperator(GetRef<Call>(call)); tile_op.defined()) {
+      for (const auto &region : tile_op->GetAccessRegions().writes) {
+        if (IsSharedBuffer(region->buffer) || IsGlobalBuffer(region->buffer)) {
+          for (const auto &range : region->region) {
+            found |= expr_uses_thread(range->min);
+          }
+        }
+      }
+      return;
+    }
+    if (call->op.same_as(tl::access_ptr()) && call->args.size() == 3) {
+      const auto *base_load = call->args[0].as<BufferLoadNode>();
+      if (base_load &&
+          (IsSharedBuffer(base_load->buffer) ||
+           IsGlobalBuffer(base_load->buffer)) &&
+          (GetConservativeAccessMask(call->args[2]) & 2)) {
+        for (const auto &index : base_load->indices) {
+          found |= expr_uses_thread(index);
+        }
+      }
+    }
+  });
+  return found;
+}
+
+static bool StmtUsesVar(const Stmt &stmt, const Var &var) {
+  bool uses = false;
+  PostOrderVisit(stmt, [&](const ObjectRef &node) {
+    if (const auto *v = node.as<VarNode>()) {
+      if (GetRef<Var>(v).same_as(var)) {
+        uses = true;
+      }
+    }
+  });
+  return uses;
 }
 
 // ---------------------------------------------------------------------------
@@ -1339,13 +1626,13 @@ private:
     int num_stages =
         static_cast<int>(Downcast<Integer>(num_stages_anno.value())->value);
     if (num_stages < 1)
-      return StmtExprMutator::VisitStmt_(op);
+      return DeclineWSBlock(op, pipeline_loop);
     // The loop finder descends through every statement kind, but the WS block
     // can only be rebuilt through the kinds ReplacePipelineLoopInStmt handles
     // (no While yet). Decline so the pass falls back instead of failing.
     if (!PipelineLoopContainmentChecker::Contains(orig_block->body,
                                                   pipeline_loop))
-      return StmtExprMutator::VisitStmt_(op);
+      return DeclineWSBlock(op, pipeline_loop);
 
     // Flatten the loop body.
     Array<Stmt> flat_stmts;
@@ -1423,9 +1710,12 @@ private:
         ++num_simt;
     }
 
-    // Require at least one TMA producer.
+    // Require at least one TMA producer. Decline (rather than silently
+    // returning) so the loop is counted and stripped: a specialized
+    // sibling would otherwise widen the thread extent under this loop
+    // while it still carries pipeline annotations.
     if (num_tma == 0)
-      return StmtExprMutator::VisitStmt_(op);
+      return DeclineWSBlock(op, pipeline_loop);
 
     // --- Build the WS transformation ---
     return BuildWSBlock(op, orig_block, pipeline_loop, num_stages, flat_stmts,
@@ -1434,8 +1724,9 @@ private:
   }
 
   // Decline warp specialization for this loop, returning the original
-  // block with the loop's num_stages annotation stripped, so it cannot
-  // reach pipeline planning as a non-WS TMA pipeline. If another loop
+  // block with the loop's pipeline annotations stripped (the same five
+  // keys the specialized path strips), so it cannot reach pipeline
+  // planning as a non-WS TMA pipeline. If another loop
   // in the same PrimFunc specializes, Substitute falls back at function
   // level (see there), so a declined loop never runs under a widened
   // thread extent.
@@ -1446,10 +1737,14 @@ private:
     public:
       explicit NumStagesStripper(For target) : target_(std::move(target)) {}
       Stmt VisitStmt_(const ForNode *op) final {
-        if (GetRef<For>(op).same_as(target_) &&
-            op->annotations.count("num_stages")) {
+        if (GetRef<For>(op).same_as(target_)) {
           For new_for = GetRef<For>(op);
-          new_for.CopyOnWrite()->annotations.erase("num_stages");
+          auto *annotations = &new_for.CopyOnWrite()->annotations;
+          annotations->erase("num_stages");
+          annotations->erase("tl_pipeline_order");
+          annotations->erase("tl_pipeline_stage");
+          annotations->erase("software_pipeline_order");
+          annotations->erase("software_pipeline_stage");
           return new_for;
         }
         return StmtExprMutator::VisitStmt_(op);
@@ -1520,6 +1815,7 @@ private:
     PrimExpr consumer_extent = thread_iv_->dom->extent;
     PrimExpr producer_extent = IntImm(DataType::Int(32), 128);
     common_prelude_rewrites_.clear();
+    prelude_decline_needed_ = false;
 
     bool has_simt_producer = false;
     bool has_cp_async_producer = false;
@@ -1709,13 +2005,112 @@ private:
           LocalAccessCollector::Collect(Evaluate(loop_body_condition.value()),
                                         buffer_data_to_buffer_));
     }
+    // All-scope summaries for the producer/consumer conflict gates.
+    // producer_all_summary covers everything duplicated into or executed
+    // by the producer branch (producer statements, peeled bindings, loop
+    // guard) across every buffer scope, identified by data Var.
+    std::vector<AllAccessSummary> consumer_all_summaries;
+    consumer_all_summaries.reserve(consumer_compute_stmts.size());
+    for (const auto &stmt : consumer_compute_stmts) {
+      consumer_all_summaries.push_back(
+          AllAccessCollector::Collect(stmt, buffer_data_to_buffer_));
+    }
+    AllAccessSummary producer_all_summary;
+    AllAccessSummary peeled_guard_all_summary;
+    for (const auto &bindings :
+         {outer_leading_bindings, inner_leading_bindings}) {
+      for (const auto &[var, value] : bindings) {
+        MergeAllAccessSummary(&peeled_guard_all_summary,
+                              AllAccessCollector::Collect(
+                                  Bind(var, value), buffer_data_to_buffer_));
+      }
+    }
+    if (loop_body_condition.defined()) {
+      MergeAllAccessSummary(
+          &peeled_guard_all_summary,
+          AllAccessCollector::CollectExpr(loop_body_condition.value(),
+                                          buffer_data_to_buffer_));
+    }
+    MergeAllAccessSummary(&producer_all_summary, peeled_guard_all_summary);
+    // Destinations of asynchronous producer transfers (TMA, SIMT/cp.async,
+    // prelude TMA). Reading one before its completion wait observes stale
+    // or uninitialized shared memory; the back-pressure wait only guards
+    // stage reuse, and explicit TMA lowering emits no completion wait in
+    // the producer.
+    VarSet async_producer_write_vars;
+    for (const auto &plan : prelude_tma_plans) {
+      if (Optional<Var> dst = ExtractProducerWriteBufferData(plan.stmt)) {
+        async_producer_write_vars.insert(dst.value());
+      }
+    }
+    {
+      VarSet async_written_so_far = async_producer_write_vars;
+      for (size_t i = 0; i < flat_stmts.size(); ++i) {
+        if (!IsProducer(kinds[i])) {
+          continue;
+        }
+        AllAccessSummary summary =
+            AllAccessCollector::Collect(flat_stmts[i], buffer_data_to_buffer_);
+        // A producer statement reading an earlier asynchronous
+        // destination (e.g. the second TMA copy indexed by tile1[0, 0])
+        // races the unfinished transfer.
+        for (const auto &var : summary.read_vars) {
+          if (async_written_so_far.count(var)) {
+            return DeclineWSBlock(orig_realize, pipeline_loop);
+          }
+        }
+        MergeAllAccessSummary(&producer_all_summary, summary);
+        if (kinds[i] == TileStmtKind::kTmaProducer) {
+          if (Optional<Var> dst =
+                  ExtractProducerWriteBufferData(flat_stmts[i])) {
+            async_producer_write_vars.insert(dst.value());
+            async_written_so_far.insert(dst.value());
+          }
+        } else {
+          // SIMT/cp.async producer destinations are likewise incomplete
+          // until the forward barrier.
+          async_producer_write_vars.insert(summary.write_vars.begin(),
+                                           summary.write_vars.end());
+          async_written_so_far.insert(summary.write_vars.begin(),
+                                      summary.write_vars.end());
+        }
+      }
+    }
+    // Peeled bindings and the guard are evaluated in both branches before
+    // any wait, so they must not read an asynchronous destination either.
+    for (const auto &var : peeled_guard_all_summary.read_vars) {
+      if (async_producer_write_vars.count(var)) {
+        return DeclineWSBlock(orig_realize, pipeline_loop);
+      }
+    }
+    // Void extern/packed calls in the loop body may touch state the
+    // summaries cannot see; running them concurrently with the producer
+    // (or duplicated into it) is not provably safe.
+    if (producer_all_summary.has_unknown_side_effect) {
+      return DeclineWSBlock(orig_realize, pipeline_loop);
+    }
+    for (const auto &summary : consumer_all_summaries) {
+      if (summary.has_unknown_side_effect) {
+        return DeclineWSBlock(orig_realize, pipeline_loop);
+      }
+    }
+    // Kept/moved summaries from earlier producer groups: a fill kept in
+    // the first segment is invisible to later segments' scans once
+    // compute_cursor advances, yet a binding moved for a later group can
+    // read the state it writes (the producer clone never observes the
+    // fill). Retain them across groups and check every later selection.
+    std::vector<LocalAccessSummary> earlier_kept_summaries;
+    std::vector<AllAccessSummary> earlier_kept_all_summaries;
+    std::vector<AllAccessSummary> earlier_moved_all_summaries;
+    std::vector<bool> added_compute_stmts(consumer_compute_stmts.size(), false);
     int compute_cursor = 0;
     for (int ti = 0; ti < num_producer_groups; ++ti) {
-      int wait_pos = wait_insert_pos[ti];
-      if (wait_pos <= compute_cursor) {
-        compute_cursor = std::max(compute_cursor, wait_pos);
-        continue;
-      }
+      // Even when this group's wait is at or before the cursor (e.g. the
+      // first consumer statement reads the tile, or a SIMT destination
+      // read pulls the wait to 0), the suffix conflict gates below must
+      // still run: a suffix increment of shared/global state read by a
+      // peeled binding is loop-carried regardless of segment shape.
+      int wait_pos = std::max(wait_insert_pos[ti], compute_cursor);
       // Does the producer body need a definition from this prefix segment?
       // If so, refusing prefix movement is not a valid fallback: warp
       // specialization would still run and the producer would read the
@@ -1803,90 +2198,203 @@ private:
             move_from_consumer[ci] = true;
           }
         }
-        // A kept store now runs concurrently with the producer branch, so
-        // movement is unsafe if it conflicts on tracked local/fragment
-        // buffers with the producer body or with any statement moved into
-        // the producer prefix (e.g. a binding that reads the buffer the
-        // store writes). The same holds for consumer writes after the
-        // wait: a suffix store updating local state read by a moved
-        // binding (e.g. `state[0] += 1` after `page = table[state[0]]`)
-        // is loop-carried state the producer copy never observes, so the
-        // producer would read stale state every iteration. Storage is
-        // identified by data Var, so T.view aliases are covered.
-        bool kept_store_conflicts = false;
-        for (int ci = compute_cursor; ci < wait_pos && !kept_store_conflicts;
-             ++ci) {
-          if (!keep_in_consumer[ci]) {
-            continue;
+        // Conflict gates, all-scope (local/fragment, shared and global
+        // storage by data Var). Statements kept in the consumer segment
+        // and consumer-resident bindings run concurrently with the
+        // producer branch; suffix statements run after this group's wait
+        // but concurrently with the producer's later iterations. A kept
+        // store/fill writing state the producer (or a moved binding)
+        // reads, a suffix store updating shared/global/local state the
+        // producer reads, or a moved binding reading an unfinished
+        // asynchronous destination all observe stale or racy values.
+        // Refusing movement alone would leave the producer reading a
+        // prefix definition unbound, so decline warp specialization for
+        // the loop instead. Independent kept/suffix stores (e.g. a flag
+        // or an accumulator clear whose address bindings only read
+        // global inputs) do not conflict and still specialize.
+        bool any_add_to_producer = false;
+        AllAccessSummary moved_all_summary;
+        AllAccessSummary resident_all_summary;
+        for (int ci = compute_cursor; ci < wait_pos; ++ci) {
+          any_add_to_producer |= add_to_producer[ci];
+          if (add_to_producer[ci]) {
+            MergeAllAccessSummary(&moved_all_summary,
+                                  consumer_all_summaries[ci]);
           }
-          const LocalAccessSummary &kept = consumer_compute_summaries[ci];
-          if (LocalAccessConflicts(kept, producer_body_summary)) {
-            kept_store_conflicts = true;
-            break;
+          if (!move_from_consumer[ci]) {
+            MergeAllAccessSummary(&resident_all_summary,
+                                  consumer_all_summaries[ci]);
+          }
+        }
+        // Resident segment vs producer body: unsafe whether or not any
+        // statement moves, since the branches run concurrently.
+        bool resident_producer_conflicts =
+            AllAccessConflicts(resident_all_summary, producer_all_summary);
+        // Moved statements must not read an asynchronous destination
+        // whose transfer has not completed (e.g. `offset = tile1[0, 0]`
+        // between two TMA copies, or a binding reading a cp.async
+        // destination), nor conflict with resident or earlier-kept
+        // statements.
+        bool moved_conflicts = false;
+        for (const auto &var : moved_all_summary.read_vars) {
+          if (async_producer_write_vars.count(var)) {
+            moved_conflicts = true;
+          }
+        }
+        if (AllAccessConflicts(resident_all_summary, moved_all_summary)) {
+          // A duplicated binding appears in both summaries; read/read
+          // sharing of its inputs is not a conflict, and AllAccess-
+          // Conflicts only fires on a write against a read/write.
+          moved_conflicts = true;
+        }
+        for (size_t ei = 0; ei < earlier_kept_all_summaries.size(); ++ei) {
+          if (AllAccessConflicts(earlier_kept_all_summaries[ei],
+                                 moved_all_summary)) {
+            moved_conflicts = true;
           }
           for (int cj = compute_cursor; cj < wait_pos; ++cj) {
             if (add_to_producer[cj] &&
-                LocalAccessConflicts(kept, consumer_compute_summaries[cj])) {
-              kept_store_conflicts = true;
-              break;
+                LocalAccessConflicts(earlier_kept_summaries[ei],
+                                     consumer_compute_summaries[cj])) {
+              moved_conflicts = true;
             }
           }
         }
-        bool suffix_write_conflicts = false;
+        for (const auto &earlier_moved : earlier_moved_all_summaries) {
+          if (AllAccessConflicts(resident_all_summary, earlier_moved)) {
+            resident_producer_conflicts = true;
+          }
+        }
+        // Suffix statements: writes against producer/moved reads or
+        // writes are loop-carried state the producer never observes.
+        // Reads of asynchronous destinations are the intended
+        // producer->consumer channel (ordered by the forward wait), and
+        // stage-versioned accesses are ordered by versioning plus the
+        // back-pressure barrier, so those vars are exempt on the read
+        // side; suffix writes to asynchronous destinations are likewise
+        // stage reuse guarded by the back-pressure arrive.
+        bool suffix_producer_conflicts = false;
+        bool suffix_moved_conflicts = false;
         for (int ci = wait_pos;
-             ci < static_cast<int>(consumer_compute_stmts.size()) &&
-             !suffix_write_conflicts;
-             ++ci) {
+             ci < static_cast<int>(consumer_compute_stmts.size()); ++ci) {
           if (moved_compute_stmts[ci]) {
             continue;
           }
-          // The suffix write must also be checked against everything
-          // duplicated into the producer (peeled bindings and the loop
-          // guard live in producer_body_summary, not in the selected
-          // prefix): a suffix increment of `state` never reaches the
-          // producer copy of a peeled `idx = state[0]`, so the producer
-          // would select the same page every iteration.
-          if (LocalAccessConflicts(consumer_compute_summaries[ci],
-                                   producer_body_summary)) {
-            suffix_write_conflicts = true;
-            break;
+          const AllAccessSummary &suffix = consumer_all_summaries[ci];
+          VarSet exempt = async_producer_write_vars;
+          exempt.insert(suffix.staged_vars.begin(), suffix.staged_vars.end());
+          exempt.insert(producer_all_summary.staged_vars.begin(),
+                        producer_all_summary.staged_vars.end());
+          if (AllAccessWriteReadConflict(suffix, producer_all_summary,
+                                         exempt) ||
+              AllAccessWriteReadConflict(producer_all_summary, suffix,
+                                         exempt)) {
+            suffix_producer_conflicts = true;
           }
-          for (int cj = compute_cursor; cj < wait_pos; ++cj) {
-            if (add_to_producer[cj] &&
-                LocalAccessConflicts(consumer_compute_summaries[ci],
-                                     consumer_compute_summaries[cj])) {
-              suffix_write_conflicts = true;
-              break;
+          for (const auto &var : suffix.write_vars) {
+            if (!exempt.count(var) &&
+                producer_all_summary.write_vars.count(var)) {
+              suffix_producer_conflicts = true;
+            }
+          }
+          VarSet moved_exempt = exempt;
+          moved_exempt.insert(moved_all_summary.staged_vars.begin(),
+                              moved_all_summary.staged_vars.end());
+          // Suffix writes vs moved reads/writes: loop-carried conflict.
+          // Suffix reads of moved writes are the producer channel.
+          if (AllAccessWriteReadConflict(suffix, moved_all_summary,
+                                         moved_exempt)) {
+            suffix_moved_conflicts = true;
+          }
+          for (const auto &var : suffix.write_vars) {
+            if (!moved_exempt.count(var) &&
+                moved_all_summary.write_vars.count(var)) {
+              suffix_moved_conflicts = true;
+            }
+          }
+          for (const auto &earlier_moved : earlier_moved_all_summaries) {
+            VarSet earlier_exempt = moved_exempt;
+            earlier_exempt.insert(earlier_moved.staged_vars.begin(),
+                                  earlier_moved.staged_vars.end());
+            if (AllAccessWriteReadConflict(suffix, earlier_moved,
+                                           earlier_exempt)) {
+              suffix_moved_conflicts = true;
+            }
+            for (const auto &var : suffix.write_vars) {
+              if (!earlier_exempt.count(var) &&
+                  earlier_moved.write_vars.count(var)) {
+                suffix_moved_conflicts = true;
+              }
             }
           }
         }
-        if (kept_store_conflicts || suffix_write_conflicts) {
-          // Refusing movement alone would leave the producer reading a
-          // prefix definition unbound, so skip warp specialization for
-          // this loop instead of emitting an invalid module. Independent
-          // kept/suffix stores (e.g. a flag) do not conflict and still
-          // move as before.
-          bool any_add_to_producer = false;
-          for (int ci = compute_cursor; ci < wait_pos; ++ci) {
-            any_add_to_producer |= add_to_producer[ci];
-          }
-          if (any_add_to_producer || producer_needs_prefix_def) {
-            return DeclineWSBlock(orig_realize, pipeline_loop);
-          }
+        if (resident_producer_conflicts || suffix_producer_conflicts) {
+          return DeclineWSBlock(orig_realize, pipeline_loop);
         }
-        if (!kept_store_conflicts && !suffix_write_conflicts) {
+        if ((moved_conflicts || suffix_moved_conflicts) &&
+            (any_add_to_producer || producer_needs_prefix_def)) {
+          return DeclineWSBlock(orig_realize, pipeline_loop);
+        }
+        if (!moved_conflicts && !suffix_moved_conflicts) {
           for (int ci = compute_cursor; ci < wait_pos; ++ci) {
             if (move_from_consumer[ci]) {
               moved_compute_stmts[ci] = true;
             }
             if (add_to_producer[ci]) {
+              added_compute_stmts[ci] = true;
               producer_loop_prefix_stmts[ti].push_back(
                   consumer_compute_stmts[ci]);
             }
+            if (keep_in_consumer[ci]) {
+              earlier_kept_summaries.push_back(consumer_compute_summaries[ci]);
+              earlier_kept_all_summaries.push_back(consumer_all_summaries[ci]);
+            }
+          }
+          if (any_add_to_producer) {
+            earlier_moved_all_summaries.push_back(moved_all_summary);
+          }
+        }
+      } else {
+        // The segment stays in the consumer and runs concurrently with
+        // the producer branch. If it writes storage the producer reads
+        // or writes (e.g. a shared fill initializing an index the TMA
+        // copy reads directly), or reads storage the producer writes,
+        // warp specialization would race; the local producer-needs-def
+        // check above cannot see shared/global storage.
+        AllAccessSummary segment_all_summary;
+        for (int ci = compute_cursor; ci < wait_pos; ++ci) {
+          MergeAllAccessSummary(&segment_all_summary,
+                                consumer_all_summaries[ci]);
+        }
+        if (AllAccessConflicts(segment_all_summary, producer_all_summary)) {
+          return DeclineWSBlock(orig_realize, pipeline_loop);
+        }
+        for (const auto &earlier_moved : earlier_moved_all_summaries) {
+          if (AllAccessConflicts(segment_all_summary, earlier_moved)) {
+            return DeclineWSBlock(orig_realize, pipeline_loop);
           }
         }
       }
       compute_cursor = wait_pos;
+    }
+
+    {
+      // Every definition the producer branch needs must actually have
+      // been selected into a producer prefix (or be a peeled binding,
+      // duplicated into both branches). A binding the segment scan
+      // never reached -- e.g. `page = table[S[0]]` after a cp.async
+      // whose destination read pulls the wait to position 0 -- would
+      // otherwise leave the producer reading the value unbound.
+      LocalLiveSet needed_live = producer_body_live;
+      for (int ci = static_cast<int>(consumer_compute_stmts.size()) - 1;
+           ci >= 0; --ci) {
+        const LocalAccessSummary &summary = consumer_compute_summaries[ci];
+        if (added_compute_stmts[ci]) {
+          needed_live.AddUses(summary);
+        } else if (needed_live.NeedsAnyDef(summary)) {
+          return DeclineWSBlock(orig_realize, pipeline_loop);
+        }
+      }
     }
 
     bool producer_needs_full_thread_extent = false;
@@ -2050,6 +2558,23 @@ private:
             prefix_shared.has_sync |= summary.has_sync;
           }
           if (SharedAccessConflicts(prefix_shared, simt_shared)) {
+            return DeclineWSBlock(orig_realize, pipeline_loop);
+          }
+          // Same check across every scope: a prefix writing global or
+          // local storage the SIMT/cp.async block reads (or vice versa)
+          // is reordered just as surely as a shared-memory write.
+          AllAccessSummary prefix_all;
+          for (const auto &stmt : producer_loop_prefix_stmts[group]) {
+            MergeAllAccessSummary(
+                &prefix_all,
+                AllAccessCollector::Collect(stmt, buffer_data_to_buffer_));
+          }
+          AllAccessSummary simt_all;
+          for (const auto &stmt : simt_producer_stmts) {
+            MergeAllAccessSummary(&simt_all, AllAccessCollector::Collect(
+                                                 stmt, buffer_data_to_buffer_));
+          }
+          if (AllAccessConflicts(prefix_all, simt_all)) {
             return DeclineWSBlock(orig_realize, pipeline_loop);
           }
         }
@@ -2319,6 +2844,9 @@ private:
         final_consumer_loop, thread_iv_->var, thread_iv_->var - producer_extent,
         consumer_extent, false);
 
+    producer_access_vars_ = producer_all_summary.read_vars;
+    producer_access_vars_.insert(producer_all_summary.write_vars.begin(),
+                                 producer_all_summary.write_vars.end());
     shared_prelude_live_seed_ = {};
     producer_prelude_live_seed_ = {};
     consumer_prelude_live_seed_ = {};
@@ -2351,6 +2879,9 @@ private:
                                   producer_extent, consumer_extent);
     ICHECK(replaced.defined())
         << "ProducerConsumerWS: failed to replace pipeline loop";
+    if (prelude_decline_needed_) {
+      return DeclineWSBlock(orig_realize, pipeline_loop);
+    }
     Stmt replaced_stmt = replaced.value();
 
     // Producer and consumer partitions cannot safely share the same block-level
@@ -2361,10 +2892,6 @@ private:
     BufferRemap producer_buffer_remap;
     Array<Buffer> producer_private_buffers;
     {
-      BufferSet block_alloc_buffers;
-      for (const auto &buffer : orig_block->alloc_buffers) {
-        block_alloc_buffers.insert(buffer);
-      }
       LocalAccessSummary producer_access = LocalAccessCollector::Collect(
           rewritten_producer, buffer_data_to_buffer_);
       for (const auto &stmt : extracted_producer_init_) {
@@ -2378,9 +2905,17 @@ private:
                                     guard->then_case, buffer_data_to_buffer_));
       }
       auto maybe_clone = [&](const Buffer &buffer) {
+        // Clone branch-private buffers allocated anywhere in the block
+        // body, including nested blocks: canonicalization already maps
+        // nested allocations (and their views) to the allocated handle,
+        // so refusing to clone them would leave producer and consumer
+        // sharing one local/fragment buffer across partitions. The
+        // clone is added to the outer block's allocations below.
+        auto alloc_it = buffer_data_to_buffer_.find(buffer->data);
         if (!buffer.defined() ||
             !(IsFragmentBuffer(buffer) || IsLocalBuffer(buffer)) ||
-            !block_alloc_buffers.count(buffer) ||
+            alloc_it == buffer_data_to_buffer_.end() ||
+            !alloc_it->second.same_as(buffer) ||
             shared_prelude_buffers_.count(buffer) ||
             producer_buffer_remap.count(buffer)) {
           return;
@@ -2407,37 +2942,16 @@ private:
         for (const auto &[orig, cloned] : producer_buffer_remap) {
           clone_by_data.emplace(orig->data, cloned);
         }
-        struct AliasBufferCollector : public StmtExprVisitor {
-          std::vector<Buffer> buffers;
-          void VisitExpr_(const BufferLoadNode *op) final {
-            buffers.push_back(op->buffer);
-            StmtExprVisitor::VisitExpr_(op);
-          }
-          void VisitStmt_(const BufferStoreNode *op) final {
-            buffers.push_back(op->buffer);
-            StmtExprVisitor::VisitStmt_(op);
-          }
-          void VisitExpr_(const CallNode *op) final {
-            if (auto tile_op = ParseOperator(GetRef<Call>(op));
-                tile_op.defined()) {
-              if (const auto *copy = tile_op.as<CopyNode>()) {
-                buffers.push_back(copy->src);
-                buffers.push_back(copy->dst);
-              } else if (const auto *fill = tile_op.as<FillNode>()) {
-                buffers.push_back(fill->dst);
-              } else if (const auto *gemm = tile_op.as<GemmNode>()) {
-                buffers.push_back(gemm->aRegion_->buffer);
-                buffers.push_back(gemm->bRegion_->buffer);
-                buffers.push_back(gemm->cRegion_->buffer);
-              }
-            }
-            StmtExprVisitor::VisitExpr_(op);
-          }
-        };
         auto collect_aliases = [&](const Stmt &stmt) {
-          AliasBufferCollector collector;
-          collector(stmt);
-          for (const Buffer &alias : collector.buffers) {
+          // Every buffer handle the producer branch touches, across all
+          // tile ops (reduce/scan/transpose/atomics included, via
+          // GetAccessRegions) and access_ptr forms.
+          AllAccessSummary access =
+              AllAccessCollector::Collect(stmt, buffer_data_to_buffer_);
+          BufferSet handles = access.read_buffers;
+          handles.insert(access.write_buffers.begin(),
+                         access.write_buffers.end());
+          for (const Buffer &alias : handles) {
             if (producer_buffer_remap.count(alias)) {
               continue;
             }
@@ -3044,6 +3558,54 @@ private:
                            placement == PreludeStmtPlacement::kDuplicateToBoth;
         bool to_consumer = placement == PreludeStmtPlacement::kConsumerOnly ||
                            placement == PreludeStmtPlacement::kDuplicateToBoth;
+        {
+          AllAccessSummary prelude_all = AllAccessCollector::Collect(
+              stmt, rewriter_->buffer_data_to_buffer_);
+          if (placement == PreludeStmtPlacement::kKeepSharedPrelude) {
+            // Shared-prelude statements run for every thread under the
+            // widened extent before the split. A thread-indexed
+            // shared/global write (e.g. `S[tx] = 1`) would write the
+            // producer partition's extra indices, and a branch-private
+            // definition whose value depends on tx would be computed
+            // with the widened index for consumer threads.
+            if (HasThreadIndexedSharedOrGlobalWrite(
+                    stmt, rewriter_->thread_iv_->var)) {
+              rewriter_->prelude_decline_needed_ = true;
+            }
+            LocalAccessSummary prelude_local = LocalAccessCollector::Collect(
+                stmt, rewriter_->buffer_data_to_buffer_);
+            if (prelude_local.HasTrackedDefs() &&
+                StmtUsesVar(stmt, rewriter_->thread_iv_->var)) {
+              rewriter_->prelude_decline_needed_ = true;
+            }
+            // A tvm_access_ptr initializer for storage allocated
+            // outside the collected blocks is invisible to local
+            // liveness: it would stay in the shared prelude writing the
+            // original buffer while the producer reads its clone.
+            PostOrderVisit(stmt, [&](const ObjectRef &node) {
+              const auto *call = node.as<CallNode>();
+              if (!call || !call->op.same_as(builtin::tvm_access_ptr()) ||
+                  call->args.size() != 5) {
+                return;
+              }
+              const auto *var = call->args[1].as<VarNode>();
+              if (!var) {
+                return;
+              }
+              Var data_var = GetRef<Var>(var);
+              if (!rewriter_->buffer_data_to_buffer_.count(data_var) &&
+                  rewriter_->producer_access_vars_.count(data_var) &&
+                  (GetConservativeAccessMask(call->args[4]) & 2)) {
+                rewriter_->prelude_decline_needed_ = true;
+              }
+            });
+          } else if (SummaryWritesSharedOrGlobal(prelude_all)) {
+            // Extracting or duplicating a statement that writes
+            // shared/global storage would run that write in only one
+            // partition, or twice, instead of once for all threads.
+            rewriter_->prelude_decline_needed_ = true;
+          }
+        }
         if (placement == PreludeStmtPlacement::kKeepSharedPrelude) {
           Stmt kept = stmt;
           if (auto it = rewriter_->common_prelude_rewrites_.find(stmt);
@@ -3154,6 +3716,14 @@ private:
   // be cloned for the producer: the shared statement runs before the partition
   // split, so both branches must keep pointing at the same buffer.
   BufferSet shared_prelude_buffers_;
+  // Set during prelude classification when a pre-loop statement cannot
+  // safely run under the widened thread extent or be extracted/
+  // duplicated into a partition (thread-indexed shared/global write, or
+  // a shared/global write that would be duplicated or partition-only).
+  bool prelude_decline_needed_{false};
+  // Producer branch read/write data Vars, for prelude classification
+  // checks that need to know what the producer consumes.
+  VarSet producer_access_vars_;
 };
 
 // ---------------------------------------------------------------------------
@@ -3176,11 +3746,18 @@ private:
   void VisitStmt_(const ForNode *op) final {
     bool old = in_pipeline_;
     if (auto anno = op->annotations.Get("num_stages")) {
+      // The frontend emits IntImm for T.Pipelined but Integer for
+      // hand-written serial-loop annotations; accept both, or such a
+      // loop bypasses the pass (and its decline stripping) entirely.
+      int64_t num_stages = 0;
       if (auto *imm = anno->as<IntImmNode>()) {
-        if (imm->value >= 1) {
-          has_pipeline_loop_ = true;
-          in_pipeline_ = true;
-        }
+        num_stages = imm->value;
+      } else if (auto integer = anno->as<int64_t>()) {
+        num_stages = integer.value();
+      }
+      if (num_stages >= 1) {
+        has_pipeline_loop_ = true;
+        in_pipeline_ = true;
       }
     }
     StmtExprVisitor::VisitStmt_(op);
@@ -3285,6 +3862,10 @@ tvm::transform::Pass ProducerConsumerWarpSpecialized() {
             tirx::For new_for = Downcast<tirx::For>(stmt);
             auto *n = new_for.CopyOnWrite();
             n->annotations.erase("num_stages");
+            n->annotations.erase("tl_pipeline_order");
+            n->annotations.erase("tl_pipeline_stage");
+            n->annotations.erase("software_pipeline_order");
+            n->annotations.erase("software_pipeline_stage");
             return std::move(new_for);
           }
           return stmt;
