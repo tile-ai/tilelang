@@ -34,6 +34,7 @@ def test_vcvt_preserves_pto_signed_to_dtype_annotation(to_dtype, expected_elem):
     assert annotation.value == to_dtype
 
 
+@pytest.mark.pto
 @pytest.mark.parametrize(
     ("to_dtype", "expected_elem"),
     [
