@@ -1559,24 +1559,12 @@ public:
 
     ProducerConsumerWSRewriter T;
     T.target_ = target.value();
-    PrimFunc orig = f;
     f.CopyOnWrite()->body = T(f->body);
-    if (T.ws_transformed_ && T.declined_loops_ > 0) {
-      // A declined loop cannot safely coexist with a specialized sibling:
-      // specializing widens the thread extent (128 -> 128+128), so the
-      // declined loop's unguarded statements would also run for the
-      // producer partition (e.g. `touched[threadIdx.x] = 1` writing
-      // 128-255), and the sibling producer would run concurrently with
-      // the declined loop over shared buffers. Fall back at function
-      // level: decline every pipelined loop, keeping the original
-      // thread extent and synchronization contract.
-      ProducerConsumerWSRewriter fallback;
-      fallback.target_ = target.value();
-      fallback.decline_all_ = true;
-      orig.CopyOnWrite()->body = fallback(orig->body);
-      return orig;
-    }
-
+    // Mixed declined/specialized loops fall back per thread-extent
+    // scope (see the AttrStmt visitor), not for the whole PrimFunc:
+    // separate T.Kernel launches have separate thread extents and a
+    // launch boundary between them, so a declined loop in one launch
+    // must not undo warp specialization in another.
     if (T.ws_transformed_) {
       f = WithAttr(std::move(f), kTiledWSApplied, IntImm(DataType::Int(32), 1));
     }
@@ -1592,13 +1580,43 @@ private:
         thread_iv_ = iv;
         Optional<PrimExpr> old_num_threads = num_threads_;
         num_threads_ = std::nullopt;
+        // Scope the mixed declined/specialized fallback to this
+        // thread extent (one T.Kernel launch). Within a launch, a
+        // declined loop cannot safely coexist with a specialized
+        // sibling: specializing widens the thread extent
+        // (128 -> 128+128), so the declined loop's unguarded
+        // statements would also run for the producer partition
+        // (e.g. `touched[threadIdx.x] = 1` writing 128-255), and the
+        // sibling producer would run concurrently with the declined
+        // loop over shared buffers. Such a launch falls back as a
+        // whole, keeping its original thread extent. A declined
+        // loop in a *separate* launch (e.g. a one-stage combine
+        // pipeline with no TMA producer) has its own thread extent
+        // and a launch boundary before it, so it must not undo warp
+        // specialization in an earlier launch.
+        bool prev_transformed = ws_transformed_;
+        int prev_declined = declined_loops_;
+        ws_transformed_ = false;
+        declined_loops_ = 0;
         AttrStmt attr = Downcast<AttrStmt>(StmtExprMutator::VisitStmt_(op));
-        if (num_threads_.defined()) {
+        bool scope_transformed = ws_transformed_;
+        int scope_declined = declined_loops_;
+        if (scope_transformed && scope_declined > 0 && !decline_all_) {
+          ProducerConsumerWSRewriter fallback;
+          fallback.target_ = target_;
+          fallback.decline_all_ = true;
+          attr = Downcast<AttrStmt>(
+              fallback(GetRef<AttrStmt>(op)).as<AttrStmtNode>());
+          scope_transformed = false;
+          num_threads_ = std::nullopt;
+        } else if (num_threads_.defined()) {
           PrimExpr nt = num_threads_.value();
           thread_iv_.CopyOnWrite()->dom = {0, nt};
           attr.CopyOnWrite()->node = thread_iv_;
           attr.CopyOnWrite()->value = nt;
         }
+        ws_transformed_ = prev_transformed || scope_transformed;
+        declined_loops_ = prev_declined + scope_declined;
         num_threads_ = old_num_threads;
         thread_iv_ = {};
         return attr;
@@ -1729,10 +1747,10 @@ private:
   // Decline warp specialization for this loop, returning the original
   // block with the loop's pipeline annotations stripped (the same six
   // keys the specialized path strips), so it cannot reach pipeline
-  // planning as a non-WS TMA pipeline. If another loop
-  // in the same PrimFunc specializes, Substitute falls back at function
-  // level (see there), so a declined loop never runs under a widened
-  // thread extent.
+  // planning as a non-WS TMA pipeline. If another loop in the same
+  // thread-extent scope specializes, that scope falls back as a whole
+  // (see the AttrStmt visitor), so a declined loop never runs under a
+  // widened thread extent; a separate launch is unaffected.
   Stmt DeclineWSBlock(const SBlockRealizeNode *orig_realize,
                       const For &pipeline_loop) {
     ++declined_loops_;

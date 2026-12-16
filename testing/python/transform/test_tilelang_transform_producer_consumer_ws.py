@@ -1246,6 +1246,75 @@ def test_tiled_ws_declined_loop_strips_num_stages():
         tilelang.lower(func, target=target)
 
 
+def two_launch_gather_and_combine(combine_first=False):
+    """Specialized gather launch plus one-stage no-TMA combine launch."""
+
+    @T.prim_func
+    def main(
+        pages: T.Tensor((8, 64, 64), T.float16),
+        ids: T.Tensor((4,), T.int32),
+        table: T.Tensor((8,), T.int32),
+        out: T.Tensor((4, 64, 64), T.float16),
+        touched: T.Tensor((256,), T.int32),
+    ):
+        if combine_first:
+            with T.Kernel(1, threads=128):
+                acc = T.alloc_fragment((64, 64), T.float32)
+                T.clear(acc)
+                for k in T.Pipelined(4, num_stages=1):
+                    touched[T.get_thread_binding()] = k
+                    for i, j in T.Parallel(64, 64):
+                        acc[i, j] += 1.0
+        with T.Kernel(1, threads=128):
+            tile = T.alloc_shared((64, 64), T.float16)
+            for k in T.Pipelined(4, num_stages=2):
+                idx = ids[k]
+                if idx >= 0:
+                    page = table[idx]
+                    T.copy(pages[page, :, :], tile)
+                    T.copy(tile, out[k, :, :])
+        if not combine_first:
+            with T.Kernel(1, threads=128):
+                acc = T.alloc_fragment((64, 64), T.float32)
+                T.clear(acc)
+                for k in T.Pipelined(4, num_stages=1):
+                    touched[T.get_thread_binding()] = k
+                    for i, j in T.Parallel(64, 64):
+                        acc[i, j] += 1.0
+
+    return main
+
+
+@tilelang.testing.requires_cuda
+def test_tiled_ws_declined_launch_does_not_undo_sibling_launch():
+    """A declined loop only falls back its own T.Kernel launch.
+
+    Regression test for the #5349 B200 retest: the attention launch
+    specializes and keeps its TMA loads, but the separate combine
+    launch has a one-stage pipeline with no TMA producer and
+    declines. The mixed declined/specialized fallback used to run
+    for the whole PrimFunc, undoing warp specialization in the
+    attention launch as well (0 TMA loads, ~8x slower on B200).
+    Separate launches have separate thread extents and a launch
+    boundary between them, so the fallback is scoped to the
+    affected launch; sibling loops sharing one launch keep the
+    whole-launch fallback (see the declined-loop test above).
+    """
+    for combine_first in (False, True):
+        func = two_launch_gather_and_combine(combine_first=combine_first)
+        script = _producer_consumer_ws_script(func)
+        assert "kWarpSpecializationScope" in script
+        assert script.count("T.tma_copy(") >= 1
+        assert "num_stages" not in script
+        # The combine launch keeps its original 128-thread extent.
+        assert 'tx = T.launch_thread("threadIdx.x", 128)' in script
+        assert "touched[tx] = k" in script
+        target = tvm.target.Target({"kind": "cuda", "arch": "sm_100a"})
+        with target:
+            artifact = tilelang.lower(func, target=target)
+        assert artifact.kernel_source.count("tl::tma_load(") >= 1
+
+
 def guarded_page_table_gather_view_init():
     """Page binding reads local storage through a view; init is pre-loop."""
 
