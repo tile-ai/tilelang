@@ -5,8 +5,6 @@
 #include <algorithm>
 #include <cmath>
 #include <cstdint>
-#include <functional>
-#include <limits>
 #include <optional>
 #include <sstream>
 #include <string>
@@ -124,250 +122,6 @@ bool IsSimdMergingCall(const CallObj *op,
     *intrinsic_name = op_name.substr(std::string(kSimdOpPrefix).size());
   }
   return true;
-}
-
-struct LinearRamp {
-  int lanes{0};
-  PrimType elem_ty{PrimType::Int(32)};
-  bool is_unit_stride{false};
-  std::optional<PrimExpr> unit_stride_base;
-  std::function<PrimExpr(int)> lane_fn;
-
-  PrimExpr lane_index(int i) const { return lane_fn(i); }
-};
-
-std::optional<PrimExpr> ExtractBroadcastScalar(const PrimExpr &expr,
-                                               int expected_lanes) {
-  if (const auto *bc = expr.as<prim::BroadcastObj>()) {
-    auto lanes_opt = tl::AsConstInt(bc->lanes);
-    if (!lanes_opt.has_value() || *lanes_opt <= 0) {
-      return std::nullopt;
-    }
-    if (expected_lanes > 0 && *lanes_opt != expected_lanes) {
-      return std::nullopt;
-    }
-    return bc->value;
-  }
-  if (const auto *cast = expr.as<prim::CastObj>()) {
-    PrimType dst_ty = cast->ty.as_or_throw<PrimType>();
-    if (!dst_ty.IsFixedLengthVector()) {
-      return std::nullopt;
-    }
-    if (expected_lanes > 0 && dst_ty.lanes() != expected_lanes) {
-      return std::nullopt;
-    }
-    if (auto inner = ExtractBroadcastScalar(cast->value, dst_ty.lanes())) {
-      PrimType dst_elem = tl::ElementOf(dst_ty);
-      return inner->ty() == dst_elem ? *inner : prim::cast(*inner, dst_elem);
-    }
-  }
-  return std::nullopt;
-}
-
-bool CanProveUnitStrideCastSafe(const PrimExpr &base, int lanes,
-                                const PrimType &dst_elem_ty,
-                                tl::AnalyzerContext &analyzer) {
-  PrimType src_ty = base.ty();
-  if (src_ty == dst_elem_ty) {
-    return true;
-  }
-  if (!(tl::IsIntType(src_ty) || tl::IsUIntType(src_ty)) ||
-      !(tl::IsIntType(dst_elem_ty) || tl::IsUIntType(dst_elem_ty))) {
-    return false;
-  }
-  if (lanes <= 1) {
-    return true;
-  }
-  int src_bits = src_ty.bits();
-  int dst_bits = dst_elem_ty.bits();
-  if (tl::IsIntType(src_ty)) {
-    if (src_bits > 64) {
-      return false;
-    }
-    int64_t src_max = (src_bits == 64) ? std::numeric_limits<int64_t>::max()
-                                       : ((int64_t{1} << (src_bits - 1)) - 1);
-    if (!analyzer.CanProve(base <=
-                           tl::MakeConst(src_ty, src_max - (lanes - 1)))) {
-      return false;
-    }
-    if (tl::IsUIntType(dst_elem_ty) &&
-        !analyzer.CanProve(base >= tl::MakeZero(src_ty))) {
-      return false;
-    }
-  } else {
-    if (src_bits >= 64) {
-      return false;
-    }
-    int64_t src_max = static_cast<int64_t>((uint64_t{1} << src_bits) - 1);
-    if (!analyzer.CanProve(base <=
-                           tl::MakeConst(src_ty, src_max - (lanes - 1)))) {
-      return false;
-    }
-  }
-  if (dst_bits < src_bits || (dst_bits == src_bits && tl::IsUIntType(src_ty) &&
-                              tl::IsIntType(dst_elem_ty))) {
-    if (tl::IsIntType(dst_elem_ty)) {
-      int64_t dst_min = -(int64_t{1} << (dst_bits - 1));
-      int64_t dst_max = (int64_t{1} << (dst_bits - 1)) - 1;
-      if (tl::IsIntType(src_ty) &&
-          !analyzer.CanProve(base >= tl::MakeConst(src_ty, dst_min))) {
-        return false;
-      }
-      if (!analyzer.CanProve(base <=
-                             tl::MakeConst(src_ty, dst_max - (lanes - 1)))) {
-        return false;
-      }
-    } else {
-      if (dst_bits >= 64) {
-        return false;
-      }
-      int64_t dst_max = static_cast<int64_t>((uint64_t{1} << dst_bits) - 1);
-      if (!analyzer.CanProve(base <=
-                             tl::MakeConst(src_ty, dst_max - (lanes - 1)))) {
-        return false;
-      }
-    }
-  }
-  return true;
-}
-
-std::optional<LinearRamp> ExtractLinearRamp(const PrimExpr &expr,
-                                            tl::AnalyzerContext &analyzer) {
-  if (const auto *ramp = expr.as<prim::RampObj>()) {
-    auto lanes_opt = tl::AsConstInt(ramp->lanes);
-    if (!lanes_opt.has_value() || *lanes_opt <= 0) {
-      return std::nullopt;
-    }
-    LinearRamp res;
-    res.lanes = static_cast<int>(*lanes_opt);
-    res.elem_ty = ramp->base.ty();
-    res.is_unit_stride = prim::IsOne(ramp->stride);
-    if (res.is_unit_stride) {
-      res.unit_stride_base = ramp->base;
-    }
-    PrimExpr base = ramp->base;
-    PrimExpr stride = ramp->stride;
-    res.lane_fn = [base, stride](int i) -> PrimExpr {
-      if (i == 0) {
-        return base;
-      }
-      return base + stride * tl::MakeConst(base.ty(), i);
-    };
-    return res;
-  }
-
-  if (const auto *cast = expr.as<prim::CastObj>()) {
-    PrimType dst_vec_ty = cast->ty.as_or_throw<PrimType>();
-    if (!dst_vec_ty.IsFixedLengthVector()) {
-      return std::nullopt;
-    }
-    auto inner = ExtractLinearRamp(cast->value, analyzer);
-    if (!inner.has_value() || inner->lanes != dst_vec_ty.lanes()) {
-      return std::nullopt;
-    }
-    PrimType dst_elem_ty = tl::ElementOf(dst_vec_ty);
-    LinearRamp res;
-    res.lanes = inner->lanes;
-    res.elem_ty = dst_elem_ty;
-    res.is_unit_stride = inner->is_unit_stride;
-    if (inner->unit_stride_base.has_value() &&
-        CanProveUnitStrideCastSafe(*inner->unit_stride_base, res.lanes,
-                                   dst_elem_ty, analyzer)) {
-      PrimExpr base = *inner->unit_stride_base;
-      res.unit_stride_base =
-          (base.ty() == dst_elem_ty) ? base : prim::cast(base, dst_elem_ty);
-    }
-    auto inner_fn = std::move(inner->lane_fn);
-    res.lane_fn = [inner_fn, dst_elem_ty](int i) -> PrimExpr {
-      PrimExpr lane = inner_fn(i);
-      return (lane.ty() == dst_elem_ty) ? lane : prim::cast(lane, dst_elem_ty);
-    };
-    return res;
-  }
-
-  if (const auto *add = expr.as<prim::AddObj>()) {
-    auto combine_add =
-        [&](const PrimExpr &ramp_expr,
-            const PrimExpr &bcast_expr) -> std::optional<LinearRamp> {
-      auto inner = ExtractLinearRamp(ramp_expr, analyzer);
-      if (!inner.has_value()) {
-        return std::nullopt;
-      }
-      auto scalar_off = ExtractBroadcastScalar(bcast_expr, inner->lanes);
-      if (!scalar_off.has_value()) {
-        return std::nullopt;
-      }
-      PrimType elem_ty = tl::ElementOf(expr.ty());
-      PrimExpr off = (*scalar_off).ty() == elem_ty
-                         ? *scalar_off
-                         : prim::cast(*scalar_off, elem_ty);
-      LinearRamp res;
-      res.lanes = inner->lanes;
-      res.elem_ty = elem_ty;
-      res.is_unit_stride = inner->is_unit_stride;
-      if (inner->unit_stride_base.has_value()) {
-        PrimExpr base = *inner->unit_stride_base;
-        if (base.ty() == elem_ty) {
-          res.unit_stride_base = base + off;
-        } else if (CanProveUnitStrideCastSafe(base, res.lanes, elem_ty,
-                                              analyzer)) {
-          res.unit_stride_base = prim::cast(base, elem_ty) + off;
-        }
-      }
-      auto inner_fn = std::move(inner->lane_fn);
-      res.lane_fn = [inner_fn, off, elem_ty](int i) -> PrimExpr {
-        PrimExpr lane = inner_fn(i);
-        if (lane.ty() != elem_ty) {
-          lane = prim::cast(lane, elem_ty);
-        }
-        return lane + off;
-      };
-      return res;
-    };
-    if (auto res = combine_add(add->a, add->b)) {
-      return res;
-    }
-    return combine_add(add->b, add->a);
-  }
-
-  if (const auto *sub = expr.as<prim::SubObj>()) {
-    auto inner = ExtractLinearRamp(sub->a, analyzer);
-    if (!inner.has_value()) {
-      return std::nullopt;
-    }
-    auto scalar_off = ExtractBroadcastScalar(sub->b, inner->lanes);
-    if (!scalar_off.has_value()) {
-      return std::nullopt;
-    }
-    PrimType elem_ty = tl::ElementOf(expr.ty());
-    PrimExpr off = (*scalar_off).ty() == elem_ty
-                       ? *scalar_off
-                       : prim::cast(*scalar_off, elem_ty);
-    LinearRamp res;
-    res.lanes = inner->lanes;
-    res.elem_ty = elem_ty;
-    res.is_unit_stride = inner->is_unit_stride;
-    if (inner->unit_stride_base.has_value()) {
-      PrimExpr base = *inner->unit_stride_base;
-      if (base.ty() == elem_ty) {
-        res.unit_stride_base = base - off;
-      } else if (CanProveUnitStrideCastSafe(base, res.lanes, elem_ty,
-                                            analyzer)) {
-        res.unit_stride_base = prim::cast(base, elem_ty) - off;
-      }
-    }
-    auto inner_fn = std::move(inner->lane_fn);
-    res.lane_fn = [inner_fn, off, elem_ty](int i) -> PrimExpr {
-      PrimExpr lane = inner_fn(i);
-      if (lane.ty() != elem_ty) {
-        lane = prim::cast(lane, elem_ty);
-      }
-      return lane - off;
-    };
-    return res;
-  }
-
-  return std::nullopt;
 }
 
 class PureAnalyzerBindChecker final : public tirx::StmtExprVisitor {
@@ -2752,12 +2506,9 @@ void CodeGenTileLangAscend::Dispatch_(const CallObj *op, std::ostream &os) {
         PrimExpr index = load->indices[0];
         ValidateSimdVectorType(load_dtype,
                                "SimdVF local register array element");
+        const auto *ramp = index.as<prim::RampObj>();
+        PrimExpr base = ramp ? ramp->base : index;
         int lanes = index.ty().lanes();
-        auto ramp = ExtractLinearRamp(index, analyzer_);
-        PrimExpr base =
-            ramp.has_value()
-                ? ramp->lane_index(0)
-                : ExtractBroadcastScalar(index, lanes).value_or(index);
         PrimExpr elem_idx = analyzer_.Simplify(
             tvm::floordiv(base, tl::MakeConst(base.ty(), lanes)));
         os << "(&(" << GetVarID(buf_var) << "[";
@@ -2775,13 +2526,12 @@ void CodeGenTileLangAscend::Dispatch_(const CallObj *op, std::ostream &os) {
           // same scalar-byte recovery as GM/UB pointers below; otherwise this
           // prints invalid pointer arithmetic such as `ptr + int2(...)`.
           if (IsFloat4Type(load_dtype) && idx.ty().lanes() > 1) {
-            auto ramp = ExtractLinearRamp(idx, analyzer_);
-            ICHECK(ramp.has_value())
+            const auto *ramp = idx.as<prim::RampObj>();
+            ICHECK(ramp)
                 << "Expected a Ramp index for packed fp4 L0/L1 access, got "
                 << idx;
-            PrimExpr base = ramp->lane_index(0);
-            idx = analyzer_.Simplify(
-                tvm::floordiv(base, tl::MakeConst(base.ty(), ramp->lanes)));
+            idx = analyzer_.Simplify(tvm::floordiv(
+                ramp->base, tl::MakeConst(ramp->base.ty(), idx.ty().lanes())));
           }
           if (!prim::IsZero(idx)) {
             os << " + ";
@@ -2796,12 +2546,9 @@ void CodeGenTileLangAscend::Dispatch_(const CallObj *op, std::ostream &os) {
         // lanes) and emit a plain 1-byte pointer
         // `(&(((scope float4_e2m1x2_t*)var)[byte]))`.
         PrimExpr index = load->indices[0];
+        const auto *ramp = index.as<prim::RampObj>();
+        PrimExpr base = ramp ? ramp->base : index;
         int lanes = index.ty().lanes();
-        auto ramp = ExtractLinearRamp(index, analyzer_);
-        PrimExpr base =
-            ramp.has_value()
-                ? ramp->lane_index(0)
-                : ExtractBroadcastScalar(index, lanes).value_or(index);
         PrimExpr byte_idx = lanes > 1
                                 ? analyzer_.Simplify(tvm::floordiv(
                                       base, tl::MakeConst(base.ty(), lanes)))
@@ -3472,13 +3219,12 @@ void CodeGenTileLangAscend::Dispatch_(const TensorLoadObj *op,
 bool CodeGenTileLangAscend::VectorAccessIsAligned(const PrimExpr &index,
                                                   int lanes) {
   // Only a unit-stride ramp can become a reinterpret-cast vector access.
-  auto ramp = ExtractLinearRamp(index, analyzer_);
-  if (!ramp.has_value() || ramp->lanes != lanes ||
-      !ramp->unit_stride_base.has_value()) {
+  tvm::PVar<PrimExpr> base;
+  if (!tvm::ramp(base, 1, lanes).Match(index)) {
     return false;
   }
   // Prove the ramp base is divisible by the vector width.
-  PrimExpr ramp_base = *ramp->unit_stride_base;
+  PrimExpr ramp_base = base.Eval();
   PrimExpr lanes_const = tl::MakeConst(ramp_base.ty(), lanes);
   return analyzer_.CanProveEqual(tvm::floormod(ramp_base, lanes_const),
                                  tl::MakeZero(ramp_base.ty()));
@@ -3504,13 +3250,11 @@ void CodeGenTileLangAscend::EmitScalarizedLoad(const TensorLoadObj *op,
                   "T.copy or a T.SimtVF/T.SimdVF region for vector GM traffic.";
   }
 
-  auto ramp = ExtractLinearRamp(index, analyzer_);
-
   // Provably aligned: a single reinterpret-cast vector load (fast path).
   if (VectorAccessIsAligned(index, lanes)) {
-    ICHECK(ramp.has_value() && ramp->unit_stride_base.has_value());
-    std::string ref =
-        GetVecLoad(value_dtype, buf.get(), *ramp->unit_stride_base);
+    tvm::PVar<PrimExpr> base;
+    ICHECK(tvm::ramp(base, 1, lanes).Match(index));
+    std::string ref = GetVecLoad(value_dtype, buf.get(), base.Eval());
     HandleVolatileLoads(ref, op, os);
     return;
   }
@@ -3518,9 +3262,9 @@ void CodeGenTileLangAscend::EmitScalarizedLoad(const TensorLoadObj *op,
   // Otherwise scalarize: load each lane from its scalar element offset and pack
   // with a brace-initializer (which bisheng accepts, unlike `T(a, b)`).
   PrimType elem_dtype = tl::ElementOf(value_dtype);
-  std::optional<PrimExpr> broadcast_scalar =
-      ramp.has_value() ? std::nullopt : ExtractBroadcastScalar(index, lanes);
-  if (!ramp.has_value() && !broadcast_scalar.has_value()) {
+  const auto *ramp = index.as<prim::RampObj>();
+  const auto *broadcast = index.as<prim::BroadcastObj>();
+  if (!ramp && !broadcast) {
     ICHECK(index.ty().IsScalar())
         << "scalarized load expects a ramp, broadcast, or scalar index, got "
         << index;
@@ -3533,9 +3277,8 @@ void CodeGenTileLangAscend::EmitScalarizedLoad(const TensorLoadObj *op,
       init << ", ";
     }
     PrimExpr lane_index =
-        ramp.has_value()
-            ? ramp->lane_index(i)
-            : (broadcast_scalar.has_value() ? *broadcast_scalar : index);
+        ramp ? (ramp->base + ramp->stride * tl::MakeConst(ramp->base.ty(), i))
+             : (broadcast ? broadcast->value : index);
     std::string lane_ref =
         GetBufferRef(elem_dtype, buf.get(), analyzer_.Simplify(lane_index));
     init << lane_ref;
@@ -3642,23 +3385,21 @@ void CodeGenTileLangAscend::Dispatch_(const TensorStoreObj *op) {
 bool CodeGenTileLangAscend::EmitOutOfVFBroadcastStore(
     const TensorStoreObj *op) {
   const auto *broadcast = op->value.as<prim::BroadcastObj>();
+  const auto *ramp = op->indices[0].as<prim::RampObj>();
   TensorVar buf = op->dest.as_or_throw<TensorVar>();
-  if (broadcast == nullptr || buf.dtype().lanes() != 1) {
+  if (broadcast == nullptr || ramp == nullptr || !prim::IsOne(ramp->stride) ||
+      buf.dtype().lanes() != 1) {
     return false;
   }
   auto lanes_opt = tl::AsConstInt(broadcast->lanes);
   ICHECK(lanes_opt.has_value()) << "Broadcast lanes must be constant";
   int64_t lanes = *lanes_opt;
-  auto ramp = ExtractLinearRamp(op->indices[0], analyzer_);
-  if (!ramp.has_value() || !ramp->is_unit_stride || ramp->lanes != lanes) {
-    return false;
-  }
   PrimType elem_dtype = buf.dtype();
   SSAOperationScope ssa_scope(this);
   std::string value = SSAGetID(PrintExpr(broadcast->value), elem_dtype);
   for (int64_t i = 0; i < lanes; ++i) {
     PrimExpr lane_index =
-        analyzer_.Simplify(ramp->lane_index(static_cast<int>(i)));
+        analyzer_.Simplify(ramp->base + tl::MakeConst(ramp->base.ty(), i));
     PrintIndent();
     stream << GetBufferRef(elem_dtype, buf.get(), lane_index) << " = " << value
            << ";\n";
@@ -3686,37 +3427,27 @@ bool CodeGenTileLangAscend::EmitScalarizedStore(const TensorStoreObj *op) {
            "T.copy or a T.SimtVF/T.SimdVF region for vector GM traffic.";
   }
 
-  auto ramp = ExtractLinearRamp(index, analyzer_);
-
   // Provably aligned: let the base class emit a single reinterpret vector
   // store.
   if (value_dtype.code() != DLDataTypeCode::kDLFloat4_e2m1fn &&
       VectorAccessIsAligned(index, lanes)) {
-    if (index.as<prim::RampObj>() != nullptr) {
-      return false;
-    }
-    ICHECK(ramp.has_value() && ramp->unit_stride_base.has_value());
-    PrimExpr base = *ramp->unit_stride_base;
-    TensorStore normalized(
-        buf, {prim::Ramp(base, tl::MakeOne(base.ty()), lanes, op->loc)},
-        op->value, op->loc);
-    CodeGenC::Dispatch_(normalized.get());
-    return true;
+    return false;
   }
 
   // Otherwise scalarize: evaluate the value once, then store each lane to its
   // scalar element offset. PrintVecElemLoad reads lane i from the value temp;
   // no vector index is constructed.
-  std::optional<PrimExpr> broadcast_scalar =
-      ramp.has_value() ? std::nullopt : ExtractBroadcastScalar(index, lanes);
-  ICHECK(ramp.has_value() || broadcast_scalar.has_value())
+  const auto *ramp = index.as<prim::RampObj>();
+  const auto *broadcast = index.as<prim::BroadcastObj>();
+  ICHECK(ramp || broadcast)
       << "scalarized store expects a ramp index, got " << index;
   PrimType elem_dtype = tl::ElementOf(value_dtype);
   SSAOperationScope ssa_scope(this);
   std::string value = SSAGetID(PrintExpr(op->value), value_dtype);
   for (int i = 0; i < lanes; ++i) {
     PrimExpr lane_index =
-        ramp.has_value() ? ramp->lane_index(i) : *broadcast_scalar;
+        ramp ? (ramp->base + ramp->stride * tl::MakeConst(ramp->base.ty(), i))
+             : broadcast->value;
     std::string lane_ref =
         GetBufferRef(elem_dtype, buf.get(), analyzer_.Simplify(lane_index));
     std::ostringstream lane_val;
