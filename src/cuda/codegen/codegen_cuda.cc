@@ -5122,22 +5122,31 @@ bool CodeGenTileLangCUDA::HandleLateIntrinsicCall(const CallNode *op,
     auto it = rng_state_name_map_.find(op);
     ICHECK(it != rng_state_name_map_.end())
         << "tl.rng_init call was not registered by the AddFunction pre-scan";
+    // Print the arguments before switching the current state, so a draw
+    // inside them uses the previous rng_init (or fails without one).
+    std::string seed = PrintExpr(op->args[0]);
+    std::string seq = PrintExpr(op->args[1]);
+    std::string offset = PrintExpr(op->args[2]);
     this->curand_random_generator_state = it->second;
     this->curand_random_generator_state_type =
         op->args[3].as<StringImmNode>()->value;
     this->PrintIndent();
-    this->stream << "curand_init(" << PrintExpr(op->args[0]) << ", "
-                 << PrintExpr(op->args[1]) << ", " << PrintExpr(op->args[2])
+    this->stream << "curand_init(" << seed << ", " << seq << ", " << offset
                  << ", &" << this->curand_random_generator_state << ");\n";
     // The state var is declared at function scope (see AddFunction) so it
     // stays visible to rng_rand / rng_rand_float even when passes split the
     // enclosing block across __syncthreads() barriers.
     return true;
   } else if (op->op.same_as(tl::rng_rand())) {
+    CHECK(!this->curand_random_generator_state.empty(), ValueError)
+        << "T.rng_rand requires a preceding T.rng_init in the same kernel";
     this->need_curand_kernel_h_ = true;
     os << "curand(&" << this->curand_random_generator_state << ")";
     return true;
   } else if (op->op.same_as(tl::rng_rand_float())) {
+    CHECK(!this->curand_random_generator_state.empty(), ValueError)
+        << "T.rng_rand_float requires a preceding T.rng_init in the same "
+           "kernel";
     this->need_curand_kernel_h_ = true;
     os << "curand_" << op->args[0].as<StringImmNode>()->value;
     if (op->dtype.bits() == 64) {
@@ -6742,6 +6751,9 @@ void CodeGenTileLangCUDA::AddFunction(const GlobalVar &gvar,
   // Emit the function-entry #line before the pre-scan output below.
   this->PreFunctionBody(f);
   rng_state_name_map_.clear();
+  // Do not let rng_rand reuse the state of a previous kernel.
+  curand_random_generator_state.clear();
+  curand_random_generator_state_type.clear();
   tirx::PostOrderVisit(f->body, [this](const ObjectRef &n) {
     const auto *call = n.as<CallNode>();
     if (call == nullptr || !call->op.same_as(tl::rng_init())) {
