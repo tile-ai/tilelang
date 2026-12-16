@@ -1046,9 +1046,9 @@ def vcvt(source, to_dtype=None, mask=None, *, rounding=None, saturate=None, pmod
         raise TypeError("T.vmi.vcvt does not support masked form")
     if to_dtype is None:
         raise TypeError("T.vmi.vcvt(...) requires to_dtype")
-    to_dtype = _scalar_dtype(to_dtype, context="T.vmi.vcvt(..., to_dtype=...)")
+    target_dt = _scalar_dtype(to_dtype, context="T.vmi.vcvt(..., to_dtype=...)")
     src_dt = _element_dtype_of(source)
-    if str(to_dtype) == "float4_e2m1fn":
+    if str(target_dt) == "float4_e2m1fn":
         if str(src_dt) != "bfloat16":
             raise TypeError("T.vmi.vcvt(...) supports packed FP4 only for bfloat16 to float4_e2m1fn")
         if _lanes_of(source) % 2:
@@ -1062,11 +1062,11 @@ def vcvt(source, to_dtype=None, mask=None, *, rounding=None, saturate=None, pmod
         if saturate is not None:
             raise ValueError("T.vmi.vcvt(...) does not support saturate for bfloat16 to packed FP4 conversion")
     elif str(src_dt) == "float4_e2m1fn":
-        if str(to_dtype) not in {"bfloat16", "float32"}:
+        if str(target_dt) not in {"bfloat16", "float32"}:
             raise TypeError("T.vmi.vcvt(...) supports packed FP4 sources only for float4_e2m1fn to bfloat16 or float32")
         if _lanes_of(source) % 2:
             raise ValueError("T.vmi.vcvt(...) requires an even packed FP4 logical lane count")
-        # Result is vreg(logical, to_dtype). Check that width, not the
+        # Result is vreg(logical, target_dt). Check that width, not the
         # physical packed-pair count (logical // 2), which is not a VMI size.
         _require_vmi_lane_count(
             _lanes_of(source),
@@ -1082,9 +1082,9 @@ def vcvt(source, to_dtype=None, mask=None, *, rounding=None, saturate=None, pmod
         rounding = _normalize_pto_vcvt_rounding(rounding, context="T.vmi.vcvt(..., rounding=...)")
     return _call_vmi(
         "vcvt",
-        vreg(_lanes_of(source), to_dtype),
+        vreg(_lanes_of(source), target_dt),
         source,
-        to_dtype=str(to_dtype),
+        to_dtype=_pto_to_dtype_annotation(to_dtype),
         rounding=rounding,
         saturate=saturate,
         pmode=pmode,
