@@ -1099,6 +1099,10 @@ def vinterpret_cast(source, to_dtype=None, *, loc=None, ip=None):
         raise TypeError("T.vmi.vinterpret_cast(...) requires to_dtype")
     source_dt = _element_dtype_of(source)
     target_dt = _scalar_dtype(to_dtype, context="T.vmi.vinterpret_cast(..., to_dtype=...)")
+    if not _is_numeric_element(source_dt):
+        raise TypeError(f"T.vmi.vinterpret_cast(...) requires a numeric non-bool source element type, got {source_dt}")
+    if not _is_numeric_element(target_dt):
+        raise TypeError(f"T.vmi.vinterpret_cast(...) requires a numeric non-bool target element type, got {target_dt}")
     src_bits = getattr(source_dt, "bits", None)
     tgt_bits = getattr(target_dt, "bits", None)
     src_lanes = _lanes_of(source)
