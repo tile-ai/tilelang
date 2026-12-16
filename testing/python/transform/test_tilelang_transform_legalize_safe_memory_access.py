@@ -275,7 +275,7 @@ def cp_async_access_ptr_nonzero_safe_value_legalize():
                         4,
                     )
                 else:
-                    A_shared[i * 4] = T.float16(3)
+                    A_shared[i * 4 : i * 4 + 4] = T.Broadcast(T.float16(3), 4)
             T.ptx_commit_group()
             T.ptx_wait_group(0)
 
@@ -484,6 +484,12 @@ def assert_cp_async_access_ptr_nonzero_safe_value_legalize():
     assert all(len(call.args) == 3 for call in cp_async_calls)
     assert collect_nodes(body, tvm.tirx.IfThenElse)
     _assert_legalize_matches_expected(func, expected, strip_annotations=True)
+    stores = collect_nodes(body, tvm.tirx.BufferStore)
+    assert len(stores) == 1
+    assert isinstance(stores[0].indices[0], tvm.tirx.Ramp)
+    assert int(stores[0].indices[0].lanes) == 4
+    assert isinstance(stores[0].value, tvm.tirx.Broadcast)
+    assert int(stores[0].value.lanes) == 4
 
 
 def assert_atomic_load_access_ptr_legalize():
@@ -970,6 +976,84 @@ def test_call_extern_access_ptr_multi_element_extent_oob():
     analyzer = tvm.arith.Analyzer()
     analyzer.bind(loops[0].loop_var, tvm.ir.Range.from_min_extent(0, 4))
     tvm.ir.assert_structural_equal(analyzer.simplify(guards[0].condition), loops[0].loop_var < 2)
+
+
+def test_cp_async_nonzero_safe_value_partial_oob_fills_all_lanes():
+    @T.prim_func
+    def main(A: T.Tensor((16,), T.float16)):
+        with T.sblock("root"):
+            T.reads()
+            T.writes()
+            T.sblock_attr({"safe_value_map": {A.data: T.float16(3)}})
+            A_shared = T.sblock_alloc_buffer((16,), dtype=T.float16, scope="shared")
+            for i in T.serial(4):
+                T.ptx_cp_async(
+                    T.access_ptr(A_shared[i * 4], "w", 4),
+                    T.access_ptr(A[i * 4 + 6], "r", 4),
+                    4,
+                )
+            T.ptx_commit_group()
+            T.ptx_wait_group(0)
+
+    @T.prim_func
+    def expected(A: T.Tensor((16,), T.float16)):
+        with T.sblock("root"):
+            T.reads()
+            T.writes()
+            T.sblock_attr({"safe_value_map": {A.data: T.float16(3)}})
+            A_shared = T.sblock_alloc_buffer((16,), dtype=T.float16, scope="shared")
+            for i in T.serial(4):
+                if i < 2:
+                    T.ptx_cp_async(
+                        T.access_ptr(A_shared[i * 4], "w", 4),
+                        T.access_ptr(A[i * 4 + 6], "r", 4),
+                        4,
+                    )
+                else:
+                    A_shared[i * 4 : i * 4 + 4] = T.Broadcast(T.float16(3), 4)
+            T.ptx_commit_group()
+            T.ptx_wait_group(0)
+
+    _assert_legalize_matches_expected(main, expected, strip_annotations=True)
+
+
+def test_call_extern_whole_buffer_explicit_dense_strides_preserved():
+    @T.prim_func
+    def static_dense(A: T.Tensor((4, 4), T.float32)):
+        T.call_extern("handle", "use_whole_matrix", T.access_ptr(A, "rw"))
+
+    assert list(static_dense.buffer_map[static_dense.params[0]].strides) == [4, 1]
+    transformed_static = tl.transform.LegalizeSafeMemoryAccess()(tvm.IRModule({"main": static_dense}))
+    assert not collect_nodes(transformed_static["main"].body, tvm.tirx.IfThenElse)
+
+    M = T.dynamic("M")
+    N = T.dynamic("N")
+
+    @T.prim_func
+    def symbolic_dense(A: T.Tensor((M, N), T.float32)):
+        T.call_extern("handle", "use_whole_matrix", T.access_ptr(A, "rw"))
+
+    transformed_symbolic = tl.transform.LegalizeSafeMemoryAccess()(tvm.IRModule({"main": symbolic_dense}))
+    assert not collect_nodes(transformed_symbolic["main"].body, tvm.tirx.IfThenElse)
+
+
+def test_call_extern_noncontiguous_strides_restricts_to_single_row():
+    @T.prim_func
+    def row_valid(A: T.StridedTensor((4, 4), (8, 1), T.float32)):
+        for i in T.serial(4):
+            T.call_extern("handle", "use_row", T.access_ptr(A[i, 0], "rw", 4))
+
+    transformed_row = tl.transform.LegalizeSafeMemoryAccess()(tvm.IRModule({"main": row_valid}))
+    assert not collect_nodes(transformed_row["main"].body, tvm.tirx.IfThenElse)
+
+    @T.prim_func
+    def whole_noncontiguous(A: T.StridedTensor((4, 4), (8, 1), T.float32)):
+        T.call_extern("handle", "use_whole_pitched", T.access_ptr(A, "rw"))
+
+    transformed_whole = tl.transform.LegalizeSafeMemoryAccess()(tvm.IRModule({"main": whole_noncontiguous}))
+    guards = collect_nodes(transformed_whole["main"].body, tvm.tirx.IfThenElse)
+    assert len(guards) == 1
+    assert bool(tvm.arith.Analyzer().simplify(guards[0].condition)) is False
 
 
 if __name__ == "__main__":
