@@ -2101,5 +2101,158 @@ def test_full_sync_after_possibly_empty_thread_loop():
     _assert_stmt_order(lowered, shared_write, _sync_stmt(lowered, syncs[0]), output_write)
 
 
+@pytest.mark.parametrize("use_let_offset", [False, True])
+def test_thread_sync_pointer_access_loop_carried_dependency(use_let_offset):
+    """Loop-carried pointer disjointness must shift the next iteration's loop variable.
+
+    Within iteration i, reading [i * 128, i * 128 + 128) and cross-warp writing
+    [(i + 1) * 128, (i + 1) * 128 + 128) are provably disjoint for every i,
+    so an unshifted check misses the RAW hazard from iteration i's write to
+    iteration i + 1's read and fails to place a barrier before consume_window.
+    """
+    if not use_let_offset:
+
+        @T.prim_func(private=True)
+        def func():
+            A_shared = T.alloc_buffer((512,), "float32", scope="shared")
+            tx = T.launch_thread("threadIdx.x", 128)
+            ty = T.launch_thread("threadIdx.y", 1)
+            tz = T.launch_thread("threadIdx.z", 1)
+            for i in T.serial(3):
+                T.evaluate(
+                    T.call_extern(
+                        "handle",
+                        "consume_window",
+                        T.tvm_access_ptr(T.type_annotation("float32"), A_shared.data, i * 128 + tx, 1, 1),
+                    )
+                )
+                T.evaluate(
+                    T.call_extern(
+                        "handle",
+                        "produce_next_window",
+                        T.tvm_access_ptr(T.type_annotation("float32"), A_shared.data, (i + 1) * 128 + (127 - tx), 1, 2),
+                    )
+                )
+
+    else:
+
+        @T.prim_func(private=True)
+        def func():
+            A_shared = T.alloc_buffer((512,), "float32", scope="shared")
+            tx = T.launch_thread("threadIdx.x", 128)
+            ty = T.launch_thread("threadIdx.y", 1)
+            tz = T.launch_thread("threadIdx.z", 1)
+            for i in T.serial(3):
+                read_base: T.int32 = i * 128
+                write_base: T.int32 = (i + 1) * 128
+                T.evaluate(
+                    T.call_extern(
+                        "handle",
+                        "consume_window",
+                        T.tvm_access_ptr(T.type_annotation("float32"), A_shared.data, read_base + tx, 1, 1),
+                    )
+                )
+                T.evaluate(
+                    T.call_extern(
+                        "handle",
+                        "produce_next_window",
+                        T.tvm_access_ptr(T.type_annotation("float32"), A_shared.data, write_base + (127 - tx), 1, 2),
+                    )
+                )
+
+    lowered = tilelang.transform.ThreadSync("shared")(tvm.IRModule({"main": func}))["main"]
+    loops = collect_nodes(lowered, tirx.For)
+    assert len(loops) == 1
+    syncs = _storage_syncs(loops[0], "shared")
+    assert len(syncs) == 1
+    extern_evals = [
+        node
+        for node in collect_nodes(loops[0], tirx.Evaluate)
+        if isinstance(node.value, tirx.Call) and node.value.op.name == "tirx.call_extern"
+    ]
+    assert len(extern_evals) == 2
+    _assert_stmt_order(loops[0], _sync_stmt(loops[0], syncs[0]), extern_evals[0], extern_evals[1])
+
+
+def test_thread_sync_pointer_access_nested_loop_carried_dependency():
+    """Inner loop ranges nested inside the carried loop must not be equated across outer iterations."""
+
+    @T.prim_func(private=True)
+    def func():
+        A_shared = T.alloc_buffer((512,), "float32", scope="shared")
+        tx = T.launch_thread("threadIdx.x", 128)
+        ty = T.launch_thread("threadIdx.y", 1)
+        tz = T.launch_thread("threadIdx.z", 1)
+        for i, k in T.grid(3, 2):
+            if k == 0:
+                T.evaluate(
+                    T.call_extern(
+                        "handle",
+                        "consume_window",
+                        T.tvm_access_ptr(T.type_annotation("float32"), A_shared.data, i * 128 + tx, 1, 1),
+                    )
+                )
+            if k == 1:
+                T.evaluate(
+                    T.call_extern(
+                        "handle",
+                        "produce_next_window",
+                        T.tvm_access_ptr(T.type_annotation("float32"), A_shared.data, (i + 1) * 128 + (127 - tx), 1, 2),
+                    )
+                )
+
+    lowered = tilelang.transform.ThreadSync("shared")(tvm.IRModule({"main": func}))["main"]
+    assert len(_storage_syncs(lowered, "shared")) >= 1
+
+
+@pytest.mark.parametrize(
+    "start, stop, step, expected_syncs",
+    [
+        pytest.param(3, 5, 2, 0, id="single_iteration_non_unit_step"),
+        pytest.param(3, 4, 2, 0, id="extent_smaller_than_step"),
+        pytest.param(0, 6, 2, 1, id="multi_iteration_non_unit_step"),
+        pytest.param(T.uint32(0), T.uint32(1), None, 0, id="uint32_single_trip"),
+        pytest.param(T.uint32(0), T.uint32(3), None, 1, id="uint32_multi_trip"),
+    ],
+)
+def test_thread_sync_pointer_access_respects_loop_step(start, stop, step, expected_syncs):
+    """Pointer loop-carry shifting must honor non-unit For.step and unsigned loop bounds."""
+    stride = 1 if step is None else step
+
+    @T.prim_func(private=True)
+    def func():
+        A_shared = T.alloc_buffer((1024,), "float32", scope="shared")
+        tx = T.launch_thread("threadIdx.x", 128)
+        ty = T.launch_thread("threadIdx.y", 1)
+        tz = T.launch_thread("threadIdx.z", 1)
+        for i in T.serial(start, stop, step=step):
+            idx = T.cast(i, "int32")
+            T.evaluate(
+                T.call_extern(
+                    "handle",
+                    "consume_window",
+                    T.tvm_access_ptr(T.type_annotation("float32"), A_shared.data, idx * 128 + tx, 1, 1),
+                )
+            )
+            T.evaluate(
+                T.call_extern(
+                    "handle",
+                    "produce_next_window",
+                    T.tvm_access_ptr(
+                        T.type_annotation("float32"),
+                        A_shared.data,
+                        (idx + stride) * 128 + (127 - tx),
+                        1,
+                        2,
+                    ),
+                )
+            )
+
+    lowered = tilelang.transform.ThreadSync("shared")(tvm.IRModule({"main": func}))["main"]
+    loops = collect_nodes(lowered, tirx.For)
+    assert len(loops) == 1
+    assert len(_storage_syncs(loops[0], "shared")) == expected_syncs
+
+
 if __name__ == "__main__":
     tilelang.testing.main()

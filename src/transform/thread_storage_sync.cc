@@ -1748,7 +1748,8 @@ private:
       return;
     syncs_inserted_.insert(obj);
   }
-  bool PointerAccessIsDisjoint(const AccessEntry &lhs, const AccessEntry &rhs) {
+  bool PointerAccessIsDisjoint(const AccessEntry &lhs, const AccessEntry &rhs,
+                               const ForNode *loop) {
     if (lhs.touched.size() != 1 || rhs.touched.size() != 1) {
       return false;
     }
@@ -1779,6 +1780,53 @@ private:
       }
     }
     Map<Var, PrimExpr> prev_sub, curr_sub;
+    if (loop != nullptr) {
+      DataType loop_dtype = loop->loop_var.dtype();
+      PrimExpr step = loop->step.value_or(make_const(loop_dtype, 1));
+      if (step.dtype() != loop_dtype || loop->min.dtype() != loop_dtype ||
+          loop->extent.dtype() != loop_dtype) {
+        return false;
+      }
+      PrimExpr zero = make_zero(loop_dtype);
+      if (!analyzer.CanProve(step > zero,
+                             arith::ProofStrength::kSymbolicBound) &&
+          !prev_cset.CanProve(step > zero)) {
+        return false;
+      }
+      if (analyzer.CanProve(loop->extent <= step,
+                            arith::ProofStrength::kSymbolicBound) ||
+          prev_cset.CanProve(loop->extent <= step)) {
+        return true;
+      }
+      if (loop_dtype.is_uint() &&
+          !analyzer.CanProve(loop->extent >= step,
+                             arith::ProofStrength::kSymbolicBound) &&
+          !prev_cset.CanProve(loop->extent >= step)) {
+        return false;
+      }
+      PrimExpr adjusted_extent = loop->extent - step;
+      prev_sub.Set(loop->loop_var, loop->loop_var);
+      curr_sub.Set(loop->loop_var, loop->loop_var + step);
+      analyzer.Bind(loop->loop_var,
+                    Range::FromMinExtent(loop->min, adjusted_extent));
+      auto rename_inner_ranges = [&](const ConstrSet &cset,
+                                     const std::string &suffix,
+                                     Map<Var, PrimExpr> &subs) {
+        bool after_loop = false;
+        for (const Constr &c : cset.constrs_) {
+          if (c.kind == Constr::kBindRange && c.var.same_as(loop->loop_var)) {
+            after_loop = true;
+            continue;
+          }
+          if (after_loop && c.kind == Constr::kBindRange &&
+              !subs.count(c.var)) {
+            subs.Set(c.var, Var(c.var->name_hint + suffix, c.var.dtype()));
+          }
+        }
+      };
+      rename_inner_ranges(prev_cset, "<PREV>", prev_sub);
+      rename_inner_ranges(curr_cset, "<CURR>", curr_sub);
+    }
     for (unsigned idx = 0; idx != 3; ++idx) {
       auto &info = thread_vars[idx];
       Var old_prev_var = lhs.threads[lhs.threads.size() + idx - 3]->var;
@@ -1949,7 +1997,7 @@ private:
       // disjointness using their byte ranges. If both sides expose a touched
       // interval and we can show they don't overlap, skip the conflict.
       if (prev.is_pointer_access && curr.is_pointer_access &&
-          PointerAccessIsDisjoint(prev, curr)) {
+          PointerAccessIsDisjoint(prev, curr, loop)) {
         return false;
       }
       // Otherwise fall back to the conservative answer: treat them as
