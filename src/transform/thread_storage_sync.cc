@@ -1510,6 +1510,51 @@ struct TileLangThreadSyncPlanner : public ConstrVisitor {
     buffer_data_to_buffer_.Set(buffer_var, buffer);
   }
 
+  /*!
+   * \brief Whether \p sync is a partial barrier relative to the scope being
+   * summarized.
+   *
+   * A sync summarized out of a thread-guarded branch (e.g. the named barrier
+   * of one `T.ws` warp group) carries a guard predicate on a thread index
+   * that the current scope does not. It orders its own threads' accesses only
+   * against their later ones, not against other threads', so in this scope
+   * it retires no pending access. Only `threadIdx` counts as a thread index:
+   * binds and guards that are uniform across the block (e.g. on `blockIdx`,
+   * such as a loop's `extent > 0`) do not make a sync partial.
+   */
+  bool IsPartialSync(const AccessEntry &sync) const {
+    std::unordered_set<const VarNode *> thread_dependent;
+    for (const IterVar &iv : sync.threads) {
+      if (runtime::ThreadScope::Create(iv->thread_tag).rank == 1) {
+        thread_dependent.insert(iv->var.get());
+      }
+    }
+    auto depends_on_thread = [&](const PrimExpr &expr) {
+      return UsesVar(expr, [&](const VarNode *var) {
+        return thread_dependent.count(var) != 0;
+      });
+    };
+    for (const Constr &c : sync.cset.constrs_) {
+      if (c.kind == Constr::kBindValue && depends_on_thread(c.value)) {
+        thread_dependent.insert(c.var.get());
+      }
+    }
+    for (const Constr &c : sync.cset.constrs_) {
+      if (c.kind != Constr::kConstr || !depends_on_thread(c.value)) {
+        continue;
+      }
+      bool in_scope = std::any_of(constr_stack_.begin(), constr_stack_.end(),
+                                  [&](const Constr &s) {
+                                    return s.kind == Constr::kConstr &&
+                                           ExprDeepEqual()(s.value, c.value);
+                                  });
+      if (!in_scope) {
+        return true;
+      }
+    }
+    return false;
+  }
+
   std::vector<AccessEntry> Summarize(std::vector<StmtEntry> seq,
                                      const ForNode *loop) {
     // Redirect all "shared.dyn" buffer access to the same buffer var
@@ -1559,8 +1604,10 @@ struct TileLangThreadSyncPlanner : public ConstrVisitor {
             break;
           }
         } else if (acc.type == kSync) {
-          reads.clear();
-          writes.clear();
+          if (!IsPartialSync(acc)) {
+            reads.clear();
+            writes.clear();
+          }
         }
       }
       // If sync is inserted. remove the irrelevant things.
@@ -1575,8 +1622,10 @@ struct TileLangThreadSyncPlanner : public ConstrVisitor {
         } else if (acc.type == kWrite) {
           writes.push_back(acc);
         } else if (acc.type == kSync) {
-          reads.clear();
-          writes.clear();
+          if (!IsPartialSync(acc)) {
+            reads.clear();
+            writes.clear();
+          }
         }
       }
 
@@ -1639,8 +1688,10 @@ struct TileLangThreadSyncPlanner : public ConstrVisitor {
               break;
             }
           } else if (acc.type == kSync) {
-            reads.clear();
-            writes.clear();
+            if (!IsPartialSync(acc)) {
+              reads.clear();
+              writes.clear();
+            }
           }
         }
         if (need_loop_sync) {
@@ -1677,7 +1728,9 @@ struct TileLangThreadSyncPlanner : public ConstrVisitor {
         ++sync_count;
       }
       for (const AccessEntry &acc : s.access) {
-        if (acc.type == kSync) {
+        // A partial sync stays an ordinary entry rather than becoming this
+        // scope's sync, so it does not order other threads' accesses.
+        if (acc.type == kSync && !IsPartialSync(acc)) {
           if (sync_count != 0) {
             tail.clear();
           } else {
