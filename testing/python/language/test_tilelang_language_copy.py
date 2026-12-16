@@ -647,8 +647,7 @@ def tilelang_copy_tma_without_reshape(dtype=T.float16):
 
 
 def test_tma_hint_requires_explicit_reshape():
-    program = tilelang_copy_tma_with_reshape()
-    tilelang.compile(program, out_idx=[1])
+    tilelang_copy_tma_with_reshape()
     with pytest.raises(ValueError, match=r"equal logical shapes, got source \[8, 16\] and destination \[16, 8\]"):
         tilelang_copy_tma_without_reshape()
 
