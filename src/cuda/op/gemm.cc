@@ -39,14 +39,6 @@ constexpr const char *kCudaFMA = "cuda.fma";
 constexpr const char *kCudaWGMMA = "cuda.wgmma";
 constexpr const char *kCudaTCGEN05 = "cuda.tcgen05";
 
-bool IsFloat8Type(const PrimType &dt) {
-  return dt.MatchesCode(
-      DLDataTypeCode::kDLFloat8_e3m4, DLDataTypeCode::kDLFloat8_e4m3,
-      DLDataTypeCode::kDLFloat8_e4m3b11fnuz, DLDataTypeCode::kDLFloat8_e4m3fn,
-      DLDataTypeCode::kDLFloat8_e4m3fnuz, DLDataTypeCode::kDLFloat8_e5m2,
-      DLDataTypeCode::kDLFloat8_e5m2fnuz, DLDataTypeCode::kDLFloat8_e8m0fnu);
-}
-
 bool IsTFloat32Operand(const GemmNode &op, const TensorVar &buf) {
   return buf.dtype().MatchesElementType(DLDataTypeCode::kDLFloat, 32) &&
          IsTFloat32Tag(op.GetDtypeTag(buf));

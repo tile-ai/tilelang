@@ -155,7 +155,6 @@ private:
   std::unordered_map<const VarObj *, std::string> preferred_ptr_names_;
 
   bool IsHandleTaggedVar(const VarObj *var) const;
-  bool IsHandleLocalVar(const VarObj *var, const PrimType &dtype) const;
   bool IsHandleExpr(const Expr &expr) const;
   Expr UnwrapHandleCarrierReinterpret_(const Expr &expr) const;
   runtime::MemoryScope GetPtrStorageScope(const VarObj *var) const;

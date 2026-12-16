@@ -130,16 +130,6 @@ bool IsVmiMemoryAccess(const CallObj *call) {
          call->op.same_as(VgatherOp()) || call->op.same_as(VscatterOp());
 }
 
-bool IsHandleExprOrType(const Type &ty) {
-  if (IsHandleType(ty)) {
-    return true;
-  }
-  if (const auto *pt = ty.as<PrimTypeObj>()) {
-    return GetRef<PrimType>(pt).MatchesCode(DLDataTypeCode::kDLOpaqueHandle);
-  }
-  return false;
-}
-
 std::optional<int64_t> ConstInt(const PrimExpr &expr) {
   if (expr.as<IntImmObj>() != nullptr) {
     if (!IsBoolType(expr.ty())) {
@@ -840,7 +830,7 @@ AccessAddress ParseAddress(const Expr &operand, bool is_load,
                            const std::vector<std::pair<Var, Expr>> &bindings) {
   if (IsNonTensorVar(operand)) {
     Var handle = operand.as_or_throw<Var>();
-    if (!IsHandleExprOrType(handle->ty)) {
+    if (!IsHandleType(handle->ty)) {
       Fail(op_name +
                " requires a TensorVar address or an explicit tl.access_ptr; "
                "got a scalar variable instead of a handle",
@@ -860,7 +850,7 @@ AccessAddress ParseAddress(const Expr &operand, bool is_load,
     }
     const auto *bound_call = bound->as<CallObj>();
     if (bound_call != nullptr && bound_call->op.same_as(AccessPtrOp())) {
-      if (!IsHandleExprOrType(bound_call->ty)) {
+      if (!IsHandleType(bound_call->ty)) {
         Fail(op_name + " requires a bound tl.access_ptr to produce a handle",
              loc);
       }
@@ -883,7 +873,7 @@ AccessAddress ParseAddress(const Expr &operand, bool is_load,
          loc);
   }
   if (const auto *call = operand.as<CallObj>()) {
-    if (!call->op.same_as(AccessPtrOp()) || !IsHandleExprOrType(call->ty)) {
+    if (!call->op.same_as(AccessPtrOp()) || !IsHandleType(call->ty)) {
       Fail(op_name +
                " requires a TensorVar address or an explicit tl.access_ptr",
            loc);
@@ -1855,7 +1845,7 @@ private:
       }
     }
     if (const auto *var = rhs.as<VarObj>();
-        var != nullptr && IsHandleExprOrType(var->ty)) {
+        var != nullptr && IsHandleType(var->ty)) {
       Var root = ResolveStorageRoot(rhs, storage_roots_);
       if (root.defined()) {
         storage_roots_.insert_or_assign(lhs.get(), root);

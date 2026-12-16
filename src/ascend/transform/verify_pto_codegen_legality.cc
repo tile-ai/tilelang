@@ -421,7 +421,7 @@ private:
     auto child = [&](const Expr &expr) {
       return AnalyzeScalar(expr, visiting, memo, depth + 1);
     };
-    const bool scalar_root = !IsHandleType(dtype) && dtype.IsScalar();
+    const bool scalar_root = dtype.IsScalar();
     auto binary = [&](const Expr &a, const Expr &b) {
       ScalarFacts fa = child(a);
       ScalarFacts fb = child(b);
@@ -637,8 +637,7 @@ private:
     const PrimExpr &prim_value = prim_opt.value();
     value_defs_.insert_or_assign(var, prim_value);
     const PrimType value_ty = prim_value.ty();
-    const bool safe =
-        value_ty.IsScalar() && !IsHandleType(value_ty) && facts.origin_safe;
+    const bool safe = value_ty.IsScalar() && facts.origin_safe;
     var_origin_safe_[var] = safe;
     if (!safe) {
       return;
@@ -734,7 +733,7 @@ private:
   PointerAnnotationElementType(const VarObj *var) const {
     if (const auto *tt = var->ty.as<TensorTypeObj>()) {
       const PrimType &dtype = tt->dtype;
-      if (dtype.IsVoid() || IsHandleType(dtype) || !dtype.IsScalar()) {
+      if (dtype.IsVoid() || !dtype.IsScalar()) {
         return std::nullopt;
       }
       return dtype;
@@ -748,7 +747,7 @@ private:
       return std::nullopt;
     }
     PrimType dtype = ffi::GetRef<PrimType>(prim);
-    if (dtype.IsVoid() || IsHandleType(dtype) || !dtype.IsScalar()) {
+    if (dtype.IsVoid() || !dtype.IsScalar()) {
       return std::nullopt;
     }
     return dtype;
@@ -781,7 +780,7 @@ private:
           if (const auto *load = call->args[0].as<TensorLoadObj>()) {
             if (auto prim = load->ty.as<PrimType>()) {
               PrimType dtype = ElementOf(prim.value());
-              if (!dtype.IsVoid() && !IsHandleType(dtype)) {
+              if (!dtype.IsVoid()) {
                 return dtype;
               }
             }
@@ -789,7 +788,7 @@ private:
         }
         if (auto elem_ty = GetPtrElementPrimType(call->ty)) {
           PrimType dtype = elem_ty.value();
-          if (!dtype.IsVoid() && !IsHandleType(dtype) && dtype.IsScalar()) {
+          if (!dtype.IsVoid() && dtype.IsScalar()) {
             return dtype;
           }
         }
@@ -800,7 +799,7 @@ private:
           if (const auto *load = call->args[0].as<TensorLoadObj>()) {
             if (auto prim = load->ty.as<PrimType>()) {
               PrimType dtype = ElementOf(prim.value());
-              if (!dtype.IsVoid() && !IsHandleType(dtype)) {
+              if (!dtype.IsVoid()) {
                 return dtype;
               }
             }
@@ -812,7 +811,7 @@ private:
           call->args.size() == 1U) {
         if (auto elem_ty = GetPtrElementPrimType(call->ty)) {
           PrimType dtype = elem_ty.value();
-          if (!dtype.IsVoid() && !IsHandleType(dtype) && dtype.IsScalar()) {
+          if (!dtype.IsVoid() && dtype.IsScalar()) {
             return dtype;
           }
         }
@@ -823,7 +822,7 @@ private:
         if (const auto *pt = call->ty.as<PtrTypeObj>()) {
           if (const auto *prim = pt->element_type.as<PrimTypeObj>()) {
             PrimType dtype = ffi::GetRef<PrimType>(prim);
-            if (!dtype.IsVoid() && !IsHandleType(dtype) && dtype.IsScalar()) {
+            if (!dtype.IsVoid() && dtype.IsScalar()) {
               return dtype;
             }
           }

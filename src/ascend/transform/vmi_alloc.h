@@ -163,9 +163,7 @@ IsDataElementType(PrimType dtype,
   }
   PrimType element =
       dtype.IsScalar() ? dtype : PrimType(dtype.code(), dtype.bits(), 1);
-  if (tl::IsBoolType(element) ||
-      element.MatchesCode(DLDataTypeCode::kDLOpaqueHandle) ||
-      element.IsVoid()) {
+  if (tl::IsBoolType(element)) {
     return false;
   }
   if (tl::IsTFloat32Tag(dtype_tag)) {
@@ -237,9 +235,7 @@ inline bool IsDataArrayElementType(
   }
   PrimType element =
       dtype.IsScalar() ? dtype : PrimType(dtype.code(), dtype.bits(), 1);
-  if (tl::IsBoolType(element) ||
-      element.MatchesCode(DLDataTypeCode::kDLOpaqueHandle) ||
-      element.IsVoid()) {
+  if (tl::IsBoolType(element)) {
     return false;
   }
   if (tl::IsTFloat32Tag(dtype_tag)) {

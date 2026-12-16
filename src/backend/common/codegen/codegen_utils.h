@@ -24,6 +24,7 @@
 #include <tuple>
 #include <unordered_map>
 
+#include "support/prim_expr_utils.h"
 #include "support/tl_export.h"
 
 namespace tvm {
@@ -90,13 +91,7 @@ inline bool IsFloat8E5M2FNUZ(const PrimType &t) {
 inline bool IsFloat8E8M0FNU(const PrimType &t) {
   return t.MatchesCode(DLDataTypeCode::kDLFloat8_e8m0fnu);
 }
-inline bool IsFloat8(const PrimType &t) {
-  return t.MatchesCode(
-      DLDataTypeCode::kDLFloat8_e3m4, DLDataTypeCode::kDLFloat8_e4m3,
-      DLDataTypeCode::kDLFloat8_e4m3b11fnuz, DLDataTypeCode::kDLFloat8_e4m3fn,
-      DLDataTypeCode::kDLFloat8_e4m3fnuz, DLDataTypeCode::kDLFloat8_e5m2,
-      DLDataTypeCode::kDLFloat8_e5m2fnuz, DLDataTypeCode::kDLFloat8_e8m0fnu);
-}
+inline bool IsFloat8(const PrimType &t) { return tl::IsFloat8Type(t); }
 inline bool IsFloat6E3M2FN(const PrimType &t) {
   return t.MatchesCode(DLDataTypeCode::kDLFloat6_e3m2fn);
 }
@@ -120,9 +115,6 @@ inline bool IsBool(const PrimType &t) {
 }
 inline bool IsVectorBool(const PrimType &t) {
   return t.MatchesCode(DLDataTypeCode::kDLBool) && !t.IsScalar();
-}
-inline bool IsHandle(const PrimType &t) {
-  return t.MatchesCode(DLDataTypeCode::kDLOpaqueHandle) && !t.IsVoid();
 }
 
 // ---------------------------------------------------------------------------

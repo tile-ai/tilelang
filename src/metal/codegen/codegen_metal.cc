@@ -247,10 +247,7 @@ void CodeGenTileLangMetal::InitFuncState(const tirx::Function &f) {
   // analyze the data;
   for (const Var &arg : f->params) {
     if (arg->ty.as<tirx::TensorTypeObj>() != nullptr ||
-        arg->ty.as<PtrTypeObj>() != nullptr ||
-        (arg->ty.as<PrimTypeObj>() != nullptr &&
-         arg->ty.as_or_throw<PrimType>().MatchesCode(
-             DLDataTypeCode::kDLOpaqueHandle))) {
+        arg->ty.as<PtrTypeObj>() != nullptr) {
       alloc_storage_scope_[arg.get()] = runtime::MemoryScope::Global();
     }
   }
@@ -353,10 +350,7 @@ void CodeGenTileLangMetal::AddFunction(const GlobalVar &gvar,
       vty = tensor_ty->DataPtrType();
     }
     const auto *ptr = vty.as<PtrTypeObj>();
-    bool is_opaque_handle = vty.as<PrimTypeObj>() != nullptr &&
-                            vty.as_or_throw<PrimType>().MatchesCode(
-                                DLDataTypeCode::kDLOpaqueHandle);
-    if (ptr == nullptr && !is_opaque_handle) {
+    if (ptr == nullptr) {
       break;
     }
     this->stream << "  ";
@@ -392,7 +386,7 @@ void CodeGenTileLangMetal::AddFunction(const GlobalVar &gvar,
     for (size_t i = num_buffer; i < func->params.size(); ++i) {
       Var v = func->params[i];
       PrimType vty = v->ty.as_or_throw<PrimType>();
-      TVM_FFI_ICHECK(!vty.MatchesCode(DLDataTypeCode::kDLOpaqueHandle));
+      TVM_FFI_ICHECK(!vty.IsVoid());
       std::string vid = AllocVarID(v.get());
       std::ostringstream vref;
       if (vty.bits() == 32) {
@@ -483,11 +477,6 @@ void CodeGenTileLangMetal::PrintType(const PrimType &t,
   }
 
   int lanes = t.lanes();
-  if (t.MatchesCode(DLDataTypeCode::kDLOpaqueHandle)) {
-    TVM_FFI_ICHECK_EQ(lanes, 1) << "do not yet support vector types";
-    os << "void*";
-    return;
-  }
   if (t == PrimType::Bool()) {
     os << "bool";
     return;

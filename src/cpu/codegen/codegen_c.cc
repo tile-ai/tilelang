@@ -101,11 +101,6 @@ void CodeGenTileLangC::PrintType(const PrimType &t, std::ostream &os) {
     return;
   }
   int lanes = t.lanes();
-  if (t.MatchesCode(DLDataTypeCode::kDLOpaqueHandle)) {
-    ICHECK_EQ(lanes, 1) << "does not support vector types";
-    os << "void*";
-    return;
-  }
   if (t.MatchesCode(DLDataTypeCode::kDLBool) && lanes == 1) {
     os << "bool";
     return;
@@ -235,13 +230,6 @@ void CodeGenTileLangC::AddFunction(const tirx::Function &f) {
       if (const auto *prim = ptr->element_type.as<PrimTypeObj>()) {
         RegisterHandleType(v.get(), GetRef<PrimType>(prim));
       }
-      if (no_alias && !non_restrict.count(v.get())) {
-        PrintRestrict(v, stream);
-      }
-    } else if (auto prim = vty.as<PrimType>();
-               prim &&
-               prim.value().MatchesCode(DLDataTypeCode::kDLOpaqueHandle)) {
-      this->PrintType(vty, stream);
       if (no_alias && !non_restrict.count(v.get())) {
         PrintRestrict(v, stream);
       }

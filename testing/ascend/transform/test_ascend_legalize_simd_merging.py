@@ -86,7 +86,7 @@ def test_legalize_simd_merging_marks_destination_read_write():
 
     assert len(merging_calls) == 1
     call = merging_calls[0]
-    assert call.ty == ir.TupleType([])
+    assert call.ty == ir.PrimType("void")
     assert len(call.args) == 5
     destination = call.args[0]
     assert isinstance(destination, ir.Call)

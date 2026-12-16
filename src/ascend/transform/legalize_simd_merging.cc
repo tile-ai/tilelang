@@ -54,16 +54,6 @@ constexpr const char *kModeMerging = "MODE_MERGING";
 constexpr const char *kSimdOpPrefix = "tl.simd.";
 constexpr int kReadWriteAccessMask = 3;
 
-bool IsSimdVoidType(const Type &ty) {
-  if (tvm::IsVoidType(ty)) {
-    return true;
-  }
-  if (auto prim = ty.as<PrimType>()) {
-    return prim.value().IsVoid();
-  }
-  return false;
-}
-
 bool IsSimdMergingCall(const CallObj *call) {
   if (call->args.empty()) {
     return false;
@@ -106,7 +96,7 @@ private:
 
     ffi::Optional<ffi::VisitInterrupt> Visit_(const CallObj *call) final {
       if (IsSimdMergingCall(call)) {
-        ICHECK(IsSimdVoidType(call->ty))
+        ICHECK(IsPrimVoidType(call->ty))
             << "MODE_MERGING is a read-modify-write operation and requires "
                "assignment to a mutable SIMD register, for example "
                "`dst[i] = T.simd.vadds(...)`.";
@@ -154,7 +144,7 @@ private:
       args.push_back(arg);
     }
 
-    return Stmt(Evaluate(Call(VoidType(), call->op, std::move(args),
+    return Stmt(Evaluate(Call(PrimType::Void(), call->op, std::move(args),
                               call->attrs, call->ty_args, call->loc),
                          store->loc));
   }

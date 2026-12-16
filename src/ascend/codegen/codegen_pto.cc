@@ -64,18 +64,6 @@ constexpr const char *kModeMerging = "MODE_MERGING";
 constexpr const char *kModeZeroing = "MODE_ZEROING";
 constexpr const char *kSimdOpPrefix = "tl.simd.";
 
-bool IsPtoVoidType(const Type &ty) {
-  if (tvm::IsVoidType(ty)) {
-    return true;
-  }
-  if (auto prim = ty.as<PrimType>()) {
-    return prim.value().IsVoid();
-  }
-  return false;
-}
-
-bool IsPrimHandle(const PrimType &t) { return IsHandle(t); }
-
 PrimType PrimBFloat16(int lanes = 1) {
   return PrimType(DLDataTypeCode::kDLBfloat, 16, lanes);
 }
@@ -123,7 +111,7 @@ bool IsSimdOp(const CallObj *op, std::string *op_name = nullptr) {
 
 bool IsSimdMergingCall(const CallObj *op,
                        std::string *intrinsic_name = nullptr) {
-  if (!IsPtoVoidType(op->ty) || op->args.empty()) {
+  if (!tl::IsPrimVoidType(op->ty) || op->args.empty()) {
     return false;
   }
   const auto *mode = op->args.back().as<StringImmObj>();
@@ -734,7 +722,7 @@ void CheckLocalVarBuffer(const tirx::TensorVar &buffer,
          "(1,), got "
       << buffer.shape()[0];
   PrimType dtype = buffer.dtype();
-  if (is_handle || IsPrimHandle(dtype)) {
+  if (is_handle) {
     // local.var handle buffers carry mutable typed pointers (e.g. UB views).
     // They are initialized to None and receive a pointer on their first store.
     return;
@@ -2300,11 +2288,6 @@ bool CodeGenTileLangPTO::IsHandleTaggedVar(const VarObj *var) const {
   return tag.has_value() && tag.value() == "handle";
 }
 
-bool CodeGenTileLangPTO::IsHandleLocalVar(const VarObj *var,
-                                          const PrimType &dtype) const {
-  return IsPrimHandle(dtype) || IsHandleTaggedVar(var);
-}
-
 Expr CodeGenTileLangPTO::UnwrapHandleCarrierReinterpret_(
     const Expr &expr) const {
   if (const auto *call = expr.as<CallObj>();
@@ -2314,11 +2297,6 @@ Expr CodeGenTileLangPTO::UnwrapHandleCarrierReinterpret_(
         prim != nullptr && ffi::GetRef<PrimType>(prim) == PrimType::UInt(64)) {
       const Expr &src = call->args[0];
       if (src->ty.as<PtrTypeObj>() != nullptr) {
-        return src;
-      }
-      if (const auto *src_prim = src->ty.as<PrimTypeObj>();
-          src_prim != nullptr &&
-          IsPrimHandle(ffi::GetRef<PrimType>(src_prim))) {
         return src;
       }
       if (const auto *load = src.as<TensorLoadObj>()) {
@@ -2995,7 +2973,7 @@ std::string CodeGenTileLangPTO::ScalarLoad(const tirx::TensorVar &buffer,
 std::string CodeGenTileLangPTO::LocalVarStoreValue(const PrimExpr &value,
                                                    const PrimType &dtype,
                                                    bool is_handle) {
-  if (is_handle || IsPrimHandle(dtype)) {
+  if (is_handle) {
     return RemoveOutermostParentheses(
         PrintExpr_(UnwrapHandleCarrierReinterpret_(value)));
   }
@@ -3116,7 +3094,7 @@ void CodeGenTileLangPTO::EmitLocalVarInitialization_(
   if (current_function_has_gemm_) {
     // Keep authored PTO surface values (not Python ints) so AST-rewritten
     // `if` / br.assign can merge tile indices across branches.
-    if (IsVectorLocalVarDtype(dtype) || IsHandleLocalVar(buffer.get(), dtype)) {
+    if (IsVectorLocalVarDtype(dtype) || IsHandleTaggedVar(buffer.get())) {
       stream << vid << " = None\n";
     } else {
       stream << vid << " = pto.const("
@@ -3128,7 +3106,7 @@ void CodeGenTileLangPTO::EmitLocalVarInitialization_(
     return;
   }
   // Wide vector SSA; scalar values stay as PTO surface values.
-  if (IsVectorLocalVarDtype(dtype) || IsHandleLocalVar(buffer.get(), dtype)) {
+  if (IsVectorLocalVarDtype(dtype) || IsHandleTaggedVar(buffer.get())) {
     stream << vid << " = None\n";
   } else if (IsSurfaceScalarLocalVarDtype(dtype)) {
     stream << vid << " = pto.const("
@@ -5459,9 +5437,6 @@ CodeGenTileLangPTO::PtoValueInfo CodeGenTileLangPTO::AnalyzePtoValueUncached_(
     }
     if (const auto *prim = expr->ty.as<PrimTypeObj>()) {
       PrimType var_ty = ffi::GetRef<PrimType>(prim);
-      if (IsPrimHandle(var_ty)) {
-        return {PtoValueKind::kHandle, false};
-      }
       if (var_ty.IsScalar()) {
         return {PtoValueKind::kScalar, false};
       }
@@ -5517,9 +5492,6 @@ CodeGenTileLangPTO::PtoValueInfo CodeGenTileLangPTO::AnalyzePtoValueUncached_(
         source.kind == PtoValueKind::kUnknown) {
       return PtoValueInfo{PtoValueKind::kUnknown, false};
     }
-    if (IsPrimHandle(dst_ty)) {
-      return PtoValueInfo{PtoValueKind::kHandle, false};
-    }
     if (dst_ty.IsScalar()) {
       return PtoValueInfo{PtoValueKind::kScalar, false};
     }
@@ -5574,9 +5546,7 @@ CodeGenTileLangPTO::PtoValueInfo CodeGenTileLangPTO::AnalyzePtoValueUncached_(
           kind = PtoValueKind::kHandle;
         } else if (auto target_prim = expr->ty.as<PrimType>()) {
           PrimType target_ty = target_prim.value();
-          if (IsPrimHandle(target_ty)) {
-            kind = PtoValueKind::kHandle;
-          } else if (target_ty.IsScalar()) {
+          if (target_ty.IsScalar()) {
             kind = PtoValueKind::kScalar;
           } else {
             kind = PtoValueKind::kOtherVector;
@@ -5610,9 +5580,6 @@ CodeGenTileLangPTO::ClassifyOrdinaryExpr_(const Expr &expr,
   }
   if (auto prim = expr->ty.as<PrimType>()) {
     PrimType expr_ty = prim.value();
-    if (IsPrimHandle(expr_ty)) {
-      return PtoValueKind::kHandle;
-    }
     if (expr_ty.IsScalar()) {
       return PtoValueKind::kScalar;
     }
@@ -5639,7 +5606,7 @@ CodeGenTileLangPTO::ClassifyBufferLoad_(const TensorLoadObj *op) const {
       return {PtoValueKind::kVmiData, false};
     }
     const bool is_local_var = ScopeOfBuffer(buf.value()) == "local.var";
-    if (IsHandleLocalVar(buf.value().get(), load_ty)) {
+    if (IsHandleTaggedVar(buf.value().get())) {
       return {PtoValueKind::kHandle, is_local_var};
     }
     if (load_ty.IsScalar()) {
@@ -5650,7 +5617,7 @@ CodeGenTileLangPTO::ClassifyBufferLoad_(const TensorLoadObj *op) const {
   const VarObj *var = GetTensorAccessVar(op->source);
   const bool is_local_var = var != nullptr && alloc_storage_scope_.count(var) &&
                             alloc_storage_scope_.at(var).name() == "local.var";
-  if (IsHandleLocalVar(var, load_ty)) {
+  if (IsHandleTaggedVar(var)) {
     return {PtoValueKind::kHandle, is_local_var};
   }
   if (load_ty.IsScalar()) {
@@ -6507,8 +6474,7 @@ void CodeGenTileLangPTO::Dispatch_(const CallObj *op,
         reinterpret_source_kind == PtoValueKind::kHandle) {
       auto target_prim = op->ty.as<PrimType>();
       if (target_prim.has_value() &&
-          (target_prim.value() == PrimType::UInt(64) ||
-           IsPrimHandle(target_prim.value()))) {
+          target_prim.value() == PrimType::UInt(64)) {
         os << RemoveOutermostParentheses(PrintExpr_(src_any));
         return;
       }
@@ -7456,9 +7422,7 @@ void CodeGenTileLangPTO::Dispatch_(const CallObj *op,
         << "tl.simd.vsstb expects 4 or 5 arguments "
            "(src, base, packed_stride, mask[, POST_UPDATE])";
     const bool post_update = op->args.size() == 5U;
-    const bool ret_is_handle = op->ty.as<PtrTypeObj>() != nullptr ||
-                               (op->ty.as<PrimTypeObj>() != nullptr &&
-                                IsPrimHandle(op->ty.as_or_throw<PrimType>()));
+    const bool ret_is_handle = op->ty.as<PtrTypeObj>() != nullptr;
     ICHECK_EQ(ret_is_handle, post_update)
         << "tl.simd.vsstb post-update form must return a handle";
     PrimType stride_dtype = op->args[2]->ty.as_or_throw<PrimType>();
@@ -8498,18 +8462,14 @@ void CodeGenTileLangPTO::Dispatch_(const BindObj *op) {
     const auto *call = op->value.as<CallObj>();
     if (call && call->op.same_as(tirx::reinterpret_op()) &&
         !call->args[0]->ty.as<PtrTypeObj>()) {
-      auto arg_prim = call->args[0]->ty.as<PrimTypeObj>();
-      if (!arg_prim || !IsPrimHandle(ffi::GetRef<PrimType>(arg_prim))) {
-        std::string pto_space =
-            (scope.name() == "global") ? "gm" : std::string(scope.name());
-        std::string ptr_type = PointerTypeName(elem_dtype, pto_space);
-        std::string addr =
-            RemoveOutermostParentheses(PrintExpr_(call->args[0]));
-        std::string vid = AllocVarID(op->var.get());
-        PrintIndent();
-        stream << vid << " = pto.castptr(" << addr << ", " << ptr_type << ")\n";
-        return;
-      }
+      std::string pto_space =
+          (scope.name() == "global") ? "gm" : std::string(scope.name());
+      std::string ptr_type = PointerTypeName(elem_dtype, pto_space);
+      std::string addr = RemoveOutermostParentheses(PrintExpr_(call->args[0]));
+      std::string vid = AllocVarID(op->var.get());
+      PrintIndent();
+      stream << vid << " = pto.castptr(" << addr << ", " << ptr_type << ")\n";
+      return;
     }
   }
 
@@ -9007,8 +8967,7 @@ void CodeGenTileLangPTO::Dispatch_(const WhileObj *op) {
         // CANN 9.2's PTODSL can miss a while input that is reassigned in the
         // body. A bare Python name read makes a preceding if yield the scalar's
         // entry value without emitting a device operation.
-        if (carried_locals.insert(name).second &&
-            !IsHandleLocalVar(var, buffer.dtype()) &&
+        if (carried_locals.insert(name).second && !IsHandleTaggedVar(var) &&
             !FindVmiAllocSlot_(buffer, "PTO while input")) {
           PrintIndent();
           stream << name << "\n";
@@ -9262,7 +9221,7 @@ void CodeGenTileLangPTO::Dispatch_(const TensorLoadObj *op,
     }
     if (IsVectorLocalVarDtype(buffer.dtype()) ||
         IsSurfaceScalarLocalVarDtype(buffer.dtype()) ||
-        IsHandleLocalVar(buffer.get(), buffer.dtype())) {
+        IsHandleTaggedVar(buffer.get())) {
       os << LocalVarID(buffer.get());
     } else {
       LOG(FATAL) << "Unsupported PTO local.var load dtype: " << buffer.dtype();
@@ -9494,7 +9453,7 @@ void CodeGenTileLangPTO::Dispatch_(const TensorStoreObj *op) {
         << "PTO local.var store expects index 0";
     std::string vid = LocalVarID(buffer.get());
     PrimType dtype = buffer.dtype();
-    const bool is_handle = IsHandleLocalVar(buffer.get(), dtype);
+    const bool is_handle = IsHandleTaggedVar(buffer.get());
     std::string value;
     if (current_function_has_gemm_) {
       value = LocalVarStoreValue(op->value, dtype, is_handle);

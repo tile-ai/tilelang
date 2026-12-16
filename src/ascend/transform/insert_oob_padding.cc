@@ -64,14 +64,6 @@ using namespace tirx::transform;
 
 namespace {
 
-inline bool IsFloat8Type(const PrimType &ty) {
-  return ty.MatchesCode(
-      DLDataTypeCode::kDLFloat8_e3m4, DLDataTypeCode::kDLFloat8_e4m3,
-      DLDataTypeCode::kDLFloat8_e4m3b11fnuz, DLDataTypeCode::kDLFloat8_e4m3fn,
-      DLDataTypeCode::kDLFloat8_e4m3fnuz, DLDataTypeCode::kDLFloat8_e5m2,
-      DLDataTypeCode::kDLFloat8_e5m2fnuz, DLDataTypeCode::kDLFloat8_e8m0fnu);
-}
-
 // Rebuild a region expression (TensorRegion or tl.region Call) from a buffer,
 // its clamped per-axis ranges, and the access mask.
 Expr MakeRegionExpr(const Expr &orig_region, const TensorVar &buffer,

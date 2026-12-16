@@ -586,11 +586,6 @@ void CodeGenTileLangHIP::PrintType(const PrimType &t,
   }
 
   int lanes = t.lanes();
-  if (IsHandle(t)) {
-    ICHECK(t.IsScalar()) << "do not yet support vector types";
-    os << "void*";
-    return;
-  }
 
   bool fail = false;
   if (IsFloat(t)) {
@@ -1650,7 +1645,7 @@ void CodeGenTileLangHIP::Dispatch_(const CallObj *op, std::ostream &os) {
     }
   }
   if (op->op.same_as(tirx::undef_op())) {
-    if (!IsVoidType(op->ty)) {
+    if (!IsVoidType(op->ty) && !tl::IsPrimVoidType(op->ty)) {
       PrintType(op->ty, os);
       os << "{}";
     }

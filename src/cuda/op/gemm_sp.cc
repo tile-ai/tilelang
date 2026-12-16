@@ -5,6 +5,7 @@
 #include "op/gemm_sp.h"
 #include "op/gemm.h"
 #include "support/check.h"
+#include "support/prim_expr_utils.h"
 
 #include "cuda/op/builtin.h"
 #include "cuda/target_utils.h"
@@ -33,14 +34,6 @@ namespace {
 constexpr const char *kCudaMMASP = "cuda.mma.sp";
 constexpr const char *kCudaWGMMASP = "cuda.wgmma.sp";
 constexpr const char *kCudaTCGEN05SP = "cuda.tcgen05.sp";
-
-bool IsFloat8Type(const PrimType &dt) {
-  return dt.MatchesCode(
-      DLDataTypeCode::kDLFloat8_e3m4, DLDataTypeCode::kDLFloat8_e4m3,
-      DLDataTypeCode::kDLFloat8_e4m3b11fnuz, DLDataTypeCode::kDLFloat8_e4m3fn,
-      DLDataTypeCode::kDLFloat8_e4m3fnuz, DLDataTypeCode::kDLFloat8_e5m2,
-      DLDataTypeCode::kDLFloat8_e5m2fnuz, DLDataTypeCode::kDLFloat8_e8m0fnu);
-}
 
 bool CheckWGMMA(const GemmSPNode &op) {
   if (!IsSharedBuffer(op.B)) {

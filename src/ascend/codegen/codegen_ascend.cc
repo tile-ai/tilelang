@@ -33,6 +33,7 @@
 #include "ascend/op/builtin.h"
 #include "ascend/op/utils.h"
 #include "ascend/target_utils.h"
+#include "backend/common/codegen/codegen_utils.h"
 #include "op/builtin.h"
 #include "op/operator.h"
 #include "op/tl_ops.h"
@@ -52,22 +53,6 @@ namespace {
 
 constexpr const char *kModeMerging = "MODE_MERGING";
 constexpr const char *kSimdOpPrefix = "tl.simd.";
-
-bool IsPrimHandle(const PrimType &dtype) {
-  return dtype.MatchesCode(DLDataTypeCode::kDLOpaqueHandle) && !dtype.IsVoid();
-}
-
-bool IsFloat8Type(const PrimType &dtype) {
-  return dtype.MatchesCode(
-      DLDataTypeCode::kDLFloat8_e3m4, DLDataTypeCode::kDLFloat8_e4m3,
-      DLDataTypeCode::kDLFloat8_e4m3b11fnuz, DLDataTypeCode::kDLFloat8_e4m3fn,
-      DLDataTypeCode::kDLFloat8_e4m3fnuz, DLDataTypeCode::kDLFloat8_e5m2,
-      DLDataTypeCode::kDLFloat8_e5m2fnuz, DLDataTypeCode::kDLFloat8_e8m0fnu);
-}
-
-bool IsFloat4Type(const PrimType &dtype) {
-  return dtype.MatchesCode(DLDataTypeCode::kDLFloat4_e2m1fn);
-}
 
 bool IsSimdOp(const CallObj *op, std::string *op_name = nullptr) {
   if (auto call_op = op->op.as<Op>()) {
@@ -95,19 +80,9 @@ bool IsVmiOp(const CallObj *op, std::string *op_name = nullptr) {
   return false;
 }
 
-bool IsAscendVoidType(const Type &ty) {
-  if (tvm::IsVoidType(ty)) {
-    return true;
-  }
-  if (auto prim = ty.as<PrimType>()) {
-    return prim.value().IsVoid();
-  }
-  return false;
-}
-
 bool IsSimdMergingCall(const CallObj *op,
                        std::string *intrinsic_name = nullptr) {
-  if (!IsAscendVoidType(op->ty) || op->args.empty()) {
+  if (!tl::IsPrimVoidType(op->ty) || op->args.empty()) {
     return false;
   }
   const auto *mode = op->args.back().as<StringImmObj>();
@@ -515,16 +490,11 @@ void CodeGenTileLangAscend::PrintType(const PrimType &t, std::ostream &os) {
     return;
   }
   int lanes = t.lanes();
-  if (IsPrimHandle(t)) {
-    ICHECK_EQ(lanes, 1) << "does not support vector types for handles";
-    os << "void*";
-    return;
-  }
 
   // Packed fp4 pair (float4_e2m1fnx2, 8 bits = 1 byte) is the C storage and
   // pointer element type `float4_e2m1x2_t` in all modes; a SimdVF FP4 vector
   // register is `float4_e2m1fnx512` (2048 bits -> `vector_f4e2m1x2`).
-  if (IsFloat4Type(t) && lanes == 2) {
+  if (IsFloat4E2M1FN(t) && lanes == 2) {
     os << "float4_e2m1x2_t";
     return;
   }
@@ -562,7 +532,7 @@ void CodeGenTileLangAscend::PrintType(const PrimType &t, std::ostream &os) {
         return;
       }
     }
-    if (IsFloat8Type(t) && (lanes == 2 || lanes == 4 || lanes == 8)) {
+    if (IsFloat8(t) && (lanes == 2 || lanes == 4 || lanes == 8)) {
       os << GetAscendFP8Type(t);
       return;
     }
@@ -589,11 +559,11 @@ void CodeGenTileLangAscend::PrintType(const PrimType &t, std::ostream &os) {
   } else if (t.MatchesElementType(DLDataTypeCode::kDLBfloat, 16)) {
     os << "bfloat16_t";
     return;
-  } else if (IsFloat8Type(t)) {
+  } else if (IsFloat8(t)) {
     os << (IsInsideSimtVF() ? GetAscendFP8ScalarValueType(t)
                             : GetAscendFP8Type(t));
     return;
-  } else if (IsFloat4Type(t)) {
+  } else if (IsFloat4E2M1FN(t)) {
     os << "float4_e2m1x2_t";
     return;
   } else if (tl::IsIntType(t) || tl::IsUIntType(t)) {
@@ -644,19 +614,9 @@ bool CodeGenTileLangAscend::IsHandleTaggedVar(const VarObj *var) const {
   return tag.has_value() && tag.value() == "handle";
 }
 
-bool CodeGenTileLangAscend::IsHandleLocalVar(const VarObj *var,
-                                             const PrimType &dtype) const {
-  return IsPrimHandle(dtype) || IsHandleTaggedVar(var);
-}
-
 bool CodeGenTileLangAscend::IsHandleExpr(const Expr &expr) const {
   if (expr->ty.as<PtrTypeObj>() != nullptr) {
     return true;
-  }
-  if (const auto *prim = expr->ty.as<PrimTypeObj>()) {
-    if (IsPrimHandle(ffi::GetRef<PrimType>(prim))) {
-      return true;
-    }
   }
   if (const auto *load = expr.as<TensorLoadObj>()) {
     if (const auto *buf_var = load->source.as<VarObj>()) {
@@ -971,7 +931,7 @@ CodeGenTileLangAscend::CollectVFCaptures(const RegionStmtObj *op) const {
       ICHECK(dtype.lanes() == 1 &&
              (tl::IsIntType(dtype) || tl::IsUIntType(dtype) ||
               dtype.MatchesCode(DLDataTypeCode::kDLFloat) ||
-              IsPrimHandle(dtype) || tl::IsBoolType(dtype)))
+              tl::IsBoolType(dtype)))
           << block_name << " capture variable `" << var
           << "` has unsupported dtype `" << dtype
           << "`. Only scalar int/uint/float/bool/handle are supported.";
@@ -1124,8 +1084,7 @@ void CodeGenTileLangAscend::EmitVFFunction(const RegionStmtObj *op,
             has_elem_dtype = true;
           }
         }
-        if ((has_elem_dtype && IsHandleLocalVar(v.get(), elem_dtype)) ||
-            (!has_elem_dtype && IsHandleTaggedVar(v.get()))) {
+        if (IsHandleTaggedVar(v.get())) {
           decl_stream << "__ubuf__ void*";
         } else if (has_elem_dtype) {
           PrintType(elem_dtype, decl_stream);
@@ -1653,11 +1612,7 @@ bool CodeGenTileLangAscend::EmitSimdMergingCall(const CallObj *op,
   ICHECK_GE(op->args.size(), 3)
       << "Legalized MODE_MERGING call must contain a destination, operands, "
          "and mode";
-  const bool arg0_is_handle =
-      op->args[0]->ty.as<PtrTypeObj>() != nullptr ||
-      (op->args[0]->ty.as<PrimTypeObj>() != nullptr &&
-       IsPrimHandle(op->args[0]->ty.as_or_throw<PrimType>()));
-  ICHECK(arg0_is_handle)
+  ICHECK(op->args[0]->ty.as<PtrTypeObj>() != nullptr)
       << "Legalized MODE_MERGING destination must be a pointer";
   PrimType dtype = op->args[1]->ty.as_or_throw<PrimType>();
   std::string resolved_name =
@@ -2296,9 +2251,7 @@ void CodeGenTileLangAscend::Dispatch_(const CallObj *op, std::ostream &os) {
           ptr_ty->scope.name() == "global" && op->args.size() == 1U) {
         if (const auto *load = op->args[0].as<TensorLoadObj>()) {
           if (const auto *buf_var = load->source.as<VarObj>();
-              IsHandleTaggedVar(buf_var) ||
-              (load->ty.as<PrimTypeObj>() != nullptr &&
-               IsPrimHandle(load->ty.as_or_throw<PrimType>()))) {
+              IsHandleTaggedVar(buf_var)) {
             PrintExpr(op->args[0], os);
             return;
           }
@@ -2498,8 +2451,9 @@ void CodeGenTileLangAscend::Dispatch_(const CallObj *op, std::ostream &os) {
       // `float4_e2m1x2_t`. Handle only after the local-vreg / L0-L1 cases,
       // since a fp4 SIMD register slot must still use the register-index
       // addressing below.
-      bool is_fp4_ptr = IsFloat4Type(load_dtype) && load->indices.size() == 1 &&
-                        !is_local_var && !is_local_vreg && !needs_ptr_arith;
+      bool is_fp4_ptr = IsFloat4E2M1FN(load_dtype) &&
+                        load->indices.size() == 1 && !is_local_var &&
+                        !is_local_vreg && !needs_ptr_arith;
       if (is_local_var) {
         os << "(&(" << GetVarID(buf_var) << "))";
       } else if (is_local_vreg) {
@@ -2525,7 +2479,7 @@ void CodeGenTileLangAscend::Dispatch_(const CallObj *op, std::ostream &os) {
           // its packed-byte offset by the lane count.  L0/L1 pointers need the
           // same scalar-byte recovery as GM/UB pointers below; otherwise this
           // prints invalid pointer arithmetic such as `ptr + int2(...)`.
-          if (IsFloat4Type(load_dtype) && idx.ty().lanes() > 1) {
+          if (IsFloat4E2M1FN(load_dtype) && idx.ty().lanes() > 1) {
             const auto *ramp = idx.as<prim::RampObj>();
             ICHECK(ramp)
                 << "Expected a Ramp index for packed fp4 L0/L1 access, got "
@@ -2979,9 +2933,7 @@ void CodeGenTileLangAscend::Dispatch_(const CallObj *op, std::ostream &os) {
   else if (op->op.same_as(tl::simd_vsstb())) {
     ICHECK(op->args.size() == 4 || op->args.size() == 5);
     bool post_update = op->args.size() == 5;
-    const bool ret_is_handle = op->ty.as<PtrTypeObj>() != nullptr ||
-                               (op->ty.as<PrimTypeObj>() != nullptr &&
-                                IsPrimHandle(op->ty.as_or_throw<PrimType>()));
+    const bool ret_is_handle = op->ty.as<PtrTypeObj>() != nullptr;
     ICHECK_EQ(ret_is_handle, post_update);
     PrimType dtype = tl::ElementOf(op->args[0]->ty.as_or_throw<PrimType>());
     // Capture operands first so SSA temporaries (e.g. from reinterpret) are
@@ -3298,7 +3250,7 @@ void CodeGenTileLangAscend::Dispatch_(const TensorStoreObj *op) {
     bool is_local_var_scope = buffer_scope == "local.var" ||
                               (scope_it != alloc_storage_scope_.end() &&
                                scope_it->second.name() == "local.var");
-    if (is_local_var_scope && IsHandleLocalVar(buf_var, element_dtype)) {
+    if (is_local_var_scope && IsHandleTaggedVar(buf_var)) {
       ICHECK_EQ(op->indices.size(), 1U);
       Expr unwrapped = UnwrapHandleCarrierReinterpret_(op->value);
       SSAOperationScope ssa_scope(this);
@@ -3693,7 +3645,7 @@ void CodeGenTileLangAscend::DispatchAllocTensorAscend_(const BindObj *op,
     ICHECK_EQ(tensor_ty->ConstantAllocationSize().value_or(0), 1)
         << "local.var should be scalar";
     PrimType dtype = tensor_ty->dtype;
-    const bool is_handle = IsHandleLocalVar(buffer.get(), dtype);
+    const bool is_handle = IsHandleTaggedVar(buffer.get());
     std::string vid = AllocVarID(buffer.get());
     ffi::Optional<Expr> init;
     if (!is_handle) {
@@ -3919,7 +3871,7 @@ inline void PrintConst(const FloatImmObj *op, std::ostream &os,
     return;
   }
   // Type code is kFloat8_e5m2 or kE4M4Float
-  if (IsFloat8Type(dtype) || IsFloat4Type(dtype)) {
+  if (IsFloat8(dtype) || IsFloat4E2M1FN(dtype)) {
     p->PrintType(dtype, os);
     os << '(' << std::hexfloat << op->value << 'f';
     os << "/*" << std::scientific << op->value << "*/";

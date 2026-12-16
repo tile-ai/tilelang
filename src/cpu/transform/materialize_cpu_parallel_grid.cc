@@ -527,8 +527,6 @@ std::optional<size_t> FullRewriteScope(const TensorStore &op,
   // Sub-byte storage may be packed, and non-power-of-two elements may have
   // ABI padding. Their logical bit counts do not prove physical capacity.
   if (alloc_ty->dtype.bits() < 8 || dest_ty->dtype.bits() < 8 ||
-      alloc_ty->dtype.MatchesCode(DLDataTypeCode::kDLOpaqueHandle) ||
-      dest_ty->dtype.MatchesCode(DLDataTypeCode::kDLOpaqueHandle) ||
       allocation_bits <= 0 || element_bits <= 0 ||
       (allocation_bits & (allocation_bits - 1)) != 0 ||
       (element_bits & (element_bits - 1)) != 0) {

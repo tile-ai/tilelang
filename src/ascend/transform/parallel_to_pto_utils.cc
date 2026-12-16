@@ -54,8 +54,6 @@ bool IsSupportedLoopVarDType(PrimType dtype) {
   return dtype == PrimType::Int(32) || dtype == PrimType::Int(64);
 }
 
-bool IsSignedIntType(PrimType dtype) { return tl::IsIntType(dtype); }
-
 bool IsIntOrUIntType(PrimType dtype) {
   return tl::IsIntType(dtype) || tl::IsUIntType(dtype);
 }
@@ -1420,11 +1418,11 @@ PlanVectorValueCast(PrimType from, PrimType to, const CastContext &context,
           {VectorCastOp::kIntegerReinterpret, from, to, "", ""});
       return CastPlan{plan};
     }
-    if (IsSignedIntType(from) == IsSignedIntType(to)) {
+    if (tl::IsIntType(from) == tl::IsIntType(to)) {
       plan.steps.push_back({VectorCastOp::kIntegerExtend, from, to, "", ""});
       return CastPlan{plan};
     }
-    const PrimType intermediate = IsSignedIntType(from)
+    const PrimType intermediate = tl::IsIntType(from)
                                       ? PrimType::Int(to.bits())
                                       : PrimType::UInt(to.bits());
     plan.steps.push_back(

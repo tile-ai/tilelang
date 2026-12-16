@@ -62,15 +62,25 @@ inline bool IsBoolType(const PrimType &ty) {
   return ty.MatchesCode(DLDataTypeCode::kDLBool);
 }
 
-inline bool IsFloatType(const PrimType &ty) {
+inline bool IsFloat8Type(const PrimType &ty) {
   return ty.MatchesCode(
-      DLDataTypeCode::kDLFloat, DLDataTypeCode::kDLBfloat,
       DLDataTypeCode::kDLFloat8_e3m4, DLDataTypeCode::kDLFloat8_e4m3,
       DLDataTypeCode::kDLFloat8_e4m3b11fnuz, DLDataTypeCode::kDLFloat8_e4m3fn,
       DLDataTypeCode::kDLFloat8_e4m3fnuz, DLDataTypeCode::kDLFloat8_e5m2,
-      DLDataTypeCode::kDLFloat8_e5m2fnuz, DLDataTypeCode::kDLFloat8_e8m0fnu,
-      DLDataTypeCode::kDLFloat6_e2m3fn, DLDataTypeCode::kDLFloat6_e3m2fn,
-      DLDataTypeCode::kDLFloat4_e2m1fn);
+      DLDataTypeCode::kDLFloat8_e5m2fnuz, DLDataTypeCode::kDLFloat8_e8m0fnu);
+}
+
+inline bool IsFloatType(const PrimType &ty) {
+  return IsFloat8Type(ty) ||
+         ty.MatchesCode(DLDataTypeCode::kDLFloat, DLDataTypeCode::kDLBfloat,
+                        DLDataTypeCode::kDLFloat6_e2m3fn,
+                        DLDataTypeCode::kDLFloat6_e3m2fn,
+                        DLDataTypeCode::kDLFloat4_e2m1fn);
+}
+
+inline bool IsPrimVoidType(const Type &ty) {
+  const auto *pt = ty.as<PrimTypeObj>();
+  return pt != nullptr && ffi::GetRef<PrimType>(pt).IsVoid();
 }
 
 inline bool IsHandleType(const Type &ty) {

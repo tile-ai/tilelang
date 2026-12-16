@@ -753,8 +753,9 @@ void CodeGenC::PrintCallExtern(Type ret_type, ffi::String global_symbol,
                                bool skip_first_arg,
                                std::ostream &os) { // NOLINT(*)
   const auto *ret_ptr = ret_type.as<PtrTypeObj>();
-  bool cast_pointer_return =
-      ret_ptr != nullptr && !IsVoidType(ret_ptr->element_type);
+  bool cast_pointer_return = ret_ptr != nullptr &&
+                             !IsVoidType(ret_ptr->element_type) &&
+                             !tl::IsPrimVoidType(ret_ptr->element_type);
   if (cast_pointer_return) {
     os << "((";
     PrintType(ret_type, os);

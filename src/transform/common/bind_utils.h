@@ -30,14 +30,12 @@ inline bool IsReplayableScalarBind(const Stmt &stmt,
   }
   auto var_ty = bind->var->ty.as<PrimType>();
   if (!var_ty.has_value() || !var_ty.value().IsScalar() ||
-      var_ty.value().IsVoid() ||
-      var_ty.value().MatchesCode(DLDataTypeCode::kDLOpaqueHandle)) {
+      var_ty.value().IsVoid()) {
     return false;
   }
   auto val_ty = bind->value->ty.as<PrimType>();
   if (!val_ty.has_value() || !val_ty.value().IsScalar() ||
-      val_ty.value().IsVoid() ||
-      val_ty.value().MatchesCode(DLDataTypeCode::kDLOpaqueHandle)) {
+      val_ty.value().IsVoid()) {
     return false;
   }
   // A bind value that carries a side effect (e.g. an atomic RMW returning the

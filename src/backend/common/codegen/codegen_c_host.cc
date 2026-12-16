@@ -68,8 +68,7 @@ inline bool IsOpaqueHostPtr(const PtrTypeObj *ptr) {
         dt.code == DLDataTypeCode::kDLUInt) {
       return dt.bits != 8 && dt.bits != 16 && dt.bits != 32 && dt.bits != 64;
     }
-    if (dt.code == DLDataTypeCode::kDLBool ||
-        dt.code == DLDataTypeCode::kDLOpaqueHandle) {
+    if (dt.code == DLDataTypeCode::kDLBool) {
       return false;
     }
     return true;
@@ -205,11 +204,6 @@ void CodeGenCHost::PrintType(const PrimType &t, std::ostream &os) { // NOLINT(*)
     return;
   }
   int lanes = t.lanes();
-  if (t.MatchesCode(DLDataTypeCode::kDLOpaqueHandle)) {
-    ICHECK_EQ(lanes, 1) << "does not support vector types";
-    os << "void*";
-    return;
-  }
   if (t.MatchesCode(DLDataTypeCode::kDLBool) && lanes == 1) {
     os << "bool";
     return;
@@ -435,13 +429,10 @@ void CodeGenCHost::PrintCallPacked(const CallObj *op, std::ostream &os) {
 
   CheckRuntimeStatus(call_expr, scratch_result);
 
-  if (!IsVoidType(op->ty) &&
-      !(op->ty.as<PrimType>() && op->ty.as_or_throw<PrimType>().IsVoid())) {
+  if (!IsVoidType(op->ty) && !tl::IsPrimVoidType(op->ty)) {
     PrintType(op->ty, os << "((");
     auto type = op->ty.as<PrimType>();
-    bool is_ptr =
-        op->ty.as<PtrTypeObj>() != nullptr ||
-        (type && type.value().MatchesCode(DLDataTypeCode::kDLOpaqueHandle));
+    bool is_ptr = op->ty.as<PtrTypeObj>() != nullptr;
     os << ")" << result << "->"
        << (is_ptr ? "v_ptr"
            : type && type.value().MatchesCode(DLDataTypeCode::kDLFloat)
