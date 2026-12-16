@@ -462,10 +462,14 @@ void TVMFFIABIBuilder::BindDLTensors(
     PrimExpr ndim_ok = (a_ndim == v_ndim);
     std::ostringstream ndim_msg;
     ndim_msg << "kernel " << kernel_nm << " input " << buf_nm
-             << " ndim mismatch, expected " << buffer->shape.size();
-    init_nest_.emplace_back(
-        AssertStmt(Or(is_null, ndim_ok), StringImm("RuntimeError"),
-                   Array<StringImm>({StringImm(ndim_msg.str())})));
+             << " ndim mismatch";
+    // The host renderer can append the ranks only for a bare equality.
+    if (!is_used) {
+      ndim_msg << ", expected " << buffer->shape.size();
+    }
+    init_nest_.emplace_back(AssertStmt(
+        is_used ? ndim_ok : Or(is_null, ndim_ok), StringImm("RuntimeError"),
+        Array<StringImm>({StringImm(ndim_msg.str())})));
     // type checks
     // Guard all dtype field loads by `is_null` using if_then_else
     PrimExpr v_type_code = tvm::if_then_else(
