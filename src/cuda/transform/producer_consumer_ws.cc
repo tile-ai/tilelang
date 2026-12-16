@@ -598,6 +598,63 @@ static bool IsSkippableLocalStoreStmt(const Stmt &stmt) {
   return skippable;
 }
 
+// Same idea for an independent accumulator fill: `T.clear(acc)` between the
+// producer copy and the first consumer wait lowers to `T.fill` on a local
+// fragment. It is not producer-movable, but it can stay in the consumer
+// while the scalar bindings behind it (e.g. `page = table[idx]`) are still
+// collected for the producer; declining warp specialization for the whole
+// block over the fill loses the TMA loads. Only fills whose destination is
+// fragment/local and whose value/region expressions are free of calls and
+// shared-buffer loads qualify, so every access is tracked by
+// LocalAccessSummary (which already records a fill's write and its
+// value/region reads) and checked by the same conflict gates as a kept
+// store. A shared/global destination does not qualify: reordering a shared
+// write against the producer is outside those gates.
+static bool IsSkippableLocalFillStmt(const Stmt &stmt) {
+  const auto *eval = stmt.as<EvaluateNode>();
+  if (eval == nullptr) {
+    return false;
+  }
+  const auto *call = eval->value.as<CallNode>();
+  if (call == nullptr) {
+    return false;
+  }
+  auto tile_op = ParseOperator(GetRef<Call>(call));
+  if (!tile_op.defined()) {
+    return false;
+  }
+  const auto *fill = tile_op.as<FillNode>();
+  if (fill == nullptr) {
+    return false;
+  }
+  if (!IsFragmentBuffer(fill->dst) && !IsLocalBuffer(fill->dst, true)) {
+    return false;
+  }
+  bool skippable = true;
+  auto check_expr = [&](const PrimExpr &expr) {
+    PostOrderVisit(expr, [&](const ObjectRef &node) {
+      if (!skippable) {
+        return;
+      }
+      if (node.as<CallNode>()) {
+        skippable = false;
+        return;
+      }
+      if (const auto *ld = node.as<BufferLoadNode>()) {
+        if (IsSharedBuffer(ld->buffer)) {
+          skippable = false;
+        }
+      }
+    });
+  };
+  check_expr(fill->value);
+  for (const auto &range : fill->region) {
+    check_expr(range->min);
+    check_expr(range->extent);
+  }
+  return skippable;
+}
+
 // True when two tracked local/fragment access summaries conflict: a write in
 // one against a read or write of the same storage in the other. Read/read is
 // not a conflict. Storage is identified by the buffer's data Var, not the
@@ -1694,7 +1751,8 @@ private:
           movable_probe_live.AddUses(summary);
           continue;
         }
-        if (IsSkippableLocalStoreStmt(consumer_compute_stmts[ci])) {
+        if (IsSkippableLocalStoreStmt(consumer_compute_stmts[ci]) ||
+            IsSkippableLocalFillStmt(consumer_compute_stmts[ci])) {
           keep_in_consumer[ci] = true;
           continue;
         }

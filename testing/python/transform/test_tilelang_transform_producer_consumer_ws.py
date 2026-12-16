@@ -1471,6 +1471,97 @@ def test_tiled_ws_shared_index_conflict_declines_ws():
         tilelang.lower(func, target=target)
 
 
+def guarded_page_table_gather_clear_acc():
+    """Guarded gather with an accumulator clear between copy and GEMM."""
+
+    @T.prim_func
+    def main(
+        pages: T.Tensor((8, 64, 64), T.float16),
+        ids: T.Tensor((4,), T.int32),
+        table: T.Tensor((8,), T.int32),
+        out: T.Tensor((4, 64, 64), T.float32),
+        seen: T.Tensor((1,), T.int32),
+    ):
+        with T.Kernel(1, threads=128):
+            tile = T.alloc_shared((64, 64), T.float16)
+            acc = T.alloc_fragment((64, 64), T.float32)
+            valid = T.alloc_var(T.int32)
+            valid = 0
+            for k in T.Pipelined(4, num_stages=2):
+                idx = ids[k]
+                if idx >= 0:
+                    valid = 1
+                    page = table[idx]
+                    T.copy(pages[page, :, :], tile)
+                    T.clear(acc)
+                    T.gemm(tile, tile, acc)
+                    T.copy(acc, out[k, :, :])
+            if T.get_thread_binding() == 0:
+                seen[0] = valid
+
+    return main
+
+
+def guarded_page_table_gather_fill_conflict():
+    """Guarded gather whose page binding reads the buffer a fill writes."""
+
+    @T.prim_func
+    def main(
+        pages: T.Tensor((8, 64, 64), T.float16),
+        ids: T.Tensor((4,), T.int32),
+        table: T.Tensor((8,), T.int32),
+        out: T.Tensor((4, 64, 64), T.float16),
+    ):
+        with T.Kernel(1, threads=128):
+            tile = T.alloc_shared((64, 64), T.float16)
+            state = T.alloc_local((1,), T.int32)
+            state[0] = 0
+            for k in T.Pipelined(4, num_stages=2):
+                idx = ids[k]
+                if idx >= 0:
+                    T.fill(state, 1)
+                    page = table[state[0]]
+                    T.copy(pages[page, :, :], tile)
+                    T.copy(tile, out[k, :, :])
+
+    return main
+
+
+@tilelang.testing.requires_cuda
+def test_tiled_ws_accumulator_clear_keeps_ws_and_tma():
+    """An independent accumulator clear must not decline warp specialization.
+
+    Regression test for the #5349 follow-up: `T.clear(acc)` between the
+    guarded page copy and the first GEMM lowers to a `T.fill` on a local
+    fragment. The prefix scan could neither move it to the producer nor
+    skip it, and since the producer needs the page binding the pass
+    declined warp specialization for the whole block, losing the TMA
+    loads. The fill now stays in the consumer while the page binding
+    moves to the producer. A fill that writes state the page binding
+    reads must still decline instead of moving the binding past it.
+    """
+    func = guarded_page_table_gather_clear_acc()
+    script = _producer_consumer_ws_script(func)
+    consumer_branch = _find_after(script, "else:")
+    page_bind = _find_after(script, "page: T.int32 = table[idx]")
+    producer_guard = _find_after(script, "if idx >= 0:")
+    producer_tma = _find_after(script, "T.tma_copy(")
+    fill = _find_after(script, "T.fill(")
+    assert script.count("T.fill(") == 1
+    assert producer_guard < page_bind < producer_tma < consumer_branch < fill
+
+    target = tvm.target.Target({"kind": "cuda", "arch": "sm_100a"})
+    with target:
+        artifact = tilelang.lower(func, target=target)
+    assert "tl::tma_load(" in artifact.kernel_source
+
+    conflict = guarded_page_table_gather_fill_conflict()
+    conflict_script = _producer_consumer_ws_script(conflict)
+    assert "kWarpSpecializationScope" not in conflict_script
+    with target:
+        tilelang.lower(conflict, target=target)
+
+
 def _wide_linear_reduce_kernel(rows, mids, width, batches, rows_per_batch, dtype, num_stages=2):
     """A grad_w-style batched reduction: each pipelined iteration TMA-loads a
     (rows_per_batch, width) slice (fixed middle index, strided rows) into a
