@@ -61,5 +61,26 @@ def test_gqa_decode_varlen_logits_with_descending_block_maxima():
     torch.testing.assert_close(scores, pooled_weights.to(scores.dtype))
 
 
+@tilelang.testing.requires_cuda
+def test_gqa_decode_varlen_logits_with_empty_segment_and_sink():
+    heads, kv_heads, head_dim = 32, 8, 128
+    q = torch.randn((2, heads, head_dim), device="cuda", dtype=torch.float16)
+    k = torch.randn((1, kv_heads, head_dim), device="cuda", dtype=torch.float16)
+    v = torch.randn((1, kv_heads, head_dim), device="cuda", dtype=torch.float16)
+    # The first segment holds no key, the second holds one.
+    offsets = torch.tensor([0, 0, 1], device="cuda", dtype=torch.int32)
+    sink = torch.full((heads,), 0.0, device="cuda")
+
+    decode = example_gqa_decode_varlen_logits.flashattn(2, heads, kv_heads, 1, 1, head_dim, True)
+    output, scores = decode(q, k, v, offsets, sink)
+    expected, weights = example_gqa_decode_varlen_logits.ref_attention(
+        q, k.transpose(0, 1).unsqueeze(0), v.transpose(0, 1).unsqueeze(0), offsets[1:], heads, sink
+    )
+
+    # The kernel returns float16, so compare at the example's own tolerance.
+    torch.testing.assert_close(output.float(), expected.float(), atol=1e-2, rtol=1e-2)
+    torch.testing.assert_close(scores.float(), weights.float(), atol=1e-2, rtol=1e-2)
+
+
 if __name__ == "__main__":
     tilelang.testing.main()

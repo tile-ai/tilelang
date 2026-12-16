@@ -128,7 +128,9 @@ def flashattn(
             for h, k in T.Parallel(block_H, math.ceil(max_seqlen_kv / block_N)):
                 S_shared[h, k] = T.exp2((S_shared[h, k] - scores_max[h]) * scale) / logsum[h]
                 if has_sink:
-                    S_shared[h, k] *= scores_scale[h]
+                    # The pooled-score difference is -inf - (-inf) for an empty
+                    # segment. All probability mass belongs to the sink.
+                    S_shared[h, k] = T.if_then_else(scores_max[h] > -T.infinity(accum_dtype), S_shared[h, k] * scores_scale[h], 0)
             T.copy(acc_o[:valid_block_H, :], O_shared)
             T.copy(O_shared, Output[bid, hid * valid_block_H : (hid + 1) * valid_block_H, :])
             T.copy(S_shared, S_shared_cast)
