@@ -700,11 +700,6 @@ void CodeGenTileLangAscend::AddFunction(const PrimFunc &f) {
   bool no_alias = f->HasNonzeroAttr(tirx::attr::kNoAlias);
   const bool replicate_args = f->HasNonzeroAttr(tl::ascend_abi::kReplicateArgs);
   std::vector<std::string> abi_names;
-  if (replicate_args) {
-    for (size_t i = 0; i < f->params.size(); ++i) {
-      abi_names.push_back(name_supply_->FreshName("tl_abi_arg"));
-    }
-  }
 
   this->PrintFuncPrefix(stream);
   CodeGenC::PrintType(f->ret_type, stream);
@@ -747,7 +742,11 @@ void CodeGenTileLangAscend::AddFunction(const PrimFunc &f) {
     } else {
       CodeGenC::PrintType(GetType(v), stream);
     }
-    stream << ' ' << (replicate_args ? abi_names[i] : vid);
+    if (replicate_args) {
+      vid = name_supply_->FreshName("tl_abi_arg");
+      abi_names.push_back(vid);
+    }
+    stream << ' ' << vid;
   }
   stream << ") {\n";
   this->PreFunctionBody(f);

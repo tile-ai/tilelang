@@ -734,14 +734,12 @@ AscendModuleNode::GetFunction(const ffi::String &name) {
   FunctionInfo info = function_info.value();
   TVM_FFI_CHECK(info->arg_extra_tags.empty(), RuntimeError)
       << "Ascend runtime does not support extra kernel argument tags";
-  ffi::Array<ffi::String> grid_tags;
-  bool replicate = false;
-  for (const auto &tag : info->launch_param_tags) {
-    if (tag == tl::ascend_abi::kReplicateArgs) {
-      replicate = true;
-    } else {
-      grid_tags.push_back(tag);
-    }
+  // ExtractAscendFuncInfo appends the ABI marker after all grid tags.
+  auto grid_tags = info->launch_param_tags;
+  const bool replicate =
+      !grid_tags.empty() && grid_tags.back() == tl::ascend_abi::kReplicateArgs;
+  if (replicate) {
+    grid_tags.pop_back();
   }
 #if TILELANG_ASCEND_PROFILER
   if (auto *profiler = AscendProfiler::GetIfEnabled()) {

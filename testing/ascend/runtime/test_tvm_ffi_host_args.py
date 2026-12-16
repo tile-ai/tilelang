@@ -65,10 +65,11 @@ def test_tvm_ffi_packs_mixed_width_scalars() -> None:
 
 
 @pytest.mark.parametrize("rows", [1, 8])
-def test_tvm_ffi_dynamic_grid(rows: int) -> None:
+@pytest.mark.parametrize("replicate", [False, True])
+def test_tvm_ffi_dynamic_grid(rows: int, replicate: bool) -> None:
     require_npu()
     kernel = tilelang.compile(
-        dynamic_grid_kernel,
+        dynamic_grid_kernel.with_attr("tl.ascend_replicate_args", True) if replicate else dynamic_grid_kernel,
         out_idx=-1,
         target="ascend",
         execution_backend="tvm_ffi",
@@ -119,7 +120,6 @@ def test_tvm_ffi_mixed_core_argument_copies(replicate: bool) -> None:
     vector_out = torch.zeros((64, 64), dtype=torch.int64, device="npu")
     add, wide = -17, (1 << 40) + 3
     kernel(source, cube_out, vector_out, add, wide)
-    torch.npu.synchronize()
     # Each scalar output has a separate GM cache line on every physical core.
     indices = torch.arange(64, dtype=torch.int64)
     torch.testing.assert_close(cube_out.cpu()[:, 0], wide + indices[:32] + add)
