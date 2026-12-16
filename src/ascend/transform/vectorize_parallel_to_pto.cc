@@ -143,19 +143,14 @@ private:
     // are rejected there, and opaque calls are already excluded
     // from addresses.
     static const std::set<std::string> kDiscardable = {
-        "tl.vmi.vload",
-        "tl.vmi.vbrc",
-        "tl.vmi.vci",
-        "tl.vmi.vadd",
-        "tl.vmi.vsub",
-        "tl.vmi.vmul",
-        "tl.vmi.vdiv",
-        "tl.vmi.vabs",
-        "tl.vmi.vexp",
-        "tl.vmi.vln",
-        "tl.vmi.vsqrt",
-        "tl.vmi.vcvt",
-        "tl.vmi.vinterpret_cast",
+        "tl.vmi.vload",  "tl.vmi.vbrc",
+        "tl.vmi.vci",    "tl.vmi.vadd",
+        "tl.vmi.vsub",   "tl.vmi.vmul",
+        "tl.vmi.vdiv",   "tl.vmi.vabs",
+        "tl.vmi.vexp",   "tl.vmi.vln",
+        "tl.vmi.vsqrt",  "tl.vmi.vmax",
+        "tl.vmi.vmin",   "tirx.reinterpret",
+        "tl.vmi.vcvt",   "tl.vmi.vinterpret_cast",
         "tl.access_ptr",
     };
     bool discardable = true;
@@ -836,15 +831,20 @@ private:
           << "[VectorizeParallelToPTO] internal error: non-Op call passed "
              "Verify: "
           << expr;
+      PrimExpr a = ConvertExpr(call->args[0], pre);
+      if (a.dtype().lanes() == 1) {
+        return Call(expr.dtype(), call->op, {a});
+      }
+      if (call->op.same_as(builtin::reinterpret())) {
+        return EmitBind("reinterpret",
+                        Call(VectorDType(expr.dtype(), lanes_), call->op, {a}),
+                        pre);
+      }
       auto it = kUnaryMap.find(call_op.value()->name);
       ICHECK(it != kUnaryMap.end())
           << "[VectorizeParallelToPTO] internal error: call passed Verify "
              "without a VMI mapping: "
           << call_op.value()->name;
-      PrimExpr a = ConvertExpr(call->args[0], pre);
-      if (a.dtype().lanes() == 1) {
-        return Call(expr.dtype(), call->op, {a});
-      }
       return EmitBind(it->second,
                       Call(VectorDType(expr.dtype().element_of(), lanes_),
                            VmiOp(it->second), {a, mask_var_}),
@@ -895,6 +895,18 @@ private:
         ICHECK_EQ(current.dtype().element_of(), step.from)
             << "[VectorizeParallelToPTO] internal error: Cast step expects "
             << step.from << ", got " << current.dtype().element_of();
+        if (step.op == pto_analysis::VectorCastOp::kClampToInt8) {
+          auto bound = [&](const char *op, int value) {
+            return EmitBind(
+                op,
+                Call(current.dtype(), VmiOp(op),
+                     {current, IntImm(step.from, value), mask_var_}),
+                pre);
+          };
+          current = bound("vmax", -128);
+          current = bound("vmin", 127);
+          continue;
+        }
         Map<String, ObjectRef> attrs;
         attrs.Set("to_dtype", StringImm(TvmDtypeName(step.to)));
         PrimExpr call;

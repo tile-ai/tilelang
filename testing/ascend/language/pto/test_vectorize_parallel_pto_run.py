@@ -762,7 +762,7 @@ def _sub_1d_dtype(n, lanes, dtype):
 # ---------------------------------------------------------------------------
 
 
-def _narrow_kernel(n, lanes, to_dtype):
+def _narrow_kernel(n, lanes, to_dtype, **options):
     p = _vl_padded(n, lanes)
 
     @T.prim_func
@@ -773,7 +773,7 @@ def _narrow_kernel(n, lanes, to_dtype):
             T.copy(A, a_ub)
             with T.SimdVF(lanes=lanes):
                 for i in T.Parallel(n):
-                    c_ub[i] = T.cast(a_ub[i], to_dtype)
+                    c_ub[i] = T.cast(a_ub[i], to_dtype, **options)
             T.copy(c_ub, C)
 
     return main
@@ -801,7 +801,7 @@ def test_narrow_cast_f16_boundary_values(npu):
     n = 256
     x = torch.zeros(n, dtype=torch.float32)
     x[: len(values)] = torch.tensor(values, dtype=torch.float32)
-    kernel = tilelang.compile(_narrow_kernel(n, 128, "float16"), target="pto", out_idx=-1)
+    kernel = tilelang.compile(_narrow_kernel(n, 128, "float16", sat=False), target="pto", out_idx=-1)
     line = [ln.strip() for ln in kernel.get_kernel_source().split("\n") if "vmi.vcvt(" in ln and "=" in ln][0]
     assert "to_dtype=pto.f16" in line, line
     assert 'rounding="R"' in line, line
@@ -819,11 +819,9 @@ def test_narrow_cast_f16_boundary_values(npu):
 
 
 @pytest.mark.pto
-def test_narrow_cast_bf16_boundary_values(npu):
+@pytest.mark.parametrize("saturate", [True, False])
+def test_narrow_cast_bf16_boundary_values(npu, saturate):
     _require_npu_runtime()
-    # bf16: 2^-126 is the smallest normal; 7-bit mantissa means ties at
-    # half-ULP of the 128-spaced binade. f32 sources cannot exceed bf16
-    # max finite (~3.39e38 vs f32 max ~3.40e38), so no bf16 overflow case.
     values = [
         0.0,
         -0.0,
@@ -831,21 +829,30 @@ def test_narrow_cast_bf16_boundary_values(npu):
         1.1754943508222875e-38,  # 2^-126, smallest bf16 normal
         1.9921875,  # tie -> rounds to 2.0 (even)
         2.0078125,  # tie -> rounds to 2.0 (even)
-        3.3895313892515355e38,  # near bf16 max finite
+        torch.finfo(torch.bfloat16).max,
+        torch.finfo(torch.float32).max,
+        -torch.finfo(torch.float32).max,
+        1.0 + 2.0**-8,  # halfway between 1.0 and the next BF16 value
     ]
     n = 256
     x = torch.zeros(n, dtype=torch.float32)
     x[: len(values)] = torch.tensor(values, dtype=torch.float32)
-    kernel = tilelang.compile(_narrow_kernel(n, 128, "bfloat16"), target="pto", out_idx=-1)
+    options = {} if saturate else {"round": "rn", "sat": False}
+    kernel = tilelang.compile(_narrow_kernel(n, 128, "bfloat16", **options), target="pto", out_idx=-1)
     line = [ln.strip() for ln in kernel.get_kernel_source().split("\n") if "vmi.vcvt(" in ln and "=" in ln][0]
     assert "to_dtype=pto.bf16" in line, line
     assert 'rounding="R"' in line, line
-    assert 'saturate="NOSAT"' in line, line
+    mode = "SAT" if saturate else "NOSAT"
+    assert f'saturate="{mode}"' in line, line
     out = kernel(x.to(npu))
     torch.npu.synchronize()
     got = out.float()[: len(values)].cpu()
 
-    ref = x[: len(values)].bfloat16().float()
+    ref = x[: len(values)]
+    if saturate:
+        limit = torch.finfo(torch.bfloat16).max
+        ref = ref.clamp(-limit, limit)
+    ref = ref.bfloat16().float()
     torch.testing.assert_close(got, ref, rtol=0, atol=0, equal_nan=True)
     assert got[2] != 0.0, "bf16 subnormal must not flush to zero"
     assert got[1] == 0.0 and torch.signbit(got[1]), "negative zero must keep the sign bit"
