@@ -21,6 +21,7 @@
 #include <cstdint>
 #include <optional>
 #include <unordered_map>
+#include <unordered_set>
 #include <utility>
 #include <variant>
 #include <vector>
@@ -43,14 +44,16 @@ using TensorAccessVariant =
                  const CallObj *>;
 using LoadStore2StateMap =
     std::unordered_map<TensorAccessVariant, std::vector<IndexSignState>>;
+using BranchNodeSet = std::unordered_set<const Object *>;
 
 class NegativeIndexAnalyzer : public StmtExprVisitorWithConstraintContext {
 public:
   using StmtExprVisitorWithConstraintContext::Visit;
   using StmtExprVisitorWithConstraintContext::Visit_;
 
-  explicit NegativeIndexAnalyzer(LoadStore2StateMap *result)
-      : result_(result) {}
+  explicit NegativeIndexAnalyzer(LoadStore2StateMap *result,
+                                 BranchNodeSet *branches_with_recorded)
+      : result_(result), branches_with_recorded_(branches_with_recorded) {}
 
   void Run(const tirx::Function &func) {
     for (const Var &param : func->params) {
@@ -184,12 +187,22 @@ private:
                        });
   }
 
+  ffi::Optional<ffi::VisitInterrupt> Visit_(const IfObj *op) final {
+    size_t before = recorded_hits_;
+    auto res = StmtExprVisitorWithConstraintContext::Visit_(op);
+    if (recorded_hits_ > before) {
+      branches_with_recorded_->insert(op);
+    }
+    return res;
+  }
+
   ffi::Optional<ffi::VisitInterrupt> Visit_(const TensorLoadObj *op) final {
     if (auto tv = op->source.as<TensorVar>()) {
       std::vector<IndexSignState> states =
           ProcessIdx(op->indices, tv.value()->name);
       if (NeedRecord(states)) {
         (*result_)[op] = std::move(states);
+        ++recorded_hits_;
       }
     }
     return StmtExprVisitorWithConstraintContext::Visit_(op);
@@ -201,12 +214,21 @@ private:
           ProcessIdx(op->indices, tv.value()->name);
       if (NeedRecord(states)) {
         (*result_)[op] = std::move(states);
+        ++recorded_hits_;
       }
     }
     return StmtExprVisitorWithConstraintContext::Visit_(op);
   }
 
   ffi::Optional<ffi::VisitInterrupt> Visit_(const CallObj *op) final {
+    if (op->op.same_as(prim::if_then_else_op()) && op->args.size() == 3U) {
+      size_t before = recorded_hits_;
+      auto res = StmtExprVisitorWithConstraintContext::Visit_(op);
+      if (recorded_hits_ > before) {
+        branches_with_recorded_->insert(op);
+      }
+      return res;
+    }
     if (op->op.same_as(tirx::masked_load_op()) && op->args.size() >= 3U) {
       if (auto tv = op->args[0].as<TensorVar>()) {
         Array<PrimExpr> indices;
@@ -217,6 +239,7 @@ private:
             ProcessIdx(indices, tv.value()->name);
         if (NeedRecord(states)) {
           (*result_)[op] = std::move(states);
+          ++recorded_hits_;
         }
       }
     } else if (op->op.same_as(tirx::masked_store_op()) &&
@@ -230,6 +253,7 @@ private:
             ProcessIdx(indices, tv.value()->name);
         if (NeedRecord(states)) {
           (*result_)[op] = std::move(states);
+          ++recorded_hits_;
         }
       }
     }
@@ -238,6 +262,8 @@ private:
 
   sym::Analyzer analyzer_;
   LoadStore2StateMap *result_;
+  BranchNodeSet *branches_with_recorded_;
+  size_t recorded_hits_{0};
 };
 
 class NegativeIndexRewriter : public StmtExprMutatorWithConstraintContext {
@@ -246,11 +272,13 @@ public:
   using StmtExprMutatorWithConstraintContext::Mutate_;
 
   static tirx::Function Apply(tirx::Function func,
-                              const LoadStore2StateMap &states) {
-    auto rewriter = ffi::make_object<NegativeIndexRewriter>(states);
+                              const LoadStore2StateMap &states,
+                              const BranchNodeSet &branches_with_recorded) {
+    auto rewriter =
+        ffi::make_object<NegativeIndexRewriter>(states, branches_with_recorded);
     rewriter->AddParamConstraints(func);
-    // Disallow in-place mutation so pointer keys in `states_` remain valid
-    // during traversal.
+    // Disallow in-place mutation so pointer keys in `states_` and
+    // `branches_with_recorded_` remain valid during traversal.
     auto body_res = rewriter->Mutate(func->body, ffi::InplaceMode::kDisallow);
     if (!body_res.UnchangedOrSameAs(func->body)) {
       func.CopyOnWrite()->body = std::move(body_res).ValueUnchecked();
@@ -258,8 +286,9 @@ public:
     return func;
   }
 
-  explicit NegativeIndexRewriter(const LoadStore2StateMap &states)
-      : states_(states) {}
+  explicit NegativeIndexRewriter(const LoadStore2StateMap &states,
+                                 const BranchNodeSet &branches_with_recorded)
+      : states_(states), branches_with_recorded_(branches_with_recorded) {}
 
 private:
   std::optional<bool> ProveCondition_(const PrimExpr &condition) {
@@ -276,24 +305,27 @@ private:
   }
 
   ffi::UnchangedOr<Stmt> Mutate_(const IfObj *op, ffi::InplaceMode mode) final {
-    // Prune unreachable branches first so dead accesses cannot trigger
-    // out-of-range negative-index checks.
-    if (auto cond = ProveCondition_(op->condition)) {
-      if (*cond) {
-        return Mutate(op->then_case, mode).ValueOrUnchanged(op->then_case);
+    // Prune unreachable branches only when the subtree contains a recorded
+    // negative/unknown access that could trigger an out-of-range check.
+    if (branches_with_recorded_.count(op) > 0) {
+      if (auto cond = ProveCondition_(op->condition)) {
+        if (*cond) {
+          return Mutate(op->then_case, mode).ValueOrUnchanged(op->then_case);
+        }
+        if (op->else_case.has_value()) {
+          return Mutate(op->else_case.value(), mode)
+              .ValueOrUnchanged(op->else_case.value());
+        }
+        return Evaluate(0);
       }
-      if (op->else_case.has_value()) {
-        return Mutate(op->else_case.value(), mode)
-            .ValueOrUnchanged(op->else_case.value());
-      }
-      return Evaluate(0);
     }
     return StmtExprMutatorWithConstraintContext::Mutate_(op, mode);
   }
 
   ffi::UnchangedOr<Expr> Mutate_(const CallObj *op,
                                  ffi::InplaceMode mode) final {
-    if (op->op.same_as(prim::if_then_else_op()) && op->args.size() == 3U) {
+    if (op->op.same_as(prim::if_then_else_op()) && op->args.size() == 3U &&
+        branches_with_recorded_.count(op) > 0) {
       if (auto cond_expr = op->args[0].as<PrimExpr>()) {
         if (auto cond = ProveCondition_(cond_expr.value())) {
           const Expr &branch = op->args[*cond ? 1 : 2];
@@ -479,6 +511,7 @@ private:
   }
 
   const LoadStore2StateMap &states_;
+  const BranchNodeSet &branches_with_recorded_;
 };
 
 tirx::Function LegalizeNegativeIndex(tirx::Function func) {
@@ -487,13 +520,16 @@ tirx::Function LegalizeNegativeIndex(tirx::Function func) {
   }
 
   LoadStore2StateMap states;
-  auto analyzer = ffi::make_object<NegativeIndexAnalyzer>(&states);
+  BranchNodeSet branches_with_recorded;
+  auto analyzer =
+      ffi::make_object<NegativeIndexAnalyzer>(&states, &branches_with_recorded);
   analyzer->Run(func);
   if (states.empty()) {
     return func;
   }
 
-  return NegativeIndexRewriter::Apply(std::move(func), states);
+  return NegativeIndexRewriter::Apply(std::move(func), states,
+                                      branches_with_recorded);
 }
 
 } // namespace
