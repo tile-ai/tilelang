@@ -3,7 +3,7 @@
 #include <cstdint>
 #include <type_traits>
 
-#include "c_api/asc_simd.h"
+#include "tl_templates/ascend/cann_compat.h"
 
 // ---------------------------------------------------------------------------
 // Ascend debug-print runtime.
@@ -281,7 +281,7 @@
   }
 
 namespace __asc_aicore {
-TL_DEFINE_ASCEND_DEBUG(__aicore__, block_idx)
+TL_DEFINE_ASCEND_DEBUG(__aicore__, TL_CANN_DEBUG_BLOCK_IDX)
 } // namespace __asc_aicore
 
 namespace __asc_simt_vf {
