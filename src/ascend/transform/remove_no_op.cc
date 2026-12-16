@@ -160,20 +160,6 @@ private:
     return std::nullopt;
   }
 
-  ffi::Optional<ffi::VisitInterrupt> Visit_(const TensorLoadObj *op) final {
-    if (auto var = op->source.as<Var>()) {
-      used_.insert(var.value());
-    }
-    return StmtExprVisitor::Visit_(op);
-  }
-
-  ffi::Optional<ffi::VisitInterrupt> Visit_(const TensorStoreObj *op) final {
-    if (auto var = op->dest.as<Var>()) {
-      used_.insert(var.value());
-    }
-    return StmtExprVisitor::Visit_(op);
-  }
-
   ffi::Optional<ffi::VisitInterrupt> Visit_(const CallObj *op) final {
     auto res = StmtExprVisitor::Visit_(op);
     if (op->attrs.has_value()) {
@@ -403,10 +389,7 @@ private:
   }
 
   bool HasSideEffect(const Expr &value) const {
-    if (auto prim = value.as<PrimExpr>()) {
-      return tvm::SideEffect(prim.value()) > tvm::CallEffectKind::kReadState;
-    }
-    return value.as<CallObj>() != nullptr;
+    return tvm::SideEffect(value) > tvm::CallEffectKind::kReadState;
   }
 
   Stmt MakeEvaluate(Expr value) {

@@ -18,24 +18,14 @@
 #include <utility>
 
 #include "backend/common/codegen/codegen_utils.h"
+#include "cpu/op/builtin.h"
+#include "op/builtin.h"
 #include "support/check.h"
 #include "support/prim_expr_utils.h"
 #include "transform/common/attr.h"
 
 namespace tvm {
 namespace codegen {
-
-namespace {
-constexpr const char *kCPUNumThreadsAttr = "tl.cpu_num_threads";
-constexpr const char *kNonRestrictParamsAttr = "tl.non_restrict_params";
-
-const ForObj *UnwrapSingleFor(const SeqStmt &body) {
-  if (body->seq.size() == 1) {
-    return body->seq[0].as<ForObj>();
-  }
-  return nullptr;
-}
-} // namespace
 
 using namespace ffi;
 
@@ -181,70 +171,49 @@ void CodeGenTileLangC::Dispatch_(const prim::BroadcastObj *op,
 
 void CodeGenTileLangC::AddFunction(const GlobalVar &gvar,
                                    const tirx::Function &f) {
-  RegisterFunctionName(gvar, f);
-  AddFunction(f);
+  CodeGenC::AddFunction(gvar, f);
+  if (!f->GetAttr(tvm::attr::kDeclaration).value_or(false)) {
+    function_names_.push_back(GetFunctionName(gvar));
+  }
 }
 
-void CodeGenTileLangC::AddFunction(const tirx::Function &f) {
-  this->InitFuncState(f);
-  ReserveKeywordsAsUnique();
-
-  auto global_symbol = f->GetAttr<String>(tvm::attr::kGlobalSymbol);
-  ICHECK(global_symbol)
-      << "CodeGenC: Expect tirx::Function to have the global_symbol attribute";
-  function_names_.push_back(global_symbol.value());
-  bool no_alias = f->HasNonzeroAttr(tirx::attr::kNoAlias.name);
+void CodeGenTileLangC::PrintFunctionParameters(const tirx::Function &func,
+                                               std::ostream &os) {
+  bool no_alias = func->HasNonzeroAttr(tirx::attr::kNoAlias.name);
   std::unordered_set<const VarObj *> non_restrict;
-  if (auto opt = f->GetAttr<Array<Var>>(kNonRestrictParamsAttr)) {
+  if (auto opt = func->GetAttr<Array<Var>>(tl::attr::kNonRestrictParams)) {
     for (const Var &v : opt.value()) {
       non_restrict.insert(v.get());
     }
   }
-
-  this->PrintFuncPrefix(stream);
-  this->PrintType(f->ret_type, stream);
-  this->PrintExtraAttrs(f, stream);
-  this->stream << " " << static_cast<std::string>(global_symbol.value()) << "(";
-
-  for (size_t i = 0; i < f->params.size(); ++i) {
-    Var v = f->params[i];
+  os << "(";
+  for (size_t i = 0; i < func->params.size(); ++i) {
+    Var v = func->params[i];
     std::string vid = AllocVarID(v.get());
     if (i != 0)
-      stream << ", ";
+      os << ", ";
     Type vty = v->ty;
     if (const auto *tensor_ty = vty.as<tirx::TensorTypeObj>()) {
       vty = tensor_ty->DataPtrType();
     }
     if (const auto *ptr = vty.as<PtrTypeObj>()) {
-      if (ptr->scope == runtime::MemoryScope::Get("grid_constant")) {
-        stream << "__grid_constant__ const ";
-        this->PrintType(ptr->element_type, stream);
-        stream << ' ' << vid;
-        continue;
-      }
       auto it = alloc_storage_scope_.find(v.get());
       if (it != alloc_storage_scope_.end()) {
-        PrintStorageScope(it->second, stream);
+        PrintStorageScope(it->second, os);
       }
-      this->PrintType(vty, stream);
+      this->PrintType(vty, os);
       if (const auto *prim = ptr->element_type.as<PrimTypeObj>()) {
         RegisterHandleType(v.get(), GetRef<PrimType>(prim));
       }
       if (no_alias && !non_restrict.count(v.get())) {
-        PrintRestrict(v, stream);
+        PrintRestrict(v, os);
       }
     } else {
-      this->PrintType(vty, stream);
+      this->PrintType(vty, os);
     }
-    stream << ' ' << vid;
+    os << ' ' << vid;
   }
-  stream << ") {\n";
-  this->PreFunctionBody(f);
-  int func_scope = this->BeginScope();
-  this->PrintStmt(f->body);
-  this->EndScope(func_scope);
-  this->PrintIndent();
-  this->stream << "}\n\n";
+  os << ")";
 }
 
 void CodeGenTileLangC::Dispatch_(const CallObj *op, std::ostream &os) {
@@ -293,8 +262,9 @@ void CodeGenTileLangC::Dispatch_(const AssertStmtObj *op) {
     for (const auto &part : op->message_parts) {
       joined_msg += part->value;
     }
-    stream << "TVMFFIErrorSetRaisedFromCStr(\"RuntimeError\", \""
-           << StrEscape(joined_msg) << "\");\n";
+    stream << "TVMFFIErrorSetRaisedFromCStr(\"RuntimeError\", \"";
+    PrintEscapedCString(joined_msg, stream);
+    stream << "\");\n";
     PrintIndent();
     stream << "return -1;\n";
     this->EndScope(assert_if_scope);
@@ -330,9 +300,9 @@ void CodeGenTileLangC::Dispatch_(const ForObj *op) {
   if (op->kind == ForKind::kParallel && omp_chain_members_.count(op) == 0) {
     auto saved_members = omp_chain_members_;
     int depth = 1;
-    for (const ForObj *child = UnwrapSingleFor(op->body);
+    for (const ForObj *child = tl::UnwrapSingleSeq(op->body).as<ForObj>();
          child && child->kind == ForKind::kParallel;
-         child = UnwrapSingleFor(child->body)) {
+         child = tl::UnwrapSingleSeq(child->body).as<ForObj>()) {
       omp_chain_members_.insert(child);
       ++depth;
     }
@@ -341,10 +311,8 @@ void CodeGenTileLangC::Dispatch_(const ForObj *op) {
     if (depth > 1) {
       stream << " collapse(" << depth << ")";
     }
-    if (auto num_threads = op->annotations.Get(kCPUNumThreadsAttr)) {
-      if (auto imm = num_threads.value().try_cast<IntImm>()) {
-        stream << " num_threads(" << tl::IntImmVal(imm.value()) << ")";
-      } else if (auto iv = num_threads.value().try_cast<int64_t>()) {
+    if (auto num_threads = op->annotations.Get(tl::attr::kCPUNumThreads)) {
+      if (auto iv = TryExtractIntAny(num_threads.value())) {
         stream << " num_threads(" << iv.value() << ")";
       }
     }

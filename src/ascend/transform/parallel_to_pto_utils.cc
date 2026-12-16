@@ -475,255 +475,97 @@ namespace {
 // Whitelist check for *value* expressions. A TensorLoad's indices belong to
 // address analysis, not value lowering. The value whitelist does not descend
 // into indices.
-class WhitelistVisitor : public StmtExprVisitor {
-public:
-  using StmtExprVisitor::Visit;
-  using StmtExprVisitor::Visit_;
-
-  std::optional<std::string> unsupported;
-
-  Optional<VisitInterrupt> Visit_(const TensorLoadObj *) final {
-    return std::nullopt;
+void CheckValueExprWhitelist(const Expr &expr,
+                             std::optional<std::string> *unsupported) {
+  if (unsupported->has_value() || !expr.defined()) {
+    return;
   }
-  Optional<VisitInterrupt> Visit_(const VarObj *) final { return std::nullopt; }
-  Optional<VisitInterrupt> Visit_(const IntImmObj *) final {
-    return std::nullopt;
+  if (expr.as<TensorLoadObj>() || expr.as<VarObj>() || expr.as<IntImmObj>() ||
+      expr.as<FloatImmObj>()) {
+    return;
   }
-  Optional<VisitInterrupt> Visit_(const FloatImmObj *) final {
-    return std::nullopt;
+  if (expr.as<StringImmObj>()) {
+    *unsupported = "string constants are metadata-only; they cannot "
+                   "appear in computation values";
+    return;
   }
-  Optional<VisitInterrupt> Visit_(const StringImmObj *) final {
-    if (!unsupported.has_value()) {
-      unsupported = "string constants are metadata-only; they cannot "
-                    "appear in computation values";
-    }
-    return std::nullopt;
+  if (const auto *op = expr.as<prim::AddObj>()) {
+    CheckValueExprWhitelist(op->a, unsupported);
+    CheckValueExprWhitelist(op->b, unsupported);
+    return;
   }
-  Optional<VisitInterrupt> Visit_(const prim::AddObj *op) final {
-    return StmtExprVisitor::Visit_(op);
+  if (const auto *op = expr.as<prim::SubObj>()) {
+    CheckValueExprWhitelist(op->a, unsupported);
+    CheckValueExprWhitelist(op->b, unsupported);
+    return;
   }
-  Optional<VisitInterrupt> Visit_(const prim::SubObj *op) final {
-    return StmtExprVisitor::Visit_(op);
+  if (const auto *op = expr.as<prim::MulObj>()) {
+    CheckValueExprWhitelist(op->a, unsupported);
+    CheckValueExprWhitelist(op->b, unsupported);
+    return;
   }
-  Optional<VisitInterrupt> Visit_(const prim::MulObj *op) final {
-    return StmtExprVisitor::Visit_(op);
+  if (const auto *op = expr.as<prim::DivObj>()) {
+    CheckValueExprWhitelist(op->a, unsupported);
+    CheckValueExprWhitelist(op->b, unsupported);
+    return;
   }
-  Optional<VisitInterrupt> Visit_(const prim::DivObj *op) final {
-    return StmtExprVisitor::Visit_(op);
+  if (const auto *op = expr.as<prim::CastObj>()) {
+    CheckValueExprWhitelist(op->value, unsupported);
+    return;
   }
-  Optional<VisitInterrupt> Visit_(const prim::CastObj *op) final {
-    return Visit(op->value);
+  if (expr.as<prim::SelectObj>()) {
+    *unsupported =
+        "Select is not vectorizable yet (integer T.abs lowers to Select; "
+        "it arrives with the PR-2 Select/cmp support)";
+    return;
   }
-
-  void MarkUnsupported(const char *kind) {
-    if (!unsupported.has_value()) {
-      unsupported = std::string("unsupported expression node `") + kind +
-                    "` (only buffer loads, constants, "
-                    "scalars, loop indices, Add, Sub, Mul, Div, "
-                    "fabs/exp/log/sqrt and Cast)";
-    }
-  }
-
-  Optional<VisitInterrupt> Visit_(const prim::ModObj *) final {
-    MarkUnsupported("Mod");
-    return std::nullopt;
-  }
-  Optional<VisitInterrupt> Visit_(const prim::FloorDivObj *) final {
-    MarkUnsupported("FloorDiv");
-    return std::nullopt;
-  }
-  Optional<VisitInterrupt> Visit_(const prim::FloorModObj *) final {
-    MarkUnsupported("FloorMod");
-    return std::nullopt;
-  }
-  Optional<VisitInterrupt> Visit_(const prim::MinObj *) final {
-    MarkUnsupported("Min");
-    return std::nullopt;
-  }
-  Optional<VisitInterrupt> Visit_(const prim::MaxObj *) final {
-    MarkUnsupported("Max");
-    return std::nullopt;
-  }
-  Optional<VisitInterrupt> Visit_(const prim::EQObj *) final {
-    MarkUnsupported("EQ");
-    return std::nullopt;
-  }
-  Optional<VisitInterrupt> Visit_(const prim::NEObj *) final {
-    MarkUnsupported("NE");
-    return std::nullopt;
-  }
-  Optional<VisitInterrupt> Visit_(const prim::LTObj *) final {
-    MarkUnsupported("LT");
-    return std::nullopt;
-  }
-  Optional<VisitInterrupt> Visit_(const prim::LEObj *) final {
-    MarkUnsupported("LE");
-    return std::nullopt;
-  }
-  Optional<VisitInterrupt> Visit_(const prim::GTObj *) final {
-    MarkUnsupported("GT");
-    return std::nullopt;
-  }
-  Optional<VisitInterrupt> Visit_(const prim::GEObj *) final {
-    MarkUnsupported("GE");
-    return std::nullopt;
-  }
-  Optional<VisitInterrupt> Visit_(const prim::AndObj *) final {
-    MarkUnsupported("And");
-    return std::nullopt;
-  }
-  Optional<VisitInterrupt> Visit_(const prim::OrObj *) final {
-    MarkUnsupported("Or");
-    return std::nullopt;
-  }
-  Optional<VisitInterrupt> Visit_(const prim::NotObj *) final {
-    MarkUnsupported("Not");
-    return std::nullopt;
-  }
-  Optional<VisitInterrupt> Visit_(const prim::LShiftObj *) final {
-    MarkUnsupported("LShift");
-    return std::nullopt;
-  }
-  Optional<VisitInterrupt> Visit_(const prim::RShiftObj *) final {
-    MarkUnsupported("RShift");
-    return std::nullopt;
-  }
-  Optional<VisitInterrupt> Visit_(const prim::BitwiseAndObj *) final {
-    MarkUnsupported("BitwiseAnd");
-    return std::nullopt;
-  }
-  Optional<VisitInterrupt> Visit_(const prim::BitwiseOrObj *) final {
-    MarkUnsupported("BitwiseOr");
-    return std::nullopt;
-  }
-  Optional<VisitInterrupt> Visit_(const prim::BitwiseXorObj *) final {
-    MarkUnsupported("BitwiseXor");
-    return std::nullopt;
-  }
-  Optional<VisitInterrupt> Visit_(const prim::BitwiseNotObj *) final {
-    MarkUnsupported("BitwiseNot");
-    return std::nullopt;
-  }
-  Optional<VisitInterrupt> Visit_(const prim::SelectObj *) final {
-    if (!unsupported.has_value()) {
-      unsupported =
-          "Select is not vectorizable yet (integer T.abs lowers to Select; "
-          "it arrives with the PR-2 Select/cmp support)";
-    }
-    return std::nullopt;
-  }
-  Optional<VisitInterrupt> Visit_(const prim::RampObj *) final {
-    MarkUnsupported("Ramp");
-    return std::nullopt;
-  }
-  Optional<VisitInterrupt> Visit_(const prim::BroadcastObj *) final {
-    MarkUnsupported("Broadcast");
-    return std::nullopt;
-  }
-  Optional<VisitInterrupt> Visit_(const prim::ShuffleObj *) final {
-    MarkUnsupported("Shuffle");
-    return std::nullopt;
-  }
-  Optional<VisitInterrupt> Visit_(const prim::LetObj *) final {
-    MarkUnsupported("Let");
-    return std::nullopt;
-  }
-  Optional<VisitInterrupt> Visit_(const TensorRegionObj *) final {
-    MarkUnsupported("TensorRegion");
-    return std::nullopt;
-  }
-  Optional<VisitInterrupt> Visit_(const TupleObj *) final {
-    MarkUnsupported("Tuple");
-    return std::nullopt;
-  }
-  Optional<VisitInterrupt> Visit_(const TupleGetItemObj *) final {
-    MarkUnsupported("TupleGetItem");
-    return std::nullopt;
-  }
-  Optional<VisitInterrupt> Visit_(const CallObj *op) final {
+  if (const auto *op = expr.as<CallObj>()) {
     if (op->op.same_as(tl::tl_cast_op())) {
       if (op->args.empty()) {
-        if (!unsupported.has_value()) {
-          unsupported = "tl.cast expects at least one operand";
-        }
-        return std::nullopt;
+        *unsupported = "tl.cast expects at least one operand";
+        return;
       }
       // Only visit the converted value; cast attributes and optional rbits
       // are validated by PlanValueCast.
-      return Visit(op->args[0]);
+      CheckValueExprWhitelist(op->args[0], unsupported);
+      return;
     }
     if (auto call_op = op->op.as<Op>()) {
       const std::string name = call_op.value()->name;
       if (name == "prim.fabs" || name == "prim.exp" || name == "prim.log" ||
           name == "prim.sqrt") {
         if (op->args.size() != 1U) {
-          if (!unsupported.has_value()) {
-            unsupported = name + " expects exactly one operand";
-          }
-          return std::nullopt;
+          *unsupported = name + " expects exactly one operand";
+          return;
         }
         const PrimType arg = op->args[0].as_or_throw<PrimExpr>().ty();
         if (!IsSupportedVectorUnaryOp(name, arg)) {
-          if (!unsupported.has_value()) {
-            std::ostringstream oss;
-            oss << arg;
-            unsupported = name + " vectorization does not support " +
-                          oss.str() +
-                          " operands (per the VMI operation matrix)";
-          }
-          return std::nullopt;
+          std::ostringstream oss;
+          oss << arg;
+          *unsupported = name + " vectorization does not support " + oss.str() +
+                         " operands (per the VMI operation matrix)";
+          return;
         }
-        return StmtExprVisitor::Visit_(op);
+        CheckValueExprWhitelist(op->args[0], unsupported);
+        return;
       }
     }
-    {
-      std::string name = "call";
-      if (const auto *op_node = op->op.as<OpObj>()) {
-        name = op_node->name;
-      }
-      if (!unsupported.has_value()) {
-        unsupported = "unsupported Call `" + name +
-                      "` (only prim.fabs/exp/log/sqrt are vectorizable)";
-      }
-    }
-    return std::nullopt;
-  }
-};
-
-class ExplicitSimdDetector : public StmtExprVisitor {
-public:
-  using StmtExprVisitor::Visit;
-  using StmtExprVisitor::Visit_;
-
-  bool found{false};
-
-  Optional<VisitInterrupt> Visit_(const CallObj *op) final {
+    std::string name = "call";
     if (const auto *op_node = op->op.as<OpObj>()) {
-      if (std::string(op_node->name).rfind("tl.simd.", 0) == 0) {
-        found = true;
-        return VisitInterrupt{};
-      }
+      name = op_node->name;
     }
-    return StmtExprVisitor::Visit_(op);
+    *unsupported = "unsupported Call `" + name +
+                   "` (only prim.fabs/exp/log/sqrt are vectorizable)";
+    return;
   }
-};
-
-class RuntimeValueDetector : public StmtExprVisitor {
-public:
-  using StmtExprVisitor::Visit;
-  using StmtExprVisitor::Visit_;
-
-  bool has_runtime{false};
-
-  Optional<VisitInterrupt> Visit_(const VarObj *) final {
-    has_runtime = true;
-    return VisitInterrupt{};
-  }
-  Optional<VisitInterrupt> Visit_(const TensorLoadObj *) final {
-    has_runtime = true;
-    return VisitInterrupt{};
-  }
-};
+  std::string key = expr->GetTypeKey();
+  auto dot = key.rfind('.');
+  std::string kind = (dot == std::string::npos) ? key : key.substr(dot + 1);
+  *unsupported = std::string("unsupported expression node `") + kind +
+                 "` (only buffer loads, constants, "
+                 "scalars, loop indices, Add, Sub, Mul, Div, "
+                 "fabs/exp/log/sqrt and Cast)";
+}
 
 } // namespace
 
@@ -731,9 +573,19 @@ public:
 // Shared SIMD_VF region scan: one implementation for both passes.
 // ---------------------------------------------------------------------------
 bool UsesExplicitSIMD(const Stmt &stmt) {
-  auto detector = ffi::make_object<ExplicitSimdDetector>();
-  detector->Visit(stmt);
-  return detector->found;
+  bool found = false;
+  ffi::StructuralWalk<ffi::WalkOrder::kPreOrder>(
+      stmt, [&](const CallObj *op) -> ffi::Expected<ffi::WalkResult> {
+        if (const auto *op_node = op->op.as<OpObj>()) {
+          if (std::string_view(op_node->name.data(), op_node->name.size())
+                  .rfind("tl.simd.", 0) == 0) {
+            found = true;
+            return ffi::WalkResult::Interrupt();
+          }
+        }
+        return ffi::WalkResult::Advance();
+      });
+  return found;
 }
 
 namespace {
@@ -1146,9 +998,8 @@ bool IsSupportedVectorUnaryOp(const std::string &tirx_op, PrimType dtype) {
 }
 
 bool ContainsRuntimeValue(const PrimExpr &expr) {
-  auto detector = ffi::make_object<RuntimeValueDetector>();
-  detector->Visit(expr);
-  return detector->has_runtime;
+  return tl::ContainsNode<VarObj>(expr) ||
+         tl::ContainsNode<TensorLoadObj>(expr);
 }
 
 bool IsFloatFamily(PrimType dtype) {
@@ -1632,9 +1483,9 @@ Optional<CastPlan> PlanValueCast(const PrimExpr &expr,
 }
 
 std::optional<std::string> FindUnsupportedExprNode(const PrimExpr &expr) {
-  auto visitor = ffi::make_object<WhitelistVisitor>();
-  visitor->Visit(expr);
-  return visitor->unsupported;
+  std::optional<std::string> unsupported;
+  CheckValueExprWhitelist(expr, &unsupported);
+  return unsupported;
 }
 
 } // namespace pto

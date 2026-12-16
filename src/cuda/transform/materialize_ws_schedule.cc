@@ -119,20 +119,6 @@ namespace {
 // ---------------------------------------------------------------------------
 // Small helpers
 // ---------------------------------------------------------------------------
-// An id value arrives as an ffi String (loop / region annotations) or as a
-// StringImm (call annotations).
-String ExtractWSOpId(const Any &a) {
-  if (auto v = a.try_cast<String>()) {
-    return *std::move(v);
-  }
-  if (const auto *s = a.as<StringImmObj>()) {
-    return s->value;
-  }
-  LOG(FATAL) << "ws_schedule: expected string for " << kWSOpIdKey << ", got "
-             << a.GetTypeKey();
-  return "";
-}
-
 // Rebuild an annotations map, keeping only the keys `keep` accepts.
 template <typename V, typename Pred>
 Map<String, V> FilterAnnotations(const Map<String, V> &ann, Pred keep) {
@@ -1210,7 +1196,7 @@ private:
     // that scope; any other annotated loop is one opaque op.
     if (const auto *loop = stmt.as<ForObj>()) {
       if (auto id_ann = loop->annotations.Get(kWSOpIdKey)) {
-        String id = ExtractWSOpId(id_ann.value());
+        String id = ExtractOpId(id_ann.value());
         if (std::shared_ptr<Scope> child = FindScope(id)) {
           ICHECK_EQ(child->sched_scope, scope)
               << "ws_schedule: scope '" << id << "' lives in scope '"
@@ -1232,7 +1218,7 @@ private:
       if (const auto *call = ev->value.as<CallObj>()) {
         Map<String, Any> ann = GetCallAnnotations(call);
         if (auto id = ann.Get(kWSOpIdKey)) {
-          RecordOpStmt(scope, ExtractWSOpId(id.value()), stmt, guard);
+          RecordOpStmt(scope, ExtractOpId(id.value()), stmt, guard);
           return;
         }
       }
@@ -3449,8 +3435,7 @@ private:
         }
         return layout->Expand(prefix);
       };
-      if (auto lm_tv = lm_ref.value().try_cast<Map<TensorVar, tl::Layout>>()) {
-        Map<TensorVar, tl::Layout> layout_map = lm_tv.value();
+      auto remap_layout_map = [&](auto layout_map) {
         bool changed = false;
         for (const auto &[orig, versioned] : versioned_) {
           auto entry = layout_map.Get(orig);
@@ -3465,23 +3450,12 @@ private:
         if (changed) {
           ann.Set(attr::kLayoutMap, std::move(layout_map));
         }
+      };
+      if (auto lm_tv = lm_ref.value().try_cast<Map<TensorVar, tl::Layout>>()) {
+        remap_layout_map(lm_tv.value());
       } else if (auto lm_var =
                      lm_ref.value().try_cast<Map<Var, tl::Layout>>()) {
-        Map<Var, tl::Layout> layout_map = lm_var.value();
-        bool changed = false;
-        for (const auto &[orig, versioned] : versioned_) {
-          auto entry = layout_map.Get(orig);
-          if (!entry.has_value()) {
-            continue;
-          }
-          tl::Layout expanded = expand_layout(orig, versioned, entry.value());
-          layout_map.erase(orig);
-          layout_map.Set(versioned, std::move(expanded));
-          changed = true;
-        }
-        if (changed) {
-          ann.Set(attr::kLayoutMap, std::move(layout_map));
-        }
+        remap_layout_map(lm_var.value());
       }
     }
 
@@ -3640,11 +3614,8 @@ tirx::Function MaterializeWSScheduleImpl(tirx::Function f) {
   auto body = rewriter->Mutate(f->body, f.unique() ? InplaceMode::kAllow
                                                    : InplaceMode::kDisallow);
   if (!body.UnchangedOrSameAs(f->body)) {
-    f.CopyOnWrite()->body = std::move(body).ValueUnchecked();
-    GlobalVar tmp_gvar("main");
-    IRModule tmp_mod(ffi::Map<GlobalVar, BaseFunc>({{tmp_gvar, std::move(f)}}));
-    tmp_mod = tirx::transform::MakeStmtUnique()(std::move(tmp_mod));
-    f = tmp_mod->Lookup(tmp_gvar).as_or_throw<tirx::Function>();
+    f.CopyOnWrite()->body =
+        SeqStmt(tl::MakeStmtUnique(std::move(body).ValueUnchecked()));
   }
   return f;
 }

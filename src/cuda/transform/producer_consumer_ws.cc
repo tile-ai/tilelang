@@ -43,6 +43,7 @@
 #include "op/utils.h"
 #include "support/check.h"
 #include "support/prim_expr_utils.h"
+#include "transform/common/access_ptr_utils.h"
 #include "transform/common/attr.h"
 #include "transform/common/mbarrier.h"
 #include "transform/common/pipeline_utils.h"
@@ -60,16 +61,6 @@ namespace {
 // ---------------------------------------------------------------------------
 // Utilities
 // ---------------------------------------------------------------------------
-
-void FlattenSeqStmt(const Stmt &s, Array<Stmt> *out) {
-  if (const auto *seq = s.as<SeqStmtObj>()) {
-    for (const Stmt &sub : seq->seq) {
-      FlattenSeqStmt(sub, out);
-    }
-  } else {
-    out->push_back(s);
-  }
-}
 
 static constexpr const char *kTiledWSApplied = "tl_tiled_ws_applied";
 
@@ -154,8 +145,6 @@ private:
 // Statement classification & local access tracking
 // ---------------------------------------------------------------------------
 
-using BufferDataToBufferMap =
-    std::unordered_map<Var, TensorVar, ObjectPtrHash, ObjectPtrEqual>;
 using BufferSet = std::unordered_set<TensorVar, ObjectPtrHash, ObjectPtrEqual>;
 using VarSet = std::unordered_set<Var, ObjectPtrHash, ObjectPtrEqual>;
 using StmtRewriteMap =
@@ -217,54 +206,19 @@ TensorVar CloneBranchPrivateBuffer(const TensorVar &buffer,
 }
 
 Optional<TensorVar> ExtractTensorVarFromData(const Expr &expr) {
-  if (auto tv = expr.as<TensorVar>()) {
-    return tv.value();
-  }
-  if (const auto *call = expr.as<CallObj>()) {
-    if ((call->op.same_as(tirx::tensor_data_ptr_op()) ||
-         call->op.same_as(tirx::ptr_byte_offset_op()) ||
-         call->op.same_as(tirx::handle_add_byte_offset_op()) ||
-         call->op.same_as(tirx::reinterpret_op())) &&
-        !call->args.empty()) {
-      return ExtractTensorVarFromData(call->args[0]);
-    }
+  if (auto root = ExtractPointerRootVar(expr)) {
+    return root.value().as<TensorVar>();
   }
   return std::nullopt;
 }
-
-class BufferDataToBufferCollector : public StmtExprVisitor {
-public:
-  using StmtExprVisitor::Visit;
-  using StmtExprVisitor::Visit_;
-
-  static BufferDataToBufferMap Collect(const Stmt &stmt) {
-    auto collector = ffi::make_object<BufferDataToBufferCollector>();
-    collector->Visit(stmt);
-    return std::move(collector->result_);
-  }
-
-private:
-  ffi::Optional<ffi::VisitInterrupt> Visit_(const BindObj *op) final {
-    if (auto tv = op->var.as<TensorVar>()) {
-      result_.emplace(op->var, tv.value());
-    }
-    return StmtExprVisitor::Visit_(op);
-  }
-
-  BufferDataToBufferMap result_;
-};
 
 class LocalAccessCollector : public StmtExprVisitor {
 public:
   using StmtExprVisitor::Visit;
   using StmtExprVisitor::Visit_;
 
-  explicit LocalAccessCollector(const BufferDataToBufferMap &buffer_map)
-      : buffer_data_to_buffer_(buffer_map) {}
-
-  static LocalAccessSummary Collect(const Stmt &stmt,
-                                    const BufferDataToBufferMap &buffer_map) {
-    auto collector = ffi::make_object<LocalAccessCollector>(buffer_map);
+  static LocalAccessSummary Collect(const Stmt &stmt) {
+    auto collector = ffi::make_object<LocalAccessCollector>();
     collector->Visit(stmt);
     return std::move(collector->summary_);
   }
@@ -328,8 +282,7 @@ private:
 
   ffi::Optional<ffi::VisitInterrupt> Visit_(const VarObj *op) final {
     Var var = GetRef<Var>(op);
-    if (bound_vars_.count(var) || buffer_data_to_buffer_.count(var) ||
-        var.as<TensorVar>().has_value()) {
+    if (bound_vars_.count(var) || var.as<TensorVar>().has_value()) {
       return std::nullopt;
     }
     summary_.read_vars.insert(var);
@@ -481,7 +434,6 @@ private:
     return 3;
   }
 
-  const BufferDataToBufferMap &buffer_data_to_buffer_;
   LocalAccessSummary summary_;
   VarSet bound_vars_;
 };
@@ -494,14 +446,13 @@ enum class PreludeStmtPlacement : uint8_t {
 };
 
 PreludeStmtPlacement
-ClassifyPreludeStmt(const Stmt &stmt, const BufferDataToBufferMap &buffer_map,
-                    const LocalLiveSet &shared_live_seed,
+ClassifyPreludeStmt(const Stmt &stmt, const LocalLiveSet &shared_live_seed,
                     const LocalLiveSet &producer_live_seed,
                     const LocalLiveSet &consumer_live_seed) {
   if (IsPipelineDeclarationStmt(stmt)) {
     return PreludeStmtPlacement::kKeepSharedPrelude;
   }
-  LocalAccessSummary summary = LocalAccessCollector::Collect(stmt, buffer_map);
+  LocalAccessSummary summary = LocalAccessCollector::Collect(stmt);
   if (!summary.HasTrackedDefs()) {
     return PreludeStmtPlacement::kKeepSharedPrelude;
   }
@@ -1227,7 +1178,7 @@ private:
       loop_body = inner;
     }
 
-    FlattenSeqStmt(loop_body, &flat_stmts);
+    flat_stmts = SeqStmt({loop_body})->seq;
 
     std::vector<TileStmtKind> kinds;
     int num_tma = 0;
@@ -1318,8 +1269,6 @@ private:
     int num_fwd = num_producer_groups * num_stages;
     int num_bp = num_producer_groups * num_stages;
 
-    buffer_data_to_buffer_ =
-        BufferDataToBufferCollector::Collect(orig_region->body);
     Array<Stmt> hoisted_shared_allocs;
     Array<Stmt> consumer_compute_stmts;
     for (size_t i = 0; i < flat_stmts.size(); ++i) {
@@ -1449,14 +1398,13 @@ private:
     std::vector<LocalAccessSummary> consumer_compute_summaries;
     consumer_compute_summaries.reserve(consumer_compute_stmts.size());
     for (const auto &stmt : consumer_compute_stmts) {
-      consumer_compute_summaries.push_back(
-          LocalAccessCollector::Collect(stmt, buffer_data_to_buffer_));
+      consumer_compute_summaries.push_back(LocalAccessCollector::Collect(stmt));
     }
     LocalLiveSet producer_body_live;
     for (size_t i = 0; i < flat_stmts.size(); ++i) {
       if (IsProducer(kinds[i])) {
-        producer_body_live.AddUses(LocalAccessCollector::Collect(
-            flat_stmts[i], buffer_data_to_buffer_));
+        producer_body_live.AddUses(
+            LocalAccessCollector::Collect(flat_stmts[i]));
       }
     }
     int compute_cursor = 0;
@@ -1837,17 +1785,17 @@ private:
       rewritten_producer =
           If(tx < MakeConst(tx.ty(), 32), SeqStmt(rewritten_producer));
     }
-    Stmt rewritten_consumer = PCThreadIdxRewriter::Rewrite(
-        final_consumer_loop, tx, tx - typed_prod_ext);
+    Stmt rewritten_consumer = SubstituteStmtWithCallAttrs(
+        final_consumer_loop, {{Var(tx), tx - typed_prod_ext}});
 
     shared_prelude_live_seed_ = {};
     producer_prelude_live_seed_ = {};
     consumer_prelude_live_seed_ = {};
     shared_prelude_buffers_ = {};
-    producer_prelude_live_seed_.AddUses(LocalAccessCollector::Collect(
-        rewritten_producer, buffer_data_to_buffer_));
-    consumer_prelude_live_seed_.AddUses(LocalAccessCollector::Collect(
-        rewritten_consumer, buffer_data_to_buffer_));
+    producer_prelude_live_seed_.AddUses(
+        LocalAccessCollector::Collect(rewritten_producer));
+    consumer_prelude_live_seed_.AddUses(
+        LocalAccessCollector::Collect(rewritten_consumer));
 
     extracted_producer_init_ = {};
     extracted_consumer_init_ = {};
@@ -1887,17 +1835,15 @@ private:
           }
         }
       }
-      LocalAccessSummary producer_access = LocalAccessCollector::Collect(
-          rewritten_producer, buffer_data_to_buffer_);
+      LocalAccessSummary producer_access =
+          LocalAccessCollector::Collect(rewritten_producer);
       for (const auto &stmt : extracted_producer_init_) {
-        MergeLocalAccessSummary(
-            &producer_access,
-            LocalAccessCollector::Collect(stmt, buffer_data_to_buffer_));
+        MergeLocalAccessSummary(&producer_access,
+                                LocalAccessCollector::Collect(stmt));
       }
       for (const auto &guard : guarded_producer_prelude_) {
-        MergeLocalAccessSummary(&producer_access,
-                                LocalAccessCollector::Collect(
-                                    guard->then_case, buffer_data_to_buffer_));
+        MergeLocalAccessSummary(
+            &producer_access, LocalAccessCollector::Collect(guard->then_case));
       }
       auto maybe_clone = [&](const TensorVar &buffer) {
         if (!buffer.defined() ||
@@ -1958,7 +1904,7 @@ private:
       Array<Stmt> consumer_parts;
       for (const auto &s : extracted_consumer_init_) {
         consumer_parts.push_back(
-            PCThreadIdxRewriter::Rewrite(s, tx, tx - typed_prod_ext));
+            SubstituteStmtWithCallAttrs(s, {{Var(tx), tx - typed_prod_ext}}));
       }
       consumer_parts.push_back(rewritten_consumer);
       SeqStmt enriched_consumer(std::move(consumer_parts));
@@ -2015,7 +1961,7 @@ private:
       final_region_stmts.push_back(producer_phase_counter->InitStmt());
       final_region_stmts.push_back(consumer_phase_counter->InitStmt());
     }
-    FlattenSeqStmt(new_block_body, &final_region_stmts);
+    final_region_stmts.push_back(new_block_body);
 
     // Update barrier_init annotation on kernel_root.
     Map<Var, Array<PrimExpr>> barrier_init_map;
@@ -2184,7 +2130,7 @@ private:
         seq.push_back(s);
       }
       for (const Stmt &s : suffix) {
-        FlattenSeqStmt(s, &seq);
+        seq.push_back(s);
       }
       return SeqStmt(std::move(seq), stmt->loc);
     }
@@ -2370,7 +2316,7 @@ private:
     Stmt GuardConsumerOnly(const Stmt &stmt) const {
       PrimVar tx = rewriter_->thread_var_.value();
       Stmt rewritten =
-          PCThreadIdxRewriter::Rewrite(stmt, tx, tx - producer_extent_);
+          SubstituteStmtWithCallAttrs(stmt, {{Var(tx), tx - producer_extent_}});
       return If(tx >= producer_extent_, SeqStmt(std::move(rewritten)));
     }
 
@@ -2380,8 +2326,7 @@ private:
       LocalLiveSet producer_live = rewriter_->producer_prelude_live_seed_;
       LocalLiveSet consumer_live = rewriter_->consumer_prelude_live_seed_;
       for (int i = loop_idx + 1; i < static_cast<int>(op->seq.size()); ++i) {
-        LocalAccessSummary summary = LocalAccessCollector::Collect(
-            op->seq[i], rewriter_->buffer_data_to_buffer_);
+        LocalAccessSummary summary = LocalAccessCollector::Collect(op->seq[i]);
         shared_live.vars.insert(summary.read_vars.begin(),
                                 summary.read_vars.end());
         consumer_live.buffers.insert(summary.read_buffers.begin(),
@@ -2391,8 +2336,7 @@ private:
         if (IsPipelineDeclarationStmt(op->seq[i])) {
           continue;
         }
-        LocalAccessSummary summary = LocalAccessCollector::Collect(
-            op->seq[i], rewriter_->buffer_data_to_buffer_);
+        LocalAccessSummary summary = LocalAccessCollector::Collect(op->seq[i]);
         if (!summary.HasTrackedDefs() ||
             (across_control_flow && op->seq[i].as<BindObj>() != nullptr)) {
           shared_live.AddUses(summary);
@@ -2429,8 +2373,7 @@ private:
           continue;
         }
         PreludeStmtPlacement placement =
-            ClassifyPreludeStmt(stmt, rewriter_->buffer_data_to_buffer_,
-                                rewriter_->shared_prelude_live_seed_,
+            ClassifyPreludeStmt(stmt, rewriter_->shared_prelude_live_seed_,
                                 rewriter_->producer_prelude_live_seed_,
                                 rewriter_->consumer_prelude_live_seed_);
         if (across_control_flow && stmt.as<BindObj>() != nullptr) {
@@ -2448,8 +2391,7 @@ private:
               it != rewriter_->common_prelude_rewrites_.end()) {
             kept = it->second;
           }
-          LocalAccessSummary kept_access = LocalAccessCollector::Collect(
-              kept, rewriter_->buffer_data_to_buffer_);
+          LocalAccessSummary kept_access = LocalAccessCollector::Collect(kept);
           rewriter_->shared_prelude_buffers_.insert(
               kept_access.read_buffers.begin(), kept_access.read_buffers.end());
           rewriter_->shared_prelude_buffers_.insert(
@@ -2517,60 +2459,11 @@ private:
     return replacer.Replace(stmt);
   }
 
-  class PCThreadIdxRewriter : public StmtExprMutator {
-  public:
-    using StmtExprMutator::Mutate;
-    using StmtExprMutator::Mutate_;
-
-    PCThreadIdxRewriter(PrimVar thread_var, PrimExpr replaced)
-        : thread_var_(std::move(thread_var)), replaced_(std::move(replaced)) {}
-
-    static Stmt Rewrite(Stmt stmt, PrimVar thread_var, PrimExpr replaced) {
-      auto r = ffi::make_object<PCThreadIdxRewriter>(std::move(thread_var),
-                                                     std::move(replaced));
-      return r->Mutate(stmt, InplaceMode::kDisallow).ValueOrUnchanged(stmt);
-    }
-
-  private:
-    UnchangedOr<Expr> Mutate_(const VarObj *var,
-                              InplaceMode inplace_mode) final {
-      (void)inplace_mode;
-      if (GetRef<Var>(var).same_as(thread_var_)) {
-        return replaced_;
-      }
-      return ffi::Unchanged();
-    }
-
-    UnchangedOr<Expr> Mutate_(const CallObj *op,
-                              InplaceMode inplace_mode) final {
-      return MutateCallWithAttrs(
-          StmtExprMutator::Mutate_(op, inplace_mode), op,
-          [this](const Expr &e) {
-            return Mutate(e, InplaceMode::kDisallow).ValueOrUnchanged(e);
-          },
-          [](const Var &) -> Optional<Var> { return std::nullopt; });
-    }
-
-    UnchangedOr<Stmt> Mutate_(const ForObj *op,
-                              InplaceMode inplace_mode) final {
-      return MutateForWithAnnotations(
-          StmtExprMutator::Mutate_(op, inplace_mode), op,
-          [this](const Expr &e) {
-            return Mutate(e, InplaceMode::kDisallow).ValueOrUnchanged(e);
-          },
-          [](const Var &) -> Optional<Var> { return std::nullopt; });
-    }
-
-    PrimVar thread_var_;
-    PrimExpr replaced_;
-  };
-
   Target target_;
   Optional<PrimVar> thread_var_;
   Optional<PrimExpr> thread_extent_;
   Optional<PrimExpr> num_threads_;
   bool ws_transformed_{false};
-  BufferDataToBufferMap buffer_data_to_buffer_;
   StmtRewriteMap common_prelude_rewrites_;
   LocalLiveSet shared_prelude_live_seed_;
   LocalLiveSet producer_prelude_live_seed_;

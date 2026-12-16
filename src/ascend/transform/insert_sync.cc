@@ -89,32 +89,21 @@ using ffi::GetRef;
 namespace {
 
 inline Stmt FlattenStmts(ffi::Array<Stmt> statements) {
-  ffi::Array<Stmt> flat;
+  ffi::Array<Stmt> defined;
+  defined.reserve(statements.size());
   for (const Stmt &stmt : statements) {
-    if (!stmt.defined())
-      continue;
-    if (const auto *seq = stmt.as<SeqStmtObj>()) {
-      for (const Stmt &child : seq->seq)
-        flat.push_back(child);
-    } else {
-      flat.push_back(stmt);
+    if (stmt.defined()) {
+      defined.push_back(stmt);
     }
   }
-  if (flat.size() == 1U)
-    return flat[0];
-  return SeqStmt(std::move(flat));
+  return tl::UnwrapSingleSeq(SeqStmt(std::move(defined)));
 }
 
 inline std::string GetVarMemoryScope(const Var &var) {
-  if (const auto *tt = var->ty.as<tirx::TensorTypeObj>()) {
-    return std::string(tt->scope.name());
-  }
-  if (const auto *pt = var->ty.as<PtrTypeObj>()) {
-    return std::string(pt->scope.name());
-  }
-  LOG(FATAL) << "Expected TensorType or PtrType for storage var " << var
-             << ", got " << var->ty.GetTypeKey();
-  return "";
+  auto scope = tl::GetVarMemoryScope(var.get());
+  ICHECK(scope.has_value()) << "Expected TensorType or PtrType for storage var "
+                            << var << ", got " << var->ty.GetTypeKey();
+  return std::string(scope.value().name());
 }
 
 // ============================================================================
@@ -3018,12 +3007,11 @@ public:
   const SyncInsertionMap &After() const { return after_; }
 
   void SubstituteVar(const Var &old_var, const Var &new_var) final {
-    auto sub = ffi::make_object<ir_structure_detail::VarExprSubstitutor>(
-        old_var, new_var);
+    ir_structure_detail::SingleVarSubstitutor sub(old_var, new_var);
     for (SyncInsertionMap *insertions : {&before_, &after_})
       for (auto &[_, statements] : *insertions)
         for (SyncInsertion &insertion : statements)
-          insertion.statement = sub->SubstituteStmt(insertion.statement);
+          insertion.statement = sub.SubstituteStmt(insertion.statement);
   }
 
 private:

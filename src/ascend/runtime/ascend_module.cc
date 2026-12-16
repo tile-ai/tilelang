@@ -227,8 +227,7 @@ void StoreAclArg(uint8_t *destination, U value) {
   std::memcpy(destination, &converted, sizeof(converted));
 }
 
-void PackAclArg(const TVMFFIAny &source, ffi::AnyView arg, AclArgKind kind,
-                uint8_t *destination) {
+void PackAclArg(ffi::AnyView arg, AclArgKind kind, uint8_t *destination) {
   switch (kind) {
   case AclArgKind::kInt8:
     return StoreAclArg<int8_t>(destination, arg.cast<int64_t>());
@@ -252,9 +251,7 @@ void PackAclArg(const TVMFFIAny &source, ffi::AnyView arg, AclArgKind kind,
     return StoreAclArg<double>(destination, arg.cast<double>());
   case AclArgKind::kHandle: {
     void *ptr = nullptr;
-    if (source.type_index == ffi::TypeIndex::kTVMFFIOpaquePtr) {
-      ptr = source.v_ptr;
-    } else if (source.type_index == ffi::TypeIndex::kTVMFFINone) {
+    if (arg.type_index() == ffi::TypeIndex::kTVMFFINone) {
       ptr = nullptr;
     } else if (auto opt_tensor = arg.try_cast<DLTensor *>()) {
       TVM_FFI_ICHECK_NOTNULL(opt_tensor.value());
@@ -301,11 +298,9 @@ ffi::Function PackFuncAclHostArgs_(F function, AclArgPackPlan plan) {
         << "Ascend kernel expected at least " << plan.args.size()
         << " arguments, got " << args.size();
     AclArgBuffer<kNumWords> buffer(num_words);
-    const TVMFFIAny *raw_args =
-        reinterpret_cast<const TVMFFIAny *>(args.data());
     for (size_t i = 0; i < plan.args.size(); ++i) {
       const AclArgLayout &layout = plan.args[i];
-      PackAclArg(raw_args[i], args[static_cast<int>(i)], layout.kind,
+      PackAclArg(args[static_cast<int>(i)], layout.kind,
                  buffer.data() + layout.offset);
     }
     function(args, return_value, buffer.data(), plan.buffer_size);
@@ -721,20 +716,12 @@ public:
         launch_param_config_.Extract(args, function_name_);
     size_t num_blocks = 1;
     for (size_t extent : workload.grid_dim) {
-      TVM_FFI_CHECK(extent > 0, RuntimeError)
-          << "Ascend launch grid must be positive for kernel "
-          << function_name_;
       TVM_FFI_CHECK(extent <= std::numeric_limits<uint32_t>::max() / num_blocks,
                     RuntimeError)
           << "Ascend launch grid exceeds uint32 range for kernel "
           << function_name_;
       num_blocks *= extent;
     }
-    TVM_FFI_CHECK(workload.dyn_shmem_size <=
-                      std::numeric_limits<uint32_t>::max(),
-                  RuntimeError)
-        << "Ascend dynamic UBUF size exceeds uint32 range for kernel "
-        << function_name_;
 
     int32_t device_id = 0;
     CheckAcl(aclrtGetDevice(&device_id), "aclrtGetDevice");

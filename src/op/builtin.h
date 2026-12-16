@@ -32,6 +32,7 @@ static constexpr const char *kPipelineMbarPhaseExpr =
 static constexpr const char *kLocalVarInit = "tl.local_var_init";
 static constexpr const char *kNonRestrictParams = "tl.non_restrict_params";
 static constexpr const char *kLexicalAllocScope = "lexical_alloc_scope";
+static constexpr const char *kMinBlocksPerSM = "tl.min_blocks_per_sm";
 
 // Annotation on the kernel_root region recording the SIMT thread-block
 // extents requested by T.Kernel(threads=...). It is a launch hint: SIMT
@@ -129,7 +130,6 @@ TL_DLL const Op &ptx_cp_async_bulk();
 TL_DLL const Op &ptx_ldmatrix();
 TL_DLL const Op &ptx_mma();
 TL_DLL const Op &ptx_mma_sp();
-TL_DLL const Op &ptx_ldg32();
 TL_DLL const Op &create_barriers();
 
 // ---------------------------------------------------------------------------

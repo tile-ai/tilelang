@@ -61,9 +61,20 @@ using namespace ffi;
 
 namespace {
 
-constexpr const char *kBufferDimAlignAttr = "buffer_dim_align";
-constexpr const char *kStorageAlignAttr = "storage_align";
-constexpr const char *kMinBlocksPerSMAttr = "tl.min_blocks_per_sm";
+Array<TensorVar> CollectDirectAllocTensors(const SeqStmt &body) {
+  Array<TensorVar> allocs;
+  for (const Stmt &stmt : body->seq) {
+    if (const auto *bind = stmt.as<BindObj>()) {
+      if (const auto *call = bind->value.as<CallObj>();
+          call != nullptr && call->op.same_as(tirx::alloc_tensor_op())) {
+        if (auto tv = bind->var.as<TensorVar>()) {
+          allocs.push_back(tv.value());
+        }
+      }
+    }
+  }
+  return allocs;
+}
 
 bool IsPragmaKey(const std::string &key) {
   return key.compare(0, 7, "pragma_") == 0;
@@ -127,107 +138,6 @@ Array<IntImm> ExtractClusterDims(const Any &raw) {
   return {};
 }
 
-// Collect direct `Bind(tv, alloc_tensor(...))` TensorVars inside a region body.
-Array<TensorVar> CollectDirectAllocTensors(const SeqStmt &body) {
-  Array<TensorVar> allocs;
-  for (const Stmt &stmt : body->seq) {
-    if (const auto *bind = stmt.as<BindObj>()) {
-      if (const auto *call = bind->value.as<CallObj>();
-          call != nullptr && call->op.same_as(tirx::alloc_tensor_op())) {
-        if (auto tv = bind->var.as<TensorVar>()) {
-          allocs.push_back(tv.value());
-        }
-      }
-    }
-  }
-  return allocs;
-}
-
-// Pre-pass collector for storage alignment annotations (`buffer_dim_align` /
-// `storage_align`) attached to RegionStmt nodes so they can be forwarded onto
-// matching `Bind(tv, alloc_tensor(...))` DictAttrs.
-using StorageAlignMap =
-    std::unordered_map<const VarObj *, std::vector<std::pair<String, Any>>>;
-
-void RecordStorageAlignFromAttr(const String &key, const Any &val,
-                                const Array<TensorVar> &local_allocs,
-                                StorageAlignMap *out) {
-  // Form 1: Map<Var, Any> mapping TensorVar -> alignment payload.
-  if (auto map_opt = val.try_cast<Map<Var, Any>>()) {
-    for (const auto &[var, align_payload] : map_opt.value()) {
-      (*out)[var.get()].emplace_back(key, align_payload);
-    }
-    return;
-  }
-  // Form 2: Array of tuples/arrays: [var_or_buffer_idx, axis, factor, offset].
-  if (auto arr_opt = val.try_cast<Array<Any>>()) {
-    std::unordered_map<const VarObj *, Array<Any>> grouped;
-    std::vector<const VarObj *> order;
-    for (const Any &entry : arr_opt.value()) {
-      auto tuple_opt = entry.try_cast<Array<Any>>();
-      if (!tuple_opt.has_value() || tuple_opt.value().size() < 4U) {
-        continue;
-      }
-      Array<Any> tuple = tuple_opt.value();
-      const VarObj *target_var = nullptr;
-      if (const auto *v = tuple[0].as<VarObj>()) {
-        target_var = v;
-      } else if (const auto *imm = tuple[0].as<IntImmObj>()) {
-        int64_t idx = IntImmVal(imm);
-        if (idx >= 0 && static_cast<size_t>(idx) < local_allocs.size()) {
-          target_var = local_allocs[static_cast<size_t>(idx)].get();
-        }
-      } else if (auto idx_opt = tuple[0].try_cast<int64_t>()) {
-        int64_t idx = *idx_opt;
-        if (idx >= 0 && static_cast<size_t>(idx) < local_allocs.size()) {
-          target_var = local_allocs[static_cast<size_t>(idx)].get();
-        }
-      }
-      if (target_var == nullptr) {
-        continue;
-      }
-      // Normalize buffer selector slot to -1 on the per-allocation annotation,
-      // matching legacy LowerOpaqueBlock convention.
-      tuple.Set(0, IntImm::Int32(-1));
-      if (!grouped.count(target_var)) {
-        order.push_back(target_var);
-      }
-      grouped[target_var].push_back(tuple);
-    }
-    for (const VarObj *v : order) {
-      (*out)[v].emplace_back(key, grouped[v]);
-    }
-  }
-}
-
-StorageAlignMap CollectStorageAlignAnnotations(const SeqStmt &body) {
-  StorageAlignMap result;
-  ffi::StructuralWalk<ffi::WalkOrder::kPreOrder>(
-      body, [&](const RegionStmtObj *op) -> ffi::Expected<ffi::WalkResult> {
-        if (op->attrs.defined()) {
-          Array<TensorVar> local_allocs;
-          bool collected_allocs = false;
-          auto get_local_allocs = [&]() -> const Array<TensorVar> & {
-            if (!collected_allocs) {
-              local_allocs = CollectDirectAllocTensors(op->body);
-              collected_allocs = true;
-            }
-            return local_allocs;
-          };
-          if (auto val = op->attrs->dict.Get(kBufferDimAlignAttr)) {
-            RecordStorageAlignFromAttr(kBufferDimAlignAttr, val.value(),
-                                       get_local_allocs(), &result);
-          }
-          if (auto val = op->attrs->dict.Get(kStorageAlignAttr)) {
-            RecordStorageAlignFromAttr(kStorageAlignAttr, val.value(),
-                                       get_local_allocs(), &result);
-          }
-        }
-        return ffi::WalkResult::Advance();
-      });
-  return result;
-}
-
 /*!
  * \brief Lower TileLang opaque region blocks and unit loops.
  */
@@ -249,7 +159,8 @@ public:
       if (auto existing_cluster = f->attrs->dict.Get("cluster_dims")) {
         lower->cluster_dims_ = ExtractClusterDims(existing_cluster.value());
       }
-      if (auto existing_min_blocks = f->attrs->dict.Get(kMinBlocksPerSMAttr)) {
+      if (auto existing_min_blocks =
+              f->attrs->dict.Get(tl::attr::kMinBlocksPerSM)) {
         lower->min_blocks_per_sm_ = existing_min_blocks.value();
       }
       if (auto existing_non_restrict =
@@ -280,8 +191,6 @@ public:
       }
     }
 
-    lower->storage_align_ = CollectStorageAlignAnnotations(f->body);
-
     auto body_res = lower->Mutate(f->body, InplaceMode::kDisallow);
     if (!body_res.UnchangedOrSameAs(f->body)) {
       f.CopyOnWrite()->body = std::move(body_res).ValueUnchecked();
@@ -298,7 +207,7 @@ public:
       f = WithAttr(std::move(f), tl::kDtypeTagsAttr, lower->dtype_tags_);
     }
     if (lower->min_blocks_per_sm_.has_value()) {
-      f = WithAttr(std::move(f), kMinBlocksPerSMAttr,
+      f = WithAttr(std::move(f), tl::attr::kMinBlocksPerSM,
                    lower->min_blocks_per_sm_.value());
     }
     if (!lower->non_restrict_params_.empty()) {
@@ -388,7 +297,7 @@ private:
                        << "` to be a Map<Var, String>, but got "
                        << val.GetTypeKey();
           }
-        } else if (key_str == kMinBlocksPerSMAttr) {
+        } else if (key_str == tl::attr::kMinBlocksPerSM) {
           min_blocks_per_sm_ = val;
         } else if (key_str == tl::attr::kNonRestrictParams) {
           if (auto arr = val.try_cast<Array<Var>>()) {
@@ -424,9 +333,6 @@ private:
               buffer_version_map_.Set(pair.first, pair.second);
             }
           }
-        } else if (key_str == kBufferDimAlignAttr ||
-                   key_str == kStorageAlignAttr) {
-          // Handled via `storage_align_` onto matching alloc_tensor Bind nodes.
         } else if (IsPreservedCodeBlockAttr(key_str, is_code_block)) {
           preserved_code_block_attrs.Set(key, val);
         }
@@ -475,13 +381,6 @@ private:
               : Map<String, Any>();
       bool attrs_changed = false;
 
-      if (auto it = storage_align_.find(op->var.get());
-          it != storage_align_.end()) {
-        for (const auto &[align_key, align_val] : it->second) {
-          annos.Set(align_key, align_val);
-          attrs_changed = true;
-        }
-      }
       if (auto init_opt = local_var_init_map_.Get(op->var)) {
         PrimExpr init = Mutate(init_opt.value(), InplaceMode::kDisallow)
                             .ValueOrUnchanged(init_opt.value());
@@ -553,13 +452,7 @@ private:
   // Whether `stmt` contains a native `Break`. Used to prevent unit-loop
   // flattening from orphaning a `break;`.
   static bool ContainsLoopBreak(const SeqStmt &stmt) {
-    bool found = false;
-    ffi::StructuralWalk<ffi::WalkOrder::kPreOrder>(
-        stmt, [&](const BreakObj *) -> ffi::Expected<ffi::WalkResult> {
-          found = true;
-          return ffi::WalkResult::Interrupt();
-        });
-    return found;
+    return tirx::ContainsNode<BreakObj>(stmt);
   }
 
   UnchangedOr<Expr> Mutate_(const VarObj *op, InplaceMode mode) final {
@@ -594,9 +487,6 @@ private:
 
   /*! \brief Record the loop_var and loop start value of unit loops. */
   std::unordered_map<const VarObj *, PrimExpr> unit_loop_vars_;
-
-  /*! \brief Map from TensorVar to its storage alignment annotations. */
-  StorageAlignMap storage_align_;
 
   /*! \brief Local var initializers collected from region annotations. */
   Map<Var, PrimExpr> local_var_init_map_;

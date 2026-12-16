@@ -24,6 +24,8 @@
 
 #include "../layout/layout.h"
 #include "../layout/utils.h"
+#include "../transform/loop_partition.h"
+#include "../transform/loop_vectorize.h"
 #include "backend/common/target_utils.h"
 #include "builtin.h"
 #include "reducer.h"
@@ -35,15 +37,6 @@
 
 namespace tvm {
 namespace tl {
-
-// Forward declarations for transform/ helpers (declared without default
-// arguments to remain compatible with their definitions in
-// src/transform/loop_partition.h and src/transform/loop_vectorize.h).
-int GetVectorizeSize(const For &loop, const AnalyzerContext *analyzer,
-                     const LayoutMap &layout_map, bool defer_cast_constraints,
-                     ffi::Optional<Target> target);
-Fragment PlanLoopPartition(const For &op, int vectorize_size,
-                           const Range &thread_range);
 
 using namespace tirx;
 using namespace ffi;
@@ -143,134 +136,6 @@ private:
   LayoutMap layout_map_;
 };
 
-class FragmentAccessDetector : public StmtExprVisitor {
-public:
-  bool HasFragmentAccess() const { return has_fragment_access_; }
-
-private:
-  using StmtExprVisitor::Visit_;
-
-  Optional<VisitInterrupt> Visit_(const TensorLoadObj *op) final {
-    if (auto tv = op->source.as<tirx::TensorVar>()) {
-      if (IsFragmentBuffer(tv.value())) {
-        has_fragment_access_ = true;
-      }
-    }
-    return StmtExprVisitor::Visit_(op);
-  }
-
-  Optional<VisitInterrupt> Visit_(const TensorStoreObj *op) final {
-    if (auto tv = op->dest.as<tirx::TensorVar>()) {
-      if (IsFragmentBuffer(tv.value())) {
-        has_fragment_access_ = true;
-      }
-    }
-    return StmtExprVisitor::Visit_(op);
-  }
-
-  bool has_fragment_access_{false};
-};
-
-class ParallelLoopFuserImpl : public StmtExprMutator {
-public:
-  ParallelLoopFuserImpl() = default;
-
-private:
-  using StmtExprMutator::Mutate_;
-
-  UnchangedOr<Stmt> Mutate_(const ForObj *op, InplaceMode inplace_mode) final {
-    auto detector = ffi::make_object<FragmentAccessDetector>();
-    detector->Visit(op->body);
-    if (detector->HasFragmentAccess()) {
-      return StmtExprMutator::Mutate_(op, inplace_mode);
-    }
-
-    std::vector<const ForObj *> loop_chain;
-    const ForObj *current = op;
-    while (true) {
-      if (current->kind != ForKind::kParallel)
-        break;
-      if (!prim::IsZero(current->begin) || !prim::IsOne(current->step))
-        break;
-      loop_chain.push_back(current);
-
-      Optional<For> inner_for = UnwrapSingleFor(current->body);
-      if (!inner_for.has_value()) {
-        break;
-      }
-      current = inner_for.value().get();
-    }
-
-    if (loop_chain.size() <= 1) {
-      return StmtExprMutator::Mutate_(op, inplace_mode);
-    }
-
-    std::vector<PrimExpr> extents;
-    extents.reserve(loop_chain.size());
-    for (const ForObj *l : loop_chain) {
-      PrimExpr extent = analyzer_.Simplify(l->end - l->begin);
-      auto val = AsConstInt(extent);
-      if (!val.has_value() || *val <= 0 || ((*val) & (*val - 1)) != 0) {
-        return StmtExprMutator::Mutate_(op, inplace_mode);
-      }
-      extents.push_back(extent);
-    }
-
-    PrimExpr fused_extent = IntImm::Int32(1);
-    for (auto it = extents.rbegin(); it != extents.rend(); ++it) {
-      fused_extent = analyzer_.Simplify(fused_extent * (*it));
-    }
-
-    std::string fused_name;
-    for (const ForObj *l : loop_chain) {
-      fused_name += std::string(l->var->name) + "_";
-    }
-    fused_name += "fused";
-
-    PrimVar fused_var(fused_name, PrimType::Int(32));
-
-    std::vector<PrimExpr> strides(loop_chain.size(), IntImm::Int32(1));
-    for (int i = static_cast<int>(loop_chain.size()) - 2; i >= 0; --i) {
-      strides[i] = analyzer_.Simplify(strides[i + 1] * extents[i + 1]);
-    }
-
-    Map<Var, PrimExpr> var_map;
-    for (size_t i = 0; i < loop_chain.size(); ++i) {
-      const ForObj *loop = loop_chain[i];
-      PrimExpr idx_expr =
-          prim::FloorMod(prim::FloorDiv(fused_var, strides[i]), extents[i]);
-      idx_expr = analyzer_.Simplify(idx_expr);
-      if (idx_expr.ty() != loop->var.ty()) {
-        idx_expr = prim::cast(idx_expr, loop->var.ty());
-      }
-      var_map.Set(loop->var, idx_expr);
-    }
-
-    const ForObj *innermost_loop = loop_chain.back();
-    Stmt sub_body = SubstituteMap(innermost_loop->body, var_map);
-    SeqStmt new_body = sub_body.as<SeqStmt>().value_or(SeqStmt({sub_body}));
-
-    Map<String, Any> new_annos = op->annotations;
-    if (new_annos.count(attr::kParallelLoopLayout)) {
-      Fragment old_layout =
-          new_annos.Get(attr::kParallelLoopLayout).value().cast<Fragment>();
-      if (old_layout->InputDim() == loop_chain.size()) {
-        Array<PrimExpr> new_shape = {fused_extent};
-        Fragment fused_layout =
-            old_layout->Reshape(new_shape, &analyzer_).as_or_throw<Fragment>();
-        new_annos.Set(attr::kParallelLoopLayout, fused_layout);
-      } else {
-        new_annos.erase(attr::kParallelLoopLayout);
-      }
-    }
-
-    return For(fused_var, IntImm::Int32(0), fused_extent, IntImm::Int32(1),
-               ForKind::kParallel, new_body, new_annos, op->loc);
-  }
-
-  AnalyzerContext analyzer_;
-};
-
 // Choose a vector width for non-fragment SIMT loops while keeping the full
 // thread extent active.
 int SelectMinPaddingVectorSize(int max_vector_size, PrimExpr loop_total_size,
@@ -350,11 +215,6 @@ private:
 };
 
 } // anonymous namespace
-
-Stmt FuseParallelLoops(const Stmt &stmt) {
-  auto fuser = ffi::make_object<ParallelLoopFuserImpl>();
-  return fuser->Mutate(stmt).ValueOrUnchanged(stmt);
-}
 
 Optional<VisitInterrupt> ParallelLoopNestVisitor::Visit_(const ForObj *op) {
   Range dom = Range::FromMinExtent(op->begin,

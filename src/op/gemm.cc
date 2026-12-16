@@ -33,23 +33,6 @@ std::vector<GemmImpl> &GemmImplRegistry() {
   return registry;
 }
 
-TileOperator ApplyGemmBlockAnnotations(TileOperator op,
-                                       BlockAnnotations block_annotations) {
-  auto tags_opt = block_annotations.Get(kDtypeTagsAttr);
-  if (!tags_opt.has_value()) {
-    return op;
-  }
-  auto tags_map = tags_opt.value().try_cast<Map<Var, String>>();
-  if (!tags_map.has_value() || tags_map.value().empty()) {
-    return op;
-  }
-  TileOperator cloned = op->Clone();
-  auto *node = const_cast<GemmNode *>(cloned.as<GemmNode>());
-  ICHECK(node != nullptr);
-  node->dtype_tags_ = tags_map.value();
-  return cloned;
-}
-
 } // namespace
 
 const GemmImpl &ResolveGemmImpl(const Target &target) {
@@ -230,28 +213,7 @@ Stmt GemmNode::Lower(const LowerArgs &lower_args,
         (*f)(op, lower_args.layout_map, lower_args.target,
              lower_args.thread_bounds, lower_args.thread_index, mbar_phase)
             .cast<tirx::Function>();
-    auto global_symbol = prim_func->GetAttr(tvm::attr::kGlobalSymbol);
-    ICHECK(global_symbol.has_value());
-    if (prim_func->body->size() == 1) {
-      if (auto region_stmt = prim_func->body[0].as<RegionStmt>()) {
-        if (region_stmt.value()->op.same_as(region_op::lexical_alloc_scope()) ||
-            region_stmt.value()->op.same_as(region_op::code_block())) {
-          Map<String, Any> merged = region_stmt.value()->attrs->dict;
-          merged.Set("name_hint", global_symbol.value());
-          merged.Set(tl::attr::kLexicalAllocScope, IntImm::Int32(1));
-          return RegionStmt(
-              region_op::lexical_alloc_scope(), region_stmt.value()->args,
-              region_stmt.value()->body_params, DictAttrs(merged),
-              region_stmt.value()->body, region_stmt.value()->result_vars,
-              region_stmt.value()->loc);
-        }
-      }
-    }
-    Map<String, Any> scope_attrs;
-    scope_attrs.Set("name_hint", global_symbol.value());
-    scope_attrs.Set(tl::attr::kLexicalAllocScope, IntImm::Int32(1));
-    return RegionStmt(region_op::lexical_alloc_scope(), {}, {},
-                      DictAttrs(scope_attrs), prim_func->body);
+    return WrapInLexicalAllocScope(prim_func);
   } else {
     LOG(FATAL) << "No lower function found for gemm";
     return SeqStmt({});
@@ -310,9 +272,9 @@ TIR_REGISTER_TL_TILE_OP(Gemm, gemm)
 
 TVM_FFI_STATIC_INIT_BLOCK() {
   OpDef("tl.tileop.gemm")
-      .set_attr<OpBlockAnnotationHandlerFunc>(kTLOpBlockAnnotationHandler,
-                                              ApplyGemmBlockAnnotations,
-                                              /*override=*/true);
+      .set_attr<OpBlockAnnotationHandlerFunc>(
+          kTLOpBlockAnnotationHandler, ApplyDtypeTagsBlockAnnotations<GemmNode>,
+          /*override=*/true);
 
   OpDef("tl.tileop.wgmma_gemm")
       .set_attr<OpBuilderFunc>(
@@ -323,9 +285,9 @@ TVM_FFI_STATIC_INIT_BLOCK() {
             return Gemm(std::move(args), std::move(ann));
           },
           /*override=*/true)
-      .set_attr<OpBlockAnnotationHandlerFunc>(kTLOpBlockAnnotationHandler,
-                                              ApplyGemmBlockAnnotations,
-                                              /*override=*/true)
+      .set_attr<OpBlockAnnotationHandlerFunc>(
+          kTLOpBlockAnnotationHandler, ApplyDtypeTagsBlockAnnotations<GemmNode>,
+          /*override=*/true)
       .set_attr(tvm::op_attr::kCallEffectKind, CallEffectKind::kOpaque,
                 /*override=*/true)
       .expose();
@@ -339,14 +301,12 @@ TVM_FFI_STATIC_INIT_BLOCK() {
             return Gemm(std::move(args), std::move(ann));
           },
           /*override=*/true)
-      .set_attr<OpBlockAnnotationHandlerFunc>(kTLOpBlockAnnotationHandler,
-                                              ApplyGemmBlockAnnotations,
-                                              /*override=*/true)
+      .set_attr<OpBlockAnnotationHandlerFunc>(
+          kTLOpBlockAnnotationHandler, ApplyDtypeTagsBlockAnnotations<GemmNode>,
+          /*override=*/true)
       .set_attr(tvm::op_attr::kCallEffectKind, CallEffectKind::kOpaque,
                 /*override=*/true)
       .expose();
-
-  OpDef("tl.GemmWarpPolicy").expose();
 
   GemmNode::RegisterReflection();
   GemmWarpPolicyNode::RegisterReflection();

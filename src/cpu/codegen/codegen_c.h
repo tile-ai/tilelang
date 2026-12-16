@@ -29,7 +29,8 @@ public:
             std::string target_str);
 
   void AddFunction(const GlobalVar &gvar, const tirx::Function &f) override;
-  void AddFunction(const tirx::Function &f);
+  void PrintFunctionParameters(const tirx::Function &func,
+                               std::ostream &os) final;
 
   using CodeGenC::PrintType;
   void PrintType(const PrimType &t, std::ostream &os) final;

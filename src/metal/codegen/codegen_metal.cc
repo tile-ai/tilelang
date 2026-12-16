@@ -12,6 +12,8 @@
 #include <tvm/ir/prim/op.h>
 #include <tvm/runtime/logging.h>
 #include <tvm/runtime/memory_scope.h>
+#include <tvm/support/env.h>
+#include <tvm/support/gpu_thread_tag.h>
 #include <tvm/sym/analyzer.h>
 #include <tvm/tirx/expr.h>
 #include <tvm/tirx/function.h>
@@ -32,6 +34,7 @@
 #include <utility>
 #include <vector>
 
+#include "backend/common/codegen/codegen_utils.h"
 #include "metal/op/builtin.h"
 #include "op/builtin.h"
 #include "op/utils.h"
@@ -206,20 +209,10 @@ std::string MetalAddressSpaceForStorageScope(const std::string &scope) {
 }
 
 int LaunchTagWorkDim(const ffi::String &tag) {
-  if (tag == "tirx.use_dyn_shared_memory") {
-    return 0;
+  if (tag.starts_with("blockIdx.") || tag.starts_with("threadIdx.")) {
+    return support::GPUThreadTag::Parse(tag).dim_index + 1;
   }
-  std::string_view sv(tag.data(), tag.size());
-  if (sv.ends_with(".z")) {
-    return 3;
-  }
-  if (sv.ends_with(".y")) {
-    return 2;
-  }
-  if (sv.ends_with(".x")) {
-    return 1;
-  }
-  if (sv == "threadIdx" || sv == "blockIdx") {
+  if (tag == "threadIdx" || tag == "blockIdx") {
     return 1;
   }
   return 0;
@@ -659,30 +652,8 @@ void CodeGenTileLangMetal::Dispatch_(const BindObj *op) {
 void CodeGenTileLangMetal::Dispatch_(const RegionStmtObj *op) {
   if (op->attrs.defined()) {
     if (auto swizzle_opt = op->attrs->dict.Get("threadblock_swizzle_pattern")) {
-      std::string func_name;
-      int panel_size = 0;
-      const ffi::Any &val = swizzle_opt.value();
-      if (const auto *tup = val.as<TupleObj>();
-          tup && tup->fields.size() >= 2) {
-        const auto *name_node = tup->fields[0].as<StringImmObj>();
-        const auto *size_node = tup->fields[1].as<IntImmObj>();
-        TVM_FFI_ICHECK(name_node && size_node);
-        func_name = std::string(name_node->value);
-        panel_size = static_cast<int>(tl::IntImmVal(size_node));
-      } else if (auto arr = val.try_cast<ffi::Array<ffi::Any>>();
-                 arr.has_value() && arr.value().size() >= 2) {
-        if (auto s = arr.value()[0].try_cast<ffi::String>()) {
-          func_name = std::string(s.value());
-        } else if (const auto *name_node = arr.value()[0].as<StringImmObj>()) {
-          func_name = std::string(name_node->value);
-        }
-        if (const auto *size_node = arr.value()[1].as<IntImmObj>()) {
-          panel_size = static_cast<int>(tl::IntImmVal(size_node));
-        } else if (auto iv = arr.value()[1].try_cast<int64_t>()) {
-          panel_size = static_cast<int>(iv.value());
-        }
-      }
-      TVM_FFI_ICHECK(!func_name.empty() && panel_size > 0);
+      auto [func_name, panel_size] =
+          ExtractThreadblockSwizzlePattern(swizzle_opt.value());
 
       this->PrintIndent();
       stream << "{ ";
@@ -1232,11 +1203,6 @@ bool CodeGenTileLangMetal::IsBlockIdxExpr(const PrimExpr &expr, int dim) const {
   return false;
 }
 
-bool CodeGenTileLangMetal::IsConstIntExpr(const PrimExpr &expr,
-                                          int64_t value) const {
-  return tl::IsConstInt(expr, value);
-}
-
 bool CodeGenTileLangMetal::IsMlxPanelRemainderExpr(const PrimExpr &expr) const {
   if (active_mlx_swizzle_panel_ <= 0) {
     return false;
@@ -1244,16 +1210,16 @@ bool CodeGenTileLangMetal::IsMlxPanelRemainderExpr(const PrimExpr &expr) const {
   int64_t mask = active_mlx_swizzle_panel_ - 1;
   if (const auto *bit_and = expr.as<prim::BitwiseAndObj>()) {
     return (IsBlockIdxExpr(bit_and->a, 0) &&
-            IsConstIntExpr(bit_and->b, mask)) ||
-           (IsBlockIdxExpr(bit_and->b, 0) && IsConstIntExpr(bit_and->a, mask));
+            tl::IsConstInt(bit_and->b, mask)) ||
+           (IsBlockIdxExpr(bit_and->b, 0) && tl::IsConstInt(bit_and->a, mask));
   }
   if (const auto *mod = expr.as<prim::ModObj>()) {
     return IsBlockIdxExpr(mod->a, 0) &&
-           IsConstIntExpr(mod->b, active_mlx_swizzle_panel_);
+           tl::IsConstInt(mod->b, active_mlx_swizzle_panel_);
   }
   if (const auto *mod = expr.as<prim::FloorModObj>()) {
     return IsBlockIdxExpr(mod->a, 0) &&
-           IsConstIntExpr(mod->b, active_mlx_swizzle_panel_);
+           tl::IsConstInt(mod->b, active_mlx_swizzle_panel_);
   }
   return false;
 }
@@ -1265,14 +1231,14 @@ bool CodeGenTileLangMetal::IsMlxPanelRowExpr(const PrimExpr &expr) const {
   if (active_mlx_swizzle_log_ > 0) {
     if (const auto *lshift = expr.as<prim::LShiftObj>()) {
       return IsBlockIdxExpr(lshift->a, 1) &&
-             IsConstIntExpr(lshift->b, active_mlx_swizzle_log_);
+             tl::IsConstInt(lshift->b, active_mlx_swizzle_log_);
     }
   }
   if (const auto *mul = expr.as<prim::MulObj>()) {
     return (IsBlockIdxExpr(mul->a, 1) &&
-            IsConstIntExpr(mul->b, active_mlx_swizzle_panel_)) ||
+            tl::IsConstInt(mul->b, active_mlx_swizzle_panel_)) ||
            (IsBlockIdxExpr(mul->b, 1) &&
-            IsConstIntExpr(mul->a, active_mlx_swizzle_panel_));
+            tl::IsConstInt(mul->a, active_mlx_swizzle_panel_));
   }
   return active_mlx_swizzle_panel_ == 1 && IsBlockIdxExpr(expr, 1);
 }
@@ -1283,15 +1249,15 @@ bool CodeGenTileLangMetal::IsMlxLogicalBlockXExpr(const PrimExpr &expr) const {
   }
   if (const auto *rshift = expr.as<prim::RShiftObj>()) {
     return IsBlockIdxExpr(rshift->a, 0) &&
-           IsConstIntExpr(rshift->b, active_mlx_swizzle_log_);
+           tl::IsConstInt(rshift->b, active_mlx_swizzle_log_);
   }
   if (const auto *div = expr.as<prim::DivObj>()) {
     return IsBlockIdxExpr(div->a, 0) &&
-           IsConstIntExpr(div->b, active_mlx_swizzle_panel_);
+           tl::IsConstInt(div->b, active_mlx_swizzle_panel_);
   }
   if (const auto *div = expr.as<prim::FloorDivObj>()) {
     return IsBlockIdxExpr(div->a, 0) &&
-           IsConstIntExpr(div->b, active_mlx_swizzle_panel_);
+           tl::IsConstInt(div->b, active_mlx_swizzle_panel_);
   }
   return active_mlx_swizzle_panel_ == 1 && IsBlockIdxExpr(expr, 0);
 }
@@ -1968,19 +1934,6 @@ void CodeGenTileLangMetal::Dispatch_(const FloatImmObj *op,
 
 namespace {
 
-bool ForceMetalFallback() {
-  for (const char *env_name :
-       {"TVM_TIRX_COMPILE_FORCE_FALLBACK", "TVM_COMPILE_FORCE_FALLBACK"}) {
-    if (const char *val = std::getenv(env_name); val != nullptr) {
-      std::string s(val);
-      if (!s.empty() && s != "0" && s != "false" && s != "False") {
-        return true;
-      }
-    }
-  }
-  return false;
-}
-
 ffi::String BuildMetalMetadataJSON(const IRModule &mod) {
   namespace json = tvm::ffi::json;
   json::Object func_info_obj;
@@ -2071,7 +2024,7 @@ ffi::Module BuildMetalModule(IRModule mod, const Target &target,
   }
 
   std::string combined_source = source_maker.str();
-  if (!ForceMetalFallback()) {
+  if (!support::GetEnv<bool>("TVM_TIRX_COMPILE_FORCE_FALLBACK", false)) {
     auto fcreate = ffi::Function::GetGlobal("ffi.Module.create.metal");
     auto fload_meta = ffi::Function::GetGlobal("runtime.LoadMetaDataFromJSON");
     if (fcreate.has_value() && fload_meta.has_value()) {

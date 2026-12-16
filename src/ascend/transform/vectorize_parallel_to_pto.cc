@@ -89,21 +89,11 @@ PrimType VectorDType(PrimType elem, int64_t lanes) {
 Op VmiOp(const std::string &tail) { return Op::Get("tl.vmi." + tail); }
 
 Stmt FlattenSeq(const Array<Stmt> &stmts) {
-  Array<Stmt> flat;
-  for (const Stmt &s : stmts) {
-    FlattenSeqAppend(s, &flat);
-  }
-  if (flat.empty()) {
-    return Evaluate(IntImm::Int32(0));
-  }
-  if (flat.size() == 1U) {
-    return flat[0];
-  }
-  return SeqStmt(std::move(flat));
+  return tl::FlattenAndUnwrapSeq(stmts);
 }
 
 Stmt FlattenTwo(const Stmt &a, const Stmt &b) {
-  return FlattenSeq(Array<Stmt>{a, b});
+  return tl::FlattenAndUnwrapSeq(Array<Stmt>{a, b});
 }
 
 class DeadBindElim {
@@ -117,8 +107,7 @@ public:
 private:
   static Stmt NoOp() { return Evaluate(IntImm::Int32(0)); }
 
-  static void CollectExprVars(const Expr &expr,
-                              std::set<const VarObj *> *live) {
+  static void CollectVars(ffi::AnyView node, std::set<const VarObj *> *live) {
     class VarCollector : public StmtExprVisitor {
     public:
       using StmtExprVisitor::Visit;
@@ -137,30 +126,17 @@ private:
       std::set<const VarObj *> *live_;
     };
     auto collector = ffi::make_object<VarCollector>(live);
-    collector->Visit(expr);
+    collector->Visit(node);
+  }
+
+  static void CollectExprVars(const Expr &expr,
+                              std::set<const VarObj *> *live) {
+    CollectVars(expr, live);
   }
 
   static void CollectStmtVars(const Stmt &stmt,
                               std::set<const VarObj *> *live) {
-    class StmtVarCollector : public StmtExprVisitor {
-    public:
-      using StmtExprVisitor::Visit;
-      using StmtExprVisitor::Visit_;
-      explicit StmtVarCollector(std::set<const VarObj *> *live) : live_(live) {}
-      Optional<VisitInterrupt> Visit_(const VarObj *v) final {
-        live_->insert(v);
-        return std::nullopt;
-      }
-      Optional<VisitInterrupt> Visit_(const CallObj *op) final {
-        VisitCallAttrsWith(
-            op->attrs, [this](const Expr &e) { Visit(e); },
-            [this](const Var &v) { live_->insert(v.get()); });
-        return StmtExprVisitor::Visit_(op);
-      }
-      std::set<const VarObj *> *live_;
-    };
-    auto collector = ffi::make_object<StmtVarCollector>(live);
-    collector->Visit(stmt);
+    CollectVars(stmt, live);
   }
 
   static bool DiscardableRhs(const PrimExpr &rhs) {
@@ -180,24 +156,18 @@ private:
         "tl.vmi.vinterpret_cast",
         "tl.access_ptr",
     };
-    class DiscardCheck : public StmtExprVisitor {
-    public:
-      using StmtExprVisitor::Visit;
-      using StmtExprVisitor::Visit_;
-      bool discardable = true;
-      Optional<VisitInterrupt> Visit_(const CallObj *call) final {
-        const auto *op = call->op.as<OpObj>();
-        const std::string name = op != nullptr ? op->name : "";
-        if (kDiscardable.count(name) == 0) {
-          discardable = false;
-          return VisitInterrupt{};
-        }
-        return StmtExprVisitor::Visit_(call);
-      }
-    };
-    auto checker = ffi::make_object<DiscardCheck>();
-    checker->Visit(rhs);
-    return checker->discardable;
+    bool discardable = true;
+    ffi::StructuralWalk<ffi::WalkOrder::kPreOrder>(
+        rhs, [&](const CallObj *call) -> ffi::Expected<ffi::WalkResult> {
+          const auto *op = call->op.as<OpObj>();
+          const std::string name = op != nullptr ? op->name : "";
+          if (kDiscardable.count(name) == 0) {
+            discardable = false;
+            return ffi::WalkResult::Interrupt();
+          }
+          return ffi::WalkResult::Advance();
+        });
+    return discardable;
   }
 
   Optional<Stmt> Run(const Stmt &stmt, std::set<const VarObj *> *live) {

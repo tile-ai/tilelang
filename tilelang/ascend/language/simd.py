@@ -541,26 +541,13 @@ def _unwrap_ubuf_ptr_load(addr):
 
 
 def _lookup_ubuf_ptr_dtype(var):
-    if IRBuilder.is_in_scope():
-        for frame in reversed(IRBuilder.current().frames):
-            for attr_name in ("annotations", "attrs"):
-                annotations = getattr(frame, attr_name, None)
-                if annotations is not None:
-                    mapping = annotations.get("tl.simd_pointer_dtypes")
-                    if mapping is not None:
-                        dtype = mapping.get(var)
-                        if dtype is not None:
-                            return str(dtype)
     from tilelang.language.eager.builder import Builder
 
     builder = Builder.current()
     if builder is not None:
-        for attrs in (*builder._pending_region_attrs.values(), builder._host_root_attrs):
-            mapping = attrs.get("tl.simd_pointer_dtypes")
-            if mapping is not None:
-                dtype = mapping.get(var)
-                if dtype is not None:
-                    return str(dtype)
+        dtype = builder.lookup_region_map_attr("tl.simd_pointer_dtypes", var)
+        if dtype is not None:
+            return str(dtype)
     return None
 
 

@@ -40,6 +40,7 @@
 #include "ascend/op/builtin.h"
 #include "ascend/op/copy.h"
 #include "ascend/op/utils.h"
+#include "ascend/transform/vf_regions.h"
 #include "op/copy.h"
 #include "op/tl_ops.h"
 #include "op/utils.h"
@@ -225,15 +226,7 @@ bool IsCthreadLaunch(const RegionStmtObj *op) {
 }
 
 bool IsVectorCodeBlock(const RegionStmtObj *op) {
-  if (!op->op.same_as(region_op::code_block()) || !op->attrs.defined()) {
-    return false;
-  }
-  if (auto name_any = op->attrs->dict.Get(kBlockNameAttr)) {
-    if (auto name = name_any.value().try_cast<String>()) {
-      return name.value() == "VECTOR";
-    }
-  }
-  return false;
+  return ascend::GetCodeBlockName(op) == "VECTOR";
 }
 
 class UnscopedDualCopyFinder : public StmtExprVisitor {

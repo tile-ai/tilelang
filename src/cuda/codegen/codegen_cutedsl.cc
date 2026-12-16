@@ -254,9 +254,6 @@ std::string DTypeToString(const PrimType &t, bool is_fp4_unpacked = false) {
   if (t.IsVoid()) {
     return "void";
   }
-  if (t == tl::CuTensorMapType()) {
-    return "CUtensorMap";
-  }
 
   int bits = t.bits();
   std::string elem_type;
@@ -1447,30 +1444,14 @@ void CodeGenTileLangCuTeDSL::Dispatch_(const CallObj *op,
     PrintIndent();
     stream << ss.str();
   } else if (op->op.same_as(tl::ptx_ldmatrix())) {
-    if (op->args.size() == 7U) {
-      // Legacy 7-arg form: (trans, num, dtype, local_ptr, local_offset,
-      // smem_ptr, smem_offset)
-      bool trans = GetBoolImmArg(op->args[0]);
-      int64_t num = GetIntImmArg(op->args[1]);
-      std::string local_ptr = GetVarPtr_(op->args[3]);
-      std::string local_elem_offset = PrintExpr_(op->args[4]);
-      std::string smem_ptr = PrintExpr_(op->args[5]);
-      std::string smem_elem_offset = PrintExpr_(op->args[6]);
-
-      std::string func_name = "tl.ptx_ldmatrix_x" + std::to_string(num);
-      if (trans)
-        func_name += "_trans";
-      PrintIndent();
-      stream << func_name << "(" << smem_ptr << " + " << smem_elem_offset
-             << ", " << local_ptr << " + " << local_elem_offset << ")\n";
-    } else {
-      int64_t trans = GetIntImmArg(op->args[0]);
-      int64_t num = GetIntImmArg(op->args[1]);
-      std::string func_name = "tl.ptx_ldmatrix_x" + std::to_string(num);
-      if (trans == 1)
-        func_name += "_trans";
-      print_extern_call_stmt(func_name, 2);
-    }
+    ICHECK_EQ(op->args.size(), 4U)
+        << "tl::ptx_ldmatrix expects 4 args (trans, num, smem_ptr, local_ptr)";
+    int64_t trans = GetIntImmArg(op->args[0]);
+    int64_t num = GetIntImmArg(op->args[1]);
+    std::string func_name = "tl.ptx_ldmatrix_x" + std::to_string(num);
+    if (trans == 1)
+      func_name += "_trans";
+    print_extern_call_stmt(func_name, 2);
   } else if (op->op.same_as(tl::ptx_stmatrix())) {
     int64_t trans = GetIntImmArg(op->args[0]);
     int64_t num = GetIntImmArg(op->args[1]);
@@ -1937,8 +1918,6 @@ void CodeGenTileLangCuTeDSL::Dispatch_(const CallObj *op,
   } else if (op->op.same_as(tl::ptx_st_bulk_shared())) {
     LOG(FATAL) << "Currently unsupported op: " << op->op;
   } else if (op->op.same_as(tl::ptx_wait_barrier())) {
-    LOG(FATAL) << "Currently unsupported op: " << op->op;
-  } else if (op->op.same_as(tl::ptx_ldg32())) {
     LOG(FATAL) << "Currently unsupported op: " << op->op;
   } else if (op->op.same_as(tirx::reinterpret_op())) {
     if (const auto *tgt_ptr = op->ty.as<PtrTypeObj>()) {
@@ -3629,32 +3608,8 @@ void CodeGenTileLangCuTeDSL::Dispatch_(const RegionStmtObj *op) {
       }
     }
     if (auto swizzle_val = dict.Get("threadblock_swizzle_pattern")) {
-      std::string func_name;
-      int panel_size = 0;
-      if (const auto *tup = swizzle_val.value().as<TupleObj>();
-          tup && tup->fields.size() >= 2U) {
-        const auto *name_node = tup->fields[0].as<StringImmObj>();
-        const auto *size_node = tup->fields[1].as<IntImmObj>();
-        ICHECK(name_node && size_node)
-            << "threadblock_swizzle_pattern expects Tuple(device_func, "
-               "panel_size)";
-        func_name = static_cast<std::string>(name_node->value);
-        panel_size = static_cast<int>(tl::IntImmVal(size_node));
-      } else if (auto arr =
-                     swizzle_val.value().try_cast<ffi::Array<ffi::Any>>();
-                 arr.has_value() && arr.value().size() >= 2U) {
-        if (auto s = arr.value()[0].try_cast<ffi::String>()) {
-          func_name = static_cast<std::string>(s.value());
-        } else if (const auto *s_node = arr.value()[0].as<StringImmObj>()) {
-          func_name = static_cast<std::string>(s_node->value);
-        }
-        if (auto n = TryExtractIntAny(arr.value()[1])) {
-          panel_size = static_cast<int>(*n);
-        }
-      }
-      ICHECK(!func_name.empty() && panel_size > 0)
-          << "threadblock_swizzle_pattern: failed to extract func_name and "
-             "panel_size";
+      auto [func_name, panel_size] =
+          ExtractThreadblockSwizzlePattern(swizzle_val.value());
       this->PrintIndent();
       if (cluster_dims_.has_value()) {
         auto [cluster_grid_x_ext, cluster_grid_y_ext, cluster_grid_z_ext] =
@@ -4254,36 +4209,42 @@ PrimExpr CodeGenTileLangCuTeDSL::LinearizeBufferIndices_(
        indices[0].ty().lanes() != 1)) {
     return indices[0];
   }
-
-  ICHECK_EQ(indices.size(), tensor_ty->shape.size())
-      << "Buffer access rank " << indices.size()
-      << " does not match buffer rank " << tensor_ty->shape.size() << " for "
-      << buffer->name;
-
   PrimType index_dtype = tensor_ty->DefaultIndexType();
-  auto cast_index = [index_dtype](const PrimExpr &expr) -> PrimExpr {
-    return expr.ty() == index_dtype ? expr : prim::Cast(index_dtype, expr);
-  };
-
-  PrimExpr offset = prim::MakeConst(index_dtype, 0);
-  if (auto matched = tirx::MatchShapeStridePattern(tensor_ty);
-      matched.has_value()) {
-    const ffi::Array<PrimExpr> &strides = matched.value().get<1>();
-    ICHECK_EQ(strides.size(), indices.size())
-        << "Buffer stride rank " << strides.size()
-        << " does not match index rank " << indices.size() << " for "
-        << buffer->name;
-    for (size_t i = 0; i < indices.size(); ++i) {
-      offset = offset + cast_index(indices[i]) * cast_index(strides[i]);
-    }
-  } else {
-    PrimExpr stride = prim::MakeConst(index_dtype, 1);
-    for (int i = static_cast<int>(indices.size()) - 1; i >= 0; --i) {
-      offset = offset + cast_index(indices[i]) * stride;
-      stride = stride * cast_index(tensor_ty->shape[i]);
-    }
+  ffi::Array<PrimExpr> typed_indices;
+  typed_indices.reserve(indices.size());
+  for (const PrimExpr &idx : indices) {
+    typed_indices.push_back(
+        idx.ty() == index_dtype ? idx : prim::Cast(index_dtype, idx));
   }
-  return sym::Analyzer()->Simplify(offset);
+  return tensor_ty->ElemOffset(std::move(typed_indices))[0];
+}
+
+std::string CodeGenTileLangCuTeDSL::GetBasePtr_(const VarObj *var,
+                                                const std::string &vid,
+                                                const std::string &scope,
+                                                bool allow_barrier) const {
+  if (raw_pointer_vars_.count(var) ||
+      (allow_barrier &&
+       (scope == "shared.barrier" || scope == "shared.cluster_barrier"))) {
+    return vid;
+  }
+  return vid + ".iterator";
+}
+
+std::string CodeGenTileLangCuTeDSL::GetRecastPtr_(
+    const VarObj *var, const std::string &vid, const std::string &scope,
+    const PrimType &dtype, bool is_fp4_unpacked, bool allow_barrier,
+    bool type_matches) const {
+  if (allow_barrier && !raw_pointer_vars_.count(var) &&
+      (scope == "shared.barrier" || scope == "shared.cluster_barrier")) {
+    return vid;
+  }
+  std::string base = GetBasePtr_(var, vid, scope, allow_barrier);
+  if (type_matches) {
+    return base;
+  }
+  return "tl.recast_ptr(" + base +
+         ", dtype=" + DTypeToString(dtype, is_fp4_unpacked) + ")";
 }
 
 std::string CodeGenTileLangCuTeDSL::GetBufferPtr_(const TensorVar &buffer,
@@ -4315,27 +4276,9 @@ std::string CodeGenTileLangCuTeDSL::GetBufferPtr_(const TensorVar &buffer,
   // which returns _Pointer (not _Tensor), so it doesn't have .iterator — use
   // vid directly.
 
-  std::string ptr_str;
-  if (raw_pointer_vars_.count(buffer_var)) {
-    bool is_handle_type_match = HandleTypeMatch_(buffer_var, effective_dtype);
-    if (is_handle_type_match) {
-      ptr_str = vid;
-    } else {
-      ptr_str = "tl.recast_ptr(" + vid +
-                ", dtype=" + DTypeToString(effective_dtype, is_fp4_unpacked) +
-                ")";
-    }
-  } else if (scope == "shared.barrier" || scope == "shared.cluster_barrier") {
-    ptr_str = vid;
-  } else {
-    bool is_handle_type_match = HandleTypeMatch_(buffer_var, effective_dtype);
-    if (is_handle_type_match) {
-      ptr_str = vid + ".iterator";
-    } else {
-      ptr_str = "tl.recast_ptr(" + vid + ".iterator, dtype=" +
-                DTypeToString(effective_dtype, is_fp4_unpacked) + ")";
-    }
-  }
+  std::string ptr_str = GetRecastPtr_(
+      buffer_var, vid, scope, effective_dtype, is_fp4_unpacked,
+      /*allow_barrier=*/true, HandleTypeMatch_(buffer_var, effective_dtype));
 
   std::string index_str = PrintExpr_(index);
   if (scalarized_local_vector_buffer) {
@@ -4369,7 +4312,6 @@ CodeGenTileLangCuTeDSL::GetSubByteBufferPtrAsByte_(const TensorVar &buffer,
   const std::string vid = GetVarID(buffer_var);
   std::string scope = GetCuTeTensorScopeName(buffer_var, alloc_storage_scope_);
 
-  std::string ptr_str;
   PrimType byte_dtype = PrimType::UInt(8);
   // Note: for float4_e2m1_unpacked, physical PrimType is UInt(8), but the
   // allocated CuTeDSL tensor uses dtype=tl.Float4E2M1FN_unpack, so we must
@@ -4377,23 +4319,9 @@ CodeGenTileLangCuTeDSL::GetSubByteBufferPtrAsByte_(const TensorVar &buffer,
   // UInt(8).
   bool is_handle_type_match =
       !is_fp4_unpacked && HandleTypeMatch_(buffer_var, byte_dtype);
-  if (raw_pointer_vars_.count(buffer_var)) {
-    if (is_handle_type_match) {
-      ptr_str = vid;
-    } else {
-      ptr_str =
-          "tl.recast_ptr(" + vid + ", dtype=" + DTypeToString(byte_dtype) + ")";
-    }
-  } else if (scope == "shared.barrier" || scope == "shared.cluster_barrier") {
-    ptr_str = vid;
-  } else {
-    if (is_handle_type_match) {
-      ptr_str = vid + ".iterator";
-    } else {
-      ptr_str = "tl.recast_ptr(" + vid +
-                ".iterator, dtype=" + DTypeToString(byte_dtype) + ")";
-    }
-  }
+  std::string ptr_str = GetRecastPtr_(
+      buffer_var, vid, scope, byte_dtype,
+      /*is_fp4_unpacked=*/false, /*allow_barrier=*/true, is_handle_type_match);
 
   std::string index_str = PrintExpr_(index);
   if (elems_per_byte != 1) {
@@ -4487,21 +4415,9 @@ std::string CodeGenTileLangCuTeDSL::GetBufferRef_(const PrimType &t,
       IsBool(buffer_element_dtype)
           ? ""
           : UnsignedViewDType(effective_dtype, is_fp4_unpacked);
-  std::string ptr_str;
-  if (raw_pointer_vars_.count(buffer_var)) {
-    if (is_handle_type_match) {
-      ptr_str = vid;
-    } else {
-      ptr_str = "tl.recast_ptr(" + vid +
-                ", dtype=" + DTypeToString(effective_dtype, is_fp4_unpacked) +
-                ")";
-    }
-  } else if (is_handle_type_match) {
-    ptr_str = vid + ".iterator";
-  } else {
-    ptr_str = "tl.recast_ptr(" + vid + ".iterator, dtype=" +
-              DTypeToString(effective_dtype, is_fp4_unpacked) + ")";
-  }
+  std::string ptr_str =
+      GetRecastPtr_(buffer_var, vid, scope, effective_dtype, is_fp4_unpacked,
+                    /*allow_barrier=*/false, is_handle_type_match);
 
   // CuTeDSL make_tensor_at_offset(ptr, offset, shape, div_by) expects a
   // single scalar offset. For a Ramp index, pass only the base to avoid

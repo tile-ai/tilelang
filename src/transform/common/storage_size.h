@@ -20,6 +20,12 @@ inline bool IsPacked4BitStorage(const PrimType &dtype) {
          (dtype.bits() == 4 && (IsIntType(dtype) || IsUIntType(dtype)));
 }
 
+/*! \brief Return whether a dtype is scalar packed FP4 (e2m1fn). */
+inline bool IsPackedScalarFp4(const PrimType &dtype) {
+  return dtype.MatchesCode(DLDataTypeCode::kDLFloat4_e2m1fn) &&
+         dtype.IsScalar();
+}
+
 /*! \brief Return the physical storage bytes for a constant element count. */
 inline int64_t GetBufferStorageSizeBytes(int64_t num_elements,
                                          const PrimType &dtype) {

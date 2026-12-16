@@ -15,7 +15,6 @@
 #include <sstream>
 #include <unordered_set>
 
-#include "cuda/op/builtin.h"
 #include "op/builtin.h"
 #include "support/check.h"
 
@@ -113,8 +112,6 @@ private:
   std::unordered_set<std::string> seen_tags_;
 };
 
-} // namespace
-
 bool CheckOutermostParenthesesMatch(const std::string &s) {
   if (!s.empty() && s.front() == '(' && s.back() == ')') {
     size_t len = s.size();
@@ -135,6 +132,57 @@ bool CheckOutermostParenthesesMatch(const std::string &s) {
   }
   return false;
 }
+
+std::optional<PrimType> GetAccessPtrElementType(const Expr &expr) {
+  const auto *ptr_call = expr.as<CallObj>();
+  if (ptr_call == nullptr) {
+    if (const auto *ptr_ty = expr->ty.as<PtrTypeObj>()) {
+      if (auto elem = ptr_ty->element_type.as<PrimType>()) {
+        return elem.value();
+      }
+    }
+    return std::nullopt;
+  }
+  if (ptr_call->op.same_as(tirx::address_of_op())) {
+    const auto *buffer_load = ptr_call->args[0].as<TensorLoadObj>();
+    ICHECK(buffer_load) << "address_of arg must be TensorLoad";
+    return buffer_load->source.as_or_throw<tirx::TensorVar>().dtype();
+  }
+  if (ptr_call->op.same_as(tl::access_ptr())) {
+    ICHECK_EQ(ptr_call->args.size(), 3U)
+        << "tl.access_ptr expects 3 args: (base, extent, rw_mask)";
+    if (const auto *ptr_ty = ptr_call->ty.as<PtrTypeObj>()) {
+      if (auto elem = ptr_ty->element_type.as<PrimType>()) {
+        return elem.value();
+      }
+    }
+    if (const auto *buffer_load = ptr_call->args[0].as<TensorLoadObj>()) {
+      return buffer_load->source.as_or_throw<tirx::TensorVar>().dtype();
+    }
+    return GetAccessPtrElementType(ptr_call->args[0]);
+  }
+  if (ptr_call->op.same_as(tirx::ptr_byte_offset_op()) ||
+      ptr_call->op.same_as(tirx::tensor_data_ptr_op()) ||
+      ptr_call->op.same_as(tirx::reinterpret_op())) {
+    if (const auto *ptr_ty = ptr_call->ty.as<PtrTypeObj>()) {
+      if (auto elem = ptr_ty->element_type.as<PrimType>()) {
+        return elem.value();
+      }
+    }
+    if (ptr_call->op.same_as(tirx::tensor_data_ptr_op()) &&
+        !ptr_call->args.empty()) {
+      if (auto tv = ptr_call->args[0].as<tirx::TensorVar>()) {
+        return tv.value().dtype();
+      }
+    }
+    if (!ptr_call->args.empty()) {
+      return GetAccessPtrElementType(ptr_call->args[0]);
+    }
+  }
+  return std::nullopt;
+}
+
+} // namespace
 
 std::string RemoveOutermostParentheses(const std::string &s) {
   if (CheckOutermostParenthesesMatch(s)) {
@@ -204,53 +252,31 @@ std::string StrEscape(const std::string &val) {
   return os.str();
 }
 
-std::optional<PrimType> GetAccessPtrElementType(const Expr &expr) {
-  const auto *ptr_call = expr.as<CallObj>();
-  if (ptr_call == nullptr) {
-    if (const auto *ptr_ty = expr->ty.as<PtrTypeObj>()) {
-      if (auto elem = ptr_ty->element_type.as<PrimType>()) {
-        return elem.value();
-      }
+ThreadblockSwizzlePattern
+ExtractThreadblockSwizzlePattern(const ffi::Any &val) {
+  ThreadblockSwizzlePattern result;
+  if (const auto *tup = val.as<TupleObj>(); tup && tup->fields.size() >= 2U) {
+    const auto *name_node = tup->fields[0].as<StringImmObj>();
+    const auto *size_node = tup->fields[1].as<IntImmObj>();
+    ICHECK(name_node && size_node)
+        << "threadblock_swizzle_pattern expects Tuple(device_func, panel_size)";
+    result.func_name = static_cast<std::string>(name_node->value);
+    result.panel_size = static_cast<int>(tl::IntImmVal(size_node));
+  } else if (auto arr = val.try_cast<ffi::Array<ffi::Any>>();
+             arr.has_value() && arr.value().size() >= 2U) {
+    if (const auto *s = arr.value()[0].as<StringImmObj>()) {
+      result.func_name = static_cast<std::string>(s->value);
+    } else if (auto s = arr.value()[0].try_cast<ffi::String>()) {
+      result.func_name = static_cast<std::string>(s.value());
     }
-    return std::nullopt;
-  }
-  if (ptr_call->op.same_as(tirx::address_of_op())) {
-    const auto *buffer_load = ptr_call->args[0].as<TensorLoadObj>();
-    ICHECK(buffer_load) << "address_of arg must be TensorLoad";
-    return buffer_load->source.as_or_throw<tirx::TensorVar>().dtype();
-  }
-  if (ptr_call->op.same_as(tl::access_ptr())) {
-    ICHECK_EQ(ptr_call->args.size(), 3U)
-        << "tl.access_ptr expects 3 args: (base, extent, rw_mask)";
-    if (const auto *ptr_ty = ptr_call->ty.as<PtrTypeObj>()) {
-      if (auto elem = ptr_ty->element_type.as<PrimType>()) {
-        return elem.value();
-      }
-    }
-    if (const auto *buffer_load = ptr_call->args[0].as<TensorLoadObj>()) {
-      return buffer_load->source.as_or_throw<tirx::TensorVar>().dtype();
-    }
-    return GetAccessPtrElementType(ptr_call->args[0]);
-  }
-  if (ptr_call->op.same_as(tirx::ptr_byte_offset_op()) ||
-      ptr_call->op.same_as(tirx::tensor_data_ptr_op()) ||
-      ptr_call->op.same_as(tirx::reinterpret_op())) {
-    if (const auto *ptr_ty = ptr_call->ty.as<PtrTypeObj>()) {
-      if (auto elem = ptr_ty->element_type.as<PrimType>()) {
-        return elem.value();
-      }
-    }
-    if (ptr_call->op.same_as(tirx::tensor_data_ptr_op()) &&
-        !ptr_call->args.empty()) {
-      if (auto tv = ptr_call->args[0].as<tirx::TensorVar>()) {
-        return tv.value().dtype();
-      }
-    }
-    if (!ptr_call->args.empty()) {
-      return GetAccessPtrElementType(ptr_call->args[0]);
+    if (auto sz = TryExtractIntAny(arr.value()[1])) {
+      result.panel_size = static_cast<int>(*sz);
     }
   }
-  return std::nullopt;
+  ICHECK(!result.func_name.empty() && result.panel_size > 0)
+      << "threadblock_swizzle_pattern: failed to extract func_name and "
+         "panel_size";
+  return result;
 }
 
 int GetTileLangCPAsyncTransferBytes(const CallObj *op) {

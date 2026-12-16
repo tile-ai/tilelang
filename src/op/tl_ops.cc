@@ -49,9 +49,8 @@ void RegisterTileLangMemoryScopes() {
       {"wmma.matrix_a", Prop::kSeparateAllocations},
       {"wmma.matrix_b", Prop::kSeparateAllocations},
       {"wmma.accumulator", Prop::kSeparateAllocations},
-      // CUDA grid constant (TMA TensorMap) & texture scopes
+      // CUDA grid constant (TMA TensorMap) scope
       {"grid_constant", Prop::kNormal},
-      {"global.texture", Prop::kNormal},
       // Ascend NPU memory hierarchy scopes
       {"shared.l1", Prop::kNormal},
       {"shared.l1.dyn", Prop::kSingleAllocation},
@@ -63,15 +62,12 @@ void RegisterTileLangMemoryScopes() {
       {"shared.l0b.sf", Prop::kNormal},
       {"shared.l0c", Prop::kNormal},
       {"shared.l0c.dyn", Prop::kSingleAllocation},
-      {"shared.ub", Prop::kNormal},
-      {"shared.ub.dyn", Prop::kSingleAllocation},
       {"shared.ss", Prop::kNormal},
       {"shared.ss.dyn", Prop::kSingleAllocation},
       {"shared.bt", Prop::kNormal},
       {"shared.fp", Prop::kNormal},
       {"shared.aiv0", Prop::kNormal},
       {"shared.aiv1", Prop::kNormal},
-      {"local.l0c", Prop::kSeparateAllocations},
   };
   for (const auto &[name, prop] : kScopes) {
     RegisterScopeIfMissing(name, prop);

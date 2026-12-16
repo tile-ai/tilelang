@@ -49,107 +49,6 @@ namespace tl {
 using namespace tirx;
 using namespace ffi;
 
-namespace {
-
-inline SeqStmt FlattenSeq(ffi::Array<Stmt> stmts) {
-  ffi::Array<Stmt> flat;
-  flat.reserve(stmts.size());
-  for (const Stmt &stmt : stmts) {
-    if (const auto *seq = stmt.as<SeqStmtObj>()) {
-      for (const Stmt &sub : seq->seq) {
-        flat.push_back(sub);
-      }
-    } else {
-      flat.push_back(stmt);
-    }
-  }
-  return SeqStmt(std::move(flat));
-}
-
-bool StmtUsesVar(const Stmt &stmt, const Var &target) {
-  class VarUseFinder : public StmtExprVisitor {
-  public:
-    explicit VarUseFinder(const Var &target_var) : target_(target_var) {}
-
-    bool found{false};
-
-    ffi::Optional<ffi::VisitInterrupt> Visit_(const VarObj *op) final {
-      if (op == target_.get()) {
-        found = true;
-        return ffi::VisitInterrupt{};
-      }
-      return std::nullopt;
-    }
-
-    ffi::Optional<ffi::VisitInterrupt> Visit_(const CallObj *op) final {
-      tl::VisitCallAttrsWith(
-          op->attrs,
-          [this](const Expr &e) {
-            if (!found) {
-              Visit(e);
-            }
-          },
-          [this](const Var &v) {
-            if (!found && v.get() == target_.get()) {
-              found = true;
-            }
-          });
-      if (found) {
-        return ffi::VisitInterrupt{};
-      }
-      return StmtExprVisitor::Visit_(op);
-    }
-
-    ffi::Optional<ffi::VisitInterrupt> Visit_(const ForObj *op) final {
-      tl::VisitAnnotationsMapWith(
-          op->annotations,
-          [this](const Expr &e) {
-            if (!found) {
-              Visit(e);
-            }
-          },
-          [this](const Var &v) {
-            if (!found && v.get() == target_.get()) {
-              found = true;
-            }
-          });
-      if (found) {
-        return ffi::VisitInterrupt{};
-      }
-      return StmtExprVisitor::Visit_(op);
-    }
-
-    ffi::Optional<ffi::VisitInterrupt> Visit_(const RegionStmtObj *op) final {
-      if (op->attrs.defined()) {
-        tl::VisitAnnotationsMapWith(
-            op->attrs->dict,
-            [this](const Expr &e) {
-              if (!found) {
-                Visit(e);
-              }
-            },
-            [this](const Var &v) {
-              if (!found && v.get() == target_.get()) {
-                found = true;
-              }
-            });
-      }
-      if (found) {
-        return ffi::VisitInterrupt{};
-      }
-      return StmtExprVisitor::Visit_(op);
-    }
-
-  private:
-    Var target_;
-  };
-  auto finder = ffi::make_object<VarUseFinder>(target);
-  finder->Visit(stmt);
-  return finder->found;
-}
-
-} // namespace
-
 class ExpressionSimplifier : public StmtExprMutator {
 public:
   using StmtExprMutator::Mutate;
@@ -209,34 +108,6 @@ private:
         [](const Var &) -> ffi::Optional<Var> { return std::nullopt; });
   }
 
-  ffi::UnchangedOr<Stmt> Mutate_(const RegionStmtObj *op,
-                                 ffi::InplaceMode mode) final {
-    auto base = StmtExprMutator::Mutate_(op, mode);
-    RegionStmt reg = std::move(base)
-                         .ValueOrUnchanged(ffi::GetRef<Stmt>(op))
-                         .as_or_throw<RegionStmt>();
-    if (!reg->attrs.defined()) {
-      return base.IsUnchanged() ? ffi::UnchangedOr<Stmt>(ffi::Unchanged())
-                                : ffi::UnchangedOr<Stmt>(Stmt(std::move(reg)));
-    }
-    bool ann_changed = false;
-    ffi::Map<ffi::String, ffi::Any> new_dict = tl::MutateAnnotationsMapWith(
-        reg->attrs->dict,
-        [this, mode](const Expr &e) {
-          return Mutate(e, mode).ValueOrUnchanged(e);
-        },
-        [](const Var &) -> ffi::Optional<Var> { return std::nullopt; },
-        &ann_changed);
-    if (!ann_changed) {
-      return reg.same_as(ffi::GetRef<RegionStmt>(op))
-                 ? ffi::UnchangedOr<Stmt>(ffi::Unchanged())
-                 : ffi::UnchangedOr<Stmt>(Stmt(std::move(reg)));
-    }
-    return Stmt(RegionStmt(reg->op, reg->args, reg->body_params,
-                           DictAttrs(std::move(new_dict)), reg->body,
-                           reg->result_vars, reg->loc));
-  }
-
   AnalyzerContext analyzer_;
 };
 
@@ -277,8 +148,8 @@ private:
     }
     Stmt simplified_body = ExpressionSimplifier::Simplify(body);
     if (!StmtUsesVar(simplified_body, loop_var)) {
-      return Stmt(While(IntImm::Bool(true), FlattenSeq({simplified_body}),
-                        for_node->loc));
+      return Stmt(
+          While(IntImm::Bool(true), SeqStmt({simplified_body}), for_node->loc));
     }
 
     PrimType loop_ty = loop_var->ty.as_or_throw<PrimType>();
@@ -292,8 +163,8 @@ private:
     PrimExpr next_value = counter_value + tl::MakeConst(loop_ty, 1);
     Stmt increment = TensorStore(counter, {zero_index}, next_value);
     Stmt loop =
-        While(IntImm::Bool(true),
-              FlattenSeq({subst_body, std::move(increment)}), for_node->loc);
+        While(IntImm::Bool(true), SeqStmt({subst_body, std::move(increment)}),
+              for_node->loc);
     Stmt initialize = TensorStore(counter, {zero_index}, for_node->begin);
     return Stmt(SeqStmt({tl::MakeAllocTensorStmt(counter),
                          std::move(initialize), std::move(loop)},

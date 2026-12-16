@@ -49,6 +49,7 @@
 #include <vector>
 
 #include "../../op/utils.h"
+#include "../../transform/common/access_ptr_utils.h"
 #include "../../transform/common/attr.h"
 #include "../../transform/common/stmt_attr_utils.h"
 #include "ascend/transform/vf_regions.h"
@@ -67,26 +68,7 @@ namespace pto_analysis = ::tvm::tl::pto;
 namespace {
 
 bool ContainsVar(const Expr &expr, const VarObj *target) {
-  bool found = false;
-  class Finder : public StmtExprVisitor {
-  public:
-    using StmtExprVisitor::Visit;
-    using StmtExprVisitor::Visit_;
-    Finder(const VarObj *target, bool *found)
-        : target_(target), found_(found) {}
-    Optional<VisitInterrupt> Visit_(const VarObj *op) final {
-      if (op == target_) {
-        *found_ = true;
-        return VisitInterrupt{};
-      }
-      return std::nullopt;
-    }
-    const VarObj *target_;
-    bool *found_;
-  };
-  auto finder = ffi::make_object<Finder>(target, &found);
-  finder->Visit(expr);
-  return found;
+  return tl::UsesVar(expr, target);
 }
 
 class VerifyParallelToPTOImpl : public StmtExprVisitor {
@@ -130,28 +112,8 @@ private:
 
     private:
       bool ContainsVolatileRoot(const Expr &ptr) const {
-        Expr cur = ptr;
-        while (true) {
-          if (auto v = cur.as<Var>()) {
-            return out_->count(v.value().get()) != 0;
-          }
-          if (const auto *load = cur.as<TensorLoadObj>()) {
-            cur = load->source;
-            continue;
-          }
-          if (const auto *call = cur.as<CallObj>()) {
-            if (!call->args.empty() &&
-                (call->op.same_as(tirx::tensor_data_ptr_op()) ||
-                 call->op.same_as(tirx::reinterpret_op()) ||
-                 call->op.same_as(tirx::ptr_byte_offset_op()) ||
-                 call->op.same_as(tirx::handle_add_byte_offset_op()) ||
-                 call->op.same_as(tl::access_ptr()))) {
-              cur = call->args[0];
-              continue;
-            }
-          }
-          return false;
-        }
+        auto root = tl::ExtractPointerRootVar(ptr);
+        return root.has_value() && out_->count(root.value().get()) != 0;
       }
       std::set<const VarObj *> *out_;
     };

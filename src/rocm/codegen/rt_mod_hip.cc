@@ -127,25 +127,21 @@ std::string GenerateHIPSource(const IRModule &mod, const Target &target) {
 
 ffi::Module BuildTileLangHIP(IRModule mod, Target target) {
   std::string code = GenerateHIPSource(mod, target);
-  std::string fmt = "ptx";
-  std::string ptx;
+  std::string hsaco;
 
   if (const auto f =
           ffi::Function::GetGlobal("tilelang_callback_hip_compile")) {
     tvm::transform::PassContext pass_ctx =
         tvm::transform::PassContext::Current();
-    ptx = (*f)(code, target, pass_ctx->config).cast<std::string>();
-    if (!ptx.empty() && ptx[0] != '/') {
-      fmt = "hsaco";
-    }
+    hsaco = (*f)(code, target, pass_ctx->config).cast<std::string>();
   } else {
     ICHECK(false) << "tilelang_callback_hip_compile is not set";
   }
 
   ffi::Map<ffi::String, ffi::String> source_map;
   source_map.Set(ffi::String("hip"), ffi::String(code));
-  return tl::CreateTLROCmModule(ffi::Bytes(ptx.data(), ptx.size()),
-                                ffi::String(fmt), ExtractFuncInfo(mod),
+  return tl::CreateTLROCmModule(ffi::Bytes(hsaco.data(), hsaco.size()),
+                                ffi::String("hsaco"), ExtractFuncInfo(mod),
                                 std::move(source_map));
 }
 

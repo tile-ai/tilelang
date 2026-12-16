@@ -83,15 +83,11 @@ Array<Var> NormalizeEligibleStorages(const Any &annotation) {
   Array<Var> result;
   StorageSet seen;
   for (const Any &item : annotation.as_or_throw<Array<Any>>()) {
-    Var storage{ffi::UnsafeInit{}};
-    if (auto tv = item.try_cast<tirx::TensorVar>()) {
-      storage = tv.value();
-    } else if (auto var = item.try_cast<Var>()) {
-      storage = var.value();
-    } else {
-      LOG(FATAL) << "'" << kMultiBufferEligible
-                 << "' entries must be TensorVar or Var objects, got " << item;
-    }
+    auto var = item.try_cast<Var>();
+    ICHECK(var.has_value())
+        << "'" << kMultiBufferEligible
+        << "' entries must be TensorVar or Var objects, got " << item;
+    Var storage = var.value();
     if (seen.insert(storage).second)
       result.push_back(storage);
   }

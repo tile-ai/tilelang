@@ -47,19 +47,6 @@ PrimExpr MakeInt(int64_t value) {
   return IntImm(ty, value);
 }
 
-bool UsesVar(const PrimExpr &expr, const Var &target) {
-  bool found = false;
-  ffi::StructuralWalk<ffi::WalkOrder::kPreOrder>(
-      expr, [&](const VarObj *var) -> ffi::Expected<ffi::WalkResult> {
-        if (var == target.get()) {
-          found = true;
-          return ffi::WalkResult::Interrupt();
-        }
-        return ffi::WalkResult::Skip();
-      });
-  return found;
-}
-
 Array<PrimVar> CreateReshapeVars(const Array<PrimExpr> &shape,
                                  AnalyzerContext *analyzer) {
   Array<PrimVar> vars;
@@ -100,22 +87,8 @@ Array<PrimExpr> RecoverOriginalIndices(const Array<PrimExpr> &shape,
   return original_indices;
 }
 
-PrimExpr SubstituteWithDataTypeLegalization(const PrimExpr &expr,
-                                            const Map<Var, PrimExpr> &vmap) {
-  if (vmap.empty()) {
-    return expr;
-  }
-  return tirx::SubstituteWithDataTypeLegalization(
-      expr, [&](const Var &var) -> Optional<PrimExpr> {
-        if (auto val = vmap.Get(var)) {
-          return val.value();
-        }
-        return std::nullopt;
-      });
-}
-
 PrimExpr SubstituteExpr(const PrimExpr &expr, const Map<Var, PrimExpr> &vmap) {
-  return SubstituteWithDataTypeLegalization(expr, vmap);
+  return SubstituteMap(expr, vmap);
 }
 
 Array<PrimExpr> SubstituteExprs(const Array<PrimExpr> &exprs,
@@ -123,9 +96,7 @@ Array<PrimExpr> SubstituteExprs(const Array<PrimExpr> &exprs,
   if (vmap.empty()) {
     return exprs;
   }
-  return exprs.Map([&](const PrimExpr &e) {
-    return SubstituteWithDataTypeLegalization(e, vmap);
-  });
+  return exprs.Map([&](const PrimExpr &e) { return SubstituteMap(e, vmap); });
 }
 
 Array<PrimExpr> SubstituteForwardIndex(const Array<PrimExpr> &forward_index,
@@ -138,8 +109,7 @@ Array<PrimExpr> SubstituteForwardIndex(const Array<PrimExpr> &forward_index,
     vmap.Set(src_vars[i], original_indices[i]);
   }
   return forward_index.Map([&](const PrimExpr &fwd_expr) {
-    return analyzer->Simplify(
-        SubstituteWithDataTypeLegalization(fwd_expr, vmap));
+    return analyzer->Simplify(SubstituteMap(fwd_expr, vmap));
   });
 }
 
@@ -152,7 +122,7 @@ PrimExpr SubstituteReshapedExpr(const PrimExpr &expr,
   for (size_t i = 0; i < src_vars.size(); ++i) {
     vmap.Set(src_vars[i], original_indices[i]);
   }
-  return analyzer->Simplify(SubstituteWithDataTypeLegalization(expr, vmap));
+  return analyzer->Simplify(SubstituteMap(expr, vmap));
 }
 
 /*!
@@ -578,7 +548,7 @@ bool CanProveInverseRoundTrip(const Array<PrimExpr> &input_shape,
   }
   Array<PrimExpr> recovered_logical =
       backward_indices.Map([&](const PrimExpr &e) {
-        return SubstituteWithDataTypeLegalization(e, inverse_substitution);
+        return SubstituteMap(e, inverse_substitution);
       });
   for (size_t i = 0; i < logical_vars.size(); ++i) {
     if (!analyzer.CanProveEqual(recovered_logical[i], logical_vars[i])) {
@@ -603,7 +573,7 @@ bool CanProveInverseRoundTrip(const Array<PrimExpr> &input_shape,
   }
   Array<PrimExpr> recovered_physical =
       forward_indices.Map([&](const PrimExpr &e) {
-        return SubstituteWithDataTypeLegalization(e, forward_substitution);
+        return SubstituteMap(e, forward_substitution);
       });
   for (size_t i = 0; i < physical_vars.size(); ++i) {
     if (!analyzer.CanProveEqual(recovered_physical[i], physical_vars[i])) {
@@ -813,7 +783,7 @@ LayoutNode::LayoutNode(Array<PrimExpr> input_size, Array<PrimVar> forward_vars,
   AnalyzerContext analyzer;
   UpdateAnalyzer(&analyzer);
   forward_index_ = forward_index.Map([&](const PrimExpr &e) {
-    return analyzer.Simplify(SubstituteWithDataTypeLegalization(e, vmap));
+    return analyzer.Simplify(SubstituteMap(e, vmap));
   });
 }
 
@@ -939,7 +909,7 @@ PrimExpr LayoutNode::ForwardLinearized(const Array<PrimExpr> &vars) const {
   for (size_t i = 0; i < InputDim(); ++i) {
     vmap.Set(forward_vars_[i], vars[i]);
   }
-  return SubstituteWithDataTypeLegalization(GetLinearizedForwardIndex(), vmap);
+  return SubstituteMap(GetLinearizedForwardIndex(), vmap);
 }
 
 Array<PrimExpr> LayoutNode::Forward(const Array<PrimExpr> &vars) const {
@@ -958,9 +928,8 @@ Array<PrimExpr> LayoutNode::Forward(const Array<PrimExpr> &vars) const {
     vmap.Set(forward_vars_[i], transform_vars[i]);
   }
 
-  Array<PrimExpr> transformed = forward_index_.Map([&](const PrimExpr &e) {
-    return SubstituteWithDataTypeLegalization(e, vmap);
-  });
+  Array<PrimExpr> transformed = forward_index_.Map(
+      [&](const PrimExpr &e) { return SubstituteMap(e, vmap); });
   // Concatenate with the remaining elements from vars
   Array<PrimExpr> result;
   for (size_t i = 0; i < vars.size() - InputDim(); i++) {
@@ -1406,16 +1375,15 @@ FragmentNode::FragmentNode(Array<PrimExpr> input_size,
 
   AnalyzerContext analyzer;
   UpdateAnalyzer(&analyzer);
-  forward_thread_ = analyzer.Simplify(
-      SubstituteWithDataTypeLegalization(forward_thread, thread_vmap));
+  forward_thread_ =
+      analyzer.Simplify(SubstituteMap(forward_thread, thread_vmap));
   if (forward_index.empty()) {
     forward_index = {infer_fragment_index(forward_vars_, input_size_,
                                           forward_thread_, replicate_var_,
                                           &analyzer)};
   } else {
-    forward_index = forward_index.Map([&](const PrimExpr &e) {
-      return SubstituteWithDataTypeLegalization(e, input_vmap);
-    });
+    forward_index = forward_index.Map(
+        [&](const PrimExpr &e) { return SubstituteMap(e, input_vmap); });
   }
   forward_index_ = forward_index.Map(
       [&](const PrimExpr &e) { return analyzer.Simplify(e); });
@@ -1667,7 +1635,7 @@ PrimExpr FragmentNode::ForwardThread(const Array<PrimExpr> &vars,
     vmap.Set(replicate_var_, rep_var.value());
   }
 
-  return SubstituteWithDataTypeLegalization(forward_thread_, vmap);
+  return SubstituteMap(forward_thread_, vmap);
 }
 
 Layout FragmentNode::Inverse() const {

@@ -102,10 +102,12 @@ public:
   void PrintFunctionSignature(const ffi::String &function_name,
                               const tirx::Function &func,
                               std::ostream &os) final;
+  void PrintFunctionParameters(const tirx::Function &func,
+                               std::ostream &os) final;
 
 protected:
   void EmitPreamble_(std::ostream &os) const final;
-  void ReserveKeywordsAsUnique_();
+  void ReserveKeywordsAsUnique() final;
   std::string GetBufferRef(const PrimType &t, const VarObj *buffer,
                            PrimExpr index) final;
   void PrintCallExtern(Type ret_type, ffi::String global_symbol,

@@ -255,15 +255,6 @@ private:
     }
   }
 
-  static bool IsZeroEvaluate(const Stmt &s) {
-    if (const auto *eval = s.as<EvaluateObj>()) {
-      if (const auto *imm = eval->value.as<IntImmObj>()) {
-        return tl::IntImmVal(imm) == 0;
-      }
-    }
-    return false;
-  }
-
   ffi::UnchangedOr<Stmt> Mutate_(const EvaluateObj *op,
                                  ffi::InplaceMode mode) final {
     if (const auto *call = op->value.as<CallObj>()) {
@@ -274,22 +265,6 @@ private:
       }
     }
     return StmtExprMutator::Mutate_(op, mode);
-  }
-
-  ffi::UnchangedOr<Stmt> Mutate_(const SeqStmtObj *op,
-                                 ffi::InplaceMode mode) final {
-    Array<Stmt> seq;
-    seq.reserve(op->seq.size());
-    for (const auto &stmt : op->seq) {
-      Stmt s = Mutate(stmt, mode).ValueOrUnchanged(stmt);
-      // Drop consumed markers (rewritten to Evaluate(0)).
-      if (IsZeroEvaluate(s))
-        continue;
-      seq.push_back(std::move(s));
-    }
-    if (seq.empty())
-      return Stmt(Evaluate(IntImm::Int32(0)));
-    return Stmt(SeqStmt(std::move(seq), op->loc));
   }
 
   ffi::UnchangedOr<Stmt> Mutate_(const ForObj *op,

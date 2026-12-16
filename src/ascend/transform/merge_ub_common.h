@@ -92,25 +92,12 @@ inline PrimExpr AddBufferOffset(PrimExpr index, PrimExpr offset) {
   return std::move(index) + std::move(offset);
 }
 
-inline ffi::Optional<ffi::String> GetVarScope(const VarObj *var) {
-  if (var == nullptr) {
-    return std::nullopt;
-  }
-  if (const auto *tt = var->ty.as<tirx::TensorTypeObj>()) {
-    return tt->scope.name();
-  }
-  if (const auto *pt = var->ty.as<PtrTypeObj>()) {
-    return pt->scope.name();
-  }
-  return std::nullopt;
-}
-
 inline bool IsDynamicSharedMemory(const VarObj *var) {
-  auto scope_opt = GetVarScope(var);
+  auto scope_opt = GetVarMemoryScope(var);
   if (!scope_opt.has_value()) {
     return false;
   }
-  const ffi::String &scope = scope_opt.value();
+  const ffi::String scope = scope_opt.value().name();
   std::string_view sv(scope.data(), scope.size());
   if (sv == "shared.dyn") {
     return true;
@@ -124,11 +111,11 @@ inline bool IsDynamicSharedMemory(const Var &buffer_var) {
 }
 
 inline bool IsScopeMemory(const VarObj *var, const std::string &target_scope) {
-  auto scope_opt = GetVarScope(var);
+  auto scope_opt = GetVarMemoryScope(var);
   if (!scope_opt.has_value()) {
     return false;
   }
-  const ffi::String &scope = scope_opt.value();
+  const ffi::String scope = scope_opt.value().name();
   return std::string_view(scope.data(), scope.size()) == target_scope;
 }
 
@@ -261,40 +248,6 @@ inline PrimExpr GetBufferSizeBytes(const tirx::TensorVar &tv,
   return size_bytes;
 }
 
-inline std::pair<ffi::Optional<Var>, PrimExpr>
-ExtractBufferDataAndByteOffset(const Expr &expr) {
-  if (auto var = expr.as<Var>()) {
-    return {var, MakeConst(PrimType::Int(32), 0)};
-  }
-  if (const auto *call = expr.as<CallObj>()) {
-    if (call->op.same_as(tirx::tensor_data_ptr_op()) &&
-        call->args.size() == 1U) {
-      return {call->args[0].as<Var>(), MakeConst(PrimType::Int(32), 0)};
-    }
-    if ((call->op.same_as(tirx::ptr_byte_offset_op()) ||
-         call->op.same_as(tirx::handle_add_byte_offset_op())) &&
-        call->args.size() == 2U) {
-      auto [base_var, base_off] = ExtractBufferDataAndByteOffset(call->args[0]);
-      if (!base_var.has_value()) {
-        return {std::nullopt, MakeConst(PrimType::Int(32), 0)};
-      }
-      if (auto step_off = call->args[1].as<PrimExpr>()) {
-        PrimExpr off = step_off.value();
-        if (base_off.ty() != off.ty()) {
-          base_off = prim::cast(base_off, off.ty());
-        }
-        return {base_var, base_off + off};
-      }
-      return {std::nullopt, MakeConst(PrimType::Int(32), 0)};
-    }
-  }
-  return {std::nullopt, MakeConst(PrimType::Int(32), 0)};
-}
-
-inline ffi::Optional<Var> GetBufferDataVar(const Expr &expr) {
-  return ExtractBufferDataAndByteOffset(expr).first;
-}
-
 inline bool IsVirtualThreadLaunch(const RegionStmtObj *op) {
   if (!op->op.same_as(tirx::launch_thread_op()) || op->args.empty()) {
     return false;
@@ -380,18 +333,17 @@ public:
         }
       } else if (call->op.same_as(tirx::decl_tensor_op()) &&
                  !call->args.empty()) {
-        auto [src, step_off] = ExtractBufferDataAndByteOffset(call->args[0]);
-        if (src.has_value()) {
-          Var root = tensor_aliases.Get(src.value()).value_or(src.value());
+        UnpackedPointerExpr unpacked = UnpackPointerExpr(call->args[0]);
+        if (unpacked.var.has_value()) {
+          const Var &src = unpacked.var.value();
+          Var root = tensor_aliases.Get(src).value_or(src);
           tensor_aliases.Set(op->var, root);
-          PrimExpr total_alias_off = step_off;
-          if (auto it = alias_byte_offsets.find(src.value().get());
+          PrimExpr total_alias_off = unpacked.has_byte_offset
+                                         ? unpacked.byte_offset
+                                         : MakeConst(PrimType::Int(32), 0);
+          if (auto it = alias_byte_offsets.find(src.get());
               it != alias_byte_offsets.end()) {
-            PrimExpr base_off = it->second;
-            if (base_off.ty() != total_alias_off.ty()) {
-              base_off = prim::cast(base_off, total_alias_off.ty());
-            }
-            total_alias_off = base_off + total_alias_off;
+            total_alias_off = AddByteOffsets(it->second, total_alias_off);
           }
           if (!IsConstInt(total_alias_off, 0)) {
             alias_byte_offsets.insert_or_assign(op->var.get(), total_alias_off);
@@ -591,46 +543,6 @@ private:
     return Parent::Mutate_(op, mode);
   }
 
-  ffi::UnchangedOr<Stmt> Mutate_(const SeqStmtObj *op,
-                                 ffi::InplaceMode mode) final {
-    ffi::Array<Stmt> sequence;
-    bool changed = false;
-    for (const Stmt &stmt : op->seq) {
-      auto res = Mutate(stmt, mode);
-      if (!res.IsUnchanged()) {
-        changed = true;
-      }
-      Stmt rewritten = std::move(res).ValueOrUnchanged(stmt);
-      if (!rewritten.defined()) {
-        changed = true;
-        continue;
-      }
-      if (const auto *evaluate = rewritten.as<EvaluateObj>()) {
-        if (auto val = evaluate->value.as<PrimExpr>();
-            val.has_value() && IsConstInt(val.value(), 0)) {
-          changed = true;
-          continue;
-        }
-      }
-      if (const auto *nested = rewritten.as<SeqStmtObj>()) {
-        changed = true;
-        sequence.insert(sequence.end(), nested->seq.begin(), nested->seq.end());
-      } else {
-        sequence.push_back(std::move(rewritten));
-      }
-    }
-    if (!changed) {
-      return ffi::Unchanged();
-    }
-    if (sequence.empty()) {
-      return Stmt(Evaluate(MakeConst(PrimType::Int(32), 0), op->loc));
-    }
-    if (sequence.size() == 1U) {
-      return sequence[0];
-    }
-    return Stmt(SeqStmt(std::move(sequence), op->loc));
-  }
-
   ffi::UnchangedOr<Stmt> Mutate_(const BindObj *op,
                                  ffi::InplaceMode mode) final {
     if (const auto *call = op->value.as<CallObj>()) {
@@ -642,7 +554,7 @@ private:
         return Parent::Mutate_(op, mode);
       }
       if (call->op.same_as(tirx::decl_tensor_op()) && !call->args.empty()) {
-        if (auto src = GetBufferDataVar(call->args[0])) {
+        if (auto src = ExtractPointerRootVar(call->args[0])) {
           Var root = ResolveRoot(src.value());
           if (IsAppropriateSharedMemory(root.get()) &&
               IsManagedAllocation(root.get())) {
@@ -951,11 +863,7 @@ private:
     PrimExpr total = offset->second;
     auto alias_it = alias_byte_offsets_.find(buffer_var.get());
     if (alias_it != alias_byte_offsets_.end()) {
-      PrimExpr alias_off = alias_it->second;
-      if (alias_off.ty() != total.ty()) {
-        alias_off = prim::cast(alias_off, total.ty());
-      }
-      total = total + alias_off;
+      total = AddByteOffsets(total, alias_it->second);
     }
     return total;
   }

@@ -105,7 +105,7 @@ public:
       if (auto it = source_.find("hip"); it != source_.end()) {
         return (*it).second;
       }
-      if (fmt_ == "hsaco" || fmt_ == "hip" || fmt_ == "ptx") {
+      if (fmt_ == "hsaco" || fmt_ == "hip") {
         return ffi::String(code_.data(), code_.size());
       }
     }

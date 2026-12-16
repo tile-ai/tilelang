@@ -41,6 +41,7 @@
 #include "../op/builtin.h"
 #include "../op/utils.h"
 #include "common/access_ptr_utils.h"
+#include "common/stmt_attr_utils.h"
 #include "op/tl_ops.h"
 #include "support/check.h"
 #include "support/prim_expr_utils.h"
@@ -566,207 +567,6 @@ private:
 };
 
 /*!
- * \brief Convert a statement subtree to strict SSA form by freshening any
- * repeated Var definitions (Bind, For, prim::Let, RegionStmt body/result vars).
- */
-class StmtSSAConverter final : public StmtExprMutator {
-public:
-  using StmtExprMutator::Mutate;
-  using StmtExprMutator::Mutate_;
-
-  Stmt Convert(Stmt stmt) {
-    scope_stack_.emplace_back();
-    Stmt result = Mutate(stmt, InplaceMode::kDisallow).ValueOrUnchanged(stmt);
-    scope_stack_.pop_back();
-    return result;
-  }
-
-private:
-  static Var MakeNewVar(const Var &old_var) {
-    return Var(old_var->name, old_var->ty, old_var->loc);
-  }
-
-  Optional<Var> GetVarRemap(const Var &var) const {
-    for (auto it = scope_stack_.rbegin(); it != scope_stack_.rend(); ++it) {
-      if (auto found = it->find(var.get()); found != it->end()) {
-        return found->second;
-      }
-    }
-    return std::nullopt;
-  }
-
-  void SetVarRemap(const Var &old_var, const Var &new_var) {
-    scope_stack_.back().insert_or_assign(old_var.get(), new_var);
-  }
-
-  Var DefineVar(Var var) {
-    Type type = WithDefRegionKind(kTVMFFIDefRegionKindNone, [&] {
-      return Mutate(var->ty, InplaceMode::kDisallow)
-          .as_or_throw<UnchangedOr<Type>>()
-          .ValueOrUnchanged(var->ty);
-    });
-    Var result = defined_.count(var.get()) ? MakeNewVar(var) : var;
-    defined_.insert(var.get());
-    defined_.insert(result.get());
-    if (!type.same_as(result->ty)) {
-      result = result.CopyWithType(type);
-    }
-    SetVarRemap(var, result);
-    return result;
-  }
-
-  template <typename F> auto WithScope(F &&fn) -> decltype(fn()) {
-    scope_stack_.emplace_back();
-    auto res = std::forward<F>(fn)();
-    scope_stack_.pop_back();
-    return res;
-  }
-
-  UnchangedOr<Expr> Mutate_(const VarObj *op, InplaceMode mode) final {
-    (void)mode;
-    Var var = GetRef<Var>(op);
-    if (def_region_kind() != kTVMFFIDefRegionKindNone) {
-      if (def_region_kind() == kTVMFFIDefRegionKindPattern) {
-        if (auto mapped = GetVarRemap(var))
-          return mapped.value();
-      }
-      return DefineVar(var);
-    }
-    if (auto mapped = GetVarRemap(var)) {
-      if (!mapped.value().same_as(var))
-        return mapped.value();
-    }
-    return Unchanged();
-  }
-
-  UnchangedOr<PrimExpr> Mutate_(const prim::LetObj *op,
-                                InplaceMode mode) final {
-    Any previous_remap = VarRemapGet(op->var);
-    PrimExpr result = WithScope([&] {
-      return StmtExprMutator::Mutate_(op, mode).ValueOrUnchanged(
-          GetRef<PrimExpr>(op));
-    });
-    VarRemapSet(op->var, previous_remap);
-    return result;
-  }
-
-  UnchangedOr<Stmt> Mutate_(const BindObj *op, InplaceMode mode) final {
-    Var var = op->var;
-    Any previous_remap = VarRemapGet(var);
-    Stmt stmt =
-        StmtExprMutator::Mutate_(op, mode).ValueOrUnchanged(GetRef<Stmt>(op));
-    Var bound_var = stmt.as<BindObj>()->var;
-    if (!bound_var.same_as(GetVarRemap(var).value_or(var))) {
-      SetVarRemap(var, bound_var);
-    }
-    VarRemapSet(var, previous_remap);
-    return stmt;
-  }
-
-  UnchangedOr<Stmt> Mutate_(const IfObj *op, InplaceMode mode) final {
-    auto cond_res = Mutate(op->condition, mode);
-    bool cond_unchanged = cond_res.UnchangedOrSameAs(op->condition);
-    PrimExpr condition = std::move(cond_res).ValueOrUnchanged(op->condition);
-    SeqStmt then_case = WithScope([&]() -> SeqStmt {
-      return Mutate(op->then_case, mode).ValueOrUnchanged(op->then_case);
-    });
-    Optional<SeqStmt> else_case;
-    if (op->else_case.has_value()) {
-      else_case = WithScope([&]() -> SeqStmt {
-        return Mutate(op->else_case.value(), mode)
-            .ValueOrUnchanged(op->else_case.value());
-      });
-    }
-    if (cond_unchanged && then_case.same_as(op->then_case) &&
-        else_case.same_as(op->else_case)) {
-      return Unchanged();
-    }
-    return If(std::move(condition), std::move(then_case), std::move(else_case),
-              op->loc);
-  }
-
-  UnchangedOr<Stmt> Mutate_(const ForObj *op, InplaceMode mode) final {
-    const Var &v = op->var;
-    if (defined_.count(v.get())) {
-      return WithScope([&]() -> Stmt {
-        Var new_var = MakeNewVar(v);
-        defined_.insert(new_var.get());
-        SetVarRemap(v, new_var);
-        Stmt stmt = StmtExprMutator::Mutate_(op, mode).ValueOrUnchanged(
-            GetRef<Stmt>(op));
-        auto n = make_object<ForObj>(*stmt.as<ForObj>());
-        n->var = new_var.as_or_throw<PrimVar>();
-        return For(std::move(n));
-      });
-    }
-    defined_.insert(v.get());
-    return WithScope([&]() -> Stmt {
-      SetVarRemap(v, v);
-      return StmtExprMutator::Mutate_(op, mode).ValueOrUnchanged(
-          GetRef<Stmt>(op));
-    });
-  }
-
-  UnchangedOr<Stmt> Mutate_(const WhileObj *op, InplaceMode mode) final {
-    return WithScope([&]() -> Stmt {
-      return StmtExprMutator::Mutate_(op, mode).ValueOrUnchanged(
-          GetRef<Stmt>(op));
-    });
-  }
-
-  UnchangedOr<Stmt> Mutate_(const RegionStmtObj *op, InplaceMode mode) final {
-    (void)mode;
-    auto attrs = Mutate(op->attrs, InplaceMode::kDisallow)
-                     .as_or_throw<UnchangedOr<DictAttrs>>()
-                     .ValueOrUnchanged(op->attrs);
-    auto args = Mutate(op->args, InplaceMode::kDisallow)
-                    .as_or_throw<UnchangedOr<Array<Expr>>>()
-                    .ValueOrUnchanged(op->args);
-    Array<Var> params;
-    SeqStmt body = WithScope([&]() -> SeqStmt {
-      for (const Var &var : op->body_params) {
-        params.push_back(DefineVar(var));
-      }
-      return Mutate(op->body, InplaceMode::kDisallow)
-          .ValueOrUnchanged(op->body);
-    });
-    Array<Var> results;
-    for (const Var &var : op->result_vars) {
-      results.push_back(DefineVar(var));
-    }
-    return RegionStmt(op->op, std::move(args), std::move(params),
-                      std::move(attrs), std::move(body), std::move(results),
-                      op->loc);
-  }
-
-  std::vector<std::unordered_map<const VarObj *, Var>> scope_stack_;
-  std::unordered_set<const VarObj *> defined_;
-};
-
-Stmt MakeStmtNodesUnique(Stmt stmt) {
-  std::unordered_set<const StmtObj *> seen;
-  auto visit = [&](const Stmt &node, StructuralMutatorObj *mutator) -> Any {
-    bool repeated = !seen.insert(node.get()).second;
-    auto result =
-        mutator->DefaultMutateExpected(node, InplaceMode::kDisallow).value();
-    if (!repeated || !result.UnchangedOrSameAs(node))
-      return result;
-    static const ffi::reflection::TypeAttrColumn shallow_copy(
-        ffi::type_attr::kShallowCopy);
-    return shallow_copy[node->type_index()].cast<ffi::Function>()(node);
-  };
-  auto keep_expr = [](const Expr &, StructuralMutatorObj *) {
-    return Unchanged();
-  };
-  return StructuralMutate(std::move(stmt), visit, keep_expr).cast<Stmt>();
-}
-
-Stmt ConvertStmtSSAAndUnique(Stmt stmt) {
-  auto converter = make_object<StmtSSAConverter>();
-  return MakeStmtNodesUnique(converter->Convert(std::move(stmt)));
-}
-
-/*!
  * \brief Main pass: Loop Unswitching
  */
 class LoopUnswitcher : public StmtExprMutator {
@@ -850,14 +650,13 @@ private:
       return rebuild_unchanged_or_loop();
     }
 
-    // Create new loop_var for else_loop to maintain SSA form
-    PrimVar else_loop_var(op->var->name, op->var.ty(), op->var->loc);
-    else_body = SubstituteMap(else_body, {{op->var, else_loop_var}});
-
     For then_loop(op->var, op->begin, op->end, op->step, op->kind,
                   SeqStmt(std::move(then_body)), op->annotations, op->loc);
-    For else_loop(else_loop_var, op->begin, op->end, op->step, op->kind,
-                  SeqStmt(std::move(else_body)), op->annotations, op->loc);
+    // Freshen all local Var definitions (including the loop var) in the cloned
+    // else loop so both branches maintain strict SSA form.
+    Stmt else_loop = RenewStmtDefs(For(op->var, op->begin, op->end, op->step,
+                                       op->kind, SeqStmt(std::move(else_body)),
+                                       op->annotations, op->loc));
 
     Stmt result = If(hoisted_condition, SeqStmt(std::move(then_loop)),
                      SeqStmt(std::move(else_loop)), if_loc);
@@ -889,9 +688,8 @@ Stmt ApplyLoopUnswitching(Stmt stmt, bool allow_non_trivial_else) {
   Stmt ret =
       unswitcher->Mutate(stmt, InplaceMode::kDisallow).ValueOrUnchanged(stmt);
   if (!ret.same_as(stmt)) {
-    // Unswitching duplicates definitions into mutually exclusive branches.
-    // Freshen Var definitions and statement identities before returning SSA IR.
-    return ConvertStmtSSAAndUnique(std::move(ret));
+    // Ensure cloned statement nodes carry distinct object identities.
+    return MakeStmtUnique(std::move(ret));
   }
   return ret;
 }

@@ -97,9 +97,12 @@ public:
     }
     ~ScopeGuard() {
       if (active_ && owner_ != nullptr) {
-        owner_->ctx_ = std::move(saved_ctx_);
-        owner_->constraints_ = std::move(saved_constraints_);
-        owner_->dirty_ = true;
+        if (owner_->constraints_.size() != saved_constraints_.size() ||
+            !owner_->ctx_.same_as(saved_ctx_)) {
+          owner_->ctx_ = std::move(saved_ctx_);
+          owner_->constraints_ = std::move(saved_constraints_);
+          owner_->dirty_ = true;
+        }
       }
     }
 

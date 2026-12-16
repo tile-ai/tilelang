@@ -31,11 +31,6 @@ namespace tvm {
 namespace codegen {
 
 /*!
- * \brief Check if the outermost parentheses match.
- */
-TL_DLL bool CheckOutermostParenthesesMatch(const std::string &s);
-
-/*!
  * \brief Remove outermost parentheses if they match.
  */
 TL_DLL std::string RemoveOutermostParentheses(const std::string &s);
@@ -134,16 +129,7 @@ inline std::string GetStringImmArg(const Expr &e) {
 }
 
 inline std::optional<int64_t> TryExtractIntAny(const ffi::Any &val) {
-  if (const auto *imm = val.as<IntImmObj>()) {
-    return imm->value.as<int64_t>();
-  }
-  if (auto v = val.try_cast<int64_t>()) {
-    return *v;
-  }
-  if (auto b = val.try_cast<bool>()) {
-    return *b ? 1 : 0;
-  }
-  return std::nullopt;
+  return tl::TryExtractIntAny(val);
 }
 
 inline std::string GetTensorScopeName(
@@ -164,13 +150,21 @@ inline std::string GetTensorScopeName(
   return default_scope;
 }
 
-/*! \brief Extract the element PrimType from a pointer call (address_of /
- * access_ptr / ptr_byte_offset / tensor_data_ptr / reinterpret). */
-TL_DLL std::optional<PrimType> GetAccessPtrElementType(const Expr &expr);
-
 /*! \brief Validate and return the transfer byte width (4, 8, or 16) for a
  * cp.async call. */
 TL_DLL int GetTileLangCPAsyncTransferBytes(const CallObj *op);
+
+/*! \brief Parsed threadblock_swizzle_pattern annotation (device_func,
+ * panel_size). */
+struct ThreadblockSwizzlePattern {
+  std::string func_name;
+  int panel_size{0};
+};
+
+/*! \brief Extract (device_func, panel_size) from a threadblock_swizzle_pattern
+ * annotation. */
+TL_DLL ThreadblockSwizzlePattern
+ExtractThreadblockSwizzlePattern(const ffi::Any &val);
 
 /*! \brief Thread-block launch bounds extracted from a lowered device Function.
  */

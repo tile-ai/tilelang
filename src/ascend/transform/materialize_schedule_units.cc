@@ -59,6 +59,7 @@
 #include "support/prim_expr_utils.h"
 #include "transform/common/assume.h"
 #include "transform/common/attr.h"
+#include "transform/common/bind_utils.h"
 
 namespace tvm {
 namespace tl {
@@ -70,22 +71,6 @@ using ffi::Array;
 using ffi::GetRef;
 
 namespace {
-
-bool IsAllocTensorBind(const Stmt &stmt) {
-  const auto *bind = stmt.as<BindObj>();
-  if (bind == nullptr)
-    return false;
-  const auto *call = bind->value.as<CallObj>();
-  return call != nullptr && call->op.same_as(tirx::alloc_tensor_op());
-}
-
-bool IsDeclTensorBind(const Stmt &stmt) {
-  const auto *bind = stmt.as<BindObj>();
-  if (bind == nullptr)
-    return false;
-  const auto *call = bind->value.as<CallObj>();
-  return call != nullptr && call->op.same_as(tirx::decl_tensor_op());
-}
 
 void CollectDefinedVars(const Stmt &stmt,
                         std::unordered_set<const VarObj *> *defs) {
@@ -116,30 +101,6 @@ bool CanHoistTensorBind(
     }
   }
   return true;
-}
-
-Stmt UnwrapSingleSeq(Stmt stmt) {
-  while (const auto *seq = stmt.as<SeqStmtObj>()) {
-    if (seq->size() != 1U)
-      break;
-    stmt = seq->seq[0];
-  }
-  return stmt;
-}
-
-SeqStmt FlattenSeq(const std::vector<Stmt> &statements) {
-  Array<Stmt> flat;
-  flat.reserve(statements.size());
-  for (const Stmt &stmt : statements) {
-    if (const auto *seq = stmt.as<SeqStmtObj>()) {
-      for (const Stmt &sub : seq->seq) {
-        flat.push_back(sub);
-      }
-    } else {
-      flat.push_back(stmt);
-    }
-  }
-  return SeqStmt(std::move(flat));
 }
 
 bool IsTaskMarkerRegion(const RegionStmtObj *op) {
@@ -400,7 +361,7 @@ Stmt PrependAssumeGuard(const Stmt &stmt, const Stmt &assume_stmt) {
       fresh_assume = Evaluate(eval->value, eval->loc);
     }
   }
-  SeqStmt seq = FlattenSeq({std::move(fresh_assume), unit->body});
+  SeqStmt seq({std::move(fresh_assume), unit->body});
   return RegionStmt(unit->op, unit->args, unit->body_params, unit->attrs,
                     std::move(seq), unit->result_vars, unit->loc);
 }
@@ -674,7 +635,7 @@ public:
     for (Stmt &unit : units) {
       result.push_back(std::move(unit));
     }
-    return FlattenSeq(result);
+    return SeqStmt(Array<Stmt>(result.begin(), result.end()));
   }
 
 private:
@@ -743,7 +704,7 @@ private:
       FatalUnmarkedTask("MaterializeScheduleUnits", "parallel loop");
     std::vector<Stmt> body = MaterializeChildList(op->body);
     For loop = GetRef<For>(op);
-    loop.CopyOnWrite()->body = FlattenSeq(body);
+    loop.CopyOnWrite()->body = SeqStmt(Array<Stmt>(body.begin(), body.end()));
     return {MakeInitialScheduleUnit(std::move(loop))};
   }
 

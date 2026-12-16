@@ -825,12 +825,9 @@ class JITKernel(Generic[_P, _T]):
             os.makedirs(dir_path, exist_ok=True)
 
         if runtime_module is not None:
-            executable = (
-                self.adapter.get_exportable_executable()
-                if hasattr(self.adapter, "get_exportable_executable")
-                else tvm_tirx.codegen.Executable(runtime_module)
-            )
-            if not hasattr(executable, "export_library"):
+            get_exec = getattr(self.adapter, "get_exportable_executable", None)
+            executable = get_exec() if get_exec is not None else None
+            if executable is None or not hasattr(executable, "export_library"):
                 executable = tvm_tirx.codegen.Executable(runtime_module)
             executable.export_library(kernel_file)
         elif not (os.path.exists(kernel_file) and os.path.samefile(cached_library, kernel_file)):

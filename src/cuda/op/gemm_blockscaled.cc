@@ -31,41 +31,6 @@ constexpr const char *kCudaMMABlockScaled = "cuda.mma.blockscaled";
 
 namespace {
 
-TileOperator
-ApplyTcgen05BlockScaledBlockAnnotations(TileOperator op,
-                                        BlockAnnotations block_annotations) {
-  auto tags_opt = block_annotations.Get(kDtypeTagsAttr);
-  if (!tags_opt.has_value()) {
-    return op;
-  }
-  auto tags_map = tags_opt.value().try_cast<ffi::Map<Var, ffi::String>>();
-  if (!tags_map.has_value() || tags_map.value().empty()) {
-    return op;
-  }
-  TileOperator cloned = op->Clone();
-  auto *node = const_cast<GemmNode *>(cloned.as<GemmNode>());
-  ICHECK(node != nullptr);
-  node->dtype_tags_ = tags_map.value();
-  return cloned;
-}
-
-std::pair<PrimType, ffi::Optional<ffi::String>>
-ParseDtypeAndTag(const ffi::AnyView &arg) {
-  if (auto s = arg.try_cast<ffi::String>()) {
-    if (s.value() == kFloat4E2M1UnpackedTag) {
-      return {PrimType::UInt(8), ffi::String(kFloat4E2M1UnpackedTag)};
-    }
-    if (s.value() == kTFloat32Tag) {
-      return {PrimType::Float(32), ffi::String(kTFloat32Tag)};
-    }
-    return {PrimType(ffi::StringToDLDataType(s.value())), std::nullopt};
-  }
-  if (auto pt = arg.try_cast<PrimType>()) {
-    return {pt.value(), std::nullopt};
-  }
-  return {arg.cast<PrimType>(), std::nullopt};
-}
-
 ffi::String SelectBlockScaledGemmInst(const GemmBlockScaled &op,
                                       int /*block_size*/,
                                       const Target &target) {
@@ -149,8 +114,7 @@ TVM_FFI_STATIC_INIT_BLOCK() {
           },
           /*override=*/true)
       .set_attr<OpBlockAnnotationHandlerFunc>(
-          kTLOpBlockAnnotationHandler,
-          cuda::ApplyTcgen05BlockScaledBlockAnnotations,
+          kTLOpBlockAnnotationHandler, ApplyDtypeTagsBlockAnnotations<GemmNode>,
           /*override=*/true)
       .set_attr(tvm::op_attr::kCallEffectKind, CallEffectKind::kOpaque,
                 /*override=*/true)
@@ -161,8 +125,8 @@ TVM_FFI_STATIC_INIT_BLOCK() {
       [](int atom_m, int atom_n, ffi::AnyView a_dtype_arg,
          ffi::AnyView b_dtype_arg, bool a_is_k_major, bool b_is_k_major,
          int scale_in_a, int scale_in_b, int a_sf_id, int b_sf_id) {
-        auto [a_dtype, a_tag] = cuda::ParseDtypeAndTag(a_dtype_arg);
-        auto [b_dtype, b_tag] = cuda::ParseDtypeAndTag(b_dtype_arg);
+        auto [a_dtype, a_tag] = tl::ParseDtypeAndTag(a_dtype_arg);
+        auto [b_dtype, b_tag] = tl::ParseDtypeAndTag(b_dtype_arg);
         uint32_t desc = GetTCGEN5BlockScaledInstrDesc(
             atom_m, atom_n, a_dtype, b_dtype, a_is_k_major, b_is_k_major,
             scale_in_a, scale_in_b, a_sf_id, b_sf_id, a_tag, b_tag);

@@ -26,24 +26,6 @@ std::vector<GemmBlockScaledImpl> &GemmBlockScaledImplRegistry() {
   return registry;
 }
 
-TileOperator
-ApplyGemmBlockScaledBlockAnnotations(TileOperator op,
-                                     BlockAnnotations block_annotations) {
-  auto tags_opt = block_annotations.Get(kDtypeTagsAttr);
-  if (!tags_opt.has_value()) {
-    return op;
-  }
-  auto tags_map = tags_opt.value().try_cast<ffi::Map<Var, ffi::String>>();
-  if (!tags_map.has_value() || tags_map.value().empty()) {
-    return op;
-  }
-  TileOperator cloned = op->Clone();
-  auto *node = const_cast<GemmNode *>(cloned.as<GemmNode>());
-  ICHECK(node != nullptr);
-  node->dtype_tags_ = tags_map.value();
-  return cloned;
-}
-
 } // namespace
 
 void RegisterGemmBlockScaledImpl(GemmBlockScaledImpl impl) {
@@ -125,7 +107,7 @@ TIR_REGISTER_TL_TILE_OP(GemmBlockScaled, gemm_blockscaled)
 TVM_FFI_STATIC_INIT_BLOCK() {
   OpDef("tl.tileop.gemm_blockscaled")
       .set_attr<OpBlockAnnotationHandlerFunc>(
-          kTLOpBlockAnnotationHandler, ApplyGemmBlockScaledBlockAnnotations,
+          kTLOpBlockAnnotationHandler, ApplyDtypeTagsBlockAnnotations<GemmNode>,
           /*override=*/true);
   GemmBlockScaledNode::RegisterReflection();
   RegisterMetadataDocTranslate<GemmBlockScaledNode>();

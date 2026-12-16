@@ -44,22 +44,6 @@ bool IsTFloat32Operand(const GemmNode &op, const TensorVar &buf) {
          IsTFloat32Tag(op.GetDtypeTag(buf));
 }
 
-std::pair<PrimType, Optional<String>> ParseDtypeAndTag(const AnyView &arg) {
-  if (auto s = arg.try_cast<String>()) {
-    if (s.value() == kFloat4E2M1UnpackedTag) {
-      return {PrimType::UInt(8), String(kFloat4E2M1UnpackedTag)};
-    }
-    if (s.value() == kTFloat32Tag) {
-      return {PrimType::Float(32), String(kTFloat32Tag)};
-    }
-    return {PrimType(StringToDLDataType(s.value())), std::nullopt};
-  }
-  if (auto pt = arg.try_cast<PrimType>()) {
-    return {pt.value(), std::nullopt};
-  }
-  return {arg.cast<PrimType>(), std::nullopt};
-}
-
 bool CheckWgmma(const GemmNode &op) {
   if (!IsSharedBuffer(op.b_)) {
     return false;
@@ -523,8 +507,8 @@ TVM_FFI_STATIC_INIT_BLOCK() {
       "tl.get_tcgen5_mma_meta",
       [](int M, int N, int K, AnyView ab_dtype_arg, AnyView c_dtype_arg,
          bool disable_2cta, bool disable_ws) {
-        auto [ab_dtype, ab_tag] = cuda::ParseDtypeAndTag(ab_dtype_arg);
-        auto [c_dtype, c_tag] = cuda::ParseDtypeAndTag(c_dtype_arg);
+        auto [ab_dtype, ab_tag] = tl::ParseDtypeAndTag(ab_dtype_arg);
+        auto [c_dtype, c_tag] = tl::ParseDtypeAndTag(c_dtype_arg);
         (void)c_tag;
         auto [success, meta] = GetTCGEN5MMAMeta(
             M, N, K, ab_dtype, c_dtype, disable_2cta, disable_ws, ab_tag);
@@ -543,9 +527,9 @@ TVM_FFI_STATIC_INIT_BLOCK() {
       [](int atom_m, int atom_n, int atom_k, AnyView a_dtype_arg,
          AnyView b_dtype_arg, AnyView c_dtype_arg, bool a_is_k_major,
          bool b_is_k_major, int scale_in_a, int scale_in_b) {
-        auto [a_dtype, a_tag] = cuda::ParseDtypeAndTag(a_dtype_arg);
-        auto [b_dtype, b_tag] = cuda::ParseDtypeAndTag(b_dtype_arg);
-        auto [c_dtype, c_tag] = cuda::ParseDtypeAndTag(c_dtype_arg);
+        auto [a_dtype, a_tag] = tl::ParseDtypeAndTag(a_dtype_arg);
+        auto [b_dtype, b_tag] = tl::ParseDtypeAndTag(b_dtype_arg);
+        auto [c_dtype, c_tag] = tl::ParseDtypeAndTag(c_dtype_arg);
         (void)c_tag;
         uint32_t desc = GetTCGEN5InstrDesc(
             atom_m, atom_n, atom_k, a_dtype, b_dtype, c_dtype, a_is_k_major,

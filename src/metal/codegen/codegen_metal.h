@@ -76,7 +76,6 @@ private:
                                const std::string &fallback);
   bool IsThreadIdxXExpr(const PrimExpr &expr) const;
   bool IsBlockIdxExpr(const PrimExpr &expr, int dim) const;
-  bool IsConstIntExpr(const PrimExpr &expr, int64_t value) const;
   bool IsMlxPanelRemainderExpr(const PrimExpr &expr) const;
   bool IsMlxPanelRowExpr(const PrimExpr &expr) const;
   bool IsMlxLogicalBlockXExpr(const PrimExpr &expr) const;

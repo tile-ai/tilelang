@@ -50,6 +50,9 @@ inline ffi::Optional<ffi::String> GetCodeBlockName(const RegionStmtObj *op) {
     return std::nullopt;
   }
   if (auto val = op->attrs->dict.Get(tl::kBlockNameAttr)) {
+    if (const auto *s = val.value().as<StringImmObj>()) {
+      return s->value;
+    }
     return val.value().try_cast<ffi::String>();
   }
   return std::nullopt;
@@ -57,10 +60,6 @@ inline ffi::Optional<ffi::String> GetCodeBlockName(const RegionStmtObj *op) {
 
 inline bool IsVFRegionName(const ffi::String &name) {
   return name == "SIMD_VF" || name == "SIMT_VF";
-}
-
-inline bool IsVFRegion(const std::string &name_hint) {
-  return name_hint == "SIMT_VF" || name_hint == "SIMD_VF";
 }
 
 inline bool IsVFRegion(const RegionStmtObj *op) {

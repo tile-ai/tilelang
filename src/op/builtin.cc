@@ -62,7 +62,6 @@ TIR_DEFINE_TL_BUILTIN(ptx_cp_async_bulk, CallEffectKind::kOpaque)
 TIR_DEFINE_TL_BUILTIN(ptx_ldmatrix, CallEffectKind::kOpaque)
 TIR_DEFINE_TL_BUILTIN(ptx_mma, CallEffectKind::kOpaque)
 TIR_DEFINE_TL_BUILTIN(ptx_mma_sp, CallEffectKind::kOpaque)
-TIR_DEFINE_TL_BUILTIN(ptx_ldg32, CallEffectKind::kOpaque)
 TIR_DEFINE_TL_BUILTIN(create_barriers, CallEffectKind::kOpaque)
 
 // Backend-neutral TileLang intrinsic ops.

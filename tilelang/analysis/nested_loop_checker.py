@@ -1,9 +1,11 @@
 from __future__ import annotations
 
 import tvm_ffi
-from tvm_tirx.ir import Call, For, ForKind, Op, SeqStmt
+from tvm_tirx.ir import Call, For, ForKind, Op
 from tvm_tirx.tirx import Function
 from tvm_tirx.tirx.transform import function_pass
+
+from tilelang.utils.language import unwrap_single_seq as _unwrap_single_seq
 
 
 def is_pipelined_for(op: For) -> bool:
@@ -21,12 +23,6 @@ def is_tile_op(op: Call) -> bool:
     (no TLOpBuilder), so they pass this check by construction.
     """
     return isinstance(op.op, Op) and op.op.get_attr("TLOpBuilder") is not None
-
-
-def _unwrap_single_seq(stmt):
-    while isinstance(stmt, SeqStmt) and len(stmt.seq) == 1:
-        stmt = stmt.seq[0]
-    return stmt
 
 
 def NestedLoopChecker():

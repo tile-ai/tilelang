@@ -20,6 +20,7 @@
 #include "op/tl_ops.h"
 #include "support/check.h"
 #include "support/prim_expr_utils.h"
+#include "transform/common/access_ptr_utils.h"
 
 #include <optional>
 #include <string>
@@ -161,8 +162,7 @@ IsDataElementType(PrimType dtype,
   if (dtype.IsVoid()) {
     return false;
   }
-  PrimType element =
-      dtype.IsScalar() ? dtype : PrimType(dtype.code(), dtype.bits(), 1);
+  PrimType element = tl::ElementOf(dtype);
   if (tl::IsBoolType(element)) {
     return false;
   }
@@ -233,8 +233,7 @@ inline bool IsDataArrayElementType(
   if (dtype.IsVoid()) {
     return false;
   }
-  PrimType element =
-      dtype.IsScalar() ? dtype : PrimType(dtype.code(), dtype.bits(), 1);
+  PrimType element = tl::ElementOf(dtype);
   if (tl::IsBoolType(element)) {
     return false;
   }
@@ -391,35 +390,13 @@ inline ffi::Optional<Var> ResolveVmiAllocRoot(
     const Expr &ptr,
     const std::unordered_map<Var, Var, ffi::ObjectPtrHash, ffi::ObjectPtrEqual>
         &alloc_data_map) {
-  Expr cur = ptr;
-  while (true) {
-    if (auto tv = cur.as<tirx::TensorVar>()) {
-      auto it = alloc_data_map.find(tv.value());
-      return it != alloc_data_map.end() ? ffi::Optional<Var>(it->second)
-                                        : std::nullopt;
-    }
-    if (auto v = cur.as<Var>()) {
-      auto it = alloc_data_map.find(v.value());
-      return it != alloc_data_map.end() ? ffi::Optional<Var>(it->second)
-                                        : std::nullopt;
-    }
-    if (const auto *load = cur.as<TensorLoadObj>()) {
-      cur = load->source;
-      continue;
-    }
-    if (const auto *call = cur.as<CallObj>()) {
-      if (!call->args.empty() &&
-          (call->op.same_as(tirx::tensor_data_ptr_op()) ||
-           call->op.same_as(tirx::reinterpret_op()) ||
-           call->op.same_as(tirx::ptr_byte_offset_op()) ||
-           call->op.same_as(tirx::handle_add_byte_offset_op()) ||
-           call->op.same_as(tl::access_ptr()))) {
-        cur = call->args[0];
-        continue;
-      }
-    }
+  auto var = tl::ExtractPointerRootVar(ptr);
+  if (!var.has_value()) {
     return std::nullopt;
   }
+  auto it = alloc_data_map.find(var.value());
+  return it != alloc_data_map.end() ? ffi::Optional<Var>(it->second)
+                                    : std::nullopt;
 }
 
 /*!

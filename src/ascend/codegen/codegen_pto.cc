@@ -9,6 +9,7 @@
 #include "ascend/op/builtin.h"
 #include "ascend/target_utils.h"
 #include "ascend/transform/attr.h"
+#include "ascend/transform/vf_regions.h"
 #include "ascend/transform/vmi_alloc.h"
 #include "backend/common/codegen/codegen_utils.h"
 #include "op/builtin.h"
@@ -64,36 +65,25 @@ constexpr const char *kModeMerging = "MODE_MERGING";
 constexpr const char *kModeZeroing = "MODE_ZEROING";
 constexpr const char *kSimdOpPrefix = "tl.simd.";
 
-PrimType PrimBFloat16(int lanes = 1) {
-  return PrimType(DLDataTypeCode::kDLBfloat, 16, lanes);
-}
-
-PrimType PrimFloat8E4M3FN(int lanes = 1) {
-  return PrimType(DLDataTypeCode::kDLFloat8_e4m3fn, 8, lanes);
-}
-
-PrimType PrimFloat8E5M2(int lanes = 1) {
-  return PrimType(DLDataTypeCode::kDLFloat8_e5m2, 8, lanes);
-}
-
-PrimType PrimFloat4E2M1FN(int lanes = 1) {
-  return PrimType(DLDataTypeCode::kDLFloat4_e2m1fn, 4, lanes);
-}
-
 std::string GetCodeBlockName(const RegionStmtObj *op) {
-  if (op == nullptr || !op->op.same_as(tl::region_op::code_block()) ||
-      !op->attrs.defined()) {
-    return "";
-  }
-  if (auto val = op->attrs->dict.Get(tl::kBlockNameAttr)) {
-    if (const auto *s = val.value().as<StringImmObj>()) {
-      return static_cast<std::string>(s->value);
-    }
-    if (auto s = val.value().try_cast<ffi::String>()) {
-      return static_cast<std::string>(s.value());
-    }
-  }
-  return "";
+  auto name = tl::ascend::GetCodeBlockName(op);
+  return name.has_value() ? static_cast<std::string>(name.value()) : "";
+}
+
+std::optional<std::string> TryScopeToPtoSpace(std::string_view scope) {
+  if (scope == "shared" || scope == "shared.dyn")
+    return "ub";
+  if (scope == "global" || scope.empty())
+    return "gm";
+  if (scope == "shared.l1" || scope == "shared.l1.dyn")
+    return "mat";
+  if (scope == "shared.l0a" || scope == "shared.l0a.dyn")
+    return "left";
+  if (scope == "shared.l0b" || scope == "shared.l0b.dyn")
+    return "right";
+  if (scope == "shared.l0c" || scope == "shared.l0c.dyn")
+    return "acc";
+  return std::nullopt;
 }
 
 bool IsSimdOp(const CallObj *op, std::string *op_name = nullptr) {
@@ -368,15 +358,15 @@ PrimType ParseDataType(const std::string &dtype_name) {
   if (dtype_name == "half" || dtype_name == "float16")
     return PrimType::Float(16);
   if (dtype_name == "bfloat16" || dtype_name == "bfloat16_t")
-    return PrimBFloat16();
+    return PrimType::BFloat(16);
   if (dtype_name == "float8_e4m3" || dtype_name == "float8_e4m3fn" ||
       dtype_name == "float8_e4m3_t")
-    return PrimFloat8E4M3FN();
+    return PrimType(DLDataTypeCode::kDLFloat8_e4m3fn, 8, 1);
   if (dtype_name == "float8_e5m2" || dtype_name == "float8_e5m2_t")
-    return PrimFloat8E5M2();
+    return PrimType(DLDataTypeCode::kDLFloat8_e5m2, 8, 1);
   if (dtype_name == "float4_e2m1fn" || dtype_name == "float4_e2m1_t" ||
       dtype_name == "float4_e2m1fnx2" || dtype_name == "float4_e2m1x2_t")
-    return PrimFloat4E2M1FN(2);
+    return PrimType(DLDataTypeCode::kDLFloat4_e2m1fn, 4, 2);
   if (dtype_name == "int64")
     return PrimType::Int(64);
   if (dtype_name == "int32")
@@ -1067,8 +1057,6 @@ bool GetAddressOfIndex(const Expr &expr, PrimExpr *index,
       elem_dtype = ptr_elem.value();
     } else if (auto tv = unpacked.var.value().as<tirx::TensorVar>()) {
       elem_dtype = tv.value().dtype();
-    } else if (const auto *tt = var->ty.as<tirx::TensorTypeObj>()) {
-      elem_dtype = tt->dtype;
     }
     PrimExpr byte_off = unpacked.has_byte_offset ? unpacked.byte_offset
                                                  : PrimExpr(IntImm::Int32(0));
@@ -2314,8 +2302,6 @@ void CodeGenTileLangPTO::ResetFunctionState_() {
   integer_address_vars_.clear();
   local_var_buffers_.clear();
   dtype_tags_.clear();
-  current_unroll_factor_loop_var_ = ffi::Optional<Var>();
-  current_unroll_factor_ = 0;
   mixed_captured_local_vars_.clear();
   mixed_external_vars_by_section_.clear();
   mixed_entry_snapshot_ids_.clear();
@@ -3767,7 +3753,15 @@ CodeGenTileLangPTO::GetLocalPtrExpr(const Expr &expr, const std::string &space,
       << "PTO local pointer expected shared/local.fragment storage, got "
       << scope;
 
-  std::string byte_addr;
+  std::string byte_addr = GetLocalByteAddrForPointer_(
+      expr, index, elem_dtype, "PTO local pointer offset");
+  return "pto.castptr(" + byte_addr + ", " +
+         PointerTypeName(elem_dtype, space) + ")";
+}
+
+std::string CodeGenTileLangPTO::GetLocalByteAddrForPointer_(
+    const Expr &expr, const PrimExpr &index, const PrimType &elem_dtype,
+    const char *label) {
   if (const auto *call = expr.as<CallObj>();
       call != nullptr && call->op.same_as(tirx::ptr_byte_offset_op()) &&
       call->args.size() == 2U) {
@@ -3775,15 +3769,10 @@ CodeGenTileLangPTO::GetLocalPtrExpr(const Expr &expr, const std::string &space,
     PrimExpr total_bytes = unpacked.has_byte_offset
                                ? unpacked.byte_offset
                                : PrimExpr(IntImm::Int32(0));
-    byte_addr =
-        GetLocalByteAddrExpr(tl::AnalyzerContext().Simplify(total_bytes),
-                             PrimType::UInt(8), "PTO local pointer offset");
-  } else {
-    byte_addr =
-        GetLocalByteAddrExpr(index, elem_dtype, "PTO local pointer offset");
+    return GetLocalByteAddrExpr(tl::AnalyzerContext().Simplify(total_bytes),
+                                PrimType::UInt(8), label);
   }
-  return "pto.castptr(" + byte_addr + ", " +
-         PointerTypeName(elem_dtype, space) + ")";
+  return GetLocalByteAddrExpr(index, elem_dtype, label);
 }
 
 std::string CodeGenTileLangPTO::GetE8M0ScalePtrExpr(const Expr &expr) {
@@ -3812,21 +3801,8 @@ std::string CodeGenTileLangPTO::GetE8M0ScalePtrExpr(const Expr &expr) {
   ICHECK(scope == "shared.l1" || scope == "shared.l1.dyn")
       << "PTO E8M0 scale pointer must refer to an L1 allocation, got " << scope;
 
-  std::string byte_addr;
-  if (const auto *call = expr.as<CallObj>();
-      call != nullptr && call->op.same_as(tirx::ptr_byte_offset_op()) &&
-      call->args.size() == 2U) {
-    tl::UnpackedPointerExpr unpacked = tl::UnpackPointerExpr(expr);
-    PrimExpr total_bytes = unpacked.has_byte_offset
-                               ? unpacked.byte_offset
-                               : PrimExpr(IntImm::Int32(0));
-    byte_addr = GetLocalByteAddrExpr(
-        tl::AnalyzerContext().Simplify(total_bytes), PrimType::UInt(8),
-        "PTO E8M0 scale pointer offset");
-  } else {
-    byte_addr = GetLocalByteAddrExpr(index, storage_dtype,
-                                     "PTO E8M0 scale pointer offset");
-  }
+  std::string byte_addr = GetLocalByteAddrForPointer_(
+      expr, index, storage_dtype, "PTO E8M0 scale pointer offset");
   return "pto.castptr(" + byte_addr + ", pto.ptr(pto.f8e8m0, \"mat\"))";
 }
 
@@ -5002,7 +4978,7 @@ void CodeGenTileLangPTO::EmitAscendCopyUbufToCbuf(const CallObj *op) {
       << "PTO UB->L1 copy currently only supports sub_blockid == 0, got "
       << op->args[2];
 
-  std::string dst = GetLocalPtrExpr(op->args[0], "mat", PrimBFloat16());
+  std::string dst = GetLocalPtrExpr(op->args[0], "mat", PrimType::BFloat(16));
   std::string src = RemoveOutermostParentheses(PrintExpr_(op->args[1]));
   std::string burst_num = RemoveOutermostParentheses(PrintExpr_(op->args[3]));
   std::string burst_len = RemoveOutermostParentheses(PrintExpr_(op->args[4]));
@@ -5019,8 +4995,8 @@ void CodeGenTileLangPTO::EmitAscendNd2NzPostCopy(const CallObj *op) {
   auto geometry = tl::ParseNd2NzGeometry(op, false);
   if (geometry.Empty())
     return;
-  std::string dst = GetLocalPtrExpr(op->args[0], "mat", PrimBFloat16());
-  std::string src = GetLocalPtrExpr(op->args[1], "ub", PrimBFloat16());
+  std::string dst = GetLocalPtrExpr(op->args[0], "mat", PrimType::BFloat(16));
+  std::string src = GetLocalPtrExpr(op->args[1], "ub", PrimType::BFloat(16));
   int64_t burst_num = geometry.Bursts();
   int64_t burst_len = geometry.rows;
   int64_t src_gap = geometry.src_pitch - geometry.rows;
@@ -5043,8 +5019,10 @@ void CodeGenTileLangPTO::EmitAscendNd2NzScatter(const CallObj *op) {
   ICHECK(rows % 16 == 0) << "PTO nd2nz_scatter requires ROWS % 16 == 0, got "
                          << rows;
 
-  std::string src_ptr = GetLocalPtrExpr(op->args[0], "ub", PrimBFloat16());
-  std::string dst_ptr = GetLocalPtrExpr(op->args[1], "ub", PrimBFloat16());
+  std::string src_ptr =
+      GetLocalPtrExpr(op->args[0], "ub", PrimType::BFloat(16));
+  std::string dst_ptr =
+      GetLocalPtrExpr(op->args[1], "ub", PrimType::BFloat(16));
 
   // Currently support same-type scatter only (the common case for dual_copy,
   // which rejects dtype mismatch on L0C->UB at the frontend level).
@@ -5216,23 +5194,6 @@ std::string CodeGenTileLangPTO::PrintVmiAnnotationValue(const std::string &key,
   return os.str();
 }
 
-// Returns true if a tl.vmi.vcvt narrows logical BF16 values to FP4.  PTO only
-// exposes FP4 as f4e2m1x2, so this call packs its BF16 input in codegen.
-static bool
-IsVmiVcvtToFp4(const std::vector<std::pair<std::string, ffi::Any>> &kwargs) {
-  for (const auto &[key, value] : kwargs) {
-    if (key == "to_dtype") {
-      if (const auto *str = value.as<StringImmObj>()) {
-        return str->value == "float4_e2m1fn";
-      }
-      if (auto str = value.try_cast<ffi::String>()) {
-        return str.value() == "float4_e2m1fn";
-      }
-    }
-  }
-  return false;
-}
-
 static std::optional<std::string>
 VmiVcvtTarget(const std::vector<std::pair<std::string, ffi::Any>> &kwargs) {
   for (const auto &[key, value] : kwargs) {
@@ -5246,6 +5207,13 @@ VmiVcvtTarget(const std::vector<std::pair<std::string, ffi::Any>> &kwargs) {
     }
   }
   return std::nullopt;
+}
+
+// Returns true if a tl.vmi.vcvt narrows logical BF16 values to FP4.  PTO only
+// exposes FP4 as f4e2m1x2, so this call packs its BF16 input in codegen.
+static bool
+IsVmiVcvtToFp4(const std::vector<std::pair<std::string, ffi::Any>> &kwargs) {
+  return VmiVcvtTarget(kwargs) == "float4_e2m1fn";
 }
 
 // TileLang models packed FP4 in logical scalar lanes, while PTO VMI models
@@ -6450,22 +6418,8 @@ void CodeGenTileLangPTO::Dispatch_(const CallObj *op,
         elem_dtype = ffi::GetRef<PrimType>(prim);
       }
       std::string scope_name(ptr_ty->scope.name());
-      std::string pto_space;
-      if (scope_name == "shared" || scope_name == "shared.dyn") {
-        pto_space = "ub";
-      } else if (scope_name == "global" || scope_name.empty()) {
-        pto_space = "gm";
-      } else if (scope_name == "shared.l1" || scope_name == "shared.l1.dyn") {
-        pto_space = "mat";
-      } else if (scope_name == "shared.l0a" || scope_name == "shared.l0a.dyn") {
-        pto_space = "left";
-      } else if (scope_name == "shared.l0b" || scope_name == "shared.l0b.dyn") {
-        pto_space = "right";
-      } else if (scope_name == "shared.l0c" || scope_name == "shared.l0c.dyn") {
-        pto_space = "acc";
-      } else {
-        pto_space = scope_name;
-      }
+      std::string pto_space =
+          TryScopeToPtoSpace(scope_name).value_or(scope_name);
       os << "pto.castptr(" << RemoveOutermostParentheses(PrintExpr_(src_any))
          << ", " << PointerTypeName(elem_dtype, pto_space) << ")";
       return;
@@ -6539,8 +6493,6 @@ void CodeGenTileLangPTO::Dispatch_(const CallObj *op,
       elem_dtype = ptr_elem.value();
     } else if (auto tv = GetTensorAccessBuffer(op->args[0])) {
       elem_dtype = tv.value().dtype();
-    } else if (const auto *tt = buffer_var->ty.as<tirx::TensorTypeObj>()) {
-      elem_dtype = tt->dtype;
     }
     os << GetPointerExpr(buffer_var, elem_dtype, IntImm::Int32(0));
     return;
@@ -6560,8 +6512,6 @@ void CodeGenTileLangPTO::Dispatch_(const CallObj *op,
       elem_dtype = ptr_elem.value();
     } else if (auto tv = unpacked.var.value().as<tirx::TensorVar>()) {
       elem_dtype = tv.value().dtype();
-    } else if (const auto *tt = buffer_var->ty.as<tirx::TensorTypeObj>()) {
-      elem_dtype = tt->dtype;
     }
     PrimExpr total_byte_off = unpacked.has_byte_offset
                                   ? unpacked.byte_offset
@@ -6590,23 +6540,10 @@ void CodeGenTileLangPTO::Dispatch_(const CallObj *op,
     } else if (const auto *pt = op->ty.as<PtrTypeObj>()) {
       scope = static_cast<std::string>(pt->scope.name());
     }
-    std::string pto_space;
-    if (scope == "shared" || scope == "shared.dyn") {
-      pto_space = "ub";
-    } else if (scope == "global" || scope.empty()) {
-      pto_space = "gm";
-    } else if (scope == "shared.l1" || scope == "shared.l1.dyn") {
-      pto_space = "mat";
-    } else if (scope == "shared.l0a" || scope == "shared.l0a.dyn") {
-      pto_space = "left";
-    } else if (scope == "shared.l0b" || scope == "shared.l0b.dyn") {
-      pto_space = "right";
-    } else if (scope == "shared.l0c" || scope == "shared.l0c.dyn") {
-      pto_space = "acc";
-    } else {
-      LOG(FATAL) << "Unsupported storage scope in PTO ptr_byte_offset: "
-                 << scope;
-    }
+    auto pto_space_opt = TryScopeToPtoSpace(scope);
+    ICHECK(pto_space_opt.has_value())
+        << "Unsupported storage scope in PTO ptr_byte_offset: " << scope;
+    const std::string &pto_space = *pto_space_opt;
     std::string byte_ptr;
     if (scope == "global" || scope.empty() || scope == "shared" ||
         scope == "shared.dyn") {
@@ -8462,8 +8399,8 @@ void CodeGenTileLangPTO::Dispatch_(const BindObj *op) {
     const auto *call = op->value.as<CallObj>();
     if (call && call->op.same_as(tirx::reinterpret_op()) &&
         !call->args[0]->ty.as<PtrTypeObj>()) {
-      std::string pto_space =
-          (scope.name() == "global") ? "gm" : std::string(scope.name());
+      std::string scope_str(scope.name());
+      std::string pto_space = TryScopeToPtoSpace(scope_str).value_or(scope_str);
       std::string ptr_type = PointerTypeName(elem_dtype, pto_space);
       std::string addr = RemoveOutermostParentheses(PrintExpr_(call->args[0]));
       std::string vid = AllocVarID(op->var.get());
@@ -8614,37 +8551,6 @@ void CodeGenTileLangPTO::Dispatch_(const RegionStmtObj *op) {
   }
 
   if (op->attrs.defined()) {
-    if (auto val = op->attrs->dict.Get("pragma_unroll_factor")) {
-      const VarObj *loop_var =
-          !op->args.empty() ? op->args[0].as<VarObj>() : nullptr;
-      ICHECK(loop_var != nullptr)
-          << "pragma_unroll_factor must annotate a loop variable";
-      int64_t factor_val = 0;
-      if (const auto *factor_imm = val.value().as<IntImmObj>()) {
-        factor_val = tl::IntImmVal(factor_imm);
-      } else if (auto opt_val = val.value().try_cast<int64_t>()) {
-        factor_val = *opt_val;
-      } else {
-        LOG(FATAL) << "pragma_unroll_factor must be a constant integer, got "
-                   << val.value();
-      }
-      ICHECK_GT(factor_val, 0)
-          << "PTO pragma_unroll_factor must be a positive integer, got "
-          << factor_val;
-      ICHECK_LE(factor_val, std::numeric_limits<int32_t>::max())
-          << "PTO pragma_unroll_factor must fit a signless i32 attribute, got "
-          << factor_val;
-
-      ffi::Optional<Var> old_loop_var = current_unroll_factor_loop_var_;
-      const int64_t old_factor = current_unroll_factor_;
-      current_unroll_factor_loop_var_ = ffi::GetRef<Var>(loop_var);
-      current_unroll_factor_ = factor_val;
-      PrintStmt_(op->body);
-      current_unroll_factor_loop_var_ = old_loop_var;
-      current_unroll_factor_ = old_factor;
-      return;
-    }
-
     if (op->attrs->dict.Get("tl.simdvf_scope").has_value()) {
       if (simdvf_nesting_depth_ == 0) {
         PrintIndent();
@@ -8675,21 +8581,12 @@ void CodeGenTileLangPTO::Dispatch_(const RegionStmtObj *op) {
     int64_t vector_count = 2;
     if (is_vector_section && op->attrs.defined()) {
       if (auto opt = op->attrs->dict.Get("vector_count")) {
-        int64_t count_val = 0;
-        if (const auto *count = opt.value().as<IntImmObj>()) {
-          count_val = tl::IntImmVal(count);
-        } else if (auto opt_count = opt.value().try_cast<int64_t>()) {
-          count_val = *opt_count;
-        } else {
-          LOG(FATAL) << "Mixed-kernel vector_count must be the constant "
-                        "integer 1 or 2, got "
-                     << opt.value();
-        }
-        ICHECK(count_val == 1 || count_val == 2)
+        auto count_val = TryExtractIntAny(opt.value());
+        ICHECK(count_val.has_value() && (*count_val == 1 || *count_val == 2))
             << "Mixed-kernel vector_count must be the constant integer 1 or "
                "2, got "
-            << count_val;
-        vector_count = count_val;
+            << opt.value();
+        vector_count = *count_val;
       }
     }
     // Physical sections are independent SSA regions.  Restore all captured
@@ -8883,26 +8780,18 @@ void CodeGenTileLangPTO::Dispatch_(const ForObj *op) {
   int64_t unroll_factor_val = 0;
   bool has_unroll_factor = false;
   if (auto opt_uf = op->annotations.Get("pragma_unroll_factor")) {
-    if (const auto *imm = opt_uf.value().as<IntImmObj>()) {
-      unroll_factor_val = tl::IntImmVal(imm);
-      has_unroll_factor = true;
-    } else if (auto val = opt_uf.value().try_cast<int64_t>()) {
-      unroll_factor_val = *val;
-      has_unroll_factor = true;
-    } else {
-      LOG(FATAL) << "pragma_unroll_factor must be a constant integer, got "
-                 << opt_uf.value();
-    }
+    auto val = TryExtractIntAny(opt_uf.value());
+    ICHECK(val.has_value())
+        << "pragma_unroll_factor must be a constant integer, got "
+        << opt_uf.value();
+    unroll_factor_val = *val;
+    has_unroll_factor = true;
     ICHECK_GT(unroll_factor_val, 0)
         << "PTO pragma_unroll_factor must be a positive integer, got "
         << unroll_factor_val;
     ICHECK_LE(unroll_factor_val, std::numeric_limits<int32_t>::max())
         << "PTO pragma_unroll_factor must fit a signless i32 attribute, got "
         << unroll_factor_val;
-  } else if (current_unroll_factor_loop_var_.has_value() &&
-             current_unroll_factor_loop_var_.value().same_as(op->var)) {
-    unroll_factor_val = current_unroll_factor_;
-    has_unroll_factor = true;
   }
   PrintIndent();
   if (emit_static_range) {

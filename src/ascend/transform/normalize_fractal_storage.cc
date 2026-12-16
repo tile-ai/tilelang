@@ -33,6 +33,7 @@
 #include "ascend/transform/buffer_addresses.h"
 #include "ascend/transform/buffer_alias.h"
 #include "ascend/transform/buffer_version.h"
+#include "ascend/transform/storage_attr_remap.h"
 #include "op/builtin.h"
 #include "op/copy.h"
 #include "op/operator.h"
@@ -53,29 +54,12 @@ namespace {
 ffi::Optional<Var> ResolvePointerRootFromExpr(
     const Expr &expr,
     const std::unordered_map<const VarObj *, Var> &storage_roots) {
-  if (auto var = expr.as<Var>()) {
-    auto it = storage_roots.find(var.value().get());
-    if (it != storage_roots.end()) {
-      return it->second;
-    }
-    return var.value();
+  auto var = ExtractPointerRootVar(expr);
+  if (!var.has_value()) {
+    return std::nullopt;
   }
-  if (const auto *call = expr.as<CallObj>()) {
-    if ((call->op.same_as(tirx::tensor_data_ptr_op()) ||
-         call->op.same_as(tirx::reinterpret_op()) ||
-         call->op.same_as(tirx::ptr_byte_offset_op()) ||
-         call->op.same_as(tirx::handle_add_byte_offset_op())) &&
-        !call->args.empty()) {
-      return ResolvePointerRootFromExpr(call->args[0], storage_roots);
-    }
-    if (call->op.same_as(tirx::address_of_op()) && !call->args.empty()) {
-      if (const auto *load = call->args[0].as<TensorLoadObj>()) {
-        return ResolvePointerRootFromExpr(load->source, storage_roots);
-      }
-      return ResolvePointerRootFromExpr(call->args[0], storage_roots);
-    }
-  }
-  return std::nullopt;
+  auto it = storage_roots.find(var.value().get());
+  return it != storage_roots.end() ? it->second : var.value();
 }
 
 class BufferCollector : public StmtExprVisitor {
@@ -665,46 +649,12 @@ private:
     return buffers_.Get(buffer).value_or(buffer);
   }
 
-  Var RemapVar(const Var &var) const {
-    auto it = remapped_vars_.find(var.get());
-    if (it != remapped_vars_.end()) {
-      return it->second;
-    }
-    return var;
-  }
-
   ffi::Map<Var, Var> BuildVarRemap() const {
     ffi::Map<Var, Var> vmap;
     for (const auto &[old_ptr, new_tv] : remapped_vars_) {
       vmap.Set(ffi::GetRef<Var>(old_ptr), new_tv);
     }
     return vmap;
-  }
-
-  template <typename MapVal, typename OnConflict>
-  bool RemapVarMapAttr(Map<String, Any> *dict, const char *key,
-                       OnConflict &&on_conflict) const {
-    if (auto value = dict->Get(key)) {
-      if (auto typed = value.value().try_cast<Map<Var, MapVal>>()) {
-        Map<Var, MapVal> remapped;
-        bool sub_changed = false;
-        for (const auto &[k, v] : typed.value()) {
-          Var nk = RemapVar(k);
-          if (!nk.same_as(k)) {
-            sub_changed = true;
-          }
-          if (auto existing = remapped.Get(nk)) {
-            on_conflict(nk, existing.value(), v);
-          }
-          remapped.Set(std::move(nk), v);
-        }
-        if (sub_changed) {
-          dict->Set(key, std::move(remapped));
-          return true;
-        }
-      }
-    }
-    return false;
   }
 
   DictAttrs RemapAttrs_(const DictAttrs &attrs) const {
@@ -728,105 +678,10 @@ private:
         changed = true;
       }
     }
-    if (remapped_vars_.empty()) {
-      return changed ? DictAttrs(std::move(dict)) : attrs;
+    if (!remapped_vars_.empty()) {
+      changed |= RemapAscendStorageAttrs(&dict, BuildVarRemap());
     }
-    if (auto value = dict.Get(kL0SFBindings)) {
-      L0SFBindings new_bindings;
-      bool sub_changed = false;
-      for (const auto &[sf, data] : value.value().cast<L0SFBindings>()) {
-        Var new_sf = RemapVar(sf);
-        Var new_data = RemapVar(data);
-        if (!new_sf.same_as(sf) || !new_data.same_as(data)) {
-          sub_changed = true;
-        }
-        new_bindings.Set(std::move(new_sf), std::move(new_data));
-      }
-      if (sub_changed) {
-        dict.Set(kL0SFBindings, std::move(new_bindings));
-        changed = true;
-      }
-    }
-    auto no_conflict = [](const Var &, const auto &, const auto &) {};
-    changed |= RemapVarMapAttr<String>(&dict, kDtypeTagsAttr, no_conflict);
-    changed |=
-        RemapVarMapAttr<PrimExpr>(&dict, attr::kSafeValueMap, no_conflict);
-    changed |=
-        RemapVarMapAttr<PrimExpr>(&dict, attr::kLocalVarInit, no_conflict);
-    changed |=
-        RemapVarMapAttr<String>(&dict, "tl.simd_pointer_dtypes", no_conflict);
-    changed |= RemapVarMapAttr<String>(&dict, attr::kVmiAllocKind, no_conflict);
-    changed |= RemapVarMapAttr<int>(
-        &dict, kBufferVersionsMap, [](const Var &nk, int prev, int cur) {
-          ICHECK_EQ(prev, cur) << "Conflicting " << kBufferVersionsMap
-                               << " after remapping " << nk;
-        });
-    changed |= RemapVarMapAttr<int>(
-        &dict, kManualMultiBuffer, [](const Var &nk, int prev, int cur) {
-          ICHECK_EQ(prev, cur) << "Conflicting " << kManualMultiBuffer
-                               << " after remapping " << nk;
-        });
-    changed |= RemapVarMapAttr<int>(
-        &dict, attr::kBufferVersion, [](const Var &nk, int prev, int cur) {
-          ICHECK_EQ(prev, cur) << "Conflicting " << attr::kBufferVersion
-                               << " after remapping " << nk;
-        });
-    changed |= RemapVarMapAttr<String>(
-        &dict, ascend::kBufferVersionMode,
-        [](const Var &nk, const String &prev, const String &cur) {
-          ICHECK(prev == cur) << "Conflicting " << ascend::kBufferVersionMode
-                              << " after remapping " << nk;
-        });
-    changed |= RemapVarMapAttr<IntImm>(
-        &dict, kAivStorageMap,
-        [](const Var &nk, const IntImm &prev, const IntImm &cur) {
-          ICHECK_EQ(tl::IntImmVal(prev), tl::IntImmVal(cur))
-              << "Conflicting " << kAivStorageMap << " after remapping " << nk;
-        });
-    if (auto value = dict.Get(kBufferAddresses)) {
-      BufferAddresses addrs = value.value().cast<BufferAddresses>();
-      bool any_remapped = false;
-      for (const auto &[k, _] : addrs) {
-        (void)_;
-        if (remapped_vars_.count(k.get()) > 0) {
-          any_remapped = true;
-          break;
-        }
-      }
-      if (any_remapped) {
-        dict.Set(kBufferAddresses,
-                 RemapBufferAddresses(addrs, BuildVarRemap()));
-        changed = true;
-      }
-    }
-    if (auto value = dict.Get(kBufferAliasMap)) {
-      BufferAliasMap aliases = value.value().cast<BufferAliasMap>();
-      bool any_remapped = false;
-      for (const auto &[k, arr] : aliases) {
-        if (remapped_vars_.count(k.get()) > 0) {
-          any_remapped = true;
-          break;
-        }
-        for (const Var &e : arr) {
-          if (remapped_vars_.count(e.get()) > 0) {
-            any_remapped = true;
-            break;
-          }
-        }
-        if (any_remapped) {
-          break;
-        }
-      }
-      if (any_remapped) {
-        dict.Set(kBufferAliasMap,
-                 RemapBufferAliasMap(aliases, BuildVarRemap()));
-        changed = true;
-      }
-    }
-    if (!changed) {
-      return attrs;
-    }
-    return DictAttrs(std::move(dict));
+    return changed ? DictAttrs(std::move(dict)) : attrs;
   }
 
   UnchangedOr<Expr> Mutate_(const VarObj *op, InplaceMode mode) final {
@@ -865,36 +720,9 @@ private:
     const bool base_unchanged = base.IsUnchanged();
     For loop =
         std::move(base).ValueOrUnchanged(GetRef<Stmt>(op)).as_or_throw<For>();
-    if (!remapped_vars_.empty()) {
-      if (auto eligible = loop->annotations.Get(kMultiBufferEligible)) {
-        Array<Var> new_arr;
-        bool ann_changed = false;
-        if (auto arr = eligible.value().try_cast<Array<Var>>()) {
-          new_arr.reserve(arr.value().size());
-          for (const Var &v : arr.value()) {
-            Var nv = RemapVar(v);
-            if (!nv.same_as(v)) {
-              ann_changed = true;
-            }
-            new_arr.push_back(std::move(nv));
-          }
-        } else if (auto arr = eligible.value().try_cast<Array<Any>>()) {
-          new_arr.reserve(arr.value().size());
-          for (const Any &elem : arr.value()) {
-            Var v = elem.as_or_throw<Var>();
-            Var nv = RemapVar(v);
-            if (!nv.same_as(v)) {
-              ann_changed = true;
-            }
-            new_arr.push_back(std::move(nv));
-          }
-        }
-        if (ann_changed) {
-          loop.CopyOnWrite()->annotations.Set(kMultiBufferEligible,
-                                              std::move(new_arr));
-          return Stmt(std::move(loop));
-        }
-      }
+    if (!remapped_vars_.empty() &&
+        RemapMultiBufferEligibleAttr(&loop, BuildVarRemap())) {
+      return Stmt(std::move(loop));
     }
     return base_unchanged ? UnchangedOr<Stmt>(Unchanged())
                           : UnchangedOr<Stmt>(std::move(loop));
@@ -1034,50 +862,13 @@ private:
   }
 
   UnchangedOr<Stmt> Mutate_(const RegionStmtObj *op, InplaceMode mode) final {
-    Optional<Any> orig_alias_map;
-    Optional<Any> orig_sf_bindings;
-    Optional<RegionStmt> stripped_region;
-    const RegionStmtObj *target = op;
-    if (!remapped_vars_.empty() && op->attrs.defined()) {
-      orig_alias_map = op->attrs->dict.Get(kBufferAliasMap);
-      orig_sf_bindings = op->attrs->dict.Get(kL0SFBindings);
-      if (orig_alias_map.has_value() || orig_sf_bindings.has_value()) {
-        // Prevent Parent::Mutate_ (StmtExprMutator::Mutate_) from rewriting
-        // Var values inside Map<Var, ...> attrs before RemapAttrs_ remaps both
-        // keys and values (which would otherwise break tl.buffer_alias_map
-        // symmetry).
-        Map<String, Any> stripped_dict = op->attrs->dict;
-        stripped_dict.erase(kBufferAliasMap);
-        stripped_dict.erase(kL0SFBindings);
-        stripped_region = RegionStmt(op->op, op->args, op->body_params,
-                                     DictAttrs(std::move(stripped_dict)),
-                                     op->body, op->result_vars, op->loc);
-        target = stripped_region.value().get();
-      }
-    }
-    const bool stripped_attrs = stripped_region.has_value();
-    auto body_res =
-        Parent::Mutate_(target, stripped_attrs ? InplaceMode::kDisallow : mode);
+    auto body_res = MutateRegionStmtWithoutAttrs(this, op, mode);
     const bool body_unchanged = body_res.IsUnchanged();
-    RegionStmt block =
-        std::move(body_res)
-            .ValueOrUnchanged(stripped_attrs ? Stmt(stripped_region.value())
-                                             : GetRef<Stmt>(op))
-            .as_or_throw<RegionStmt>();
-    DictAttrs attrs_to_remap = block->attrs;
-    if (stripped_attrs) {
-      Map<String, Any> restored_dict =
-          attrs_to_remap.defined() ? attrs_to_remap->dict : Map<String, Any>();
-      if (orig_alias_map.has_value()) {
-        restored_dict.Set(kBufferAliasMap, orig_alias_map.value());
-      }
-      if (orig_sf_bindings.has_value()) {
-        restored_dict.Set(kL0SFBindings, orig_sf_bindings.value());
-      }
-      attrs_to_remap = DictAttrs(std::move(restored_dict));
-    }
-    DictAttrs new_attrs = RemapAttrs_(attrs_to_remap);
-    if (body_unchanged && new_attrs.same_as(attrs_to_remap)) {
+    RegionStmt block = std::move(body_res)
+                           .ValueOrUnchanged(GetRef<Stmt>(op))
+                           .as_or_throw<RegionStmt>();
+    DictAttrs new_attrs = RemapAttrs_(block->attrs);
+    if (body_unchanged && new_attrs.same_as(block->attrs)) {
       return Unchanged();
     }
     block.CopyOnWrite()->attrs = std::move(new_attrs);

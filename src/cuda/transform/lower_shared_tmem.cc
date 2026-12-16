@@ -35,6 +35,7 @@
 #include "support/analyzer_context.h"
 #include "support/check.h"
 #include "support/prim_expr_utils.h"
+#include "transform/common/access_ptr_utils.h"
 
 namespace tvm {
 namespace tl {
@@ -47,19 +48,7 @@ namespace {
 using VarSet = std::unordered_set<Var, ObjectPtrHash, ObjectPtrEqual>;
 
 Optional<Var> ExtractTmemVar(const Expr &expr) {
-  if (auto v = expr.as<Var>()) {
-    return v.value();
-  }
-  if (const auto *call = expr.as<CallObj>()) {
-    if ((call->op.same_as(tirx::tensor_data_ptr_op()) ||
-         call->op.same_as(tirx::ptr_byte_offset_op()) ||
-         call->op.same_as(tirx::handle_add_byte_offset_op()) ||
-         call->op.same_as(tirx::reinterpret_op())) &&
-        !call->args.empty()) {
-      return ExtractTmemVar(call->args[0]);
-    }
-  }
-  return std::nullopt;
+  return UnpackPointerExpr(expr).var;
 }
 
 /*!

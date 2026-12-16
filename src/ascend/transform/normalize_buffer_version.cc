@@ -77,12 +77,13 @@ private:
       return base;
     }
 
+    const bool base_unchanged = base.IsUnchanged();
     RegionStmt region = std::move(base)
                             .ValueOrUnchanged(ffi::GetRef<Stmt>(op))
                             .as_or_throw<RegionStmt>();
     if (!region->attrs.defined()) {
-      return base.IsUnchanged() ? ffi::UnchangedOr<Stmt>(ffi::Unchanged())
-                                : ffi::UnchangedOr<Stmt>(std::move(region));
+      return base_unchanged ? ffi::UnchangedOr<Stmt>(ffi::Unchanged())
+                            : ffi::UnchangedOr<Stmt>(std::move(region));
     }
 
     ICHECK(!region->attrs->dict.count(tl::attr::kBufferVersion))
@@ -91,8 +92,8 @@ private:
 
     auto staged = region->attrs->dict.Get(kManualMultiBuffer);
     if (!staged.has_value()) {
-      return base.IsUnchanged() ? ffi::UnchangedOr<Stmt>(ffi::Unchanged())
-                                : ffi::UnchangedOr<Stmt>(std::move(region));
+      return base_unchanged ? ffi::UnchangedOr<Stmt>(ffi::Unchanged())
+                            : ffi::UnchangedOr<Stmt>(std::move(region));
     }
 
     ffi::Map<ffi::String, ffi::Any> attrs = region->attrs->dict;

@@ -48,6 +48,9 @@ from tilelang.utils.language import (
     is_local,
     is_local_var,
     is_shared,
+    substitute_vars as _substitute_vars,
+    unwrap_single_seq as _unwrap_single_seq,
+    var_used_in_expr as _expr_depends_on_var,
 )
 
 # Cache built-in Ops to avoid repeated lookups
@@ -67,18 +70,6 @@ def is_global_or_shared_buffer(tensor: Var) -> bool:
     if tensor is None or not tirx.is_tensor_var(tensor):
         return False
     return is_global(tensor) or is_shared(tensor)
-
-
-def _substitute_vars(node, var_map: dict[Var, Expr]):
-    if not var_map:
-        return node
-    return tvm_ffi.structural_map(node, (Var, lambda v: var_map.get(v, v)))
-
-
-def _unwrap_single_seq(stmt: Stmt) -> Stmt:
-    while isinstance(stmt, SeqStmt) and len(stmt.seq) == 1:
-        stmt = stmt.seq[0]
-    return stmt
 
 
 # ---------------------------------------------------------------------------
@@ -142,21 +133,6 @@ def _has_cast(stmt: Stmt) -> bool:
             (TensorLoad, on_load),
         ],
     )
-    return found
-
-
-def _expr_depends_on_var(expr: Expr, var: Var) -> bool:
-    """Check if an expression references the given Var."""
-    found = False
-
-    def visitor(node):
-        nonlocal found
-        if isinstance(node, Var) and node.same_as(var):
-            found = True
-            return tvm_ffi.VisitInterrupt(True)
-        return None
-
-    tvm_ffi.structural_walk(expr, visitor)
     return found
 
 

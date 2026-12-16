@@ -28,6 +28,7 @@
 #include <utility>
 #include <vector>
 
+#include "common/storage_size.h"
 #include "op/builtin.h"
 #include "support/check.h"
 #include "support/prim_expr_utils.h"
@@ -56,27 +57,6 @@ bool LaunchGridOnly(const Target &target) {
   return target->GetAttr<bool>("launch_grid_only", false).value_or(false);
 }
 
-PrimExpr ComputeTensorStorageSizeBytes(const TensorType &tensor_ty) {
-  PrimType index_ty = tensor_ty->DefaultIndexType();
-  if (!IsIntType(index_ty) && !IsUIntType(index_ty)) {
-    index_ty = PrimType::Int(32);
-  }
-  PrimExpr num_elements = MakeConst(index_ty, 1);
-  for (const PrimExpr &extent : tensor_ty->shape) {
-    PrimExpr typed =
-        extent.ty() == index_ty ? extent : prim::Cast(index_ty, extent);
-    num_elements = num_elements * typed;
-  }
-  PrimType dtype = tensor_ty->dtype;
-  int64_t total_elem_bits = static_cast<int64_t>(dtype.bits()) * dtype.lanes();
-  if (total_elem_bits < 8) {
-    return ceildiv(num_elements * MakeConst(index_ty, total_elem_bits),
-                   MakeConst(index_ty, 8));
-  }
-  return num_elements *
-         MakeConst(index_ty, static_cast<int64_t>(dtype.StorageBytes()));
-}
-
 Optional<Array<IntImm>> ExtractClusterDims(const tirx::Function &func) {
   auto raw_opt = func->attrs->dict.Get("cluster_dims");
   if (!raw_opt.has_value())
@@ -86,9 +66,7 @@ Optional<Array<IntImm>> ExtractClusterDims(const tirx::Function &func) {
     return std::nullopt;
   Array<IntImm> result;
   for (const Any &elem : arr.value()) {
-    if (const auto *imm = elem.as<IntImmObj>()) {
-      result.push_back(GetRef<IntImm>(imm));
-    } else if (auto v = elem.try_cast<int64_t>()) {
+    if (auto v = TryExtractIntAny(elem)) {
       result.push_back(IntImm::Int32(v.value()));
     } else {
       TVM_FFI_THROW(TypeError) << "cluster_dims expects integer entries";
@@ -238,15 +216,7 @@ public:
 
 private:
   PrimExpr SubstituteBoundVars(const PrimExpr &expr) const {
-    if (bind_map_.empty())
-      return expr;
-    auto f_sub = [this](const Var &var) -> Expected<UnchangedOr<Any>> {
-      if (auto repl = bind_map_.Get(var))
-        return Any(*std::move(repl));
-      return Unchanged();
-    };
-    return StructuralMap<WalkOrder::kPostOrder>(expr, f_sub)
-        .as_or_throw<PrimExpr>();
+    return SubstituteMap(expr, bind_map_);
   }
 
   PrimExpr GetArgument(const String &launch_param) const {
@@ -287,7 +257,7 @@ private:
               << "Only one dynamic shared memory allocation is allowed.";
           ICHECK_GT(tensor_ty->shape.size(), 0U);
           dyn_shmem_size =
-              SubstituteBoundVars(ComputeTensorStorageSizeBytes(tensor_ty));
+              SubstituteBoundVars(GetBufferStorageSizeBytes(tensor_ty));
         }
       }
       return StmtExprVisitor::Visit_(op);
@@ -457,8 +427,9 @@ public:
   }
 
 private:
-  UnchangedOr<Stmt> Mutate_(const EvaluateObj *op,
-                            InplaceMode inplace_mode) override {
+  template <typename StmtObjT>
+  UnchangedOr<Stmt> MutateWithPendingAsserts_(const StmtObjT *op,
+                                              InplaceMode inplace_mode) {
     std::vector<Stmt> saved;
     saved.swap(pending_launch_asserts_);
     auto res = Parent::Mutate_(op, inplace_mode);
@@ -468,9 +439,7 @@ private:
     if (asserts.empty()) {
       return res;
     }
-    Stmt mutated = res.UnchangedOrSameAs(ffi::GetRef<Stmt>(op))
-                       ? ffi::GetRef<Stmt>(op)
-                       : std::move(res).ValueUnchecked();
+    Stmt mutated = std::move(res).ValueOrUnchanged(ffi::GetRef<Stmt>(op));
     Array<Stmt> seq;
     seq.reserve(asserts.size() + 1);
     for (Stmt &a : asserts) {
@@ -480,27 +449,14 @@ private:
     return SeqStmt(std::move(seq), op->loc);
   }
 
+  UnchangedOr<Stmt> Mutate_(const EvaluateObj *op,
+                            InplaceMode inplace_mode) override {
+    return MutateWithPendingAsserts_(op, inplace_mode);
+  }
+
   UnchangedOr<Stmt> Mutate_(const BindObj *op,
                             InplaceMode inplace_mode) override {
-    std::vector<Stmt> saved;
-    saved.swap(pending_launch_asserts_);
-    auto res = Parent::Mutate_(op, inplace_mode);
-    std::vector<Stmt> asserts;
-    asserts.swap(pending_launch_asserts_);
-    pending_launch_asserts_.swap(saved);
-    if (asserts.empty()) {
-      return res;
-    }
-    Stmt mutated = res.UnchangedOrSameAs(ffi::GetRef<Stmt>(op))
-                       ? ffi::GetRef<Stmt>(op)
-                       : std::move(res).ValueUnchecked();
-    Array<Stmt> seq;
-    seq.reserve(asserts.size() + 1);
-    for (Stmt &a : asserts) {
-      seq.push_back(std::move(a));
-    }
-    seq.push_back(std::move(mutated));
-    return SeqStmt(std::move(seq), op->loc);
+    return MutateWithPendingAsserts_(op, inplace_mode);
   }
 
   UnchangedOr<Expr> Mutate_(const CallObj *op,

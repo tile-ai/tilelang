@@ -39,9 +39,8 @@ public:
   void Init(bool output_ssa);
   void InitFuncState(const tirx::Function &f) final;
   void AddFunction(const GlobalVar &gvar, const tirx::Function &f) final;
-  void PrintFunctionSignature(const ffi::String &function_name,
-                              const tirx::Function &func,
-                              std::ostream &os) final;
+  void PrintFunctionParameters(const tirx::Function &func,
+                               std::ostream &os) final;
   void PrintFuncPrefix(std::ostream &os) final;
   void PrintType(const PrimType &t, std::ostream &os) final; // NOLINT(*)
   void PrintCCEVectorSuffix(const PrimType &t, std::ostream &os);
@@ -148,8 +147,6 @@ private:
   bool has_cooperative_groups_included_{false};
   std::string ascend_rng_state_var_;
 
-  std::unordered_map<Var, IntImm, ffi::ObjectPtrHash, ffi::ObjectPtrEqual>
-      unroll_factor_;
   ffi::Map<Var, PrimExpr> local_var_init_map_;
   ffi::Map<Var, ffi::String> dtype_tags_;
   std::unordered_map<const VarObj *, std::string> preferred_ptr_names_;

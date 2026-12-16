@@ -46,6 +46,7 @@
 #include <unordered_set>
 #include <utility>
 
+#include "ascend/transform/storage_attr_remap.h"
 #include "buffer_addresses.h"
 #include "buffer_alias.h"
 #include "op/builtin.h"
@@ -66,46 +67,31 @@ namespace {
 constexpr int kVersionAlignmentBits = 256;
 
 bool IsUnifiedBuffer(const Var &data) {
-  ffi::String scope;
-  if (const auto *tt = data->ty.as<TensorTypeObj>()) {
-    scope = tt->scope.name();
-  } else if (const auto *pt = data->ty.as<PtrTypeObj>()) {
-    scope = pt->scope.name();
+  auto scope = GetVarMemoryScope(data.get());
+  if (!scope.has_value()) {
+    return false;
   }
-  return scope == "shared" || scope == "shared.dyn";
+  const ffi::String name = scope.value().name();
+  return name == "shared" || name == "shared.dyn";
 }
 
 ffi::Optional<Var> ExtractRootTensorVar(
     const Expr &expr,
     const std::unordered_map<const VarObj *, const VarObj *> &alias_parent) {
-  if (auto var = expr.as<Var>()) {
-    const VarObj *cur = var.value().get();
-    std::unordered_set<const VarObj *> visited;
-    while (cur != nullptr && visited.insert(cur).second) {
-      auto it = alias_parent.find(cur);
-      if (it == alias_parent.end()) {
-        break;
-      }
-      cur = it->second;
+  auto var = ExtractPointerRootVar(expr);
+  if (!var.has_value()) {
+    return std::nullopt;
+  }
+  const VarObj *cur = var.value().get();
+  std::unordered_set<const VarObj *> visited;
+  while (cur != nullptr && visited.insert(cur).second) {
+    auto it = alias_parent.find(cur);
+    if (it == alias_parent.end()) {
+      break;
     }
-    return ffi::GetRef<Var>(cur);
+    cur = it->second;
   }
-  if (const auto *load = expr.as<TensorLoadObj>()) {
-    return ExtractRootTensorVar(load->source, alias_parent);
-  }
-  if (const auto *call = expr.as<CallObj>()) {
-    if (call->op.same_as(tirx::tensor_data_ptr_op()) ||
-        call->op.same_as(tirx::reinterpret_op()) ||
-        call->op.same_as(tirx::ptr_byte_offset_op()) ||
-        call->op.same_as(tirx::handle_add_byte_offset_op()) ||
-        call->op.same_as(tl::access_ptr()) ||
-        call->op.same_as(tirx::address_of_op())) {
-      if (!call->args.empty()) {
-        return ExtractRootTensorVar(call->args[0], alias_parent);
-      }
-    }
-  }
-  return std::nullopt;
+  return ffi::GetRef<Var>(cur);
 }
 
 class BufferVersionCollector : public StmtExprVisitor {
@@ -345,56 +331,49 @@ public:
   }
 
 private:
-  tirx::Function RemapFunctionAttrs(tirx::Function func) const {
+  ffi::Map<Var, Var> BuildVarRemap() const {
     ffi::Map<Var, Var> vmap;
     for (const auto &[old_tv, new_tv] : tensor_remap_) {
       vmap.Set(old_tv, new_tv);
     }
-    if (func->attrs->dict.count(kBufferAddresses)) {
-      auto addrs = func->GetAttr<BufferAddresses>(kBufferAddresses).value();
-      func = WithAttr(std::move(func), kBufferAddresses,
-                      RemapBufferAddresses(addrs, vmap));
+    return vmap;
+  }
+
+  tirx::Function RemapFunctionAttrs(tirx::Function func) const {
+    if (!func->attrs.defined() || tensor_remap_.empty()) {
+      return func;
     }
-    if (func->attrs->dict.count(kBufferAliasMap)) {
-      auto aliases = func->GetAttr<BufferAliasMap>(kBufferAliasMap).value();
-      func = WithAttr(std::move(func), kBufferAliasMap,
-                      RemapBufferAliasMap(aliases, vmap));
-    }
-    if (func->attrs->dict.count(kAivStorageMap)) {
-      auto aiv_map = func->GetAttr<AivStorageMap>(kAivStorageMap).value();
-      AivStorageMap new_aiv;
-      for (const auto &[k, v] : aiv_map) {
-        new_aiv.Set(vmap.Get(k).value_or(k), v);
-      }
-      func = WithAttr(std::move(func), kAivStorageMap, std::move(new_aiv));
-    }
-    if (func->attrs->dict.count(kDtypeTagsAttr)) {
-      auto tags =
-          func->GetAttr<ffi::Map<Var, ffi::String>>(kDtypeTagsAttr).value();
-      ffi::Map<Var, ffi::String> new_tags;
-      for (const auto &[k, v] : tags) {
-        new_tags.Set(vmap.Get(k).value_or(k), v);
-      }
-      func = WithAttr(std::move(func), kDtypeTagsAttr, std::move(new_tags));
+    ffi::Map<ffi::String, ffi::Any> dict = func->attrs->dict;
+    if (RemapAscendStorageAttrs(&dict, BuildVarRemap())) {
+      func.CopyOnWrite()->attrs = DictAttrs(std::move(dict));
     }
     return func;
   }
 
   ffi::UnchangedOr<Stmt> Mutate_(const RegionStmtObj *op,
                                  ffi::InplaceMode mode) final {
-    auto base = Parent::Mutate_(op, mode);
+    auto base = MutateRegionStmtWithoutAttrs(this, op, mode);
+    const bool base_unchanged = base.IsUnchanged();
     RegionStmt region = std::move(base)
                             .ValueOrUnchanged(ffi::GetRef<Stmt>(op))
                             .as_or_throw<RegionStmt>();
-    if (region->attrs.defined() &&
-        region->attrs->dict.count(tl::attr::kBufferVersion)) {
+    if (region->attrs.defined()) {
       ffi::Map<ffi::String, ffi::Any> dict = region->attrs->dict;
-      dict.erase(tl::attr::kBufferVersion);
-      region.CopyOnWrite()->attrs = DictAttrs(std::move(dict));
-      return Stmt(std::move(region));
+      bool changed = false;
+      if (dict.count(tl::attr::kBufferVersion)) {
+        dict.erase(tl::attr::kBufferVersion);
+        changed = true;
+      }
+      if (!tensor_remap_.empty()) {
+        changed |= RemapAscendStorageAttrs(&dict, BuildVarRemap());
+      }
+      if (changed) {
+        region.CopyOnWrite()->attrs = DictAttrs(std::move(dict));
+        return Stmt(std::move(region));
+      }
     }
-    return base.IsUnchanged() ? ffi::UnchangedOr<Stmt>(ffi::Unchanged())
-                              : ffi::UnchangedOr<Stmt>(std::move(region));
+    return base_unchanged ? ffi::UnchangedOr<Stmt>(ffi::Unchanged())
+                          : ffi::UnchangedOr<Stmt>(std::move(region));
   }
 
   ffi::UnchangedOr<Stmt> Mutate_(const BindObj *op,
@@ -425,6 +404,7 @@ private:
   ffi::UnchangedOr<PrimExpr> Mutate_(const TensorLoadObj *op,
                                      ffi::InplaceMode mode) final {
     auto base = Parent::Mutate_(op, mode);
+    const bool base_unchanged = base.IsUnchanged();
     TensorLoad load = std::move(base)
                           .ValueOrUnchanged(ffi::GetRef<PrimExpr>(op))
                           .as_or_throw<TensorLoad>();
@@ -445,13 +425,14 @@ private:
         }
       }
     }
-    return base.IsUnchanged() ? ffi::UnchangedOr<PrimExpr>(ffi::Unchanged())
-                              : ffi::UnchangedOr<PrimExpr>(std::move(load));
+    return base_unchanged ? ffi::UnchangedOr<PrimExpr>(ffi::Unchanged())
+                          : ffi::UnchangedOr<PrimExpr>(std::move(load));
   }
 
   ffi::UnchangedOr<Stmt> Mutate_(const TensorStoreObj *op,
                                  ffi::InplaceMode mode) final {
     auto base = Parent::Mutate_(op, mode);
+    const bool base_unchanged = base.IsUnchanged();
     TensorStore store = std::move(base)
                             .ValueOrUnchanged(ffi::GetRef<Stmt>(op))
                             .as_or_throw<TensorStore>();
@@ -473,8 +454,8 @@ private:
         }
       }
     }
-    return base.IsUnchanged() ? ffi::UnchangedOr<Stmt>(ffi::Unchanged())
-                              : ffi::UnchangedOr<Stmt>(std::move(store));
+    return base_unchanged ? ffi::UnchangedOr<Stmt>(ffi::Unchanged())
+                          : ffi::UnchangedOr<Stmt>(std::move(store));
   }
 
   ffi::UnchangedOr<Expr> Mutate_(const VarObj *op,

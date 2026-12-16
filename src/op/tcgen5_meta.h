@@ -36,13 +36,7 @@ inline bool IsTcgen5Float32(const PrimType &dt) {
   return dt.MatchesElementType(DLDataTypeCode::kDLFloat, 32);
 }
 
-inline bool IsTcgen5Float8(const PrimType &dt) {
-  return dt.MatchesCode(
-      DLDataTypeCode::kDLFloat8_e3m4, DLDataTypeCode::kDLFloat8_e4m3,
-      DLDataTypeCode::kDLFloat8_e4m3b11fnuz, DLDataTypeCode::kDLFloat8_e4m3fn,
-      DLDataTypeCode::kDLFloat8_e4m3fnuz, DLDataTypeCode::kDLFloat8_e5m2,
-      DLDataTypeCode::kDLFloat8_e5m2fnuz, DLDataTypeCode::kDLFloat8_e8m0fnu);
-}
+inline bool IsTcgen5Float8(const PrimType &dt) { return IsFloat8Type(dt); }
 
 inline bool IsTcgen5Float4(const PrimType &dt,
                            const ffi::Optional<ffi::String> &tag) {

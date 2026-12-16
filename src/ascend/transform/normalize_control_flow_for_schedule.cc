@@ -52,25 +52,6 @@ using namespace tirx;
 using namespace ascend;
 using namespace ffi;
 
-namespace {
-
-inline SeqStmt FlattenStmts(ffi::Array<Stmt> statements) {
-  ffi::Array<Stmt> flat;
-  flat.reserve(statements.size());
-  for (const Stmt &stmt : statements) {
-    if (const auto *seq = stmt.as<SeqStmtObj>()) {
-      for (const Stmt &sub : seq->seq) {
-        flat.push_back(sub);
-      }
-    } else {
-      flat.push_back(stmt);
-    }
-  }
-  return SeqStmt(std::move(flat));
-}
-
-} // namespace
-
 class ControlFlowNormalizer : public StmtExprMutator {
 public:
   using StmtExprMutator::Mutate;
@@ -80,10 +61,7 @@ public:
     auto rewriter = ffi::make_object<ControlFlowNormalizer>();
     Stmt out = rewriter->Mutate(body, ffi::InplaceMode::kDisallow)
                    .ValueOrUnchanged(Stmt(body));
-    if (auto seq = out.as<SeqStmt>()) {
-      return seq.value();
-    }
-    return SeqStmt({std::move(out)});
+    return tl::AsSeqStmt(std::move(out));
   }
 
   ControlFlowNormalizer() = default;
@@ -161,7 +139,7 @@ private:
       Stmt raw_guard =
           If(prim::Not(op->condition), SeqStmt({Break(op->loc)}), std::nullopt);
       Stmt guard = Mutate(raw_guard, mode).ValueOrUnchanged(raw_guard);
-      body = FlattenStmts({guard, visited_body});
+      body = SeqStmt({guard, visited_body});
     }
     ffi::Map<ffi::String, ffi::Any> annotations;
     annotations.Set("synthetic_while", IntImm::Int64(1));
@@ -262,7 +240,7 @@ private:
       return Stmt(std::move(loop));
     }
     sequence.push_back(std::move(loop));
-    return Stmt(FlattenStmts(std::move(sequence)));
+    return Stmt(SeqStmt(std::move(sequence)));
   }
 
   ffi::UnchangedOr<Stmt> Mutate_(const RegionStmtObj *op,

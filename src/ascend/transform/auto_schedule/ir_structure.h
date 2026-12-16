@@ -19,6 +19,7 @@
 #include "op/utils.h"
 #include "support/analyzer_context.h"
 #include "support/prim_expr_utils.h"
+#include "transform/common/access_ptr_utils.h"
 #include "transform/common/assume.h"
 #include "transform/common/attr.h"
 #include "transform/common/constr_visitor.h"
@@ -116,31 +117,11 @@ inline Var ResolveTensorStorageRoot(const Var &tv,
 inline ffi::Optional<Var>
 ResolveDeclTensorPointerRoot(const Expr &ptr,
                              const TensorStorageRootMap &roots) {
-  Expr cur = ptr;
-  while (true) {
-    if (auto tv = cur.as<tirx::TensorVar>()) {
-      return ResolveTensorStorageRoot(tv.value(), roots);
-    }
-    if (auto v = cur.as<Var>()) {
-      return ResolveTensorStorageRoot(v.value(), roots);
-    }
-    if (const auto *load = cur.as<TensorLoadObj>()) {
-      cur = load->source;
-      continue;
-    }
-    if (const auto *call = cur.as<CallObj>()) {
-      if (!call->args.empty() &&
-          (call->op.same_as(tirx::tensor_data_ptr_op()) ||
-           call->op.same_as(tirx::reinterpret_op()) ||
-           call->op.same_as(tirx::ptr_byte_offset_op()) ||
-           call->op.same_as(tirx::handle_add_byte_offset_op()) ||
-           call->op.same_as(tl::access_ptr()))) {
-        cur = call->args[0];
-        continue;
-      }
-    }
+  auto var = tl::ExtractPointerRootVar(ptr);
+  if (!var.has_value()) {
     return std::nullopt;
   }
+  return ResolveTensorStorageRoot(var.value(), roots);
 }
 
 inline TensorStorageRootMap CollectTensorStorageRoots(const Stmt &stmt) {
@@ -244,164 +225,113 @@ inline int64_t GetSerialTripCount(const For &loop,
 
 namespace ir_structure_detail {
 
-class VarExprSubstitutor : public StmtExprMutator {
-public:
-  using StmtExprMutator::Mutate;
-  using StmtExprMutator::Mutate_;
+// Unified Var -> Var substitution helper supporting both PrimVar (with dtype
+// legalization via SubstituteMap / SubstituteStmtWithCallAttrs) and non-PrimVar
+// (e.g. TensorVar / handle Var via SubstituteStmtExprMapWithAttrs).
+struct SingleVarSubstitutor {
+  Var old_var;
+  Var new_var;
+  ffi::Map<Var, PrimExpr> prim_map;
+  ffi::Map<Var, Expr> expr_map;
 
-  VarExprSubstitutor(const Var &old_var, const Var &new_var)
-      : old_var_(old_var), new_var_(new_var) {}
+  SingleVarSubstitutor(const Var &old_v, const Var &new_v)
+      : old_var(old_v), new_var(new_v) {
+    if (!old_var.same_as(new_var)) {
+      if (auto pv = new_var.as<PrimExpr>()) {
+        prim_map.Set(old_var, pv.value());
+      }
+      expr_map.Set(old_var, new_var);
+    }
+  }
 
-  Stmt SubstituteStmt(const Stmt &stmt) {
-    if (!stmt.defined() || old_var_.same_as(new_var_)) {
+  bool Empty() const { return expr_map.empty(); }
+
+  PrimExpr Prim(const PrimExpr &expr) const {
+    if (!expr.defined() || Empty()) {
+      return expr;
+    }
+    return !prim_map.empty()
+               ? tl::SubstituteMap(expr, prim_map)
+               : tl::SubstitutePrimExprMapWithAttrs(expr, expr_map);
+  }
+
+  Expr SubstituteExpr(const Expr &expr) const {
+    if (!expr.defined() || Empty()) {
+      return expr;
+    }
+    if (!prim_map.empty()) {
+      if (auto pe = expr.as<PrimExpr>()) {
+        return tl::SubstituteMap(pe.value(), prim_map);
+      }
+    }
+    return tl::SubstituteExprMapWithAttrs(expr, expr_map);
+  }
+
+  Stmt SubstituteStmt(const Stmt &stmt) const {
+    if (!stmt.defined() || Empty()) {
       return stmt;
     }
-    return Mutate(stmt, ffi::InplaceMode::kDisallow).ValueOrUnchanged(stmt);
+    return !prim_map.empty()
+               ? tl::SubstituteStmtWithCallAttrs(stmt, prim_map)
+               : tl::SubstituteStmtExprMapWithAttrs(stmt, expr_map);
   }
 
-  Expr SubstituteExpr(const Expr &expr) {
-    if (!expr.defined() || old_var_.same_as(new_var_)) {
-      return expr;
-    }
-    return Mutate(expr, ffi::InplaceMode::kDisallow).ValueOrUnchanged(expr);
+  ffi::Optional<Var> LookupVar(const Var &v) const {
+    return v.same_as(old_var) ? ffi::Optional<Var>(new_var) : std::nullopt;
   }
 
-  PrimExpr SubstitutePrim(const PrimExpr &expr) {
-    if (!expr.defined() || old_var_.same_as(new_var_)) {
-      return expr;
-    }
-    return Mutate(expr, ffi::InplaceMode::kDisallow).ValueOrUnchanged(expr);
-  }
-
-  ffi::Any SubstituteAny(const ffi::Any &value) {
-    if (value.type_index() == ffi::TypeIndex::kTVMFFINone ||
-        old_var_.same_as(new_var_)) {
+  ffi::Any SubstituteAny(const ffi::Any &value) const {
+    if (value.type_index() == ffi::TypeIndex::kTVMFFINone || Empty()) {
       return value;
     }
     bool changed = false;
     return tl::MutateAnnotationAnyWith(
         value, [this](const Expr &e) { return SubstituteExpr(e); },
-        [this](const Var &v) -> ffi::Optional<Var> {
-          return v.same_as(old_var_) ? ffi::Optional<Var>(new_var_)
-                                     : std::nullopt;
-        },
-        &changed);
+        [this](const Var &v) { return LookupVar(v); }, &changed);
   }
 
   ffi::Map<ffi::String, ffi::Any>
   SubstituteStringMap(const ffi::Map<ffi::String, ffi::Any> &annos,
-                      bool *out_changed) {
-    if (annos.empty() || old_var_.same_as(new_var_)) {
+                      bool *out_changed) const {
+    if (annos.empty() || Empty()) {
       *out_changed = false;
       return annos;
     }
     return tl::MutateAnnotationsMapWith(
         annos, [this](const Expr &e) { return SubstituteExpr(e); },
-        [this](const Var &v) -> ffi::Optional<Var> {
-          return v.same_as(old_var_) ? ffi::Optional<Var>(new_var_)
-                                     : std::nullopt;
-        },
-        out_changed);
+        [this](const Var &v) { return LookupVar(v); }, out_changed);
   }
 
-  ConstrSet SubstituteConstrSet(const ConstrSet &ctx) {
-    if (ctx.constrs_.empty() || old_var_.same_as(new_var_)) {
+  ConstrSet SubstituteConstrSet(const ConstrSet &ctx) const {
+    if (ctx.constrs_.empty() || Empty()) {
       return ctx;
+    }
+    if (!prim_map.empty()) {
+      return ctx.Substitute(prim_map);
     }
     ConstrSet out;
     out.constrs_.reserve(ctx.constrs_.size());
     for (const Constr &c : ctx.constrs_) {
       switch (c.kind) {
       case Constr::kConstr:
-        out.constrs_.emplace_back(SubstitutePrim(c.value.value()), c.is_assume);
+        out.constrs_.emplace_back(Prim(c.value.value()), c.is_assume);
         break;
       case Constr::kBindValue:
         out.constrs_.emplace_back(
-            c.var.value().same_as(old_var_) ? new_var_ : c.var.value(),
-            SubstitutePrim(c.value.value()));
+            c.var.value().same_as(old_var) ? new_var : c.var.value(),
+            Prim(c.value.value()));
         break;
       case Constr::kBindRange: {
         const Range &r = c.range.value();
         out.constrs_.emplace_back(
-            c.var.value().same_as(old_var_) ? new_var_ : c.var.value(),
-            Range::FromMinExtent(SubstitutePrim(r->begin),
-                                 SubstitutePrim(r->extent)));
+            c.var.value().same_as(old_var) ? new_var : c.var.value(),
+            Range::FromMinExtent(Prim(r->begin), Prim(r->extent)));
         break;
       }
       }
     }
     return out;
   }
-
-  ffi::UnchangedOr<Expr> Mutate_(const VarObj *op,
-                                 ffi::InplaceMode inplace_mode) final {
-    if (def_region_kind() == kTVMFFIDefRegionKindNone && op == old_var_.get()) {
-      return Expr(new_var_);
-    }
-    return StmtExprMutator::Mutate_(op, inplace_mode);
-  }
-
-  ffi::UnchangedOr<Expr> Mutate_(const CallObj *op,
-                                 ffi::InplaceMode inplace_mode) final {
-    auto base = StmtExprMutator::Mutate_(op, inplace_mode);
-    const bool base_unchanged = base.IsUnchanged();
-    Call call = std::move(base)
-                    .ValueOrUnchanged(ffi::GetRef<Expr>(op))
-                    .as_or_throw<Call>();
-    if (const auto *dict = call->attrs.as<DictAttrsObj>()) {
-      bool ann_changed = false;
-      ffi::Map<ffi::String, ffi::Any> new_dict =
-          SubstituteStringMap(dict->dict, &ann_changed);
-      if (ann_changed) {
-        return Expr(Call(call->ty, call->op, call->args,
-                         DictAttrs(std::move(new_dict)), call->ty_args,
-                         call->loc));
-      }
-    }
-    return base_unchanged ? ffi::UnchangedOr<Expr>(ffi::Unchanged())
-                          : ffi::UnchangedOr<Expr>(std::move(call));
-  }
-
-  ffi::UnchangedOr<Stmt> Mutate_(const ForObj *op,
-                                 ffi::InplaceMode inplace_mode) final {
-    auto base = StmtExprMutator::Mutate_(op, inplace_mode);
-    const bool base_unchanged = base.IsUnchanged();
-    For loop = std::move(base)
-                   .ValueOrUnchanged(ffi::GetRef<Stmt>(op))
-                   .as_or_throw<For>();
-    bool ann_changed = false;
-    ffi::Map<ffi::String, ffi::Any> new_annos =
-        SubstituteStringMap(loop->annotations, &ann_changed);
-    if (!ann_changed) {
-      return base_unchanged ? ffi::UnchangedOr<Stmt>(ffi::Unchanged())
-                            : ffi::UnchangedOr<Stmt>(std::move(loop));
-    }
-    return Stmt(For(loop->var, loop->begin, loop->end, loop->step, loop->kind,
-                    loop->body, std::move(new_annos), loop->loc));
-  }
-
-  ffi::UnchangedOr<Stmt> Mutate_(const RegionStmtObj *op,
-                                 ffi::InplaceMode inplace_mode) final {
-    auto base = StmtExprMutator::Mutate_(op, inplace_mode);
-    const bool base_unchanged = base.IsUnchanged();
-    RegionStmt reg = std::move(base)
-                         .ValueOrUnchanged(ffi::GetRef<Stmt>(op))
-                         .as_or_throw<RegionStmt>();
-    bool ann_changed = false;
-    ffi::Map<ffi::String, ffi::Any> new_dict =
-        SubstituteStringMap(reg->attrs->dict, &ann_changed);
-    if (!ann_changed) {
-      return base_unchanged ? ffi::UnchangedOr<Stmt>(ffi::Unchanged())
-                            : ffi::UnchangedOr<Stmt>(std::move(reg));
-    }
-    return Stmt(RegionStmt(reg->op, reg->args, reg->body_params,
-                           DictAttrs(std::move(new_dict)), reg->body,
-                           reg->result_vars, reg->loc));
-  }
-
-private:
-  Var old_var_;
-  Var new_var_;
 };
 
 } // namespace ir_structure_detail
@@ -434,15 +364,8 @@ public:
   void SubstituteVar(const Var &old_var, const Var &new_var) final {
     if (old_var.same_as(new_var))
       return;
-    if (auto pv = new_var.as<PrimExpr>()) {
-      ffi::Map<Var, PrimExpr> subs;
-      subs.Set(old_var, pv.value());
-      condition = tl::SubstituteMap(condition, subs);
-    } else {
-      auto sub = ffi::make_object<ir_structure_detail::VarExprSubstitutor>(
-          old_var, new_var);
-      condition = sub->SubstitutePrim(condition);
-    }
+    condition = ir_structure_detail::SingleVarSubstitutor(old_var, new_var)
+                    .Prim(condition);
   }
   Stmt Wrap(Stmt body) const final {
     return If(condition, SeqStmt(std::move(body)), std::nullopt);
@@ -471,94 +394,30 @@ public:
   void SubstituteVar(const Var &old_var, const Var &new_var) final {
     if (old_var.same_as(new_var))
       return;
-    if (auto pv = new_var.as<PrimExpr>()) {
-      ffi::Map<Var, PrimExpr> subs;
-      subs.Set(old_var, pv.value());
-      if (auto pe = node.as<PrimExpr>()) {
-        node = tl::SubstituteMap(pe.value(), subs);
+    ir_structure_detail::SingleVarSubstitutor sub(old_var, new_var);
+    node = sub.SubstituteAny(node);
+    if (value.defined()) {
+      value = sub.Prim(value);
+    }
+    if (!region_args.empty()) {
+      ffi::Array<Expr> new_args;
+      new_args.reserve(region_args.size());
+      bool changed = false;
+      for (const Expr &arg : region_args) {
+        Expr mapped = sub.SubstituteExpr(arg);
+        changed = changed || !mapped.same_as(arg);
+        new_args.push_back(std::move(mapped));
       }
-      if (value.defined()) {
-        value = tl::SubstituteMap(value, subs);
-      }
-      if (!region_args.empty()) {
-        ffi::Array<Expr> new_args;
-        new_args.reserve(region_args.size());
-        for (const Expr &arg : region_args) {
-          if (auto pe = arg.as<PrimExpr>()) {
-            new_args.push_back(tl::SubstituteMap(pe.value(), subs));
-          } else if (arg.same_as(old_var)) {
-            new_args.push_back(new_var);
-          } else {
-            new_args.push_back(arg);
-          }
-        }
+      if (changed) {
         region_args = std::move(new_args);
       }
-      if (region_attrs.has_value()) {
-        bool ann_changed = false;
-        auto sub = ffi::make_object<ir_structure_detail::VarExprSubstitutor>(
-            old_var, new_var);
-        ffi::Map<ffi::String, ffi::Any> new_dict = tl::MutateAnnotationsMapWith(
-            region_attrs.value()->dict,
-            [&](const Expr &e) -> Expr {
-              if (auto pe = e.as<PrimExpr>()) {
-                return tl::SubstituteMap(pe.value(), subs);
-              }
-              return sub->SubstituteExpr(e);
-            },
-            [&](const Var &v) -> ffi::Optional<Var> {
-              return v.same_as(old_var) ? ffi::Optional<Var>(new_var)
-                                        : std::nullopt;
-            },
-            &ann_changed);
-        ffi::Map<ffi::String, ffi::Any> final_dict;
-        for (const auto &[k, v] : new_dict) {
-          if (v.as<DictAttrsObj>() ||
-              (!v.as<Expr>() && !v.as<ffi::Array<PrimExpr>>() &&
-               !v.as<ffi::Array<Expr>>() &&
-               !v.as<ffi::Map<Var, ffi::Array<PrimExpr>>>() &&
-               !v.as<ffi::Map<TensorVar, tl::Layout>>() &&
-               !v.as<ffi::Map<Var, tl::Layout>>() &&
-               !v.as<ffi::Map<Var, ffi::String>>() &&
-               !v.as<ffi::Map<Var, PrimExpr>>())) {
-            ffi::Any mapped = sub->SubstituteAny(v);
-            if (!mapped.same_as(v)) {
-              ann_changed = true;
-              final_dict.Set(k, std::move(mapped));
-              continue;
-            }
-          }
-          final_dict.Set(k, v);
-        }
-        if (ann_changed) {
-          region_attrs = DictAttrs(std::move(final_dict));
-        }
-      }
-    } else {
-      auto sub = ffi::make_object<ir_structure_detail::VarExprSubstitutor>(
-          old_var, new_var);
-      node = sub->SubstituteAny(node);
-      if (value.defined()) {
-        value = sub->SubstitutePrim(value);
-      }
-      if (!region_args.empty()) {
-        ffi::Array<Expr> new_args;
-        new_args.reserve(region_args.size());
-        bool changed = false;
-        for (const Expr &arg : region_args) {
-          Expr mapped = sub->SubstituteExpr(arg);
-          changed = changed || !mapped.same_as(arg);
-          new_args.push_back(std::move(mapped));
-        }
-        if (changed)
-          region_args = std::move(new_args);
-      }
-      if (region_attrs.has_value()) {
-        bool ann_changed = false;
-        ffi::Map<ffi::String, ffi::Any> new_dict =
-            sub->SubstituteStringMap(region_attrs.value()->dict, &ann_changed);
-        if (ann_changed)
-          region_attrs = DictAttrs(std::move(new_dict));
+    }
+    if (region_attrs.has_value()) {
+      bool ann_changed = false;
+      ffi::Map<ffi::String, ffi::Any> new_dict =
+          sub.SubstituteStringMap(region_attrs.value()->dict, &ann_changed);
+      if (ann_changed) {
+        region_attrs = DictAttrs(std::move(new_dict));
       }
     }
   }
@@ -971,18 +830,7 @@ public:
   void SubstituteVar(const Var &old_var, const Var &new_var) override {
     if (old_var.same_as(new_var))
       return;
-    ffi::Map<Var, PrimExpr> substitution;
-    ffi::ObjectPtr<ir_structure_detail::VarExprSubstitutor> expr_sub;
-    if (auto pv = new_var.as<PrimExpr>()) {
-      substitution.Set(old_var, pv.value());
-    } else {
-      expr_sub = ffi::make_object<ir_structure_detail::VarExprSubstitutor>(
-          old_var, new_var);
-    }
-    auto sub_prim = [&](const PrimExpr &e) {
-      return !substitution.empty() ? tl::SubstituteMap(e, substitution)
-                                   : expr_sub->SubstitutePrim(e);
-    };
+    ir_structure_detail::SingleVarSubstitutor sub(old_var, new_var);
     auto substitute_vars = [&](std::vector<Var> &vars) {
       for (auto &var : vars) {
         if (var.same_as(old_var))
@@ -996,9 +844,8 @@ public:
         ffi::Array<Range> new_ranges;
         new_ranges.reserve(region->region.size());
         for (const Range &r : region->region) {
-          PrimExpr begin = sub_prim(r->begin);
-          PrimExpr extent = sub_prim(r->extent);
-          new_ranges.push_back(Range::FromMinExtent(begin, extent));
+          new_ranges.push_back(
+              Range::FromMinExtent(sub.Prim(r->begin), sub.Prim(r->extent)));
         }
         region = TensorRegion(std::move(source), std::move(new_ranges),
                               region->ty, region->loc);
@@ -1012,20 +859,13 @@ public:
     for (const auto &[storage, pitch] : l0_pitches_) {
       pitches.Set(storage.same_as(old_var) ? new_var : storage,
                   pitch.has_value()
-                      ? ffi::Optional<PrimExpr>(sub_prim(pitch.value()))
+                      ? ffi::Optional<PrimExpr>(sub.Prim(pitch.value()))
                       : std::nullopt);
     }
     l0_pitches_ = std::move(pitches);
-    if (!substitution.empty()) {
-      outer_ctx = outer_ctx.Substitute(substitution);
-      if (stmt.defined()) {
-        stmt = tl::SubstituteStmtWithCallAttrs(stmt, substitution);
-      }
-    } else {
-      outer_ctx = expr_sub->SubstituteConstrSet(outer_ctx);
-      if (stmt.defined()) {
-        stmt = expr_sub->SubstituteStmt(stmt);
-      }
+    outer_ctx = sub.SubstituteConstrSet(outer_ctx);
+    if (stmt.defined()) {
+      stmt = sub.SubstituteStmt(stmt);
     }
     SubstituteVarInStorageRoots(old_var, new_var);
     SubstituteVarInGuards(old_var, new_var);
@@ -1239,65 +1079,32 @@ public:
   void SubstituteVar(const Var &old_var, const Var &new_var) override {
     if (old_var.same_as(new_var))
       return;
-    ffi::Map<Var, PrimExpr> substitution;
-    if (auto pv = new_var.as<PrimExpr>()) {
-      substitution.Set(old_var, pv.value());
-    }
     for (auto &child : children) {
       if (child)
         child->SubstituteVar(old_var, new_var);
     }
     if (task)
       task->SubstituteVar(old_var, new_var);
-    if (!substitution.empty()) {
+    ir_structure_detail::SingleVarSubstitutor sub(old_var, new_var);
+    PrimExpr new_begin = sub.Prim(control->begin);
+    PrimExpr new_end = sub.Prim(control->end);
+    PrimExpr new_step = sub.Prim(control->step);
+    bool ann_changed = false;
+    ffi::Map<ffi::String, ffi::Any> new_annos =
+        sub.SubstituteStringMap(control->annotations, &ann_changed);
+    if (!new_begin.same_as(control->begin) || !new_end.same_as(control->end) ||
+        !new_step.same_as(control->step) || ann_changed) {
       For new_for = control;
       ForObj *for_node = new_for.CopyOnWrite();
-      for_node->begin = tl::SubstituteMap(control->begin, substitution);
-      for_node->end = tl::SubstituteMap(control->end, substitution);
-      for_node->step = tl::SubstituteMap(control->step, substitution);
-      bool ann_changed = false;
-      ffi::Map<ffi::String, ffi::Any> new_annos = tl::MutateAnnotationsMapWith(
-          control->annotations,
-          [&](const Expr &e) -> Expr {
-            if (auto pe = e.as<PrimExpr>()) {
-              return tl::SubstituteMap(pe.value(), substitution);
-            }
-            return e.same_as(old_var) ? Expr(new_var) : e;
-          },
-          [&](const Var &v) -> ffi::Optional<Var> {
-            return v.same_as(old_var) ? ffi::Optional<Var>(new_var)
-                                      : std::nullopt;
-          },
-          &ann_changed);
+      for_node->begin = std::move(new_begin);
+      for_node->end = std::move(new_end);
+      for_node->step = std::move(new_step);
       if (ann_changed) {
         for_node->annotations = std::move(new_annos);
       }
       control = std::move(new_for);
-      loop_body_ctx_ = loop_body_ctx_.Substitute(substitution);
-    } else {
-      auto expr_sub = ffi::make_object<ir_structure_detail::VarExprSubstitutor>(
-          old_var, new_var);
-      PrimExpr new_begin = expr_sub->SubstitutePrim(control->begin);
-      PrimExpr new_end = expr_sub->SubstitutePrim(control->end);
-      PrimExpr new_step = expr_sub->SubstitutePrim(control->step);
-      bool ann_changed = false;
-      ffi::Map<ffi::String, ffi::Any> new_annos =
-          expr_sub->SubstituteStringMap(control->annotations, &ann_changed);
-      if (!new_begin.same_as(control->begin) ||
-          !new_end.same_as(control->end) || !new_step.same_as(control->step) ||
-          ann_changed) {
-        For new_for = control;
-        ForObj *for_node = new_for.CopyOnWrite();
-        for_node->begin = std::move(new_begin);
-        for_node->end = std::move(new_end);
-        for_node->step = std::move(new_step);
-        if (ann_changed) {
-          for_node->annotations = std::move(new_annos);
-        }
-        control = std::move(new_for);
-      }
-      loop_body_ctx_ = expr_sub->SubstituteConstrSet(loop_body_ctx_);
     }
+    loop_body_ctx_ = sub.SubstituteConstrSet(loop_body_ctx_);
     SubstituteVarInStorageRoots(old_var, new_var);
     SubstituteVarInGuards(old_var, new_var);
     SubstituteVarInExtraInfo(old_var, new_var);

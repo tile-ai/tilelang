@@ -382,44 +382,21 @@ struct UsedTensorDetector : public StmtExprVisitor {
   std::unordered_set<const VarObj *> used_shape_vars;
 };
 
-void FlattenAppend(const Stmt &stmt, Array<Stmt> *out) {
-  if (const auto *seq = stmt.as<SeqStmtObj>()) {
-    for (const Stmt &s : seq->seq) {
-      FlattenAppend(s, out);
-    }
-  } else {
-    out->push_back(stmt);
-  }
-}
-
 SeqStmt AppendStmts(const std::vector<std::vector<Stmt>> &blocks,
                     const Stmt &tail) {
   Array<Stmt> out;
   for (const auto &block : blocks) {
     for (const Stmt &s : block) {
-      FlattenAppend(s, &out);
+      out.push_back(s);
     }
   }
-  FlattenAppend(tail, &out);
+  out.push_back(tail);
   return SeqStmt(std::move(out));
-}
-
-Optional<int64_t> TryExtractInt(const Any &val) {
-  if (const auto *imm = val.as<IntImmObj>()) {
-    return IntImmVal(imm);
-  }
-  if (auto i = val.try_cast<int64_t>()) {
-    return *i;
-  }
-  if (auto b = val.try_cast<bool>()) {
-    return *b ? 1 : 0;
-  }
-  return std::nullopt;
 }
 
 bool HasNonzeroAttr(const tirx::Function &func, const char *key) {
   if (auto val = func->attrs->dict.Get(key)) {
-    if (auto i = TryExtractInt(val.value())) {
+    if (auto i = TryExtractIntAny(val.value())) {
       return *i != 0;
     }
   }
@@ -484,7 +461,7 @@ std::vector<int> GetCalleeAllocatedOutputIndices(const tirx::Function &func) {
   std::unordered_set<int> seen;
   const int num_params = static_cast<int>(func->params.size());
   for (const Any &raw_index : raw_arr.value()) {
-    auto val = TryExtractInt(raw_index);
+    auto val = TryExtractIntAny(raw_index);
     ICHECK(val.has_value()) << kTileLangOutIdx << " expects integer entries";
     int index = static_cast<int>(*val);
     if (index < 0) {
@@ -574,7 +551,7 @@ MakePackedAPI(tirx::Function func,
     auto raw_arr = raw_opt.value().try_cast<Array<Any>>();
     ICHECK(raw_arr.has_value());
     for (const Any &elem : raw_arr.value()) {
-      auto idx = TryExtractInt(elem);
+      auto idx = TryExtractIntAny(elem);
       ICHECK(idx.has_value());
       int i = static_cast<int>(*idx);
       ICHECK(i >= 0 && i < static_cast<int>(func->params.size()));
@@ -1051,7 +1028,7 @@ MakePackedAPI(tirx::Function func,
                                           StringImm("RuntimeError"),
                                           chk.message_parts, chk.loc));
     }
-    FlattenAppend(body, &check_and_body);
+    check_and_body.push_back(body);
     body = SeqStmt(std::move(check_and_body));
   }
 
@@ -1077,9 +1054,9 @@ MakePackedAPI(tirx::Function func,
 
   if (use_callee_allocated_output_abi) {
     Array<Stmt> body_and_return;
-    FlattenAppend(body, &body_and_return);
+    body_and_return.push_back(body);
     for (const Stmt &s : callee_allocated_output_return) {
-      FlattenAppend(s, &body_and_return);
+      body_and_return.push_back(s);
     }
     body = SeqStmt(std::move(body_and_return));
   } else {

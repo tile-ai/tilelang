@@ -1489,16 +1489,7 @@ namespace {
 PrimExpr MakeI32(int x) { return IntImm(PrimType::Int(32), x); }
 
 PrimExpr SubstituteExpr(const PrimExpr &expr, const Map<Var, PrimExpr> &vmap) {
-  if (vmap.empty()) {
-    return expr;
-  }
-  return tirx::SubstituteWithDataTypeLegalization(
-      expr, [&](const Var &var) -> Optional<PrimExpr> {
-        if (auto val = vmap.Get(var)) {
-          return val.value();
-        }
-        return std::nullopt;
-      });
+  return SubstituteMap(expr, vmap);
 }
 
 // Probes a TileLang layout's row-major linearized physical address A(x).

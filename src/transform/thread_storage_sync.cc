@@ -70,6 +70,7 @@
 #include "common/access_ptr_utils.h"
 #include "common/attr.h"
 #include "common/constr_visitor.h"
+#include "common/storage_size.h"
 #include "common/thread_sync_types.h"
 #include "cuda/op/builtin.h"
 #include "op/builtin.h"
@@ -109,30 +110,12 @@ bool IsDynamicSharedScope(const MemoryScope &scope) {
   return scope.name() == "shared.dyn";
 }
 
-ffi::Optional<MemoryScope> GetVarMemoryScope(const VarObj *var) {
-  if (var == nullptr) {
-    return std::nullopt;
-  }
-  if (const auto *tt = var->ty.as<TensorTypeObj>()) {
-    return tt->scope;
-  }
-  if (const auto *pt = var->ty.as<PtrTypeObj>()) {
-    return pt->scope;
-  }
-  return std::nullopt;
-}
-
 ffi::Optional<Var> GetBufferDataVar(const Expr &data) {
   return UnpackPointerExpr(data).var;
 }
 
 int64_t ElemBytes(const PrimType &dtype) {
   return (static_cast<int64_t>(dtype.bits()) + 7) / 8;
-}
-
-bool IsPackedScalarFp4(const PrimType &dtype) {
-  return dtype.MatchesCode(DLDataTypeCode::kDLFloat4_e2m1fn) &&
-         dtype.IsScalar();
 }
 
 Stmt MakeStorageSyncStmt(const MemoryScope &sync_scope,

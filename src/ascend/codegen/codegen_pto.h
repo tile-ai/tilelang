@@ -194,6 +194,10 @@ private:
   // Outer local buffers referenced by a SIMT section. Var identity is the
   // ownership key because lowering can leave duplicate name hints behind.
   std::unordered_set<const VarObj *> persistent_buffer_vars_;
+  std::string GetLocalByteAddrForPointer_(const Expr &expr,
+                                          const PrimExpr &index,
+                                          const PrimType &elem_dtype,
+                                          const char *label);
   std::string GetLocalPtrExpr(const Expr &expr, const std::string &space,
                               const PrimType &fallback_dtype);
   std::string GetE8M0ScalePtrExpr(const Expr &expr);
@@ -332,10 +336,6 @@ private:
       n_direction_by_mad_;
   std::unordered_map<Var, std::string, ffi::ObjectPtrHash, ffi::ObjectPtrEqual>
       loop_condition_snapshot_ids_;
-  // pragma_unroll_factor is attached to the loop annotations. Retain the
-  // annotated variable so nested unrolled loops do not inherit the factor.
-  ffi::Optional<Var> current_unroll_factor_loop_var_;
-  int64_t current_unroll_factor_{0};
   // A physical Cube/Vector section owns its SSA definitions.  Keep a shadow
   // of each outer local.var captured by any section and restore it at every
   // section boundary so definitions cannot leak between sibling regions.

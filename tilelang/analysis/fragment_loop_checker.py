@@ -1,25 +1,11 @@
 from __future__ import annotations
 
 import tvm_ffi
-from tvm_tirx.ir import For, ForKind, IntImm, SeqStmt, TensorLoad, TensorStore, Var
+from tvm_tirx.ir import For, ForKind, IntImm, TensorLoad, TensorStore
 from tvm_tirx.tirx import Function
 from tvm_tirx.tirx.transform import function_pass
 
-from tilelang.utils.language import is_fragment
-
-
-def _var_used_in_expr(expr, var: Var) -> bool:
-    used = False
-
-    def visit(node):
-        nonlocal used
-        if isinstance(node, Var) and node.same_as(var):
-            used = True
-            return tvm_ffi.VisitInterrupt(True)
-        return None
-
-    tvm_ffi.structural_walk(expr, visit)
-    return used
+from tilelang.utils.language import is_fragment, unwrap_single_seq as _unwrap_single_seq, var_used_in_expr as _var_used_in_expr
 
 
 def collect_fragment_accesses(statement) -> list[TensorLoad | TensorStore]:
@@ -40,12 +26,6 @@ def collect_fragment_accesses(statement) -> list[TensorLoad | TensorStore]:
 
     tvm_ffi.structural_walk(statement, visit_access)
     return accesses
-
-
-def _unwrap_single_seq(stmt):
-    while isinstance(stmt, SeqStmt) and len(stmt.seq) == 1:
-        stmt = stmt.seq[0]
-    return stmt
 
 
 def FragmentLoopChecker():

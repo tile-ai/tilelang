@@ -27,7 +27,7 @@
 #include <tvm/ir/prim/op.h>
 #include <tvm/tirx/function.h>
 #include <tvm/tirx/op/memory.h>
-#include <tvm/tirx/stmt_functor_with_constraint_context.h>
+#include <tvm/tirx/stmt_functor.h>
 #include <tvm/tirx/transform.h>
 
 #include <unordered_map>
@@ -41,10 +41,10 @@ using namespace tirx;
 
 namespace {
 
-class LetInliner : public StmtExprMutatorWithConstraintContext {
+class LetInliner : public StmtExprMutator {
 public:
-  using StmtExprMutatorWithConstraintContext::Mutate;
-  using StmtExprMutatorWithConstraintContext::Mutate_;
+  using StmtExprMutator::Mutate;
+  using StmtExprMutator::Mutate_;
 
   static Function Substitute(Function f) {
     auto substituter = ffi::make_object<LetInliner>();
@@ -58,18 +58,6 @@ public:
   }
 
 private:
-  ffi::UnchangedOr<Stmt> Mutate_(const ForObj *node,
-                                 ffi::InplaceMode mode) final {
-    if (node->kind == ForKind::kParallel) {
-      parallel_for_scope_++;
-    }
-    auto res = StmtExprMutatorWithConstraintContext::Mutate_(node, mode);
-    if (node->kind == ForKind::kParallel) {
-      parallel_for_scope_--;
-    }
-    return res;
-  }
-
   ffi::UnchangedOr<Expr> Mutate_(const VarObj *node,
                                  ffi::InplaceMode mode) final {
     if (def_region_kind() == kTVMFFIDefRegionKindNone) {
@@ -81,7 +69,7 @@ private:
             .ValueOrUnchanged(it->second);
       }
     }
-    return StmtExprMutatorWithConstraintContext::Mutate_(node, mode);
+    return StmtExprMutator::Mutate_(node, mode);
   }
 
   ffi::UnchangedOr<Stmt> Mutate_(const BindObj *node,
@@ -95,7 +83,7 @@ private:
         return Evaluate(0);
       }
     }
-    return StmtExprMutatorWithConstraintContext::Mutate_(node, mode);
+    return StmtExprMutator::Mutate_(node, mode);
   }
 
   ffi::UnchangedOr<PrimExpr> Mutate_(const prim::LetObj *node,
@@ -104,7 +92,6 @@ private:
     return Mutate(node->body, mode).ValueOrUnchanged(node->body);
   }
 
-  int parallel_for_scope_ = 0;
   std::unordered_map<const VarObj *, PrimExpr> let_bindings_;
 };
 

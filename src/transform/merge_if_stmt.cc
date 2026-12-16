@@ -43,16 +43,6 @@ public:
   }
 
 private:
-  void FlattenAppend(const Stmt &s, Array<Stmt> *out) {
-    if (const auto *seq = s.as<SeqStmtObj>()) {
-      for (const Stmt &e : seq->seq) {
-        FlattenAppend(e, out);
-      }
-    } else {
-      out->push_back(s);
-    }
-  }
-
   Stmt BuildMergedIf(const PrimExpr &cond, const Location &loc,
                      const Array<Stmt> &bodies) {
     if (bodies.size() == 1) {
@@ -67,15 +57,17 @@ private:
   UnchangedOr<Stmt> Mutate_(const SeqStmtObj *op,
                             ffi::InplaceMode inplace_mode) final {
     (void)inplace_mode;
-    // First, recursively flatten nested SeqStmt so that
-    //   SeqStmt{ if, SeqStmt{ if, SeqStmt{ if } } }
-    // becomes a single-level sequence of [if, if, if].
-    Array<Stmt> flat_seq;
+    // First, recursively flatten nested SeqStmt via SeqStmt's native flattening
+    // constructor so SeqStmt{ if, SeqStmt{ if, SeqStmt{ if } } } becomes a
+    // single-level sequence of [if, if, if].
+    Array<Stmt> mutated_seq;
+    mutated_seq.reserve(op->seq.size());
     for (const Stmt &stmt : op->seq) {
-      Stmt new_stmt = this->Mutate(stmt, ffi::InplaceMode::kDisallow)
-                          .ValueOrUnchanged(stmt);
-      FlattenAppend(new_stmt, &flat_seq);
+      mutated_seq.push_back(this->Mutate(stmt, ffi::InplaceMode::kDisallow)
+                                .ValueOrUnchanged(stmt));
     }
+    SeqStmt flat_seq_stmt(std::move(mutated_seq), op->loc);
+    const Array<Stmt> &flat_seq = flat_seq_stmt->seq;
 
     // Then, merge consecutive If (without else) that share the same condition.
     Array<Stmt> new_seq;

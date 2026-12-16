@@ -117,13 +117,14 @@ private:
   ffi::UnchangedOr<Stmt> Mutate_(const TensorStoreObj *op,
                                  ffi::InplaceMode mode) final {
     auto base = StmtExprMutator::Mutate_(op, mode);
+    const bool base_unchanged = base.IsUnchanged();
     TensorStore store = std::move(base)
                             .ValueOrUnchanged(ffi::GetRef<Stmt>(op))
                             .as_or_throw<TensorStore>();
     const auto *call = store->value.as<CallObj>();
     if (call == nullptr || !IsSimdMergingCall(call)) {
-      return base.IsUnchanged() ? ffi::UnchangedOr<Stmt>(ffi::Unchanged())
-                                : ffi::UnchangedOr<Stmt>(std::move(store));
+      return base_unchanged ? ffi::UnchangedOr<Stmt>(ffi::Unchanged())
+                            : ffi::UnchangedOr<Stmt>(std::move(store));
     }
 
     TensorVar dst_tv = store->dest.as_or_throw<TensorVar>();

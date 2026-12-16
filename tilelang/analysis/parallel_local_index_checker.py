@@ -5,21 +5,7 @@ from tvm_tirx.ir import For, ForKind, TensorLoad, TensorStore, Var
 from tvm_tirx.tirx import Function
 from tvm_tirx.tirx.transform import function_pass
 
-from tilelang.utils.language import is_local
-
-
-def _var_used_in_expr(expr, var: Var) -> bool:
-    used = False
-
-    def visit(node):
-        nonlocal used
-        if isinstance(node, Var) and node.same_as(var):
-            used = True
-            return tvm_ffi.VisitInterrupt(True)
-        return None
-
-    tvm_ffi.structural_walk(expr, visit)
-    return used
+from tilelang.utils.language import is_local, var_used_in_expr as _var_used_in_expr
 
 
 def ParallelLocalIndexChecker():

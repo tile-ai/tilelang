@@ -12,7 +12,7 @@ import threading
 from typing import TYPE_CHECKING, Any, ForwardRef, Generic, Literal, ParamSpec, Self, TypeVar, _eval_type, get_origin
 
 import tvm_ffi
-from tvm_tirx import ir, prim, sym
+from tvm_tirx import DataTypeCode, ir, prim, sym
 from tvm_tirx.ir import (
     CallEffectKind,
     DictAttrs,
@@ -173,12 +173,7 @@ def _coerce_ifexp_arm(val: Any, other_expr: Expr) -> Any:
     dtype_val = ty.dtype
     if isinstance(val, float) and not dtype_val.is_float:
         return val
-    if (
-        dtype_val.type_code == 1  # kDLUInt
-        and isinstance(val, int)
-        and not isinstance(val, bool)
-        and val < 0
-    ):
+    if dtype_val.type_code == int(DataTypeCode.UINT) and isinstance(val, int) and not isinstance(val, bool) and val < 0:
         return val
     return ir.const(val, ty)
 
@@ -315,9 +310,7 @@ def is_var(v: Any) -> bool:
 
 
 def _is_handle_var(v: Any) -> bool:
-    return is_var(v) and (
-        getattr(v, "_tl_dtype_tag", None) == "handle" or ((b := Builder.current()) is not None and b.lookup_dtype_tag(v) == "handle")
-    )
+    return is_var(v) and dt.get_tensor_dtype_tag(v) == "handle"
 
 
 # phase1: eager jit obtain function signature
@@ -387,23 +380,22 @@ class Builder(BaseBuilder):
         """Record a logical dtype tag for a function parameter or top-level tensor."""
         self._func_dtype_tags[tensor_var] = tag
 
+    def lookup_region_map_attr(self, attr_key: str, var: Var) -> Any | None:
+        """Look up *var* in a Var-keyed region attribute map accumulated on this Builder."""
+        for attrs in (*self._pending_region_attrs.values(), self._host_root_attrs):
+            mapping = attrs.get(attr_key)
+            if mapping:
+                for k, v in mapping.items():
+                    if k.same_as(var):
+                        return v
+        return None
+
     def lookup_dtype_tag(self, tensor_var: Var) -> str | None:
         """Look up a recorded logical dtype tag for *tensor_var*."""
         for k, v in self._func_dtype_tags.items():
             if k.same_as(tensor_var):
                 return v
-        for attrs in self._pending_region_attrs.values():
-            tags = attrs.get(dt.DTYPE_TAGS_ATTR)
-            if tags:
-                for k, v in tags.items():
-                    if k.same_as(tensor_var):
-                        return v
-        host_tags = self._host_root_attrs.get(dt.DTYPE_TAGS_ATTR)
-        if host_tags:
-            for k, v in host_tags.items():
-                if k.same_as(tensor_var):
-                    return v
-        return None
+        return self.lookup_region_map_attr(dt.DTYPE_TAGS_ATTR, tensor_var)
 
     def register_param_replacement(self, old_param: Var, new_tensor: Var) -> None:
         """Upgrade a placeholder handle function parameter to a typed TensorVar."""
@@ -650,7 +642,7 @@ class Builder(BaseBuilder):
         elif isinstance(val, TensorStore):
             tirx.tensor_store(val.dest, list(val.indices), val.value)
         elif isinstance(val, Stmt):
-            _ib_ffi.AddToParent(val)
+            tirx.add_to_parent(val)
         elif is_tensor_var(val) or isinstance(val, Var):
             pass
         elif isinstance(val, Expr):

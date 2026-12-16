@@ -63,30 +63,12 @@ class _PTOHostCallCollector:
             return None
         return name
 
-    def _check_expr_for_nested_kernel_call(self, expr) -> None:
-        def _visit(node):
-            if isinstance(node, ir.Call):
-                kernel_name = self._kernel_from_call(node)
-                if kernel_name is not None:
-                    raise RuntimeError(f"PTO kernel call `{kernel_name}` must be a direct host Evaluate statement.")
-
-        tvm_ffi.structural_walk(expr, _visit)
-
-    def _visit_control_flow_body(self, body) -> None:
-        self.control_flow_depth += 1
-        try:
-            self.visit_stmt(body)
-        finally:
-            self.control_flow_depth -= 1
-
     def visit_stmt(self, stmt) -> None:
         if stmt is None:
             return
-        if isinstance(stmt, ir.SeqStmt):
-            for s in stmt.seq:
-                self.visit_stmt(s)
-        elif isinstance(stmt, ir.Evaluate):
-            value = stmt.value
+
+        def on_evaluate(op: ir.Evaluate, visitor):
+            value = op.value
             if isinstance(value, ir.Call):
                 kernel_name = self._kernel_from_call(value)
                 if kernel_name is not None:
@@ -94,30 +76,47 @@ class _PTOHostCallCollector:
                         raise RuntimeError("PTO JIT multi-kernel host launcher does not yet support kernel calls under host control flow.")
                     self.kernel_calls.append(_PTOHostKernelCall(kernel_name, tuple(value.args[1:])))
                     return
-            self._check_expr_for_nested_kernel_call(value)
-        elif isinstance(stmt, ir.If):
-            self._check_expr_for_nested_kernel_call(stmt.condition)
-            self._visit_control_flow_body(stmt.then_case)
-            if stmt.else_case is not None:
-                self._visit_control_flow_body(stmt.else_case)
-        elif isinstance(stmt, ir.For):
-            self._check_expr_for_nested_kernel_call(stmt.begin)
-            self._check_expr_for_nested_kernel_call(stmt.end)
-            self._check_expr_for_nested_kernel_call(stmt.step)
-            self._visit_control_flow_body(stmt.body)
-        elif isinstance(stmt, ir.While):
-            self._check_expr_for_nested_kernel_call(stmt.condition)
-            self._visit_control_flow_body(stmt.body)
-        elif isinstance(stmt, ir.RegionStmt):
-            for arg in stmt.args:
-                self._check_expr_for_nested_kernel_call(arg)
-            self.visit_stmt(stmt.body)
-        elif isinstance(stmt, ir.Bind):
-            self._check_expr_for_nested_kernel_call(stmt.value)
-        elif isinstance(stmt, ir.AssertStmt):
-            self._check_expr_for_nested_kernel_call(stmt.condition)
-        else:
-            self._check_expr_for_nested_kernel_call(stmt)
+            visitor.visit(value)
+
+        def on_call(op: ir.Call, visitor):
+            kernel_name = self._kernel_from_call(op)
+            if kernel_name is not None:
+                raise RuntimeError(f"PTO kernel call `{kernel_name}` must be a direct host Evaluate statement.")
+            visitor.default_visit(op)
+
+        def visit_cf_body(body, visitor):
+            self.control_flow_depth += 1
+            try:
+                visitor.visit(body)
+            finally:
+                self.control_flow_depth -= 1
+
+        def on_if(op: ir.If, visitor):
+            visitor.visit(op.condition)
+            visit_cf_body(op.then_case, visitor)
+            if op.else_case is not None:
+                visit_cf_body(op.else_case, visitor)
+
+        def on_for(op: ir.For, visitor):
+            visitor.visit(op.begin)
+            visitor.visit(op.end)
+            visitor.visit(op.step)
+            visit_cf_body(op.body, visitor)
+
+        def on_while(op: ir.While, visitor):
+            visitor.visit(op.condition)
+            visit_cf_body(op.body, visitor)
+
+        tvm_ffi.structural_visit(
+            stmt,
+            [
+                (ir.Evaluate, on_evaluate),
+                (ir.Call, on_call),
+                (ir.If, on_if),
+                (ir.For, on_for),
+                (ir.While, on_while),
+            ],
+        )
 
 
 class TLPTOSourceWrapper:

@@ -320,8 +320,6 @@ public:
                                              TileOperatorNode);
 };
 
-TL_DLL Var GetVarFromAccessPtr(const Expr &expr);
-
 TL_DLL TileOperator
 ParseOperator(const Call &call,
               const BlockAnnotations &block_annotations = BlockAnnotations());

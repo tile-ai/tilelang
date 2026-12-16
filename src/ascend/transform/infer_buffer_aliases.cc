@@ -193,7 +193,7 @@ private:
         return std::nullopt;
       }
       if (call->op.same_as(tirx::decl_tensor_op()) && !call->args.empty()) {
-        if (auto src = GetBufferDataVar(call->args[0])) {
+        if (auto src = ExtractPointerRootVar(call->args[0])) {
           const VarObj *root = ResolveRootPtr(src.value().get());
           tensor_aliases_.emplace(op->var.get(), root);
         }
@@ -726,22 +726,7 @@ public:
   int mod_period = 1; // lcm of non-trivial moduli from k % M
 
   static bool RefersLoopVar(const PrimExpr &e, const VarObj *lv) {
-    class Finder : public ExprVisitor {
-    public:
-      explicit Finder(const VarObj *target) : target_(target) {}
-      bool found = false;
-      Optional<VisitInterrupt> Visit_(const VarObj *op) final {
-        if (op == target_) {
-          found = true;
-          return VisitInterrupt();
-        }
-        return ExprVisitor::Visit_(op);
-      }
-      const VarObj *target_;
-    };
-    auto finder = make_object<Finder>(lv);
-    finder->Visit(e);
-    return finder->found;
+    return tl::UsesVar(e, lv);
   }
 
   void RecordMod(const PrimExpr &a, const PrimExpr &b) {

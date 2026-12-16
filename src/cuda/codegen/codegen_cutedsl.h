@@ -122,6 +122,12 @@ protected:
                         const ffi::Array<Expr> &args, bool skip_first_arg,
                         std::ostream &os) override; // NOLINT(*)
 
+  std::string GetBasePtr_(const VarObj *var, const std::string &vid,
+                          const std::string &scope, bool allow_barrier) const;
+  std::string GetRecastPtr_(const VarObj *var, const std::string &vid,
+                            const std::string &scope, const PrimType &dtype,
+                            bool is_fp4_unpacked, bool allow_barrier,
+                            bool type_matches) const;
   std::string GetBufferPtr_(const TensorVar &buffer, PrimExpr index);
   std::string GetSubByteBufferPtrAsByte_(const TensorVar &buffer,
                                          PrimExpr index);

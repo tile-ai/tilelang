@@ -297,6 +297,37 @@ MutateForWithAnnotations(ffi::UnchangedOr<Stmt> base_result, const ForObj *op,
 }
 
 /*!
+ * \brief Helper for StmtExprMutator::Mutate_(const RegionStmtObj*) subclasses
+ *        that need to mutate RegionStmtObj::attrs (including Map Var keys) in
+ *        addition to the base RegionStmt fields.
+ */
+template <typename FMutateExpr, typename FLookupVar>
+inline ffi::UnchangedOr<Stmt>
+MutateRegionStmtWithAttrs(ffi::UnchangedOr<Stmt> base_result,
+                          const RegionStmtObj *op, FMutateExpr &&mutate_expr,
+                          FLookupVar &&lookup_var) {
+  const bool base_unchanged = base_result.IsUnchanged();
+  RegionStmt reg = std::move(base_result)
+                       .ValueOrUnchanged(ffi::GetRef<Stmt>(op))
+                       .template as_or_throw<RegionStmt>();
+  if (!reg->attrs.defined()) {
+    return base_unchanged ? ffi::UnchangedOr<Stmt>(ffi::Unchanged())
+                          : ffi::UnchangedOr<Stmt>(Stmt(std::move(reg)));
+  }
+  bool ann_changed = false;
+  ffi::Map<ffi::String, ffi::Any> new_dict = MutateAnnotationsMapWith(
+      reg->attrs->dict, std::forward<FMutateExpr>(mutate_expr),
+      std::forward<FLookupVar>(lookup_var), &ann_changed);
+  if (!ann_changed) {
+    return base_unchanged ? ffi::UnchangedOr<Stmt>(ffi::Unchanged())
+                          : ffi::UnchangedOr<Stmt>(Stmt(std::move(reg)));
+  }
+  return Stmt(RegionStmt(reg->op, reg->args, reg->body_params,
+                         DictAttrs(std::move(new_dict)), reg->body,
+                         reg->result_vars, reg->loc));
+}
+
+/*!
  * \brief Clone every locally-defined Var (Bind, For, RegionStmt::body_params,
  *        RegionStmt::result_vars, prim::Let, LambdaExpr) inside \p stmt and
  *        remap all uses (including CallObj::attrs, ForObj::annotations,
@@ -331,11 +362,35 @@ PropagateRenewedVarAnnotations(const std::vector<std::pair<Var, Var>> &remaps,
                                ffi::Map<ffi::String, ffi::Any> *annos);
 
 /*!
+ * \brief Substitute variables in each Range of \p reg using \p vmap.
+ */
+TL_DLL TensorRegion SubstituteTensorRegion(const TensorRegion &reg,
+                                           const ffi::Map<Var, PrimExpr> &vmap);
+
+/*!
  * \brief Substitute variables across \p stmt AND any expressions/maps inside
  *        CallObj::attrs, ForObj::annotations, and RegionStmtObj::attrs.
  */
 TL_DLL Stmt SubstituteStmtWithCallAttrs(const Stmt &stmt,
                                         const ffi::Map<Var, PrimExpr> &vmap);
+
+/*!
+ * \brief Check whether \p stmt references \p target anywhere, including inside
+ *        CallObj::attrs, ForObj::annotations, and RegionStmtObj::attrs.
+ */
+TL_DLL bool StmtUsesVar(const Stmt &stmt, const Var &target);
+
+/*!
+ * \brief Substitute arbitrary Var -> Expr mappings across a Stmt / Expr /
+ *        PrimExpr, including CallObj::attrs, ForObj::annotations, and
+ *        RegionStmtObj::attrs (remapping Var map keys when mapped to a Var).
+ */
+TL_DLL Stmt SubstituteStmtExprMapWithAttrs(const Stmt &stmt,
+                                           const ffi::Map<Var, Expr> &vmap);
+TL_DLL Expr SubstituteExprMapWithAttrs(const Expr &expr,
+                                       const ffi::Map<Var, Expr> &vmap);
+TL_DLL PrimExpr SubstitutePrimExprMapWithAttrs(const PrimExpr &expr,
+                                               const ffi::Map<Var, Expr> &vmap);
 
 } // namespace tl
 } // namespace tvm

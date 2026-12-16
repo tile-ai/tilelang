@@ -464,7 +464,7 @@ private:
 
 CodeGenTileLangHIP::CodeGenTileLangHIP() { restrict_keyword_ = "__restrict__"; }
 
-void CodeGenTileLangHIP::ReserveKeywordsAsUnique_() {
+void CodeGenTileLangHIP::ReserveKeywordsAsUnique() {
   CodeGenC::ReserveKeywordsAsUnique();
   name_supply_->ReserveName("max");
   name_supply_->ReserveName("min");
@@ -2205,40 +2205,8 @@ void CodeGenTileLangHIP::Dispatch_(const RegionStmtObj *op) {
       }
     }
     if (auto swizzle_val = dict.Get("threadblock_swizzle_pattern")) {
-      std::string func_name;
-      int panel_size = 0;
-      if (const auto *tup = swizzle_val.value().as<TupleObj>();
-          tup && tup->fields.size() >= 2U) {
-        const auto *name_node = tup->fields[0].as<StringImmObj>();
-        const auto *size_node = tup->fields[1].as<IntImmObj>();
-        ICHECK(name_node && size_node)
-            << "threadblock_swizzle_pattern expects Tuple(device_func, "
-               "panel_size)";
-        func_name = static_cast<std::string>(name_node->value);
-        panel_size = static_cast<int>(tl::IntImmVal(size_node));
-      } else if (auto arr =
-                     swizzle_val.value().try_cast<ffi::Array<ffi::Any>>();
-                 arr.has_value() && arr.value().size() >= 2U) {
-        if (const auto *s = arr.value()[0].as<StringImmObj>()) {
-          func_name = static_cast<std::string>(s->value);
-        } else if (auto s = arr.value()[0].try_cast<ffi::String>()) {
-          func_name = static_cast<std::string>(s.value());
-        }
-        if (auto sz = TryExtractIntAny(arr.value()[1])) {
-          panel_size = static_cast<int>(*sz);
-        }
-      } else if (const auto *call = swizzle_val.value().as<CallObj>();
-                 call && call->args.size() >= 2U) {
-        const auto *name_node = call->args[0].as<StringImmObj>();
-        const auto *size_node = call->args[1].as<IntImmObj>();
-        ICHECK(name_node && size_node)
-            << "threadblock_swizzle_pattern expects (device_func, panel_size)";
-        func_name = static_cast<std::string>(name_node->value);
-        panel_size = static_cast<int>(tl::IntImmVal(size_node));
-      }
-      ICHECK(!func_name.empty() && panel_size > 0)
-          << "threadblock_swizzle_pattern: failed to extract func_name and "
-             "panel_size";
+      auto [func_name, panel_size] =
+          ExtractThreadblockSwizzlePattern(swizzle_val.value());
       ICHECK(func_name == "rasterization2DRow" ||
              func_name == "rasterization2DColumn")
           << "threadblock swizzle pattern `" << func_name
@@ -2742,12 +2710,8 @@ void CodeGenTileLangHIP::PrintVecElemLoadExpr(const PrimType &t, int i,
   }
 }
 
-void CodeGenTileLangHIP::PrintFunctionSignature(
-    const ffi::String &function_name, const tirx::Function &func,
-    std::ostream &os) {
-  PrintFuncPrefix(os);
-  this->PrintType(func->ret_type, os);
-  this->PrintExtraAttrs(func, os);
+void CodeGenTileLangHIP::PrintFunctionParameters(const tirx::Function &func,
+                                                 std::ostream &os) {
   bool no_alias = func->HasNonzeroAttr(tirx::attr::kNoAlias.name);
   std::unordered_set<const VarObj *> non_restrict;
   if (auto opt = func->GetAttr<ffi::Array<Var>>(tl::attr::kNonRestrictParams)) {
@@ -2768,7 +2732,7 @@ void CodeGenTileLangHIP::PrintFunctionSignature(
   }
   const runtime::MemoryScope grid_const_scope =
       runtime::MemoryScope::Get("grid_constant");
-  os << " " << function_name << "(";
+  os << "(";
   for (size_t i = 0; i < func->params.size(); ++i) {
     Var v = func->params[i];
     std::string vid = AllocVarID(v.get());
@@ -2808,98 +2772,6 @@ void CodeGenTileLangHIP::PrintFunctionSignature(
     os << ' ' << vid;
   }
   os << ")";
-
-  for (const auto &param : func->params) {
-    if (auto *ptr = param->ty.as<PtrTypeObj>()) {
-      if (auto *prim = ptr->element_type.as<PrimTypeObj>()) {
-        RegisterHandleType(param.get(), ffi::GetRef<PrimType>(prim));
-      }
-    } else if (auto *tt = param->ty.as<TensorTypeObj>()) {
-      RegisterHandleType(param.get(), tt->dtype);
-    }
-  }
-}
-
-void CodeGenTileLangHIP::AddFunction(const GlobalVar &gvar,
-                                     const tirx::Function &f) {
-  CodeGenC::DeclareFunction(gvar, f);
-  this->InitFuncState(f);
-  ReserveKeywordsAsUnique_();
-
-  auto global_symbol = f->GetAttr(tvm::attr::kGlobalSymbol);
-  ICHECK(global_symbol)
-      << "CodeGenC: Expect Function to have the global_symbol attribute";
-  bool no_alias = f->HasNonzeroAttr(tirx::attr::kNoAlias.name);
-  std::unordered_set<const VarObj *> non_restrict;
-  if (auto opt = f->GetAttr<ffi::Array<Var>>(tl::attr::kNonRestrictParams)) {
-    for (const Var &v : opt.value())
-      non_restrict.insert(v.get());
-  }
-  std::unordered_set<int> ro_param_indices;
-  if (f->attrs.defined()) {
-    if (auto raw = f->attrs->dict.Get("tl.readonly_param_indices")) {
-      if (auto arr = raw.value().try_cast<ffi::Array<ffi::Any>>()) {
-        for (const auto &idx : arr.value()) {
-          if (auto val = TryExtractIntAny(idx)) {
-            ro_param_indices.insert(static_cast<int>(*val));
-          }
-        }
-      }
-    }
-  }
-
-  this->PrintFuncPrefix(stream);
-  this->PrintType(f->ret_type, stream);
-  this->PrintExtraAttrs(f, stream);
-  const runtime::MemoryScope grid_const_scope =
-      runtime::MemoryScope::Get("grid_constant");
-  this->stream << " " << static_cast<std::string>(global_symbol.value()) << "(";
-
-  for (size_t i = 0; i < f->params.size(); ++i) {
-    Var v = f->params[i];
-    std::string vid = AllocVarID(v.get());
-    if (i != 0)
-      stream << ", ";
-    const auto *ptr = v->ty.as<PtrTypeObj>();
-    const auto *tt = v->ty.as<TensorTypeObj>();
-    if (ptr && ptr->scope == grid_const_scope) {
-      stream << "__grid_constant__ const ";
-      this->PrintType(ptr->element_type, stream);
-      stream << ' ' << vid;
-      continue;
-    }
-    if (ptr != nullptr || tt != nullptr) {
-      auto it = alloc_storage_scope_.find(v.get());
-      if (it != alloc_storage_scope_.end()) {
-        PrintStorageScope(it->second, stream);
-      }
-      if (ro_param_indices.count(static_cast<int>(i))) {
-        stream << "const ";
-      }
-      if (ptr != nullptr) {
-        this->PrintType(v->ty, stream);
-        if (auto *prim = ptr->element_type.as<PrimTypeObj>()) {
-          RegisterHandleType(v.get(), ffi::GetRef<PrimType>(prim));
-        }
-      } else {
-        this->PrintType(tt->DataPtrType(), stream);
-        RegisterHandleType(v.get(), tt->dtype);
-      }
-      if (no_alias && !non_restrict.count(v.get())) {
-        PrintRestrict(v, stream);
-      }
-    } else {
-      this->PrintType(v->ty, stream);
-    }
-    stream << ' ' << vid;
-  }
-  stream << ") {\n";
-  this->PreFunctionBody(f);
-  int func_scope = this->BeginScope();
-  this->PrintStmt(f->body);
-  this->EndScope(func_scope);
-  this->PrintIndent();
-  this->stream << "}\n\n";
 }
 
 } // namespace codegen

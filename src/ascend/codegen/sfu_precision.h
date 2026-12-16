@@ -62,10 +62,7 @@ inline SfuPrecision ResolveSfuPrecision(const Call &op,
   // table here, mirroring the l2_cache_ctrl pattern).
   auto annos = tl::GetCallAnnotations(op.get());
   if (auto p = annos.Get("precision")) {
-    if (const auto *code = p.value().as<IntImmObj>()) {
-      return PrecisionFromCode(static_cast<int>(tl::IntImmVal(code)));
-    }
-    if (auto code = p.value().try_cast<int64_t>()) {
+    if (auto code = tl::TryExtractIntAny(p.value())) {
       return PrecisionFromCode(static_cast<int>(*code));
     }
     ICHECK(false) << "SFU precision annotation must be an integer code, got "

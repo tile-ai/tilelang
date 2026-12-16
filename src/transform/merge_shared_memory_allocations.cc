@@ -111,15 +111,6 @@ ffi::Optional<Var> GetBufferDataVar(const Expr &data) {
   return ExtractPointerRootVar(data);
 }
 
-// Scalar packed NVFP4 stores two logical elements per byte, and its buffer
-// shapes are expressed in logical elements. Storage sizing is handled by the
-// shared GetBufferStorageSizeBytes helper; the byte-offset -> logical-index
-// conversion below is the remaining NVFP4-specific piece of this pass.
-bool IsPackedScalarFp4(const PrimType &dtype) {
-  return dtype.MatchesCode(DLDataTypeCode::kDLFloat4_e2m1fn) &&
-         dtype.IsScalar();
-}
-
 PrimExpr SharedByteOffsetToLogicalIndexOffset(PrimExpr byte_offset,
                                               const PrimType &dtype) {
   // buffer_byte_offsets_ stores byte offsets into the merged uint8 arena, but

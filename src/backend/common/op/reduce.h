@@ -33,16 +33,10 @@
 #include "support/analyzer_context.h"
 #include "support/check.h"
 #include "support/prim_expr_utils.h"
+#include "transform/loop_partition.h"
 
 namespace tvm {
 namespace tl {
-
-// Forward declarations for transform/ helpers (declared without default
-// arguments to remain compatible with their definitions in
-// src/transform/loop_partition.h).
-For PartitionLoop(For op, PrimExpr thread_index, AnalyzerContext *analyzer,
-                  const Fragment &loop_layout, bool require_padding_guard);
-For PragmaUnrollLoop(For stmt);
 
 namespace backend {
 

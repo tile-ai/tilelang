@@ -33,6 +33,7 @@
 #include "ascend/op/builtin.h"
 #include "ascend/op/utils.h"
 #include "ascend/target_utils.h"
+#include "ascend/transform/vf_regions.h"
 #include "backend/common/codegen/codegen_utils.h"
 #include "op/builtin.h"
 #include "op/operator.h"
@@ -97,32 +98,6 @@ bool IsSimdMergingCall(const CallObj *op,
     *intrinsic_name = op_name.substr(std::string(kSimdOpPrefix).size());
   }
   return true;
-}
-
-class PureAnalyzerBindChecker final : public tirx::StmtExprVisitor {
-public:
-  static bool Check(const PrimExpr &expr) {
-    PureAnalyzerBindChecker visitor;
-    visitor.Visit(expr);
-    return visitor.pure_;
-  }
-
-private:
-  ffi::Optional<ffi::VisitInterrupt> Visit_(const TensorLoadObj *op) final {
-    pure_ = false;
-    return std::nullopt;
-  }
-
-  ffi::Optional<ffi::VisitInterrupt> Visit_(const CallObj *op) final {
-    pure_ = false;
-    return std::nullopt;
-  }
-
-  bool pure_{true};
-};
-
-bool IsPureAnalyzerBindExpr(const PrimExpr &expr) {
-  return PureAnalyzerBindChecker::Check(expr);
 }
 
 // CCE merging overloads validated on dav-3510. Keep the existing C API path
@@ -591,19 +566,8 @@ CodeGenTileLangAscend::GetPtrStorageScope(const VarObj *var) const {
 }
 
 static std::string GetCodeBlockName(const RegionStmtObj *op) {
-  if (op == nullptr || !op->op.same_as(tl::region_op::code_block()) ||
-      !op->attrs.defined()) {
-    return "";
-  }
-  if (auto val = op->attrs->dict.Get(tl::kBlockNameAttr)) {
-    if (const auto *s = val.value().as<StringImmObj>()) {
-      return static_cast<std::string>(s->value);
-    }
-    if (auto s = val.value().try_cast<ffi::String>()) {
-      return static_cast<std::string>(s.value());
-    }
-  }
-  return "";
+  auto name = tl::ascend::GetCodeBlockName(op);
+  return name.has_value() ? static_cast<std::string>(name.value()) : "";
 }
 
 bool CodeGenTileLangAscend::IsHandleTaggedVar(const VarObj *var) const {
@@ -647,7 +611,6 @@ void CodeGenTileLangAscend::InitFuncState(const tirx::Function &f) {
   has_philox_rng_ = false;
   require_batch_mode_ = false;
   ascend_rng_state_var_.clear();
-  unroll_factor_.clear();
   local_var_init_map_.clear();
   dtype_tags_.clear();
   preferred_ptr_names_.clear();
@@ -817,18 +780,10 @@ void CodeGenTileLangAscend::InitFuncState(const tirx::Function &f) {
   }
 }
 
-void CodeGenTileLangAscend::PrintFunctionSignature(
-    const ffi::String &function_name, const tirx::Function &func,
-    std::ostream &os) {
-  static const auto kGridConstantScope =
-      runtime::MemoryScope::Get("grid_constant");
+void CodeGenTileLangAscend::PrintFunctionParameters(const tirx::Function &func,
+                                                    std::ostream &os) {
   bool no_alias = func->HasNonzeroAttr(tirx::attr::kNoAlias.name);
-
-  this->PrintFuncPrefix(os);
-  this->PrintType(func->ret_type, os);
-  this->PrintExtraAttrs(func, os);
-  os << " " << function_name << "(";
-
+  os << "(";
   for (size_t i = 0; i < func->params.size(); ++i) {
     Var v = func->params[i];
     std::string vid = AllocVarID(v.get());
@@ -837,12 +792,6 @@ void CodeGenTileLangAscend::PrintFunctionSignature(
     }
     const auto *ptr = v->ty.as<PtrTypeObj>();
     const auto *tt = v->ty.as<TensorTypeObj>();
-    if (ptr && ptr->scope == kGridConstantScope) {
-      os << "__grid_constant__ const ";
-      this->PrintType(ptr->element_type, os);
-      os << ' ' << vid;
-      continue;
-    }
     if (ptr != nullptr || tt != nullptr) {
       auto it = alloc_storage_scope_.find(v.get());
       if (it != alloc_storage_scope_.end()) {
@@ -1298,18 +1247,6 @@ void CodeGenTileLangAscend::Dispatch_(const RegionStmtObj *op) {
         PrintStmt(op->body);
         return;
       }
-      if (auto val = op->attrs->dict.Get("pragma_unroll_factor");
-          val.has_value() && !op->args.empty()) {
-        if (const auto *loop_var = op->args[0].as<VarObj>()) {
-          if (const auto *imm = val.value().as<IntImmObj>()) {
-            unroll_factor_.insert_or_assign(GetRef<Var>(loop_var),
-                                            GetRef<IntImm>(imm));
-          } else if (auto factor = val.value().try_cast<int64_t>()) {
-            unroll_factor_.insert_or_assign(GetRef<Var>(loop_var),
-                                            IntImm(PrimType::Int(32), *factor));
-          }
-        }
-      }
     }
     CodeGenTileLangCBase::Dispatch_(op);
     return;
@@ -1678,24 +1615,9 @@ bool CodeGenTileLangAscend::EmitSimdMergingCall(const CallObj *op,
   if (!use_wrapper && intrinsic_name == "vdupv") {
     resolved_name = "vdup";
   }
-  auto is_local_var_buffer = [this](const VarObj *var) -> bool {
-    if (var == nullptr) {
-      return false;
-    }
-    auto scope_it = alloc_storage_scope_.find(var);
-    if (scope_it != alloc_storage_scope_.end()) {
-      return scope_it->second.name() == "local.var";
-    }
-    if (const auto *tt = var->ty.as<TensorTypeObj>()) {
-      return tt->scope.name() == "local.var";
-    }
-    if (const auto *pt = var->ty.as<PtrTypeObj>()) {
-      return pt->scope.name() == "local.var";
-    }
-    return false;
-  };
   os << (use_wrapper ? "simd_inst::" : "::") << resolved_name << "(";
-  if (is_local_var_buffer(dest_var)) {
+  if (dest_var != nullptr &&
+      GetPtrStorageScope(dest_var).name() == "local.var") {
     if (destination != nullptr &&
         destination->op.same_as(tirx::ptr_byte_offset_op()) &&
         destination->args.size() >= 2U) {
@@ -3527,18 +3449,13 @@ void CodeGenTileLangAscend::Dispatch_(const ForObj *op) {
   if (op->kind == ForKind::kUnrolled) {
     PrintIndent();
     if (auto opt = op->annotations.Get("pragma_unroll_factor")) {
-      if (const auto *imm = opt.value().as<IntImmObj>()) {
-        stream << "#pragma unroll " << tl::IntImmVal(imm) << "\n";
-      } else if (auto val = opt.value().try_cast<int64_t>()) {
+      if (auto val = TryExtractIntAny(opt.value())) {
         stream << "#pragma unroll " << *val << "\n";
       } else if (auto expr = opt.value().try_cast<PrimExpr>()) {
         stream << "#pragma unroll " << PrintExpr(expr.value()) << "\n";
       } else {
         stream << "#pragma unroll\n";
       }
-    } else if (auto it = unroll_factor_.find(op->var);
-               it != unroll_factor_.end()) {
-      stream << "#pragma unroll " << PrintExpr(it->second) << "\n";
     } else {
       stream << "#pragma unroll\n";
     }
@@ -3817,17 +3734,6 @@ void CodeGenTileLangAscend::Dispatch_(const BindObj *op) {
       alloc_storage_scope_[op->var.get()] = mem_scope;
       RegisterHandleType(op->var.get(), elem_dtype);
       return;
-    }
-  }
-  if (op->var->ty.as<PrimTypeObj>() != nullptr &&
-      !IsHandleTaggedVar(op->var.get())) {
-    if (auto prim_val = op->value.as<PrimExpr>()) {
-      if (prim_val->ty().IsScalar() &&
-          prim_val->ty() == op->var->ty.as_or_throw<PrimType>() &&
-          (tl::IsIntType(prim_val->ty()) || tl::IsUIntType(prim_val->ty())) &&
-          IsPureAnalyzerBindExpr(prim_val.value())) {
-        analyzer_.Bind(op->var, prim_val.value(), /*allow_override=*/true);
-      }
     }
   }
   CodeGenC::Dispatch_(op);

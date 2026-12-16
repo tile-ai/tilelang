@@ -43,11 +43,6 @@ inline std::string FormatLocation(const Location &loc) {
   return os.str();
 }
 
-// Compatibility alias for existing call sites.
-inline std::string FormatSpan(const Location &loc) {
-  return FormatLocation(loc);
-}
-
 /*!
  * \brief Fill in \p loc on every Stmt node in the subtree whose loc is
  * UnknownLoc.

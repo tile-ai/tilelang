@@ -14,9 +14,13 @@
 
 #include <dlpack/dlpack.h>
 #include <tvm/ffi/reflection/registry.h>
+#include <tvm/ir/analysis.h>
 #include <tvm/ir/prim/op.h>
 #include <tvm/runtime/logging.h>
 
+#include "../transform/common/loop_fusion_utils.h"
+#include "../transform/loop_partition.h"
+#include "../transform/loop_vectorize.h"
 #include "builtin.h"
 #include "op/tl_ops.h"
 #include "span_utils.h"
@@ -28,18 +32,6 @@
 namespace tvm {
 namespace tl {
 
-// Forward declarations for transform/ helpers (declared without default
-// arguments to remain compatible with their definitions in
-// src/transform/loop_partition.h and src/transform/loop_vectorize.h).
-For VectorizeLoop(const For &loop, const LayoutMap &layout_map,
-                  int vectorize_hint, ffi::Optional<Target> target);
-Stmt LowerParallelLoop(For loop, const Fragment &loop_layout,
-                       PrimExpr thread_index, const AnalyzerContext *analyzer,
-                       const LayoutMap &layout_map,
-                       ffi::Optional<PrimExpr> predicate, bool parallel_loop,
-                       bool require_padding_guard,
-                       ffi::Optional<Target> target);
-
 using namespace tirx;
 using namespace ffi;
 
@@ -47,17 +39,16 @@ Stmt LowerNormalCopy(const CopyNode &op, const LowerArgs &lower_args,
                      AnalyzerContext *analyzer) {
   bool is_cpu_target = lower_args.target->GetTargetDeviceType() == kDLCPU;
   For simt_loop = op.MakeSIMTLoop(analyzer, lower_args.dtype_tags);
-  For fused_loop = FuseParallelLoops(simt_loop).as_or_throw<For>();
+  For fused_loop = ParallelLoopFuser::Fuse(simt_loop).as_or_throw<For>();
 
   auto par_op = ParallelOp(fused_loop);
 
   if (is_cpu_target || IsLocalBuffer(op.src) || IsLocalBuffer(op.dst)) {
     if (IsLocalBuffer(op.src) && !IsLocalBuffer(op.dst)) {
       std::unordered_set<const VarObj *> thread_index_vars;
-      UsesVar(lower_args.thread_index, [&](const VarObj *v) {
-        thread_index_vars.insert(v);
-        return false;
-      });
+      for (const Var &v : tvm::UndefinedVars(lower_args.thread_index)) {
+        thread_index_vars.insert(v.get());
+      }
       bool dst_depends_on_thread = false;
       for (const auto &range : op.dst_range) {
         if (UsesVar(range->begin, [&](const VarObj *v) {
@@ -265,7 +256,7 @@ Stmt LowerIm2ColSIMT(const Im2ColOpNode &op, const LowerArgs &lower_args,
   body = For(i, MakeZero(i.ty()), block_m, MakeOne(i.ty()), ForKind::kParallel,
              SeqStmt({body}));
 
-  For fused_loop = FuseParallelLoops(body).as_or_throw<For>();
+  For fused_loop = ParallelLoopFuser::Fuse(body).as_or_throw<For>();
   auto par_op = ParallelOp(fused_loop);
   std::vector<InferLevel> levels = {InferLevel::kCommon, InferLevel::kStrict,
                                     InferLevel::kFree};

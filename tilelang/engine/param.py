@@ -138,7 +138,7 @@ class KernelParam:
             torch.dtype: Corresponding PyTorch dtype
 
         Example:
-            >>> param = KernelParam.from_buffer(buffer)
+            >>> param = KernelParam.from_tensor_var(tensor_var)
             >>> tensor = torch.empty(shape, dtype=param.torch_dtype())
         """
         return T.dtype(self.dtype).as_torch()

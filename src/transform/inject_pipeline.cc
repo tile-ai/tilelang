@@ -435,27 +435,6 @@ Stmt MakeRemappedAllocStmt(const TensorVar &new_tv,
   return MakeAllocTensorStmt(new_tv, {}, new_tv->loc);
 }
 
-TensorRegion SubstituteTensorRegion(const TensorRegion &reg,
-                                    const Map<Var, PrimExpr> &vmap) {
-  bool changed = false;
-  Array<Range> new_ranges;
-  new_ranges.reserve(reg->region.size());
-  for (const Range &r : reg->region) {
-    PrimExpr nb = SubstituteMap(r->begin, vmap);
-    PrimExpr ne = SubstituteMap(r->extent, vmap);
-    if (!nb.same_as(r->begin) || !ne.same_as(r->extent)) {
-      changed = true;
-      new_ranges.push_back(Range::FromMinExtent(nb, ne, r->loc));
-    } else {
-      new_ranges.push_back(r);
-    }
-  }
-  if (!changed) {
-    return reg;
-  }
-  return TensorRegion(reg->source, std::move(new_ranges), reg->ty, reg->loc);
-}
-
 // ---------------------------------------------------------------------------
 // Tensor Usage & Access Region Collection (replacing GetSBlockReadWriteRegion)
 // ---------------------------------------------------------------------------

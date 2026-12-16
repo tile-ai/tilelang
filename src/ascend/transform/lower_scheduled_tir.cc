@@ -58,12 +58,14 @@
 #include <vector>
 
 #include "ascend/transform/attr.h"
+#include "ascend/transform/vf_regions.h"
 #include "op/builtin.h"
 #include "op/tl_ops.h"
 #include "op/utils.h"
 #include "support/check.h"
 #include "support/prim_expr_utils.h"
 #include "transform/common/attr.h"
+#include "transform/common/bind_utils.h"
 #include "transform/common/stmt_attr_utils.h"
 
 namespace tvm {
@@ -81,205 +83,8 @@ using ffi::String;
 
 namespace {
 
-SeqStmt FlattenSeq(const Array<Stmt> &statements) {
-  Array<Stmt> flat;
-  flat.reserve(statements.size());
-  for (const Stmt &stmt : statements) {
-    if (const auto *seq = stmt.as<SeqStmtObj>()) {
-      for (const Stmt &sub : seq->seq) {
-        flat.push_back(sub);
-      }
-    } else {
-      flat.push_back(stmt);
-    }
-  }
-  return SeqStmt(std::move(flat));
-}
-
-Stmt UnwrapSingleSeq(Stmt stmt) {
-  while (const auto *seq = stmt.as<SeqStmtObj>()) {
-    if (seq->size() != 1U)
-      break;
-    stmt = seq->seq[0];
-  }
-  return stmt;
-}
-
-bool StmtUsesVar(const Stmt &stmt, const Var &target) {
-  class VarUseFinder : public StmtExprVisitor {
-  public:
-    explicit VarUseFinder(const Var &target_var) : target_(target_var) {}
-
-    bool found{false};
-
-    ffi::Optional<ffi::VisitInterrupt> Visit_(const VarObj *op) final {
-      if (op == target_.get()) {
-        found = true;
-        return ffi::VisitInterrupt{};
-      }
-      return std::nullopt;
-    }
-
-    ffi::Optional<ffi::VisitInterrupt> Visit_(const CallObj *op) final {
-      tl::VisitCallAttrsWith(
-          op->attrs,
-          [this](const Expr &e) {
-            if (!found) {
-              Visit(e);
-            }
-          },
-          [this](const Var &v) {
-            if (!found && v.get() == target_.get()) {
-              found = true;
-            }
-          });
-      if (found) {
-        return ffi::VisitInterrupt{};
-      }
-      return StmtExprVisitor::Visit_(op);
-    }
-
-    ffi::Optional<ffi::VisitInterrupt> Visit_(const ForObj *op) final {
-      tl::VisitAnnotationsMapWith(
-          op->annotations,
-          [this](const Expr &e) {
-            if (!found) {
-              Visit(e);
-            }
-          },
-          [this](const Var &v) {
-            if (!found && v.get() == target_.get()) {
-              found = true;
-            }
-          });
-      if (found) {
-        return ffi::VisitInterrupt{};
-      }
-      return StmtExprVisitor::Visit_(op);
-    }
-
-    ffi::Optional<ffi::VisitInterrupt> Visit_(const RegionStmtObj *op) final {
-      if (op->attrs.defined()) {
-        tl::VisitAnnotationsMapWith(
-            op->attrs->dict,
-            [this](const Expr &e) {
-              if (!found) {
-                Visit(e);
-              }
-            },
-            [this](const Var &v) {
-              if (!found && v.get() == target_.get()) {
-                found = true;
-              }
-            });
-      }
-      if (found) {
-        return ffi::VisitInterrupt{};
-      }
-      return StmtExprVisitor::Visit_(op);
-    }
-
-  private:
-    Var target_;
-  };
-  auto finder = ffi::make_object<VarUseFinder>(target);
-  finder->Visit(stmt);
-  return finder->found;
-}
-
-class LetVarSubstituter : public StmtExprMutator {
-public:
-  using StmtExprMutator::Mutate;
-  using StmtExprMutator::Mutate_;
-
-  static Stmt Apply(const Stmt &stmt, const Map<Var, Expr> &vmap) {
-    if (vmap.empty())
-      return stmt;
-    auto sub = ffi::make_object<LetVarSubstituter>(vmap);
-    return sub->Mutate(stmt, ffi::InplaceMode::kDisallow)
-        .ValueOrUnchanged(stmt);
-  }
-
-  static PrimExpr ApplyExpr(const PrimExpr &expr, const Map<Var, Expr> &vmap) {
-    if (vmap.empty())
-      return expr;
-    auto sub = ffi::make_object<LetVarSubstituter>(vmap);
-    return sub->Mutate(expr, ffi::InplaceMode::kDisallow)
-        .ValueOrUnchanged(expr);
-  }
-
-  explicit LetVarSubstituter(const Map<Var, Expr> &vmap) : vmap_(vmap) {}
-
-private:
-  Optional<Var> LookupAttrVar(const Var &v) const {
-    if (auto rep = vmap_.Get(v)) {
-      if (auto var_rep = rep.value().as<Var>()) {
-        return var_rep;
-      }
-    }
-    return std::nullopt;
-  }
-
-  Expr MutateAttrExpr(const Expr &e) {
-    return Mutate(e, ffi::InplaceMode::kDisallow).ValueOrUnchanged(e);
-  }
-
-  ffi::UnchangedOr<Expr> Mutate_(const VarObj *op,
-                                 ffi::InplaceMode mode) final {
-    if (def_region_kind() != kTVMFFIDefRegionKindNone) {
-      return StmtExprMutator::Mutate_(op, mode);
-    }
-    auto it = vmap_.find(GetRef<Var>(op));
-    if (it != vmap_.end()) {
-      return (*it).second;
-    }
-    return StmtExprMutator::Mutate_(op, mode);
-  }
-
-  ffi::UnchangedOr<Expr> Mutate_(const CallObj *op,
-                                 ffi::InplaceMode mode) final {
-    return tl::MutateCallWithAttrs(
-        StmtExprMutator::Mutate_(op, mode), op,
-        [this](const Expr &e) { return MutateAttrExpr(e); },
-        [this](const Var &v) { return LookupAttrVar(v); });
-  }
-
-  ffi::UnchangedOr<Stmt> Mutate_(const ForObj *op,
-                                 ffi::InplaceMode mode) final {
-    return tl::MutateForWithAnnotations(
-        StmtExprMutator::Mutate_(op, mode), op,
-        [this](const Expr &e) { return MutateAttrExpr(e); },
-        [this](const Var &v) { return LookupAttrVar(v); });
-  }
-
-  ffi::UnchangedOr<Stmt> Mutate_(const RegionStmtObj *op,
-                                 ffi::InplaceMode mode) final {
-    auto base = StmtExprMutator::Mutate_(op, mode);
-    RegionStmt reg = std::move(base)
-                         .ValueOrUnchanged(GetRef<Stmt>(op))
-                         .as_or_throw<RegionStmt>();
-    if (!reg->attrs.defined()) {
-      return base.IsUnchanged() ? ffi::UnchangedOr<Stmt>(ffi::Unchanged())
-                                : ffi::UnchangedOr<Stmt>(Stmt(std::move(reg)));
-    }
-    bool ann_changed = false;
-    Map<String, ffi::Any> new_dict = tl::MutateAnnotationsMapWith(
-        reg->attrs->dict, [this](const Expr &e) { return MutateAttrExpr(e); },
-        [this](const Var &v) { return LookupAttrVar(v); }, &ann_changed);
-    if (!ann_changed) {
-      return base.IsUnchanged() ? ffi::UnchangedOr<Stmt>(ffi::Unchanged())
-                                : ffi::UnchangedOr<Stmt>(Stmt(std::move(reg)));
-    }
-    return Stmt(RegionStmt(reg->op, reg->args, reg->body_params,
-                           DictAttrs(std::move(new_dict)), reg->body,
-                           reg->result_vars, reg->loc));
-  }
-
-  const Map<Var, Expr> &vmap_;
-};
-
-Stmt SubstituteLetVars(Stmt stmt, const Map<Var, Expr> &vmap) {
-  return LetVarSubstituter::Apply(std::move(stmt), vmap);
+Stmt SubstituteLetVars(const Stmt &stmt, const Map<Var, Expr> &vmap) {
+  return tl::SubstituteStmtExprMapWithAttrs(stmt, vmap);
 }
 
 CoreMask GetUnitCoreMask(const RegionStmtObj *op) {
@@ -353,7 +158,7 @@ Stmt ReplaceTaskBind(const Stmt &task_body, const Stmt &replacement) {
       Stmt tail =
           rest.size() == 1U ? rest[0] : SeqStmt(std::move(rest), seq->loc);
       Stmt replaced_tail = ReplaceTaskBind(tail, replacement);
-      return FlattenSeq({seq->seq[0], std::move(replaced_tail)});
+      return SeqStmt({seq->seq[0], std::move(replaced_tail)});
     }
   }
   if (task_body.as<BindObj>())
@@ -450,7 +255,7 @@ private:
     if (statements.empty() || !has_non_assume) {
       return MakeDropped();
     }
-    return Stmt(FlattenSeq(statements));
+    return Stmt(SeqStmt(std::move(statements)));
   }
 
   ffi::UnchangedOr<Stmt> Mutate_(const EvaluateObj *op,
@@ -474,22 +279,20 @@ private:
   ffi::UnchangedOr<Stmt> Mutate_(const ForObj *op,
                                  ffi::InplaceMode mode) final {
     Map<Var, Expr> outer_remap = var_remap_;
-    PrimExpr begin = LetVarSubstituter::ApplyExpr(op->begin, var_remap_);
-    PrimExpr end = LetVarSubstituter::ApplyExpr(op->end, var_remap_);
-    PrimExpr step = LetVarSubstituter::ApplyExpr(op->step, var_remap_);
+    PrimExpr begin = tl::SubstitutePrimExprMapWithAttrs(op->begin, var_remap_);
+    PrimExpr end = tl::SubstitutePrimExprMapWithAttrs(op->end, var_remap_);
+    PrimExpr step = tl::SubstitutePrimExprMapWithAttrs(op->step, var_remap_);
     PrimVar loop_var = op->var.CopyWithSuffix("");
     var_remap_.Set(op->var, loop_var);
     Stmt raw_body = Mutate(op->body, mode).ValueOrUnchanged(op->body);
     bool body_dropped = IsDropped(raw_body);
     ffi::Map<ffi::String, ffi::Any> new_annos = op->annotations;
     if (!var_remap_.empty()) {
-      auto sub = ffi::make_object<LetVarSubstituter>(var_remap_);
       bool ann_changed = false;
       new_annos = tl::MutateAnnotationsMapWith(
           op->annotations,
-          [&sub](const Expr &e) {
-            return sub->Mutate(e, ffi::InplaceMode::kDisallow)
-                .ValueOrUnchanged(e);
+          [this](const Expr &e) {
+            return tl::SubstituteExprMapWithAttrs(e, var_remap_);
           },
           [this](const Var &v) -> Optional<Var> {
             if (auto rep = var_remap_.Get(v)) {
@@ -512,7 +315,7 @@ private:
 
   ffi::UnchangedOr<Stmt> Mutate_(const IfObj *op, ffi::InplaceMode mode) final {
     PrimExpr condition =
-        LetVarSubstituter::ApplyExpr(op->condition, var_remap_);
+        tl::SubstitutePrimExprMapWithAttrs(op->condition, var_remap_);
     Stmt then_case =
         Mutate(op->then_case, mode).ValueOrUnchanged(op->then_case);
     bool then_dropped = IsDropped(then_case);
@@ -699,20 +502,6 @@ public:
       : conditional_lets_(std::move(conditional_lets)) {}
 
 private:
-  ffi::UnchangedOr<Stmt> Mutate_(const SeqStmtObj *op,
-                                 ffi::InplaceMode mode) final {
-    Array<Stmt> statements;
-    statements.reserve(op->seq.size());
-    for (const Stmt &stmt : op->seq) {
-      Stmt lowered = Mutate(stmt, mode).ValueOrUnchanged(stmt);
-      if (lowered.defined())
-        statements.push_back(std::move(lowered));
-    }
-    if (statements.empty())
-      return Stmt(Evaluate(IntImm::Int32(0)));
-    return Stmt(FlattenSeq(statements));
-  }
-
   ffi::UnchangedOr<Stmt> Mutate_(const RegionStmtObj *op,
                                  ffi::InplaceMode mode) final {
     if (!IsScheduleUnit(op))
@@ -777,7 +566,7 @@ private:
       new_end =
           new_end + loop_step * tl::MakeConst(loop_ty, max_stage - min_stage);
     return Stmt(For(op->var, op->begin, new_end, op->step, op->kind,
-                    FlattenSeq(body),
+                    SeqStmt(std::move(body)),
                     FilterSchedulingAnnotations(op->annotations), op->loc));
   }
 
@@ -798,7 +587,7 @@ private:
       Stmt store = ReplaceTaskBind(
           op->body, TensorStore(tv.value(), {IntImm::Int32(0)},
                                 bind.value()->value.as_or_throw<PrimExpr>()));
-      return FlattenSeq(Array<Stmt>{allocation, std::move(store)});
+      return SeqStmt(Array<Stmt>{allocation, std::move(store)});
     }
 
     // Guarded handle bindings must remain unconditional so that their pointer
@@ -846,42 +635,6 @@ LowerCore(const Stmt &scheduled_body, CoreMask target_core,
   return TaskMarkerStripper::Strip(std::move(lowered));
 }
 
-// Recursively flatten all nested SeqStmt nodes in a single pass.
-class SeqStmtFlattener : public StmtExprMutator {
-public:
-  using StmtExprMutator::Mutate;
-  using StmtExprMutator::Mutate_;
-
-  static Stmt Flatten(const Stmt &stmt) {
-    auto flattener = ffi::make_object<SeqStmtFlattener>();
-    return flattener->Mutate(stmt, ffi::InplaceMode::kDisallow)
-        .ValueOrUnchanged(stmt);
-  }
-
-private:
-  ffi::UnchangedOr<Stmt> Mutate_(const SeqStmtObj *op,
-                                 ffi::InplaceMode mode) final {
-    Array<Stmt> flattened;
-    std::function<void(const Stmt &)> append_flat = [&](const Stmt &statement) {
-      if (const auto *sequence = statement.as<SeqStmtObj>()) {
-        for (const Stmt &inner : sequence->seq)
-          append_flat(inner);
-      } else {
-        flattened.push_back(statement);
-      }
-    };
-    for (const Stmt &statement : op->seq) {
-      Stmt visited = Mutate(statement, mode).ValueOrUnchanged(statement);
-      append_flat(visited);
-    }
-    return Stmt(SeqStmt(std::move(flattened), op->loc));
-  }
-};
-
-Stmt ReNestAttrStmts(const Stmt &stmt) {
-  return SeqStmtFlattener::Flatten(stmt);
-}
-
 class MixedKernelSidRelocator : public StmtExprMutator {
 public:
   using StmtExprMutator::Mutate;
@@ -916,14 +669,7 @@ private:
         return body;
       }
     }
-    bool is_vector = false;
-    if (op->op.same_as(tl::region_op::code_block()) && op->attrs.defined()) {
-      if (auto name = op->attrs->dict.Get(tl::kBlockNameAttr)) {
-        if (auto s = name.value().try_cast<ffi::String>()) {
-          is_vector = (*s == "VECTOR");
-        }
-      }
-    }
+    bool is_vector = ascend::GetCodeBlockName(op) == "VECTOR";
     size_t remap_mark = var_remaps_.size();
     if (is_vector)
       ++inside_vector_;
@@ -1095,10 +841,7 @@ tvm::transform::Pass LowerScheduledTIR() {
           Array<Stmt> alloc_stmts;
           Array<Stmt> scheduled_stmts;
           for (const Stmt &s : root->body->seq) {
-            const auto *bind = s.as<BindObj>();
-            const auto *call = bind ? bind->value.as<CallObj>() : nullptr;
-            if (call != nullptr && (call->op.same_as(tirx::alloc_tensor_op()) ||
-                                    call->op.same_as(tirx::decl_tensor_op()))) {
+            if (tl::IsTensorAllocOrDeclBind(s)) {
               alloc_stmts.push_back(s);
             } else {
               scheduled_stmts.push_back(s);
@@ -1136,11 +879,11 @@ tvm::transform::Pass LowerScheduledTIR() {
           final_seq.push_back(std::move(body));
           RegionStmtObj *writer = root.CopyOnWrite();
           writer->attrs = DictAttrs(std::move(root_attrs));
-          writer->body = FlattenSeq(final_seq);
+          writer->body = SeqStmt(std::move(final_seq));
           return root;
         });
-    Stmt body = ReNestAttrStmts(func->body);
-    Stmt relocated = MixedKernelSidRelocator::Relocate(body, &all_func_remaps);
+    Stmt relocated =
+        MixedKernelSidRelocator::Relocate(func->body, &all_func_remaps);
     func.CopyOnWrite()->body = AsSeqStmt(std::move(relocated));
     if (!all_func_remaps.empty() && func->attrs.defined() &&
         !func->attrs->dict.empty()) {

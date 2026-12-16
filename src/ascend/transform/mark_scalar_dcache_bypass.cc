@@ -23,9 +23,12 @@
 #include <unordered_set>
 
 #include "ascend/op/builtin.h"
+#include "ascend/transform/vf_regions.h"
 #include "op/builtin.h"
 #include "op/tl_ops.h"
 #include "support/check.h"
+#include "support/prim_expr_utils.h"
+#include "transform/common/access_ptr_utils.h"
 #include "transform/common/attr.h"
 
 namespace tvm {
@@ -40,13 +43,8 @@ namespace {
  * \brief Check whether a Var points to a global-memory buffer.
  */
 bool IsGlobalBufferVar(const Var &var) {
-  if (const auto *tt = var->ty.as<TensorTypeObj>()) {
-    return tt->scope.name() == "global";
-  }
-  if (const auto *pt = var->ty.as<PtrTypeObj>()) {
-    return pt->scope.name() == "global";
-  }
-  return false;
+  auto scope = tl::GetVarMemoryScope(var.get());
+  return scope.has_value() && scope.value().name() == "global";
 }
 
 const VarObj *ResolveRootVar(
@@ -61,28 +59,6 @@ const VarObj *ResolveRootVar(
     v = it->second;
   }
   return v;
-}
-
-ffi::Optional<Var> ExtractTensorOrDataVar(const Expr &expr) {
-  if (auto var = expr.as<Var>()) {
-    return var.value();
-  }
-  if (const auto *load = expr.as<TensorLoadObj>()) {
-    return ExtractTensorOrDataVar(load->source);
-  }
-  if (const auto *call = expr.as<CallObj>()) {
-    if (call->op.same_as(tirx::tensor_data_ptr_op()) ||
-        call->op.same_as(tirx::reinterpret_op()) ||
-        call->op.same_as(tirx::ptr_byte_offset_op()) ||
-        call->op.same_as(tirx::handle_add_byte_offset_op()) ||
-        call->op.same_as(tl::access_ptr()) ||
-        call->op.same_as(tirx::address_of_op())) {
-      if (!call->args.empty()) {
-        return ExtractTensorOrDataVar(call->args[0]);
-      }
-    }
-  }
-  return std::nullopt;
 }
 
 struct GlobalWriteInfo {
@@ -114,7 +90,7 @@ private:
   ffi::Optional<ffi::VisitInterrupt> Visit_(const BindObj *op) final {
     if (const auto *call = op->value.as<CallObj>()) {
       if (call->op.same_as(tirx::decl_tensor_op()) && !call->args.empty()) {
-        if (auto root = ExtractTensorOrDataVar(call->args[0])) {
+        if (auto root = tl::ExtractPointerRootVar(call->args[0])) {
           info.alias_parent[op->var.get()] = root.value().get();
         }
       }
@@ -123,7 +99,7 @@ private:
   }
 
   ffi::Optional<ffi::VisitInterrupt> Visit_(const TensorStoreObj *op) final {
-    if (auto var = ExtractTensorOrDataVar(op->dest)) {
+    if (auto var = tl::ExtractPointerRootVar(op->dest)) {
       if (IsGlobalBufferVar(var.value())) {
         info.write_roots.insert(
             ResolveRootVar(var.value().get(), info.alias_parent));
@@ -134,7 +110,7 @@ private:
 
   ffi::Optional<ffi::VisitInterrupt> Visit_(const CallObj *op) final {
     if (op->op.same_as(tirx::masked_store_op()) && !op->args.empty()) {
-      if (auto var = ExtractTensorOrDataVar(op->args[0])) {
+      if (auto var = tl::ExtractPointerRootVar(op->args[0])) {
         if (IsGlobalBufferVar(var.value())) {
           info.write_roots.insert(
               ResolveRootVar(var.value().get(), info.alias_parent));
@@ -143,7 +119,7 @@ private:
     } else if (op->op.same_as(ascend_copy_ubuf_to_gm()) ||
                op->op.same_as(ascend_copy_matrix_cc_to_gm())) {
       if (!op->args.empty()) {
-        if (auto var = ExtractTensorOrDataVar(op->args[0])) {
+        if (auto var = tl::ExtractPointerRootVar(op->args[0])) {
           if (IsGlobalBufferVar(var.value())) {
             info.write_roots.insert(
                 ResolveRootVar(var.value().get(), info.alias_parent));
@@ -241,14 +217,7 @@ private:
 
   ffi::UnchangedOr<Stmt> Mutate_(const RegionStmtObj *op,
                                  ffi::InplaceMode mode) final {
-    bool is_vf = false;
-    if (op->op.same_as(region_op::code_block())) {
-      if (auto name_any = op->attrs->dict.Get(kBlockNameAttr)) {
-        if (auto name = name_any.value().try_cast<ffi::String>()) {
-          is_vf = (name.value() == "SIMT_VF" || name.value() == "SIMD_VF");
-        }
-      }
-    }
+    bool is_vf = ascend::IsVFRegion(op);
     bool prev_inside_vf = inside_vf_;
     if (is_vf)
       inside_vf_ = true;

@@ -19,11 +19,8 @@ from tilelang.env import env
 
 from .rocm import find_hipcc, find_rocm_path, get_rocm_arch
 
+from .cc import _py_str as py_str
 from .hip_resource_info import filter_and_record, hipcc_remark_flag
-
-
-def py_str(x):
-    return x.decode("utf-8", errors="replace") if isinstance(x, (bytes, bytearray)) else str(x)
 
 
 def _resolve_artifact_paths(temp, file_name, target_format, kernels_output_dir=None):

@@ -77,8 +77,6 @@ public:
   }
 };
 
-using KernelLaunchFrameNode = KernelLaunchFrameObj;
-
 class KernelLaunchFrame : public StmtFrame {
 public:
   explicit KernelLaunchFrame(ObjectPtr<KernelLaunchFrameObj> data)

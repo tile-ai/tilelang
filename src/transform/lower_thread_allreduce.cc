@@ -81,8 +81,6 @@ public:
         }
         if (scope == "shared.dyn") {
           dyn_shmem_allocs_[tv.value().get()] = op;
-        } else if (scope == "shared") {
-          static_shmem_allocs_[tv.value().get()] = op;
         }
       }
     }
@@ -91,8 +89,6 @@ public:
 
   // The dynamic mapping from the original tensor var to its alloc bind.
   std::unordered_map<const VarObj *, const BindObj *> dyn_shmem_allocs_;
-  // The static mapping from the original tensor var to its alloc bind.
-  std::unordered_map<const VarObj *, const BindObj *> static_shmem_allocs_;
 };
 
 class ThreadAllreduceBuilder final : public StmtExprMutator {

@@ -390,7 +390,7 @@ CodeGenTileLangCUDA::CodeGenTileLangCUDA() {
   restrict_keyword_ = "__restrict__";
 }
 
-void CodeGenTileLangCUDA::ReserveKeywordsAsUnique_() {
+void CodeGenTileLangCUDA::ReserveKeywordsAsUnique() {
   CodeGenC::ReserveKeywordsAsUnique();
   name_supply_->ReserveName("max");
   name_supply_->ReserveName("min");
@@ -3121,57 +3121,14 @@ void CodeGenTileLangCUDA::Dispatch_(const CallObj *op, std::ostream &os) {
     }
     print_extern_call_stmt(ss.str(), 0, 1);
   } else if (op->op.same_as(tl::ptx_ldmatrix())) {
-    if (op->args.size() == 4U) {
-      int trans = static_cast<int>(GetIntImmArg(op->args[0]));
-      int num = static_cast<int>(GetIntImmArg(op->args[1]));
-      std::string func_name = "tl::ptx_ldmatrix_x" + std::to_string(num);
-      if (trans == 1)
-        func_name += "_trans";
-      print_extern_call_stmt(func_name, 2);
-    } else {
-      ICHECK_EQ(op->args.size(), 7U);
-      bool trans = GetBoolImmArg(op->args[0]);
-      int num = static_cast<int>(GetIntImmArg(op->args[1]));
-      std::string local_ptr = this->PrintExpr(op->args[3]);
-      PrimType call_ty = op->ty.as_or_throw<PrimType>();
-      bool is_packed_int4 =
-          call_ty.bits() == 4 && (IsInt(call_ty) || IsUInt(call_ty));
-      PrimExpr local_elem_offset_expr = op->args[4].as_or_throw<PrimExpr>();
-      if (is_packed_int4) {
-        sym::Analyzer analyzer;
-        local_elem_offset_expr =
-            analyzer->Simplify(truncdiv(local_elem_offset_expr, 2));
-      }
-      std::string local_elem_offset = this->PrintExpr(local_elem_offset_expr);
-      std::string smem_ptr = this->PrintExpr(op->args[5]);
-
-      if (trans && call_ty.bits() == 8) {
-        std::string smem_stride = this->PrintExpr(op->args[6]);
-        ICHECK(num == 4);
-        os << "for (int i = 0; i < 16; ++i) {\n";
-        os << local_ptr << "[" + local_elem_offset + " + i] = " << smem_ptr
-           << "[(i % 8) / 4 * " + smem_stride +
-                  " * 16 + (threadIdx.x % 4) * 4 * " + smem_stride +
-                  "+ (i % 4) * " + smem_stride +
-                  " + threadIdx.x / 4 + (i / 8) * 8];\n";
-        os << "}\n";
-      } else {
-        PrimExpr smem_elem_offset_expr = op->args[6].as_or_throw<PrimExpr>();
-        if (is_packed_int4) {
-          sym::Analyzer analyzer;
-          smem_elem_offset_expr =
-              analyzer->Simplify(truncdiv(smem_elem_offset_expr, 2));
-        }
-        std::string smem_elem_offset = this->PrintExpr(smem_elem_offset_expr);
-        std::string func_name = "tl::ptx_ldmatrix_x" + std::to_string(num);
-        if (trans)
-          func_name += "_trans";
-        this->PrintIndent();
-        this->stream << func_name << "(" << smem_ptr << " + "
-                     << smem_elem_offset << ", " << local_ptr << " + "
-                     << local_elem_offset << ");\n";
-      }
-    }
+    ICHECK_EQ(op->args.size(), 4U)
+        << "tl::ptx_ldmatrix expects 4 args (trans, num, smem_ptr, local_ptr)";
+    int trans = static_cast<int>(GetIntImmArg(op->args[0]));
+    int num = static_cast<int>(GetIntImmArg(op->args[1]));
+    std::string func_name = "tl::ptx_ldmatrix_x" + std::to_string(num);
+    if (trans == 1)
+      func_name += "_trans";
+    print_extern_call_stmt(func_name, 2);
   } else if (op->op.same_as(tl::ptx_stmatrix())) {
     int trans = static_cast<int>(GetIntImmArg(op->args[0]));
     int num = static_cast<int>(GetIntImmArg(op->args[1]));
@@ -4303,25 +4260,6 @@ void CodeGenTileLangCUDA::Dispatch_(const CallObj *op, std::ostream &os) {
     std::string barrier =
         barrier_name_ + "[" + std::to_string(barrier_id) + "]";
     this->stream << PrintWaitBarrierAsm(barrier);
-  } else if (op->op.same_as(tl::ptx_ldg32())) {
-    std::string reg = this->PrintExpr(op->args[0]);
-    std::string guard = this->PrintExpr(op->args[1]);
-    const TensorLoadObj *addr_buffer = op->args[2].as<TensorLoadObj>();
-    ICHECK(addr_buffer != nullptr);
-    std::string global_addr = this->PrintExpr(addr_buffer->indices[0]);
-    std::string global_buffer =
-        this->PrintExpr(addr_buffer->source.as_or_throw<TensorVar>());
-    std::string local_addr = this->PrintExpr(op->args[3]);
-    this->stream << "asm volatile (\n";
-    this->stream << "\"{.reg .pred p;\\n\"\n";
-    this->stream << "\" setp.ne.b32 p, %2, 0;\\n\"\n";
-    this->stream << "\" @!p mov.b32 %0, 0;\\n\"\n";
-    this->stream << "\" @p ld.global.nc.f32 %0, [%1];}\\n\"\n";
-    stream << ": \"=f\"(" << reg << "[" << local_addr << "]"
-           << ")\n";
-    stream << ": \"l\"((void*)(" << global_buffer << "+" << global_addr
-           << ")), \"r\"((int)" << guard << ")\n";
-    stream << ");\n";
   } else if (op->op.same_as(tl::__ldg())) {
     const TensorLoadObj *bl = nullptr;
     if (!op->args.empty()) {
@@ -5232,40 +5170,8 @@ void CodeGenTileLangCUDA::Dispatch_(const RegionStmtObj *op) {
       }
     }
     if (auto swizzle_val = dict.Get("threadblock_swizzle_pattern")) {
-      std::string func_name;
-      int panel_size = 0;
-      if (const auto *tup = swizzle_val.value().as<TupleObj>();
-          tup && tup->fields.size() >= 2U) {
-        const auto *name_node = tup->fields[0].as<StringImmObj>();
-        const auto *size_node = tup->fields[1].as<IntImmObj>();
-        ICHECK(name_node && size_node)
-            << "threadblock_swizzle_pattern expects Tuple(device_func, "
-               "panel_size)";
-        func_name = static_cast<std::string>(name_node->value);
-        panel_size = static_cast<int>(tl::IntImmVal(size_node));
-      } else if (auto arr =
-                     swizzle_val.value().try_cast<ffi::Array<ffi::Any>>();
-                 arr.has_value() && arr.value().size() >= 2U) {
-        if (const auto *s = arr.value()[0].as<StringImmObj>()) {
-          func_name = static_cast<std::string>(s->value);
-        } else if (auto s = arr.value()[0].try_cast<ffi::String>()) {
-          func_name = static_cast<std::string>(s.value());
-        }
-        if (auto sz = TryExtractIntAny(arr.value()[1])) {
-          panel_size = static_cast<int>(*sz);
-        }
-      } else if (const auto *call = swizzle_val.value().as<CallObj>();
-                 call && call->args.size() >= 2U) {
-        const auto *name_node = call->args[0].as<StringImmObj>();
-        const auto *size_node = call->args[1].as<IntImmObj>();
-        ICHECK(name_node && size_node)
-            << "threadblock_swizzle_pattern expects (device_func, panel_size)";
-        func_name = static_cast<std::string>(name_node->value);
-        panel_size = static_cast<int>(tl::IntImmVal(size_node));
-      }
-      ICHECK(!func_name.empty() && panel_size > 0)
-          << "threadblock_swizzle_pattern: failed to extract func_name and "
-             "panel_size";
+      auto [func_name, panel_size] =
+          ExtractThreadblockSwizzlePattern(swizzle_val.value());
       ICHECK(func_name == "rasterization2DRow" ||
              func_name == "rasterization2DColumn")
           << "threadblock swizzle pattern `" << func_name
@@ -6534,6 +6440,12 @@ void CodeGenTileLangCUDA::PrintFunctionSignature(
   PrintFuncPrefix(os);
   this->PrintType(func->ret_type, os);
   CodeGenC::PrintExtraAttrs(func, os);
+  os << " " << function_name;
+  this->PrintFunctionParameters(func, os);
+}
+
+void CodeGenTileLangCUDA::PrintFunctionParameters(const tirx::Function &func,
+                                                  std::ostream &os) {
   bool no_alias = func->HasNonzeroAttr(tirx::attr::kNoAlias.name);
   // NVCC has issues with __restrict__ on kernel parameters when using PDL
   // (Programmatic Dependent Launch) synchronization. Suppress the annotation
@@ -6559,7 +6471,7 @@ void CodeGenTileLangCUDA::PrintFunctionSignature(
   }
   const runtime::MemoryScope grid_const_scope =
       runtime::MemoryScope::Get("grid_constant");
-  os << " " << function_name << "(";
+  os << "(";
   for (size_t i = 0; i < func->params.size(); ++i) {
     Var v = func->params[i];
     std::string vid = AllocVarID(v.get());
@@ -6609,17 +6521,6 @@ void CodeGenTileLangCUDA::PrintFunctionSignature(
     os << ' ' << vid;
   }
   os << ")";
-
-  // Register handle data type
-  for (const auto &param : func->params) {
-    if (auto *ptr = param->ty.as<PtrTypeObj>()) {
-      if (auto *prim = ptr->element_type.as<PrimTypeObj>()) {
-        RegisterHandleType(param.get(), ffi::GetRef<PrimType>(prim));
-      }
-    } else if (auto *tt = param->ty.as<TensorTypeObj>()) {
-      RegisterHandleType(param.get(), tt->dtype);
-    }
-  }
 }
 
 void CodeGenTileLangCUDA::AddFunction(const GlobalVar &gvar,
@@ -6648,37 +6549,12 @@ void CodeGenTileLangCUDA::AddFunction(const GlobalVar &gvar,
 
   // If the function has already been forward-declared, this is a no-op.
   CodeGenC::DeclareFunction(gvar, f);
-  // clear previous generated state.
+  // clear previous generated state (also reserves CUDA keywords).
   this->InitFuncState(f);
-  // reserve keywords
-  ReserveKeywordsAsUnique_();
 
   auto global_symbol = f->GetAttr(tvm::attr::kGlobalSymbol);
   ICHECK(global_symbol)
       << "CodeGenC: Expect Function to have the global_symbol attribute";
-  bool no_alias = f->HasNonzeroAttr(tirx::attr::kNoAlias.name);
-  // NVCC has issues with __restrict__ on kernel parameters when using PDL
-  // (Programmatic Dependent Launch) synchronization. Suppress the annotation
-  // when kHasGridSync is set.
-  bool has_cuda_pdl_sync = f->HasNonzeroAttr(tl::attr::kHasGridSync);
-  std::unordered_set<const VarObj *> non_restrict;
-  if (auto opt = f->GetAttr<ffi::Array<Var>>(tl::attr::kNonRestrictParams)) {
-    for (const Var &v : opt.value())
-      non_restrict.insert(v.get());
-  }
-  // Read-only param indices attribute, if present.
-  std::unordered_set<int> ro_param_indices;
-  if (f->attrs.defined()) {
-    if (auto raw = f->attrs->dict.Get("tl.readonly_param_indices")) {
-      if (auto arr = raw.value().try_cast<ffi::Array<ffi::Any>>()) {
-        for (const auto &idx : arr.value()) {
-          if (auto val = TryExtractIntAny(idx)) {
-            ro_param_indices.insert(static_cast<int>(*val));
-          }
-        }
-      }
-    }
-  }
 
   this->PrintFuncPrefix(stream);
   this->PrintType(f->ret_type, stream);
@@ -6687,56 +6563,9 @@ void CodeGenTileLangCUDA::AddFunction(const GlobalVar &gvar,
   // Record cluster dimensions for usage in threadblock swizzle codegen
   this->cluster_dims = ExtractClusterDims(f);
 
-  const runtime::MemoryScope grid_const_scope =
-      runtime::MemoryScope::Get("grid_constant");
-  this->stream << " " << static_cast<std::string>(global_symbol.value()) << "(";
-
-  for (size_t i = 0; i < f->params.size(); ++i) {
-    Var v = f->params[i];
-    std::string vid = AllocVarID(v.get());
-    if (i != 0)
-      stream << ", ";
-    const auto *ptr = v->ty.as<PtrTypeObj>();
-    const auto *tt = v->ty.as<TensorTypeObj>();
-    if (v->ty.as<tirx::TensorMapTypeObj>() ||
-        (ptr && ptr->element_type.as<tirx::TensorMapTypeObj>())) {
-      stream << "__grid_constant__ const CUtensorMap " << vid;
-      continue;
-    }
-    if (ptr && ptr->scope == grid_const_scope) {
-      stream << "__grid_constant__ const ";
-      this->PrintType(ptr->element_type, stream);
-      stream << ' ' << vid;
-      continue;
-    }
-    if (ptr != nullptr || tt != nullptr) {
-      auto it = alloc_storage_scope_.find(v.get());
-      if (it != alloc_storage_scope_.end()) {
-        PrintStorageScope(it->second, stream);
-      }
-      // If marked read-only, emit const qualifier before type.
-      if (ro_param_indices.count(static_cast<int>(i))) {
-        stream << "const ";
-      }
-      if (ptr != nullptr) {
-        this->PrintType(v->ty, stream);
-        if (auto *prim = ptr->element_type.as<PrimTypeObj>()) {
-          RegisterHandleType(v.get(), ffi::GetRef<PrimType>(prim));
-        }
-      } else {
-        this->PrintType(tt->DataPtrType(), stream);
-        RegisterHandleType(v.get(), tt->dtype);
-      }
-
-      if (!has_cuda_pdl_sync && no_alias && !non_restrict.count(v.get())) {
-        PrintRestrict(v, stream);
-      }
-    } else {
-      this->PrintType(v->ty, stream);
-    }
-    stream << ' ' << vid;
-  }
-  stream << ") {\n";
+  this->stream << " " << static_cast<std::string>(global_symbol.value());
+  this->PrintFunctionParameters(f, stream);
+  stream << " {\n";
   // Declare curand states for all tl.rng_init calls at function scope.
   // Sync-insertion passes may split the block containing rng_init across
   // __syncthreads(), so a declaration emitted at the call site can go out

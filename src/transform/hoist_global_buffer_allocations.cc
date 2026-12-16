@@ -83,23 +83,7 @@ public:
     auto body_res = hoister->Mutate(func->body, ffi::InplaceMode::kDisallow);
     SeqStmt new_body = std::move(body_res).ValueOrUnchanged(func->body);
     if (!has_host_main && !hoister->hoisted_global_allocs_.empty()) {
-      ffi::Array<Stmt> merged;
-      merged.reserve(new_body->seq.size() +
-                     hoister->hoisted_global_allocs_.size());
-      size_t idx = 0;
-      while (idx < new_body->seq.size() &&
-             new_body->seq[idx].as<BindObj>() != nullptr) {
-        merged.push_back(new_body->seq[idx]);
-        ++idx;
-      }
-      for (const Stmt &alloc_stmt : hoister->hoisted_global_allocs_) {
-        merged.push_back(alloc_stmt);
-      }
-      hoister->hoisted_global_allocs_.clear();
-      for (; idx < new_body->seq.size(); ++idx) {
-        merged.push_back(new_body->seq[idx]);
-      }
-      new_body = SeqStmt(std::move(merged), new_body->loc);
+      new_body = hoister->InsertHoistedAfterLeadingBinds(std::move(new_body));
     }
     if (!new_body.same_as(func->body)) {
       func.CopyOnWrite()->body = std::move(new_body);
@@ -108,6 +92,24 @@ public:
   }
 
 private:
+  SeqStmt InsertHoistedAfterLeadingBinds(SeqStmt seq) {
+    ffi::Array<Stmt> merged;
+    merged.reserve(seq->seq.size() + hoisted_global_allocs_.size());
+    size_t idx = 0;
+    while (idx < seq->seq.size() && seq->seq[idx].as<BindObj>() != nullptr) {
+      merged.push_back(seq->seq[idx]);
+      ++idx;
+    }
+    for (const Stmt &alloc_stmt : hoisted_global_allocs_) {
+      merged.push_back(alloc_stmt);
+    }
+    hoisted_global_allocs_.clear();
+    for (; idx < seq->seq.size(); ++idx) {
+      merged.push_back(seq->seq[idx]);
+    }
+    return SeqStmt(std::move(merged), seq->loc);
+  }
+
   static bool IsDeviceLaunchOrRootRegion(const RegionStmtObj *op) {
     return op->op.same_as(tirx::launch_thread_op()) ||
            op->op.same_as(tl::region_op::grid_launch()) ||
@@ -144,23 +146,8 @@ private:
       // Insert hoisted global allocations right after any leading Bind
       // statements in the host root block so they dominate device blocks while
       // staying after any leading host scalar/buffer declarations.
-      ffi::Array<Stmt> merged;
-      merged.reserve(new_body->seq.size() + hoisted_global_allocs_.size());
-      size_t idx = 0;
-      while (idx < new_body->seq.size() &&
-             new_body->seq[idx].as<BindObj>() != nullptr) {
-        merged.push_back(new_body->seq[idx]);
-        ++idx;
-      }
-      for (const Stmt &alloc_stmt : hoisted_global_allocs_) {
-        merged.push_back(alloc_stmt);
-      }
-      hoisted_global_allocs_.clear();
-      for (; idx < new_body->seq.size(); ++idx) {
-        merged.push_back(new_body->seq[idx]);
-      }
       return RegionStmt(op->op, op->args, op->body_params, op->attrs,
-                        SeqStmt(std::move(merged), new_body->loc),
+                        InsertHoistedAfterLeadingBinds(std::move(new_body)),
                         op->result_vars, op->loc);
     }
 

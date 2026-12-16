@@ -48,34 +48,20 @@ std::string CallKind(const CallObj *call) {
 bool CheckCalls(const Stmt &body) {
   bool ok = true;
   ffi::StructuralWalk<ffi::WalkOrder::kPreOrder>(
-      body, [&](const StmtObj *stmt_node) -> ffi::Expected<ffi::WalkResult> {
-        if (!ok) {
-          return ffi::WalkResult::Interrupt();
-        }
-        Stmt s = GetRef<Stmt>(stmt_node);
-        if (s.as<BreakObj>() != nullptr) {
-          LOG(WARNING) << "AutoWarpSpecialization skipped: cannot schedule "
-                          "loop exit 'break'";
-          ok = false;
-          return ffi::WalkResult::Interrupt();
-        }
-        if (s.as<ContinueObj>() != nullptr) {
-          LOG(WARNING) << "AutoWarpSpecialization skipped: cannot schedule "
-                          "loop exit 'continue'";
-          ok = false;
-          return ffi::WalkResult::Interrupt();
-        }
-        return ffi::WalkResult::Advance();
-      });
-  if (!ok) {
-    return false;
-  }
-
-  ffi::StructuralWalk<ffi::WalkOrder::kPreOrder>(
-      body, [&](const CallObj *call) -> ffi::Expected<ffi::WalkResult> {
-        if (!ok) {
-          return ffi::WalkResult::Interrupt();
-        }
+      body,
+      [&](const BreakObj *) -> ffi::Expected<ffi::WalkResult> {
+        LOG(WARNING) << "AutoWarpSpecialization skipped: cannot schedule "
+                        "loop exit 'break'";
+        ok = false;
+        return ffi::WalkResult::Interrupt();
+      },
+      [&](const ContinueObj *) -> ffi::Expected<ffi::WalkResult> {
+        LOG(WARNING) << "AutoWarpSpecialization skipped: cannot schedule "
+                        "loop exit 'continue'";
+        ok = false;
+        return ffi::WalkResult::Interrupt();
+      },
+      [&](const CallObj *call) -> ffi::Expected<ffi::WalkResult> {
         if (IsBarrierOrTmaControlCall(call)) {
           LOG(WARNING)
               << "AutoWarpSpecialization skipped: cannot schedule hand-written "

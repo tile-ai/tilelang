@@ -24,6 +24,7 @@
 #include <tvm/ffi/extra/structural_equal.h>
 #include <tvm/ffi/extra/structural_visit.h>
 #include <tvm/ffi/reflection/registry.h>
+#include <tvm/ir/analysis.h>
 #include <tvm/ir/attrs.h>
 #include <tvm/ir/expr.h>
 #include <tvm/ir/prim/expr.h>
@@ -77,45 +78,11 @@ namespace {
 
 using VarSet = std::unordered_set<Var, ffi::ObjectPtrHash, ffi::ObjectPtrEqual>;
 
-inline SeqStmt FlattenSeq(const ffi::Array<Stmt> &statements) {
-  ffi::Array<Stmt> flat;
-  flat.reserve(statements.size());
-  for (const Stmt &stmt : statements) {
-    if (const auto *seq = stmt.as<SeqStmtObj>()) {
-      for (const Stmt &sub : seq->seq) {
-        flat.push_back(sub);
-      }
-    } else {
-      flat.push_back(stmt);
-    }
-  }
-  return SeqStmt(std::move(flat));
-}
-
 inline std::string GetVarMemoryScope(const Var &var) {
-  if (const auto *tt = var->ty.as<tirx::TensorTypeObj>()) {
-    return std::string(tt->scope.name());
-  }
-  if (const auto *pt = var->ty.as<PtrTypeObj>()) {
-    return std::string(pt->scope.name());
-  }
-  LOG(FATAL) << "Expected TensorType or PtrType for storage var " << var
-             << ", got " << var->ty.GetTypeKey();
-  return "";
-}
-
-std::vector<Var> CollectExprVars(const PrimExpr &expr) {
-  std::vector<Var> vars;
-  VarSet seen;
-  ffi::StructuralWalk<ffi::WalkOrder::kPreOrder>(
-      expr, [&](const VarObj *op) -> ffi::Expected<ffi::WalkResult> {
-        Var v = ffi::GetRef<Var>(op);
-        if (seen.insert(v).second) {
-          vars.push_back(std::move(v));
-        }
-        return ffi::WalkResult::Advance();
-      });
-  return vars;
+  auto scope = tl::GetVarMemoryScope(var.get());
+  ICHECK(scope.has_value()) << "Expected TensorType or PtrType for storage var "
+                            << var << ", got " << var->ty.GetTypeKey();
+  return std::string(scope.value().name());
 }
 
 bool GuardExprEqual(const PrimExpr &a, const PrimExpr &b) {
@@ -404,7 +371,7 @@ StorageEpochAnalysis AnalyzeStorageEpoch(const ffi::Array<Var> &storages,
     return result;
   }
   result.active_guard = CombineGuardTerms(guard_terms, &analyzer);
-  for (const Var &var : CollectExprVars(result.active_guard)) {
+  for (const Var &var : tvm::UndefinedVars(result.active_guard)) {
     auto definition = guard_definitions.find(var);
     if (definition != guard_definitions.end()) {
       result.guard_ready_position =
@@ -1529,7 +1496,7 @@ void MaterializeMultiBufferPreparation(ScheduledTIR *scheduled,
               counter, {IntImm::Int32(0)},
               value + tl::MakeConst(value.ty().as_or_throw<PrimType>(), 1));
           if (owner.advanced.has_value()) {
-            body = FlattenSeq(
+            body = SeqStmt(
                 {body, TensorStore(owner.advanced.value(), {IntImm::Int32(0)},
                                    IntImm::Bool(true))});
           }

@@ -111,16 +111,6 @@ PrimExpr CastIfNeeded(PrimType dtype, const PrimExpr &value) {
   return value.ty() == dtype ? value : prim::cast(value, dtype);
 }
 
-void AppendFlattened(const Stmt &stmt, Array<Stmt> *out) {
-  if (const auto *seq = stmt.as<SeqStmtObj>()) {
-    for (const Stmt &s : seq->seq) {
-      AppendFlattened(s, out);
-    }
-  } else {
-    out->push_back(stmt);
-  }
-}
-
 class CPUAtomicRewriter : public StmtExprMutator {
 public:
   using StmtExprMutator::Mutate;
@@ -159,9 +149,9 @@ public:
         Array<Stmt> flat;
         flat.reserve(pending_prefix_.size() + 1);
         for (const Stmt &s : pending_prefix_) {
-          AppendFlattened(s, &flat);
+          flat.push_back(s);
         }
-        AppendFlattened(stmt, &flat);
+        flat.push_back(stmt);
         pending_prefix_ = std::move(outer_prefix);
         return Any(Stmt(SeqStmt(std::move(flat))));
       }
@@ -170,26 +160,6 @@ public:
       return result;
     }
     return StmtExprMutator::Mutate(input, inplace_mode);
-  }
-
-  UnchangedOr<Stmt> Mutate_(const SeqStmtObj *op,
-                            InplaceMode inplace_mode) final {
-    Array<Stmt> new_seq;
-    new_seq.reserve(op->seq.size());
-    bool changed = false;
-    for (const Stmt &elem : op->seq) {
-      auto res = Mutate(elem, inplace_mode);
-      if (!res.UnchangedOrSameAs(elem)) {
-        changed = true;
-        AppendFlattened(std::move(res).ValueUnchecked(), &new_seq);
-      } else {
-        new_seq.push_back(elem);
-      }
-    }
-    if (!changed) {
-      return ffi::Unchanged();
-    }
-    return SeqStmt(std::move(new_seq), op->loc);
   }
 
   UnchangedOr<Stmt> Mutate_(const EvaluateObj *op,

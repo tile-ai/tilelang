@@ -19,18 +19,11 @@
 #include "op/parallel.h"
 #include "op/utils.h"
 #include "support/check.h"
+#include "transform/common/loop_fusion_utils.h"
+#include "transform/loop_partition.h"
 
 namespace tvm {
 namespace tl {
-
-// Forward declaration for transform/ helper (declared without default
-// arguments to remain compatible with src/transform/loop_partition.h).
-Stmt LowerParallelLoop(For loop, const Fragment &loop_layout,
-                       PrimExpr thread_index, const AnalyzerContext *analyzer,
-                       const LayoutMap &layout_map,
-                       ffi::Optional<PrimExpr> predicate, bool parallel_loop,
-                       bool require_padding_guard,
-                       ffi::Optional<Target> target);
 
 namespace backend {
 
@@ -127,7 +120,7 @@ struct AtomicReduce {
   static Stmt Lower(const AtomicOpBaseNode &op, const LowerArgs &lower_args,
                     AnalyzerContext *analyzer) {
     For simt_loop = atomic_reduce::MakeSIMTLoop(op, analyzer);
-    For fused_loop = FuseParallelLoops(simt_loop).as_or_throw<For>();
+    For fused_loop = ParallelLoopFuser::Fuse(simt_loop).as_or_throw<For>();
     auto par_op = ParallelOp(fused_loop);
     std::vector<InferLevel> levels = {InferLevel::kCommon, InferLevel::kStrict,
                                       InferLevel::kFree};

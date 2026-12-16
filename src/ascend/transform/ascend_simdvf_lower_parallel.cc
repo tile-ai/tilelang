@@ -83,13 +83,6 @@ private:
     return value.ty() == dtype ? value : prim::cast(value, dtype);
   }
 
-  static SeqStmt AsSeqStmt(const Stmt &s) {
-    if (const auto *seq = s.as<SeqStmtObj>()) {
-      return GetRef<SeqStmt>(seq);
-    }
-    return SeqStmt({s});
-  }
-
   // True when a row-major walk of the region is a contiguous element sequence,
   // so a VReg-sized vsts from each linearized chunk address is legal. Leading
   // unit-extent dims (the in-loop multi-buffer version slot) are skipped.

@@ -107,8 +107,8 @@ public:
   }
 
 private:
-  Optional<TensorVar> LookupRemap(const Expr &expr) const {
-    if (auto tv = expr.as<TensorVar>()) {
+  Optional<Var> LookupVarRemap(const Var &v) const {
+    if (auto tv = v.as<TensorVar>()) {
       auto it = buffer_remap_.find(tv.value());
       if (it != buffer_remap_.end()) {
         return it->second;
@@ -119,64 +119,10 @@ private:
 
   UnchangedOr<Expr> Mutate_(const VarObj *op, InplaceMode inplace_mode) final {
     (void)inplace_mode;
-    Var v = GetRef<Var>(op);
-    if (auto tv = v.as<TensorVar>()) {
-      auto it = buffer_remap_.find(tv.value());
-      if (it != buffer_remap_.end()) {
-        return it->second;
-      }
+    if (auto repl = LookupVarRemap(GetRef<Var>(op))) {
+      return repl.value();
     }
     return ffi::Unchanged();
-  }
-
-  UnchangedOr<PrimExpr> Mutate_(const TensorLoadObj *op,
-                                InplaceMode inplace_mode) final {
-    auto mutated = StmtExprMutator::Mutate_(op, inplace_mode);
-    const bool is_unchanged = mutated.IsUnchanged();
-    PrimExpr pe = std::move(mutated).ValueOrUnchanged(GetRef<PrimExpr>(op));
-    TensorLoad load = pe.as_or_throw<TensorLoad>();
-    if (auto new_tv = LookupRemap(load->source)) {
-      return TensorLoad(new_tv.value(), load->indices, load->loc);
-    }
-    return is_unchanged ? UnchangedOr<PrimExpr>(ffi::Unchanged())
-                        : UnchangedOr<PrimExpr>(std::move(load));
-  }
-
-  UnchangedOr<Stmt> Mutate_(const TensorStoreObj *op,
-                            InplaceMode inplace_mode) final {
-    auto mutated = StmtExprMutator::Mutate_(op, inplace_mode);
-    const bool is_unchanged = mutated.IsUnchanged();
-    Stmt s = std::move(mutated).ValueOrUnchanged(GetRef<Stmt>(op));
-    TensorStore store = s.as_or_throw<TensorStore>();
-    if (auto new_tv = LookupRemap(store->dest)) {
-      return TensorStore(new_tv.value(), store->indices, store->value,
-                         store->loc);
-    }
-    return is_unchanged ? UnchangedOr<Stmt>(ffi::Unchanged())
-                        : UnchangedOr<Stmt>(std::move(store));
-  }
-
-  UnchangedOr<Expr> Mutate_(const TensorRegionObj *op,
-                            InplaceMode inplace_mode) final {
-    auto mutated = StmtExprMutator::Mutate_(op, inplace_mode);
-    const bool is_unchanged = mutated.IsUnchanged();
-    Expr e = std::move(mutated).ValueOrUnchanged(GetRef<Expr>(op));
-    TensorRegion reg = e.as_or_throw<TensorRegion>();
-    if (auto new_tv = LookupRemap(reg->source)) {
-      return TensorRegion(new_tv.value(), reg->region, reg->ty, reg->loc);
-    }
-    return is_unchanged ? UnchangedOr<Expr>(ffi::Unchanged())
-                        : UnchangedOr<Expr>(std::move(reg));
-  }
-
-  Optional<Var> LookupVarRemap(const Var &v) const {
-    if (auto tv = v.as<TensorVar>()) {
-      auto it = buffer_remap_.find(tv.value());
-      if (it != buffer_remap_.end()) {
-        return it->second;
-      }
-    }
-    return std::nullopt;
   }
 
   UnchangedOr<Expr> Mutate_(const CallObj *op, InplaceMode inplace_mode) final {

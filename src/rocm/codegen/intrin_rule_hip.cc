@@ -21,32 +21,6 @@ namespace intrin {
 using tirx::FLowerIntrinsic;
 using namespace ffi;
 
-template <typename T, bool dtype_from_arg = false>
-inline PrimExpr DispatchPureExternScalarized(const PrimExpr &e,
-                                             const Target &target) {
-  const CallObj *call = e.as<CallObj>();
-  ICHECK(call != nullptr);
-  PrimType dtype =
-      dtype_from_arg ? call->args[0].as_or_throw<PrimExpr>().ty() : e.ty();
-  if (dtype.IsScalar()) {
-    return DispatchPureExtern<T, dtype_from_arg>(e, target);
-  }
-  const OpObj *op = call->op.as<OpObj>();
-  ICHECK(op != nullptr);
-  std::string op_name = op->name;
-  ICHECK_GE(op_name.size(), 5U);
-  std::string name = T()(tl::ElementOf(dtype), op_name.substr(5));
-  if (name.empty()) {
-    return e;
-  }
-  Array<Expr> new_args = {StringImm(name)};
-  for (const auto &arg : call->args) {
-    new_args.push_back(arg);
-  }
-  return Call(e.ty(), tirx::call_pure_extern_op(), new_args, call->attrs)
-      .as_or_throw<PrimExpr>();
-}
-
 template <typename T>
 inline PrimExpr DispatchFastMath(const PrimExpr &e, const Target &target) {
   (void)target;
@@ -175,13 +149,12 @@ TVM_FFI_STATIC_INIT_BLOCK() {
   };
   for (const char *op_name : kScalarizedMathOps) {
     OpDef(op_name).set_attr<FLowerIntrinsic>(
-        "hip.FLowerIntrinsic", DispatchPureExternScalarized<HIPMath>,
-        /*override=*/true);
+        "hip.FLowerIntrinsic", DispatchPureExtern<HIPMath>, /*override=*/true);
   }
 
   OpDef("prim.tan")
       .set_attr<FLowerIntrinsic>("hip.FLowerIntrinsic",
-                                 DispatchPureExternScalarized<HIPFastMathTan>,
+                                 DispatchPureExtern<HIPFastMathTan>,
                                  /*override=*/true);
 
   const char *kFastMathOps[] = {

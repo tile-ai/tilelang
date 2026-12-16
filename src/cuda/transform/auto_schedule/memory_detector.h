@@ -428,10 +428,6 @@ private:
 
       return StmtExprVisitor::Visit_(op);
     }
-
-    ffi::Optional<ffi::VisitInterrupt> Visit_(const RegionStmtObj *op) final {
-      return StmtExprVisitor::Visit_(op);
-    }
   };
 
   ffi::ObjectPtr<Impl> impl_;

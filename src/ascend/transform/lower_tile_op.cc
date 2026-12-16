@@ -36,6 +36,7 @@
 #include "ascend/transform/buffer_addresses.h"
 #include "ascend/transform/buffer_alias.h"
 #include "ascend/transform/buffer_version.h"
+#include "ascend/transform/storage_attr_remap.h"
 #include "ascend/transform/vf_regions.h"
 #include "cuda/op/builtin.h"
 #include "layout/layout.h"
@@ -85,37 +86,15 @@ std::optional<int> TryExtractClusterSize(const Any &raw) {
   if (auto arr = raw.try_cast<Array<Any>>()) {
     int sz = 1;
     for (const Any &elem : arr.value()) {
-      if (const auto *imm = elem.as<IntImmObj>()) {
-        sz *= static_cast<int>(IntImmVal(imm));
-      } else if (auto v = elem.try_cast<int64_t>()) {
-        sz *= static_cast<int>(v.value());
-      } else {
+      auto v = tl::TryExtractIntAny(elem);
+      if (!v.has_value()) {
         return std::nullopt;
       }
+      sz *= static_cast<int>(*v);
     }
     return sz;
   }
   return std::nullopt;
-}
-
-template <typename TVal>
-Map<Var, TVal> RemapVarKeyedMap(const Map<Var, TVal> &src,
-                                const Map<TensorVar, TensorVar> &buffer_remap) {
-  if (src.empty() || buffer_remap.empty()) {
-    return src;
-  }
-  Map<Var, TVal> result;
-  for (const auto &[var, val] : src) {
-    const Var &var_ref = var;
-    if (auto tv = var_ref.as<TensorVar>()) {
-      if (auto it = buffer_remap.find(tv.value()); it != buffer_remap.end()) {
-        result.Set((*it).second, val);
-        continue;
-      }
-    }
-    result.Set(var, val);
-  }
-  return result;
 }
 
 // Memory views keep their storage identity, including an unannotated owner.
@@ -217,15 +196,20 @@ public:
   using StmtExprMutator::Mutate;
   using StmtExprMutator::Mutate_;
 
-  explicit RemapBufferRewriter(Map<TensorVar, TensorVar> buffer_remap)
-      : remap_(std::move(buffer_remap)) {}
+  explicit RemapBufferRewriter(Map<Var, Var> var_remap)
+      : remap_(std::move(var_remap)) {}
 
   static SeqStmt Substitute(const SeqStmt &stmt,
                             const Map<TensorVar, TensorVar> &buffer_remap) {
     if (buffer_remap.empty()) {
       return stmt;
     }
-    auto substituter = ffi::make_object<RemapBufferRewriter>(buffer_remap);
+    Map<Var, Var> var_remap;
+    for (const auto &[old_tv, new_tv] : buffer_remap) {
+      var_remap.Set(old_tv, new_tv);
+    }
+    auto substituter =
+        ffi::make_object<RemapBufferRewriter>(std::move(var_remap));
     return substituter->Mutate(stmt, InplaceMode::kDisallow)
         .ValueOrUnchanged(stmt);
   }
@@ -233,39 +217,27 @@ public:
 private:
   UnchangedOr<Stmt> Mutate_(const RegionStmtObj *op,
                             InplaceMode inplace_mode) final {
-    RegionStmt region = StmtExprMutator::Mutate_(op, inplace_mode)
+    auto base = MutateRegionStmtWithoutAttrs(this, op, inplace_mode);
+    const bool base_unchanged = base.IsUnchanged();
+    RegionStmt region = std::move(base)
                             .ValueOrUnchanged(GetRef<Stmt>(op))
                             .as_or_throw<RegionStmt>();
     if (!region->attrs.defined()) {
-      return region.get() == op ? UnchangedOr<Stmt>(Unchanged())
-                                : UnchangedOr<Stmt>(std::move(region));
+      return base_unchanged ? UnchangedOr<Stmt>(Unchanged())
+                            : UnchangedOr<Stmt>(std::move(region));
     }
 
-    DictAttrs new_attrs = region->attrs;
-    bool attrs_updated = false;
-    if (auto safe_opt = new_attrs->dict.Get(attr::kSafeValueMap)) {
-      auto old_map = safe_opt.value().as_or_throw<Map<Var, PrimExpr>>();
-      Map<Var, PrimExpr> new_map = RemapVarKeyedMap(old_map, remap_);
-      new_attrs.CopyOnWrite()->dict.Set(attr::kSafeValueMap,
-                                        std::move(new_map));
-      attrs_updated = true;
-    }
-    if (auto tags_opt = new_attrs->dict.Get(kDtypeTagsAttr)) {
-      auto old_tags = tags_opt.value().as_or_throw<Map<Var, String>>();
-      Map<Var, String> new_tags = RemapVarKeyedMap(old_tags, remap_);
-      new_attrs.CopyOnWrite()->dict.Set(kDtypeTagsAttr, std::move(new_tags));
-      attrs_updated = true;
-    }
-    if (attrs_updated) {
+    Map<String, Any> dict = region->attrs->dict;
+    if (RemapAscendStorageAttrs(&dict, remap_)) {
       return RegionStmt(region->op, region->args, region->body_params,
-                        std::move(new_attrs), region->body, region->result_vars,
-                        region->loc);
+                        DictAttrs(std::move(dict)), region->body,
+                        region->result_vars, region->loc);
     }
-    return region.get() == op ? UnchangedOr<Stmt>(Unchanged())
-                              : UnchangedOr<Stmt>(std::move(region));
+    return base_unchanged ? UnchangedOr<Stmt>(Unchanged())
+                          : UnchangedOr<Stmt>(std::move(region));
   }
 
-  Map<TensorVar, TensorVar> remap_;
+  Map<Var, Var> remap_;
 };
 
 class RootBlockInjector : public StmtExprMutator {
@@ -322,170 +294,10 @@ tirx::Function RemapFunctionAttrs(
   for (const auto &[old_tv, new_tv] : buffer_remap) {
     storage_remap.Set(old_tv, new_tv);
   }
-
   Map<String, Any> dict = f->attrs->dict;
-  bool attrs_updated = false;
-
-  if (auto tags_opt = dict.Get(kDtypeTagsAttr)) {
-    auto tags = tags_opt.value().try_cast<Map<Var, String>>();
-    ICHECK(tags.has_value()) << "'" << kDtypeTagsAttr
-                             << "' Function attr must be a Map<Var, String>";
-    Map<Var, String> new_tags;
-    bool map_changed = false;
-    for (const auto &[k, tag] : tags.value()) {
-      if (func_param_tensors.count(k.get()) > 0) {
-        new_tags.Set(k, tag);
-        if (auto repl = storage_remap.Get(k)) {
-          new_tags.Set(repl.value(), tag);
-          if (!tags.value().Get(repl.value()).has_value()) {
-            map_changed = true;
-          }
-        }
-      } else {
-        Var nk = storage_remap.Get(k).value_or(k);
-        if (!nk.same_as(k)) {
-          map_changed = true;
-        }
-        new_tags.Set(nk, tag);
-      }
-    }
-    if (map_changed) {
-      dict.Set(kDtypeTagsAttr, std::move(new_tags));
-      attrs_updated = true;
-    }
-  }
-
-  if (auto ver_opt = dict.Get(tl::attr::kBufferVersion)) {
-    auto versions = ver_opt.value().try_cast<BufferVersionMap>();
-    ICHECK(versions.has_value())
-        << "'" << tl::attr::kBufferVersion
-        << "' Function attr must be a buffer version map";
-    BufferVersionMap remapped_versions;
-    bool map_changed = false;
-    for (const auto &[data, version] : versions.value()) {
-      Var remapped_data = storage_remap.Get(data).value_or(data);
-      if (!remapped_data.same_as(data)) {
-        map_changed = true;
-      }
-      auto existing = remapped_versions.find(remapped_data);
-      ICHECK(existing == remapped_versions.end() ||
-             (*existing).second == version)
-          << "Conflicting buffer version counts after storage remapping for "
-          << remapped_data;
-      remapped_versions.Set(std::move(remapped_data), version);
-    }
-    if (map_changed) {
-      dict.Set(tl::attr::kBufferVersion, std::move(remapped_versions));
-      attrs_updated = true;
-    }
-  }
-
-  if (auto aiv_opt = dict.Get(kAivStorageMap)) {
-    auto aiv_map = aiv_opt.value().try_cast<AivStorageMap>();
-    ICHECK(aiv_map.has_value()) << "'" << kAivStorageMap
-                                << "' Function attr must be an AIV storage map";
-    AivStorageMap remapped;
-    bool map_changed = false;
-    for (const auto &[storage, sid] : aiv_map.value()) {
-      Var data = storage_remap.Get(storage).value_or(storage);
-      if (!data.same_as(storage)) {
-        map_changed = true;
-      }
-      if (auto existing = remapped.Get(data)) {
-        ICHECK_EQ(IntImmVal(existing.value()), IntImmVal(sid));
-      }
-      remapped.Set(std::move(data), sid);
-    }
-    if (map_changed) {
-      dict.Set(kAivStorageMap, std::move(remapped));
-      attrs_updated = true;
-    }
-  }
-
-  if (auto alias_opt = dict.Get(kBufferAliasMap)) {
-    auto aliases = alias_opt.value().try_cast<BufferAliasMap>();
-    ICHECK(aliases.has_value()) << "'" << kBufferAliasMap
-                                << "' Function attr must be a buffer alias map";
-    bool any_remapped = false;
-    for (const auto &[k, arr] : aliases.value()) {
-      if (storage_remap.Get(k).has_value()) {
-        any_remapped = true;
-        break;
-      }
-      for (const Var &e : arr) {
-        if (storage_remap.Get(e).has_value()) {
-          any_remapped = true;
-          break;
-        }
-      }
-      if (any_remapped) {
-        break;
-      }
-    }
-    if (any_remapped) {
-      dict.Set(kBufferAliasMap,
-               RemapBufferAliasMap(aliases.value(), storage_remap));
-      attrs_updated = true;
-    }
-  }
-
-  if (auto addr_opt = dict.Get(kBufferAddresses)) {
-    BufferAddresses addrs = ParseBufferAddresses(addr_opt.value());
-    bool any_remapped = false;
-    for (const auto &[k, _] : addrs) {
-      (void)_;
-      if (storage_remap.Get(k).has_value()) {
-        any_remapped = true;
-        break;
-      }
-    }
-    if (any_remapped) {
-      dict.Set(kBufferAddresses, RemapBufferAddresses(addrs, storage_remap));
-      attrs_updated = true;
-    }
-  }
-
-  if (auto init_opt = dict.Get(tl::attr::kLocalVarInit)) {
-    auto init_map = init_opt.value().try_cast<Map<Var, PrimExpr>>();
-    ICHECK(init_map.has_value())
-        << "'" << tl::attr::kLocalVarInit
-        << "' Function attr must be a Map<Var, PrimExpr>";
-    bool map_changed = false;
-    for (const auto &[k, _] : init_map.value()) {
-      (void)_;
-      if (storage_remap.Get(k).has_value()) {
-        map_changed = true;
-        break;
-      }
-    }
-    if (map_changed) {
-      dict.Set(tl::attr::kLocalVarInit,
-               RemapVarKeyedMap(init_map.value(), buffer_remap));
-      attrs_updated = true;
-    }
-  }
-
-  if (auto safe_opt = dict.Get(attr::kSafeValueMap)) {
-    auto safe_map = safe_opt.value().try_cast<Map<Var, PrimExpr>>();
-    ICHECK(safe_map.has_value())
-        << "'" << attr::kSafeValueMap
-        << "' Function attr must be a Map<Var, PrimExpr>";
-    bool map_changed = false;
-    for (const auto &[k, _] : safe_map.value()) {
-      (void)_;
-      if (storage_remap.Get(k).has_value()) {
-        map_changed = true;
-        break;
-      }
-    }
-    if (map_changed) {
-      dict.Set(attr::kSafeValueMap,
-               RemapVarKeyedMap(safe_map.value(), buffer_remap));
-      attrs_updated = true;
-    }
-  }
-
-  if (attrs_updated) {
+  AscendStorageAttrRemapOptions opts;
+  opts.preserve_param_dtype_tags = &func_param_tensors;
+  if (RemapAscendStorageAttrs(&dict, storage_remap, opts)) {
     f.CopyOnWrite()->attrs = DictAttrs(std::move(dict));
   }
   return f;
@@ -922,70 +734,15 @@ private:
       attrs_updated = true;
     }
 
-    Map<Var, Var> storage_remap;
-    auto get_storage_remap = [&]() -> const Map<Var, Var> & {
-      if (storage_remap.empty() && !var_remap_.empty()) {
-        storage_remap = BuildStorageRemap();
-      }
-      return storage_remap;
-    };
-
-    if (!is_kernel_root) {
-      if (auto addr_opt = new_attrs->dict.Get(kBufferAddresses)) {
-        new_attrs.CopyOnWrite()->dict.Set(
-            kBufferAddresses,
-            RemapBufferAddresses(ParseBufferAddresses(addr_opt.value()),
-                                 get_storage_remap()));
+    if (!var_remap_.empty()) {
+      Map<String, Any> dict = new_attrs->dict;
+      AscendStorageAttrRemapOptions opts;
+      opts.preserve_param_dtype_tags = &func_param_tensors_;
+      opts.skip_buffer_addresses = is_kernel_root;
+      if (RemapAscendStorageAttrs(&dict, BuildStorageRemap(), opts)) {
+        new_attrs = DictAttrs(std::move(dict));
         attrs_updated = true;
       }
-    }
-    if (auto aiv_opt = new_attrs->dict.Get(kAivStorageMap)) {
-      AivStorageMap remapped;
-      for (const auto &[storage, sid] :
-           aiv_opt.value().as_or_throw<AivStorageMap>()) {
-        Var data = storage;
-        if (auto it = var_remap_.find(storage); it != var_remap_.end()) {
-          data = (*it).second;
-        }
-        if (auto existing = remapped.Get(data)) {
-          ICHECK_EQ(IntImmVal(existing.value()), IntImmVal(sid));
-        }
-        remapped.Set(data, sid);
-      }
-      new_attrs.CopyOnWrite()->dict.Set(kAivStorageMap, std::move(remapped));
-      attrs_updated = true;
-    }
-    if (auto alias_opt = new_attrs->dict.Get(kBufferAliasMap)) {
-      auto aliases = alias_opt.value().try_cast<BufferAliasMap>();
-      ICHECK(aliases.has_value())
-          << "'" << kBufferAliasMap
-          << "' RegionStmt attr must be a buffer alias map";
-      new_attrs.CopyOnWrite()->dict.Set(
-          kBufferAliasMap,
-          RemapBufferAliasMap(aliases.value(), get_storage_remap()));
-      attrs_updated = true;
-    }
-    if (auto ver_opt = new_attrs->dict.Get(tl::attr::kBufferVersion)) {
-      auto versions = ver_opt.value().try_cast<BufferVersionMap>();
-      ICHECK(versions.has_value())
-          << "'" << tl::attr::kBufferVersion
-          << "' RegionStmt attr must be a buffer version map";
-      BufferVersionMap remapped_versions;
-      for (const auto &[data, version] : versions.value()) {
-        Var remapped_data = data;
-        if (auto remap = var_remap_.find(data); remap != var_remap_.end()) {
-          remapped_data = (*remap).second;
-        }
-        auto existing = remapped_versions.find(remapped_data);
-        ICHECK(existing == remapped_versions.end() ||
-               (*existing).second == version)
-            << "Conflicting buffer version counts after storage remapping "
-            << "for " << remapped_data;
-        remapped_versions.Set(std::move(remapped_data), version);
-      }
-      new_attrs.CopyOnWrite()->dict.Set(tl::attr::kBufferVersion,
-                                        std::move(remapped_versions));
-      attrs_updated = true;
     }
 
     if (pushed_region_scope) {
@@ -1619,22 +1376,8 @@ private:
                   op->loc);
     }
 
-    if (op->op.same_as(tl::ptx_ldmatrix())) {
-      is_ptx_ = true;
-      Call call = StmtExprMutator::Mutate_(op, inplace_mode)
-                      .ValueOrUnchanged(GetRef<Expr>(op))
-                      .as_or_throw<Call>();
-      is_ptx_ = false;
-      if (call->args.size() >= 7U) {
-        RewritePTXAccessArg(call, /*ptr_arg_idx=*/5U, /*offset_arg_idx=*/6U);
-      } else {
-        ICHECK_GE(call->args.size(), 3U);
-        RewritePTXAccessArg(call, /*ptr_arg_idx=*/2U, std::nullopt);
-      }
-      return call;
-    }
-
-    if (op->op.same_as(tl::ptx_stmatrix())) {
+    if (op->op.same_as(tl::ptx_ldmatrix()) ||
+        op->op.same_as(tl::ptx_stmatrix())) {
       is_ptx_ = true;
       Call call = StmtExprMutator::Mutate_(op, inplace_mode)
                       .ValueOrUnchanged(GetRef<Expr>(op))
@@ -2070,10 +1813,9 @@ private:
     bool require_padding_guard = false;
     if (auto padding_guard_anno =
             op->annotations.Get(attr::kParallelLoopRequiresPaddingGuard)) {
-      if (auto b = padding_guard_anno.value().try_cast<bool>()) {
-        require_padding_guard = *b;
-      } else if (const auto *imm = padding_guard_anno.value().as<IntImmObj>()) {
-        require_padding_guard = IntImmVal(imm) != 0;
+      if (auto parsed = tl::TryGetBoolAnnotation(
+              op->annotations, attr::kParallelLoopRequiresPaddingGuard)) {
+        require_padding_guard = *parsed;
       } else {
         LOG(WARNING) << "Loop annotation `"
                      << attr::kParallelLoopRequiresPaddingGuard
@@ -2137,13 +1879,6 @@ private:
     // async-copy post-processing for lowered parallel loops.
     StampSubtreeSpans(lowered, op->loc);
     return lowered;
-  }
-
-  Range CurrentThreadBounds() const {
-    if (!region_thread_scope_stack_.empty()) {
-      return region_thread_scope_stack_.back().thread_bounds;
-    }
-    return ComputeThreadBounds(thread_binding_, *analyzer_);
   }
 
   // Logical thread index handed to lowering helpers: the real threadIdx.x

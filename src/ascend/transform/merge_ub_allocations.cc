@@ -532,23 +532,7 @@ public:
   tirx::Function Extract(tirx::Function func) {
     if (func->attrs.defined()) {
       Map<String, Any> dict = func->attrs->dict;
-      bool changed = false;
-      if (auto val = dict.Get(kBufferAddresses)) {
-        ConsumeAddresses(val.value());
-        dict.erase(kBufferAddresses);
-        changed = true;
-      }
-      if (auto val = dict.Get(kAivStorageMap)) {
-        ConsumeAivStorageMap(val.value());
-        dict.erase(kAivStorageMap);
-        changed = true;
-      }
-      if (auto val = dict.Get(kBufferAliasMap)) {
-        ConsumeAliasMap(val.value());
-        dict.erase(kBufferAliasMap);
-        changed = true;
-      }
-      if (changed) {
+      if (ConsumeContractFromDict(&dict)) {
         func.CopyOnWrite()->attrs = DictAttrs(std::move(dict));
       }
     }
@@ -611,6 +595,26 @@ private:
     found_contract_ = true;
   }
 
+  bool ConsumeContractFromDict(Map<String, Any> *dict) {
+    bool changed = false;
+    if (auto val = dict->Get(kBufferAddresses)) {
+      ConsumeAddresses(val.value());
+      dict->erase(kBufferAddresses);
+      changed = true;
+    }
+    if (auto val = dict->Get(kAivStorageMap)) {
+      ConsumeAivStorageMap(val.value());
+      dict->erase(kAivStorageMap);
+      changed = true;
+    }
+    if (auto val = dict->Get(kBufferAliasMap)) {
+      ConsumeAliasMap(val.value());
+      dict->erase(kBufferAliasMap);
+      changed = true;
+    }
+    return changed;
+  }
+
   UnchangedOr<Stmt> Mutate_(const RegionStmtObj *op, InplaceMode mode) final {
     auto res = StmtExprMutator::Mutate_(op, mode);
     const bool body_unchanged = res.IsUnchanged();
@@ -619,23 +623,7 @@ private:
                             .as_or_throw<RegionStmt>();
     if (region->attrs.defined()) {
       Map<String, Any> dict = region->attrs->dict;
-      bool changed = false;
-      if (auto val = dict.Get(kBufferAddresses)) {
-        ConsumeAddresses(val.value());
-        dict.erase(kBufferAddresses);
-        changed = true;
-      }
-      if (auto val = dict.Get(kAivStorageMap)) {
-        ConsumeAivStorageMap(val.value());
-        dict.erase(kAivStorageMap);
-        changed = true;
-      }
-      if (auto val = dict.Get(kBufferAliasMap)) {
-        ConsumeAliasMap(val.value());
-        dict.erase(kBufferAliasMap);
-        changed = true;
-      }
-      if (changed) {
+      if (ConsumeContractFromDict(&dict)) {
         region.CopyOnWrite()->attrs = DictAttrs(std::move(dict));
         return Stmt(std::move(region));
       }
@@ -677,9 +665,9 @@ tirx::Function MergeUBAllocations(tirx::Function func, int align_bytes,
   if (extractor->Addresses().has_value()) {
     std::unordered_map<std::string, BufferAddresses> scope_addresses;
     for (const auto &[storage, address] : extractor->Addresses().value()) {
-      auto scope_opt = GetVarScope(storage.get());
+      auto scope_opt = GetVarMemoryScope(storage.get());
       ICHECK(scope_opt.has_value()) << "Missing storage scope for " << storage;
-      const String scope_str = scope_opt.value();
+      const String scope_str = scope_opt.value().name();
       std::string scope(scope_str.data(), scope_str.size());
       placed_scopes.insert(scope);
       scope_addresses[scope].Set(storage, address);

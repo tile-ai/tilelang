@@ -1,6 +1,6 @@
 /*!
- * ile tl/cuda/op/builtin.cc
- * rief Registration of CUDA-specific TileLang intrinsic Ops.
+ * \file tl/cuda/op/builtin.cc
+ * \brief Registration of CUDA-specific TileLang intrinsic Ops.
  */
 
 #include "builtin.h"

@@ -53,6 +53,7 @@
 #include "./auto_schedule/scheduled_tir.h"
 #include "ascend/transform/buffer_addresses.h"
 #include "ascend/transform/buffer_alias.h"
+#include "ascend/transform/storage_attr_remap.h"
 #include "layout/layout.h"
 #include "op/builtin.h"
 #include "op/tl_ops.h"
@@ -196,6 +197,22 @@ public:
     expanded_buffers_.insert(expanded);
     storage_roots_.emplace(expanded, root);
     return expanded;
+  }
+
+  Map<Var, Var> BuildVarRemap() {
+    // Ensure every versioned storage root has a materialized remap entry even
+    // if it only appears in RegionStmt/For annotations.
+    for (const auto &[storage, _] : storage_versions_) {
+      (void)_;
+      if (auto tv = storage.as<TensorVar>()) {
+        Resolve(*tv);
+      }
+    }
+    Map<Var, Var> vmap;
+    for (const auto &[old_tv, new_tv] : buffer_remap_) {
+      vmap.Set(old_tv, new_tv);
+    }
+    return vmap;
   }
 
 private:
@@ -427,18 +444,19 @@ private:
   ffi::UnchangedOr<PrimExpr> Mutate_(const TensorLoadObj *op,
                                      ffi::InplaceMode mode) final {
     auto base = StmtExprMutator::Mutate_(op, mode);
+    const bool base_unchanged = base.IsUnchanged();
     TensorLoad load = std::move(base)
                           .ValueOrUnchanged(GetRef<PrimExpr>(op))
                           .as_or_throw<TensorLoad>();
     auto tv = load->source.as<TensorVar>();
     if (!tv.has_value()) {
-      return base.IsUnchanged()
+      return base_unchanged
                  ? ffi::UnchangedOr<PrimExpr>(ffi::Unchanged())
                  : ffi::UnchangedOr<PrimExpr>(PrimExpr(std::move(load)));
     }
     const MultiBufferInfo *info = FindPlanInfo(*tv);
     if (!info || !info->NeedsVersionDimension()) {
-      return base.IsUnchanged()
+      return base_unchanged
                  ? ffi::UnchangedOr<PrimExpr>(ffi::Unchanged())
                  : ffi::UnchangedOr<PrimExpr>(PrimExpr(std::move(load)));
     }
@@ -454,20 +472,19 @@ private:
   ffi::UnchangedOr<Stmt> Mutate_(const TensorStoreObj *op,
                                  ffi::InplaceMode mode) final {
     auto base = StmtExprMutator::Mutate_(op, mode);
+    const bool base_unchanged = base.IsUnchanged();
     TensorStore store = std::move(base)
                             .ValueOrUnchanged(GetRef<Stmt>(op))
                             .as_or_throw<TensorStore>();
     auto tv = store->dest.as<TensorVar>();
     if (!tv.has_value()) {
-      return base.IsUnchanged()
-                 ? ffi::UnchangedOr<Stmt>(ffi::Unchanged())
-                 : ffi::UnchangedOr<Stmt>(Stmt(std::move(store)));
+      return base_unchanged ? ffi::UnchangedOr<Stmt>(ffi::Unchanged())
+                            : ffi::UnchangedOr<Stmt>(Stmt(std::move(store)));
     }
     const MultiBufferInfo *info = FindPlanInfo(*tv);
     if (!info || !info->NeedsVersionDimension()) {
-      return base.IsUnchanged()
-                 ? ffi::UnchangedOr<Stmt>(ffi::Unchanged())
-                 : ffi::UnchangedOr<Stmt>(Stmt(std::move(store)));
+      return base_unchanged ? ffi::UnchangedOr<Stmt>(ffi::Unchanged())
+                            : ffi::UnchangedOr<Stmt>(Stmt(std::move(store)));
     }
     TensorVar versioned = buffers_->Resolve(*tv);
     ffi::Array<PrimExpr> indices;
@@ -482,18 +499,19 @@ private:
   ffi::UnchangedOr<Expr> Mutate_(const TensorRegionObj *op,
                                  ffi::InplaceMode mode) final {
     auto base = StmtExprMutator::Mutate_(op, mode);
+    const bool base_unchanged = base.IsUnchanged();
     TensorRegion reg = std::move(base)
                            .ValueOrUnchanged(GetRef<Expr>(op))
                            .as_or_throw<TensorRegion>();
     auto tv = reg->source.as<TensorVar>();
     if (!tv.has_value()) {
-      return base.IsUnchanged() ? ffi::UnchangedOr<Expr>(ffi::Unchanged())
-                                : ffi::UnchangedOr<Expr>(Expr(std::move(reg)));
+      return base_unchanged ? ffi::UnchangedOr<Expr>(ffi::Unchanged())
+                            : ffi::UnchangedOr<Expr>(Expr(std::move(reg)));
     }
     const MultiBufferInfo *info = FindPlanInfo(*tv);
     if (!info || !info->NeedsVersionDimension()) {
-      return base.IsUnchanged() ? ffi::UnchangedOr<Expr>(ffi::Unchanged())
-                                : ffi::UnchangedOr<Expr>(Expr(std::move(reg)));
+      return base_unchanged ? ffi::UnchangedOr<Expr>(ffi::Unchanged())
+                            : ffi::UnchangedOr<Expr>(Expr(std::move(reg)));
     }
     TensorVar versioned = buffers_->Resolve(*tv);
     bool broadcast = IsBroadcastFill(*tv);
@@ -510,6 +528,17 @@ private:
     return Expr(TensorRegion(versioned, std::move(ranges), reg->ty, reg->loc));
   }
 
+  static Stmt RebuildDeclTensorBind(const TensorVar &rewritten_tv,
+                                    const CallObj *call, const Expr &new_ptr,
+                                    const Location &loc) {
+    ffi::Array<Expr> new_args = call->args;
+    new_args.Set(0, new_ptr);
+    TensorType new_tt = rewritten_tv.ty();
+    Call new_call(new_tt, call->op, std::move(new_args), call->attrs, {new_tt},
+                  call->loc);
+    return Stmt(Bind(rewritten_tv, std::move(new_call), loc));
+  }
+
   ffi::UnchangedOr<Stmt> Mutate_(const BindObj *op,
                                  ffi::InplaceMode mode) final {
     if (const auto *call = op->value.as<CallObj>()) {
@@ -517,13 +546,9 @@ private:
         if (auto tv = op->var.as<TensorVar>()) {
           TensorVar rewritten_tv = buffers_->Resolve(*tv);
           if (!rewritten_tv.same_as(*tv)) {
-            Expr new_ptr = RewriteDeclTensorPtrExpr(call->args[0], buffers_);
-            ffi::Array<Expr> new_args = call->args;
-            new_args.Set(0, new_ptr);
-            TensorType new_tt = rewritten_tv.ty();
-            Call new_call(new_tt, call->op, std::move(new_args), call->attrs,
-                          {new_tt}, call->loc);
-            return Stmt(Bind(rewritten_tv, std::move(new_call), op->loc));
+            return RebuildDeclTensorBind(
+                rewritten_tv, call,
+                RewriteDeclTensorPtrExpr(call->args[0], buffers_), op->loc);
           }
         }
       }
@@ -535,48 +560,15 @@ private:
     if (const auto *call = bind->value.as<CallObj>()) {
       if (call->op.same_as(tirx::decl_tensor_op()) && !call->args.empty()) {
         if (auto tv = bind->var.as<TensorVar>()) {
-          TensorVar rewritten_tv = buffers_->Resolve(*tv);
           Expr new_ptr = RewriteDeclTensorPtrExpr(call->args[0], buffers_);
-          if (!rewritten_tv.same_as(*tv) || !new_ptr.same_as(call->args[0])) {
-            ffi::Array<Expr> new_args = call->args;
-            new_args.Set(0, new_ptr);
-            TensorType new_tt = rewritten_tv.ty();
-            Call new_call(new_tt, call->op, std::move(new_args), call->attrs,
-                          {new_tt}, call->loc);
-            return Stmt(Bind(rewritten_tv, std::move(new_call), bind->loc));
+          if (!new_ptr.same_as(call->args[0])) {
+            return RebuildDeclTensorBind(*tv, call, new_ptr, bind->loc);
           }
         }
       }
     }
     return base_unchanged ? ffi::UnchangedOr<Stmt>(ffi::Unchanged())
                           : ffi::UnchangedOr<Stmt>(Stmt(std::move(bind)));
-  }
-
-  ffi::UnchangedOr<Stmt> Mutate_(const RegionStmtObj *op,
-                                 ffi::InplaceMode mode) final {
-    auto base = StmtExprMutator::Mutate_(op, mode);
-    RegionStmt reg = std::move(base)
-                         .ValueOrUnchanged(GetRef<Stmt>(op))
-                         .as_or_throw<RegionStmt>();
-    if (!reg->attrs.defined()) {
-      return base.IsUnchanged() ? ffi::UnchangedOr<Stmt>(ffi::Unchanged())
-                                : ffi::UnchangedOr<Stmt>(Stmt(std::move(reg)));
-    }
-    bool ann_changed = false;
-    ffi::Map<ffi::String, ffi::Any> new_dict = tl::MutateAnnotationsMapWith(
-        reg->attrs->dict,
-        [this, mode](const Expr &e) {
-          return Mutate(e, mode).ValueOrUnchanged(e);
-        },
-        [](const Var &) -> ffi::Optional<Var> { return std::nullopt; },
-        &ann_changed);
-    if (!ann_changed) {
-      return base.IsUnchanged() ? ffi::UnchangedOr<Stmt>(ffi::Unchanged())
-                                : ffi::UnchangedOr<Stmt>(Stmt(std::move(reg)));
-    }
-    return Stmt(RegionStmt(reg->op, reg->args, reg->body_params,
-                           DictAttrs(std::move(new_dict)), reg->body,
-                           reg->result_vars, reg->loc));
   }
 
   ffi::UnchangedOr<Stmt> Mutate_(const ForObj *op,
@@ -692,23 +684,6 @@ void RewriteScheduledTree(std::vector<std::shared_ptr<IRStructure>> *nodes,
   }
 }
 
-Layout ExpandLayoutToBuffer(const TensorVar &layout_buffer,
-                            const TensorVar &target_buffer,
-                            const Layout &layout) {
-  if (!layout.defined() ||
-      target_buffer.shape().size() < layout_buffer.shape().size()) {
-    return Layout();
-  }
-  size_t leading_ndim =
-      target_buffer.shape().size() - layout_buffer.shape().size();
-  if (leading_ndim == 0)
-    return layout;
-  ffi::Array<PrimExpr> leading_shape;
-  for (size_t i = 0; i < leading_ndim; ++i)
-    leading_shape.push_back(target_buffer.shape()[i]);
-  return layout->Expand(leading_shape);
-}
-
 class AllocationRewriter : public StmtExprMutator {
 public:
   using StmtExprMutator::Mutate;
@@ -757,37 +732,14 @@ private:
     return StmtExprMutator::Mutate_(op, mode);
   }
 
-  Var RemapVar(const Var &var) const {
-    if (auto tv = var.as<TensorVar>()) {
-      return buffers_->Resolve(*tv);
-    }
-    return var;
-  }
-
   ffi::UnchangedOr<Stmt> Mutate_(const ForObj *op,
                                  ffi::InplaceMode mode) final {
     auto base = StmtExprMutator::Mutate_(op, mode);
     const bool base_unchanged = base.IsUnchanged();
     For loop =
         std::move(base).ValueOrUnchanged(GetRef<Stmt>(op)).as_or_throw<For>();
-    if (auto value = loop->annotations.Get(kMultiBufferEligible)) {
-      if (auto eligible = value.value().try_cast<ffi::Array<Var>>()) {
-        ffi::Array<Var> rewritten_eligible;
-        rewritten_eligible.reserve(eligible.value().size());
-        bool sub_changed = false;
-        for (const Var &var : eligible.value()) {
-          Var remapped = RemapVar(var);
-          if (!remapped.same_as(var)) {
-            sub_changed = true;
-          }
-          rewritten_eligible.push_back(std::move(remapped));
-        }
-        if (sub_changed) {
-          loop.CopyOnWrite()->annotations.Set(kMultiBufferEligible,
-                                              std::move(rewritten_eligible));
-          return Stmt(std::move(loop));
-        }
-      }
+    if (RemapMultiBufferEligibleAttr(&loop, buffers_->BuildVarRemap())) {
+      return Stmt(std::move(loop));
     }
     return base_unchanged ? ffi::UnchangedOr<Stmt>(ffi::Unchanged())
                           : ffi::UnchangedOr<Stmt>(Stmt(std::move(loop)));
@@ -795,13 +747,14 @@ private:
 
   ffi::UnchangedOr<Stmt> Mutate_(const RegionStmtObj *op,
                                  ffi::InplaceMode mode) final {
-    auto base = StmtExprMutator::Mutate_(op, mode);
+    auto base = MutateRegionStmtWithoutAttrs(this, op, mode);
+    const bool base_unchanged = base.IsUnchanged();
     RegionStmt reg = std::move(base)
                          .ValueOrUnchanged(GetRef<Stmt>(op))
                          .as_or_throw<RegionStmt>();
     if (!reg->attrs.defined()) {
-      return base.IsUnchanged() ? ffi::UnchangedOr<Stmt>(ffi::Unchanged())
-                                : ffi::UnchangedOr<Stmt>(Stmt(std::move(reg)));
+      return base_unchanged ? ffi::UnchangedOr<Stmt>(ffi::Unchanged())
+                            : ffi::UnchangedOr<Stmt>(Stmt(std::move(reg)));
     }
     ffi::Map<ffi::String, ffi::Any> attrs = reg->attrs->dict;
     bool changed = false;
@@ -816,7 +769,7 @@ private:
           TensorVar expanded = buffers_->Resolve(buffer);
           if (!expanded.same_as(buffer)) {
             rewritten_layouts.Set(
-                expanded, ExpandLayoutToBuffer(buffer, expanded, layout));
+                expanded, tl::ExpandLayoutToMatchBuffer(layout, expanded));
             layout_changed = true;
           } else {
             rewritten_layouts.Set(buffer, layout);
@@ -834,7 +787,7 @@ private:
             TensorVar expanded = buffers_->Resolve(*buffer);
             if (!expanded.same_as(*buffer)) {
               rewritten_layouts.Set(
-                  expanded, ExpandLayoutToBuffer(*buffer, expanded, layout));
+                  expanded, tl::ExpandLayoutToMatchBuffer(layout, expanded));
               layout_changed = true;
             } else {
               rewritten_layouts.Set(var, layout);
@@ -850,157 +803,15 @@ private:
       }
     }
 
-    if (auto value = attrs.Get(kManualMultiBuffer)) {
-      BufferVersionMap rewritten_versions;
-      bool sub_changed = false;
-      for (const auto &[storage, versions] :
-           value.value().cast<BufferVersionMap>()) {
-        Var remapped = RemapVar(storage);
-        if (!remapped.same_as(storage)) {
-          sub_changed = true;
-        }
-        if (auto existing = rewritten_versions.Get(remapped)) {
-          ICHECK_EQ(existing.value(), versions)
-              << "Conflicting physical buffer version counts for " << remapped;
-        } else {
-          rewritten_versions.Set(std::move(remapped), versions);
-        }
-      }
-      if (sub_changed) {
-        attrs.Set(kManualMultiBuffer, std::move(rewritten_versions));
-        changed = true;
-      }
-    }
-
-    if (auto value = attrs.Get(kBufferAliasMap)) {
-      BufferAliasMap aliases = value.value().cast<BufferAliasMap>();
-      ffi::Map<Var, Var> storage_remap;
-      bool sub_changed = false;
-      for (const auto &kv : aliases) {
-        const Var &storage = kv.first;
-        Var remapped = RemapVar(storage);
-        if (!remapped.same_as(storage)) {
-          storage_remap.Set(storage, remapped);
-          sub_changed = true;
-        }
-      }
-      if (sub_changed) {
-        attrs.Set(kBufferAliasMap, RemapBufferAliasMap(aliases, storage_remap));
-        changed = true;
-      }
-    }
-
-    if (auto value = attrs.Get(kBufferAddresses)) {
-      BufferAddresses addresses = ParseBufferAddresses(value.value());
-      ffi::Map<Var, Var> storage_remap;
-      bool sub_changed = false;
-      for (const auto &kv : addresses) {
-        const Var &storage = kv.first;
-        Var remapped = RemapVar(storage);
-        if (!remapped.same_as(storage)) {
-          storage_remap.Set(storage, remapped);
-          sub_changed = true;
-        }
-      }
-      if (sub_changed) {
-        attrs.Set(kBufferAddresses,
-                  RemapBufferAddresses(addresses, storage_remap));
-        changed = true;
-      }
-    }
-
-    if (auto value = attrs.Get(kAivStorageMap)) {
-      AivStorageMap rewritten_aiv;
-      bool sub_changed = false;
-      for (const auto &[storage, sid] : value.value().cast<AivStorageMap>()) {
-        Var remapped = RemapVar(storage);
-        if (!remapped.same_as(storage)) {
-          sub_changed = true;
-        }
-        rewritten_aiv.Set(std::move(remapped), sid);
-      }
-      if (sub_changed) {
-        attrs.Set(kAivStorageMap, std::move(rewritten_aiv));
-        changed = true;
-      }
-    }
-
-    if (auto value = attrs.Get(kL0SFBindings)) {
-      L0SFBindings rewritten_bindings;
-      bool sub_changed = false;
-      for (const auto &[sf, data] : value.value().cast<L0SFBindings>()) {
-        Var remapped_sf = RemapVar(sf);
-        Var remapped_data = RemapVar(data);
-        if (!remapped_sf.same_as(sf) || !remapped_data.same_as(data)) {
-          sub_changed = true;
-        }
-        rewritten_bindings.Set(std::move(remapped_sf),
-                               std::move(remapped_data));
-      }
-      if (sub_changed) {
-        attrs.Set(kL0SFBindings, std::move(rewritten_bindings));
-        changed = true;
-      }
-    }
-
-    if (auto value = attrs.Get(kDtypeTagsAttr)) {
-      Map<Var, ffi::String> rewritten_tags;
-      bool sub_changed = false;
-      for (const auto &[var, tag] :
-           value.value().cast<Map<Var, ffi::String>>()) {
-        Var remapped = RemapVar(var);
-        if (!remapped.same_as(var)) {
-          sub_changed = true;
-        }
-        rewritten_tags.Set(std::move(remapped), tag);
-      }
-      if (sub_changed) {
-        attrs.Set(kDtypeTagsAttr, std::move(rewritten_tags));
-        changed = true;
-      }
-    }
-
-    if (auto value = attrs.Get(attr::kSafeValueMap)) {
-      Map<Var, PrimExpr> rewritten_safe;
-      bool sub_changed = false;
-      for (const auto &[var, expr] : value.value().cast<Map<Var, PrimExpr>>()) {
-        Var remapped = RemapVar(var);
-        if (!remapped.same_as(var)) {
-          sub_changed = true;
-        }
-        rewritten_safe.Set(std::move(remapped), expr);
-      }
-      if (sub_changed) {
-        attrs.Set(attr::kSafeValueMap, std::move(rewritten_safe));
-        changed = true;
-      }
-    }
-
-    if (auto value = attrs.Get(attr::kNonRestrictParams)) {
-      ffi::Array<Var> rewritten_params;
-      bool sub_changed = false;
-      auto params = value.value().cast<ffi::Array<Var>>();
-      rewritten_params.reserve(params.size());
-      for (const Var &var : params) {
-        Var remapped = RemapVar(var);
-        if (!remapped.same_as(var)) {
-          sub_changed = true;
-        }
-        rewritten_params.push_back(std::move(remapped));
-      }
-      if (sub_changed) {
-        attrs.Set(attr::kNonRestrictParams, std::move(rewritten_params));
-        changed = true;
-      }
-    }
+    changed |= RemapAscendStorageAttrs(&attrs, buffers_->BuildVarRemap());
 
     if (changed) {
       return Stmt(RegionStmt(reg->op, reg->args, reg->body_params,
                              DictAttrs(std::move(attrs)), reg->body,
                              reg->result_vars, reg->loc));
     }
-    return base.IsUnchanged() ? ffi::UnchangedOr<Stmt>(ffi::Unchanged())
-                              : ffi::UnchangedOr<Stmt>(Stmt(std::move(reg)));
+    return base_unchanged ? ffi::UnchangedOr<Stmt>(ffi::Unchanged())
+                          : ffi::UnchangedOr<Stmt>(Stmt(std::move(reg)));
   }
 
   VersionedBufferRegistry *buffers_;

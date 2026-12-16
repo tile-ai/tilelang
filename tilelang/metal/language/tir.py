@@ -2,78 +2,17 @@
 
 from __future__ import annotations
 
-from tvm_tirx import ir
-from tvm_tirx.script.ir_builder import tirx as T_ib
+from tvm_tirx.backend.metal import script_namespace as _metal_script_namespace
 
 from tilelang.language.tir.exports import METAL_ONLY_TIR_EXPORTS
-from tilelang.language.tir.op import call_intrin as _call_intrin
+
+_METAL_NS = _metal_script_namespace()
 
 
-def make_filled_simdgroup_matrix(d, index, value, col=8, row=8):
-    """Metal simdgroup matrix fill intrinsic."""
-    return T_ib.evaluate(
-        _call_intrin(
-            "void",
-            ir.Op.get("tirx.metal.make_filled_simdgroup_matrix"),
-            d,
-            index,
-            value,
-            col,
-            row,
-        )
-    )
-
-
-def simdgroup_load(d, index, ptr, stride, col=8, row=8, transpose_matrix=False):
-    """Metal simdgroup matrix load intrinsic."""
-    return T_ib.evaluate(
-        _call_intrin(
-            "void",
-            ir.Op.get("tirx.metal.simdgroup_load"),
-            d,
-            index,
-            ptr,
-            stride,
-            col,
-            row,
-            transpose_matrix,
-        )
-    )
-
-
-def simdgroup_store(d, index, ptr, stride, col=8, row=8, transpose_matrix=False):
-    """Metal simdgroup matrix store intrinsic."""
-    return T_ib.evaluate(
-        _call_intrin(
-            "void",
-            ir.Op.get("tirx.metal.simdgroup_store"),
-            d,
-            index,
-            ptr,
-            stride,
-            col,
-            row,
-            transpose_matrix,
-        )
-    )
-
-
-def simdgroup_multiply_accumulate(d, index_d, a, index_a, b, index_b, c, index_c):
-    """Metal simdgroup matrix multiply-accumulate intrinsic."""
-    return T_ib.evaluate(
-        _call_intrin(
-            "void",
-            ir.Op.get("tirx.metal.simdgroup_multiply_accumulate"),
-            d,
-            index_d,
-            a,
-            index_a,
-            b,
-            index_b,
-            c,
-            index_c,
-        )
-    )
+def __getattr__(name: str):
+    if name in METAL_ONLY_TIR_EXPORTS:
+        return getattr(_METAL_NS, name)
+    raise AttributeError(f"module {__name__!r} has no attribute {name!r}")
 
 
 __all__ = tuple(sorted(METAL_ONLY_TIR_EXPORTS))

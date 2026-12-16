@@ -63,6 +63,7 @@
 #include "../cuda/op/builtin.h"
 #include "../op/builtin.h"
 #include "../op/utils.h"
+#include "common/access_ptr_utils.h"
 #include "common/assume.h"
 #include "common/attr.h"
 #include "common/stmt_attr_utils.h"
@@ -438,16 +439,6 @@ void SortDeviceParams(std::vector<Var> *params) {
   });
 }
 
-void FlattenAppendStmt(const Stmt &stmt, Array<Stmt> *out) {
-  if (const auto *seq = stmt.as<SeqStmtObj>()) {
-    for (const Stmt &s : seq->seq) {
-      FlattenAppendStmt(s, out);
-    }
-  } else {
-    out->push_back(stmt);
-  }
-}
-
 class HostDeviceSplitter : public StmtExprMutator {
 public:
   using StmtExprMutator::Mutate;
@@ -535,19 +526,8 @@ public:
     if (const auto *call = op->value.as<CallObj>();
         call != nullptr && call->op.same_as(tirx::decl_tensor_op()) &&
         !call->args.empty()) {
-      Expr base = call->args[0];
-      while (const auto *inner = base.as<CallObj>()) {
-        if ((inner->op.same_as(tirx::tensor_data_ptr_op()) ||
-             inner->op.same_as(tirx::reinterpret_op()) ||
-             inner->op.same_as(tirx::ptr_byte_offset_op())) &&
-            !inner->args.empty()) {
-          base = inner->args[0];
-        } else {
-          break;
-        }
-      }
-      if (const auto *src_var = base.as<VarObj>()) {
-        const VarObj *root = src_var;
+      if (auto src_var = ExtractPointerRootVar(call->args[0])) {
+        const VarObj *root = src_var.value().get();
         for (auto it = host_alias_origin_.find(root);
              it != host_alias_origin_.end();
              it = host_alias_origin_.find(root)) {
@@ -660,7 +640,7 @@ private:
                                          /*requires_runtime_check=*/true,
                                          check.message, check.loc));
     }
-    FlattenAppendStmt(host_call, &seq);
+    seq.push_back(host_call);
     return SeqStmt(std::move(seq));
   }
 
@@ -810,7 +790,7 @@ private:
                     {data_it->second}, std::nullopt, {kernel_tensor.ty()}),
                kernel_tensor->loc));
     }
-    FlattenAppendStmt(body, &device_stmts);
+    device_stmts.push_back(body);
     if (can_propagate_errors) {
       device_stmts.push_back(Return(success));
     }

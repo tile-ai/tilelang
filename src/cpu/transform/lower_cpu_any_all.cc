@@ -58,16 +58,6 @@ bool IsDenseTensor(const tirx::TensorVar &tensor) {
   return tensor.ty()->HasDefaultLayout();
 }
 
-void AppendFlattened(const Stmt &stmt, Array<Stmt> *out) {
-  if (const auto *seq = stmt.as<SeqStmtObj>()) {
-    for (const Stmt &s : seq->seq) {
-      AppendFlattened(s, out);
-    }
-  } else {
-    out->push_back(stmt);
-  }
-}
-
 class CPUAnyAllRewriter : public StmtExprMutator {
 public:
   using StmtExprMutator::Mutate;
@@ -100,9 +90,9 @@ public:
         Array<Stmt> flat;
         flat.reserve(pending_prefix_.size() + 1);
         for (const Stmt &s : pending_prefix_) {
-          AppendFlattened(s, &flat);
+          flat.push_back(s);
         }
-        AppendFlattened(stmt, &flat);
+        flat.push_back(stmt);
         pending_prefix_ = std::move(outer_prefix);
         return Any(Stmt(SeqStmt(std::move(flat))));
       }
@@ -111,26 +101,6 @@ public:
       return result;
     }
     return StmtExprMutator::Mutate(input, inplace_mode);
-  }
-
-  UnchangedOr<Stmt> Mutate_(const SeqStmtObj *op,
-                            InplaceMode inplace_mode) final {
-    Array<Stmt> new_seq;
-    new_seq.reserve(op->seq.size());
-    bool changed = false;
-    for (const Stmt &elem : op->seq) {
-      auto res = Mutate(elem, inplace_mode);
-      if (!res.UnchangedOrSameAs(elem)) {
-        changed = true;
-        AppendFlattened(std::move(res).ValueUnchecked(), &new_seq);
-      } else {
-        new_seq.push_back(elem);
-      }
-    }
-    if (!changed) {
-      return ffi::Unchanged();
-    }
-    return SeqStmt(std::move(new_seq), op->loc);
   }
 
   UnchangedOr<Stmt> Mutate_(const WhileObj *op,
@@ -156,7 +126,7 @@ public:
     Array<Stmt> new_body;
     new_body.reserve(condition_prefix.size() + 1 + body->seq.size());
     for (const Stmt &s : condition_prefix) {
-      AppendFlattened(s, &new_body);
+      new_body.push_back(s);
     }
     new_body.push_back(If(prim::Not(condition), SeqStmt({Break(op->loc)}),
                           std::nullopt, op->loc));

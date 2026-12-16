@@ -82,83 +82,6 @@ private:
   std::unordered_map<const ffi::Object *, std::optional<ffi::Any>> memo_;
 };
 
-// Compute per-VarObj tree occurrence counts in an expression DAG in O(|V| +
-// |E|), skipping TypeObj and VarObj::ty while counting multi-edges cleanly.
-class DefOccCounter : public tvm::ExprVisitor {
-public:
-  using tvm::ExprVisitor::Visit;
-  using tvm::ExprVisitor::Visit_;
-
-  static std::vector<std::pair<const VarObj *, int64_t>>
-  CountVarOccurrences(const PrimExpr &def, int64_t cap) {
-    auto counter = ffi::make_object<DefOccCounter>();
-    counter->Visit(def);
-    if (counter->nodes_.empty()) {
-      return {};
-    }
-    std::vector<int64_t> weight(counter->nodes_.size(), 0);
-    weight[0] = 1;
-    for (size_t i = counter->post_order_.size(); i > 0; --i) {
-      int u = counter->post_order_[i - 1];
-      int64_t w = weight[u];
-      if (w == 0) {
-        continue;
-      }
-      for (int v : counter->children_[u]) {
-        int64_t &dst = weight[v];
-        dst = (dst > cap - w) ? cap : (dst + w);
-      }
-    }
-    std::vector<std::pair<const VarObj *, int64_t>> out;
-    out.reserve(counter->vars_.size());
-    for (const auto &[id, var] : counter->vars_) {
-      out.emplace_back(var, weight[id]);
-    }
-    return out;
-  }
-
-  ffi::Optional<ffi::VisitInterrupt> Visit(ffi::AnyView value) final {
-    if (value.as<TypeObj>()) {
-      return std::nullopt;
-    }
-    const auto *obj = value.as<ffi::Object>();
-    if (obj == nullptr) {
-      return std::nullopt;
-    }
-    auto [it, inserted] = id_map_.emplace(obj, static_cast<int>(nodes_.size()));
-    int id = it->second;
-    if (!stack_.empty()) {
-      children_[stack_.back()].push_back(id);
-    }
-    if (!inserted) {
-      return std::nullopt;
-    }
-    nodes_.push_back(obj);
-    children_.emplace_back();
-    if (const auto *var = value.as<VarObj>()) {
-      vars_.emplace_back(id, var);
-      post_order_.push_back(id);
-      return std::nullopt;
-    }
-    stack_.push_back(id);
-    struct StackPop {
-      std::vector<int> &stack;
-      ~StackPop() { stack.pop_back(); }
-    } pop_guard{stack_};
-    auto res = tvm::ExprVisitor::Visit(value);
-    post_order_.push_back(id);
-    return res;
-  }
-
-private:
-  std::unordered_map<const ffi::Object *, int> id_map_;
-  std::vector<const ffi::Object *> nodes_;
-  std::vector<std::vector<int>> children_;
-  std::vector<int> post_order_;
-  std::vector<int> stack_;
-  std::vector<std::pair<int, const VarObj *>> vars_;
-};
-
 } // namespace
 
 PrimExpr SubstituteVar(const PrimExpr &expr, const VarObj *from, PrimExpr to) {
@@ -243,64 +166,26 @@ Optional<PrimExpr> ResolveIndexAliases(const PrimExpr &index,
   // budget is exceeded. Legal chains (plain var aliases, (i + x) - x
   // style cancellations) stay far below the budget and resolve quickly.
   constexpr int64_t kMaxNodes = 4096;
-  constexpr int64_t kBudgetCap = kMaxNodes + 1;
-  auto sat_add = [](int64_t a, int64_t b, int64_t cap) -> int64_t {
-    if (a >= cap || b >= cap) {
-      return cap;
-    }
-    return (a > cap - b) ? cap : (a + b);
-  };
-  auto sat_mul = [](int64_t a, int64_t b, int64_t cap) -> int64_t {
-    if (a <= 0 || b <= 0) {
-      return 0;
-    }
-    if (a >= cap || b >= cap) {
-      return cap;
-    }
-    return (a > cap / b) ? cap : (a * b);
-  };
-  auto count_nodes = [](const PrimExpr &expr) {
+  // Walk expanded tree nodes (no visited set) with an early cap at kMaxNodes +
+  // 1 so exponentially shared DAGs (x_k = x_{k-1} + x_{k-1}) are rejected in
+  // O(kMaxNodes) without undercounting repeated variables.
+  auto exceeds_node_budget = [](const PrimExpr &expr) {
     int64_t nodes = 0;
-    std::unordered_set<const ffi::Object *> visited;
+    bool exceeded = false;
     ffi::StructuralWalk<ffi::WalkOrder::kPreOrder>(
         expr,
-        [&](const ExprObj *node) -> ffi::Expected<ffi::WalkResult> {
-          if (!visited.insert(node).second) {
-            return ffi::WalkResult::Skip();
+        [&](const ExprObj *) -> ffi::Expected<ffi::WalkResult> {
+          if (++nodes > kMaxNodes) {
+            exceeded = true;
+            return ffi::WalkResult::Interrupt();
           }
-          ++nodes;
           return ffi::WalkResult::Advance();
         },
         [&](const TypeObj *) -> ffi::Expected<ffi::WalkResult> {
           return ffi::WalkResult::Skip();
         });
-    return nodes;
+    return exceeded;
   };
-  std::unordered_map<const VarObj *, int64_t> var_mult;
-  {
-    std::unordered_set<const ffi::Object *> visited;
-    ffi::StructuralWalk<ffi::WalkOrder::kPreOrder>(
-        index,
-        [&](const VarObj *var_obj) -> ffi::Expected<ffi::WalkResult> {
-          if (!visited.insert(var_obj).second) {
-            return ffi::WalkResult::Skip();
-          }
-          if (bind_env.count(GetRef<Var>(var_obj))) {
-            var_mult.emplace(var_obj, 1);
-          }
-          return ffi::WalkResult::Skip();
-        },
-        [&](const ExprObj *node) -> ffi::Expected<ffi::WalkResult> {
-          if (!visited.insert(node).second) {
-            return ffi::WalkResult::Skip();
-          }
-          return ffi::WalkResult::Advance();
-        },
-        [&](const TypeObj *) -> ffi::Expected<ffi::WalkResult> {
-          return ffi::WalkResult::Skip();
-        });
-  }
-  int64_t expanded_nodes = count_nodes(index);
   bool exhausted = true;
   std::function<bool(PrimExpr &, int)> resolve = [&](PrimExpr &expr,
                                                      int depth) -> bool {
@@ -341,39 +226,14 @@ Optional<PrimExpr> ResolveIndexAliases(const PrimExpr &index,
       exhausted = false;
       return false;
     }
-    int64_t m = 1;
-    if (auto it = var_mult.find(found); it != var_mult.end()) {
-      m = it->second;
-      var_mult.erase(it);
-    }
     expr = SubstituteVar(expr, found, def);
-    if (count_nodes(expr) > kMaxNodes) {
+    if (exceeds_node_budget(expr)) {
       std::ostringstream oss;
       oss << "bind alias resolution exceeded the expression-size budget ("
           << kMaxNodes
           << " nodes); the alias chain expands too much "
              "(e.g. doubling definitions like x = y + y)";
       throw PtoAnalysisError(oss.str());
-    }
-    int64_t def_nodes = count_nodes(def);
-    if (def_nodes > 1) {
-      expanded_nodes = sat_add(
-          expanded_nodes, sat_mul(m, def_nodes - 1, kBudgetCap), kBudgetCap);
-      if (expanded_nodes > kMaxNodes) {
-        std::ostringstream oss;
-        oss << "bind alias resolution exceeded the expression-size budget ("
-            << kMaxNodes
-            << " nodes); the alias chain expands too much "
-               "(e.g. doubling definitions like x = y + y)";
-        throw PtoAnalysisError(oss.str());
-      }
-    }
-    for (const auto &[u, occ] :
-         DefOccCounter::CountVarOccurrences(def, kBudgetCap)) {
-      if (bind_env.count(GetRef<Var>(u))) {
-        auto &entry = var_mult[u];
-        entry = sat_add(entry, sat_mul(m, occ, kBudgetCap), kBudgetCap);
-      }
     }
     return resolve(expr, depth + 1);
   };

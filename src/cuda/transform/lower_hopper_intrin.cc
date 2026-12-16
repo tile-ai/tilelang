@@ -28,6 +28,7 @@
 #include "op/builtin.h"
 #include "support/check.h"
 #include "support/prim_expr_utils.h"
+#include "transform/common/access_ptr_utils.h"
 
 namespace tvm {
 namespace tl {
@@ -264,30 +265,17 @@ private:
   };
 
   Optional<Var> ExtractBaseVar(const Expr &expr) const {
-    if (auto v = expr.as<Var>()) {
-      auto it = tensor_alias_source_.find(v.value().get());
-      if (it != tensor_alias_source_.end()) {
-        if (Optional<Var> root = ExtractBaseVar(it->second)) {
-          return root;
-        }
-      }
-      return v.value();
+    auto root = ExtractPointerRootVar(expr);
+    if (!root.has_value()) {
+      return std::nullopt;
     }
-    if (const auto *call = expr.as<CallObj>()) {
-      if ((call->op.same_as(tirx::tensor_data_ptr_op()) ||
-           call->op.same_as(tirx::address_of_op()) ||
-           call->op.same_as(tirx::reinterpret_op()) ||
-           call->op.same_as(tirx::ptr_byte_offset_op()) ||
-           call->op.same_as(tirx::handle_add_byte_offset_op()) ||
-           call->op.same_as(tl::access_ptr())) &&
-          !call->args.empty()) {
-        return ExtractBaseVar(call->args[0]);
+    auto it = tensor_alias_source_.find(root.value().get());
+    if (it != tensor_alias_source_.end()) {
+      if (Optional<Var> aliased = ExtractBaseVar(it->second)) {
+        return aliased;
       }
     }
-    if (const auto *load = expr.as<TensorLoadObj>()) {
-      return ExtractBaseVar(load->source);
-    }
-    return std::nullopt;
+    return root;
   }
 
   static Expr ReplaceBaseVarAddr(const Expr &expr, const Var &root_base_var) {

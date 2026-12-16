@@ -16,9 +16,7 @@ from tvm_tirx.target import Target
 
 from tilelang.env import env
 
-
-def py_str(x):
-    return x.decode("utf-8", errors="replace") if isinstance(x, (bytes, bytearray)) else str(x)
+from .cc import _py_str as py_str
 
 
 def find_bisheng_path() -> str:

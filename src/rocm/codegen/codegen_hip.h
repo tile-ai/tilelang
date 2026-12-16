@@ -84,15 +84,13 @@ public:
   void Dispatch_(const AssertStmtObj *op) final;
   void Dispatch_(const EvaluateObj *op) final;
 
-  // Override function emission for __grid_constant__, non-restrict, etc.
-  void AddFunction(const GlobalVar &gvar, const tirx::Function &f) final;
-  void PrintFunctionSignature(const ffi::String &function_name,
-                              const tirx::Function &func,
-                              std::ostream &os) final;
+  // Override parameter emission for __grid_constant__, non-restrict, etc.
+  void PrintFunctionParameters(const tirx::Function &func,
+                               std::ostream &os) final;
 
 protected:
   void EmitPreamble_(std::ostream &os) const final;
-  void ReserveKeywordsAsUnique_();
+  void ReserveKeywordsAsUnique() final;
   std::string GetBufferRef(const PrimType &t, const VarObj *buffer,
                            PrimExpr index) final;
   void PrintCallExtern(Type ret_type, ffi::String global_symbol,

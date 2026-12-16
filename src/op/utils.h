@@ -8,6 +8,7 @@
 
 #include "./operator.h"
 #include "cuda/stubs/cuda.h"
+#include "op/builtin.h"
 #include "op/tl_ops.h"
 #include "support/check.h"
 #include "support/prim_expr_utils.h"
@@ -84,46 +85,53 @@ TL_DLL Expr MakeAccessPtrFromRegion(const TensorRegion &region, int rw_mask,
 // Build a Form 1 tl.access_ptr(TensorLoad, 1, rw_mask) from a TensorLoad.
 TL_DLL Expr MakeAccessPtrFromBufferLoad(const TensorLoad &load, int rw_mask);
 
-// Substitute variables using a Map<Var, PrimExpr> with datatype legalization.
-inline PrimExpr SubstituteMap(const PrimExpr &expr,
-                              const ffi::Map<Var, PrimExpr> &vmap) {
-  return tirx::SubstituteWithDataTypeLegalization(
-      expr, [&](const Var &v) -> ffi::Optional<PrimExpr> {
-        if (auto it = vmap.find(v); it != vmap.end()) {
-          return (*it).second;
-        }
-        return std::nullopt;
-      });
+// Apply `tl.dtype_tags` from BlockAnnotations onto a cloned TileOperator node
+// whose class has a `dtype_tags_` member.
+template <typename NodeT>
+TileOperator
+ApplyDtypeTagsBlockAnnotations(TileOperator op,
+                               BlockAnnotations block_annotations) {
+  auto tags_opt = block_annotations.Get(kDtypeTagsAttr);
+  if (!tags_opt.has_value()) {
+    return op;
+  }
+  auto tags_map = tags_opt.value().try_cast<ffi::Map<Var, ffi::String>>();
+  if (!tags_map.has_value() || tags_map.value().empty()) {
+    return op;
+  }
+  TileOperator cloned = op->Clone();
+  auto *node = const_cast<NodeT *>(cloned.as<NodeT>());
+  ICHECK(node != nullptr);
+  node->dtype_tags_ = tags_map.value();
+  return cloned;
 }
 
-inline Stmt SubstituteMap(const Stmt &stmt,
-                          const ffi::Map<Var, PrimExpr> &vmap) {
-  return tirx::SubstituteWithDataTypeLegalization(
-      stmt, [&](const Var &v) -> ffi::Optional<PrimExpr> {
-        if (auto it = vmap.find(v); it != vmap.end()) {
-          return (*it).second;
-        }
-        return std::nullopt;
-      });
-}
-
-// Test whether any Var use in `expr` satisfies `pred(const VarObj*)`.
-template <typename FPred> bool UsesVar(const Expr &expr, FPred &&pred) {
-  bool found = false;
-  ffi::StructuralWalk<ffi::WalkOrder::kPreOrder>(
-      expr,
-      [&](const VarObj *var,
-          TVMFFIDefRegionKind kind) -> ffi::Expected<ffi::WalkResult> {
-        if (kind == kTVMFFIDefRegionKindNone) {
-          if (pred(var)) {
-            found = true;
-            return ffi::WalkResult::Interrupt();
-          }
-          return ffi::WalkResult::Skip();
-        }
-        return ffi::WalkResult::Advance();
-      });
-  return found;
+// Wrap a Python-lowered GEMM function body in a `tl.lexical_alloc_scope`
+// RegionStmt carrying the function's global_symbol as `name_hint`.
+inline Stmt WrapInLexicalAllocScope(const tirx::Function &prim_func) {
+  auto global_symbol = prim_func->GetAttr(tvm::attr::kGlobalSymbol);
+  ICHECK(global_symbol.has_value());
+  if (prim_func->body->size() == 1) {
+    if (auto region_stmt = prim_func->body[0].as<RegionStmt>()) {
+      if (region_stmt.value()->op.same_as(region_op::lexical_alloc_scope()) ||
+          region_stmt.value()->op.same_as(region_op::code_block())) {
+        ffi::Map<ffi::String, ffi::Any> merged =
+            region_stmt.value()->attrs->dict;
+        merged.Set("name_hint", global_symbol.value());
+        merged.Set(tl::attr::kLexicalAllocScope, IntImm::Int32(1));
+        return RegionStmt(
+            region_op::lexical_alloc_scope(), region_stmt.value()->args,
+            region_stmt.value()->body_params, DictAttrs(merged),
+            region_stmt.value()->body, region_stmt.value()->result_vars,
+            region_stmt.value()->loc);
+      }
+    }
+  }
+  ffi::Map<ffi::String, ffi::Any> scope_attrs;
+  scope_attrs.Set("name_hint", global_symbol.value());
+  scope_attrs.Set(tl::attr::kLexicalAllocScope, IntImm::Int32(1));
+  return RegionStmt(region_op::lexical_alloc_scope(), {}, {},
+                    DictAttrs(scope_attrs), prim_func->body);
 }
 
 // Unwrap a single-statement SeqStmt containing a For loop.
@@ -252,30 +260,30 @@ inline bool IsValidTMADtypePair(
                                   shared_tag);
 }
 
-// Valid dtype pairs for TMA global->shared copies.
-inline bool IsValidTMACopyDtypePair(
-    PrimType global_dtype, PrimType shared_dtype,
-    const ffi::Optional<ffi::String> &global_tag = std::nullopt,
-    const ffi::Optional<ffi::String> &shared_tag = std::nullopt) {
-  return IsValidTMALoadDtypePair(global_dtype, shared_dtype, global_tag,
-                                 shared_tag);
-}
-
 // True only for the supported TMA load transition from packed global FP4 to
 // unpacked shared FP4. The reverse store direction is not a valid TMA path.
-inline bool IsFP4UnpackLoad(const tirx::TensorVar &src,
-                            const tirx::TensorVar &dst,
-                            const ffi::Map<Var, ffi::String> &dtype_tags = {}) {
-  return IsGlobalBuffer(src) && IsSharedBuffer(dst) &&
-         IsFP4PackedToUnpackedStorageCopy(src.dtype(), dst.dtype(),
-                                          GetTensorDtypeTag(dtype_tags, dst));
-}
-
 inline bool IsFP4UnpackLoad(const tirx::TensorVar &src,
                             const tirx::TensorVar &dst,
                             const ffi::Optional<ffi::String> &dst_tag) {
   return IsGlobalBuffer(src) && IsSharedBuffer(dst) &&
          IsFP4PackedToUnpackedStorageCopy(src.dtype(), dst.dtype(), dst_tag);
+}
+
+inline std::pair<PrimType, ffi::Optional<ffi::String>>
+ParseDtypeAndTag(const ffi::AnyView &arg) {
+  if (auto s = arg.try_cast<ffi::String>()) {
+    if (s.value() == kFloat4E2M1UnpackedTag) {
+      return {PrimType::UInt(8), ffi::String(kFloat4E2M1UnpackedTag)};
+    }
+    if (s.value() == kTFloat32Tag) {
+      return {PrimType::Float(32), ffi::String(kTFloat32Tag)};
+    }
+    return {PrimType(ffi::StringToDLDataType(s.value())), std::nullopt};
+  }
+  if (auto pt = arg.try_cast<PrimType>()) {
+    return {pt.value(), std::nullopt};
+  }
+  return {arg.cast<PrimType>(), std::nullopt};
 }
 
 } // namespace tl

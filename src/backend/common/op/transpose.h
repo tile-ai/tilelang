@@ -13,21 +13,12 @@
 #include "op/parallel.h"
 #include "op/transpose.h"
 #include "op/utils.h"
+#include "transform/common/loop_fusion_utils.h"
+#include "transform/loop_partition.h"
+#include "transform/loop_vectorize.h"
 
 namespace tvm {
 namespace tl {
-
-// Forward declarations for transform/ helpers (declared without default
-// arguments to remain compatible with src/transform/loop_partition.h and
-// src/transform/loop_vectorize.h).
-For VectorizeLoop(const For &loop, const LayoutMap &layout_map,
-                  int vectorize_hint, ffi::Optional<Target> target);
-Stmt LowerParallelLoop(For loop, const Fragment &loop_layout,
-                       PrimExpr thread_index, const AnalyzerContext *analyzer,
-                       const LayoutMap &layout_map,
-                       ffi::Optional<PrimExpr> predicate, bool parallel_loop,
-                       bool require_padding_guard,
-                       ffi::Optional<Target> target);
 
 namespace backend {
 
@@ -38,7 +29,7 @@ struct Transpose {
                     AnalyzerContext *analyzer) {
     bool is_cpu_target = lower_args.target->GetTargetDeviceType() == kDLCPU;
     For simt_loop = op.MakeSIMTLoop(analyzer);
-    For fused_loop = FuseParallelLoops(simt_loop).as_or_throw<For>();
+    For fused_loop = ParallelLoopFuser::Fuse(simt_loop).as_or_throw<For>();
 
     if (is_cpu_target || IsLocalBuffer(op.src) || IsLocalBuffer(op.dst)) {
       return VectorizeLoop(fused_loop, lower_args.layout_map,

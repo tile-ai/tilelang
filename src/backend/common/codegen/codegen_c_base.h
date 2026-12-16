@@ -80,7 +80,7 @@ public:
   virtual void InitFuncState(const Function &f);
 
   bool RegisterFunctionName(const GlobalVar &gvar, const Function &func);
-  void PrintFunctionParameters(const Function &func, std::ostream &os);
+  virtual void PrintFunctionParameters(const Function &func, std::ostream &os);
 
   // Expression visitors
   void Dispatch_(const VarObj *op, std::ostream &os) override;
@@ -182,7 +182,7 @@ protected:
   void RegisterHandleTypeFromPointer(const tvm::Var &var, const Expr *value);
   void PrintSSAAssign(const std::string &target, const std::string &src,
                       const Type &t) override;
-  void ReserveKeywordsAsUnique();
+  virtual void ReserveKeywordsAsUnique();
 
   bool IsVolatile(const VarObj *buf_var) const {
     return volatile_buf_.count(buf_var) != 0;
@@ -239,7 +239,7 @@ public:
     in_function_ = true;
   }
 
-  void Dispatch(const Stmt &n) override {
+  void Dispatch(const Stmt &n) final {
     Location saved_enclosing = enclosing_loc_;
     if (line_directive_level_ >= kPerLineLevel) {
       if (ExtractSourceLoc_(n->loc) != nullptr) {
@@ -266,7 +266,7 @@ public:
     }
   }
 
-  std::string Finish() override {
+  std::string Finish() final {
     line_anchoring_buf_.Restore();
     std::ostringstream code;
     code << preamble_stream_.str();

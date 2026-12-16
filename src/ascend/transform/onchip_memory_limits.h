@@ -9,18 +9,17 @@
 #ifndef TVM_TL_ASCEND_TRANSFORM_ONCHIP_MEMORY_LIMITS_H_
 #define TVM_TL_ASCEND_TRANSFORM_ONCHIP_MEMORY_LIMITS_H_
 
+#include <tvm/ffi/extra/structural_visit.h>
 #include <tvm/ffi/optional.h>
 #include <tvm/target/target.h>
 #include <tvm/tirx/stmt.h>
-#include <tvm/tirx/stmt_functor.h>
 
 #include <cstdint>
 #include <optional>
 #include <string>
 
 #include "ascend/target_utils.h"
-#include "transform/common/attr.h"
-#include "transform/common/stmt_attr_utils.h"
+#include "ascend/transform/vf_regions.h"
 
 namespace tvm {
 namespace tl {
@@ -35,28 +34,17 @@ struct OnChipMemoryPoolSpec {
 
 // SIMT_VF (asc_vf_call) reserves 32 KiB of the usable Unified Buffer for its
 // data cache, after compiler reservations are applied. SIMD_VF does not.
-// vf_regions.h's IsVFRegion also matches SIMD_VF, so it is not a substitute
-// for this detector.
-class SimtVFDetector : public tirx::StmtExprVisitor {
-public:
-  bool found = false;
-
-  ffi::Optional<ffi::VisitInterrupt> Visit_(const RegionStmtObj *op) final {
-    if (op->op.same_as(tl::region_op::code_block())) {
-      if (auto bname = op->attrs->dict.Get(tl::kBlockNameAttr);
-          bname.has_value() && bname.value().cast<ffi::String>() == "SIMT_VF") {
-        found = true;
-        return ffi::VisitInterrupt{};
-      }
-    }
-    return tirx::StmtExprVisitor::Visit_(op);
-  }
-};
-
 inline bool HasSimtVF(const Stmt &stmt) {
-  auto detector = ffi::make_object<SimtVFDetector>();
-  detector->Visit(stmt);
-  return detector->found;
+  bool found = false;
+  ffi::StructuralWalk<ffi::WalkOrder::kPreOrder>(
+      stmt, [&](const RegionStmtObj *op) -> ffi::Expected<ffi::WalkResult> {
+        if (IsSimtVFRegion(op)) {
+          found = true;
+          return ffi::WalkResult::Interrupt();
+        }
+        return ffi::WalkResult::Advance();
+      });
+  return found;
 }
 
 /*!

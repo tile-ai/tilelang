@@ -96,51 +96,33 @@ bool UpdateExpandedLayoutMapForRemappedAllocs(
     return false;
   }
 
-  // Handle Map<TensorVar, Layout> and Map<Var, Layout> uniformly.
+  auto remap_layout_map = [&](auto layout_map) -> bool {
+    std::unordered_set<const VarObj *> visited;
+    bool changed = false;
+    for (const auto &[old_buffer, new_buffer] : remapped_allocs) {
+      if (!visited.insert(old_buffer.get()).second ||
+          !layout_map.count(old_buffer)) {
+        continue;
+      }
+      Layout layout = layout_map[old_buffer];
+      Layout expanded = ExpandAnnotatedLayoutForMultiVersionedBuffer(
+          layout, old_buffer, new_buffer);
+      layout_map.erase(old_buffer);
+      layout_map.Set(new_buffer, expanded.defined() ? expanded : layout);
+      changed = true;
+    }
+    if (changed) {
+      annotations->Set(attr::kLayoutMap, std::move(layout_map));
+    }
+    return changed;
+  };
+
   if (auto lm_tv = layout_map_ref.value().try_cast<Map<TensorVar, Layout>>()) {
-    Map<TensorVar, Layout> updated = lm_tv.value();
-    std::unordered_set<const VarObj *> visited;
-    bool changed = false;
-    for (const auto &[old_buffer, new_buffer] : remapped_allocs) {
-      if (!visited.insert(old_buffer.get()).second ||
-          !updated.count(old_buffer)) {
-        continue;
-      }
-      Layout layout = updated[old_buffer];
-      Layout expanded = ExpandAnnotatedLayoutForMultiVersionedBuffer(
-          layout, old_buffer, new_buffer);
-      updated.erase(old_buffer);
-      updated.Set(new_buffer, expanded.defined() ? expanded : layout);
-      changed = true;
-    }
-    if (changed) {
-      annotations->Set(attr::kLayoutMap, updated);
-    }
-    return changed;
+    return remap_layout_map(lm_tv.value());
   }
-
   if (auto lm_var = layout_map_ref.value().try_cast<Map<Var, Layout>>()) {
-    Map<Var, Layout> updated = lm_var.value();
-    std::unordered_set<const VarObj *> visited;
-    bool changed = false;
-    for (const auto &[old_buffer, new_buffer] : remapped_allocs) {
-      if (!visited.insert(old_buffer.get()).second ||
-          !updated.count(old_buffer)) {
-        continue;
-      }
-      Layout layout = updated[old_buffer];
-      Layout expanded = ExpandAnnotatedLayoutForMultiVersionedBuffer(
-          layout, old_buffer, new_buffer);
-      updated.erase(old_buffer);
-      updated.Set(new_buffer, expanded.defined() ? expanded : layout);
-      changed = true;
-    }
-    if (changed) {
-      annotations->Set(attr::kLayoutMap, updated);
-    }
-    return changed;
+    return remap_layout_map(lm_var.value());
   }
-
   return false;
 }
 
@@ -322,11 +304,12 @@ private:
               AccessRegion(NormalizeToBufferRegion(op->args[0]), mask),
               &result_.reads, &result_.writes);
         }
-      } else if (Optional<TensorVar> tv =
-                     ExtractTensorVarFromData(op->args[0])) {
-        AppendAccessRegionByMask(
-            AccessRegion(FullTensorRegion(tv.value()), mask), &result_.reads,
-            &result_.writes);
+      } else if (auto root = ExtractPointerRootVar(op->args[0])) {
+        if (auto tv = root.value().as<TensorVar>()) {
+          AppendAccessRegionByMask(
+              AccessRegion(FullTensorRegion(tv.value()), mask), &result_.reads,
+              &result_.writes);
+        }
       }
       return std::nullopt;
     }
@@ -334,51 +317,7 @@ private:
     return StmtExprVisitor::Visit_(op);
   }
 
-  static Optional<TensorVar> ExtractTensorVarFromData(const Expr &expr) {
-    if (auto tv = expr.as<TensorVar>()) {
-      return tv.value();
-    }
-    if (const auto *call = expr.as<CallObj>()) {
-      if ((call->op.same_as(tirx::tensor_data_ptr_op()) ||
-           call->op.same_as(tirx::ptr_byte_offset_op()) ||
-           call->op.same_as(tirx::handle_add_byte_offset_op()) ||
-           call->op.same_as(tirx::reinterpret_op())) &&
-          !call->args.empty()) {
-        return ExtractTensorVarFromData(call->args[0]);
-      }
-    }
-    return std::nullopt;
-  }
-
   AccessRegions result_;
-};
-
-class TensorVarCollector : public StmtExprVisitor {
-public:
-  using StmtExprVisitor::Visit;
-  using StmtExprVisitor::Visit_;
-
-  static std::unordered_map<const VarObj *, TensorVar>
-  Collect(const tirx::Function &f) {
-    auto collector = ffi::make_object<TensorVarCollector>();
-    for (const Var &param : f->params) {
-      if (auto tv = param.as<TensorVar>()) {
-        collector->vars_.emplace(param.get(), tv.value());
-      }
-    }
-    collector->Visit(f->body);
-    return std::move(collector->vars_);
-  }
-
-private:
-  ffi::Optional<ffi::VisitInterrupt> Visit_(const BindObj *op) final {
-    if (auto tv = op->var.as<TensorVar>()) {
-      vars_.emplace(op->var.get(), tv.value());
-    }
-    return StmtExprVisitor::Visit_(op);
-  }
-
-  std::unordered_map<const VarObj *, TensorVar> vars_;
 };
 
 class WarpSpecializedRoleMarker_ : public StmtExprVisitor {
@@ -531,7 +470,6 @@ public:
 
   static tirx::Function Substitute(tirx::Function f) {
     auto rewriter = ffi::make_object<MultiVersionBufferRewriter>();
-    rewriter->var_to_tensor_ = TensorVarCollector::Collect(f);
     rewriter->tensor_lca_ = DetectTensorVarAccessLCA(f);
 
     auto new_body = rewriter->Mutate(
@@ -738,11 +676,11 @@ private:
       if (!in_scope) {
         continue;
       }
-      auto tv_it = var_to_tensor_.find(var_ptr);
-      if (tv_it == var_to_tensor_.end()) {
+      auto tv_opt = GetRef<Var>(var_ptr).as<TensorVar>();
+      if (!tv_opt.has_value()) {
         continue;
       }
-      const TensorVar &buffer = tv_it->second;
+      const TensorVar &buffer = tv_opt.value();
       if (!IsSharedBuffer(buffer) &&
           buffer.scope().name() != "shared.barrier") {
         continue;
@@ -833,7 +771,6 @@ private:
     // alloc_tensor(new_ty)) for any tensor versioned by nested pipelined loops.
     Array<Stmt> final_seq;
     final_seq.reserve(mutated_body->seq.size() + hoisted_alloc_binds_.size());
-    std::vector<std::pair<TensorVar, TensorVar>> remapped_allocs;
     Array<TensorVar> updated_local_allocs;
     bool seq_changed = false;
 
@@ -859,7 +796,6 @@ private:
           Call new_alloc(new_tv.ty(), tirx::alloc_tensor_op(), alloc_call->args,
                          alloc_call->attrs, {new_tv.ty()}, alloc_call->loc);
           final_seq.push_back(Bind(new_tv, std::move(new_alloc), bind->loc));
-          remapped_allocs.emplace_back(old_tv, new_tv);
           updated_local_allocs.push_back(new_tv);
           seq_changed = true;
           continue;
@@ -1301,7 +1237,6 @@ private:
   Optional<PrimExpr> pipeline_loop_min_;
   std::vector<std::pair<PrimVar, PrimExpr>> loop_stack_;
   std::vector<const StmtObj *> stmt_stack_;
-  std::unordered_map<const VarObj *, TensorVar> var_to_tensor_;
   std::unordered_map<const VarObj *, const StmtObj *> tensor_lca_;
   Map<TensorVar, TensorVar> buffer_remap_;
   std::unordered_map<const StmtObj *, Array<TensorVar>> region_alloc_tensors_;

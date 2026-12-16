@@ -4,7 +4,7 @@ from functools import reduce
 
 import tvm_ffi
 from tvm_tirx import IRModule, ir, prim, sym, tirx
-from tvm_tirx.ir import CallEffectKind, Expr as PrimExpr, TensorLoad, TensorRegion, Var
+from tvm_tirx.ir import CallEffectKind, Expr as PrimExpr, SeqStmt, Stmt, TensorLoad, TensorRegion, Var
 from tvm_tirx.tirx import Function
 
 from tilelang._typing import BufferLikeType
@@ -536,3 +536,32 @@ def side_effect(expr: PrimExpr) -> CallEffectKind:
     from tilelang import _ffi_api
 
     return _ffi_api.SideEffect(expr)
+
+
+def unwrap_single_seq(stmt: Stmt) -> Stmt:
+    """Unwrap single-element SeqStmt wrappers."""
+    while isinstance(stmt, SeqStmt) and len(stmt.seq) == 1:
+        stmt = stmt.seq[0]
+    return stmt
+
+
+def var_used_in_expr(expr, var: Var) -> bool:
+    """Check whether *expr* references *var*."""
+    used = False
+
+    def visit(node):
+        nonlocal used
+        if isinstance(node, Var) and node.same_as(var):
+            used = True
+            return tvm_ffi.VisitInterrupt(True)
+        return None
+
+    tvm_ffi.structural_walk(expr, visit)
+    return used
+
+
+def substitute_vars(node, var_map: dict[Var, PrimExpr]):
+    """Substitute occurrences of Vars in *node* using *var_map*."""
+    if not var_map:
+        return node
+    return tvm_ffi.structural_map(node, (Var, lambda v: var_map.get(v, v)))

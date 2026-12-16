@@ -317,22 +317,7 @@ private:
   Stmt DropThreads(const std::vector<const BindObj *> &thread_binds,
                    Stmt body) {
     for (const BindObj *bind : thread_binds) {
-      const VarObj *var = bind->var.get();
-      bool used = false;
-      ffi::StructuralWalk<ffi::WalkOrder::kPreOrder>(
-          body,
-          [&](const VarObj *v,
-              TVMFFIDefRegionKind kind) -> ffi::Expected<ffi::WalkResult> {
-            if (kind == kTVMFFIDefRegionKindNone) {
-              if (v == var) {
-                used = true;
-                return ffi::WalkResult::Interrupt();
-              }
-              return ffi::WalkResult::Skip();
-            }
-            return ffi::WalkResult::Advance();
-          });
-      if (used) {
+      if (UsesVar(body, bind->var.get())) {
         LOG(FATAL) << "T.Kernel body references thread index `"
                    << bind->var->name << "`, but target `" << target_name_
                    << "` has no SIMT threads. Express the computation with "

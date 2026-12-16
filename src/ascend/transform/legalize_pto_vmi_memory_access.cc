@@ -81,6 +81,7 @@
 #include "support/analyzer_context.h"
 #include "support/check.h"
 #include "support/prim_expr_utils.h"
+#include "transform/common/access_ptr_utils.h"
 #include "transform/common/stmt_attr_utils.h"
 
 namespace tvm {
@@ -1149,28 +1150,12 @@ Expr MakeDescriptor(const TensorVar &buffer, const Array<PrimExpr> &starts,
 Var ResolveStorageRoot(
     const Expr &expr,
     const std::unordered_map<const VarObj *, Var> &storage_roots) {
-  if (const auto *var = expr.as<VarObj>()) {
-    auto it = storage_roots.find(var);
-    if (it != storage_roots.end()) {
-      return it->second;
-    }
-    return GetRef<Var>(var);
+  auto var = tl::ExtractPointerRootVar(expr, /*peel_decl_tensor=*/true);
+  if (!var.has_value()) {
+    return Var{ffi::UnsafeInit{}};
   }
-  if (const auto *load = expr.as<TensorLoadObj>()) {
-    return ResolveStorageRoot(load->source, storage_roots);
-  }
-  if (const auto *call = expr.as<CallObj>()) {
-    if ((call->op.same_as(tirx::tensor_data_ptr_op()) ||
-         call->op.same_as(tirx::decl_tensor_op()) ||
-         call->op.same_as(tirx::reinterpret_op()) ||
-         call->op.same_as(tirx::ptr_byte_offset_op()) ||
-         call->op.same_as(tirx::handle_add_byte_offset_op()) ||
-         call->op.same_as(AccessPtrOp())) &&
-        !call->args.empty()) {
-      return ResolveStorageRoot(call->args[0], storage_roots);
-    }
-  }
-  return Var{ffi::UnsafeInit{}};
+  auto it = storage_roots.find(var.value().get());
+  return it != storage_roots.end() ? it->second : var.value();
 }
 
 TensorVar FindAllocationOwner(
@@ -1884,10 +1869,6 @@ private:
                      op->kind, std::move(body), op->annotations, op->loc));
            })
         .value();
-  }
-
-  UnchangedOr<Stmt> Mutate_(const WhileObj *op, InplaceMode mode) final {
-    return Parent::Mutate_(op, mode);
   }
 
   UnchangedOr<Stmt> Mutate_(const IfObj *op, InplaceMode mode) final {

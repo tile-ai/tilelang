@@ -40,11 +40,6 @@ public:
 
   static tirx::Function Substitute(tirx::Function f) {
     auto substituter = ffi::make_object<LowerL2Persistent>();
-    for (const Var &param : f->params) {
-      if (auto tv = param.as<TensorVar>()) {
-        substituter->var_to_tensor_.Set(param, tv.value());
-      }
-    }
     auto new_body = substituter->Mutate(
         f->body, f.unique() ? InplaceMode::kAllow : InplaceMode::kDisallow);
     if (!new_body.UnchangedOrSameAs(f->body)) {
@@ -71,13 +66,6 @@ public:
     return f;
   }
 
-  UnchangedOr<Stmt> Mutate_(const BindObj *op, InplaceMode inplace_mode) final {
-    if (auto tv = op->var.as<TensorVar>()) {
-      var_to_tensor_.Set(op->var, tv.value());
-    }
-    return StmtExprMutator::Mutate_(op, inplace_mode);
-  }
-
   UnchangedOr<Stmt> Mutate_(const RegionStmtObj *op,
                             InplaceMode inplace_mode) final {
     bool has_l2_ratio_map =
@@ -86,14 +74,10 @@ public:
       auto hit_ratio_map = op->attrs->dict.at(attr::kL2RatioMap)
                                .as_or_throw<Map<Var, FloatImm>>();
       for (const auto &[buffer_var, hit_ratio] : hit_ratio_map) {
-        if (auto tv = buffer_var.as<TensorVar>()) {
-          hit_ratio_map_.Set(tv.value(), hit_ratio);
-        } else {
-          auto it = var_to_tensor_.find(buffer_var);
-          ICHECK(it != var_to_tensor_.end())
-              << "Unknown tensor var in l2_hit_ratio_map: " << buffer_var;
-          hit_ratio_map_.Set((*it).second, hit_ratio);
-        }
+        auto tv = buffer_var.as<TensorVar>();
+        ICHECK(tv.has_value())
+            << "Unknown tensor var in l2_hit_ratio_map: " << buffer_var;
+        hit_ratio_map_.Set(tv.value(), hit_ratio);
       }
     }
 
@@ -113,7 +97,6 @@ public:
   }
 
 private:
-  Map<Var, TensorVar> var_to_tensor_;
   Map<TensorVar, FloatImm> hit_ratio_map_;
 };
 

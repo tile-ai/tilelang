@@ -171,90 +171,34 @@ private:
     return Node(std::move(a), std::move(b), op->loc);
   }
 
-  UnchangedOr<PrimExpr> Mutate_(const prim::AddObj *op,
-                                InplaceMode mode) final {
-    return MutateBinaryScalarized_<prim::AddObj, prim::Add>(op, mode);
+#define TL_SCALARIZE_BINARY(ObjT, NodeT)                                       \
+  UnchangedOr<PrimExpr> Mutate_(const prim::ObjT *op, InplaceMode mode)        \
+      final {                                                                  \
+    return MutateBinaryScalarized_<prim::ObjT, prim::NodeT>(op, mode);         \
   }
-  UnchangedOr<PrimExpr> Mutate_(const prim::SubObj *op,
-                                InplaceMode mode) final {
-    return MutateBinaryScalarized_<prim::SubObj, prim::Sub>(op, mode);
-  }
-  UnchangedOr<PrimExpr> Mutate_(const prim::MulObj *op,
-                                InplaceMode mode) final {
-    return MutateBinaryScalarized_<prim::MulObj, prim::Mul>(op, mode);
-  }
-  UnchangedOr<PrimExpr> Mutate_(const prim::DivObj *op,
-                                InplaceMode mode) final {
-    return MutateBinaryScalarized_<prim::DivObj, prim::Div>(op, mode);
-  }
-  UnchangedOr<PrimExpr> Mutate_(const prim::ModObj *op,
-                                InplaceMode mode) final {
-    return MutateBinaryScalarized_<prim::ModObj, prim::Mod>(op, mode);
-  }
-  UnchangedOr<PrimExpr> Mutate_(const prim::FloorDivObj *op,
-                                InplaceMode mode) final {
-    return MutateBinaryScalarized_<prim::FloorDivObj, prim::FloorDiv>(op, mode);
-  }
-  UnchangedOr<PrimExpr> Mutate_(const prim::FloorModObj *op,
-                                InplaceMode mode) final {
-    return MutateBinaryScalarized_<prim::FloorModObj, prim::FloorMod>(op, mode);
-  }
-  UnchangedOr<PrimExpr> Mutate_(const prim::MinObj *op,
-                                InplaceMode mode) final {
-    return MutateBinaryScalarized_<prim::MinObj, prim::Min>(op, mode);
-  }
-  UnchangedOr<PrimExpr> Mutate_(const prim::MaxObj *op,
-                                InplaceMode mode) final {
-    return MutateBinaryScalarized_<prim::MaxObj, prim::Max>(op, mode);
-  }
-  UnchangedOr<PrimExpr> Mutate_(const prim::LShiftObj *op,
-                                InplaceMode mode) final {
-    return MutateBinaryScalarized_<prim::LShiftObj, prim::LShift>(op, mode);
-  }
-  UnchangedOr<PrimExpr> Mutate_(const prim::RShiftObj *op,
-                                InplaceMode mode) final {
-    return MutateBinaryScalarized_<prim::RShiftObj, prim::RShift>(op, mode);
-  }
-  UnchangedOr<PrimExpr> Mutate_(const prim::BitwiseAndObj *op,
-                                InplaceMode mode) final {
-    return MutateBinaryScalarized_<prim::BitwiseAndObj, prim::BitwiseAnd>(op,
-                                                                          mode);
-  }
-  UnchangedOr<PrimExpr> Mutate_(const prim::BitwiseOrObj *op,
-                                InplaceMode mode) final {
-    return MutateBinaryScalarized_<prim::BitwiseOrObj, prim::BitwiseOr>(op,
-                                                                        mode);
-  }
-  UnchangedOr<PrimExpr> Mutate_(const prim::BitwiseXorObj *op,
-                                InplaceMode mode) final {
-    return MutateBinaryScalarized_<prim::BitwiseXorObj, prim::BitwiseXor>(op,
-                                                                          mode);
-  }
-  UnchangedOr<PrimExpr> Mutate_(const prim::EQObj *op, InplaceMode mode) final {
-    return MutateBinaryScalarized_<prim::EQObj, prim::EQ>(op, mode);
-  }
-  UnchangedOr<PrimExpr> Mutate_(const prim::NEObj *op, InplaceMode mode) final {
-    return MutateBinaryScalarized_<prim::NEObj, prim::NE>(op, mode);
-  }
-  UnchangedOr<PrimExpr> Mutate_(const prim::LTObj *op, InplaceMode mode) final {
-    return MutateBinaryScalarized_<prim::LTObj, prim::LT>(op, mode);
-  }
-  UnchangedOr<PrimExpr> Mutate_(const prim::LEObj *op, InplaceMode mode) final {
-    return MutateBinaryScalarized_<prim::LEObj, prim::LE>(op, mode);
-  }
-  UnchangedOr<PrimExpr> Mutate_(const prim::GTObj *op, InplaceMode mode) final {
-    return MutateBinaryScalarized_<prim::GTObj, prim::GT>(op, mode);
-  }
-  UnchangedOr<PrimExpr> Mutate_(const prim::GEObj *op, InplaceMode mode) final {
-    return MutateBinaryScalarized_<prim::GEObj, prim::GE>(op, mode);
-  }
-  UnchangedOr<PrimExpr> Mutate_(const prim::AndObj *op,
-                                InplaceMode mode) final {
-    return MutateBinaryScalarized_<prim::AndObj, prim::And>(op, mode);
-  }
-  UnchangedOr<PrimExpr> Mutate_(const prim::OrObj *op, InplaceMode mode) final {
-    return MutateBinaryScalarized_<prim::OrObj, prim::Or>(op, mode);
-  }
+  TL_SCALARIZE_BINARY(AddObj, Add)
+  TL_SCALARIZE_BINARY(SubObj, Sub)
+  TL_SCALARIZE_BINARY(MulObj, Mul)
+  TL_SCALARIZE_BINARY(DivObj, Div)
+  TL_SCALARIZE_BINARY(ModObj, Mod)
+  TL_SCALARIZE_BINARY(FloorDivObj, FloorDiv)
+  TL_SCALARIZE_BINARY(FloorModObj, FloorMod)
+  TL_SCALARIZE_BINARY(MinObj, Min)
+  TL_SCALARIZE_BINARY(MaxObj, Max)
+  TL_SCALARIZE_BINARY(LShiftObj, LShift)
+  TL_SCALARIZE_BINARY(RShiftObj, RShift)
+  TL_SCALARIZE_BINARY(BitwiseAndObj, BitwiseAnd)
+  TL_SCALARIZE_BINARY(BitwiseOrObj, BitwiseOr)
+  TL_SCALARIZE_BINARY(BitwiseXorObj, BitwiseXor)
+  TL_SCALARIZE_BINARY(EQObj, EQ)
+  TL_SCALARIZE_BINARY(NEObj, NE)
+  TL_SCALARIZE_BINARY(LTObj, LT)
+  TL_SCALARIZE_BINARY(LEObj, LE)
+  TL_SCALARIZE_BINARY(GTObj, GT)
+  TL_SCALARIZE_BINARY(GEObj, GE)
+  TL_SCALARIZE_BINARY(AndObj, And)
+  TL_SCALARIZE_BINARY(OrObj, Or)
+#undef TL_SCALARIZE_BINARY
   UnchangedOr<PrimExpr> Mutate_(const prim::NotObj *op,
                                 InplaceMode mode) final {
     PrimExpr a = Mutate(op->a, mode).ValueOrUnchanged(op->a);
@@ -316,25 +260,14 @@ private:
   UnchangedOr<PrimExpr> Mutate_(const TensorLoadObj *op,
                                 InplaceMode mode) final {
     auto res = ExprMutator::Mutate_(op, mode);
-    PrimExpr mutated = res.IsUnchanged() ? ffi::GetRef<PrimExpr>(op)
-                                         : std::move(res).ValueUnchecked();
-    const TensorLoadObj *load = mutated.as<TensorLoadObj>();
-    if (load != nullptr) {
-      if (auto op_ty = load->ty.as<PrimType>();
-          op_ty.has_value() && op_ty->IsFixedLengthVector()) {
-        bool all_scalar_idx = std::all_of(
-            load->indices.begin(), load->indices.end(),
-            [](const PrimExpr &idx) { return idx.ty().IsScalar(); });
-        if (all_scalar_idx) {
-          auto copy = ffi::make_object<TensorLoadObj>(*load);
-          copy->ty = ElementOf(*op_ty);
-          return PrimExpr(std::move(copy));
-        }
-      }
+    if (res.IsUnchanged()) {
+      return Unchanged();
     }
-    return mutated.same_as(ffi::GetRef<PrimExpr>(op))
-               ? UnchangedOr<PrimExpr>(Unchanged())
-               : UnchangedOr<PrimExpr>(std::move(mutated));
+    PrimExpr mutated = std::move(res).ValueUnchecked();
+    if (const auto *load = mutated.as<TensorLoadObj>()) {
+      return TensorLoad(load->source, load->indices, load->loc);
+    }
+    return mutated;
   }
 };
 

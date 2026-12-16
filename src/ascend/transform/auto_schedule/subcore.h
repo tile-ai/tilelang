@@ -87,19 +87,7 @@ inline bool IsEffectivelyEmptyStmt(const Stmt &stmt) {
 }
 
 inline Stmt FlattenStmts(ffi::Array<Stmt> statements) {
-  ffi::Array<Stmt> flat;
-  flat.reserve(statements.size());
-  for (const Stmt &stmt : statements) {
-    if (const auto *seq = stmt.as<SeqStmtObj>()) {
-      for (const Stmt &sub : seq->seq)
-        flat.push_back(sub);
-    } else {
-      flat.push_back(stmt);
-    }
-  }
-  if (flat.size() == 1)
-    return flat[0];
-  return SeqStmt(std::move(flat));
+  return tl::UnwrapSingleSeq(SeqStmt(std::move(statements)));
 }
 
 inline Expr RewriteTensorProducerCallType(Expr mapped_val,
@@ -878,6 +866,25 @@ private:
         return Mutate(stmt, inplace_mode).ValueOrUnchanged(stmt);
       }
 
+      static bool UsesLocalOrTensorLoad(const PrimExpr &expr,
+                                        const VarSet &locals) {
+        bool found = false;
+        ffi::StructuralWalk<ffi::WalkOrder::kPreOrder>(
+            expr,
+            [&](const VarObj *op) -> ffi::Expected<ffi::WalkResult> {
+              if (locals.count(ffi::GetRef<Var>(op))) {
+                found = true;
+                return ffi::WalkResult::Interrupt();
+              }
+              return ffi::WalkResult::Advance();
+            },
+            [&](const TensorLoadObj *) -> ffi::Expected<ffi::WalkResult> {
+              found = true;
+              return ffi::WalkResult::Interrupt();
+            });
+        return found;
+      }
+
       PrimExpr GetPerCoreActiveGuard(const RegionStmt &task, PrimExpr active) {
         ffi::Map<Var, PrimExpr> bindings;
         VarSet locals;
@@ -899,18 +906,7 @@ private:
               PrimExpr value = tl::SubstituteMap(pe.value(), *bindings_);
               bool immutable =
                   SideEffect(Expr(value)) <= CallEffectKind::kReadState;
-              class LoadChecker : public StmtExprVisitor {
-              public:
-                bool has_load{false};
-                ffi::Optional<ffi::VisitInterrupt>
-                Visit_(const TensorLoadObj *) final {
-                  has_load = true;
-                  return ffi::VisitInterrupt{};
-                }
-              };
-              auto checker = ffi::make_object<LoadChecker>();
-              checker->Visit(value);
-              if (immutable && !checker->has_load)
+              if (immutable && !tl::ContainsNode<TensorLoadObj>(value))
                 bindings_->Set(op->var, value);
             }
             return StmtExprVisitor::Visit_(op);
@@ -927,33 +923,9 @@ private:
         // bindings when exposing the selected candidates to outer
         // synchronization.
         active = analyzer_.Simplify(tl::SubstituteMap(active, bindings));
-        bool available = SideEffect(Expr(active)) <= CallEffectKind::kReadState;
-        class AvailabilityChecker : public StmtExprVisitor {
-        public:
-          explicit AvailabilityChecker(const VarSet &locals)
-              : locals_(locals) {}
-          bool available{true};
-
-          ffi::Optional<ffi::VisitInterrupt> Visit_(const VarObj *op) final {
-            if (locals_.count(ffi::GetRef<Var>(op))) {
-              available = false;
-              return ffi::VisitInterrupt{};
-            }
-            return std::nullopt;
-          }
-
-          ffi::Optional<ffi::VisitInterrupt>
-          Visit_(const TensorLoadObj *) final {
-            available = false;
-            return ffi::VisitInterrupt{};
-          }
-
-        private:
-          const VarSet &locals_;
-        };
-        auto avail_checker = ffi::make_object<AvailabilityChecker>(locals);
-        avail_checker->Visit(active);
-        available &= avail_checker->available;
+        bool available =
+            SideEffect(Expr(active)) <= CallEffectKind::kReadState &&
+            !UsesLocalOrTensorLoad(active, locals);
         ICHECK(available)
             << "Cannot project PerCoreTask Fixpipe routing: candidate dispatch "
                "must use immutable values available before PerCoreTask. Move "
@@ -1250,33 +1222,8 @@ private:
 
         PrimExpr condition = analyzer_.Simplify(target == p_);
         bool task_local =
-            SideEffect(Expr(condition)) > CallEffectKind::kReadState;
-        class LocalOrLoadDetector : public StmtExprVisitor {
-        public:
-          explicit LocalOrLoadDetector(const VarSet &locals)
-              : locals_(locals) {}
-          bool task_local{false};
-
-          ffi::Optional<ffi::VisitInterrupt> Visit_(const VarObj *v) final {
-            if (locals_.count(ffi::GetRef<Var>(v))) {
-              task_local = true;
-              return ffi::VisitInterrupt{};
-            }
-            return std::nullopt;
-          }
-
-          ffi::Optional<ffi::VisitInterrupt>
-          Visit_(const TensorLoadObj *) final {
-            task_local = true;
-            return ffi::VisitInterrupt{};
-          }
-
-        private:
-          const VarSet &locals_;
-        };
-        auto detector = ffi::make_object<LocalOrLoadDetector>(local_vars_);
-        detector->Visit(condition);
-        task_local |= detector->task_local;
+            SideEffect(Expr(condition)) > CallEffectKind::kReadState ||
+            UsesLocalOrTensorLoad(condition, local_vars_);
         // Task-local definitions must dominate the route test. Mutable loads
         // also stay at the copy site so earlier task writes remain visible.
         if (task_local) {

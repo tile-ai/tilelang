@@ -113,10 +113,10 @@ const VarObj *ExtractDeclTensorSourceVar(const Expr &expr) {
   return nullptr;
 }
 
-void WalkUsedVarsInExpr(const Expr &expr,
-                        std::unordered_set<const VarObj *> *used_vars) {
+void WalkUsedVars(ffi::AnyView node,
+                  std::unordered_set<const VarObj *> *used_vars) {
   ffi::StructuralWalk<ffi::WalkOrder::kPreOrder>(
-      expr,
+      node,
       [&](const VarObj *var,
           TVMFFIDefRegionKind kind) -> ffi::Expected<ffi::WalkResult> {
         if (kind != kTVMFFIDefRegionKindNone) {
@@ -127,14 +127,19 @@ void WalkUsedVarsInExpr(const Expr &expr,
       },
       [&](const CallObj *op) -> ffi::Expected<ffi::WalkResult> {
         VisitCallAttrsWith(
-            op->attrs, [&](const Expr &e) { WalkUsedVarsInExpr(e, used_vars); },
+            op->attrs, [&](const Expr &e) { WalkUsedVars(e, used_vars); },
             [&](const Var &v) { used_vars->insert(v.get()); });
         return ffi::WalkResult::Advance();
       },
       [&](const ForObj *op) -> ffi::Expected<ffi::WalkResult> {
         VisitAnnotationsMapWith(
-            op->annotations,
-            [&](const Expr &e) { WalkUsedVarsInExpr(e, used_vars); },
+            op->annotations, [&](const Expr &e) { WalkUsedVars(e, used_vars); },
+            [&](const Var &v) { used_vars->insert(v.get()); });
+        return ffi::WalkResult::Advance();
+      },
+      [&](const RegionStmtObj *op) -> ffi::Expected<ffi::WalkResult> {
+        VisitCallAttrsWith(
+            op->attrs, [&](const Expr &e) { WalkUsedVars(e, used_vars); },
             [&](const Var &v) { used_vars->insert(v.get()); });
         return ffi::WalkResult::Advance();
       });
@@ -200,22 +205,11 @@ BindUseInfo CollectBindUseInfo(const tirx::Function &func) {
   BindUseInfo info;
   std::vector<std::pair<const VarObj *, const VarObj *>> decl_alias_edges;
   VisitCallAttrsWith(
-      func->attrs,
-      [&](const Expr &e) { WalkUsedVarsInExpr(e, &info.used_vars); },
+      func->attrs, [&](const Expr &e) { WalkUsedVars(e, &info.used_vars); },
       [&](const Var &v) { info.used_vars.insert(v.get()); });
+  WalkUsedVars(func, &info.used_vars);
   ffi::StructuralWalk<ffi::WalkOrder::kPreOrder>(
-      func,
-      [&](const VarObj *var,
-          TVMFFIDefRegionKind kind) -> ffi::Expected<ffi::WalkResult> {
-        if (kind != kTVMFFIDefRegionKindNone) {
-          // Definition site: do not count as a use, but walk its type (e.g.
-          // TensorType shape/layout) so referenced shape vars remain live.
-          return ffi::WalkResult::Advance();
-        }
-        info.used_vars.insert(var);
-        return ffi::WalkResult::Skip();
-      },
-      [&](const BindObj *op) -> ffi::Expected<ffi::WalkResult> {
+      func->body, [&](const BindObj *op) -> ffi::Expected<ffi::WalkResult> {
         if (const auto *call = op->value.as<CallObj>()) {
           if (call->op.same_as(tirx::alloc_tensor_op()) &&
               call->attrs.has_value()) {
@@ -224,10 +218,6 @@ BindUseInfo CollectBindUseInfo(const tirx::Function &func) {
                 info.volatile_vars.insert(op->var.get());
               }
             }
-            VisitCallAttrsWith(
-                call->attrs,
-                [&](const Expr &e) { WalkUsedVarsInExpr(e, &info.used_vars); },
-                [&](const Var &v) { info.used_vars.insert(v.get()); });
           } else if (call->op.same_as(tirx::decl_tensor_op()) &&
                      !call->args.empty()) {
             if (const VarObj *src = ExtractDeclTensorSourceVar(call->args[0])) {
@@ -236,27 +226,6 @@ BindUseInfo CollectBindUseInfo(const tirx::Function &func) {
             }
           }
         }
-        return ffi::WalkResult::Advance();
-      },
-      [&](const CallObj *op) -> ffi::Expected<ffi::WalkResult> {
-        VisitCallAttrsWith(
-            op->attrs,
-            [&](const Expr &e) { WalkUsedVarsInExpr(e, &info.used_vars); },
-            [&](const Var &v) { info.used_vars.insert(v.get()); });
-        return ffi::WalkResult::Advance();
-      },
-      [&](const ForObj *op) -> ffi::Expected<ffi::WalkResult> {
-        VisitAnnotationsMapWith(
-            op->annotations,
-            [&](const Expr &e) { WalkUsedVarsInExpr(e, &info.used_vars); },
-            [&](const Var &v) { info.used_vars.insert(v.get()); });
-        return ffi::WalkResult::Advance();
-      },
-      [&](const RegionStmtObj *op) -> ffi::Expected<ffi::WalkResult> {
-        VisitCallAttrsWith(
-            op->attrs,
-            [&](const Expr &e) { WalkUsedVarsInExpr(e, &info.used_vars); },
-            [&](const Var &v) { info.used_vars.insert(v.get()); });
         return ffi::WalkResult::Advance();
       });
   bool changed = true;
@@ -274,35 +243,7 @@ BindUseInfo CollectBindUseInfo(const tirx::Function &func) {
 
 std::unordered_set<const VarObj *> CollectVarsUsedInBody(const SeqStmt &body) {
   std::unordered_set<const VarObj *> used;
-  ffi::StructuralWalk<ffi::WalkOrder::kPreOrder>(
-      body,
-      [&](const VarObj *var,
-          TVMFFIDefRegionKind kind) -> ffi::Expected<ffi::WalkResult> {
-        if (kind != kTVMFFIDefRegionKindNone) {
-          return ffi::WalkResult::Advance();
-        }
-        used.insert(var);
-        return ffi::WalkResult::Skip();
-      },
-      [&](const CallObj *op) -> ffi::Expected<ffi::WalkResult> {
-        VisitCallAttrsWith(
-            op->attrs, [&](const Expr &e) { WalkUsedVarsInExpr(e, &used); },
-            [&](const Var &v) { used.insert(v.get()); });
-        return ffi::WalkResult::Advance();
-      },
-      [&](const ForObj *op) -> ffi::Expected<ffi::WalkResult> {
-        VisitAnnotationsMapWith(
-            op->annotations,
-            [&](const Expr &e) { WalkUsedVarsInExpr(e, &used); },
-            [&](const Var &v) { used.insert(v.get()); });
-        return ffi::WalkResult::Advance();
-      },
-      [&](const RegionStmtObj *op) -> ffi::Expected<ffi::WalkResult> {
-        VisitCallAttrsWith(
-            op->attrs, [&](const Expr &e) { WalkUsedVarsInExpr(e, &used); },
-            [&](const Var &v) { used.insert(v.get()); });
-        return ffi::WalkResult::Advance();
-      });
+  WalkUsedVars(body, &used);
   return used;
 }
 
@@ -425,274 +366,6 @@ private:
   }
 
   FMutate mutate_expr_;
-};
-
-class TransitiveInequalityProver {
-public:
-  TransitiveInequalityProver(const sym::ConstraintContext &context,
-                             sym::AnalyzerObj *ana)
-      : ana_(ana) {
-    nodes_.push_back(PrimExpr(0)); // node 0 represents zero
-    context->ForEach([&](const sym::Constraint &constraint) {
-      if (nodes_.size() >= kMaxNodes)
-        return;
-      if (const auto *pred = constraint.as<sym::PredicateConstraintObj>()) {
-        AddPredicate(pred->condition);
-      } else if (const auto *range = constraint.as<sym::RangeConstraintObj>()) {
-        if (auto pv = range->var.as<PrimVar>()) {
-          AddRange(pv.value(), range->range);
-        }
-      }
-    });
-  }
-
-  ffi::Optional<bool> TryProve(const PrimExpr &cond) {
-    if (edges_.empty() || !cond.ty().IsScalar() || !IsBoolType(cond.ty())) {
-      return std::nullopt;
-    }
-    if (const auto *lt = cond.as<prim::LTObj>()) {
-      return CheckOrder(lt->a, lt->b, /*strict=*/true);
-    }
-    if (const auto *le = cond.as<prim::LEObj>()) {
-      return CheckOrder(le->a, le->b, /*strict=*/false);
-    }
-    if (const auto *gt = cond.as<prim::GTObj>()) {
-      return CheckOrder(gt->b, gt->a, /*strict=*/true);
-    }
-    if (const auto *ge = cond.as<prim::GEObj>()) {
-      return CheckOrder(ge->b, ge->a, /*strict=*/false);
-    }
-    if (const auto *eq = cond.as<prim::EQObj>()) {
-      auto le_ab = CheckOrder(eq->a, eq->b, /*strict=*/false);
-      auto le_ba = CheckOrder(eq->b, eq->a, /*strict=*/false);
-      if (le_ab == true && le_ba == true)
-        return true;
-      if (le_ab == false || le_ba == false)
-        return false;
-      return std::nullopt;
-    }
-    if (const auto *ne = cond.as<prim::NEObj>()) {
-      auto le_ab = CheckOrder(ne->a, ne->b, /*strict=*/false);
-      auto le_ba = CheckOrder(ne->b, ne->a, /*strict=*/false);
-      if (le_ab == false || le_ba == false)
-        return true;
-      if (le_ab == true && le_ba == true)
-        return false;
-      return std::nullopt;
-    }
-    return std::nullopt;
-  }
-
-private:
-  static constexpr size_t kMaxNodes = 64;
-  struct Edge {
-    int from;
-    int to;
-    int64_t weight;
-  };
-
-  static bool IsIntScalar(const PrimExpr &e) {
-    return e.ty().IsScalar() && (IsIntType(e.ty()) || IsUIntType(e.ty()));
-  }
-
-  static ffi::Optional<PrimExpr> MatchNegatedTerm(const PrimExpr &expr) {
-    if (const auto *mul = expr.as<prim::MulObj>()) {
-      if (IsConstInt(mul->b, -1))
-        return mul->a;
-      if (IsConstInt(mul->a, -1))
-        return mul->b;
-    }
-    return std::nullopt;
-  }
-
-  int GetOrInsertNode(const PrimExpr &expr) {
-    for (size_t i = 1; i < nodes_.size(); ++i) {
-      if (prim::ExprDeepEqual()(nodes_[i], expr)) {
-        return static_cast<int>(i);
-      }
-    }
-    if (nodes_.size() >= kMaxNodes) {
-      return -1;
-    }
-    nodes_.push_back(expr);
-    return static_cast<int>(nodes_.size() - 1);
-  }
-
-  // Decompose diff into node[u] - node[v] + c.
-  std::optional<std::tuple<int, int, int64_t>>
-  SplitDifference(const PrimExpr &diff) {
-    PrimExpr s = ana_->Simplify(diff);
-    if (auto c = AsConstInt(s)) {
-      return std::make_tuple(0, 0, *c);
-    }
-    int64_t c = 0;
-    if (const auto *add = s.as<prim::AddObj>()) {
-      if (auto imm = AsConstInt(add->b)) {
-        c = *imm;
-        s = add->a;
-      } else if (auto imm = AsConstInt(add->a)) {
-        c = *imm;
-        s = add->b;
-      }
-    } else if (const auto *sub = s.as<prim::SubObj>()) {
-      if (auto imm = AsConstInt(sub->b)) {
-        c = -(*imm);
-        s = sub->a;
-      } else if (auto imm = AsConstInt(sub->a)) {
-        int v = GetOrInsertNode(sub->b);
-        return v >= 0
-                   ? std::optional<std::tuple<int, int, int64_t>>{{0, v, *imm}}
-                   : std::nullopt;
-      }
-    }
-
-    if (const auto *sub = s.as<prim::SubObj>()) {
-      int u = GetOrInsertNode(sub->a);
-      int v = GetOrInsertNode(sub->b);
-      if (u < 0 || v < 0)
-        return std::nullopt;
-      return std::make_tuple(u, v, c);
-    }
-    if (const auto *add = s.as<prim::AddObj>()) {
-      if (auto neg = MatchNegatedTerm(add->b)) {
-        int u = GetOrInsertNode(add->a);
-        int v = GetOrInsertNode(*neg);
-        if (u < 0 || v < 0)
-          return std::nullopt;
-        return std::make_tuple(u, v, c);
-      }
-      if (auto neg = MatchNegatedTerm(add->a)) {
-        int u = GetOrInsertNode(add->b);
-        int v = GetOrInsertNode(*neg);
-        if (u < 0 || v < 0)
-          return std::nullopt;
-        return std::make_tuple(u, v, c);
-      }
-      return std::nullopt;
-    }
-    if (auto neg = MatchNegatedTerm(s)) {
-      int v = GetOrInsertNode(*neg);
-      if (v < 0)
-        return std::nullopt;
-      return std::make_tuple(0, v, c);
-    }
-    int u = GetOrInsertNode(s);
-    if (u < 0)
-      return std::nullopt;
-    return std::make_tuple(u, 0, c);
-  }
-
-  void AddLeq(PrimExpr a, PrimExpr b, bool strict) {
-    if (!IsIntScalar(a) || !IsIntScalar(b))
-      return;
-    if (a.ty() != b.ty())
-      return;
-    if (SideEffect(a) > CallEffectKind::kPure ||
-        SideEffect(b) > CallEffectKind::kPure) {
-      return;
-    }
-    auto split = SplitDifference(a - b);
-    if (!split.has_value())
-      return;
-    auto [u, v, c] = *split;
-    // u - v + c <= (strict ? -1 : 0)  ==>  u - v <= (strict ? -1 : 0) - c
-    edges_.push_back(Edge{v, u, (strict ? -1 : 0) - c});
-  }
-
-  void AddPredicate(const PrimExpr &pred) {
-    if (const auto *and_op = pred.as<prim::AndObj>()) {
-      AddPredicate(and_op->a);
-      AddPredicate(and_op->b);
-    } else if (const auto *lt = pred.as<prim::LTObj>()) {
-      AddLeq(lt->a, lt->b, /*strict=*/true);
-    } else if (const auto *le = pred.as<prim::LEObj>()) {
-      AddLeq(le->a, le->b, /*strict=*/false);
-    } else if (const auto *gt = pred.as<prim::GTObj>()) {
-      AddLeq(gt->b, gt->a, /*strict=*/true);
-    } else if (const auto *ge = pred.as<prim::GEObj>()) {
-      AddLeq(ge->b, ge->a, /*strict=*/false);
-    } else if (const auto *eq = pred.as<prim::EQObj>()) {
-      AddLeq(eq->a, eq->b, /*strict=*/false);
-      AddLeq(eq->b, eq->a, /*strict=*/false);
-    } else if (const auto *not_op = pred.as<prim::NotObj>()) {
-      if (const auto *lt = not_op->a.as<prim::LTObj>()) {
-        AddLeq(lt->b, lt->a, /*strict=*/false);
-      } else if (const auto *le = not_op->a.as<prim::LEObj>()) {
-        AddLeq(le->b, le->a, /*strict=*/true);
-      } else if (const auto *gt = not_op->a.as<prim::GTObj>()) {
-        AddLeq(gt->a, gt->b, /*strict=*/false);
-      } else if (const auto *ge = not_op->a.as<prim::GEObj>()) {
-        AddLeq(ge->a, ge->b, /*strict=*/true);
-      }
-    }
-  }
-
-  void AddRange(const PrimVar &var, const Range &range) {
-    if (!IsIntScalar(var))
-      return;
-    if (SideEffect(range->begin) > CallEffectKind::kPure ||
-        SideEffect(range->extent) > CallEffectKind::kPure) {
-      return;
-    }
-    PrimExpr begin = range->begin.ty() == var.ty()
-                         ? range->begin
-                         : prim::cast(range->begin, var.ty());
-    PrimExpr raw_end = range->begin + range->extent;
-    PrimExpr end =
-        raw_end.ty() == var.ty() ? raw_end : prim::cast(raw_end, var.ty());
-    AddLeq(begin, var, /*strict=*/false);
-    AddLeq(var, end, /*strict=*/true);
-  }
-
-  bool CanProveDiffLeq(int u, int v, int64_t bound) const {
-    const size_t n = nodes_.size();
-    constexpr int64_t kInf = std::numeric_limits<int64_t>::max() / 4;
-    std::vector<int64_t> dist(n, kInf);
-    dist[v] = 0;
-    for (size_t iter = 0; iter + 1 < n; ++iter) {
-      bool changed = false;
-      for (const Edge &e : edges_) {
-        if (dist[e.from] < kInf && dist[e.from] + e.weight < dist[e.to]) {
-          dist[e.to] = dist[e.from] + e.weight;
-          changed = true;
-        }
-      }
-      if (!changed)
-        break;
-    }
-    for (const Edge &e : edges_) {
-      if (dist[e.from] < kInf && dist[e.from] + e.weight < dist[e.to]) {
-        // Negative cycle in constraint graph: refuse to conclude.
-        return false;
-      }
-    }
-    return dist[u] < kInf && dist[u] <= bound;
-  }
-
-  ffi::Optional<bool> CheckOrder(PrimExpr a, PrimExpr b, bool strict) {
-    if (!IsIntScalar(a) || !IsIntScalar(b) || a.ty() != b.ty()) {
-      return std::nullopt;
-    }
-    auto split = SplitDifference(a - b);
-    if (!split.has_value())
-      return std::nullopt;
-    auto [u, v, c] = *split;
-    int64_t true_bound = (strict ? -1 : 0) - c;
-    if (CanProveDiffLeq(u, v, true_bound)) {
-      return true;
-    }
-    // Negation of (u - v + c <= strict ? -1 : 0) is (v - u <= (strict ? 0 : -1)
-    // + c).
-    int64_t false_bound = (strict ? 0 : -1) + c;
-    if (CanProveDiffLeq(v, u, false_bound)) {
-      return false;
-    }
-    return std::nullopt;
-  }
-
-  sym::AnalyzerObj *ana_;
-  std::vector<PrimExpr> nodes_;
-  std::vector<Edge> edges_;
 };
 
 class StmtSimplifier : public StmtExprMutatorWithConstraintContext {
@@ -988,19 +661,21 @@ private:
     }
     sym::AnalyzerObj *ana = GetSyncedAnalyzer();
     PrimExpr simplified = ana->Simplify(cur);
-    if (config_->transitively_prove_inequalities &&
-        !simplified.as<IntImmObj>()) {
-      TransitiveInequalityProver prover(constraints, ana);
-      if (auto proved = prover.TryProve(simplified)) {
-        return IntImm::Bool(*proved);
+    if (simplified.as<IntImmObj>() || simplified.as<FloatImmObj>() ||
+        simplified.as<VarObj>()) {
+      return simplified;
+    }
+    if (tl::ContainsNode<prim::FloorDivObj>(simplified)) {
+      auto folder = ffi::make_object<ContextSingletonFloorDivFolder>(ana);
+      PrimExpr folded = folder->Fold(simplified);
+      if (!folded.same_as(simplified)) {
+        // Clean up arithmetic exposed by singleton folding, e.g.
+        // 1 * 64 + i - 64 -> i.
+        simplified = ana->Simplify(folded);
       }
     }
-    auto folder = ffi::make_object<ContextSingletonFloorDivFolder>(ana);
-    PrimExpr folded = folder->Fold(simplified);
-    if (!folded.same_as(simplified)) {
-      // Clean up arithmetic exposed by singleton folding, e.g.
-      // 1 * 64 + i - 64 -> i.
-      simplified = ana->Simplify(folded);
+    if (!tl::ContainsNode<CallObj>(simplified)) {
+      return simplified;
     }
     auto mutate_attr = [this](const Expr &e) -> Expr {
       return this->Mutate(e, ffi::InplaceMode::kDisallow).ValueOrUnchanged(e);
@@ -1477,12 +1152,6 @@ private:
     if (ana->CanProve(negated) ||
         ana->CanProve(negated, sym::ProofStrength::kSymbolicBound)) {
       return false;
-    }
-    if (config_->transitively_prove_inequalities) {
-      TransitiveInequalityProver prover(constraints, ana);
-      if (auto proved = prover.TryProve(condition)) {
-        return proved;
-      }
     }
     return std::nullopt;
   }

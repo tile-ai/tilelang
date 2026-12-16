@@ -2,6 +2,7 @@
 #include "config.h"
 
 #include "ascend/runtime/ascend_module.h"
+#include "backend/common/codegen/codegen_utils.h"
 #include "support/check.h"
 #include <tvm/ffi/extra/module.h>
 #include <tvm/ffi/reflection/registry.h>
@@ -69,15 +70,10 @@ std::vector<tl::TLKernelMeta> ExtractAscendFuncInfo(const IRModule &mod) {
     }
 
     tl::TLKernelMeta meta;
-    auto global_symbol = f->GetAttr(tvm::attr::kGlobalSymbol);
-    meta.name =
-        global_symbol.has_value() ? global_symbol.value() : gvar->name_hint;
+    meta.name = ffi::String(GetDeviceGlobalSymbol(gvar, f));
 
     for (const Var &param : f->params) {
-      Type pty = param->ty;
-      if (pty.as<tirx::TensorTypeObj>() || pty.as<PtrTypeObj>()) {
-        meta.arg_types.push_back(DLDataType{kDLOpaqueHandle, 64, 1});
-      } else if (const auto *prim = pty.as<PrimTypeObj>()) {
+      if (const auto *prim = param->ty.as<PrimTypeObj>()) {
         DLDataType dt = prim->dtype;
         if (dt.code == kDLBool) {
           dt = PrimType::Int(32)->dtype;
@@ -86,7 +82,6 @@ std::vector<tl::TLKernelMeta> ExtractAscendFuncInfo(const IRModule &mod) {
       } else {
         meta.arg_types.push_back(DLDataType{kDLOpaqueHandle, 64, 1});
       }
-      meta.arg_extra_tags.push_back(ffi::String(""));
     }
     if (auto opt = f->GetAttr(tirx::attr::kKernelLaunchParams)) {
       for (const auto &tag : opt.value()) {

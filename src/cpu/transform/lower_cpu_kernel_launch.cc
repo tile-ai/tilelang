@@ -37,14 +37,6 @@ bool IsGridLaunchRegion(const RegionStmtObj *op) {
       return sv.starts_with("blockIdx.");
     }
   }
-  if (op->attrs.defined()) {
-    if (auto tag_opt = op->attrs->dict.Get("thread_tag")) {
-      if (auto tag = tag_opt.value().try_cast<String>()) {
-        std::string_view sv(tag.value().data(), tag.value().size());
-        return sv.starts_with("blockIdx.");
-      }
-    }
-  }
   return false;
 }
 

@@ -152,11 +152,7 @@ def _wrap_pair(pair):
 def _dtype_of(value):
     if isinstance(value, VmiPair):
         return value.dtype
-    if tirx.is_tensor_var(value):
-        return _dtype(value.dtype)
-    if isinstance(value, TensorRegion):
-        return _dtype(value.source.dtype)
-    if isinstance(value, Expr):
+    if isinstance(value, Expr) or tirx.is_tensor_var(value) or isinstance(value, TensorRegion):
         return _dtype(expr_dtype(value))
     if hasattr(value, "dtype"):
         return _dtype(value.dtype)

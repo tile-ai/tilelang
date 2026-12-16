@@ -14,7 +14,6 @@ from tilelang._typing import DType, ShapeType
 from tilelang.jit.exceptions import JITNoBuilderError
 from tilelang.language import dtypes as _dtypes
 from tilelang.language.utils import (
-    get_tensor_elem_offset as _get_tensor_elem_offset,
     get_tensor_strides as _get_tensor_strides,
     make_tile_layout as _make_tile_layout,
 )
@@ -26,15 +25,8 @@ def _tensor_strides_property(ty: tirx.TensorType, expr: Expr) -> list[Any]:
     return _get_tensor_strides(expr)
 
 
-def _tensor_elem_offset_property(ty: tirx.TensorType, expr: Expr) -> Any:
-    del ty
-    return _get_tensor_elem_offset(expr)
-
-
 if "strides" not in tirx.TensorType.__expr_properties__:
     tirx.TensorType.__expr_properties__["strides"] = _tensor_strides_property
-if "elem_offset" not in tirx.TensorType.__expr_properties__:
-    tirx.TensorType.__expr_properties__["elem_offset"] = _tensor_elem_offset_property
 
 
 def _is_dtype_arg(obj: Any) -> bool:
@@ -48,6 +40,33 @@ def _infer_scope_from_data(data: Any) -> Any:
     if isinstance(ty, ir.PtrType):
         return ty.scope
     return None
+
+
+def _build_tensor_type_and_tag(
+    shape: ShapeType,
+    dtype: DType,
+    strides: Sequence[Any] | None,
+    elem_offset: Any,
+    scope: Any,
+    align: int,
+) -> tuple[tirx.TensorType, str | None]:
+    storage_dtype, tag = _dtypes.split_storage_dtype_and_tag(dtype)
+    layout = _make_tile_layout(shape, strides, elem_offset)
+    tensor_ty = tirx.TensorType(shape, storage_dtype, scope=scope, align=align or 0, layout=layout)
+    return tensor_ty, tag
+
+
+def _emit_decl_tensor_view(
+    ptr_or_tensor: Expr,
+    tensor_ty: tirx.TensorType,
+    tag: str | None,
+    *,
+    name: str | None = None,
+) -> Var:
+    ptr_expr = ptr_or_tensor.data if tirx.is_tensor_var(ptr_or_tensor) else ptr_or_tensor
+    tv = T_ib.bind_(T_ib.decl_tensor(ptr_expr, ty_args=[tensor_ty]), name=name)
+    _dtypes.record_tensor_dtype_tag(tv, tag)
+    return tv
 
 
 def match_buffer(
@@ -72,11 +91,9 @@ def match_buffer(
     tensor view.
     """
     dtype = _normalize_tensor_dtype(dtype)
-    storage_dtype, tag = _dtypes.split_storage_dtype_and_tag(dtype)
-    layout = _make_tile_layout(shape, strides, elem_offset)
     if scope is None:
         scope = _infer_scope_from_data(param_or_ptr) or "global"
-    tensor_ty = tirx.TensorType(shape, storage_dtype, scope=scope, align=align or 0, layout=layout)
+    tensor_ty, tag = _build_tensor_type_and_tag(shape, dtype, strides, elem_offset, scope, align)
 
     from tilelang.language.eager.builder import Builder
 
@@ -93,10 +110,7 @@ def match_buffer(
         return tv
 
     if IRBuilder.is_in_scope():
-        ptr_expr = param_or_ptr.data if tirx.is_tensor_var(param_or_ptr) else param_or_ptr
-        tv = T_ib.bind_(T_ib.decl_tensor(ptr_expr, ty_args=[tensor_ty]), name=name)
-        _dtypes.record_tensor_dtype_tag(tv, tag)
-        return tv
+        return _emit_decl_tensor_view(param_or_ptr, tensor_ty, tag, name=name)
 
     tv = ir.Var(name or "v", tensor_ty)
     _dtypes.record_tensor_dtype_tag(tv, tag, is_param=True)
@@ -116,15 +130,10 @@ def _make_buffer_var(
     axis_separators=None,
 ) -> Var:
     """Create a TIRx TensorVar descriptor or aliasing view (when *data* is provided)."""
-    storage_dtype, tag = _dtypes.split_storage_dtype_and_tag(dtype)
-    layout = _make_tile_layout(shape, strides, elem_offset)
-    tensor_ty = tirx.TensorType(shape, storage_dtype, scope=scope, align=align or 0, layout=layout)
+    tensor_ty, tag = _build_tensor_type_and_tag(shape, dtype, strides, elem_offset, scope, align)
 
     if data is not None and IRBuilder.is_in_scope():
-        ptr_expr = data.data if tirx.is_tensor_var(data) else data
-        tv = T_ib.bind_(T_ib.decl_tensor(ptr_expr, ty_args=[tensor_ty]))
-        _dtypes.record_tensor_dtype_tag(tv, tag)
-        return tv
+        return _emit_decl_tensor_view(data, tensor_ty, tag)
 
     tv = ir.Var("v", tensor_ty)
     if tag is not None:

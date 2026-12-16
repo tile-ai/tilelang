@@ -74,6 +74,7 @@
 #include "transform/common/access_ptr_utils.h"
 #include "transform/common/attr.h"
 #include "transform/common/constr_visitor.h"
+#include "transform/common/storage_size.h"
 
 namespace tvm {
 namespace tl {
@@ -211,42 +212,8 @@ bool IsDynamicSharedScope(const MemoryScope &scope) {
   return scope.name() == "shared.dyn";
 }
 
-ffi::Optional<MemoryScope> GetVarMemoryScope(const VarObj *var) {
-  if (var == nullptr) {
-    return std::nullopt;
-  }
-  if (const auto *tt = var->ty.as<TensorTypeObj>()) {
-    return tt->scope;
-  }
-  if (const auto *pt = var->ty.as<PtrTypeObj>()) {
-    return pt->scope;
-  }
-  return std::nullopt;
-}
-
-ffi::Optional<Var> GetBufferDataVar(const Expr &data) {
-  if (auto var = data.as<Var>()) {
-    return var;
-  }
-  if (const auto *call = data.as<CallObj>()) {
-    if (call->op.same_as(tirx::tensor_data_ptr_op()) &&
-        call->args.size() == 1U) {
-      return call->args[0].as<Var>();
-    }
-    if (call->op.same_as(tirx::reinterpret_op()) && !call->args.empty()) {
-      return GetBufferDataVar(call->args[0]);
-    }
-  }
-  return std::nullopt;
-}
-
 int64_t ElemBytes(const PrimType &dtype) {
   return (static_cast<int64_t>(dtype.bits()) + 7) / 8;
-}
-
-bool IsPackedScalarFp4(const PrimType &dtype) {
-  return dtype.MatchesCode(DLDataTypeCode::kDLFloat4_e2m1fn) &&
-         dtype.IsScalar();
 }
 
 Stmt MakeStorageSyncStmt(const MemoryScope &sync_scope,
@@ -286,32 +253,6 @@ public:
       return stmt;
     }
     return Mutate(stmt, InplaceMode::kDisallow).ValueOrUnchanged(stmt);
-  }
-
-  ffi::UnchangedOr<Stmt> Mutate_(const SeqStmtObj *op,
-                                 InplaceMode inplace_mode) final {
-    ffi::Array<Stmt> out;
-    out.reserve(op->seq.size());
-    bool changed = false;
-    for (const Stmt &s : op->seq) {
-      auto res = Mutate(s, inplace_mode);
-      if (!res.UnchangedOrSameAs(s)) {
-        changed = true;
-      }
-      Stmt mutated = std::move(res).ValueOrUnchanged(s);
-      if (const auto *nested = mutated.as<SeqStmtObj>()) {
-        for (const Stmt &sub : nested->seq) {
-          out.push_back(sub);
-        }
-        changed = true;
-      } else {
-        out.push_back(std::move(mutated));
-      }
-    }
-    if (!changed) {
-      return ffi::Unchanged();
-    }
-    return SeqStmt(std::move(out), op->loc);
   }
 
   ffi::UnchangedOr<Stmt> Mutate_(const ForObj *op,
@@ -578,36 +519,22 @@ struct TileLangThreadSyncPlanner : public ConstrVisitor {
         !decl_call->args.empty()) {
       ptr_expr = decl_call->args[0];
     }
-    if (const auto *call = ptr_expr.as<CallObj>()) {
-      if ((call->op.same_as(tirx::ptr_byte_offset_op()) ||
-           call->op.same_as(tirx::handle_add_byte_offset_op())) &&
-          call->args.size() == 2U) {
-        auto base = GetBufferDataVar(call->args[0]);
-        if (!base.has_value()) {
-          return;
-        }
-        PrimExpr byte_offset = call->args[1].as_or_throw<PrimExpr>();
-        if (auto base_it =
-                shared_memory_alias_byte_offsets_.find(base.value().get());
-            base_it != shared_memory_alias_byte_offsets_.end()) {
-          PrimExpr base_off = base_it->second;
-          if (base_off.ty() != byte_offset.ty()) {
-            base_off = prim::cast(base_off, byte_offset.ty());
-          }
-          byte_offset = byte_offset + base_off;
-        }
-        shared_memory_alias_byte_offsets_.insert_or_assign(alias_var.get(),
-                                                           byte_offset);
-        return;
-      }
+    UnpackedPointerExpr unpacked = UnpackPointerExpr(ptr_expr);
+    if (!unpacked.var.has_value()) {
+      return;
     }
-    if (auto base = GetBufferDataVar(ptr_expr); base.has_value()) {
-      if (auto base_it =
-              shared_memory_alias_byte_offsets_.find(base.value().get());
-          base_it != shared_memory_alias_byte_offsets_.end()) {
-        shared_memory_alias_byte_offsets_.insert_or_assign(alias_var.get(),
-                                                           base_it->second);
+    auto base_it =
+        shared_memory_alias_byte_offsets_.find(unpacked.var.value().get());
+    if (unpacked.has_byte_offset) {
+      PrimExpr byte_offset = unpacked.byte_offset;
+      if (base_it != shared_memory_alias_byte_offsets_.end()) {
+        byte_offset = AddByteOffsets(base_it->second, byte_offset);
       }
+      shared_memory_alias_byte_offsets_.insert_or_assign(alias_var.get(),
+                                                         byte_offset);
+    } else if (base_it != shared_memory_alias_byte_offsets_.end()) {
+      shared_memory_alias_byte_offsets_.insert_or_assign(alias_var.get(),
+                                                         base_it->second);
     }
   }
 

@@ -1184,24 +1184,9 @@ private:
                                new_off.as_or_throw<PrimExpr>(), op->loc);
     }
 
-    // Handle tl::ptx_ldmatrix (both 7-arg legacy form and 4-arg TileLang form).
-    if (op->op.same_as(tl::ptx_ldmatrix())) {
-      is_ptx_ = true;
-      Call call = StmtExprMutator::Mutate_(op, inplace_mode)
-                      .ValueOrUnchanged(GetRef<Expr>(op))
-                      .as_or_throw<Call>();
-      is_ptx_ = false;
-      if (call->args.size() >= 7U) {
-        RewritePTXAccessArg(call, /*ptr_arg_idx=*/5U, /*offset_arg_idx=*/6U);
-      } else {
-        ICHECK_GE(call->args.size(), 3U);
-        RewritePTXAccessArg(call, /*ptr_arg_idx=*/2U, std::nullopt);
-      }
-      return call;
-    }
-
-    // Handle tl::ptx_stmatrix.
-    if (op->op.same_as(tl::ptx_stmatrix())) {
+    // Handle tl::ptx_ldmatrix and tl::ptx_stmatrix.
+    if (op->op.same_as(tl::ptx_ldmatrix()) ||
+        op->op.same_as(tl::ptx_stmatrix())) {
       is_ptx_ = true;
       Call call = StmtExprMutator::Mutate_(op, inplace_mode)
                       .ValueOrUnchanged(GetRef<Expr>(op))

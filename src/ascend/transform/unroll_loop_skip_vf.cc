@@ -155,23 +155,6 @@ public:
     return base;
   }
 
-  UnchangedOr<Stmt> Mutate_(const SeqStmtObj *op,
-                            InplaceMode inplace_mode) final {
-    (void)inplace_mode;
-    Array<Stmt> seq;
-    bool changed = false;
-    for (const Stmt &child : op->seq) {
-      auto result = this->Mutate(child, InplaceMode::kDisallow);
-      changed |= !result.UnchangedOrSameAs(child);
-      Stmt mutated = std::move(result).ValueOrUnchanged(child);
-      FlattenSeqAppend(mutated, &seq);
-    }
-    if (!changed && seq.size() == op->seq.size()) {
-      return ffi::Unchanged();
-    }
-    return SeqStmt(std::move(seq), op->loc);
-  }
-
   UnchangedOr<Stmt> Mutate_(const ForObj *op, InplaceMode inplace_mode) final {
     // Process nested loops first so every explicit request outside a VF block
     // is materialized, including requests nested under a preserved loop.

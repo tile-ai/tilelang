@@ -36,6 +36,7 @@
 
 #include "ascend/transform/buffer_addresses.h"
 #include "ascend/transform/buffer_alias.h"
+#include "ascend/transform/storage_attr_remap.h"
 #include "op/builtin.h"
 #include "transform/common/access_ptr_utils.h"
 #include "transform/common/attr.h"
@@ -57,207 +58,6 @@ inline bool IsFp4Scalar(const PrimType &dt) {
 // The 1-byte packed-pair form: same type_code, bits=4, lanes=2.
 inline PrimType Fp4x2() {
   return PrimType(DLDataTypeCode::kDLFloat4_e2m1fn, 4, 2);
-}
-
-bool HasTrackedAttr(const DictAttrs &attrs) {
-  if (!attrs.defined()) {
-    return false;
-  }
-  const auto &d = attrs->dict;
-  return d.count(kDtypeTagsAttr) > 0 || d.count(kBufferAddresses) > 0 ||
-         d.count(kAivStorageMap) > 0 || d.count(kBufferAliasMap) > 0 ||
-         d.count(tl::attr::kLocalVarInit) > 0 ||
-         d.count(tl::attr::kBufferVersion) > 0;
-}
-
-bool RemapAttrDict(ffi::Map<ffi::String, ffi::Any> *dict,
-                   const ffi::Map<Var, Var> &vmap,
-                   const std::unordered_set<const VarObj *> &param_vars) {
-  if (vmap.empty()) {
-    return false;
-  }
-  bool changed = false;
-
-  if (auto val = dict->Get(kDtypeTagsAttr)) {
-    if (auto tags = val.value().try_cast<ffi::Map<Var, ffi::String>>()) {
-      ffi::Map<Var, ffi::String> new_tags;
-      bool map_changed = false;
-      for (const auto &[k, v] : tags.value()) {
-        if (param_vars.count(k.get()) > 0) {
-          new_tags.Set(k, v);
-          if (auto repl = vmap.Get(k)) {
-            new_tags.Set(repl.value(), v);
-            if (!tags.value().Get(repl.value()).has_value()) {
-              map_changed = true;
-            }
-          }
-        } else {
-          Var nk = vmap.Get(k).value_or(k);
-          if (!nk.same_as(k)) {
-            map_changed = true;
-          }
-          new_tags.Set(nk, v);
-        }
-      }
-      if (map_changed) {
-        dict->Set(kDtypeTagsAttr, std::move(new_tags));
-        changed = true;
-      }
-    }
-  }
-
-  if (auto val = dict->Get(kBufferAddresses)) {
-    if (auto addrs = val.value().try_cast<BufferAddresses>()) {
-      bool any_remapped = false;
-      for (const auto &[k, _] : addrs.value()) {
-        if (vmap.Get(k).has_value()) {
-          any_remapped = true;
-          break;
-        }
-      }
-      if (any_remapped) {
-        dict->Set(kBufferAddresses, RemapBufferAddresses(addrs.value(), vmap));
-        changed = true;
-      }
-    }
-  }
-
-  if (auto val = dict->Get(kAivStorageMap)) {
-    if (auto aiv_map = val.value().try_cast<AivStorageMap>()) {
-      AivStorageMap new_aiv;
-      bool map_changed = false;
-      for (const auto &[k, v] : aiv_map.value()) {
-        Var nk = vmap.Get(k).value_or(k);
-        if (!nk.same_as(k)) {
-          map_changed = true;
-        }
-        auto existing = new_aiv.Get(nk);
-        ICHECK(!existing.has_value() ||
-               tl::IntImmVal(existing.value()) == tl::IntImmVal(v))
-            << "Conflicting " << kAivStorageMap << " after remapping " << nk;
-        new_aiv.Set(nk, v);
-      }
-      if (map_changed) {
-        dict->Set(kAivStorageMap, std::move(new_aiv));
-        changed = true;
-      }
-    }
-  }
-
-  if (auto val = dict->Get(kBufferAliasMap)) {
-    if (auto aliases = val.value().try_cast<BufferAliasMap>()) {
-      BufferAliasMap new_aliases;
-      bool map_changed = false;
-      for (const auto &[k, arr] : aliases.value()) {
-        Var nk = vmap.Get(k).value_or(k);
-        if (!nk.same_as(k)) {
-          map_changed = true;
-        }
-        ffi::Array<Var> new_arr;
-        std::unordered_set<const VarObj *> seen;
-        for (const Var &e : arr) {
-          Var ne = vmap.Get(e).value_or(e);
-          if (!ne.same_as(e)) {
-            map_changed = true;
-          }
-          if (ne.same_as(nk)) {
-            map_changed = true;
-            continue;
-          }
-          if (seen.insert(ne.get()).second) {
-            new_arr.push_back(ne);
-          } else {
-            map_changed = true;
-          }
-        }
-        if (auto existing = new_aliases.Get(nk)) {
-          ffi::Array<Var> merged = existing.value();
-          std::unordered_set<const VarObj *> merged_seen;
-          for (const Var &v : merged) {
-            merged_seen.insert(v.get());
-          }
-          for (const Var &v : new_arr) {
-            if (!v.same_as(nk) && merged_seen.insert(v.get()).second) {
-              merged.push_back(v);
-            }
-          }
-          new_aliases.Set(nk, std::move(merged));
-          map_changed = true;
-        } else {
-          new_aliases.Set(nk, std::move(new_arr));
-        }
-      }
-      if (map_changed) {
-        ValidateBufferAliasMap(new_aliases);
-        dict->Set(kBufferAliasMap, std::move(new_aliases));
-        changed = true;
-      }
-    }
-  }
-
-  if (auto val = dict->Get(tl::attr::kLocalVarInit)) {
-    if (auto init_map = val.value().try_cast<ffi::Map<Var, PrimExpr>>()) {
-      ffi::Map<Var, PrimExpr> new_init;
-      bool map_changed = false;
-      for (const auto &[k, v] : init_map.value()) {
-        Var nk = vmap.Get(k).value_or(k);
-        if (!nk.same_as(k)) {
-          map_changed = true;
-        }
-        new_init.Set(nk, v);
-      }
-      if (map_changed) {
-        dict->Set(tl::attr::kLocalVarInit, std::move(new_init));
-        changed = true;
-      }
-    }
-  }
-
-  if (auto val = dict->Get(tl::attr::kBufferVersion)) {
-    if (auto versions = val.value().try_cast<ffi::Map<Var, int>>()) {
-      ffi::Map<Var, int> new_versions;
-      bool map_changed = false;
-      for (const auto &[k, v] : versions.value()) {
-        Var nk = vmap.Get(k).value_or(k);
-        if (!nk.same_as(k)) {
-          map_changed = true;
-        }
-        auto existing = new_versions.Get(nk);
-        ICHECK(!existing.has_value() || existing.value() == v)
-            << "Conflicting " << tl::attr::kBufferVersion << " after remapping "
-            << nk;
-        new_versions.Set(nk, v);
-      }
-      if (map_changed) {
-        dict->Set(tl::attr::kBufferVersion, std::move(new_versions));
-        changed = true;
-      }
-    }
-  }
-
-  return changed;
-}
-
-const VarObj *ResolvePointerRoot(const Expr &expr) {
-  if (const auto *var = expr.as<VarObj>()) {
-    return var;
-  }
-  if (const auto *load = expr.as<TensorLoadObj>()) {
-    return ResolvePointerRoot(load->source);
-  }
-  if (const auto *call = expr.as<CallObj>()) {
-    if (call->op.same_as(tirx::tensor_data_ptr_op()) ||
-        call->op.same_as(tirx::reinterpret_op()) ||
-        call->op.same_as(tirx::ptr_byte_offset_op()) ||
-        call->op.same_as(tirx::handle_add_byte_offset_op()) ||
-        call->op.same_as(tl::access_ptr()) ||
-        call->op.same_as(tirx::address_of_op())) {
-      if (!call->args.empty()) {
-        return ResolvePointerRoot(call->args[0]);
-      }
-    }
-  }
-  return nullptr;
 }
 
 // Collect the Vars of tensors/pointers that are genuinely allocated / typed as
@@ -302,8 +102,8 @@ private:
       } else if (call->op.same_as(tirx::decl_tensor_op())) {
         if (auto tv = op->var.as<TensorVar>()) {
           if (IsFp4Scalar(tv.value().dtype()) && !call->args.empty()) {
-            const VarObj *root = ResolvePointerRoot(call->args[0]);
-            if (root != nullptr && fp4_vars.count(root) > 0) {
+            if (auto root = ExtractPointerRootVar(call->args[0]);
+                root.has_value() && fp4_vars.count(root.value().get()) > 0) {
               fp4_vars.insert(tv.value().get());
             }
           }
@@ -311,8 +111,8 @@ private:
       } else if (const auto *pt = op->var->ty.as<PtrTypeObj>()) {
         if (const auto *prim = pt->element_type.as<PrimTypeObj>()) {
           if (IsFp4Scalar(GetRef<PrimType>(prim))) {
-            const VarObj *root = ResolvePointerRoot(op->value);
-            if (root != nullptr && fp4_vars.count(root) > 0) {
+            if (auto root = ExtractPointerRootVar(op->value);
+                root.has_value() && fp4_vars.count(root.value().get()) > 0) {
               fp4_vars.insert(op->var.get());
             }
           }
@@ -349,15 +149,16 @@ private:
 
   ffi::UnchangedOr<Stmt> Mutate_(const RegionStmtObj *op,
                                  ffi::InplaceMode mode) final {
-    auto base = StmtExprMutator::Mutate_(op, mode);
+    auto base = MutateRegionStmtWithoutAttrs(this, op, mode);
     const bool base_unchanged = base.IsUnchanged();
     RegionStmt region = std::move(base)
                             .ValueOrUnchanged(ffi::GetRef<Stmt>(op))
                             .as_or_throw<RegionStmt>();
-    if (!remapped_tensors.empty() && HasTrackedAttr(region->attrs)) {
-      ffi::Map<Var, Var> vmap = BuildVarRemap();
+    if (!remapped_tensors.empty() && region->attrs.defined()) {
       ffi::Map<ffi::String, ffi::Any> dict = region->attrs->dict;
-      if (RemapAttrDict(&dict, vmap, param_vars_)) {
+      AscendStorageAttrRemapOptions opts;
+      opts.preserve_param_dtype_tags = &param_vars_;
+      if (RemapAscendStorageAttrs(&dict, BuildVarRemap(), opts)) {
         region.CopyOnWrite()->attrs = DictAttrs(std::move(dict));
         return Stmt(std::move(region));
       }
@@ -453,23 +254,20 @@ private:
           TensorVar new_tv = GetOrCreateRemappedTensor(tv.value());
           ffi::Array<Expr> new_args;
           new_args.reserve(call->args.size());
-          bool args_changed = false;
           for (const Expr &arg : call->args) {
             // Keep backing param.data() unremapped for param-backed decl_tensor
             // views; remap if backed by an internal remapped tensor.
             if (call->op.same_as(tirx::decl_tensor_op())) {
-              const VarObj *root = ResolvePointerRoot(arg);
-              if (root != nullptr && param_vars_.count(root) > 0 &&
-                  remapped_tensors.count(root) == 0) {
+              if (auto root = ExtractPointerRootVar(arg);
+                  root.has_value() &&
+                  param_vars_.count(root.value().get()) > 0 &&
+                  remapped_tensors.count(root.value().get()) == 0) {
                 new_args.push_back(arg);
                 continue;
               }
             }
-            Expr m = Mutate(arg, mode).ValueOrUnchanged(arg);
-            args_changed = args_changed || !m.same_as(arg);
-            new_args.push_back(std::move(m));
+            new_args.push_back(Mutate(arg, mode).ValueOrUnchanged(arg));
           }
-          (void)args_changed;
           return Stmt(Bind(new_tv,
                            Call(new_tv.ty(), call->op, std::move(new_args),
                                 call->attrs, {new_tv.ty()}, call->loc),
@@ -559,9 +357,11 @@ private:
         // Form 2: tl.access_ptr(ptr_byte_offset / tensor_data_ptr, extent,
         // rw_mask)
         UnpackedPointerExpr unpacked = UnpackPointerExpr(op->args[0]);
-        const VarObj *root = unpacked.var.has_value()
-                                 ? unpacked.var.value().get()
-                                 : ResolvePointerRoot(op->args[0]);
+        ffi::Optional<Var> root_var = unpacked.var.has_value()
+                                          ? unpacked.var
+                                          : ExtractPointerRootVar(op->args[0]);
+        const VarObj *root =
+            root_var.has_value() ? root_var.value().get() : nullptr;
         if (root != nullptr && IsFp4Var(root)) {
           auto elem_ty = GetPtrElementPrimType(op->ty);
           if (elem_ty.has_value() && IsFp4Scalar(elem_ty.value())) {
@@ -625,8 +425,8 @@ private:
       }
     } else if (op->op.same_as(tirx::ptr_byte_offset_op()) &&
                op->args.size() == 2U) {
-      const VarObj *root = ResolvePointerRoot(op->args[0]);
-      if (root != nullptr && IsFp4Var(root)) {
+      if (auto root_var = ExtractPointerRootVar(op->args[0]);
+          root_var.has_value() && IsFp4Var(root_var.value().get())) {
         auto elem_ty = GetPtrElementPrimType(op->ty);
         if (elem_ty.has_value() && IsFp4Scalar(elem_ty.value())) {
           Type ret_ty = op->ty;
@@ -716,11 +516,11 @@ tirx::Function RewriteFp4ToFp4x2PrimFunc(tirx::Function f) {
     }
     f.CopyOnWrite()->body = std::move(new_body);
   }
-  if (!mutator->remapped_tensors.empty() && f->attrs.defined() &&
-      HasTrackedAttr(f->attrs)) {
-    ffi::Map<Var, Var> vmap = mutator->BuildVarRemap();
+  if (!mutator->remapped_tensors.empty() && f->attrs.defined()) {
     ffi::Map<ffi::String, ffi::Any> dict = f->attrs->dict;
-    if (RemapAttrDict(&dict, vmap, mutator->param_vars())) {
+    AscendStorageAttrRemapOptions opts;
+    opts.preserve_param_dtype_tags = &mutator->param_vars();
+    if (RemapAscendStorageAttrs(&dict, mutator->BuildVarRemap(), opts)) {
       f.CopyOnWrite()->attrs = DictAttrs(std::move(dict));
     }
   }

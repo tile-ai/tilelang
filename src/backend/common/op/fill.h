@@ -10,19 +10,11 @@
 
 #include "op/fill.h"
 #include "op/utils.h"
+#include "transform/loop_partition.h"
+#include "transform/loop_vectorize.h"
 
 namespace tvm {
 namespace tl {
-
-// Forward declarations for transform/ helpers (declared without default
-// arguments to remain compatible with src/transform/loop_partition.h and
-// src/transform/loop_vectorize.h).
-For PartitionLoop(For op, PrimExpr thread_index, AnalyzerContext *analyzer,
-                  const Fragment &loop_layout, bool require_padding_guard);
-For VectorizeLoop(const For &loop, const AnalyzerContext *analyzer,
-                  const LayoutMap &layout_map, int vectorize_hint,
-                  ffi::Optional<Target> target);
-For PragmaUnrollLoop(For stmt);
 
 namespace backend {
 

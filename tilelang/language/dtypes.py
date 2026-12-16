@@ -290,7 +290,7 @@ def __dtype_call__(self: dtype, *args, is_size_var: bool = False):
     if isinstance(expr, (_builtins.bool, _builtins.int, _builtins.float)):
         return ir.const(expr, self)
     if isinstance(expr, str):
-        if self.is_float():
+        if self.is_float:
             return ir.FloatImm(self, _builtins.float(expr))
         return ir.const(_builtins.int(expr), self)
     if isinstance(expr, ir.Expr):

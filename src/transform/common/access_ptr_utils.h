@@ -178,7 +178,7 @@ inline UnpackedPointerExpr UnpackPointerExpr(const tvm::Expr &expr) {
  * tirx.handle_add_byte_offset, tirx.reinterpret).
  */
 inline tvm::ffi::Optional<tvm::Var>
-ExtractPointerRootVar(const tvm::Expr &expr) {
+ExtractPointerRootVar(const tvm::Expr &expr, bool peel_decl_tensor = false) {
   tvm::Expr cur = expr;
   while (cur.defined()) {
     if (auto v = cur.as<tvm::Var>()) {
@@ -194,7 +194,9 @@ ExtractPointerRootVar(const tvm::Expr &expr) {
            call->op.same_as(tvm::tirx::tensor_data_ptr_op()) ||
            call->op.same_as(tvm::tirx::ptr_byte_offset_op()) ||
            call->op.same_as(tvm::tirx::handle_add_byte_offset_op()) ||
-           call->op.same_as(tvm::tirx::reinterpret_op())) &&
+           call->op.same_as(tvm::tirx::reinterpret_op()) ||
+           (peel_decl_tensor &&
+            call->op.same_as(tvm::tirx::decl_tensor_op()))) &&
           !call->args.empty()) {
         cur = call->args[0];
         continue;

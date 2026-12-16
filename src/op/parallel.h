@@ -72,12 +72,6 @@ private:
   friend class ParallelOpNode;
 };
 
-/*!
- * \brief Fuse a chain of perfectly nested power-of-two zero-based parallel
- * loops without fragment accesses into a single 1D parallel loop.
- */
-TL_DLL Stmt FuseParallelLoops(const Stmt &stmt);
-
 // ParallelOpNode represents a parallel for loop operator in TileLang.
 // It is responsible for inferring layouts, holding loop structure, and managing
 // predicates.

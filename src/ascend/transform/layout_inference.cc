@@ -58,6 +58,7 @@
 #include "support/analyzer_context.h"
 #include "support/check.h"
 #include "support/prim_expr_utils.h"
+#include "transform/common/access_ptr_utils.h"
 #include "transform/common/attr.h"
 #include "transform/common/loop_fusion_utils.h"
 #include "transform/common/pipeline_utils.h"
@@ -839,22 +840,12 @@ private:
   }
 
   Optional<Var> ResolveStorageRoot(const Expr &expr) const {
-    if (const auto *var = expr.as<VarObj>()) {
-      auto it = var_to_storage_root_.find(var);
-      if (it != var_to_storage_root_.end()) {
-        return it->second;
-      }
-      return GetRef<Var>(var);
+    auto var = tl::ExtractPointerRootVar(expr, /*peel_decl_tensor=*/true);
+    if (!var.has_value()) {
+      return std::nullopt;
     }
-    if (const auto *call = expr.as<CallObj>()) {
-      if ((call->op.same_as(tirx::tensor_data_ptr_op()) ||
-           call->op.same_as(tirx::decl_tensor_op()) ||
-           call->op.same_as(tirx::reinterpret_op())) &&
-          !call->args.empty()) {
-        return ResolveStorageRoot(call->args[0]);
-      }
-    }
-    return std::nullopt;
+    auto it = var_to_storage_root_.find(var.value().get());
+    return it != var_to_storage_root_.end() ? it->second : var.value();
   }
 
   Var GetStorageRoot(const TensorVar &tv) const {

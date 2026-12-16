@@ -30,6 +30,7 @@
 #include "ascend/op/nd2nz.h"
 #include "ascend/op/oob_padding.h"
 #include "ascend/op/utils.h"
+#include "ascend/transform/vf_regions.h"
 #include "op/copy.h"
 #include "op/operator.h"
 #include "op/tl_ops.h"
@@ -115,13 +116,6 @@ bool IsCanonicalNZLayout(const Layout &layout, const TensorVar &buffer) {
   AscendFractalLayoutInfo info;
   return TryExtractAscendFractalLayout(layout, buffer, &info) &&
          info.kind == AscendFractalKind::kMajorK;
-}
-
-Stmt MakeAllocTensorStmt(const TensorVar &tv) {
-  return Bind(tv,
-              Call(tv.ty(), tirx::alloc_tensor_op(), {}, std::nullopt,
-                   {tv.ty()}, tv->loc),
-              tv->loc);
 }
 
 class Nd2NzInserter : public StmtExprMutatorWithConstraintContext {
@@ -713,14 +707,8 @@ private:
         if (auto map = layout_map_ref.value().try_cast<LayoutMap>())
           layout_map_ = map.value();
       }
-      if (op->op.same_as(region_op::code_block())) {
-        if (auto name_any = op->attrs->dict.Get(kBlockNameAttr)) {
-          if (auto name = name_any.value().try_cast<ffi::String>()) {
-            if (name.value() == "SIMT_VF") {
-              inside_simt_vf_ = true;
-            }
-          }
-        }
+      if (ascend::IsSimtVFRegion(op)) {
+        inside_simt_vf_ = true;
       }
     }
     pending_allocs_.emplace_back();

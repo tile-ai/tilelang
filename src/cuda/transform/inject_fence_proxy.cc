@@ -25,6 +25,7 @@
 #include "cuda/target_utils.h"
 #include "support/check.h"
 #include "support/prim_expr_utils.h"
+#include "transform/common/access_ptr_utils.h"
 
 namespace tvm {
 namespace tl {
@@ -95,20 +96,8 @@ inline bool IsSharedVar(const VarObj *var) {
 }
 
 inline bool IsSharedExpr(const Expr &expr) {
-  if (const auto *var = expr.as<VarObj>()) {
-    return IsSharedVar(var);
-  }
-  if (const auto *load = expr.as<TensorLoadObj>()) {
-    return IsSharedExpr(load->source);
-  }
-  if (const auto *call = expr.as<CallObj>()) {
-    if ((call->op.same_as(tirx::tensor_data_ptr_op()) ||
-         call->op.same_as(tirx::ptr_byte_offset_op()) ||
-         call->op.same_as(tirx::handle_add_byte_offset_op()) ||
-         call->op.same_as(tirx::reinterpret_op())) &&
-        !call->args.empty()) {
-      return IsSharedExpr(call->args[0]);
-    }
+  if (auto root = ExtractPointerRootVar(expr)) {
+    return IsSharedVar(root.value().get());
   }
   return false;
 }

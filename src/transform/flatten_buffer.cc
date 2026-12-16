@@ -150,51 +150,58 @@ bool RemapAttrDict(
   }
   bool changed = false;
 
-  if (auto val = dict->Get(tl::attr::kAscendBufferAddresses)) {
-    if (auto addrs = val.value().try_cast<Map<Var, IntImm>>()) {
-      Map<Var, IntImm> new_addrs;
-      bool map_changed = false;
-      for (const auto &[k, v] : addrs.value()) {
-        Var nk = var_remap.Get(k).value_or(k);
-        if (!nk.same_as(k)) {
-          map_changed = true;
-        }
-        auto existing = new_addrs.Get(nk);
-        ICHECK(!existing.has_value() ||
-               IntImmVal(existing.value()) == IntImmVal(v))
-            << "Conflicting " << tl::attr::kAscendBufferAddresses
-            << " after remapping " << nk;
-        new_addrs.Set(nk, v);
-      }
-      if (map_changed) {
-        dict->Set(tl::attr::kAscendBufferAddresses, std::move(new_addrs));
-        changed = true;
-      }
+  auto remap_scalar_map = [&](const char *key, auto check_conflict) {
+    auto val = dict->Get(key);
+    if (!val.has_value()) {
+      return;
     }
-  }
+    using ValueT = typename decltype(check_conflict)::ValueT;
+    auto m = val.value().try_cast<Map<Var, ValueT>>();
+    if (!m.has_value()) {
+      return;
+    }
+    Map<Var, ValueT> updated;
+    bool map_changed = false;
+    for (const auto &[k, v] : m.value()) {
+      Var nk = var_remap.Get(k).value_or(k);
+      if (!nk.same_as(k)) {
+        map_changed = true;
+      }
+      if (auto existing = updated.Get(nk)) {
+        check_conflict(key, nk, existing.value(), v);
+      }
+      updated.Set(nk, v);
+    }
+    if (map_changed) {
+      dict->Set(key, std::move(updated));
+      changed = true;
+    }
+  };
 
-  if (auto val = dict->Get(tl::attr::kAivStorageMap)) {
-    if (auto aiv_map = val.value().try_cast<Map<Var, IntImm>>()) {
-      Map<Var, IntImm> new_aiv;
-      bool map_changed = false;
-      for (const auto &[k, v] : aiv_map.value()) {
-        Var nk = var_remap.Get(k).value_or(k);
-        if (!nk.same_as(k)) {
-          map_changed = true;
-        }
-        auto existing = new_aiv.Get(nk);
-        ICHECK(!existing.has_value() ||
-               IntImmVal(existing.value()) == IntImmVal(v))
-            << "Conflicting " << tl::attr::kAivStorageMap << " after remapping "
-            << nk;
-        new_aiv.Set(nk, v);
-      }
-      if (map_changed) {
-        dict->Set(tl::attr::kAivStorageMap, std::move(new_aiv));
-        changed = true;
-      }
+  struct CheckIntImm {
+    using ValueT = IntImm;
+    void operator()(const char *key, const Var &nk, const IntImm &a,
+                    const IntImm &b) const {
+      ICHECK_EQ(IntImmVal(a), IntImmVal(b))
+          << "Conflicting " << key << " after remapping " << nk;
     }
-  }
+  };
+  struct CheckInt {
+    using ValueT = int;
+    void operator()(const char *key, const Var &nk, int a, int b) const {
+      ICHECK_EQ(a, b) << "Conflicting " << key << " after remapping " << nk;
+    }
+  };
+  struct NoCheckPrimExpr {
+    using ValueT = PrimExpr;
+    void operator()(const char *, const Var &, const PrimExpr &,
+                    const PrimExpr &) const {}
+  };
+
+  remap_scalar_map(tl::attr::kAscendBufferAddresses, CheckIntImm{});
+  remap_scalar_map(tl::attr::kAivStorageMap, CheckIntImm{});
+  remap_scalar_map(tl::attr::kLocalVarInit, NoCheckPrimExpr{});
+  remap_scalar_map(tl::attr::kBufferVersion, CheckInt{});
 
   if (auto val = dict->Get(tl::attr::kBufferAliasMap)) {
     if (auto aliases = val.value().try_cast<Map<Var, Array<Var>>>()) {
@@ -270,46 +277,6 @@ bool RemapAttrDict(
       }
       if (map_changed) {
         dict->Set(tl::kDtypeTagsAttr, std::move(new_tags));
-        changed = true;
-      }
-    }
-  }
-
-  if (auto val = dict->Get(tl::attr::kLocalVarInit)) {
-    if (auto init_map = val.value().try_cast<Map<Var, PrimExpr>>()) {
-      Map<Var, PrimExpr> new_init;
-      bool map_changed = false;
-      for (const auto &[k, v] : init_map.value()) {
-        Var nk = var_remap.Get(k).value_or(k);
-        if (!nk.same_as(k)) {
-          map_changed = true;
-        }
-        new_init.Set(nk, v);
-      }
-      if (map_changed) {
-        dict->Set(tl::attr::kLocalVarInit, std::move(new_init));
-        changed = true;
-      }
-    }
-  }
-
-  if (auto val = dict->Get(tl::attr::kBufferVersion)) {
-    if (auto versions = val.value().try_cast<Map<Var, int>>()) {
-      Map<Var, int> new_versions;
-      bool map_changed = false;
-      for (const auto &[k, v] : versions.value()) {
-        Var nk = var_remap.Get(k).value_or(k);
-        if (!nk.same_as(k)) {
-          map_changed = true;
-        }
-        auto existing = new_versions.Get(nk);
-        ICHECK(!existing.has_value() || existing.value() == v)
-            << "Conflicting " << tl::attr::kBufferVersion << " after remapping "
-            << nk;
-        new_versions.Set(nk, v);
-      }
-      if (map_changed) {
-        dict->Set(tl::attr::kBufferVersion, std::move(new_versions));
         changed = true;
       }
     }
@@ -459,18 +426,6 @@ private:
     return Define(buf);
   }
 
-  bool NeedsInt64Promotion(const PrimExpr &index) {
-    PrimType dtype = index.ty();
-    if (!IsIntType(dtype) || dtype.bits() >= 64) {
-      return false;
-    }
-    sym::ConstIntBound int_bound = GetSyncedAnalyzer()->const_int_bound(index);
-    const int64_t type_max = int64_t{1} << (dtype.bits() - 1);
-    const int64_t type_min = -(int64_t{1} << (dtype.bits() - 1));
-    return int_bound->max_value >= (type_max - 1) ||
-           int_bound->min_value < type_min;
-  }
-
   Array<PrimExpr> GetSimplifiedElemOffset(const FlatInfo &info,
                                           const Array<PrimExpr> &indices) {
     Array<PrimExpr> flattened_indices =
@@ -479,7 +434,7 @@ private:
     safe_indices.reserve(flattened_indices.size());
     Int64Promoter promoter;
     for (const PrimExpr &index : flattened_indices) {
-      if (NeedsInt64Promotion(index)) {
+      if (tl::NeedsInt64Promotion(index, GetSyncedAnalyzer())) {
         safe_indices.push_back(promoter(index));
       } else {
         safe_indices.push_back(index);
@@ -695,6 +650,24 @@ private:
                         op->loc);
   }
 
+  void UpdateBoolPtrType(Call *call, const CallObj *orig_op) const {
+    if (auto orig_var = ExtractPointerRootVar(orig_op->args[0])) {
+      if (auto orig_tv = orig_var.value().as<TensorVar>()) {
+        if (auto it = flat_map_.find(orig_tv.value()); it != flat_map_.end()) {
+          const FlatInfo &info = it->second;
+          if (info.orig_is_bool &&
+              ffi::StructuralEqual()(orig_op->ty,
+                                     orig_tv.value().ty()->DataPtrType())) {
+            Type new_ptr_ty = info.flattened.ty()->DataPtrType();
+            if (!ffi::StructuralEqual()((*call)->ty, new_ptr_ty)) {
+              call->CopyOnWrite()->ty = std::move(new_ptr_ty);
+            }
+          }
+        }
+      }
+    }
+  }
+
   ffi::UnchangedOr<Expr> Mutate_(const CallObj *op,
                                  ffi::InplaceMode inplace_mode) final {
     if (op->op.same_as(tirx::address_of_op()) ||
@@ -707,22 +680,7 @@ private:
         Call call = std::move(res)
                         .ValueOrUnchanged(ffi::GetRef<Expr>(op))
                         .as_or_throw<Call>();
-        if (auto orig_var = ExtractPointerRootVar(op->args[0])) {
-          if (auto orig_tv = orig_var.value().as<TensorVar>()) {
-            if (auto it = flat_map_.find(orig_tv.value());
-                it != flat_map_.end()) {
-              const FlatInfo &info = it->second;
-              if (info.orig_is_bool &&
-                  ffi::StructuralEqual()(op->ty,
-                                         orig_tv.value().ty()->DataPtrType())) {
-                Type new_ptr_ty = info.flattened.ty()->DataPtrType();
-                if (!ffi::StructuralEqual()(call->ty, new_ptr_ty)) {
-                  call.CopyOnWrite()->ty = std::move(new_ptr_ty);
-                }
-              }
-            }
-          }
-        }
+        UpdateBoolPtrType(&call, op);
         if (call.get() == op) {
           return ffi::Unchanged();
         }
@@ -797,26 +755,11 @@ private:
     if (call->op.same_as(tirx::ptr_byte_offset_op()) &&
         call->args.size() == 2U) {
       PrimExpr byte_offset = call->args[1].as_or_throw<PrimExpr>();
-      if (NeedsInt64Promotion(byte_offset)) {
+      if (tl::NeedsInt64Promotion(byte_offset, GetSyncedAnalyzer())) {
         Int64Promoter promoter;
         call.CopyOnWrite()->args.Set(1, promoter(byte_offset));
       }
-      if (auto orig_var = ExtractPointerRootVar(op->args[0])) {
-        if (auto orig_tv = orig_var.value().as<TensorVar>()) {
-          if (auto it = flat_map_.find(orig_tv.value());
-              it != flat_map_.end()) {
-            const FlatInfo &info = it->second;
-            if (info.orig_is_bool &&
-                ffi::StructuralEqual()(op->ty,
-                                       orig_tv.value().ty()->DataPtrType())) {
-              Type new_ptr_ty = info.flattened.ty()->DataPtrType();
-              if (!ffi::StructuralEqual()(call->ty, new_ptr_ty)) {
-                call.CopyOnWrite()->ty = std::move(new_ptr_ty);
-              }
-            }
-          }
-        }
-      }
+      UpdateBoolPtrType(&call, op);
     }
     if (call.get() == op) {
       return ffi::Unchanged();

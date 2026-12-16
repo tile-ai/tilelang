@@ -35,6 +35,7 @@
 #include "op/tl_ops.h"
 #include "support/prim_expr_utils.h"
 #include "transform/common/assume.h"
+#include "transform/common/bind_utils.h"
 #include "transform/common/stmt_attr_utils.h"
 
 namespace tvm {
@@ -45,24 +46,6 @@ using namespace tirx;
 using ffi::GetRef;
 
 namespace {
-
-bool IsTensorAllocBind(const Stmt &stmt) {
-  const auto *bind = stmt.as<BindObj>();
-  if (bind == nullptr)
-    return false;
-  const auto *call = bind->value.as<CallObj>();
-  return call != nullptr && (call->op.same_as(tirx::alloc_tensor_op()) ||
-                             call->op.same_as(tirx::decl_tensor_op()));
-}
-
-Stmt UnwrapSingleSeq(Stmt stmt) {
-  while (const auto *seq = stmt.as<SeqStmtObj>()) {
-    if (seq->size() != 1U)
-      break;
-    stmt = seq->seq[0];
-  }
-  return stmt;
-}
 
 Stmt TailAfterFirst(const SeqStmtObj *seq) {
   ICHECK_GE(seq->size(), 2U);
@@ -228,7 +211,7 @@ public:
   DecodeRoot(const SeqStmt &root_body, std::vector<Bind> *tensor_allocs) {
     ffi::Array<Stmt> scheduled_stmts;
     for (const Stmt &stmt : root_body->seq) {
-      if (IsTensorAllocBind(stmt)) {
+      if (tl::IsTensorAllocOrDeclBind(stmt)) {
         tensor_allocs->push_back(stmt.as_or_throw<Bind>());
       } else {
         scheduled_stmts.push_back(stmt);
