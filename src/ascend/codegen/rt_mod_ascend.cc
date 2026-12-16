@@ -1,3 +1,4 @@
+#include "ascend/replicated_args.h"
 #include "codegen_ascend.h"
 #include "config.h"
 
@@ -80,6 +81,11 @@ ExtractAscendFuncInfo(const IRModule &mod) {
       for (const auto &tag : opt.value()) {
         launch_param_tags.push_back(tag);
       }
+    }
+
+    // Persist the private launch ABI alongside grid tags in cached modules.
+    if (f->HasNonzeroAttr(tl::ascend_abi::kReplicateArgs)) {
+      launch_param_tags.push_back(tl::ascend_abi::kReplicateArgs);
     }
 
     auto global_symbol = f->GetAttr<ffi::String>(tvm::attr::kGlobalSymbol);

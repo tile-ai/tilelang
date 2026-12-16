@@ -9,6 +9,7 @@
  * (src/ascend/stubs/) so TileLang keeps no CANN build-time dependency.
  * The Ascend backend is Linux-only.
  */
+#include "ascend/replicated_args.h"
 #include "ascend/stubs/ascendcl.h"
 
 #include <tvm/ffi/extra/c_env_api.h>
@@ -281,7 +282,7 @@ private:
   std::vector<uint64_t> storage_;
 };
 
-template <size_t kNumWords, typename F>
+template <size_t kNumWords, bool kReplicate = false, typename F>
 ffi::Function PackFuncAclHostArgs_(F function, AclArgPackPlan plan) {
   size_t num_words = plan.buffer_size / sizeof(uint64_t);
   auto wrapped = [function = std::move(function), plan = std::move(plan),
@@ -293,17 +294,34 @@ ffi::Function PackFuncAclHostArgs_(F function, AclArgPackPlan plan) {
       const AclArgLayout &layout = plan.args[i];
       PackAclArg(raw_args[i], layout.kind, buffer.data() + layout.offset);
     }
-    function(args, return_value, buffer.data(), plan.buffer_size);
+    if constexpr (kReplicate) {
+      for (size_t i = 1; i < tl::ascend_abi::kArgCopies; ++i) {
+        std::memcpy(buffer.data() + i * tl::ascend_abi::kSlotBytes,
+                    buffer.data(), plan.buffer_size);
+      }
+      function(args, return_value, buffer.data(), kNumWords * sizeof(uint64_t));
+    } else {
+      function(args, return_value, buffer.data(), plan.buffer_size);
+    }
   };
   return ffi::Function(wrapped);
 }
 
 template <typename F>
-ffi::Function PackFuncAclHostArgs(F function,
-                                  const ffi::Array<DLDataType> &arg_types,
-                                  const std::string &function_name) {
+ffi::Function
+PackFuncAclHostArgs(F function, const ffi::Array<DLDataType> &arg_types,
+                    const std::string &function_name, bool replicate) {
   AclArgPackPlan plan = MakeAclArgPackPlan(arg_types, function_name);
   size_t num_words = plan.buffer_size / sizeof(uint64_t);
+  if (replicate) {
+    TVM_FFI_CHECK(plan.buffer_size <= tl::ascend_abi::kSlotBytes, ValueError)
+        << "Replicated arguments exceed the " << tl::ascend_abi::kSlotBytes
+        << "-byte slot for kernel " << function_name;
+    constexpr size_t words = tl::ascend_abi::kSlotBytes *
+                             tl::ascend_abi::kArgCopies / sizeof(uint64_t);
+    return PackFuncAclHostArgs_<words, true>(std::move(function),
+                                             std::move(plan));
+  }
   if (num_words <= 4) {
     return PackFuncAclHostArgs_<4>(std::move(function), std::move(plan));
   }
@@ -716,19 +734,30 @@ AscendModuleNode::GetFunction(const ffi::String &name) {
   FunctionInfo info = function_info.value();
   TVM_FFI_CHECK(info->arg_extra_tags.empty(), RuntimeError)
       << "Ascend runtime does not support extra kernel argument tags";
+  ffi::Array<ffi::String> grid_tags;
+  bool replicate = false;
+  for (const auto &tag : info->launch_param_tags) {
+    if (tag == tl::ascend_abi::kReplicateArgs) {
+      replicate = true;
+    } else {
+      grid_tags.push_back(tag);
+    }
+  }
 #if TILELANG_ASCEND_PROFILER
   if (auto *profiler = AscendProfiler::GetIfEnabled()) {
     AscendWrappedFunc<ProfiledLaunchPolicy> function{
         ProfiledLaunchPolicy(profiler)};
     function.Init(this, std::move(module_ref), name, info->arg_types.size(),
-                  info->launch_param_tags);
-    return PackFuncAclHostArgs(std::move(function), info->arg_types, name);
+                  grid_tags);
+    return PackFuncAclHostArgs(std::move(function), info->arg_types, name,
+                               replicate);
   }
 #endif
   AscendWrappedFunc<DirectLaunchPolicy> function{DirectLaunchPolicy()};
   function.Init(this, std::move(module_ref), name, info->arg_types.size(),
-                info->launch_param_tags);
-  return PackFuncAclHostArgs(std::move(function), info->arg_types, name);
+                grid_tags);
+  return PackFuncAclHostArgs(std::move(function), info->arg_types, name,
+                             replicate);
 }
 
 ffi::Module AscendModuleCreate(ffi::Bytes code, ffi::String fmt,

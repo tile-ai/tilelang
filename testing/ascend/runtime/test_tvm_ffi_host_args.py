@@ -85,5 +85,46 @@ def test_tvm_ffi_dynamic_grid(rows: int) -> None:
     torch.testing.assert_close(destination, source)
 
 
+@pytest.mark.parametrize("replicate", [False, True])
+def test_tvm_ffi_mixed_core_argument_copies(replicate: bool) -> None:
+    require_npu()
+
+    @T.prim_func
+    def mixed_args(
+        source: T.Tensor((64,), T.int32),
+        cube_out: T.Tensor((32, 64), T.int64),
+        vector_out: T.Tensor((64, 64), T.int64),
+        add: T.int32,
+        wide: T.int64,
+    ):
+        T.func_attr({"tl.ascend_replicate_args": replicate})
+        with T.Kernel(32) as block:
+            with T.Cube():
+                cube_out[block, 0] = wide + source[block] + add
+            with T.Vector(2) as sub:
+                lane = block * 2 + sub
+                vector_out[lane, 0] = wide + source[lane] - add
+
+    kernel = tilelang.compile(
+        mixed_args,
+        target="ascend",
+        execution_backend="tvm_ffi",
+        out_idx=[],
+        pass_configs={"tl.enable_auto_schedule": False},
+    )
+    assert ("get_para_base()" in kernel.get_kernel_source()) == replicate
+
+    source = torch.arange(64, dtype=torch.int32, device="npu")
+    cube_out = torch.zeros((32, 64), dtype=torch.int64, device="npu")
+    vector_out = torch.zeros((64, 64), dtype=torch.int64, device="npu")
+    add, wide = -17, (1 << 40) + 3
+    kernel(source, cube_out, vector_out, add, wide)
+    torch.npu.synchronize()
+    # Each scalar output has a separate GM cache line on every physical core.
+    indices = torch.arange(64, dtype=torch.int64)
+    torch.testing.assert_close(cube_out.cpu()[:, 0], wide + indices[:32] + add)
+    torch.testing.assert_close(vector_out.cpu()[:, 0], wide + indices - add)
+
+
 if __name__ == "__main__":
     tilelang.testing.main()
