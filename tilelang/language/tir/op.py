@@ -63,7 +63,7 @@ def ret(val):
 
 def tvm_storage_sync(storage_scope, *args, span: Location | None = None):
     if args:
-        return call_intrin("int32", "tirx.gpu_storage_sync", storage_scope, *args, span=span)
+        return call_intrin("void", "tl.sync_thread_partial", storage_scope, *args, span=span)
     return _tvm_op.gpu_storage_sync(storage_scope, loc=_normalize_loc(span))
 
 

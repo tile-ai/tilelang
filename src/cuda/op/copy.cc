@@ -1193,7 +1193,7 @@ Stmt Copy::LowerCluster(const CopyNode &op, const LowerArgs &lower_args,
                        .ValueOrUnchanged(vectorized_thread_loop);
 
   if (auto barrier_opt = GetBarrier(op)) {
-    Stmt sync = Evaluate(Call(PrimType::Int(32), tirx::gpu_storage_sync_op(),
+    Stmt sync = Evaluate(Call(PrimType::Void(), tirx::gpu_storage_sync_op(),
                               {StringImm("shared")}));
     Stmt arrive = Evaluate(Call(PrimType::Void(), ptx_arrive_cluster_barrier(),
                                 {barrier_opt.value(), op.dst_block.value()}));

@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+import threading
+
 from tilelang import _ffi_api
 from tvm_ffi import register_object
 from tvm_tirx.script.ir_builder.frame import StmtFrame
@@ -151,29 +153,39 @@ class SimdVFFrame(StmtFrame):
     """
 
     def __enter__(self):
-        if _inside_simdvf[0] == 0:
+        depth = _get_simdvf_depth()
+        if depth == 0:
             from .simd import _reset_default_mask_cache
 
             _reset_default_mask_cache()
-        _inside_simdvf[0] += 1
+        _set_simdvf_depth(depth + 1)
         super().__enter__()
         return self
 
     def __exit__(self, ptype, value, trace):
         super().__exit__(ptype, value, trace)
-        _inside_simdvf[0] -= 1
-        if _inside_simdvf[0] == 0:
+        depth = _get_simdvf_depth() - 1
+        _set_simdvf_depth(depth)
+        if depth == 0:
             from .simd import _reset_default_mask_cache
 
             _reset_default_mask_cache()
 
 
-_inside_simdvf = [0]
+_simdvf_state = threading.local()
+
+
+def _get_simdvf_depth() -> int:
+    return getattr(_simdvf_state, "depth", 0)
+
+
+def _set_simdvf_depth(depth: int) -> None:
+    _simdvf_state.depth = depth
 
 
 def inside_simdvf() -> bool:
-    """Return whether the current builder is inside a SimdVF region."""
-    return _inside_simdvf[0] > 0
+    """Return whether the current thread's builder is inside a SimdVF region."""
+    return _get_simdvf_depth() > 0
 
 
 _SIMDVF_VALID_LANES = (64, 128, 256)

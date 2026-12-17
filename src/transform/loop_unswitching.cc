@@ -33,6 +33,7 @@
 #include <tvm/tirx/stmt_functor.h>
 #include <tvm/tirx/transform.h>
 
+#include <optional>
 #include <unordered_map>
 #include <unordered_set>
 #include <utility>
@@ -195,22 +196,88 @@ private:
 };
 
 /*!
- * \brief Check if an expression contains any CallObj
+ * \brief Check if an expression (including referenced Bind values) can be
+ * speculated before a loop without introducing division/shift/cast UB.
  */
-class CallNodeChecker : public ExprVisitor {
-public:
-  using ExprVisitor::Visit;
-  using ExprVisitor::Visit_;
+bool IsSafeToSpeculateImpl(
+    const PrimExpr &expr,
+    const std::unordered_map<const VarObj *, PrimExpr> *let_bindings,
+    std::unordered_set<const VarObj *> *visited_lets, bool disallow_loads) {
+  std::unordered_set<const ExprObj *> visited;
+  auto advance = [&](const ExprObj *op) -> ffi::Expected<ffi::WalkResult> {
+    return visited.insert(op).second ? ffi::WalkResult::Advance()
+                                     : ffi::WalkResult::Skip();
+  };
+  auto check_divisor =
+      [&](const ExprObj *op,
+          const PrimExpr &divisor) -> ffi::Expected<ffi::WalkResult> {
+    const auto *val = divisor.as<IntImmObj>();
+    if (!val || tl::IntImmVal(val) <= 0) {
+      return ffi::WalkResult::Interrupt();
+    }
+    return advance(op);
+  };
+  auto blocked = ffi::StructuralWalk<ffi::WalkOrder::kPreOrder>(
+      expr,
+      [&](const VarObj *op,
+          TVMFFIDefRegionKind kind) -> ffi::Expected<ffi::WalkResult> {
+        if (kind != kTVMFFIDefRegionKindNone) {
+          return ffi::WalkResult::Skip();
+        }
+        if (let_bindings != nullptr) {
+          auto it = let_bindings->find(op);
+          if (it != let_bindings->end() && visited_lets->insert(op).second) {
+            if (!IsSafeToSpeculateImpl(it->second, let_bindings, visited_lets,
+                                       disallow_loads)) {
+              return ffi::WalkResult::Interrupt();
+            }
+          }
+        }
+        return ffi::WalkResult::Skip();
+      },
+      [](const TypeObj *) -> ffi::Expected<ffi::WalkResult> {
+        return ffi::WalkResult::Skip();
+      },
+      [&](const TensorLoadObj *op) -> ffi::Expected<ffi::WalkResult> {
+        if (disallow_loads) {
+          return ffi::WalkResult::Interrupt();
+        }
+        return advance(op);
+      },
+      [&](const prim::DivObj *op) { return check_divisor(op, op->b); },
+      [&](const prim::ModObj *op) { return check_divisor(op, op->b); },
+      [&](const prim::FloorDivObj *op) { return check_divisor(op, op->b); },
+      [&](const prim::FloorModObj *op) { return check_divisor(op, op->b); },
+      [](const prim::LShiftObj *) -> ffi::Expected<ffi::WalkResult> {
+        return ffi::WalkResult::Interrupt();
+      },
+      [](const prim::RShiftObj *) -> ffi::Expected<ffi::WalkResult> {
+        return ffi::WalkResult::Interrupt();
+      },
+      [&](const prim::CastObj *op) -> ffi::Expected<ffi::WalkResult> {
+        // Floating-to-integer conversion is undefined outside the integer
+        // range.
+        if (ffi::GetRef<PrimExpr>(op).ty().MatchesCode(kDLInt, kDLUInt) &&
+            !op->value.ty().MatchesCode(kDLInt, kDLUInt)) {
+          return ffi::WalkResult::Interrupt();
+        }
+        return advance(op);
+      },
+      [](const CallObj *) -> ffi::Expected<ffi::WalkResult> {
+        return ffi::WalkResult::Interrupt();
+      },
+      advance);
+  return !blocked.has_value();
+}
 
-  bool has_call = false;
-
-private:
-  Optional<VisitInterrupt> Visit_(const CallObj *op) final {
-    (void)op;
-    has_call = true;
-    return VisitInterrupt{};
-  }
-};
+bool IsSafeToSpeculate(
+    const PrimExpr &expr,
+    const std::unordered_map<const VarObj *, PrimExpr> *let_bindings,
+    bool disallow_loads) {
+  std::unordered_set<const VarObj *> visited_lets;
+  return IsSafeToSpeculateImpl(expr, let_bindings, &visited_lets,
+                               disallow_loads);
+}
 
 /*!
  * \brief Check if a statement contains any CallObj, excluding matching If
@@ -421,10 +488,9 @@ bool IsLoopInvariant(
     return false;
   }
 
-  // Check 3: conservatively reject if condition contains any call node
-  auto call_checker = make_object<CallNodeChecker>();
-  call_checker->Visit(cond);
-  return !call_checker->has_call;
+  // Check 3: condition (and any hoisted Bind values) must be free of calls and
+  // potentially trapping div/mod/shift/float-to-int operations.
+  return IsSafeToSpeculate(cond, let_bindings, /*disallow_loads=*/false);
 }
 
 /*!
@@ -521,6 +587,7 @@ public:
   const std::unordered_set<const VarObj *> *disallowed_vars;
   std::unordered_map<const VarObj *, PrimExpr> let_bindings_;
   std::vector<std::pair<Var, PrimExpr>> hoisted_let_bindings;
+  int if_depth_ = 0;
 
   HoistableIfFinder(const PrimVar &loop_var,
                     const std::unordered_set<const VarObj *> &written_vars,
@@ -535,21 +602,48 @@ public:
   }
 
 private:
-  Optional<VisitInterrupt> Visit_(const BindObj *op) final {
-    // Track scalar PrimExpr Bind bindings to detect loop-variant dependencies
-    // and hoist invariant bindings used by the condition.
-    if (op->var->ty.as<PrimTypeObj>() != nullptr) {
-      if (auto prim_val = op->value.as<PrimExpr>()) {
-        let_bindings_.insert_or_assign(op->var.get(), prim_val.value());
+  Optional<VisitInterrupt> Visit_(const SeqStmtObj *op) final {
+    std::vector<std::pair<const VarObj *, std::optional<PrimExpr>>> saved;
+    auto restore = [&]() {
+      for (auto it = saved.rbegin(); it != saved.rend(); ++it) {
+        if (it->second.has_value()) {
+          let_bindings_.insert_or_assign(it->first, std::move(*it->second));
+        } else {
+          let_bindings_.erase(it->first);
+        }
+      }
+    };
+    for (const Stmt &s : op->seq) {
+      if (const auto *bind = s.as<BindObj>()) {
+        if (bind->var->ty.as<PrimTypeObj>() != nullptr) {
+          if (auto prim_val = bind->value.as<PrimExpr>()) {
+            auto prev = let_bindings_.find(bind->var.get());
+            saved.emplace_back(bind->var.get(),
+                               prev != let_bindings_.end()
+                                   ? std::optional<PrimExpr>(prev->second)
+                                   : std::nullopt);
+            let_bindings_.insert_or_assign(bind->var.get(), prim_val.value());
+          }
+        }
+        continue;
+      }
+      if (auto intr = Visit(s)) {
+        restore();
+        return intr;
       }
     }
+    restore();
     return std::nullopt;
   }
 
   Optional<VisitInterrupt> Visit_(const IfObj *op) final {
     if (found != nullptr)
       return VisitInterrupt{};
-    if (IsLoopInvariant(op->condition, loop_var, written_vars, &let_bindings_,
+    bool safe_under_enclosing_if =
+        if_depth_ == 0 || IsSafeToSpeculate(op->condition, &let_bindings_,
+                                            /*disallow_loads=*/true);
+    if (safe_under_enclosing_if &&
+        IsLoopInvariant(op->condition, loop_var, written_vars, &let_bindings_,
                         disallowed_vars)) {
       found = op;
       auto collector = make_object<LetVarCollector>(let_bindings_);
@@ -557,7 +651,10 @@ private:
       hoisted_let_bindings = std::move(collector->used_let_bindings);
       return VisitInterrupt{};
     }
-    return StmtExprVisitor::Visit_(op);
+    ++if_depth_;
+    auto intr = StmtExprVisitor::Visit_(op);
+    --if_depth_;
+    return intr;
   }
 
   Optional<VisitInterrupt> Visit_(const ForObj *) final {

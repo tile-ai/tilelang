@@ -247,6 +247,13 @@ private:
     return res;
   }
 
+  Optional<VisitInterrupt> Visit_(const BindObj *op) final {
+    if (auto tv = AsAllocTensorBind(GetRef<Stmt>(op))) {
+      seen_allocs_.insert(tv.value().get());
+    }
+    return StmtExprVisitor::Visit_(op);
+  }
+
   Optional<VisitInterrupt> Visit_(const RegionStmtObj *op) final {
     bool scope_pushed = false;
     PushScopeIfTracked(op, &scope_pushed);
@@ -289,6 +296,10 @@ private:
         << "` carrier for data Var `" << data->name << "` outside a `"
         << kSimdVfBlock
         << "` block; VMI allocation markers must stay inside T.SimdVF()";
+    ICHECK(seen_allocs_.count(data.get()) != 0)
+        << context_ << " found an existing `" << tl::attr::kVmiAllocKind
+        << "` carrier for data Var `" << data->name
+        << "` before its alloc_tensor Bind (ill-formed forward reference)";
   }
 
   const vmi::AllocMarkers &markers_;
@@ -296,6 +307,7 @@ private:
   std::unordered_map<const VarObj *, std::vector<const StmtObj *>>
       owner_scopes_;
   std::unordered_set<const StmtObj *> scope_nodes_;
+  std::unordered_set<const VarObj *> seen_allocs_;
   std::vector<const StmtObj *> active_scopes_;
   int vf_depth_{0};
 };

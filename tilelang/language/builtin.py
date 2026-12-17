@@ -604,7 +604,9 @@ def sync_threads(barrier_id: int | None = None, arrive_count: int | None = None)
         args.append(barrier_id)
     if arrive_count is not None:
         args.append(arrive_count)
-    return call_intrin("int32", "tirx.gpu_storage_sync", "shared", *args)
+    if args:
+        return call_intrin("void", "tl.sync_thread_partial", "shared", *args)
+    return call_intrin("void", "tirx.gpu_storage_sync", "shared")
 
 
 def named_barrier_arrive(barrier_id, thread_count):

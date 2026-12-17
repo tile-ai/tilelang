@@ -35,7 +35,9 @@
 #include <tvm/tirx/expr.h>
 #include <tvm/tirx/stmt.h>
 #include <tvm/tirx/stmt_functor.h>
+#include <tvm/tirx/stmt_functor_with_constraint_context.h>
 
+#include <type_traits>
 #include <unordered_set>
 #include <utility>
 
@@ -101,19 +103,80 @@ template <typename MutatorT>
 inline ffi::UnchangedOr<Stmt>
 MutateRegionStmtWithoutAttrs(MutatorT *mutator, const RegionStmtObj *op,
                              ffi::InplaceMode inplace_mode) {
+  constexpr bool kHasConstraintContext =
+      std::is_base_of_v<tirx::StmtExprMutatorWithConstraintContext, MutatorT>;
+  // When op->attrs is absent or empty, there are no Map<Var, ...> attributes
+  // to protect from structural mutation; delegate to the base mutator so
+  // op-level constraint hooks (e.g. tirx.launch_thread AddThreadRange) run.
+  if (!op->attrs.defined() || op->attrs->dict.empty()) {
+    if constexpr (kHasConstraintContext) {
+      return mutator->tirx::StmtExprMutatorWithConstraintContext::Mutate_(
+          op, inplace_mode);
+    } else {
+      return mutator->tirx::StmtExprMutator::Mutate_(op, inplace_mode);
+    }
+  }
+
   auto args = mutator->Mutate(op->args, inplace_mode)
                   .template as_or_throw<ffi::UnchangedOr<ffi::Array<Expr>>>();
+  ffi::Array<Var> old_body_params = op->body_params;
   auto body_params =
       mutator->WithDefRegionKind(kTVMFFIDefRegionKindSimple, [&]() {
         return mutator->Mutate(op->body_params, inplace_mode)
             .template as_or_throw<ffi::UnchangedOr<ffi::Array<Var>>>();
       });
-  auto body = mutator->Mutate(op->body, inplace_mode);
+  ffi::UnchangedOr<Stmt> body = ffi::Unchanged();
+  if constexpr (kHasConstraintContext) {
+    auto body_expected = mutator->WithConstraintScope(
+        [&]() -> ffi::Expected<ffi::UnchangedOr<ffi::Any>> {
+          const auto &mapped_params =
+              body_params.IsUnchanged()
+                  ? op->body_params
+                  : ffi::AnyView(body_params).cast<ffi::Array<Var>>();
+          for (size_t i = 0; i < mapped_params.size(); ++i) {
+            if (i < old_body_params.size() &&
+                !mapped_params[i].same_as(old_body_params[i])) {
+              auto remap = mutator->VarRemapSetExpected(old_body_params[i],
+                                                        mapped_params[i]);
+              if (remap.is_err()) {
+                return ffi::Unexpected(std::move(remap).error());
+              }
+            }
+          }
+          return mutator->MutateExpected(op->body, inplace_mode);
+        });
+    if (body_expected.is_err()) {
+      throw std::move(body_expected).error();
+    }
+    auto raw_body = std::move(body_expected).value();
+    if (!raw_body.IsUnchanged()) {
+      body = std::move(raw_body).ValueUnchecked().template cast<Stmt>();
+    }
+  } else {
+    body = mutator->Mutate(op->body, inplace_mode);
+  }
+  ffi::Array<Var> old_result_vars = op->result_vars;
   auto result_vars =
       mutator->WithDefRegionKind(kTVMFFIDefRegionKindSimple, [&]() {
         return mutator->Mutate(op->result_vars, inplace_mode)
             .template as_or_throw<ffi::UnchangedOr<ffi::Array<Var>>>();
       });
+  if constexpr (kHasConstraintContext) {
+    const auto &mapped_results =
+        result_vars.IsUnchanged()
+            ? op->result_vars
+            : ffi::AnyView(result_vars).cast<ffi::Array<Var>>();
+    for (size_t i = 0; i < mapped_results.size(); ++i) {
+      if (i < old_result_vars.size() &&
+          !mapped_results[i].same_as(old_result_vars[i])) {
+        auto remap =
+            mutator->VarRemapSetExpected(old_result_vars[i], mapped_results[i]);
+        if (remap.is_err()) {
+          throw std::move(remap).error();
+        }
+      }
+    }
+  }
   if (args.UnchangedOrSameAs(op->args) &&
       body_params.UnchangedOrSameAs(op->body_params) &&
       body.UnchangedOrSameAs(op->body) &&
@@ -127,7 +190,7 @@ MutateRegionStmtWithoutAttrs(MutatorT *mutator, const RegionStmtObj *op,
     if (!body_params.IsUnchanged())
       writable->body_params = std::move(body_params).ValueUnchecked();
     if (!body.IsUnchanged())
-      writable->body = std::move(body).ValueUnchecked();
+      writable->body = SeqStmt(std::move(body).ValueUnchecked());
     if (!result_vars.IsUnchanged())
       writable->result_vars = std::move(result_vars).ValueUnchecked();
     return ffi::Unchanged();
@@ -138,7 +201,7 @@ MutateRegionStmtWithoutAttrs(MutatorT *mutator, const RegionStmtObj *op,
   if (!body_params.IsUnchanged())
     copy->body_params = std::move(body_params).ValueUnchecked();
   if (!body.IsUnchanged())
-    copy->body = std::move(body).ValueUnchecked();
+    copy->body = SeqStmt(std::move(body).ValueUnchecked());
   if (!result_vars.IsUnchanged())
     copy->result_vars = std::move(result_vars).ValueUnchecked();
   return Stmt(std::move(copy));

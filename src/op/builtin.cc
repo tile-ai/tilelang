@@ -39,6 +39,10 @@ TVM_FFI_STATIC_INIT_BLOCK() {
   PassContext::RegisterConfigOption<ffi::String>(kCUDACompiler);
   PassContext::RegisterConfigOption<int64_t>(kEmitLineDirectives);
   PassContext::RegisterConfigOption<bool>(kDisableDataRaceCheck);
+  PassContext::RegisterConfigOption<bool>(kDisablePrelowerSemanticCheck);
+  PassContext::RegisterConfigOption<bool>(kDisableVectorize256);
+  PassContext::RegisterConfigOption<ffi::String>(kCUDAKernelsOutputDir);
+  PassContext::RegisterConfigOption<ffi::String>(kHIPKernelsOutputDir);
   PassContext::RegisterConfigOption<bool>(kDisableBufferInitCheck);
   PassContext::RegisterConfigOption<bool>(kDisableLoopUnswitching);
   PassContext::RegisterConfigOption<bool>(kLoopUnswitchingAllowNonTrivialElse);
@@ -97,6 +101,7 @@ TIR_DEFINE_TL_BUILTIN(activemask, CallEffectKind::kOpaque)
 TIR_DEFINE_TL_BUILTIN(syncthreads_count, CallEffectKind::kOpaque)
 TIR_DEFINE_TL_BUILTIN(syncthreads_and, CallEffectKind::kOpaque)
 TIR_DEFINE_TL_BUILTIN(syncthreads_or, CallEffectKind::kOpaque)
+TIR_DEFINE_TL_BUILTIN(sync_thread_partial, CallEffectKind::kOpaque)
 
 TIR_DEFINE_TL_BUILTIN(shfl_sync, CallEffectKind::kOpaque)
 TIR_DEFINE_TL_BUILTIN(shfl_xor_sync, CallEffectKind::kOpaque)
@@ -125,7 +130,7 @@ TIR_DEFINE_TL_BUILTIN(warp_reduce_min, CallEffectKind::kOpaque)
 TIR_DEFINE_TL_BUILTIN(warp_reduce_bitand, CallEffectKind::kOpaque)
 TIR_DEFINE_TL_BUILTIN(warp_reduce_bitor, CallEffectKind::kOpaque)
 
-TIR_DEFINE_TL_BUILTIN(__ldg, CallEffectKind::kPure)
+TIR_DEFINE_TL_BUILTIN(__ldg, CallEffectKind::kReadState)
 
 TIR_DEFINE_TL_BUILTIN(rng_init, CallEffectKind::kOpaque)
 TIR_DEFINE_TL_BUILTIN(rng_rand, CallEffectKind::kOpaque)

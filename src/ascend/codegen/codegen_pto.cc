@@ -2271,6 +2271,7 @@ void CodeGenTileLangPTO::ResetRngState_() {
 void CodeGenTileLangPTO::ResetFunctionState_() {
   integer_address_vars_.clear();
   local_var_buffers_.clear();
+  local_var_init_map_.clear();
   dtype_tags_.clear();
   mixed_captured_local_vars_.clear();
   mixed_external_vars_by_section_.clear();
@@ -2304,6 +2305,10 @@ void CodeGenTileLangPTO::AddFunction(const GlobalVar &gvar,
   if (auto opt =
           func->GetAttr<ffi::Map<Var, ffi::String>>(tl::kDtypeTagsAttr)) {
     dtype_tags_ = opt.value();
+  }
+  if (auto opt =
+          func->GetAttr<ffi::Map<Var, PrimExpr>>(tl::attr::kLocalVarInit)) {
+    local_var_init_map_ = opt.value();
   }
   CollectVmiAllocations_(func->body);
   name_supply_->ReserveName("pto");
@@ -2497,7 +2502,7 @@ bool CodeGenTileLangPTO::NeedsCastptr_(const VarObj *buffer_var,
   // int/uint aliases as interchangeable: pto.load derives signedness from
   // the pointer element type, which later selects signed or unsigned scalar
   // ops.
-  if (storage_dtype.lanes() == 1 && storage_dtype.bits() >= 8 &&
+  if (storage_dtype.lanes() == 1 && storage_dtype.bits() == 8 &&
       tl::IsIntType(storage_dtype) &&
       HandleTypeMatch_(buffer_var, PrimType::Bool())) {
     return false;
@@ -3003,7 +3008,7 @@ void CodeGenTileLangPTO::EmitScalarStore(const tirx::TensorVar &buffer,
 }
 
 void CodeGenTileLangPTO::EmitLocalVarInitialization_(
-    const tirx::TensorVar &buffer, std::string vid) {
+    const tirx::TensorVar &buffer, std::string vid, const CallObj *alloc_call) {
   PrimType dtype = buffer.dtype();
   if (vid.rfind("__cond_", 0) == 0) {
     vid = "tl_cond_" + vid.substr(7);
@@ -3045,11 +3050,31 @@ void CodeGenTileLangPTO::EmitLocalVarInitialization_(
     EmitMixedEntrySnapshot(buffer.get());
     return;
   }
+  ffi::Optional<PrimExpr> user_init_opt;
+  if (alloc_call != nullptr) {
+    auto annos = tl::GetCallAnnotations(alloc_call);
+    if (auto val = annos.Get(tl::attr::kLocalVarInit)) {
+      user_init_opt = val.value().try_cast<PrimExpr>();
+    }
+  }
+  if (!user_init_opt.has_value()) {
+    if (auto val = local_var_init_map_.Get(buffer)) {
+      user_init_opt = val.value();
+    }
+  }
+  const bool is_handle = IsHandleTaggedVar(dtype_tags_, buffer.get());
+  if (user_init_opt.has_value() && !IsVectorLocalVarDtype(dtype)) {
+    stream << vid << " = "
+           << LocalVarStoreValue(user_init_opt.value(), dtype, is_handle)
+           << "\n";
+    RegisterHandleType_(buffer.get(), dtype);
+    EmitMixedEntrySnapshot(buffer.get());
+    return;
+  }
   if (current_function_has_gemm_) {
     // Keep authored PTO surface values (not Python ints) so AST-rewritten
     // `if` / br.assign can merge tile indices across branches.
-    if (IsVectorLocalVarDtype(dtype) ||
-        IsHandleTaggedVar(dtype_tags_, buffer.get())) {
+    if (IsVectorLocalVarDtype(dtype) || is_handle) {
       stream << vid << " = None\n";
     } else {
       stream << vid << " = pto.const("
@@ -3061,8 +3086,7 @@ void CodeGenTileLangPTO::EmitLocalVarInitialization_(
     return;
   }
   // Wide vector SSA; scalar values stay as PTO surface values.
-  if (IsVectorLocalVarDtype(dtype) ||
-      IsHandleTaggedVar(dtype_tags_, buffer.get())) {
+  if (IsVectorLocalVarDtype(dtype) || is_handle) {
     stream << vid << " = None\n";
   } else if (IsSurfaceScalarLocalVarDtype(dtype)) {
     stream << vid << " = pto.const("
@@ -3075,7 +3099,8 @@ void CodeGenTileLangPTO::EmitLocalVarInitialization_(
   RegisterHandleType_(buffer.get(), dtype);
 }
 
-void CodeGenTileLangPTO::EmitBufferAllocation(const tirx::TensorVar &buffer) {
+void CodeGenTileLangPTO::EmitBufferAllocation(const tirx::TensorVar &buffer,
+                                              const CallObj *alloc_call) {
   std::string scope = static_cast<std::string>(buffer.scope().name());
   alloc_storage_scope_[buffer.get()] = buffer.scope();
   ValidateSharedScope(scope);
@@ -3152,7 +3177,7 @@ void CodeGenTileLangPTO::EmitBufferAllocation(const tirx::TensorVar &buffer) {
     std::string vid = var_idmap_.count(buffer.get()) ? GetVarID(buffer.get())
                                                      : AllocVarID(buffer.get());
     PrintIndent();
-    EmitLocalVarInitialization_(buffer, std::move(vid));
+    EmitLocalVarInitialization_(buffer, std::move(vid), alloc_call);
     return;
   }
 
@@ -6570,7 +6595,7 @@ void CodeGenTileLangPTO::Dispatch_(const CallObj *op,
     ICHECK_EQ(op->args.size(), 0)
         << "tl.ascend_threadfence expects 0 arguments";
     PrintIndent();
-    stream << "pto.threadfence();\n";
+    stream << "pto.threadfence()\n";
     return;
   }
 
@@ -7314,11 +7339,6 @@ void CodeGenTileLangPTO::Dispatch_(const CallObj *op,
     stream << "pto.vsts(" << PrintExpr_(op->args[1]) << ", "
            << PrintExpr_(op->args[0]) << ", " << offset << ", " << vsts_mask;
     if (!dist.empty()) {
-      // Normalize legacy AscendC dist naming (ONEPT_ → 1PT_)
-      // so ptodsl accepts it.
-      if (dist.rfind("ONEPT_", 0) == 0) {
-        dist = "1PT_" + dist.substr(6);
-      }
       stream << ", dist=\"" << dist << "\"";
     }
     stream << ")\n";
@@ -8423,11 +8443,11 @@ void CodeGenTileLangPTO::DispatchAllocTensor_(const BindObj *op,
   // reuse and mixed-section snapshots all live in
   // EmitBufferAllocation / EmitLocalVarInitialization_.
   if (scope == "local.var") {
-    EmitBufferAllocation(buffer);
+    EmitBufferAllocation(buffer, buffer_call);
     return;
   }
   if (!current_function_is_cube_ || in_mixed_vector_section_) {
-    EmitBufferAllocation(buffer);
+    EmitBufferAllocation(buffer, buffer_call);
     return;
   }
 
@@ -8463,6 +8483,16 @@ void CodeGenTileLangPTO::Dispatch_(const RegionStmtObj *op) {
       }
     }
   } dtype_tags_guard{dtype_tags_};
+  struct LocalVarInitGuard {
+    ffi::Map<Var, PrimExpr> &ref;
+    ffi::Map<Var, PrimExpr> saved;
+    bool active{false};
+    ~LocalVarInitGuard() {
+      if (active) {
+        ref = std::move(saved);
+      }
+    }
+  } local_var_init_guard{local_var_init_map_};
   if (op->attrs.defined()) {
     if (auto tags_val = op->attrs->dict.Get(tl::kDtypeTagsAttr)) {
       if (auto tags = tags_val.value().try_cast<ffi::Map<Var, ffi::String>>()) {
@@ -8470,6 +8500,15 @@ void CodeGenTileLangPTO::Dispatch_(const RegionStmtObj *op) {
         dtype_tags_guard.active = true;
         for (const auto &[k, v] : tags.value()) {
           dtype_tags_.Set(k, v);
+        }
+      }
+    }
+    if (auto init_val = op->attrs->dict.Get(tl::attr::kLocalVarInit)) {
+      if (auto inits = init_val.value().try_cast<ffi::Map<Var, PrimExpr>>()) {
+        local_var_init_guard.saved = local_var_init_map_;
+        local_var_init_guard.active = true;
+        for (const auto &[k, v] : inits.value()) {
+          local_var_init_map_.Set(k, v);
         }
       }
     }

@@ -97,6 +97,11 @@ static constexpr const char *kCUDACompiler = "tl.cuda_compiler";
 static constexpr const char *kEmitLineDirectives = "tl.emit_line_directives";
 static constexpr const char *kDisableDataRaceCheck =
     "tl.disable_data_race_check";
+static constexpr const char *kDisablePrelowerSemanticCheck =
+    "tl.disable_prelower_semantic_check";
+static constexpr const char *kDisableVectorize256 = "tl.disable_vectorize_256";
+static constexpr const char *kCUDAKernelsOutputDir = "cuda.kernels_output_dir";
+static constexpr const char *kHIPKernelsOutputDir = "hip.kernels_output_dir";
 /*! \brief Disable the buffer-initialization check.
  *
  * The check warns when a non-global-scope buffer is read before anything
@@ -207,6 +212,9 @@ TL_DLL const Op &activemask();
 TL_DLL const Op &syncthreads_count();
 TL_DLL const Op &syncthreads_and();
 TL_DLL const Op &syncthreads_or();
+// Named partial CTA barrier synchronization (scope, barrier_id[,
+// thread_count]).
+TL_DLL const Op &sync_thread_partial();
 
 // Warp shuffle & match ops.
 TL_DLL const Op &shfl_sync();

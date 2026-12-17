@@ -12,6 +12,7 @@
 #include <tvm/ir/transform.h>
 #include <tvm/runtime/logging.h>
 #include <tvm/target/target.h>
+#include <tvm/tirx/analysis.h>
 #include <tvm/tirx/expr.h>
 #include <tvm/tirx/function.h>
 #include <tvm/tirx/op/memory.h>
@@ -232,6 +233,25 @@ private:
   bool enable_predicated_{true};
   Optional<PrimExpr> current_predicate_;
 
+  static bool IsPredicatedLDGLowerable(const TensorLoadObj *load) {
+    auto tv = load->source.as<TensorVar>();
+    if (!tv.has_value() || !IsGlobalBuffer(tv.value()) ||
+        load->indices.size() != 1U) {
+      return false;
+    }
+    int total_bits = 0;
+    if (const auto *ramp = load->indices[0].as<prim::RampObj>()) {
+      if (!IsConstInt(ramp->stride, 1)) {
+        return false;
+      }
+      total_bits = load->indices[0].ty().lanes() * tv.value().dtype().bits();
+    } else {
+      total_bits = tv.value().dtype().bits();
+    }
+    return total_bits == 32 || total_bits == 64 || total_bits == 128 ||
+           total_bits == 256;
+  }
+
   static bool CanEvaluateStoreValueOutsidePredicate(const PrimExpr &value) {
     bool safe = true;
     ffi::StructuralWalk<ffi::WalkOrder::kPreOrder>(
@@ -240,8 +260,23 @@ private:
           if (!safe) {
             return ffi::WalkResult::Interrupt();
           }
-          auto tv = load->source.as<TensorVar>();
-          if (!tv.has_value() || !IsGlobalBuffer(tv.value())) {
+          // Every load inside the hoisted store RHS must be rewritten into a
+          // predicated ldg by Mutate_(TensorLoadObj); unrewritten loads
+          // (non-global, 8/16-bit, or strided) would execute unconditionally.
+          if (!IsPredicatedLDGLowerable(load)) {
+            safe = false;
+            return ffi::WalkResult::Interrupt();
+          }
+          return ffi::WalkResult::Advance();
+        },
+        [&](const CallObj *call) -> ffi::Expected<ffi::WalkResult> {
+          if (!safe) {
+            return ffi::WalkResult::Interrupt();
+          }
+          if (call->op.same_as(prim::if_then_else_op())) {
+            return ffi::WalkResult::Advance();
+          }
+          if (SideEffect(ffi::GetRef<Call>(call)) > CallEffectKind::kPure) {
             safe = false;
             return ffi::WalkResult::Interrupt();
           }

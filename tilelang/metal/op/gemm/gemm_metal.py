@@ -198,9 +198,6 @@ class GemmMetal(GemmBase):
         if self.is_gemm_ss():
             result[self.A] = _make_padded_layout(self.A)
             result[self.B] = _make_padded_layout(self.B)
-        if is_fragment(self.C):
-            emitter, _, _ = self._make_mps_emitter(target, thread_nums)
-            result[self.C] = emitter.make_cooperative_tensor_store_layout(self.C)
         return result
 
     @staticmethod
@@ -270,7 +267,7 @@ class GemmMetal(GemmBase):
         C_region = self.CRegion
         C_buf = C_region.source
         clear_accum = self.clear_accum
-        c_in_cooperative_tensor = is_metal_cooperative_tensor(C_buf) or is_fragment(C_buf)
+        c_in_cooperative_tensor = is_metal_cooperative_tensor(C_buf)
         assert block_K >= micro_size_k, f"block_K ({block_K}) must be >= micro_size_k ({micro_size_k})"
 
         if not (self.is_gemm_ss() or self.is_gemm_gg()):

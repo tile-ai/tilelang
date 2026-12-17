@@ -851,7 +851,7 @@ private:
 
   static Stmt SyncThread(const String &sync) {
     return Evaluate(
-        Call(PrimType::Int(32), tirx::gpu_storage_sync_op(), {StringImm(sync)})
+        Call(PrimType::Void(), tirx::gpu_storage_sync_op(), {StringImm(sync)})
             .as_or_throw<PrimExpr>());
   }
 

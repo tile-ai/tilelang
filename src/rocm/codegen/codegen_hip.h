@@ -84,7 +84,7 @@ public:
   void Dispatch_(const AssertStmtObj *op) final;
   void Dispatch_(const EvaluateObj *op) final;
 
-  // Override parameter emission for __grid_constant__, non-restrict, etc.
+  // Override parameter emission for non-restrict, read-only params, etc.
   void PrintFunctionParameters(const tirx::Function &func,
                                std::ostream &os) final;
 
@@ -117,8 +117,6 @@ private:
   bool need_cooperative_groups_{false};
   // whether need math_constants.h
   bool need_math_constants_h_{false};
-  // whether need mfma.h
-  bool need_wmma_h_{false};
   // whether need fp8.h
   bool enable_fp8_{false};
   // whether need hip_fp4.h (gfx950 only)
@@ -126,14 +124,8 @@ private:
   // Map from FP4 buffer Var to packed buffer variable name (gfx950)
   std::unordered_map<Var, std::string, ffi::ObjectPtrHash, ffi::ObjectPtrEqual>
       fp4_packed_buffers_;
-  // The size of the barrier array in shared memory
-  int barrier_count_ = -1;
-  // whether need mma.h
-  bool need_mma_h_{false};
   // whether need cast_smem_ptr_to_int helper function
   bool need_cast_smem_ptr_to_int_{false};
-  // The name of the barrier array in shared memory
-  const std::string barrier_name_ = "barrier";
   // The alignment of the barrier array in shared memory
   // Set to 16 to maintain minimum alignment requirements for async bulk copy
   const int barrier_alignment_bytes_ = 16;

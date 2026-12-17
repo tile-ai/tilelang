@@ -498,7 +498,7 @@ class SparseTensorCoreIntrinEmitter:
         if tirx.is_tensor_var(obj):
             mins = [ir.IntImm("int32", 0) for _ in obj.shape]
             ranges = [Range.from_min_extent(m, e) for m, e in zip(mins, obj.shape)]
-            return TensorRegion(obj, ranges, obj.ty)
+            return TensorRegion(obj, ranges, ir.TensorRegionType())
         if isinstance(obj, TensorLoad):
             region = get_buffer_region_from_load(obj)
             if region is not None:
@@ -506,7 +506,7 @@ class SparseTensorCoreIntrinEmitter:
             mins = [idx for idx in obj.indices]
             ones = [ir.IntImm("int32", 1) for _ in obj.indices]
             ranges = [Range.from_min_extent(m, e) for m, e in zip(mins, ones)]
-            return TensorRegion(obj.source, ranges, obj.source.ty)
+            return TensorRegion(obj.source, ranges, ir.TensorRegionType())
         raise ValueError(f"Unsupported argument type for TensorRegion: {type(obj)}")
 
     def mma_sp(self, A_local_buf: Var, E_local_buf: Var, B_local_buf: Var, C_local_buf: Var, k_inner: PrimExpr = 0):

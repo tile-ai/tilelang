@@ -36,7 +36,6 @@ namespace tl {
 using namespace tirx;
 using namespace ffi;
 
-#if (CUDA_MAJOR_VERSION >= 12)
 class LowerHopperIntrin : public StmtExprMutator {
 public:
   using StmtExprMutator::Mutate;
@@ -397,7 +396,6 @@ TVM_FFI_STATIC_INIT_BLOCK() {
   refl::GlobalDef().def("tl.cuda.transform.LowerHopperIntrin",
                         LowerHopperIntrin);
 }
-#endif // (CUDA_MAJOR_VERSION >= 12)
 
 } // namespace tl
 } // namespace tvm

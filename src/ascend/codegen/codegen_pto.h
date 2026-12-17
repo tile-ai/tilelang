@@ -165,9 +165,11 @@ private:
                                  bool is_handle = false);
   void EmitScalarStore(const tirx::TensorVar &buffer, const std::string &value,
                        const PrimExpr &index);
-  void EmitBufferAllocation(const tirx::TensorVar &buffer);
+  void EmitBufferAllocation(const tirx::TensorVar &buffer,
+                            const CallObj *alloc_call = nullptr);
   void EmitLocalVarInitialization_(const tirx::TensorVar &buffer,
-                                   std::string vid);
+                                   std::string vid,
+                                   const CallObj *alloc_call = nullptr);
   void EmitScalarizedLoad(const TensorLoadObj *op, std::ostream &os);
   void EmitScalarizedStore(const TensorStoreObj *op);
   bool TryEmitRngBroadcastStore(const TensorStoreObj *op,
@@ -327,6 +329,7 @@ private:
   std::unordered_set<Var, ffi::ObjectPtrHash, ffi::ObjectPtrEqual>
       integer_address_vars_;
   std::unordered_set<const VarObj *> local_var_buffers_;
+  ffi::Map<Var, PrimExpr> local_var_init_map_;
   ffi::Map<Var, ffi::String> dtype_tags_;
   std::unordered_map<Call, int64_t, ffi::ObjectPtrHash, ffi::ObjectPtrEqual>
       hf32_mode_by_gemm_;

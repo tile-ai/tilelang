@@ -245,13 +245,23 @@ public:
   using StmtExprMutator::Mutate;
   using StmtExprMutator::Mutate_;
 
-  RootBlockInjector(TensorVar barrier_buf, Array<PrimExpr> arrive_counts)
-      : barrier_buf_(std::move(barrier_buf)),
+  RootBlockInjector(TensorVar old_barrier_buf, TensorVar new_barrier_buf,
+                    Array<PrimExpr> arrive_counts)
+      : old_barrier_buf_(std::move(old_barrier_buf)),
+        barrier_buf_(std::move(new_barrier_buf)),
         arrive_counts_(std::move(arrive_counts)) {}
 
   bool injected{false};
 
 private:
+  UnchangedOr<Expr> Mutate_(const VarObj *op, InplaceMode inplace_mode) final {
+    if (op == old_barrier_buf_.get() &&
+        !old_barrier_buf_.same_as(barrier_buf_)) {
+      return Expr(barrier_buf_);
+    }
+    return StmtExprMutator::Mutate_(op, inplace_mode);
+  }
+
   UnchangedOr<Stmt> Mutate_(const RegionStmtObj *op,
                             InplaceMode inplace_mode) final {
     if (injected || !IsKernelRootRegion(op) || IsHostMainBlock(op)) {
@@ -262,7 +272,7 @@ private:
     new_seq.reserve(op->body->seq.size() + 1);
     new_seq.push_back(MakeAllocTensorStmt(barrier_buf_));
     for (const Stmt &s : op->body->seq) {
-      new_seq.push_back(s);
+      new_seq.push_back(this->Mutate(s, inplace_mode).ValueOrUnchanged(s));
     }
 
     DictAttrs new_attrs = op->attrs.defined() ? op->attrs : DictAttrs();
@@ -280,6 +290,7 @@ private:
                       op->result_vars, op->loc);
   }
 
+  TensorVar old_barrier_buf_;
   TensorVar barrier_buf_;
   Array<PrimExpr> arrive_counts_;
 };
@@ -369,13 +380,16 @@ public:
       ICHECK(substituter->mbarrier_buffer_.has_value())
           << "mbarrier_buffer_ must have been created by alloc_mbarrier "
              "callback";
-      TensorVar mbar_buf = substituter->mbarrier_buffer_.value();
-      TensorType old_mbar_ty = mbar_buf.ty();
+      TensorVar old_mbar_buf = substituter->mbarrier_buffer_.value();
+      TensorType old_mbar_ty = old_mbar_buf.ty();
       TensorType new_mbar_ty({IntImm::Int32(substituter->mbarrier_count_)},
                              old_mbar_ty->dtype, old_mbar_ty->scope,
                              old_mbar_ty->data_alignment, std::nullopt,
                              old_mbar_ty->loc);
-      mbar_buf->ty = std::move(new_mbar_ty);
+      TensorVar mbar_buf =
+          substituter->mbarrier_count_ == 1
+              ? old_mbar_buf
+              : TensorVar(old_mbar_buf->name, new_mbar_ty, old_mbar_buf->loc);
 
       Array<PrimExpr> counts;
       counts.reserve(substituter->mbarrier_count_);
@@ -383,8 +397,8 @@ public:
         counts.push_back(IntImm::Int32(c));
       }
 
-      auto injector =
-          ffi::make_object<RootBlockInjector>(mbar_buf, std::move(counts));
+      auto injector = ffi::make_object<RootBlockInjector>(
+          old_mbar_buf, mbar_buf, std::move(counts));
       SeqStmt injected_body = injector->Mutate(f->body, InplaceMode::kDisallow)
                                   .ValueOrUnchanged(f->body);
       ICHECK(injector->injected)

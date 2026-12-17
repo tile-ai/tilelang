@@ -1649,32 +1649,32 @@ private:
                    << " end=" << info.end << " alignment=" << info.alignment
                    << " offset=" << offset << " size=" << info.size_expr;
       }
-      for (size_t i = 0; i < buf_infos.size(); ++i) {
-        const BufInfo &a = buf_infos[i];
-        auto a_off = AsConstInt(buffer_byte_offsets_.at(a.var));
-        if (!a.const_size_bytes.has_value() || !a_off.has_value()) {
+    }
+    for (size_t i = 0; i < buf_infos.size(); ++i) {
+      const BufInfo &a = buf_infos[i];
+      auto a_off = AsConstInt(buffer_byte_offsets_.at(a.var));
+      if (!a.const_size_bytes.has_value() || !a_off.has_value()) {
+        continue;
+      }
+      int64_t a_end = *a_off + a.const_size_bytes.value();
+      for (size_t j = i + 1; j < buf_infos.size(); ++j) {
+        const BufInfo &b = buf_infos[j];
+        auto b_off = AsConstInt(buffer_byte_offsets_.at(b.var));
+        if (!b.const_size_bytes.has_value() || !b_off.has_value()) {
           continue;
         }
-        int64_t a_end = *a_off + a.const_size_bytes.value();
-        for (size_t j = i + 1; j < buf_infos.size(); ++j) {
-          const BufInfo &b = buf_infos[j];
-          auto b_off = AsConstInt(buffer_byte_offsets_.at(b.var));
-          if (!b.const_size_bytes.has_value() || !b_off.has_value()) {
-            continue;
-          }
-          bool live_overlap = !(a.end <= b.start || b.end <= a.start);
-          if (!live_overlap) {
-            continue;
-          }
-          int64_t b_end = *b_off + b.const_size_bytes.value();
-          bool mem_overlap = !(a_end <= *b_off || b_end <= *a_off);
-          if (mem_overlap) {
-            overlap_detected = true;
-            LOG(WARNING) << "Buffer overlap detected between " << a.name
-                         << " and " << b.name << " (lifetime overlap with "
-                         << "offset ranges [" << *a_off << ", " << a_end
-                         << ") and [" << *b_off << ", " << b_end << ")).";
-          }
+        bool live_overlap = !(a.end <= b.start || b.end <= a.start);
+        if (!live_overlap) {
+          continue;
+        }
+        int64_t b_end = *b_off + b.const_size_bytes.value();
+        bool mem_overlap = !(a_end <= *b_off || b_end <= *a_off);
+        if (mem_overlap) {
+          overlap_detected = true;
+          LOG(WARNING) << "Buffer overlap detected between " << a.name
+                       << " and " << b.name << " (lifetime overlap with "
+                       << "offset ranges [" << *a_off << ", " << a_end
+                       << ") and [" << *b_off << ", " << b_end << ")).";
         }
       }
     }

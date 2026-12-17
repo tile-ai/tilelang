@@ -1202,23 +1202,51 @@ void CodeGenC::Dispatch_(const prim::LetObj *op,
   } else {
     let_binding_[op->var] = op;
   }
-  RegisterHandleTypeFromPointer(op->var, &op->value);
-  std::string value = PrintExpr(op->value);
-  if (print_ssa_form_) {
-    TVM_FFI_ICHECK(!var_idmap_.count(op->var.get()));
-    var_idmap_[op->var.get()] = value;
-  } else {
-    PrintIndent();
-    bool is_pointer = op->var->ty.as<PtrTypeObj>();
-    if (is_pointer && handle_data_type_.count(op->var.get())) {
-      PrintType(handle_data_type_.at(op->var.get()), this->stream);
-      this->stream << "* " << AllocVarID(op->var.get()) << " = (";
-      PrintType(handle_data_type_.at(op->var.get()), this->stream);
-      this->stream << "*)" << value << ";\n";
+  const auto *ptr_ty = op->var->ty.as<PtrTypeObj>();
+  bool inserted_scope = false;
+  if (ptr_ty != nullptr) {
+    inserted_scope =
+        alloc_storage_scope_.emplace(op->var.get(), ptr_ty->scope).second;
+  }
+  if (ptr_ty != nullptr && IsScopePartOfType()) {
+    if (const auto *elem_prim = ptr_ty->element_type.as<PrimTypeObj>()) {
+      RegisterHandleType(op->var.get(), ffi::GetRef<PrimType>(elem_prim));
+    }
+    if (const auto *call = op->value.as<CallObj>();
+        call != nullptr && call->op.same_as(tirx::ptr_byte_offset_op())) {
+      pointer_offset_vars_.insert(op->var.get());
+    }
+    std::string value = PrintExpr(op->value);
+    if (print_ssa_form_) {
+      TVM_FFI_ICHECK(!var_idmap_.count(op->var.get()));
+      var_idmap_[op->var.get()] = value;
     } else {
-      PrintType(op->var->ty, this->stream);
-      this->stream << ' ' << AllocVarID(op->var.get()) << " = " << value
-                   << ";\n";
+      PrintIndent();
+      PrintStorageScope(ptr_ty->scope, this->stream);
+      PrintType(ptr_ty->element_type, this->stream);
+      this->stream << "* " << AllocVarID(op->var.get()) << " = (";
+      PrintStorageScope(ptr_ty->scope, this->stream);
+      PrintType(ptr_ty->element_type, this->stream);
+      this->stream << "*)" << value << ";\n";
+    }
+  } else {
+    RegisterHandleTypeFromPointer(op->var, &op->value);
+    std::string value = PrintExpr(op->value);
+    if (print_ssa_form_) {
+      TVM_FFI_ICHECK(!var_idmap_.count(op->var.get()));
+      var_idmap_[op->var.get()] = value;
+    } else {
+      PrintIndent();
+      if (ptr_ty != nullptr && handle_data_type_.count(op->var.get())) {
+        PrintType(handle_data_type_.at(op->var.get()), this->stream);
+        this->stream << "* " << AllocVarID(op->var.get()) << " = (";
+        PrintType(handle_data_type_.at(op->var.get()), this->stream);
+        this->stream << "*)" << value << ";\n";
+      } else {
+        PrintType(op->var->ty, this->stream);
+        this->stream << ' ' << AllocVarID(op->var.get()) << " = " << value
+                     << ";\n";
+      }
     }
   }
   os << PrintExpr(op->body);
@@ -1227,6 +1255,9 @@ void CodeGenC::Dispatch_(const prim::LetObj *op,
   // at different places.
   bool removed = var_idmap_.erase(op->var.get());
   TVM_FFI_ICHECK(removed);
+  if (inserted_scope) {
+    alloc_storage_scope_.erase(op->var.get());
+  }
 }
 
 void CodeGenC::Dispatch_(const prim::RampObj *op,
@@ -1644,7 +1675,8 @@ void CodeGenC::Dispatch_(const EvaluateObj *op) {
       // targets.
       return;
     }
-    if (call->op.same_as(tirx::gpu_storage_sync_op())) {
+    if (call->op.same_as(tirx::gpu_storage_sync_op()) ||
+        call->op.same_as(tl::sync_thread_partial())) {
       this->PrintStorageSync(call);
       return;
     } else if (call->op.same_as(tirx::abi_field_set_op())) {

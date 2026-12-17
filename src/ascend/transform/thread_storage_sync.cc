@@ -66,6 +66,7 @@
 #include <utility>
 #include <vector>
 
+#include "ascend/transform/vf_regions.h"
 #include "cuda/op/builtin.h"
 #include "op/builtin.h"
 #include "support/analyzer_context.h"
@@ -1701,13 +1702,7 @@ struct SimtVFThreadSyncMutator : public StmtExprMutator {
 
   ffi::UnchangedOr<Stmt> Mutate_(const RegionStmtObj *op,
                                  ffi::InplaceMode inplace_mode) final {
-    bool is_simt_vf = false;
-    if (op->attrs.defined()) {
-      if (auto bname = op->attrs->dict.Get(kBlockNameAttr)) {
-        is_simt_vf = bname.value().cast<ffi::String>() == "SIMT_VF";
-      }
-    }
-    if (is_simt_vf) {
+    if (ascend::IsSimtVFRegion(op)) {
       auto planner =
           ffi::make_object<TileLangThreadSyncPlanner>(scope, warp_size);
       for (const TensorVar &tv : outer_tensors) {
@@ -1718,12 +1713,12 @@ struct SimtVFThreadSyncMutator : public StmtExprMutator {
       auto inserter =
           ffi::make_object<ThreadSyncInserter>(scope, planner->syncs_inserted_);
       body = inserter->Apply(std::move(body));
-      RegionStmt block = StmtExprMutator::Mutate_(op, inplace_mode)
-                             .ValueOrUnchanged(GetRef<Stmt>(op))
-                             .as_or_throw<RegionStmt>();
       SeqStmt seq = body.as<SeqStmt>().value_or(SeqStmt({std::move(body)}));
-      block.CopyOnWrite()->body = std::move(seq);
-      return Stmt(std::move(block));
+      if (seq.same_as(op->body)) {
+        return ffi::Unchanged();
+      }
+      return Stmt(RegionStmt(op->op, op->args, op->body_params, op->attrs,
+                             std::move(seq), op->result_vars, op->loc));
     }
     return StmtExprMutator::Mutate_(op, inplace_mode);
   }

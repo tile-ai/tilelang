@@ -32,7 +32,8 @@ using tvm::transform::PassContext;
 namespace {
 
 bool IsSharedStorageSync(const CallObj *call) {
-  if (!call || !call->op.same_as(tirx::gpu_storage_sync_op())) {
+  if (!call || (!call->op.same_as(tirx::gpu_storage_sync_op()) &&
+                !call->op.same_as(tl::sync_thread_partial()))) {
     return false;
   }
   if (call->args.empty()) {

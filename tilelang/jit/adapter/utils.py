@@ -165,7 +165,7 @@ def get_output_scalar_dim_map(func: tirx.Function, result_idx: list[int]) -> dic
 
 
 def match_global_kernel(source: str, annotation: str = "__global__") -> int:
-    pattern = r"__global__\s+void\s+[__launch_bounds__\(\d+\)\s+]\w+"
+    pattern = r"__global__\s+void\s+(?:__launch_bounds__\([^)]*\)\s+)?\w+"
     for line in source.split("\n"):
         if annotation in line:
             matched = re.findall(pattern, line)
@@ -175,7 +175,7 @@ def match_global_kernel(source: str, annotation: str = "__global__") -> int:
 
 
 def match_declare_kernel(source: str, annotation: str = "__global__") -> int:
-    pattern = r"__global__\s+void\s+(?:__launch_bounds__\(\d+\)\s+)?\w+"
+    pattern = r"__global__\s+void\s+(?:__launch_bounds__\([^)]*\)\s+)?\w+"
     for line in source.split("\n"):
         if annotation in line:
             matched = re.findall(pattern, line)

@@ -321,7 +321,24 @@ dnf clean all
 repair-wheel-command = "auditwheel -v repair --exclude libtvm_ffi.so --exclude libtvm_tirx_compiler.so --exclude libtvm_runtime.so --exclude libcuda.so.1 --exclude '/usr/local/cuda*' -w {dest_dir} {wheel}"
 
 [tool.cibuildwheel.macos]
-repair-wheel-command = "delocate-wheel --verbose --ignore-missing-dependencies --no-sanitize-rpaths --require-archs {delocate_archs} -w {dest_dir} -v {wheel}"
+# Do not bundle libtvm_ffi.dylib, libtvm_tirx_compiler.dylib, or
+# libtvm_runtime.dylib because they are shipped by apache-tvm-ffi and
+# apache-tvm-tirx. delocate invalidates ad-hoc Mach-O signatures when
+# rewriting install names, and arm64 dyld kills unsigned binaries, so
+# re-sign and repack after delocate.
+repair-wheel-command = '''
+set -euo pipefail
+DELOCATE_TMP_DIR="$(mktemp -d)"
+delocate-wheel --verbose --ignore-missing-dependencies --no-sanitize-rpaths \
+  --exclude libtvm_ffi.dylib --exclude libtvm_tirx_compiler.dylib --exclude libtvm_runtime.dylib \
+  --require-archs {delocate_archs} -w "$DELOCATE_TMP_DIR" -v {wheel}
+python -m pip install -q wheel
+TMP_DIR="$(mktemp -d)"
+python -m wheel unpack "$DELOCATE_TMP_DIR"/*.whl -d "$TMP_DIR"
+find "$TMP_DIR" -type f \( -name "*.dylib" -o -name "*.so" \) -exec codesign --force --sign - {} +
+python -m wheel pack "$TMP_DIR"/*/ -d {dest_dir}
+rm -rf "$DELOCATE_TMP_DIR" "$TMP_DIR"
+'''
 
 [[tool.cibuildwheel.overrides]]
 select = "*linux*x86_64*"

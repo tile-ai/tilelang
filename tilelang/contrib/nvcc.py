@@ -13,7 +13,6 @@ from functools import cache
 from tilelang.env import CUDA_HOME, CUTLASS_INCLUDE_DIR, TILELANG_TEMPLATE_PATH, env
 import shutil
 import tempfile
-import tvm_ffi
 import tvm_tirx
 from tvm_tirx.ir.transform import PassContext
 from tvm_tirx.support import utils
@@ -415,7 +414,6 @@ def get_cuda_version(cuda_path=None):
     raise RuntimeError("Cannot read cuda version file")
 
 
-@tvm_ffi.register_global_func("tvm.support.nvcc.get_compute_version", override=True)
 def get_target_compute_version(target=None):
     """Utility function to get compute capability of compilation target.
 
@@ -533,10 +531,7 @@ def have_tensorcore(compute_version=None, target=None):
                     stacklevel=2,
                 )
                 return False
-            compute_version = target.attrs["arch"]
-            # Compute version will be in the form "sm_{major}{minor}"
-            major, minor = compute_version.split("_")[1]
-            compute_version = major + "." + minor
+            compute_version = get_target_compute_version(target)
     major, _ = parse_compute_version(compute_version)
     return major >= 7
 
@@ -550,7 +545,6 @@ def have_cudagraph():
         return False
 
 
-@tvm_ffi.register_global_func("tvm.support.nvcc.supports_bf16", override=True)
 def have_bf16(compute_version):
     """Either bf16 support is provided in the compute capability or not
 
@@ -563,7 +557,6 @@ def have_bf16(compute_version):
     return major >= 8
 
 
-@tvm_ffi.register_global_func("tvm.support.nvcc.supports_fp8", override=True)
 def have_fp8(compute_version):
     """Whether fp8 support is provided in the specified compute capability or not
 
@@ -580,7 +573,6 @@ def have_fp8(compute_version):
     return any(conditions)
 
 
-@tvm_ffi.register_global_func("tvm.support.nvcc.supports_tma", override=True)
 def have_tma(target):
     """Whether TMA support is provided in the specified compute capability or not
 

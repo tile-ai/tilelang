@@ -604,7 +604,8 @@ void CodeGenTileLangCuTeDSL::EmitCast_(const PrimExpr &value,
     // CuTeDSL/NVGPU widens FP8 through nvgpu.cvt_fpext, whose operand must be
     // a 32-bit aligned vector.  Pack the scalar into a four-lane FP8 vector,
     // reuse the tensor cast path, then read back lane zero.
-    std::string src = SSAGetID(PrintExpr_(value), from_ty);
+    std::string src = SSAGetID(PrintExpr_(value), from_ty,
+                               SideEffect(value) == CallEffectKind::kPure);
     std::string src_vec = name_supply_->FreshName("_scalar_fp8_src");
     PrintIndent();
     stream << src_vec << " = tl.make_rmem_tensor((4,), ";
@@ -638,7 +639,8 @@ void CodeGenTileLangCuTeDSL::EmitCast_(const PrimExpr &value,
       from_is_fp8_narrowing_source) {
     // CuTeDSL lowers FP8 narrowing through vector tensor casts.  Pack a scalar
     // source into an aligned four-lane tensor, cast it, then extract lane zero.
-    std::string src = SSAGetID(PrintExpr_(value), from_ty);
+    std::string src = SSAGetID(PrintExpr_(value), from_ty,
+                               SideEffect(value) == CallEffectKind::kPure);
     std::string src_vec = name_supply_->FreshName("_scalar_fp8_src");
     PrintIndent();
     stream << src_vec << " = tl.make_rmem_tensor((4,), ";
@@ -691,7 +693,8 @@ void CodeGenTileLangCuTeDSL::EmitCast_(const PrimExpr &value,
       (from_ty.bits() * from_ty.lanes()) % 32 != 0;
   int aligned_lanes = is_narrow_unaligned ? (32 / target_ty.bits()) : lanes;
 
-  std::string src = SSAGetID(PrintExpr_(value), from_ty);
+  std::string src = SSAGetID(PrintExpr_(value), from_ty,
+                             SideEffect(value) == CallEffectKind::kPure);
 
   if (source_is_narrow_unaligned && !is_narrow_unaligned) {
     int source_aligned_lanes = 32 / from_ty.bits();
@@ -2341,7 +2344,8 @@ void CodeGenTileLangCuTeDSL::Dispatch_(const CallObj *op,
         ICHECK_EQ(arg.ty().lanes(), lanes)
             << "tl." << (is_fma ? "fma" : "fmul")
             << " expects vectorized arguments to share the call lanes";
-        vec_ids.push_back(SSAGetID(PrintExpr_(arg), arg->ty));
+        vec_ids.push_back(SSAGetID(PrintExpr_(arg), arg->ty,
+                                   SideEffect(arg) == CallEffectKind::kPure));
       }
       std::string sret = name_supply_->FreshName(is_fma ? "_fma" : "_fmul");
       PrintIndent();
@@ -2587,7 +2591,7 @@ void CodeGenTileLangCuTeDSL::Dispatch_(const prim::RampObj *op,
   std::string base = PrintExpr_(op->base);
   if (ContainsBufferLoad(op->base)) {
     // The base is repeated once per lane; bind it once instead of reloading.
-    base = SSAGetID(base, op->base->ty);
+    base = SSAGetID(base, op->base->ty, /*can_reuse=*/false);
   }
   std::ostringstream stride;
   PrintType(tl::ElementOf(op_ty), stride);
@@ -2616,7 +2620,8 @@ void CodeGenTileLangCuTeDSL::Dispatch_(const prim::ShuffleObj *op,
     if (vec.ty().IsScalar()) {
       concat_vec.push_back(vec_value);
     } else {
-      std::string vec_id = SSAGetID(vec_value, vec->ty);
+      std::string vec_id = SSAGetID(vec_value, vec->ty,
+                                    SideEffect(vec) == CallEffectKind::kPure);
       for (int i = 0; i < vec.ty().lanes(); ++i) {
         std::ostringstream elem;
         PrintVecElemLoad_(vec_id, vec.ty(), i, elem);
@@ -3197,7 +3202,8 @@ void CodeGenTileLangCuTeDSL::Dispatch_(const TensorStoreObj *op) {
   if (is_narrow_unaligned) {
     // value_str may be an rmem tensor name (from Cast/TensorLoad narrow path)
     // or a .load() expression. SSAGetID will alias it if already a name.
-    value_str = SSAGetID(value_str, value_dtype);
+    value_str = SSAGetID(value_str, value_dtype,
+                         SideEffect(op->value) == CallEffectKind::kPure);
 
     // Determine store target scope
     std::string vid = GetVarID(buffer_var);
@@ -3374,7 +3380,8 @@ void CodeGenTileLangCuTeDSL::Dispatch_(const TensorStoreObj *op) {
              "currently";
 
       // store elements separately
-      value_str = SSAGetID(value_str, element_dtype);
+      value_str = SSAGetID(value_str, element_dtype,
+                           SideEffect(op->value) == CallEffectKind::kPure);
       sym::Analyzer analyzer;
       for (int i = 0; i < value_lanes; ++i) {
         const auto *ramp = index_expr.as<prim::RampObj>();
@@ -3590,6 +3597,8 @@ void CodeGenTileLangCuTeDSL::Dispatch_(const RegionStmtObj *op) {
     return;
   }
 
+  ffi::Map<Var, ffi::String> saved_dtype_tags = dtype_tags_;
+  bool updated_dtype_tags = false;
   if (op->attrs.defined()) {
     const auto &dict = op->attrs->dict;
     if (auto tags_val = dict.Get(tl::kDtypeTagsAttr)) {
@@ -3597,6 +3606,7 @@ void CodeGenTileLangCuTeDSL::Dispatch_(const RegionStmtObj *op) {
         for (const auto &[var, tag] : tags.value()) {
           dtype_tags_.Set(var, tag);
         }
+        updated_dtype_tags = true;
       }
     }
     if (auto val = dict.Get("pragma_unroll_factor"); val && !op->args.empty()) {
@@ -3628,6 +3638,9 @@ void CodeGenTileLangCuTeDSL::Dispatch_(const RegionStmtObj *op) {
     }
   }
   CodeGenTileLangPY::Dispatch_(op);
+  if (updated_dtype_tags) {
+    dtype_tags_ = std::move(saved_dtype_tags);
+  }
 }
 
 void CodeGenTileLangCuTeDSL::Dispatch_(const ForObj *op) {
@@ -3846,7 +3859,8 @@ void CodeGenTileLangCuTeDSL::Dispatch_(const EvaluateObj *op) {
       stream << PrintExpr_(call->args[0]);
     }
     stream << ")\n";
-  } else if (call && call->op.same_as(tirx::gpu_storage_sync_op())) {
+  } else if (call && (call->op.same_as(tirx::gpu_storage_sync_op()) ||
+                      call->op.same_as(tl::sync_thread_partial()))) {
     PrintStorageSync_(call);
   } else {
     CodeGenTileLangPY::Dispatch_(op);
@@ -3935,7 +3949,10 @@ void CodeGenTileLangCuTeDSL::PrintVecBinaryOp_(const std::string &opstr,
 
   auto print_operand = [this](const PrimExpr &expr) {
     std::string value = PrintExpr_(expr);
-    return ContainsBufferLoad(expr) ? value : SSAGetID(value, expr->ty);
+    return ContainsBufferLoad(expr)
+               ? value
+               : SSAGetID(value, expr->ty,
+                          SideEffect(expr) == CallEffectKind::kPure);
   };
   std::string vlhs = print_operand(lhs);
   std::string vrhs = print_operand(rhs);
@@ -4007,7 +4024,8 @@ void CodeGenTileLangCuTeDSL::PrintBinaryExpr_(const std::string &opstr,
         std::string value = PrintExpr_(expr);
         return expr.ty().IsScalar() || ContainsBufferLoad(expr)
                    ? value
-                   : SSAGetID(value, expr->ty);
+                   : SSAGetID(value, expr->ty,
+                              SideEffect(expr) == CallEffectKind::kPure);
       };
       std::string vlhs = print_operand(lhs);
       std::string vrhs = print_operand(rhs);
@@ -4078,7 +4096,8 @@ void CodeGenTileLangCuTeDSL::PrintCallExtern_(Type ret_type,
   for (size_t i = arg_begin; i < args.size(); ++i) {
     std::string sarg = PrintExpr_(args[i]);
     if (ret_dtype.IsFixedLengthVector()) {
-      std::string val = SSAGetID(sarg, args[i]->ty);
+      std::string val = SSAGetID(sarg, args[i]->ty,
+                                 SideEffect(args[i]) == CallEffectKind::kPure);
       sargs.push_back(std::move(val));
     } else {
       sargs.push_back(sarg);

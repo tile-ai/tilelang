@@ -521,9 +521,6 @@ void CodeGenTileLangHIP::PrintExtraAttrs(const tirx::Function &f,
 void CodeGenTileLangHIP::EmitPreamble_(std::ostream &os) const {
   // hip must need a header file.
   os << "#include <hip/hip_runtime.h>\n";
-  if (need_mma_h_) {
-    os << "#include <mma.h>\n";
-  }
 
   if (enable_fp8_) {
     os << "#include <tl_templates/hip/hip_fp8.h>\n";
@@ -817,8 +814,8 @@ void CodeGenTileLangHIP::PrintVecBinaryOp(const std::string &op,
   int ssa_scope = BeginScope();
   {
     // Unpack into individual ops.
-    std::string vlhs = SSAGetID(PrintExpr(lhs), lhs.ty());
-    std::string vrhs = SSAGetID(PrintExpr(rhs), rhs.ty());
+    std::string vlhs = PrintExprToSSA(lhs);
+    std::string vrhs = PrintExprToSSA(rhs);
 
     for (int i = 0, lanes = t.lanes(); i < lanes; ++i) {
       std::ostringstream value_temp;
@@ -885,7 +882,7 @@ void CodeGenTileLangHIP::Dispatch_(const prim::NotObj *op, std::ostream &os) {
   stream << ' ' << result << ";\n";
   int ssa_scope = BeginScope();
   {
-    std::string value = SSAGetID(PrintExpr(op->a), a_ty);
+    std::string value = PrintExprToSSA(op->a);
     for (int i = 0; i < op_ty.lanes(); ++i) {
       std::ostringstream lane;
       lane << "!bool(";
@@ -1240,7 +1237,7 @@ void CodeGenTileLangHIP::EmitCast_(const PrimExpr &value,
     this->PrintIndent();
     this->PrintType(target_ty, stream);
     stream << ' ' << sret << ";\n";
-    std::string src = SSAGetID(PrintExpr(value), from_ty);
+    std::string src = PrintExprToSSA(value);
     for (int i = 0; i < fp4_lanes; i += 2) {
       std::string tmp = name_supply_->FreshName("_fp4h2_");
       this->PrintIndent();
@@ -1261,7 +1258,7 @@ void CodeGenTileLangHIP::EmitCast_(const PrimExpr &value,
     this->PrintIndent();
     this->PrintType(target_ty, stream);
     stream << ' ' << sret << ";\n";
-    std::string src = SSAGetID(PrintExpr(value), from_ty);
+    std::string src = PrintExprToSSA(value);
     for (int i = 0; i < fp4_lanes; i += 2) {
       std::ostringstream val;
       val << "__tl_cvt_fp4x2_to_float2(((uint8_t*)&(" << src << "))[" << i / 2
@@ -1283,7 +1280,7 @@ void CodeGenTileLangHIP::EmitCast_(const PrimExpr &value,
     this->PrintIndent();
     this->PrintType(target_ty, stream);
     stream << ' ' << sret << ";\n";
-    std::string src = SSAGetID(PrintExpr(value), from_ty);
+    std::string src = PrintExprToSSA(value);
     for (int i = 0; i < fp4_lanes; i += 2) {
       std::ostringstream val;
       val << "__tl_cvt_fp4x2_to_double2(((uint8_t*)&(" << src << "))[" << i / 2
@@ -1304,7 +1301,7 @@ void CodeGenTileLangHIP::EmitCast_(const PrimExpr &value,
     this->PrintIndent();
     this->PrintType(target_ty, stream);
     stream << ' ' << sret << ";\n";
-    std::string src = SSAGetID(PrintExpr(value), from_ty);
+    std::string src = PrintExprToSSA(value);
     for (int i = 0; i < fp4_lanes; i += 2) {
       std::ostringstream val;
       val << "__tl_cvt_fp4x2_to_bfloat162(((uint8_t*)&(" << src << "))["
@@ -1327,7 +1324,7 @@ void CodeGenTileLangHIP::EmitCast_(const PrimExpr &value,
     this->PrintIndent();
     this->PrintType(target_ty, stream);
     stream << ' ' << sret << ";\n";
-    std::string src = SSAGetID(PrintExpr(value), from_ty);
+    std::string src = PrintExprToSSA(value);
     for (int i = 0; i < fp4_lanes; i += 2) {
       std::ostringstream h0, h1;
       PrintVecElemLoad(src, from_ty, i, h0);
@@ -1351,7 +1348,7 @@ void CodeGenTileLangHIP::EmitCast_(const PrimExpr &value,
     this->PrintIndent();
     this->PrintType(target_ty, stream);
     stream << ' ' << sret << ";\n";
-    std::string src = SSAGetID(PrintExpr(value), from_ty);
+    std::string src = PrintExprToSSA(value);
     for (int i = 0; i < fp4_lanes; i += 2) {
       std::ostringstream f0, f1;
       PrintVecElemLoad(src, from_ty, i, f0);
@@ -1372,7 +1369,7 @@ void CodeGenTileLangHIP::EmitCast_(const PrimExpr &value,
     this->PrintIndent();
     this->PrintType(target_ty, stream);
     stream << ' ' << sret << ";\n";
-    std::string src = SSAGetID(PrintExpr(value), from_ty);
+    std::string src = PrintExprToSSA(value);
     for (int i = 0; i < fp4_lanes; i += 2) {
       std::ostringstream d0, d1;
       PrintVecElemLoad(src, from_ty, i, d0);
@@ -1392,7 +1389,7 @@ void CodeGenTileLangHIP::EmitCast_(const PrimExpr &value,
     this->PrintIndent();
     this->PrintType(target_ty, stream);
     stream << ' ' << sret << ";\n";
-    std::string src = SSAGetID(PrintExpr(value), from_ty);
+    std::string src = PrintExprToSSA(value);
     for (int i = 0; i < fp4_lanes; i += 2) {
       std::ostringstream b0, b1;
       PrintVecElemLoad(src, from_ty, i, b0);
@@ -1417,7 +1414,7 @@ void CodeGenTileLangHIP::EmitCast_(const PrimExpr &value,
   {
     PrimType from_elem = tl::ElementOf(from_ty);
     PrimType target_elem = tl::ElementOf(target_ty);
-    std::string src = SSAGetID(PrintExpr(value), from_ty);
+    std::string src = PrintExprToSSA(value);
     for (int i = 0, lanes = from_ty.lanes(); i < lanes; ++i) {
       std::ostringstream elem_val;
       PrintVecElemLoad(src, from_ty, i, elem_val);
@@ -1444,7 +1441,7 @@ void CodeGenTileLangHIP::PrintCallExtern(Type ret_type,
         std::vector<std::string> sargs;
         size_t arg_begin = static_cast<size_t>(skip_first_arg);
         for (size_t i = arg_begin; i < args.size(); ++i) {
-          std::string val = SSAGetID(PrintExpr(args[i]), args[i]->ty);
+          std::string val = PrintExprToSSA(args[i]);
           sargs.push_back(std::move(val));
         }
 
@@ -1493,7 +1490,7 @@ std::string CodeGenTileLangHIP::GetBufferRef(const PrimType &t,
     return os.str();
   }
 
-  bool is_vol = false;
+  bool is_vol = IsVolatile(buffer_var_node);
 
   auto ptr_cast = [this, is_vol, mem_scope](const PrimType &pointed_to) {
     std::ostringstream ptr_os;
@@ -1690,40 +1687,6 @@ void CodeGenTileLangHIP::Dispatch_(const CallObj *op, std::ostream &os) {
     }
     std::string func_name = "tl::cp_async_wait<" + std::to_string(n) + ">";
     print_extern_call_stmt(func_name, 1);
-  } else if (op->op.same_as(tl::create_barriers())) {
-    this->PrintIndent();
-    int barrier_count = static_cast<int>(GetIntImmArg(op->args[0]));
-    std::string barrier_name = "_mbarrier";
-    this->stream << "__shared__ uint64_t " << barrier_name << "["
-                 << barrier_count << "];\n";
-  } else if (op->op.same_as(tl::ptx_arrive_barrier())) {
-    print_extern_call_stmt("tl::mbarrier_arrive");
-  } else if (op->op.same_as(tl::ptx_init_barrier_thread_count())) {
-    print_extern_call_stmt("tl::mbarrier_init");
-  } else if (op->op.same_as(tl::ptx_arrive_barrier_expect_tx())) {
-    print_extern_call_stmt("tl::mbarrier_arrive_expect_tx");
-  } else if (op->op.same_as(tl::ptx_cp_async_barrier())) {
-    print_extern_call_stmt("tl::mbarrier_cp_async_arrive");
-  } else if (op->op.same_as(tl::mbarrier_expect_tx())) {
-    print_extern_call_stmt("tl::mbarrier_expect_tx");
-  } else if (op->op.same_as(tl::mbarrier_wait_parity())) {
-    print_extern_call_stmt("tl::mbarrier_wait");
-  } else if (op->op.same_as(tl::ptx_stmatrix())) {
-    int trans = static_cast<int>(GetIntImmArg(op->args[0]));
-    int num = static_cast<int>(GetIntImmArg(op->args[1]));
-    bool has_shape = op->args.size() >= 4 && op->args.back().as<StringImmObj>();
-    if (has_shape) {
-      ICHECK_EQ(GetStringImmArg(op->args.back()), "m8n8")
-          << "HIP stmatrix codegen only supports m8n8";
-    }
-    std::string func_name = "tl::ptx_stmatrix_x" + std::to_string(num);
-    if (trans == 1)
-      func_name += "_trans";
-    print_extern_call_stmt(func_name, 2, has_shape ? 1 : 0);
-  } else if (op->op.same_as(tl::wait_wgmma())) {
-    this->PrintIndent();
-    int num_mma = static_cast<int>(GetIntImmArg(op->args[0]));
-    this->stream << "tl::wait_wgmma<" << std::to_string(num_mma) << ">();\n";
   } else if (op->op.same_as(tl::pack_b16())) {
     os << "__pack_half2(" << this->PrintExpr(op->args[0]) << ", "
        << this->PrintExpr(op->args[1]) << ")";
@@ -1834,72 +1797,6 @@ void CodeGenTileLangHIP::Dispatch_(const CallObj *op, std::ostream &os) {
     auto buffer_ref =
         this->GetBufferRef(op->ty.as_or_throw<PrimType>(), buffer, base);
     os << buffer_ref;
-  } else if (const auto *op_node = op->op.as<OpObj>();
-             op_node != nullptr && op_node->name == "tirx.gpu_fill_fragment") {
-    need_mma_h_ = true;
-    ICHECK_EQ(op->args.size(), 6U);
-    os << "nvcuda::wmma::fill_fragment(";
-    this->PrintExpr(op->args[0], os);
-    os << "[";
-    this->PrintExpr(op->args[4], os);
-    os << "], ";
-    this->PrintExpr(op->args[5], os);
-    os << ")";
-  } else if (const auto *op_node = op->op.as<OpObj>();
-             op_node != nullptr &&
-             op_node->name == "tirx.gpu_load_matrix_sync") {
-    need_mma_h_ = true;
-    ICHECK_EQ(op->args.size(), 8U);
-    os << "nvcuda::wmma::load_matrix_sync(";
-    this->PrintExpr(op->args[0], os);
-    os << "[";
-    this->PrintExpr(op->args[4], os);
-    os << "], ";
-    this->PrintExpr(op->args[5], os);
-    os << ", ";
-    this->PrintExpr(op->args[6], os);
-    os << ")";
-  } else if (const auto *op_node = op->op.as<OpObj>();
-             op_node != nullptr &&
-             op_node->name == "tirx.gpu_store_matrix_sync") {
-    need_mma_h_ = true;
-    ICHECK_EQ(op->args.size(), 8U);
-    os << "nvcuda::wmma::store_matrix_sync(";
-    this->PrintExpr(op->args[5], os);
-    os << ", ";
-    this->PrintExpr(op->args[0], os);
-    os << "[";
-    this->PrintExpr(op->args[4], os);
-    os << "], ";
-    this->PrintExpr(op->args[6], os);
-    if (const StringImmObj *str = op->args[7].as<StringImmObj>()) {
-      os << ", nvcuda::wmma::mem_" << str->value;
-    } else {
-      LOG(FATAL) << "Invalid parameters";
-    }
-    os << ")";
-  } else if (const auto *op_node = op->op.as<OpObj>();
-             op_node != nullptr && op_node->name == "tirx.gpu_mma_sync") {
-    need_mma_h_ = true;
-    ICHECK_EQ(op->args.size(), 8U);
-    os << "nvcuda::wmma::mma_sync(";
-    for (int i = 0; i < 4; ++i) {
-      this->PrintExpr(op->args[i * 2], os);
-      os << "[";
-      this->PrintExpr(op->args[i * 2 + 1], os);
-      os << "]" << ((i < 3) ? ", " : ")");
-    }
-  } else if (const auto *op_node = op->op.as<OpObj>();
-             op_node != nullptr && op_node->name == "tirx.cuda.bmma_sync") {
-    need_mma_h_ = true;
-    ICHECK_EQ(op->args.size(), 8U);
-    os << "nvcuda::wmma::bmma_sync(";
-    for (int i = 0; i < 4; ++i) {
-      this->PrintExpr(op->args[i * 2], os);
-      os << "[";
-      this->PrintExpr(op->args[i * 2 + 1], os);
-      os << "]" << ((i < 3) ? ", " : ")");
-    }
   } else if (op->op.same_as(tl::tvm_mfma())) {
     ICHECK(op->args.size() == 12U)
         << "Invalid number of arguments for tvm_mfma";
@@ -1953,10 +1850,17 @@ void CodeGenTileLangHIP::Dispatch_(const CallObj *op, std::ostream &os) {
     std::string mfma_buildin = "__builtin_amdgcn_mfma_" + prefix;
     Replacer replacer;
 
+    auto lookup_mfma_dtype = [&](const std::string &key,
+                                 const char *role) -> const std::string & {
+      auto it = dtype_map.find(key);
+      ICHECK(it != dtype_map.end())
+          << "Unsupported MFMA " << role << " dtype: " << key;
+      return it->second;
+    };
     replacer.register_rule("{mfma_buildin}", mfma_buildin);
-    replacer.register_rule("{A_dtype}", dtype_map[A_dtype]);
-    replacer.register_rule("{B_dtype}", dtype_map[B_dtype]);
-    replacer.register_rule("{C_dtype}", dtype_map[C_dtype]);
+    replacer.register_rule("{A_dtype}", lookup_mfma_dtype(A_dtype, "A"));
+    replacer.register_rule("{B_dtype}", lookup_mfma_dtype(B_dtype, "B"));
+    replacer.register_rule("{C_dtype}", lookup_mfma_dtype(C_dtype, "C"));
     replacer.register_rule("{a_ref}", a_ref);
     replacer.register_rule("{a_bias}", a_bias);
     replacer.register_rule("{b_ref}", b_ref);
@@ -2392,7 +2296,7 @@ void CodeGenTileLangHIP::Dispatch_(const prim::BroadcastObj *op,
     if (!p.has_value()) {
       ICHECK(tvm::SideEffect(op->value) <= CallEffectKind::kReadState)
           << "Cannot broadcast an effectful 8-bit value";
-      std::string value = SSAGetID(PrintExpr(op->value), op->value->ty);
+      std::string value = PrintExprToSSA(op->value);
       os << "(int)((((unsigned int)(" << value << ")) & 255u) * 0x01010101u)";
       return;
     }
@@ -2420,7 +2324,7 @@ void CodeGenTileLangHIP::Dispatch_(const prim::BroadcastObj *op,
     return;
   }
 
-  if (IsBFloat16(op_ty)) {
+  if (IsBFloat16(op_ty) && op_ty.lanes() != 16) {
     std::string v = PrintExpr(op->value);
     os << "make_";
     PrintType(op_ty, os);
@@ -2534,7 +2438,7 @@ void CodeGenTileLangHIP::Dispatch_(const prim::BroadcastObj *op,
 inline void PrintConst(const FloatImmObj *op, std::ostream &os,
                        CodeGenTileLangHIP *p) { // NOLINT(*)
   PrimType op_ty = op->ty.as_or_throw<PrimType>();
-  if (IsBFloat16(op_ty)) {
+  if (IsBFloat16(op_ty) && op_ty.lanes() != 16) {
     os << "bfloat16_t(";
     FloatImm const_f32(PrimType::Float(32), op->value);
     PrintConst(const_f32.get(), os, p);
@@ -2729,8 +2633,6 @@ void CodeGenTileLangHIP::PrintFunctionParameters(const tirx::Function &func,
       }
     }
   }
-  const runtime::MemoryScope grid_const_scope =
-      runtime::MemoryScope::Get("grid_constant");
   os << "(";
   for (size_t i = 0; i < func->params.size(); ++i) {
     Var v = func->params[i];
@@ -2739,12 +2641,6 @@ void CodeGenTileLangHIP::PrintFunctionParameters(const tirx::Function &func,
       os << ", ";
     const auto *ptr = v->ty.as<PtrTypeObj>();
     const auto *tt = v->ty.as<TensorTypeObj>();
-    if (ptr && ptr->scope == grid_const_scope) {
-      os << "__grid_constant__ const ";
-      this->PrintType(ptr->element_type, os);
-      os << ' ' << vid;
-      continue;
-    }
     if (ptr != nullptr || tt != nullptr) {
       PrintStorageQualifier(v.get(), os);
       if (ro_param_indices.count(static_cast<int>(i))) {

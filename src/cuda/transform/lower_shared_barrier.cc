@@ -167,9 +167,14 @@ private:
     new_seq.push_back(If(condition, SeqStmt(std::move(init_mbarrier_calls))));
     new_seq.push_back(
         Evaluate(Call(PrimType::Void(), ptx_fence_barrier_init(), {})));
-    new_seq.push_back(Evaluate(
-        Call(PrimType::Int(32), tirx::gpu_storage_sync_op(),
-             {StringImm(has_cluster_barrier ? "cluster" : "shared")})));
+    if (has_cluster_barrier) {
+      new_seq.push_back(
+          Evaluate(Call(PrimType::Void(), tl::cluster_sync(), {})));
+    } else {
+      new_seq.push_back(
+          Evaluate(Call(PrimType::Void(), tirx::gpu_storage_sync_op(),
+                        {StringImm("shared")})));
+    }
 
     for (int i = last_barrier_bind_idx + 1; i < static_cast<int>(seq.size());
          ++i) {

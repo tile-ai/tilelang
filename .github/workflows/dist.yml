@@ -264,9 +264,11 @@ jobs:
             uv pip install --python $python @extra
           }
           uv build --wheel --no-build-isolation --python $python --out-dir raw-wheelhouse `
-            -C cmake.build-type=Release -C "cmake.define.Python3_EXECUTABLE=$python"
+            -C cmake.build-type=Release -C "cmake.define.Python_EXECUTABLE=$python"
           Get-ChildItem raw-wheelhouse -Filter *.whl | ForEach-Object {
-            uvx delvewheel repair -w wheelhouse $_.FullName
+            uvx delvewheel repair --analyze-existing --ignore-existing `
+              --exclude "*tvm_ffi*.dll" --exclude tvm_tirx_compiler.dll --exclude tvm_runtime.dll `
+              -w wheelhouse $_.FullName
           }
 
       - name: Windows wheel build summary

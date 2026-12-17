@@ -48,7 +48,7 @@ def _assert_shared_barrier_init(func):
                 None,
             ),
             ir.Evaluate(ir.Call(ir.Op.get("tl.ptx_fence_barrier_init"), [], ty=ir.PrimType("void"))),
-            ir.Evaluate(ir.Call(ir.Op.get("tirx.gpu_storage_sync"), [ir.StringImm("shared")], ty=ir.PrimType("int32"))),
+            ir.Evaluate(ir.Call(ir.Op.get("tirx.gpu_storage_sync"), [ir.StringImm("shared")], ty=ir.PrimType("void"))),
         ]
     )
     tvm_tirx.ir.assert_structural_equal(ir.SeqStmt(seq.seq[1:4]), expected)

@@ -10,6 +10,8 @@ SFU algorithms also retain their wrappers, including the default exact FP32
 division and the ``ftz_false`` variants of ``vexp``, ``vln``, and ``vsqrt``.
 """
 
+import threading
+
 from tvm_tirx import ir
 from tvm_tirx.ir import Expr, IntImm, TensorLoad
 from tvm_tirx.script.ir_builder import IRBuilder, tirx as T_ib
@@ -138,15 +140,24 @@ def _mask_bits(dtype_like) -> int:
     return max(_ELEM_BITS[elem], 8)  # CCE has no pset_b4; float4 -> b8
 
 
-# Auto default-mask cache: one bound pset per element-bit width, reused across maskless
-# ops as long as the frame it was bound into is still an enclosing scope. The TVMScript
-# parser hands out a fresh Python wrapper per frame access, so identity is compared with
-# ``same_as`` (underlying-object equality), not ``id()``. Reset per SimdVF block by its frame.
-_default_mask_cache: dict = {}  # elem_bits -> (declaring_frame, mask_var)
+# Thread-local auto default-mask cache: one bound pset per element-bit width,
+# reused across maskless ops as long as the frame it was bound into is still an
+# enclosing scope. The TVMScript parser hands out a fresh Python wrapper per
+# frame access, so identity is compared with ``same_as`` (underlying-object
+# equality), not ``id()``. Reset per SimdVF block by its frame.
+_default_mask_state = threading.local()
+
+
+def _get_default_mask_cache() -> dict:
+    cache = getattr(_default_mask_state, "cache", None)
+    if cache is None:
+        cache = {}
+        _default_mask_state.cache = cache
+    return cache
 
 
 def _reset_default_mask_cache() -> None:
-    _default_mask_cache.clear()
+    _get_default_mask_cache().clear()
 
 
 def _frame_on_stack(frame) -> bool:
@@ -165,13 +176,14 @@ def _default_mask_bits(bits: int):
     expression context). Repeated maskless ops reuse the same bound mask while its
     declaring scope is still open, instead of emitting a new pset each time.
     """
-    cached = _default_mask_cache.get(bits)
+    cache = _get_default_mask_cache()
+    cached = cache.get(bits)
     if cached is not None and _frame_on_stack(cached[0]):
         return cached[1]
     var = _bind(pset(bits, "PAT_ALL"))
     if IRBuilder.is_in_scope():
         frames = IRBuilder.current().frames
-        _default_mask_cache[bits] = (frames[-1] if len(frames) else None, var)
+        cache[bits] = (frames[-1] if len(frames) else None, var)
     return var
 
 

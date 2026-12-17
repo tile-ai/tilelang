@@ -954,14 +954,6 @@ void CodeGenTileLangAscend::EmitVFFunction(const RegionStmtObj *op,
         decl_stream << " " << vname;
       } else {
         auto it = handle_data_type_.find(v.get());
-        if (it == handle_data_type_.end()) {
-          for (const auto &kv : handle_data_type_) {
-            if (kv.first->name == v->name) {
-              it = handle_data_type_.find(kv.first);
-              break;
-            }
-          }
-        }
         PrintStorageQualifier(v.get(), decl_stream);
         if (it != handle_data_type_.end()) {
           PrintType(it->second, decl_stream);
@@ -1283,7 +1275,9 @@ void CodeGenTileLangAscend::Dispatch_(const prim::BroadcastObj *op,
     for (int i = 0; i < 4; ++i) {
       if (i != 0)
         os << ", ";
-      os << "*(unsigned long long*)&make_float2(" << v << ", " << v << ")";
+      os << "([&]{ union { float2 f; unsigned long long u; } _tmp;"
+         << " _tmp.f = make_float2(" << v << ", " << v
+         << "); return _tmp.u; }())";
     }
     os << ')';
     return;
@@ -1359,7 +1353,7 @@ void CodeGenTileLangAscend::Dispatch_(const prim::BroadcastObj *op,
     PrintType(op_ty, stream);
     stream << ' ' << result << ";\n";
     SSAOperationScope ssa_scope(this);
-    std::string value = SSAGetID(PrintExpr(op->value), op->value.ty());
+    std::string value = PrintExprToSSA(op->value);
     for (int i = 0; i < lanes; ++i) {
       PrintVecElemStore(result, op_ty, i, value);
     }
@@ -2354,9 +2348,11 @@ void CodeGenTileLangAscend::Dispatch_(const CallObj *op, std::ostream &os) {
       } else {
         CodeGenC::Dispatch_(op, os);
       }
+    } else if (is_access_ptr) {
+      // Form 2: tl.access_ptr(ptr_expr, extent, rw_mask) where args[0] is
+      // already a pointer expression (e.g. tensor_data_ptr / ptr_byte_offset).
+      this->PrintExpr(op->args[0], os);
     } else {
-      ICHECK(!is_access_ptr)
-          << "tl.access_ptr expects TensorLoad as args[0], got " << op->args[0];
       CodeGenC::Dispatch_(op, os);
     }
   }
@@ -3174,7 +3170,9 @@ bool CodeGenTileLangAscend::EmitOutOfVFBroadcastStore(
   int64_t lanes = *lanes_opt;
   PrimType elem_dtype = buf.dtype();
   SSAOperationScope ssa_scope(this);
-  std::string value = SSAGetID(PrintExpr(broadcast->value), elem_dtype);
+  std::string value =
+      SSAGetID(PrintExpr(broadcast->value), elem_dtype,
+               SideEffect(broadcast->value) == CallEffectKind::kPure);
   for (int64_t i = 0; i < lanes; ++i) {
     PrimExpr lane_index =
         analyzer_.Simplify(ramp->base + tl::MakeConst(ramp->base.ty(), i));
@@ -3221,7 +3219,7 @@ bool CodeGenTileLangAscend::EmitScalarizedStore(const TensorStoreObj *op) {
       << "scalarized store expects a ramp index, got " << index;
   PrimType elem_dtype = tl::ElementOf(value_dtype);
   SSAOperationScope ssa_scope(this);
-  std::string value = SSAGetID(PrintExpr(op->value), value_dtype);
+  std::string value = PrintExprToSSA(op->value);
   for (int i = 0; i < lanes; ++i) {
     PrimExpr lane_index =
         ramp ? (ramp->base + ramp->stride * tl::MakeConst(ramp->base.ty(), i))
@@ -3258,9 +3256,9 @@ void CodeGenTileLangAscend::Dispatch_(const prim::SelectObj *op,
   stream << ' ' << result << ";\n";
   SSAOperationScope ssa_scope(this);
   {
-    std::string condition = SSAGetID(PrintExpr(op->condition), cond_ty);
-    std::string true_value = SSAGetID(PrintExpr(op->true_value), op_ty);
-    std::string false_value = SSAGetID(PrintExpr(op->false_value), op_ty);
+    std::string condition = PrintExprToSSA(op->condition);
+    std::string true_value = PrintExprToSSA(op->true_value);
+    std::string false_value = PrintExprToSSA(op->false_value);
 
     int lanes = op_ty.lanes();
     for (int i = 0; i < lanes; ++i) {
@@ -3297,7 +3295,7 @@ void CodeGenTileLangAscend::Dispatch_(const prim::ShuffleObj *op,
   // element-wise access through their uint carrier.
   std::vector<std::string> input_lanes;
   for (const PrimExpr &vector : op->vectors) {
-    std::string vector_value = SSAGetID(PrintExpr(vector), vector.ty());
+    std::string vector_value = PrintExprToSSA(vector);
     if (vector.ty().IsScalar()) {
       input_lanes.push_back(std::move(vector_value));
       continue;
@@ -3550,6 +3548,8 @@ void CodeGenTileLangAscend::Dispatch_(const BindObj *op) {
         RegisterHandleType(op->var.get(), elem_dtype);
         return;
       }
+      alloc_storage_scope_[op->var.get()] = mem_scope;
+      RegisterHandleTypeFromPointer(op->var, &op->value);
     }
     if (const auto *call = op->value.as<CallObj>()) {
       // simd_pset/pge(elem_width_bits, dist) -> vector_bool vid = p*_bXX(dist);
@@ -3600,10 +3600,15 @@ inline void PrintConst(const FloatImmObj *op, std::ostream &os,
   if (dtype.MatchesElementType(DLDataTypeCode::kDLBfloat, 16) ||
       dtype.MatchesElementType(DLDataTypeCode::kDLFloat, 16) ||
       dtype.MatchesCode(DLDataTypeCode::kDLFloat)) {
+    const bool is_f64 =
+        dtype.MatchesCode(DLDataTypeCode::kDLFloat) && dtype.bits() == 64;
     std::ostringstream temp;
     if (std::isinf(op->value)) {
       temp << "tl::limits::";
-      if (dtype.MatchesCode(DLDataTypeCode::kDLFloat) && dtype.bits() != 16) {
+      if (is_f64) {
+        temp << (op->value < 0 ? "kDoubleNInf" : "kDoubleInf");
+      } else if (dtype.MatchesCode(DLDataTypeCode::kDLFloat) &&
+                 dtype.bits() != 16) {
         temp << (op->value < 0 ? "kFloatNInf" : "kFloatInf");
       } else if (dtype.MatchesElementType(DLDataTypeCode::kDLFloat, 16)) {
         temp << (op->value < 0 ? "kHalfNInf" : "kHalfInf");
@@ -3612,7 +3617,10 @@ inline void PrintConst(const FloatImmObj *op, std::ostream &os,
       }
     } else if (std::isnan(op->value)) {
       temp << "tl::limits::";
-      if (dtype.MatchesCode(DLDataTypeCode::kDLFloat) && dtype.bits() != 16) {
+      if (is_f64) {
+        temp << "kDoubleNaN";
+      } else if (dtype.MatchesCode(DLDataTypeCode::kDLFloat) &&
+                 dtype.bits() != 16) {
         temp << "kFloatNaN";
       } else if (dtype.MatchesElementType(DLDataTypeCode::kDLFloat, 16)) {
         temp << "kHalfNaN";
@@ -3621,7 +3629,10 @@ inline void PrintConst(const FloatImmObj *op, std::ostream &os,
       }
     } else {
       p->PrintType(dtype, temp);
-      temp << '(' << std::hexfloat << op->value << 'f';
+      temp << '(' << std::hexfloat << op->value;
+      if (!is_f64) {
+        temp << 'f';
+      }
       temp << "/*" << std::scientific << op->value << "*/";
       temp << ')';
     }
@@ -3725,7 +3736,7 @@ void CodeGenTileLangAscend::EmitCast_(const PrimExpr &value,
   this->PrintType(target_ty, stream);
   stream << ' ' << sret << ";\n";
   SSAOperationScope ssa_scope(this);
-  std::string src = SSAGetID(PrintExpr(value), from_ty);
+  std::string src = PrintExprToSSA(value);
 
   int lanes = from_ty.lanes();
 
@@ -4052,8 +4063,8 @@ void CodeGenTileLangAscend::PrintVecBinaryOp(const std::string &op,
   stream << ' ' << sret << ";\n";
   SSAOperationScope ssa_scope(this);
   {
-    std::string vlhs = SSAGetID(PrintExpr(lhs), lhs.ty());
-    std::string vrhs = SSAGetID(PrintExpr(rhs), rhs.ty());
+    std::string vlhs = PrintExprToSSA(lhs);
+    std::string vrhs = PrintExprToSSA(rhs);
     for (int i = 0; i < t.lanes(); ++i) {
       std::ostringstream value_temp;
       if (isalpha(op[0])) {
@@ -4089,7 +4100,7 @@ void CodeGenTileLangAscend::EmitSimtVectorPredicateNot(const PrimExpr &value,
   PrintType(dtype, stream);
   stream << ' ' << result << ";\n";
   SSAOperationScope ssa_scope(this);
-  std::string operand = SSAGetID(PrintExpr(value), value.ty());
+  std::string operand = PrintExprToSSA(value);
   for (int i = 0; i < dtype.lanes(); ++i) {
     std::ostringstream lane_value;
     lane_value << "(!";
@@ -4132,7 +4143,7 @@ void CodeGenTileLangAscend::PrintCallExtern(Type ret_type,
         std::vector<std::string> sargs;
         size_t arg_begin = static_cast<size_t>(skip_first_arg);
         for (size_t i = arg_begin; i < args.size(); ++i) {
-          std::string val = SSAGetID(PrintExpr(args[i]), args[i]->ty);
+          std::string val = PrintExprToSSA(args[i]);
           sargs.push_back(std::move(val));
         }
         for (int i = 0; i < ret_dtype.lanes(); ++i) {

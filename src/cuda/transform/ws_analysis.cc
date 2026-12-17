@@ -221,6 +221,7 @@ bool IsBarrierOrTmaControlCall(const CallObj *call) {
          call->op.same_as(tma_store_arrive()) ||
          call->op.same_as(tma_store_wait()) ||
          call->op.same_as(tirx::gpu_storage_sync_op()) ||
+         call->op.same_as(tl::sync_thread_partial()) ||
          call->op.same_as(tl::sync_grid()) ||
          call->op.same_as(tl::syncthreads_count()) ||
          call->op.same_as(tl::syncthreads_and()) ||

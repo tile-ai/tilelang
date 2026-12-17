@@ -416,8 +416,7 @@ public:
     if (result == CUDA_SUCCESS) {
       cudaError_t last_err = cudaPeekAtLastError();
       if (last_err != cudaSuccess) {
-        const char *err_name = nullptr;
-        cuGetErrorName(static_cast<CUresult>(last_err), &err_name);
+        const char *err_name = cudaGetErrorName(last_err);
         const char *err_str = cudaGetErrorString(last_err);
         (void)cudaGetLastError();
         TVM_FFI_THROW(CUDAError)

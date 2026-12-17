@@ -25,6 +25,7 @@
 
 #include <tvm/ffi/cast.h>
 #include <tvm/ffi/extra/structural_mutate.h>
+#include <tvm/ffi/extra/structural_visit.h>
 #include <tvm/ffi/function.h>
 #include <tvm/ffi/reflection/registry.h>
 #include <tvm/ir/expr.h>
@@ -155,6 +156,27 @@ public:
     return base;
   }
 
+  static bool HasDirectLoopControl(const Stmt &body) {
+    bool has_control = false;
+    ffi::StructuralWalk<ffi::WalkOrder::kPreOrder>(
+        body,
+        [](const ForObj *) -> ffi::Expected<ffi::WalkResult> {
+          return ffi::WalkResult::Skip();
+        },
+        [](const WhileObj *) -> ffi::Expected<ffi::WalkResult> {
+          return ffi::WalkResult::Skip();
+        },
+        [&](const BreakObj *) -> ffi::Expected<ffi::WalkResult> {
+          has_control = true;
+          return ffi::WalkResult::Interrupt();
+        },
+        [&](const ContinueObj *) -> ffi::Expected<ffi::WalkResult> {
+          has_control = true;
+          return ffi::WalkResult::Interrupt();
+        });
+    return has_control;
+  }
+
   UnchangedOr<Stmt> Mutate_(const ForObj *op, InplaceMode inplace_mode) final {
     // Process nested loops first so every explicit request outside a VF block
     // is materialized, including requests nested under a preserved loop.
@@ -162,7 +184,7 @@ public:
     const ForObj *loop =
         result.IsUnchanged() ? op : ffi::AnyView(result).as<ForObj>();
     ICHECK(loop != nullptr);
-    if (!IsExplicitUnroll(loop)) {
+    if (!IsExplicitUnroll(loop) || HasDirectLoopControl(loop->body)) {
       return result;
     }
     return Unroll(loop);

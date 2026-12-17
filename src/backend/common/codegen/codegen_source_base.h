@@ -68,7 +68,7 @@ protected:
     }
     return tl::GetVarMemoryScope(var);
   }
-  std::string SSAGetID(std::string src, const Type &t, bool can_reuse = true);
+  std::string SSAGetID(std::string src, const Type &t, bool can_reuse);
   int BeginScope();
   void EndScope(int scope_id);
 

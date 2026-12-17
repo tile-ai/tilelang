@@ -190,7 +190,7 @@ public:
       visitor->GetSyncedAnalyzer()->rewrite_simplify.SetMaximumRewriteSteps(
           max_simplification_steps);
     }
-    return visitor->Mutate(stmt, ffi::InplaceMode::kAllow)
+    return visitor->Mutate(stmt, ffi::InplaceMode::kDisallow)
         .ValueOrUnchanged(stmt);
   }
 
@@ -251,7 +251,8 @@ private:
         }
       }
     }
-    if (tirx::IsNoOp(mutated->body) && mutated->args.empty() &&
+    if (mutated->op.same_as(region_op::code_block()) &&
+        tirx::IsNoOp(mutated->body) && mutated->args.empty() &&
         mutated->body_params.empty() && mutated->result_vars.empty() &&
         (!mutated->attrs.defined() || mutated->attrs->dict.empty())) {
       return Stmt(Evaluate(0, mutated->loc));
@@ -350,8 +351,7 @@ private:
     };
 
     if (auto tv = store->dest.as<TensorVar>()) {
-      if (store->value.ty().IsScalar() && !IsHandleType(store->value.ty()) &&
-          !IsBoolType(store->value.ty())) {
+      if (store->value.ty().IsScalar() && !IsBoolType(store->value.ty())) {
         PrimExpr stores_existing_value =
             (store->value ==
              TensorLoad(tv.value(), store->indices, store->loc));

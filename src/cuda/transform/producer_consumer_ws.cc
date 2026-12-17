@@ -521,7 +521,8 @@ bool IsProducerMovableLoopPrefixStmt(const Stmt &stmt, Target target) {
         if (has_disallowed) {
           return ffi::WalkResult::Interrupt();
         }
-        if (call->op.same_as(tirx::gpu_storage_sync_op())) {
+        if (call->op.same_as(tirx::gpu_storage_sync_op()) ||
+            call->op.same_as(tl::sync_thread_partial())) {
           const auto *scope =
               call->args.empty() ? nullptr : call->args[0].as<StringImmObj>();
           if (!scope ||

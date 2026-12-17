@@ -413,8 +413,10 @@ public:
     ffi::StructuralWalk<ffi::WalkOrder::kPreOrder>(
         stmt,
         [&rewriter](const CallObj *call) -> ffi::Expected<ffi::WalkResult> {
-          if (call->op.same_as(tirx::gpu_storage_sync_op()) &&
-              call->args.size() == 3U) {
+          if ((call->op.same_as(tl::sync_thread_partial()) &&
+               call->args.size() >= 2U) ||
+              (call->op.same_as(tirx::gpu_storage_sync_op()) &&
+               call->args.size() == 3U)) {
             if (const auto *id = call->args[1].as<IntImmObj>()) {
               rewriter->used_barrier_ids_.insert(
                   static_cast<size_t>(IntImmVal(id)));
@@ -509,8 +511,8 @@ private:
         StringImm(scope, call->loc),
         IntImm::Int32(static_cast<int64_t>(barrier_id), call->loc),
         IntImm::Int32(static_cast<int64_t>(thread_count), call->loc)};
-    return Evaluate(Call(PrimType::Void(), call->op, std::move(new_args),
-                         std::nullopt, {}, call->loc),
+    return Evaluate(Call(PrimType::Void(), tl::sync_thread_partial(),
+                         std::move(new_args), std::nullopt, {}, call->loc),
                     loc);
   }
 
@@ -1536,7 +1538,8 @@ struct TileLangThreadSyncPlanner : public ConstrVisitor {
       return std::nullopt;
     }
 
-    if (op->op.same_as(tirx::gpu_storage_sync_op())) {
+    if (op->op.same_as(tirx::gpu_storage_sync_op()) ||
+        op->op.same_as(tl::sync_thread_partial())) {
       ICHECK(allow_append_);
       const std::string s(op->args[0].as_or_throw<StringImm>()->value);
       if (s != "warp" && s != "cluster") {

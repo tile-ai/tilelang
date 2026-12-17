@@ -466,9 +466,8 @@ private:
     new_seq.push_back(
         If(warp_zero, SeqStmt(Array<Stmt>(init_mtmem_calls.begin(),
                                           init_mtmem_calls.end()))));
-    new_seq.push_back(
-        Evaluate(Call(PrimType::Int(32), tirx::gpu_storage_sync_op(),
-                      {StringImm("shared")})));
+    new_seq.push_back(Evaluate(Call(
+        PrimType::Void(), tirx::gpu_storage_sync_op(), {StringImm("shared")})));
 
     for (int i = last_tmem_bind_idx + 1; i < static_cast<int>(seq.size());
          ++i) {

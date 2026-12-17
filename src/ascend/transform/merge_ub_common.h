@@ -627,6 +627,32 @@ private:
         std::move(value_res).ValueOrUnchanged(op->value), op->loc));
   }
 
+  ffi::UnchangedOr<Expr> Mutate_(const TensorRegionObj *op,
+                                 ffi::InplaceMode mode) final {
+    if (auto tv_opt = op->source.as<tirx::TensorVar>()) {
+      const tirx::TensorVar &tensor = tv_opt.value();
+      Var root = ResolveRoot(tensor);
+      if (IsAppropriateSharedMemory(root.get()) &&
+          IsManagedAllocation(root.get())) {
+        ICHECK_EQ(op->region.size(), 1U)
+            << "MergeUBAllocations expects flat memory buffers in TensorRegion";
+        PrimExpr new_begin = Mutate(op->region[0]->begin, mode)
+                                 .ValueOrUnchanged(op->region[0]->begin)
+                                 .as_or_throw<PrimExpr>();
+        PrimExpr new_extent = Mutate(op->region[0]->extent, mode)
+                                  .ValueOrUnchanged(op->region[0]->extent)
+                                  .as_or_throw<PrimExpr>();
+        new_begin = AddBufferOffset(std::move(new_begin),
+                                    GetBufferOffset(tensor, tensor.dtype()));
+        ffi::Array<Range> new_region = {Range::FromMinExtent(
+            std::move(new_begin), std::move(new_extent), op->region[0]->loc)};
+        return Expr(TensorRegion(GetUpdatedTensor(tensor),
+                                 std::move(new_region), op->ty, op->loc));
+      }
+    }
+    return Parent::Mutate_(op, mode);
+  }
+
   ffi::UnchangedOr<Expr> Mutate_(const VarObj *op,
                                  ffi::InplaceMode mode) final {
     if (def_region_kind() != kTVMFFIDefRegionKindNone) {
@@ -639,20 +665,20 @@ private:
         !IsAppropriateSharedMemory(root.get())) {
       return Parent::Mutate_(op, mode);
     }
-    // Raw storage pointers can escape through extern calls or handle values.
-    const tirx::TensorVar orig =
-        var.as<tirx::TensorVar>().value_or(allocation->second);
     ICHECK(HasBufferOffset(root.get()))
         << "Ascend buffer allocation " << root->name
         << " was collected for merging but was not assigned an offset.";
-    PrimExpr extent = MakeConst(PrimType::Int(32), 1);
-    for (const PrimExpr &dim : orig.shape()) {
-      extent = extent * prim::cast(dim, PrimType::Int(32));
+    if (op->ty.as<PtrTypeObj>() != nullptr) {
+      return MakePtrByteOffset(UpdatePtrScope(op->ty),
+                               merged_buf_var_.value().data(),
+                               GetTotalByteOffset(var), op->loc);
     }
-    PrimExpr elem_off = GetBufferOffset(var, orig.dtype());
-    tirx::TensorVar updated = GetUpdatedTensor(orig);
-    return MakeAccessPtrFromElemOffset(updated, std::move(elem_off),
-                                       std::move(extent), 3, orig->loc);
+    // A bare TensorVar in non-call contexts must preserve TensorType; raw
+    // pointer-escaping calls rewrite their TensorVar arguments in
+    // Mutate_(CallObj*).
+    const tirx::TensorVar orig =
+        var.as<tirx::TensorVar>().value_or(allocation->second);
+    return Expr(GetUpdatedTensor(orig));
   }
 
   ffi::UnchangedOr<Expr> Mutate_(const CallObj *op,
@@ -825,6 +851,49 @@ private:
           Call(std::move(new_ty), op->op,
                {std::move(new_base), std::move(new_extent), std::move(new_rw)},
                op->attrs, op->ty_args, op->loc));
+    }
+
+    // If a call_extern or opaque builtin passes a merged TensorVar directly as
+    // a pointer argument, materialize its offset pointer here rather than
+    // corrupting TensorType -> PtrType inside Mutate_(VarObj*).
+    bool has_direct_merged_tensor_arg = false;
+    for (const Expr &arg : op->args) {
+      if (auto tv_opt = arg.as<tirx::TensorVar>()) {
+        Var root = ResolveRoot(tv_opt.value());
+        if (IsAppropriateSharedMemory(root.get()) &&
+            IsManagedAllocation(root.get())) {
+          has_direct_merged_tensor_arg = true;
+          break;
+        }
+      }
+    }
+    if (has_direct_merged_tensor_arg) {
+      ffi::Array<Expr> new_args;
+      new_args.reserve(op->args.size());
+      for (const Expr &arg : op->args) {
+        if (auto tv_opt = arg.as<tirx::TensorVar>()) {
+          const tirx::TensorVar &orig = tv_opt.value();
+          Var root = ResolveRoot(orig);
+          if (IsAppropriateSharedMemory(root.get()) &&
+              IsManagedAllocation(root.get())) {
+            ICHECK(HasBufferOffset(root.get()))
+                << "Ascend buffer allocation " << root->name
+                << " was collected for merging but was not assigned an offset.";
+            PrimExpr extent = MakeConst(PrimType::Int(32), 1);
+            for (const PrimExpr &dim : orig.shape()) {
+              extent = extent * prim::cast(dim, PrimType::Int(32));
+            }
+            PrimExpr elem_off = GetBufferOffset(orig, orig.dtype());
+            tirx::TensorVar updated = GetUpdatedTensor(orig);
+            new_args.push_back(MakeAccessPtrFromElemOffset(
+                updated, std::move(elem_off), std::move(extent), 3, orig->loc));
+            continue;
+          }
+        }
+        new_args.push_back(Mutate(arg, mode).ValueOrUnchanged(arg));
+      }
+      return Expr(Call(op->ty, op->op, std::move(new_args), op->attrs,
+                       op->ty_args, op->loc));
     }
 
     return Parent::Mutate_(op, mode);

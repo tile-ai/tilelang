@@ -363,9 +363,6 @@ class PassConfigKey(StrEnum):
     TIR_DISABLE_CSE = "tirx.disable_cse_tir"
     """Disable TIR Common Subexpression Elimination. Default: False"""
 
-    TIR_SIMPLIFY = "tirx.StmtSimplify"
-    """Enable/disable TIR simplification passes. Default: True"""
-
     TIR_DISABLE_STORAGE_REWRITE = "tirx.disable_storage_rewrite"
     """Disable storage rewrite optimization. Default: False"""
 
@@ -391,6 +388,9 @@ class PassConfigKey(StrEnum):
 
     CUDA_KERNELS_OUTPUT_DIR = "cuda.kernels_output_dir"
     """Output directory for generated CUDA kernels. Default: empty string"""
+
+    HIP_KERNELS_OUTPUT_DIR = "hip.kernels_output_dir"
+    """Output directory for generated HIP kernels. Default: empty string"""
 
     TL_DISABLE_OUT_OF_BOUND_WARNING = "tl.disable_out_of_bound_warning"
     """Disable out-of-bound access warnings in safe memory access legalization. Default: True"""

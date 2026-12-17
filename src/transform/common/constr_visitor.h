@@ -514,6 +514,15 @@ public:
   using Base::Visit;
   using Base::Visit_;
 
+  static PrimExpr MakeConditionConstr(const PrimExpr &cond, bool negated) {
+    if (IsBoolType(cond.ty())) {
+      return negated ? PrimExpr(prim::Not(cond)) : cond;
+    }
+    PrimExpr zero = MakeZero(cond.ty());
+    return negated ? PrimExpr(prim::EQ(cond, zero))
+                   : PrimExpr(prim::NE(cond, zero));
+  }
+
   ffi::Optional<ffi::VisitInterrupt>
   VisitIfThenElseExpr(const PrimExpr &cond, const PrimExpr &true_value,
                       const PrimExpr &false_value) {
@@ -521,12 +530,12 @@ public:
     if (auto intr = Base::Visit(cond))
       return intr;
     {
-      auto guard = MakeGuard(cond);
+      auto guard = MakeGuard(MakeConditionConstr(cond, /*negated=*/false));
       if (auto intr = Base::Visit(true_value))
         return intr;
     }
     {
-      auto guard = MakeGuard(prim::Not(cond));
+      auto guard = MakeGuard(MakeConditionConstr(cond, /*negated=*/true));
       if (auto intr = Base::Visit(false_value))
         return intr;
     }
@@ -585,21 +594,25 @@ public:
     if (auto intr = Base::Visit(op->condition))
       return intr;
     {
-      auto guard = MakeGuard(op->condition);
+      auto guard =
+          MakeGuard(MakeConditionConstr(op->condition, /*negated=*/false));
       if (auto intr = Base::Visit(op->then_case))
         return intr;
     }
     if (op->else_case.has_value()) {
-      auto guard = MakeGuard(prim::Not(op->condition));
+      auto guard =
+          MakeGuard(MakeConditionConstr(op->condition, /*negated=*/true));
       if (auto intr = Base::Visit(op->else_case.value()))
         return intr;
     }
     return std::nullopt;
   }
 
-  ffi::Optional<ffi::VisitInterrupt>
-  Visit_(const prim::SelectObj *op) override {
-    return VisitIfThenElseExpr(op->condition, op->true_value, op->false_value);
+  ffi::Optional<ffi::VisitInterrupt> Visit_(const prim::LetObj *op) override {
+    if (auto intr = Base::Visit(op->value))
+      return intr;
+    auto guard = MakeGuard(Var(op->var), op->value);
+    return Base::Visit(op->body);
   }
 
   ffi::Optional<ffi::VisitInterrupt> Visit_(const CallObj *op) override {
@@ -622,17 +635,22 @@ public:
       return intr;
     if (auto intr = Base::Visit(op->step))
       return intr;
-    PrimExpr extent = Range::GetExtentFromBeginEnd(op->begin, op->end);
-    auto guard_1 =
-        MakeGuard(Var(op->var), Range::FromMinExtent(op->begin, extent));
-    auto guard_2 = MakeGuard(extent > MakeZero(extent.ty()));
+    if (const auto *step = op->step.as<IntImmObj>();
+        step != nullptr && IntImmVal(step) > 0) {
+      PrimExpr extent = Range::GetExtentFromBeginEnd(op->begin, op->end);
+      auto guard_1 =
+          MakeGuard(Var(op->var), Range::FromMinExtent(op->begin, extent));
+      auto guard_2 = MakeGuard(extent > MakeZero(extent.ty()));
+      return Base::Visit(op->body);
+    }
     return Base::Visit(op->body);
   }
 
   ffi::Optional<ffi::VisitInterrupt> Visit_(const WhileObj *op) override {
     if (auto intr = Base::Visit(op->condition))
       return intr;
-    auto guard = MakeGuard(op->condition);
+    auto guard =
+        MakeGuard(MakeConditionConstr(op->condition, /*negated=*/false));
     return Base::Visit(op->body);
   }
 

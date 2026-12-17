@@ -732,23 +732,6 @@ void CodeGenTileLangCUDA::EmitPreamble_(std::ostream &os) const {
 }
 
 void CodeGenTileLangCUDA::Dispatch_(const ForObj *op) {
-  if (op->kind == ForKind::kUnrolled) {
-    PrintIndent();
-    if (auto opt = op->annotations.Get("pragma_unroll_factor")) {
-      if (auto val = TryExtractIntAny(opt.value())) {
-        stream << "#pragma unroll " << *val << "\n";
-      } else if (auto expr = opt.value().try_cast<PrimExpr>()) {
-        stream << "#pragma unroll " << PrintExpr(expr.value()) << "\n";
-      } else {
-        stream << "#pragma unroll\n";
-      }
-    } else if (auto it = unroll_factor.find(op->var.get());
-               it != unroll_factor.end()) {
-      stream << "#pragma unroll " << it->second << "\n";
-    } else {
-      stream << "#pragma unroll\n";
-    }
-  }
   // A lexical_alloc_scope spanning the entire loop body is redundant with
   // the loop's own braces; unwrap it to avoid emitting `{ {`.
   SeqStmt body = op->body;
@@ -764,8 +747,59 @@ void CodeGenTileLangCUDA::Dispatch_(const ForObj *op) {
   PrimExpr begin = analyzer->Simplify(op->begin);
   PrimExpr end = analyzer->Simplify(op->end);
   PrimExpr step = analyzer->Simplify(op->step);
-  For loop(op->var, begin, end, step, op->kind, body, op->annotations, op->loc);
-  CodeGenC::Dispatch_(loop.get());
+  bool trivial_step = tl::IsConstInt(step, 1);
+
+  // Materialize loop bounds before emitting #pragma unroll so any SSA / Let
+  // statements spilled by PrintExpr land above the pragma rather than between
+  // the pragma and the `for` header.
+  std::string begin_str = PrintExpr(begin);
+  std::string end_str = PrintExpr(end);
+  std::string step_str = trivial_step ? "" : PrintExpr(step);
+  std::string unroll_factor_expr;
+  bool emit_disable_unroll =
+      op->annotations.count(tirx::attr::kDisableUnroll.name) != 0;
+  if (!emit_disable_unroll && op->kind == ForKind::kUnrolled) {
+    if (auto opt = op->annotations.Get("pragma_unroll_factor")) {
+      if (auto val = TryExtractIntAny(opt.value())) {
+        unroll_factor_expr = std::to_string(*val);
+      } else if (auto expr = opt.value().try_cast<PrimExpr>()) {
+        unroll_factor_expr = PrintExpr(expr.value());
+      }
+    } else if (auto it = unroll_factor.find(op->var.get());
+               it != unroll_factor.end()) {
+      unroll_factor_expr = std::to_string(it->second);
+    }
+  }
+
+  if (emit_disable_unroll) {
+    PrintIndent();
+    stream << "#pragma unroll 1\n";
+  } else if (op->kind == ForKind::kUnrolled) {
+    PrintIndent();
+    if (!unroll_factor_expr.empty()) {
+      stream << "#pragma unroll " << unroll_factor_expr << "\n";
+    } else {
+      stream << "#pragma unroll\n";
+    }
+  }
+
+  PrintIndent();
+  std::string vid = AllocVarID(op->var.get());
+  stream << "for (";
+  PrintType(op->var.ty(), stream);
+  stream << ' ' << vid << " = " << begin_str << "; " << vid << " < " << end_str
+         << "; ";
+  if (step_str.empty()) {
+    stream << "++" << vid;
+  } else {
+    stream << vid << " += " << step_str;
+  }
+  stream << ") {\n";
+  int for_scope = BeginScope();
+  PrintStmt(body);
+  this->EndScope(for_scope);
+  PrintIndent();
+  stream << "}\n";
 }
 
 void CodeGenTileLangCUDA::BindThreadIndex(const PrimVar &var,
@@ -1129,7 +1163,7 @@ void CodeGenTileLangCUDA::EmitPackedX2Call(const std::string &tl_func,
     std::vector<std::string> packed_vecs;
     packed_vecs.reserve(args.size());
     for (const PrimExpr &arg : args) {
-      packed_vecs.push_back(SSAGetID(PrintExpr(arg), arg.ty()));
+      packed_vecs.push_back(PrintExprToSSA(arg));
     }
 
     if (is_bf16x2 || is_fp16x2) {
@@ -1223,7 +1257,7 @@ void CodeGenTileLangCUDA::EmitPerLaneScalarCall(
     std::vector<std::string> vec_ids;
     vec_ids.reserve(args.size());
     for (const PrimExpr &arg : args) {
-      vec_ids.push_back(SSAGetID(PrintExpr(arg), arg.ty()));
+      vec_ids.push_back(PrintExprToSSA(arg));
     }
     for (int i = 0; i < t.lanes(); ++i) {
       std::ostringstream value_temp;
@@ -1257,8 +1291,8 @@ void CodeGenTileLangCUDA::PrintVecBinaryOp(const std::string &op,
   stream << ' ' << sret << ";\n";
   int ssa_scope = BeginScope();
   {
-    std::string vlhs = SSAGetID(PrintExpr(lhs), lhs.ty());
-    std::string vrhs = SSAGetID(PrintExpr(rhs), rhs.ty());
+    std::string vlhs = PrintExprToSSA(lhs);
+    std::string vrhs = PrintExprToSSA(rhs);
     if (!TryEmitPackedComparison_(op, t, lhs.ty(), rhs.ty(), vlhs, vrhs,
                                   sret)) {
       EmitScalarizedBinaryOp_(op, t, lhs.ty(), rhs.ty(), vlhs, vrhs, sret);
@@ -1521,9 +1555,10 @@ void CodeGenTileLangCUDA::PrintVecElemStore(const std::string &vec,
       stream << ac << "=";
       // Do not read the first undef lane.
       if (i % 4 != 0) {
-        stream << ac << " & ~(0x000000ff << " << i % 4 * 8 << ") |";
+        stream << ac << " & ~(0x000000ffu << " << i % 4 * 8 << ") |";
       }
-      stream << "(" << value << " << " << i % 4 * 8 << ");\n";
+      stream << "((static_cast<unsigned int>(" << value << ") & 0xffu) << "
+             << i % 4 * 8 << ");\n";
     } else {
       ICHECK(t.lanes() == 32);
       std::string ac = vec + "." + access[i / 8];
@@ -1759,7 +1794,7 @@ void CodeGenTileLangCUDA::EmitCast_(
            << "))";
         return;
       }
-      std::string src = SSAGetID(PrintExpr(value), from_ty);
+      std::string src = PrintExprToSSA(value);
       std::string sret = name_supply_->FreshName("_");
       PrintIndent();
       PrintType(target_ty, stream);
@@ -1780,7 +1815,7 @@ void CodeGenTileLangCUDA::EmitCast_(
            << PrintExpr(value) << ")))";
         return;
       }
-      std::string src = SSAGetID(PrintExpr(value), from_ty);
+      std::string src = PrintExprToSSA(value);
       std::string sret = name_supply_->FreshName("_");
       PrintIndent();
       PrintType(target_ty, stream);
@@ -1865,7 +1900,7 @@ void CodeGenTileLangCUDA::EmitCast_(
   this->PrintIndent();
   this->PrintType(target_ty, stream);
   stream << ' ' << sret << ";\n";
-  std::string src = SSAGetID(PrintExpr(value), from_ty);
+  std::string src = PrintExprToSSA(value);
 
   int lanes = from_ty.lanes();
 
@@ -2455,7 +2490,7 @@ void CodeGenTileLangCUDA::PrintCallExtern(Type ret_type,
         std::vector<std::string> sargs;
         size_t arg_begin = static_cast<size_t>(skip_first_arg);
         for (size_t i = arg_begin; i < args.size(); ++i) {
-          std::string val = SSAGetID(PrintExpr(args[i]), args[i]->ty);
+          std::string val = PrintExprToSSA(args[i]);
           sargs.push_back(std::move(val));
         }
 
@@ -2501,8 +2536,7 @@ std::string CodeGenTileLangCUDA::GetBufferRef(const PrimType &t,
       tl::IsFloat4E2M1UnpackedTag(
           tl::GetTensorDtypeTag(dtype_tags_, tensor_var)) &&
       (scope == "shared" || scope == "shared.dyn");
-  // always false for tl cutlass backend.
-  bool is_vol = false;
+  bool is_vol = IsVolatile(buffer_var);
 
   auto ptr_cast = [this, is_vol, mem_scope,
                    is_float4_unpacked_shared](const PrimType &pointed_to) {
@@ -4484,7 +4518,8 @@ void CodeGenTileLangCUDA::Dispatch_(const CallObj *op, std::ostream &os) {
              "bits";
 
       std::string src_val = PrintExpr(value);
-      std::string rhs = SSAGetID(src_val, src_dtype);
+      std::string rhs = SSAGetID(src_val, src_dtype,
+                                 SideEffect(value) == CallEffectKind::kPure);
 
       // If SSAGetID returns the expression itself (happens when MarkConst was
       // called for constants like -CUDART_INF_F), we need to create a temp
@@ -4519,7 +4554,8 @@ void CodeGenTileLangCUDA::Dispatch_(const CallObj *op, std::ostream &os) {
     int ssa_scope = BeginScope();
     if (lanes == 1) {
       std::string src_val = PrintExpr(value);
-      std::string rhs = SSAGetID(src_val, src_dtype);
+      std::string rhs = SSAGetID(src_val, src_dtype,
+                                 SideEffect(value) == CallEffectKind::kPure);
       if (rhs == src_val) {
         rhs = name_supply_->FreshName("_reinterpret_tmp");
         PrintIndent();
@@ -5534,7 +5570,7 @@ void CodeGenTileLangCUDA::Dispatch_(const TensorLoadObj *op,
         const prim::RampObj *ramp = index.as<prim::RampObj>();
         std::string sindex;
         if (ramp == nullptr) {
-          sindex = SSAGetID(PrintExpr(index), index->ty);
+          sindex = PrintExprToSSA(index);
         }
         sym::Analyzer analyzer;
         for (int i = 0; i < lanes; ++i) {
@@ -5554,7 +5590,7 @@ void CodeGenTileLangCUDA::Dispatch_(const TensorLoadObj *op,
         return;
       }
       std::ostringstream svalue_expr;
-      std::string sindex = SSAGetID(PrintExpr(index), index->ty);
+      std::string sindex = PrintExprToSSA(index);
       PrimType elem_type = tl::ElementOf(value_dtype);
       for (int i = 0; i < lanes; ++i) {
         std::ostringstream value_temp;
@@ -5666,8 +5702,8 @@ void CodeGenTileLangCUDA::Dispatch_(const TensorStoreObj *op) {
       int vec_scope = BeginScope();
 
       // store elements separately
-      std::string index = SSAGetID(PrintExpr(index_expr), index_expr->ty);
-      std::string value = SSAGetID(PrintExpr(op->value), op->value->ty);
+      std::string index = PrintExprToSSA(index_expr);
+      std::string value = PrintExprToSSA(op->value);
       std::string vid = GetVarID(buffer_var.get());
       for (int i = 0; i < value_dtype.lanes(); ++i) {
         this->PrintIndent();
@@ -5711,9 +5747,9 @@ void CodeGenTileLangCUDA::Dispatch_(const prim::SelectObj *op,
   this->PrintType(op_ty, stream);
   stream << ' ' << r_var << ";\n";
   {
-    std::string c_var = SSAGetID(PrintExpr(op->condition), cond_ty);
-    std::string t_var = SSAGetID(PrintExpr(op->true_value), op_ty);
-    std::string f_var = SSAGetID(PrintExpr(op->false_value), op_ty);
+    std::string c_var = PrintExprToSSA(op->condition);
+    std::string t_var = PrintExprToSSA(op->true_value);
+    std::string f_var = PrintExprToSSA(op->false_value);
 
     // The condition is stored as an ushort vector.
     int lanes = op_ty.lanes();
@@ -5748,7 +5784,7 @@ void CodeGenTileLangCUDA::Dispatch_(const prim::NotObj *op, std::ostream &os) {
   stream << ' ' << result << ";\n";
   int ssa_scope = BeginScope();
   {
-    std::string value = SSAGetID(PrintExpr(op->a), a_ty);
+    std::string value = PrintExprToSSA(op->a);
     for (int i = 0; i < op_ty.lanes(); ++i) {
       std::ostringstream lane;
       lane << "!bool(";
@@ -5906,7 +5942,7 @@ void CodeGenTileLangCUDA::Dispatch_(const prim::BroadcastObj *op,
     // below preserves via the per-lane packing overloads in common.h.
     if ((lanes == 4 || lanes == 8 || lanes == 16 || lanes == 32) &&
         tvm::SideEffect(op->value) <= CallEffectKind::kReadState) {
-      std::string sval = SSAGetID(PrintExpr(op->value), op->value->ty);
+      std::string sval = PrintExprToSSA(op->value);
       os << "tl::broadcast<";
       PrintType(op_ty, os);
       os << ">(" << sval << ")";
@@ -6009,7 +6045,7 @@ void CodeGenTileLangCUDA::Dispatch_(const prim::BroadcastObj *op,
   // the generic path, which re-evaluates the expression once per lane.
   if (IsFloat4E2M1FN(op_ty) && lanes % 2 == 0 &&
       tvm::SideEffect(op->value) <= CallEffectKind::kReadState) {
-    std::string sval = SSAGetID(PrintExpr(op->value), op->value->ty);
+    std::string sval = PrintExprToSSA(op->value);
     if (lanes == 2) {
       os << "tl::make_fp4_vec<fp4_e2_2_t>(" << sval << ", " << sval << ")";
     } else {
@@ -6026,7 +6062,7 @@ void CodeGenTileLangCUDA::Dispatch_(const prim::BroadcastObj *op,
   // preserves by passing one argument per lane to tl::make_vec.
   if (IsFloat8(op_ty) && lanes >= 2 &&
       tvm::SideEffect(op->value) <= CallEffectKind::kReadState) {
-    std::string sval = SSAGetID(PrintExpr(op->value), op->value->ty);
+    std::string sval = PrintExprToSSA(op->value);
     os << "tl::broadcast<";
     PrintType(op_ty, os);
     os << ">(" << sval << ")";
@@ -6042,7 +6078,7 @@ void CodeGenTileLangCUDA::Dispatch_(const prim::BroadcastObj *op,
     // Materialize for reuse to avoid side-effects.
     std::string sval;
     if (!p.has_value()) {
-      sval = SSAGetID(PrintExpr(op->value), op->value->ty);
+      sval = PrintExprToSSA(op->value);
     }
 
     auto emit_packed_field = [&](int nibbles_per_field) {
@@ -6427,7 +6463,7 @@ void CodeGenTileLangCUDA::PrintFunctionSignature(
     std::ostream &os) {
   PrintFuncPrefix(os);
   this->PrintType(func->ret_type, os);
-  CodeGenC::PrintExtraAttrs(func, os);
+  this->PrintExtraAttrs(func, os);
   os << " " << function_name;
   this->PrintFunctionParameters(func, os);
 }

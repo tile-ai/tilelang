@@ -70,12 +70,17 @@ UpdateHIPAttrs(ffi::Map<ffi::String, ffi::Any> target) {
     TVM_FFI_CHECK(!arch.empty(), ValueError)
         << "HIP target gets an invalid GFX version: -mcpu=" << mcpu;
     SetWarpSizeFromArch(&target, arch);
-  } else if (const auto f_get_rocm_arch =
-                 ffi::Function::GetGlobal("tvm_callback_rocm_get_arch")) {
-    std::string arch = (*f_get_rocm_arch)().cast<std::string>();
-    if (!arch.empty()) {
-      target.Set("mcpu", ffi::String(arch));
-      SetWarpSizeFromArch(&target, arch);
+  } else {
+    auto f_get_rocm_arch = ffi::Function::GetGlobal("tl.rocm_get_arch");
+    if (!f_get_rocm_arch) {
+      f_get_rocm_arch = ffi::Function::GetGlobal("tvm_callback_rocm_get_arch");
+    }
+    if (f_get_rocm_arch) {
+      std::string arch = (*f_get_rocm_arch)().cast<std::string>();
+      if (!arch.empty()) {
+        target.Set("mcpu", ffi::String(arch));
+        SetWarpSizeFromArch(&target, arch);
+      }
     }
   }
   return target;

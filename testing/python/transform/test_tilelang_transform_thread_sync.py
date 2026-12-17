@@ -33,9 +33,10 @@ def _device_func(mod):
 
 def _storage_syncs(root, scope="shared", *, arg_count=1):
     """Query full or named barriers by exact Op, scope and argument count."""
+    op_name = "tirx.gpu_storage_sync" if arg_count == 1 else "tl.sync_thread_partial"
     return [
         call
-        for call in collect_calls(root, op="tirx.gpu_storage_sync")
+        for call in collect_calls(root, op=op_name)
         if len(call.args) == arg_count and isinstance(call.args[0], ir.StringImm) and call.args[0].value == scope
     ]
 
@@ -1190,7 +1191,7 @@ def test_partial_sync_combined_scopes_reserve_explicit_ids():
                 with T.launch_thread("threadIdx.y", 1) as ty:
                     with T.launch_thread("threadIdx.z", 1) as tz:
                         if tx >= 32:
-                            T.evaluate(T.call_intrin("tirx.gpu_storage_sync", "shared", 3, 64, ty="void"))
+                            T.evaluate(T.call_intrin("tl.sync_thread_partial", "shared", 3, 64, ty="void"))
                             S[tx - 32] = T.float32(1)
                             acc[0] = S[95 - tx]
                             D[tx - 32] = acc[0]
@@ -1933,15 +1934,15 @@ def test_sync_grid_acts_as_shared_barrier():
 
 
 @pytest.mark.parametrize(
-    "args",
+    "op_name, args",
     [
-        [ir.StringImm("shared.dyn")],
-        [ir.StringImm("shared"), ir.IntImm("int32", 1), ir.IntImm("int32", 32)],
+        ("tirx.gpu_storage_sync", [ir.StringImm("shared.dyn")]),
+        ("tl.sync_thread_partial", [ir.StringImm("shared"), ir.IntImm("int32", 1), ir.IntImm("int32", 32)]),
     ],
     ids=["wrong_scope", "partial_barrier"],
 )
-def test_full_sync_assertion_rejects_wrong_scope_or_partial_barrier(args):
-    call = ir.Call(ir.Op.get("tirx.gpu_storage_sync"), args, ty=ir.PrimType("void"))
+def test_full_sync_assertion_rejects_wrong_scope_or_partial_barrier(op_name, args):
+    call = ir.Call(ir.Op.get(op_name), args, ty=ir.PrimType("void"))
     with pytest.raises(AssertionError):
         assert _storage_syncs(ir.Evaluate(call)), "Expected a full shared-memory barrier"
 
@@ -1999,7 +2000,7 @@ def test_statement_order_assertion_rejects_nested_regions(region):
 @pytest.mark.parametrize("barrier_id, thread_count", [(1, 32), (0, 32), (16, 32), (1, 64)])
 def test_partial_sync_assertion_checks_id_and_participant_count(barrier_id, thread_count):
     call = ir.Call(
-        ir.Op.get("tirx.gpu_storage_sync"),
+        ir.Op.get("tl.sync_thread_partial"),
         [ir.StringImm("shared"), ir.IntImm("int32", barrier_id), ir.IntImm("int32", thread_count)],
         ty=ir.PrimType("void"),
     )

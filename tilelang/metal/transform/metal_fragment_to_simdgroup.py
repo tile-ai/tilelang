@@ -1,8 +1,10 @@
-"""Rewrite local.fragment to metal.simdgroup for legacy Metal GEMM accumulators.
+"""Rewrite local.fragment to metal.simdgroup for Metal GEMM accumulators.
 
-M5 cooperative-tensor GEMM keeps fragment/local buffers in regular scopes until
-Metal codegen sees explicit tirx.metal.cooperative_tensor_* builtins.  Only legacy
-simdgroup GEMM requires changing the accumulator scope before layout inference.
+On Metal (both Metal 3 and Metal 4), GEMM accumulators allocated as
+``local.fragment`` are routed to the simdgroup GEMM path and must have their
+scope rewritten to ``metal.simdgroup`` before layout inference.  Metal 4
+cooperative-tensor GEMM targets shared/global or explicit
+``metal.cooperative_tensor`` outputs, which are untouched by this pass.
 """
 
 from __future__ import annotations

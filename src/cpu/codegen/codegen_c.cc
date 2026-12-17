@@ -250,23 +250,7 @@ void CodeGenTileLangC::Dispatch_(const CallObj *op, std::ostream &os) {
 
 void CodeGenTileLangC::Dispatch_(const AssertStmtObj *op) {
   if (emit_asserts_) {
-    std::string cond = PrintExpr(op->condition);
-    PrintIndent();
-    stream << "if (!(" << cond << ")) {\n";
-    int assert_if_scope = this->BeginScope();
-    PrintIndent();
-    std::string joined_msg;
-    for (const auto &part : op->message_parts) {
-      joined_msg += part->value;
-    }
-    stream << "TVMFFIErrorSetRaisedFromCStr(\"RuntimeError\", \"";
-    PrintEscapedCString(joined_msg, stream);
-    stream << "\");\n";
-    PrintIndent();
-    stream << "return -1;\n";
-    this->EndScope(assert_if_scope);
-    PrintIndent();
-    stream << "}\n";
+    CodeGenC::Dispatch_(op);
   }
 }
 
@@ -350,12 +334,8 @@ template <typename T>
 inline void CodeGenTileLangC::PrintTernaryCondExpr(const T *op,
                                                    const char *compare,
                                                    std::ostream &os) {
-  std::ostringstream temp_a;
-  PrintExpr(op->a, temp_a);
-  std::string a_id = SSAGetID(temp_a.str(), op->a.ty());
-  std::ostringstream temp_b;
-  PrintExpr(op->b, temp_b);
-  std::string b_id = SSAGetID(temp_b.str(), op->b.ty());
+  std::string a_id = PrintExprToSSA(op->a);
+  std::string b_id = PrintExprToSSA(op->b);
 
   os << "((" << a_id << ") " << compare << " (" << b_id << ") "
      << "? (" << a_id << ") : (" << b_id << "))";

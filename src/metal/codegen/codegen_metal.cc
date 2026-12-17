@@ -1841,7 +1841,7 @@ void CodeGenTileLangMetal::Dispatch_(const CallObj *op,
     this->PrintExpr(op->args[1], os);
     os << ", memory_order_relaxed)";
   } else if (op->op.same_as(tirx::reinterpret_op())) {
-    if (op->ty.as<PtrTypeObj>() != nullptr) {
+    if (!op->ty.as<PrimTypeObj>() || !op->args[0]->ty.as<PrimTypeObj>()) {
       CodeGenC::Dispatch_(op, os);
       return;
     }

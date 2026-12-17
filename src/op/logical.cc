@@ -44,7 +44,7 @@ PrimExpr all_of_op(PrimExpr args, Target) {
 
 TVM_FFI_STATIC_INIT_BLOCK() {
   OpDef("tl.any_of")
-      .set_attr(tvm::op_attr::kCallEffectKind, CallEffectKind::kPure,
+      .set_attr(tvm::op_attr::kCallEffectKind, CallEffectKind::kReadState,
                 /*override=*/true)
       .set_attr<FLowerIntrinsic>("cuda.FLowerIntrinsic", any_of_op,
                                  /*override=*/true)
@@ -53,7 +53,7 @@ TVM_FFI_STATIC_INIT_BLOCK() {
       .expose();
 
   OpDef("tl.all_of")
-      .set_attr(tvm::op_attr::kCallEffectKind, CallEffectKind::kPure,
+      .set_attr(tvm::op_attr::kCallEffectKind, CallEffectKind::kReadState,
                 /*override=*/true)
       .set_attr<FLowerIntrinsic>("cuda.FLowerIntrinsic", all_of_op,
                                  /*override=*/true)
