@@ -550,58 +550,9 @@ void CodeGenTileLangAscend::PrintType(const PrimType &t, std::ostream &os) {
   LOG(FATAL) << "Cannot convert scalar type " << t << " to Ascend type";
 }
 
-runtime::MemoryScope
-CodeGenTileLangAscend::GetPtrStorageScope(const VarObj *var) const {
-  if (auto it = alloc_storage_scope_.find(var);
-      it != alloc_storage_scope_.end()) {
-    return it->second;
-  }
-  if (const auto *tt = var->ty.as<TensorTypeObj>()) {
-    return tt->scope;
-  }
-  if (const auto *pt = var->ty.as<PtrTypeObj>()) {
-    return pt->scope;
-  }
-  return runtime::MemoryScope::Global();
-}
-
 static std::string GetCodeBlockName(const RegionStmtObj *op) {
   auto name = tl::ascend::GetCodeBlockName(op);
   return name.has_value() ? static_cast<std::string>(name.value()) : "";
-}
-
-bool CodeGenTileLangAscend::IsHandleTaggedVar(const VarObj *var) const {
-  if (var == nullptr) {
-    return false;
-  }
-  auto tag = tl::GetTensorDtypeTag(dtype_tags_, ffi::GetRef<Var>(var));
-  return tag.has_value() && tag.value() == "handle";
-}
-
-bool CodeGenTileLangAscend::IsHandleExpr(const Expr &expr) const {
-  if (expr->ty.as<PtrTypeObj>() != nullptr) {
-    return true;
-  }
-  if (const auto *load = expr.as<TensorLoadObj>()) {
-    if (const auto *buf_var = load->source.as<VarObj>()) {
-      return IsHandleTaggedVar(buf_var);
-    }
-  }
-  return false;
-}
-
-Expr CodeGenTileLangAscend::UnwrapHandleCarrierReinterpret_(
-    const Expr &expr) const {
-  if (const auto *call = expr.as<CallObj>();
-      call != nullptr && call->op.same_as(tirx::reinterpret_op()) &&
-      call->args.size() == 1U) {
-    if (const auto *prim = call->ty.as<PrimTypeObj>();
-        prim != nullptr && ffi::GetRef<PrimType>(prim) == PrimType::UInt(64) &&
-        IsHandleExpr(call->args[0])) {
-      return call->args[0];
-    }
-  }
-  return expr;
 }
 
 void CodeGenTileLangAscend::InitFuncState(const tirx::Function &f) {
@@ -613,7 +564,6 @@ void CodeGenTileLangAscend::InitFuncState(const tirx::Function &f) {
   ascend_rng_state_var_.clear();
   local_var_init_map_.clear();
   dtype_tags_.clear();
-  preferred_ptr_names_.clear();
   analyzer_ = tl::AnalyzerContext();
   name_supply_->ReserveName("block_idx");
 
@@ -622,37 +572,6 @@ void CodeGenTileLangAscend::InitFuncState(const tirx::Function &f) {
   }
   if (auto opt = f->GetAttr<ffi::Map<Var, ffi::String>>(tl::kDtypeTagsAttr)) {
     dtype_tags_ = opt.value();
-  }
-  ffi::StructuralWalk<ffi::WalkOrder::kPreOrder>(
-      f->body, [&](const BindObj *bind) -> ffi::Expected<ffi::WalkResult> {
-        const auto *call = bind->value.as<CallObj>();
-        if (call && call->op.same_as(tirx::decl_tensor_op()) &&
-            !call->args.empty()) {
-          const VarObj *src = call->args[0].as<VarObj>();
-          if (src == nullptr) {
-            if (const auto *dcall = call->args[0].as<CallObj>();
-                dcall && dcall->op.same_as(tirx::tensor_data_ptr_op()) &&
-                dcall->args.size() == 1U) {
-              src = dcall->args[0].as<VarObj>();
-            }
-          }
-          if (src != nullptr && (src->name.empty() || src->name == "v") &&
-              src->ty.as<PtrTypeObj>() != nullptr && !bind->var->name.empty() &&
-              bind->var->name != "v") {
-            preferred_ptr_names_.emplace(
-                src, static_cast<std::string>(bind->var->name));
-          }
-        }
-        return ffi::WalkResult::Advance();
-      });
-
-  // Register function parameters with their storage scope for codegen
-  for (const auto &param : f->params) {
-    if (const auto *tt = param->ty.as<TensorTypeObj>()) {
-      alloc_storage_scope_[param.get()] = tt->scope;
-    } else if (const auto *pt = param->ty.as<PtrTypeObj>()) {
-      alloc_storage_scope_[param.get()] = pt->scope;
-    }
   }
 
   // Pre-scan body to determine kernel mode (Mix / Vector / Cube)
@@ -793,10 +712,7 @@ void CodeGenTileLangAscend::PrintFunctionParameters(const tirx::Function &func,
     const auto *ptr = v->ty.as<PtrTypeObj>();
     const auto *tt = v->ty.as<TensorTypeObj>();
     if (ptr != nullptr || tt != nullptr) {
-      auto it = alloc_storage_scope_.find(v.get());
-      if (it != alloc_storage_scope_.end()) {
-        PrintStorageScope(it->second, os);
-      }
+      PrintStorageQualifier(v.get(), os);
 
       if (ptr != nullptr) {
         this->PrintType(v->ty, os);
@@ -900,8 +816,10 @@ CodeGenTileLangAscend::CollectVFCaptures(const RegionStmtObj *op) const {
           << "` collides on C identifier `" << resolved_name
           << "` with incompatible kind `" << prev << "`";
       if (is_ptr) {
-        ICHECK_EQ(GetPtrStorageScope(var.get()).name(),
-                  GetPtrStorageScope(prev.get()).name())
+        ICHECK_EQ(
+            GetStorageScope(var.get()).value_or(runtime::MemoryScope::Global()),
+            GetStorageScope(prev.get())
+                .value_or(runtime::MemoryScope::Global()))
             << block_name << " capture alias `" << var
             << "` has mismatched storage scope vs `" << prev
             << "` for C identifier `" << resolved_name << "`";
@@ -927,12 +845,6 @@ void CodeGenTileLangAscend::EmitVFFunction(const RegionStmtObj *op,
                                            const std::string &helper_name,
                                            const std::string &func_attrs,
                                            VFMode vf_mode) {
-  for (const auto &v : captures) {
-    if (v->ty.as<TensorTypeObj>() || v->ty.as<PtrTypeObj>()) {
-      alloc_storage_scope_[v.get()] = GetPtrStorageScope(v.get());
-    }
-  }
-
   std::unordered_map<const VarObj *, std::string> saved_var_idmap;
   saved_var_idmap.swap(var_idmap_);
   UniqueNameSupply saved_name_supply = name_supply_;
@@ -1015,9 +927,8 @@ void CodeGenTileLangAscend::EmitVFFunction(const RegionStmtObj *op,
       PrintType(v->ty, decl_stream);
       decl_stream << " " << vname;
     } else {
-      auto scope_it = alloc_storage_scope_.find(v.get());
-      if (scope_it != alloc_storage_scope_.end() &&
-          scope_it->second.name() == "local.var") {
+      auto scope_opt = GetStorageScope(v.get());
+      if (scope_opt.has_value() && scope_opt.value().name() == "local.var") {
         auto it = handle_data_type_.find(v.get());
         PrimType elem_dtype = PrimType::Void();
         bool has_elem_dtype = false;
@@ -1033,7 +944,7 @@ void CodeGenTileLangAscend::EmitVFFunction(const RegionStmtObj *op,
             has_elem_dtype = true;
           }
         }
-        if (IsHandleTaggedVar(v.get())) {
+        if (IsHandleTaggedVar(dtype_tags_, v.get())) {
           decl_stream << "__ubuf__ void*";
         } else if (has_elem_dtype) {
           PrintType(elem_dtype, decl_stream);
@@ -1051,7 +962,7 @@ void CodeGenTileLangAscend::EmitVFFunction(const RegionStmtObj *op,
             }
           }
         }
-        PrintStorageScope(GetPtrStorageScope(v.get()), decl_stream);
+        PrintStorageQualifier(v.get(), decl_stream);
         if (it != handle_data_type_.end()) {
           PrintType(it->second, decl_stream);
           decl_stream << "* " << vname;
@@ -1616,8 +1527,9 @@ bool CodeGenTileLangAscend::EmitSimdMergingCall(const CallObj *op,
     resolved_name = "vdup";
   }
   os << (use_wrapper ? "simd_inst::" : "::") << resolved_name << "(";
-  if (dest_var != nullptr &&
-      GetPtrStorageScope(dest_var).name() == "local.var") {
+  if (dest_var != nullptr && GetStorageScope(dest_var)
+                                     .value_or(runtime::MemoryScope::Global())
+                                     .name() == "local.var") {
     if (destination != nullptr &&
         destination->op.same_as(tirx::ptr_byte_offset_op()) &&
         destination->args.size() >= 2U) {
@@ -2173,7 +2085,7 @@ void CodeGenTileLangAscend::Dispatch_(const CallObj *op, std::ostream &os) {
           ptr_ty->scope.name() == "global" && op->args.size() == 1U) {
         if (const auto *load = op->args[0].as<TensorLoadObj>()) {
           if (const auto *buf_var = load->source.as<VarObj>();
-              IsHandleTaggedVar(buf_var)) {
+              IsHandleTaggedVar(dtype_tags_, buf_var)) {
             PrintExpr(op->args[0], os);
             return;
           }
@@ -2357,7 +2269,8 @@ void CodeGenTileLangAscend::Dispatch_(const CallObj *op, std::ostream &os) {
       TensorVar buf = load->source.as_or_throw<TensorVar>();
       const VarObj *buf_var = buf.get();
       PrimType load_dtype = load->ty.as_or_throw<PrimType>();
-      runtime::MemoryScope mem_scope = GetPtrStorageScope(buf_var);
+      runtime::MemoryScope mem_scope =
+          GetStorageScope(buf_var).value_or(buf.scope());
       std::string scope(mem_scope.name());
       bool is_local_var = (scope == "local.var");
       bool needs_ptr_arith = (scope.find("l0") != std::string::npos ||
@@ -3030,7 +2943,8 @@ void CodeGenTileLangAscend::Dispatch_(const prim::NotObj *op,
 }
 
 bool CodeGenTileLangAscend::IsGlobalGmBuffer(const VarObj *buffer) const {
-  return GetPtrStorageScope(buffer).name() == "global";
+  return GetStorageScope(buffer).value_or(runtime::MemoryScope::Global()) ==
+         runtime::MemoryScope::Global();
 }
 
 std::string CodeGenTileLangAscend::GetGmBypassPtr(const PrimType &dtype,
@@ -3056,7 +2970,8 @@ void CodeGenTileLangAscend::Dispatch_(const TensorLoadObj *op,
   // through raw bytes, because the scalar FP8 type (tl::float_e4m3_t) is a
   // struct whose operator= does not support __ubuf__ to local assignment.
   if (value_dtype.IsScalar() && tl::IsAscendVectorizableFP8(value_dtype)) {
-    runtime::MemoryScope mem_scope = GetPtrStorageScope(buf_var);
+    runtime::MemoryScope mem_scope =
+        GetStorageScope(buf_var).value_or(buf.scope());
     std::string scope(mem_scope.name());
     if (scope == "shared" || scope == "shared.dyn") {
       // __ubuf__ does not support custom struct pointer
@@ -3166,22 +3081,18 @@ void CodeGenTileLangAscend::Dispatch_(const TensorStoreObj *op) {
   TensorVar buf = op->dest.as_or_throw<TensorVar>();
   PrimType element_dtype = buf.dtype();
   const VarObj *buf_var = buf.get();
-  {
-    auto scope_it = alloc_storage_scope_.find(buf_var);
-    std::string buffer_scope(buf.scope().name());
-    bool is_local_var_scope = buffer_scope == "local.var" ||
-                              (scope_it != alloc_storage_scope_.end() &&
-                               scope_it->second.name() == "local.var");
-    if (is_local_var_scope && IsHandleTaggedVar(buf_var)) {
-      ICHECK_EQ(op->indices.size(), 1U);
-      Expr unwrapped = UnwrapHandleCarrierReinterpret_(op->value);
-      SSAOperationScope ssa_scope(this);
-      std::string value_str = PrintExpr(unwrapped);
-      PrintIndent();
-      stream << GetVarID(buf_var) << " = (__ubuf__ void*)(" << value_str
-             << ");\n";
-      return;
-    }
+  runtime::MemoryScope mem_scope =
+      GetStorageScope(buf_var).value_or(buf.scope());
+  if (mem_scope.name() == "local.var" &&
+      IsHandleTaggedVar(dtype_tags_, buf_var)) {
+    ICHECK_EQ(op->indices.size(), 1U);
+    Expr unwrapped = UnwrapHandleCarrierReinterpret(dtype_tags_, op->value);
+    SSAOperationScope ssa_scope(this);
+    std::string value_str = PrintExpr(unwrapped);
+    PrintIndent();
+    stream << GetVarID(buf_var) << " = (__ubuf__ void*)(" << value_str
+           << ");\n";
+    return;
   }
   PrimExpr index_expr = op->indices[0];
 
@@ -3197,13 +3108,8 @@ void CodeGenTileLangAscend::Dispatch_(const TensorStoreObj *op) {
 
   if (value_dtype.lanes() > 1 && op->indices.size() == 1) {
     const auto *broadcast_index = index_expr.as<prim::BroadcastObj>();
-    auto scope_it = alloc_storage_scope_.find(buf_var);
-    std::string buffer_scope(buf.scope().name());
-    bool is_local_scope = buffer_scope == "local" ||
-                          buffer_scope == "local.var" ||
-                          (scope_it != alloc_storage_scope_.end() &&
-                           (scope_it->second.name() == "local" ||
-                            scope_it->second.name() == "local.var"));
+    bool is_local_scope =
+        mem_scope.name() == "local" || mem_scope.name() == "local.var";
     if (broadcast_index && is_local_scope) {
       auto lanes_opt = tl::AsConstInt(broadcast_index->lanes);
       if (lanes_opt.has_value() && value_dtype.lanes() == *lanes_opt) {
@@ -3228,9 +3134,7 @@ void CodeGenTileLangAscend::Dispatch_(const TensorStoreObj *op) {
   // .data byte, because tl::float_e4m3_t::operator= does not accept a local
   // struct on a __ubuf__ lvalue target.
   if (value_dtype.IsScalar() && tl::IsAscendVectorizableFP8(value_dtype)) {
-    runtime::MemoryScope mem_scope = GetPtrStorageScope(buf_var);
-    std::string scope(mem_scope.name());
-    if (scope == "shared" || scope == "shared.dyn") {
+    if (mem_scope.name() == "shared" || mem_scope.name() == "shared.dyn") {
       // __ubuf__ does not support custom struct pointer
       ICHECK_EQ(op->indices.size(), 1);
       std::string buf_name = GetVarID(buf_var);
@@ -3562,7 +3466,7 @@ void CodeGenTileLangAscend::DispatchAllocTensorAscend_(const BindObj *op,
     ICHECK_EQ(tensor_ty->ConstantAllocationSize().value_or(0), 1)
         << "local.var should be scalar";
     PrimType dtype = tensor_ty->dtype;
-    const bool is_handle = IsHandleTaggedVar(buffer.get());
+    const bool is_handle = IsHandleTaggedVar(dtype_tags_, buffer.get());
     std::string vid = AllocVarID(buffer.get());
     ffi::Optional<Expr> init;
     if (!is_handle) {
@@ -3577,7 +3481,8 @@ void CodeGenTileLangAscend::DispatchAllocTensorAscend_(const BindObj *op,
     }
     if (user_init_opt.has_value()) {
       if (is_handle) {
-        init = UnwrapHandleCarrierReinterpret_(user_init_opt.value());
+        init =
+            UnwrapHandleCarrierReinterpret(dtype_tags_, user_init_opt.value());
       } else {
         PrimExpr user_init = user_init_opt.value();
         if (!user_init.ty().IsVoid() && user_init.ty() != dtype) {
@@ -3684,58 +3589,6 @@ void CodeGenTileLangAscend::Dispatch_(const BindObj *op) {
     return;
   }
 
-  // A handle var bound by a Bind (e.g. the pointer materialized by
-  // T.make_tensor: `src = reinterpret(handle, src_ptrs[0])`) carries its
-  // element type and storage scope in `PtrType`, but the base
-  // CodeGenC::Dispatch_ only prints `type*` without Ascend memory scope
-  // handling for integer-to-pointer bit-casts. Read the PtrType directly and
-  // emit the qualified pointer.
-  if (const auto *ptr = op->var->ty.as<PtrTypeObj>()) {
-    if (const auto *prim = ptr->element_type.as<PrimTypeObj>()) {
-      runtime::MemoryScope mem_scope = ptr->scope;
-      PrimType elem_dtype = ffi::GetRef<PrimType>(prim);
-      // Scoped pointer type, e.g. "__gm__ float *".
-      std::ostringstream type_os;
-      PrintStorageScope(mem_scope, type_os);
-      PrintType(elem_dtype, type_os);
-      type_os << " *";
-      std::string ptr_type = type_os.str();
-
-      // A reinterpret from an integer address (the make_tensor case) is
-      // emitted by the base codegen as a `void*` bit-cast, which bisheng
-      // refuses to convert to a scoped pointer. Emit the bit-cast directly
-      // against the scoped pointer type so no `void*` intermediate appears.
-      auto alloc_ptr_id = [this](const VarObj *v) -> std::string {
-        auto it = preferred_ptr_names_.find(v);
-        if (it != preferred_ptr_names_.end()) {
-          return AllocVarID(v, it->second);
-        }
-        return AllocVarID(v);
-      };
-      const auto *call = op->value.as<CallObj>();
-      if (call && call->op.same_as(tirx::reinterpret_op()) &&
-          !IsHandleExpr(call->args[0])) {
-        SSAOperationScope ssa_scope(this);
-        std::string rhs = SSAGetID(PrintExpr(call->args[0]), call->args[0]->ty);
-        std::string vid = alloc_ptr_id(op->var.get());
-        PrintIndent();
-        stream << ptr_type << vid << " = (*(" << ptr_type << " *)(&(" << rhs
-               << ")));\n";
-      } else {
-        // Emit the value first: PrintExpr may spill helper temporaries into
-        // the stream, which must land before the declaration rather than
-        // inside its initializer.
-        std::string value = PrintExpr(op->value);
-        std::string vid = alloc_ptr_id(op->var.get());
-        PrintIndent();
-        stream << ptr_type << vid << " = (" << ptr_type << ")" << value
-               << ";\n";
-      }
-      alloc_storage_scope_[op->var.get()] = mem_scope;
-      RegisterHandleType(op->var.get(), elem_dtype);
-      return;
-    }
-  }
   CodeGenC::Dispatch_(op);
 }
 

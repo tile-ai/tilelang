@@ -17,6 +17,7 @@ void CodeGenSourceBase::ClearFuncState() {
   name_supply_ = UniqueNameSupply();
   ssa_assign_map_.clear();
   var_idmap_.clear();
+  alloc_storage_scope_.clear();
   scope_mark_.clear();
 }
 

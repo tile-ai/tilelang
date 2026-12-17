@@ -136,6 +136,7 @@ public:
 
   virtual void BindThreadIndex(const PrimVar &var,
                                const ffi::String &thread_tag);
+  void PrintStorageQualifier(const VarObj *var, std::ostream &os);
   virtual void PrintStorageScope(const runtime::MemoryScope &scope,
                                  std::ostream &os);
   virtual void PrintStorageSync(const CallObj *op);
@@ -191,7 +192,6 @@ protected:
 
   std::string restrict_keyword_{""};
   std::unordered_map<std::string, PrimExpr> thread_extents_;
-  std::unordered_map<const VarObj *, runtime::MemoryScope> alloc_storage_scope_;
   std::unordered_map<const VarObj *, PrimType> handle_data_type_;
   std::unordered_set<const VarObj *> pointer_offset_vars_;
   decltype(Op::GetAttrMap(

@@ -418,7 +418,9 @@ def make_tensor_from_addr(
 
     dtype = _normalize_tensor_dtype(dtype)
     pointer_var = _materialize_pointer_from_addr(addr, dtype, storage_scope)
-    return _make_buffer_var(shape, dtype=dtype, data=pointer_var, strides=strides, scope=storage_scope)
+    tv = _make_buffer_var(shape, dtype=dtype, data=pointer_var, strides=strides, scope=storage_scope)
+    tv._tl_backing_ptr = pointer_var
+    return tv
 
 
 def make_tensor(ptr: Var | Expr, shape: ShapeType, dtype: DType = "float32", strides: tuple[Expr, ...] | None = None) -> Var:

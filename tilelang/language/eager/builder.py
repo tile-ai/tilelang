@@ -848,6 +848,9 @@ class Builder(BaseBuilder):
             if is_tensor_var(value):
                 self.with_buffer_span(value)
             IRBuilder.name(name, value)
+            backing_ptr = getattr(value, "_tl_backing_ptr", None)
+            if backing_ptr is not None and name != "_":
+                IRBuilder.name(name, backing_ptr)
             if name != "_":
                 frame = self.find_frame_idx(TIR_VAR_SCOPE_FRAME)
                 assert frame is not None, f"Variable `{name}` is not defined inside any control flow."

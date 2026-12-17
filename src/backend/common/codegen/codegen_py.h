@@ -268,9 +268,6 @@ protected:
   bool HandleTypeMatch_(const VarObj *buf_var, const PrimType &t) const;
 
 protected:
-  /*! \brief the storage scope of allocation */
-  std::unordered_map<const VarObj *, runtime::MemoryScope> alloc_storage_scope_;
-
   /*! \brief Record of ops that have pre-defined global symbol. */
   decltype(Op::GetAttrMap(
       tvm::tirx::op_attr::kGlobalSymbol)) op_attr_global_symbol_ =

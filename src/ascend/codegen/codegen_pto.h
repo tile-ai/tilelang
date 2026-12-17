@@ -328,8 +328,6 @@ private:
       integer_address_vars_;
   std::unordered_set<const VarObj *> local_var_buffers_;
   ffi::Map<Var, ffi::String> dtype_tags_;
-  bool IsHandleTaggedVar(const VarObj *var) const;
-  Expr UnwrapHandleCarrierReinterpret_(const Expr &expr) const;
   std::unordered_map<Call, int64_t, ffi::ObjectPtrHash, ffi::ObjectPtrEqual>
       hf32_mode_by_gemm_;
   std::unordered_map<Call, bool, ffi::ObjectPtrHash, ffi::ObjectPtrEqual>

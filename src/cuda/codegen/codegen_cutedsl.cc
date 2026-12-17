@@ -63,13 +63,6 @@ inline bool GetBoolAnnotation(const CallObj *op, const char *key) {
   return false;
 }
 
-inline std::string GetCuTeTensorScopeName(
-    const VarObj *var,
-    const std::unordered_map<const VarObj *, runtime::MemoryScope>
-        &alloc_storage_scope) {
-  return GetTensorScopeName(var, alloc_storage_scope, "");
-}
-
 // Helper to check if a statement subtree contains a BreakObj.
 class LoopBreakDetector : public tirx::StmtExprVisitor {
 public:
@@ -954,7 +947,9 @@ void CodeGenTileLangCuTeDSL::Dispatch_(const CallObj *op,
         << "tirx.tensor_data_ptr arg0 must be a buffer Var, got "
         << op->args[0];
     std::string vid = GetVarID(buf_var);
-    std::string scope = GetCuTeTensorScopeName(buf_var, alloc_storage_scope_);
+    auto scope_opt = GetStorageScope(buf_var);
+    std::string scope =
+        scope_opt.has_value() ? std::string(scope_opt.value().name()) : "";
     if (scope == "local.var" || scope.rfind("local.descriptor", 0) == 0) {
       os << vid;
       return;
@@ -994,10 +989,13 @@ void CodeGenTileLangCuTeDSL::Dispatch_(const CallObj *op,
     auto root_var_opt = tl::ExtractPointerRootVar(op->args[0]);
     const VarObj *root_var =
         root_var_opt.has_value() ? root_var_opt.value().get() : nullptr;
-    std::string scope =
+    auto root_scope_opt =
         root_var != nullptr
-            ? GetCuTeTensorScopeName(root_var, alloc_storage_scope_)
-            : std::string(ptr_ty->scope.name());
+            ? GetStorageScope(root_var)
+            : ffi::Optional<runtime::MemoryScope>(ptr_ty->scope);
+    std::string scope = root_scope_opt.has_value()
+                            ? std::string(root_scope_opt.value().name())
+                            : "";
     if (root_var != nullptr &&
         (scope == "local.var" || scope.rfind("local.descriptor", 0) == 0)) {
       os << GetVarID(root_var);
@@ -1015,7 +1013,9 @@ void CodeGenTileLangCuTeDSL::Dispatch_(const CallObj *op,
     bool base_matches_target = false;
     bool base_is_plain_u8 = false;
     if (const auto *v = op->args[0].as<VarObj>()) {
-      std::string vscope = GetCuTeTensorScopeName(v, alloc_storage_scope_);
+      auto vscope_opt = GetStorageScope(v);
+      std::string vscope =
+          vscope_opt.has_value() ? std::string(vscope_opt.value().name()) : "";
       if (raw_pointer_vars_.count(v) || vscope == "shared.barrier" ||
           vscope == "shared.cluster_barrier") {
         base_ptr = GetVarID(v);
@@ -1948,9 +1948,8 @@ void CodeGenTileLangCuTeDSL::Dispatch_(const CallObj *op,
     const auto *load = op->args[0].as<TensorLoadObj>();
     if (load) {
       TensorVar buf = load->source.as_or_throw<TensorVar>();
-      std::string scope =
-          GetCuTeTensorScopeName(buf.get(), alloc_storage_scope_);
-      if (scope == "local.var") {
+      if (GetStorageScope(buf.get()).value_or(buf.scope()).name() ==
+          "local.var") {
         std::string expr_str = GetBufferRef_(
             src_dtype, buf.get(), LinearizeBufferIndices_(buf, load->indices));
         os << "tl.bitcast(" << expr_str << ", ";
@@ -2680,8 +2679,8 @@ void CodeGenTileLangCuTeDSL::Dispatch_(const TensorLoadObj *op,
   if (is_narrow_unaligned) {
     int aligned_lanes = 32 / value_dtype.bits();
     std::string vid = GetVarID(buffer_var);
-    std::string scope =
-        GetCuTeTensorScopeName(buffer_var, alloc_storage_scope_);
+    std::string scope(
+        GetStorageScope(buffer_var).value_or(buffer.scope()).name());
 
     // Compute scalar base offset
     PrimExpr scalar_base = IntImm::Int32(0);
@@ -2812,8 +2811,8 @@ void CodeGenTileLangCuTeDSL::Dispatch_(const TensorLoadObj *op,
   } else if (value_lanes == element_dtype.lanes()) {
     std::string ref = GetBufferRef_(value_dtype, buffer_var, index);
     // Check if this is a barrier buffer - barrier pointers don't need .load()
-    std::string scope =
-        GetCuTeTensorScopeName(buffer_var, alloc_storage_scope_);
+    std::string scope(
+        GetStorageScope(buffer_var).value_or(buffer.scope()).name());
     if (ref.back() == ')' && scope != "shared.barrier" &&
         scope != "shared.cluster_barrier") {
       ref += ".load()";
@@ -3202,8 +3201,8 @@ void CodeGenTileLangCuTeDSL::Dispatch_(const TensorStoreObj *op) {
 
     // Determine store target scope
     std::string vid = GetVarID(buffer_var);
-    std::string scope =
-        GetCuTeTensorScopeName(buffer_var, alloc_storage_scope_);
+    std::string scope(
+        GetStorageScope(buffer_var).value_or(buffer.scope()).name());
 
     if (scope == "local") {
       // For local rmem: use element-by-element assignment when the scalar
@@ -4251,7 +4250,8 @@ std::string CodeGenTileLangCuTeDSL::GetBufferPtr_(const TensorVar &buffer,
                                                   PrimExpr index) {
   const VarObj *buffer_var = buffer.get();
   const std::string vid = GetVarID(buffer_var);
-  std::string scope = GetCuTeTensorScopeName(buffer_var, alloc_storage_scope_);
+  std::string scope(
+      GetStorageScope(buffer_var).value_or(buffer.scope()).name());
   if (scope == "local.var" || scope.rfind("local.descriptor", 0) == 0) {
     return vid;
   }
@@ -4310,7 +4310,8 @@ CodeGenTileLangCuTeDSL::GetSubByteBufferPtrAsByte_(const TensorVar &buffer,
   }
 
   const std::string vid = GetVarID(buffer_var);
-  std::string scope = GetCuTeTensorScopeName(buffer_var, alloc_storage_scope_);
+  std::string scope(
+      GetStorageScope(buffer_var).value_or(buffer.scope()).name());
 
   PrimType byte_dtype = PrimType::UInt(8);
   // Note: for float4_e2m1_unpacked, physical PrimType is UInt(8), but the
@@ -4389,7 +4390,8 @@ std::string CodeGenTileLangCuTeDSL::GetBufferRef_(const PrimType &t,
                                                   PrimExpr index) {
   TensorVar buffer = ffi::GetRef<Var>(buffer_var).as_or_throw<TensorVar>();
   std::string vid = GetVarID(buffer_var);
-  std::string scope = GetCuTeTensorScopeName(buffer_var, alloc_storage_scope_);
+  std::string scope(
+      GetStorageScope(buffer_var).value_or(buffer.scope()).name());
   const bool is_fp4_unpacked = IsFloat4E2M1UnpackedVar_(buffer_var);
   if (scope == "local.var" || scope.find("local.descriptor") == 0) {
     return vid;

@@ -2494,9 +2494,8 @@ std::string CodeGenTileLangCUDA::GetBufferRef(const PrimType &t,
   if (it != fp4_packed_buffers_.end()) {
     vid = it->second;
   }
-  runtime::MemoryScope mem_scope = alloc_storage_scope_.count(buffer_var)
-                                       ? alloc_storage_scope_.at(buffer_var)
-                                       : tensor_var.ty()->scope;
+  runtime::MemoryScope mem_scope =
+      GetStorageScope(buffer_var).value_or(tensor_var.ty()->scope);
   std::string scope = std::string(mem_scope.name());
   bool is_float4_unpacked_shared =
       tl::IsFloat4E2M1UnpackedTag(
@@ -2578,9 +2577,9 @@ std::string CodeGenTileLangCUDA::GetBufferRef(const PrimType &t,
 std::string CodeGenTileLangCUDA::GetVecLoad(const PrimType &t,
                                             const VarObj *buffer,
                                             PrimExpr base) {
-  std::string scope = GetTensorScopeName(buffer, alloc_storage_scope_);
+  auto scope = GetStorageScope(buffer).value_or(runtime::MemoryScope::Global());
 
-  if (scope != "global" || t.bits() * t.lanes() <= 128) {
+  if (scope != runtime::MemoryScope::Global() || t.bits() * t.lanes() <= 128) {
     return this->CodeGenC::GetVecLoad(t, buffer, base);
   }
   ICHECK_EQ(t.bits() * t.lanes(), 256)
@@ -2595,9 +2594,9 @@ std::string CodeGenTileLangCUDA::GetVecLoad(const PrimType &t,
 void CodeGenTileLangCUDA::PrintVecStore(const VarObj *buffer, const PrimType &t,
                                         PrimExpr base,
                                         const std::string &value) {
-  std::string scope = GetTensorScopeName(buffer, alloc_storage_scope_);
+  auto scope = GetStorageScope(buffer).value_or(runtime::MemoryScope::Global());
 
-  if (scope != "global" || t.bits() * t.lanes() <= 128) {
+  if (scope != runtime::MemoryScope::Global() || t.bits() * t.lanes() <= 128) {
     this->CodeGenC::PrintVecStore(buffer, t, base, value);
     return;
   }
@@ -2703,7 +2702,8 @@ void CodeGenTileLangCUDA::Dispatch_(const CallObj *op, std::ostream &os) {
           << "CodeGenTileLangCUDA only supports flat memory allocations.";
       TensorVar tv = load->source.as_or_throw<TensorVar>();
       const VarObj *buffer_var = tv.get();
-      std::string scope = GetTensorScopeName(buffer_var, alloc_storage_scope_);
+      std::string scope(
+          GetStorageScope(buffer_var).value_or(tv.scope()).name());
       if (scope == "local.var" || scope.find("local.descriptor") == 0) {
         os << "(&(" << GetVarID(buffer_var) << "))";
         return;
@@ -5566,13 +5566,7 @@ void CodeGenTileLangCUDA::Dispatch_(const TensorLoadObj *op,
         } else {
           if (!HandleTypeMatch(buffer_var.get(), elem_type)) {
             value_temp << "((";
-            if (buffer_var->ty.as<PtrTypeObj>() ||
-                buffer_var->ty.as<TensorTypeObj>()) {
-              auto it = alloc_storage_scope_.find(buffer_var.get());
-              if (it != alloc_storage_scope_.end()) {
-                PrintStorageScope(it->second, value_temp);
-              }
-            }
+            PrintStorageQualifier(buffer_var.get(), value_temp);
             PrintType(elem_type, value_temp);
             value_temp << "*)" << vid << ')';
           } else {
@@ -5680,13 +5674,7 @@ void CodeGenTileLangCUDA::Dispatch_(const TensorStoreObj *op) {
         PrimType elem_type = tl::ElementOf(value_dtype);
         if (!HandleTypeMatch(buffer_var.get(), elem_type)) {
           stream << "((";
-          if (buffer_var->ty.as<PtrTypeObj>() ||
-              buffer_var->ty.as<TensorTypeObj>()) {
-            auto it = alloc_storage_scope_.find(buffer_var.get());
-            if (it != alloc_storage_scope_.end()) {
-              PrintStorageScope(it->second, stream);
-            }
-          }
+          PrintStorageQualifier(buffer_var.get(), stream);
           PrintType(elem_type, stream);
           stream << "*)" << vid << ')';
         } else {
@@ -6494,10 +6482,7 @@ void CodeGenTileLangCUDA::PrintFunctionParameters(const tirx::Function &func,
       continue;
     }
     if (ptr != nullptr || tt != nullptr) {
-      auto it = alloc_storage_scope_.find(v.get());
-      if (it != alloc_storage_scope_.end()) {
-        PrintStorageScope(it->second, os);
-      }
+      PrintStorageQualifier(v.get(), os);
       // If marked read-only, emit const qualifier before type.
       if (ro_param_indices.count(static_cast<int>(i))) {
         os << "const ";

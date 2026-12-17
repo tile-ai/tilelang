@@ -237,13 +237,6 @@ void CodeGenTileLangMetal::InitFuncState(const tirx::Function &f) {
   ct_collector->Visit(f->body);
   uses_cooperative_tensor_ = ct_collector->uses_cooperative_tensor;
   needs_fragment_lane_vars_ = ct_collector->needs_fragment_lane_vars;
-  // analyze the data;
-  for (const Var &arg : f->params) {
-    if (arg->ty.as<tirx::TensorTypeObj>() != nullptr ||
-        arg->ty.as<PtrTypeObj>() != nullptr) {
-      alloc_storage_scope_[arg.get()] = runtime::MemoryScope::Global();
-    }
-  }
 }
 
 CodeGenTileLangMetal::CodeGenTileLangMetal(Target target)
@@ -351,10 +344,7 @@ void CodeGenTileLangMetal::AddFunction(const GlobalVar &gvar,
     if (readonly_param_indices.count(static_cast<int>(i))) {
       this->stream << "const ";
     }
-    auto it = alloc_storage_scope_.find(v.get());
-    if (it != alloc_storage_scope_.end()) {
-      PrintStorageScope(it->second, this->stream);
-    }
+    PrintStorageQualifier(v.get(), this->stream);
     PrintType(vty, this->stream);
     if (ptr != nullptr) {
       if (const auto *prim = ptr->element_type.as<PrimTypeObj>()) {
@@ -613,40 +603,15 @@ void CodeGenTileLangMetal::Dispatch_(const BindObj *op) {
     }
   }
 
-  const auto *pointer_type = op->var->ty.as<PtrTypeObj>();
-  if (pointer_type == nullptr) {
-    CodeGenC::Dispatch_(op);
-    return;
+  if (const auto *pointer_type = op->var->ty.as<PtrTypeObj>()) {
+    TVM_FFI_ICHECK(pointer_type->element_type.as<PrimTypeObj>())
+        << "Metal handle binding requires a primitive pointee type: " << op->var
+        << " = " << op->value;
+    TVM_FFI_ICHECK(!pointer_type->scope.name().empty())
+        << "Metal handle binding requires an explicit storage scope: "
+        << op->var << " = " << op->value;
   }
-
-  const auto *element_type = pointer_type->element_type.as<PrimTypeObj>();
-  TVM_FFI_ICHECK(element_type)
-      << "Metal handle binding requires a primitive pointee type: " << op->var
-      << " = " << op->value;
-
-  const runtime::MemoryScope &storage_scope = pointer_type->scope;
-  TVM_FFI_ICHECK(!storage_scope.name().empty())
-      << "Metal handle binding requires an explicit storage scope: " << op->var
-      << " = " << op->value;
-
-  alloc_storage_scope_[op->var.get()] = storage_scope;
-  PrimType elem_prim = ffi::GetRef<PrimType>(element_type);
-  RegisterHandleType(op->var.get(), elem_prim);
-  std::string value = PrintExpr(op->value);
-
-  if (print_ssa_form_) {
-    TVM_FFI_ICHECK(!var_idmap_.count(op->var.get()));
-    var_idmap_[op->var.get()] = value;
-    return;
-  }
-
-  PrintIndent();
-  PrintStorageScope(storage_scope, stream);
-  PrintType(elem_prim, stream);
-  stream << "* " << AllocVarID(op->var.get()) << " = (";
-  PrintStorageScope(storage_scope, stream);
-  PrintType(elem_prim, stream);
-  stream << "*)" << value << ";\n";
+  CodeGenC::Dispatch_(op);
 }
 
 void CodeGenTileLangMetal::Dispatch_(const RegionStmtObj *op) {
@@ -1047,19 +1012,8 @@ CodeGenTileLangMetal::GetStorageScopeOf(const Expr &ptr_expr) const {
     return GetStorageScopeOf(cast->value);
   }
   if (const auto *var = ptr_expr.as<VarObj>()) {
-    auto it = alloc_storage_scope_.find(var);
-    if (it != alloc_storage_scope_.end()) {
-      return std::string(it->second.name());
-    }
-    if (const auto *tensor_ty = var->ty.as<tirx::TensorTypeObj>()) {
-      if (!tensor_ty->scope.name().empty()) {
-        return std::string(tensor_ty->scope.name());
-      }
-    }
-    if (const auto *pointer_type = var->ty.as<PtrTypeObj>()) {
-      if (!pointer_type->scope.name().empty()) {
-        return std::string(pointer_type->scope.name());
-      }
+    if (auto scope = GetStorageScope(var)) {
+      return std::string(scope.value().name());
     }
   }
   if (const auto *call = ptr_expr.as<CallObj>()) {

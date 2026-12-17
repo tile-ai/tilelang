@@ -1478,9 +1478,7 @@ std::string CodeGenTileLangHIP::GetBufferRef(const PrimType &t,
   std::ostringstream os;
   std::string vid = GetVarID(buffer_var_node);
   runtime::MemoryScope mem_scope =
-      alloc_storage_scope_.count(buffer_var_node)
-          ? alloc_storage_scope_.at(buffer_var_node)
-          : tensor_var.ty()->scope;
+      GetStorageScope(buffer_var_node).value_or(tensor_var.ty()->scope);
   std::string scope = std::string(mem_scope.name());
 
   if (IsFloat4E2M1FN(t) && t.IsScalar()) {
@@ -1593,7 +1591,8 @@ void CodeGenTileLangHIP::Dispatch_(const CallObj *op, std::ostream &os) {
           << "CodeGenTileLangHIP only supports flat memory allocations.";
       TensorVar tv = load->source.as_or_throw<TensorVar>();
       const VarObj *buffer_var = tv.get();
-      std::string scope = GetTensorScopeName(buffer_var, alloc_storage_scope_);
+      std::string scope(
+          GetStorageScope(buffer_var).value_or(tv.scope()).name());
       if (scope == "local.var" || scope.find("local.descriptor") == 0) {
         os << "(&(" << GetVarID(buffer_var) << "))";
         return;
@@ -2747,10 +2746,7 @@ void CodeGenTileLangHIP::PrintFunctionParameters(const tirx::Function &func,
       continue;
     }
     if (ptr != nullptr || tt != nullptr) {
-      auto it = alloc_storage_scope_.find(v.get());
-      if (it != alloc_storage_scope_.end()) {
-        PrintStorageScope(it->second, os);
-      }
+      PrintStorageQualifier(v.get(), os);
       if (ro_param_indices.count(static_cast<int>(i))) {
         os << "const ";
       }

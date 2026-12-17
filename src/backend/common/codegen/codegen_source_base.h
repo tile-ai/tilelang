@@ -16,6 +16,7 @@
 #include <tvm/ir/prim/op.h>
 #include <tvm/ir/type.h>
 #include <tvm/ir/unique_name_supply.h>
+#include <tvm/runtime/memory_scope.h>
 
 #include <functional>
 #include <sstream>
@@ -23,6 +24,7 @@
 #include <unordered_map>
 #include <vector>
 
+#include "support/prim_expr_utils.h"
 #include "support/tl_export.h"
 
 namespace tvm {
@@ -58,6 +60,14 @@ protected:
   std::string AllocVarID(const tvm::VarObj *v);
   std::string AllocVarID(const tvm::VarObj *v, std::string name_hint);
   std::string GetVarID(const tvm::VarObj *v) const;
+  ffi::Optional<runtime::MemoryScope>
+  GetStorageScope(const tvm::VarObj *var) const {
+    if (auto it = alloc_storage_scope_.find(var);
+        it != alloc_storage_scope_.end()) {
+      return it->second;
+    }
+    return tl::GetVarMemoryScope(var);
+  }
   std::string SSAGetID(std::string src, const Type &t, bool can_reuse = true);
   int BeginScope();
   void EndScope(int scope_id);
@@ -69,6 +79,8 @@ protected:
   std::ostringstream stream;
   std::ostringstream fwd_decl_stream;
   std::unordered_map<const tvm::VarObj *, std::string> var_idmap_;
+  std::unordered_map<const tvm::VarObj *, runtime::MemoryScope>
+      alloc_storage_scope_;
   UniqueNameSupply name_supply_;
   int indent_{0};
 

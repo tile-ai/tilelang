@@ -2268,36 +2268,6 @@ void CodeGenTileLangPTO::ResetRngState_() {
   pto_rng_result_counter_ = 0;
 }
 
-bool CodeGenTileLangPTO::IsHandleTaggedVar(const VarObj *var) const {
-  if (var == nullptr) {
-    return false;
-  }
-  auto tag = tl::GetTensorDtypeTag(dtype_tags_, ffi::GetRef<Var>(var));
-  return tag.has_value() && tag.value() == "handle";
-}
-
-Expr CodeGenTileLangPTO::UnwrapHandleCarrierReinterpret_(
-    const Expr &expr) const {
-  if (const auto *call = expr.as<CallObj>();
-      call != nullptr && call->op.same_as(tirx::reinterpret_op()) &&
-      call->args.size() == 1U) {
-    if (const auto *prim = call->ty.as<PrimTypeObj>();
-        prim != nullptr && ffi::GetRef<PrimType>(prim) == PrimType::UInt(64)) {
-      const Expr &src = call->args[0];
-      if (src->ty.as<PtrTypeObj>() != nullptr) {
-        return src;
-      }
-      if (const auto *load = src.as<TensorLoadObj>()) {
-        if (const auto *buf_var = load->source.as<VarObj>();
-            IsHandleTaggedVar(buf_var)) {
-          return src;
-        }
-      }
-    }
-  }
-  return expr;
-}
-
 void CodeGenTileLangPTO::ResetFunctionState_() {
   integer_address_vars_.clear();
   local_var_buffers_.clear();
@@ -2467,7 +2437,6 @@ void CodeGenTileLangPTO::PrintFunctionSignature_(
       }
       os << ": " << PointerTypeName(tt->dtype, scope);
       RegisterHandleType_(v.get(), tt->dtype);
-      alloc_storage_scope_[v.get()] = tt->scope;
     } else if (const auto *ptr = v->ty.as<PtrTypeObj>()) {
       std::string scope(ptr->scope.name());
       if (scope.empty() || scope == "global") {
@@ -2479,7 +2448,6 @@ void CodeGenTileLangPTO::PrintFunctionSignature_(
       } else {
         os << ": " << PointerTypeName(PrimType::UInt(8), scope);
       }
-      alloc_storage_scope_[v.get()] = ptr->scope;
     } else if (auto prim = v->ty.as<PrimType>()) {
       os << ": " << ScalarType(prim.value());
     } else {
@@ -2961,7 +2929,7 @@ std::string CodeGenTileLangPTO::LocalVarStoreValue(const PrimExpr &value,
                                                    bool is_handle) {
   if (is_handle) {
     return RemoveOutermostParentheses(
-        PrintExpr_(UnwrapHandleCarrierReinterpret_(value)));
+        PrintExpr_(UnwrapHandleCarrierReinterpret(dtype_tags_, value)));
   }
   bool is_literal =
       value.as<IntImmObj>() != nullptr || value.as<FloatImmObj>() != nullptr;
@@ -3080,7 +3048,8 @@ void CodeGenTileLangPTO::EmitLocalVarInitialization_(
   if (current_function_has_gemm_) {
     // Keep authored PTO surface values (not Python ints) so AST-rewritten
     // `if` / br.assign can merge tile indices across branches.
-    if (IsVectorLocalVarDtype(dtype) || IsHandleTaggedVar(buffer.get())) {
+    if (IsVectorLocalVarDtype(dtype) ||
+        IsHandleTaggedVar(dtype_tags_, buffer.get())) {
       stream << vid << " = None\n";
     } else {
       stream << vid << " = pto.const("
@@ -3092,7 +3061,8 @@ void CodeGenTileLangPTO::EmitLocalVarInitialization_(
     return;
   }
   // Wide vector SSA; scalar values stay as PTO surface values.
-  if (IsVectorLocalVarDtype(dtype) || IsHandleTaggedVar(buffer.get())) {
+  if (IsVectorLocalVarDtype(dtype) ||
+      IsHandleTaggedVar(dtype_tags_, buffer.get())) {
     stream << vid << " = None\n";
   } else if (IsSurfaceScalarLocalVarDtype(dtype)) {
     stream << vid << " = pto.const("
@@ -3170,7 +3140,7 @@ void CodeGenTileLangPTO::EmitBufferAllocation(const tirx::TensorVar &buffer) {
       stream << vid << " = [None] * " << opt_size.value() << "\n";
     }
   } else if (scope == "local.var") {
-    CheckLocalVarBuffer(buffer, IsHandleTaggedVar(buffer.get()));
+    CheckLocalVarBuffer(buffer, IsHandleTaggedVar(dtype_tags_, buffer.get()));
     // Reuse the Python name if this local.var already has one registered in
     // var_idmap_; AllocVarID would diagnose it as a second TIR definition.
     // local_var_buffers_ separately tracks emitted initializations, so a
@@ -5400,7 +5370,8 @@ CodeGenTileLangPTO::PtoValueInfo CodeGenTileLangPTO::AnalyzePtoValueUncached_(
     }
     // Unbound Var: parameter/loop variable contract.
     if (var->ty.as<PtrTypeObj>() != nullptr ||
-        var->ty.as<TensorTypeObj>() != nullptr || IsHandleTaggedVar(var)) {
+        var->ty.as<TensorTypeObj>() != nullptr ||
+        IsHandleTaggedVar(dtype_tags_, var)) {
       return {PtoValueKind::kHandle, false};
     }
     if (const auto *prim = expr->ty.as<PrimTypeObj>()) {
@@ -5574,7 +5545,7 @@ CodeGenTileLangPTO::ClassifyBufferLoad_(const TensorLoadObj *op) const {
       return {PtoValueKind::kVmiData, false};
     }
     const bool is_local_var = ScopeOfBuffer(buf.value()) == "local.var";
-    if (IsHandleTaggedVar(buf.value().get())) {
+    if (IsHandleTaggedVar(dtype_tags_, buf.value().get())) {
       return {PtoValueKind::kHandle, is_local_var};
     }
     if (load_ty.IsScalar()) {
@@ -5585,7 +5556,7 @@ CodeGenTileLangPTO::ClassifyBufferLoad_(const TensorLoadObj *op) const {
   const VarObj *var = GetTensorAccessVar(op->source);
   const bool is_local_var = var != nullptr && alloc_storage_scope_.count(var) &&
                             alloc_storage_scope_.at(var).name() == "local.var";
-  if (IsHandleTaggedVar(var)) {
+  if (IsHandleTaggedVar(dtype_tags_, var)) {
     return {PtoValueKind::kHandle, is_local_var};
   }
   if (load_ty.IsScalar()) {
@@ -8856,7 +8827,8 @@ void CodeGenTileLangPTO::Dispatch_(const WhileObj *op) {
         // CANN 9.2's PTODSL can miss a while input that is reassigned in the
         // body. A bare Python name read makes a preceding if yield the scalar's
         // entry value without emitting a device operation.
-        if (carried_locals.insert(name).second && !IsHandleTaggedVar(var) &&
+        if (carried_locals.insert(name).second &&
+            !IsHandleTaggedVar(dtype_tags_, var) &&
             !FindVmiAllocSlot_(buffer, "PTO while input")) {
           PrintIndent();
           stream << name << "\n";
@@ -9094,7 +9066,7 @@ void CodeGenTileLangPTO::Dispatch_(const TensorLoadObj *op,
 
   if (IsLocalVarBuffer(buffer.get())) {
     // Vector SSA and scalar PTO surface values both load as Python variables.
-    CheckLocalVarBuffer(buffer, IsHandleTaggedVar(buffer.get()));
+    CheckLocalVarBuffer(buffer, IsHandleTaggedVar(dtype_tags_, buffer.get()));
     if (buffer.dtype().lanes() > 1) {
       os << LocalVarID(buffer.get());
       return;
@@ -9110,7 +9082,7 @@ void CodeGenTileLangPTO::Dispatch_(const TensorLoadObj *op,
     }
     if (IsVectorLocalVarDtype(buffer.dtype()) ||
         IsSurfaceScalarLocalVarDtype(buffer.dtype()) ||
-        IsHandleTaggedVar(buffer.get())) {
+        IsHandleTaggedVar(dtype_tags_, buffer.get())) {
       os << LocalVarID(buffer.get());
     } else {
       LOG(FATAL) << "Unsupported PTO local.var load dtype: " << buffer.dtype();
@@ -9327,7 +9299,7 @@ void CodeGenTileLangPTO::Dispatch_(const TensorStoreObj *op) {
 
   if (IsLocalVarBuffer(buffer.get())) {
     // Vector SSA and scalar PTO surface values both store as Python variables.
-    CheckLocalVarBuffer(buffer, IsHandleTaggedVar(buffer.get()));
+    CheckLocalVarBuffer(buffer, IsHandleTaggedVar(dtype_tags_, buffer.get()));
     if (buffer.dtype().lanes() > 1) {
       std::string value = RemoveOutermostParentheses(PrintExpr_(op->value));
       PrintIndent();
@@ -9342,13 +9314,13 @@ void CodeGenTileLangPTO::Dispatch_(const TensorStoreObj *op) {
         << "PTO local.var store expects index 0";
     std::string vid = LocalVarID(buffer.get());
     PrimType dtype = buffer.dtype();
-    const bool is_handle = IsHandleTaggedVar(buffer.get());
+    const bool is_handle = IsHandleTaggedVar(dtype_tags_, buffer.get());
     std::string value;
     if (current_function_has_gemm_) {
       value = LocalVarStoreValue(op->value, dtype, is_handle);
     } else if (IsVectorLocalVarDtype(dtype) || is_handle) {
       value = RemoveOutermostParentheses(
-          PrintExpr_(UnwrapHandleCarrierReinterpret_(op->value)));
+          PrintExpr_(UnwrapHandleCarrierReinterpret(dtype_tags_, op->value)));
     } else if (IsSurfaceScalarLocalVarDtype(dtype)) {
       value = LocalVarStoreValue(op->value, dtype, false);
     } else {

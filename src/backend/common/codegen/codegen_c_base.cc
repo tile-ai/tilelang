@@ -59,11 +59,15 @@ void CodeGenC::Init(bool output_ssa) { print_ssa_form_ = output_ssa; }
 
 void CodeGenC::InitFuncState(const Function &f) {
   thread_extents_.clear();
-  alloc_storage_scope_.clear();
   handle_data_type_.clear();
   pointer_offset_vars_.clear();
   let_binding_.clear();
   CodeGenSourceBase::ClearFuncState();
+  for (const auto &param : f->params) {
+    if (auto scope = tl::GetVarMemoryScope(param.get())) {
+      alloc_storage_scope_[param.get()] = scope.value();
+    }
+  }
   ReserveKeywordsAsUnique();
 }
 
@@ -116,6 +120,7 @@ void CodeGenC::PrintFunctionParameters(const Function &func, std::ostream &os) {
       os << ", ";
     }
 
+    PrintStorageQualifier(v.get(), os);
     PrintType(v->ty, os);
 
     bool no_alias = func->HasNonzeroAttr(tvm::tirx::attr::kNoAlias.name);
@@ -513,6 +518,15 @@ void CodeGenC::BindThreadIndex(const PrimVar &var,
 }
 
 void CodeGenC::PrintStorageSync(const CallObj *op) { // NOLINT(*)
+}
+
+void CodeGenC::PrintStorageQualifier(const VarObj *var, std::ostream &os) {
+  if (!IsScopePartOfType()) {
+    return;
+  }
+  if (auto scope = GetStorageScope(var)) {
+    PrintStorageScope(scope.value(), os);
+  }
 }
 
 void CodeGenC::PrintStorageScope(const runtime::MemoryScope &scope,
@@ -1109,12 +1123,7 @@ void CodeGenC::Dispatch_(const TensorLoadObj *op,
         std::ostringstream value_temp;
         if (!HandleTypeMatch(buffer_var.get(), elem_type)) {
           value_temp << "((";
-          if (buffer_var->ty.as<PtrTypeObj>()) {
-            auto it = alloc_storage_scope_.find(buffer_var.get());
-            if (it != alloc_storage_scope_.end()) {
-              PrintStorageScope(it->second, value_temp);
-            }
-          }
+          PrintStorageQualifier(buffer_var.get(), value_temp);
           PrintType(elem_type, value_temp);
           value_temp << "*)" << vid << ')';
         } else {
@@ -1167,12 +1176,7 @@ void CodeGenC::Dispatch_(const TensorStoreObj *op) {
         PrimType elem_type = value_ty.WithLanes(1);
         if (!HandleTypeMatch(buffer_var.get(), elem_type)) {
           stream << "((";
-          if (buffer_var->ty.as<PtrTypeObj>()) {
-            auto it = alloc_storage_scope_.find(buffer_var.get());
-            if (it != alloc_storage_scope_.end()) {
-              PrintStorageScope(it->second, stream);
-            }
-          }
+          PrintStorageQualifier(buffer_var.get(), stream);
           PrintType(elem_type, stream);
           stream << "*)" << vid << ')';
         } else {
@@ -1346,6 +1350,33 @@ void CodeGenC::Dispatch_(const BindObj *op) {
     if (call->op.same_as(tirx::decl_tensor_op()))
       return DispatchDeclTensor(op, call);
   }
+  const auto *ptr_ty = op->var->ty.as<PtrTypeObj>();
+  if (ptr_ty != nullptr) {
+    alloc_storage_scope_[op->var.get()] = ptr_ty->scope;
+  }
+  if (ptr_ty != nullptr && IsScopePartOfType()) {
+    if (const auto *elem_prim = ptr_ty->element_type.as<PrimTypeObj>()) {
+      RegisterHandleType(op->var.get(), ffi::GetRef<PrimType>(elem_prim));
+    }
+    if (const auto *call = op->value.as<CallObj>();
+        call != nullptr && call->op.same_as(tirx::ptr_byte_offset_op())) {
+      pointer_offset_vars_.insert(op->var.get());
+    }
+    std::string value = PrintExpr(op->value);
+    if (print_ssa_form_) {
+      TVM_FFI_ICHECK(!var_idmap_.count(op->var.get()));
+      var_idmap_[op->var.get()] = value;
+      return;
+    }
+    PrintIndent();
+    PrintStorageScope(ptr_ty->scope, stream);
+    PrintType(ptr_ty->element_type, stream);
+    stream << "* " << AllocVarID(op->var.get()) << " = (";
+    PrintStorageScope(ptr_ty->scope, stream);
+    PrintType(ptr_ty->element_type, stream);
+    stream << "*)" << value << ";\n";
+    return;
+  }
   RegisterHandleTypeFromPointer(op->var, &op->value);
   std::string value = PrintExpr(op->value);
   if (print_ssa_form_) {
@@ -1353,8 +1384,7 @@ void CodeGenC::Dispatch_(const BindObj *op) {
     var_idmap_[op->var.get()] = value;
   } else {
     PrintIndent();
-    bool is_pointer = op->var->ty.as<PtrTypeObj>();
-    if (is_pointer && handle_data_type_.count(op->var.get())) {
+    if (ptr_ty != nullptr && handle_data_type_.count(op->var.get())) {
       PrintType(handle_data_type_.at(op->var.get()), stream);
       stream << "* " << AllocVarID(op->var.get()) << " = (";
       PrintType(handle_data_type_.at(op->var.get()), stream);

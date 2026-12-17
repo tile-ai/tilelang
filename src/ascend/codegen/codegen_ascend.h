@@ -149,12 +149,7 @@ private:
 
   ffi::Map<Var, PrimExpr> local_var_init_map_;
   ffi::Map<Var, ffi::String> dtype_tags_;
-  std::unordered_map<const VarObj *, std::string> preferred_ptr_names_;
 
-  bool IsHandleTaggedVar(const VarObj *var) const;
-  bool IsHandleExpr(const Expr &expr) const;
-  Expr UnwrapHandleCarrierReinterpret_(const Expr &expr) const;
-  runtime::MemoryScope GetPtrStorageScope(const VarObj *var) const;
   void DispatchAllocTensorAscend_(const BindObj *op, const CallObj *call);
   void EmitCast_(const PrimExpr &value, const PrimType &target_ty,
                  std::ostream &os);

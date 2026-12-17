@@ -24,6 +24,7 @@ namespace tl {
 constexpr const char *kDtypeTagsAttr = "tl.dtype_tags";
 constexpr const char *kTFloat32Tag = "tfloat32";
 constexpr const char *kFloat4E2M1UnpackedTag = "float4_e2m1_unpacked";
+constexpr const char *kHandleTag = "handle";
 
 inline ffi::Optional<ffi::String>
 GetTensorDtypeTag(const ffi::Map<Var, ffi::String> &dtype_tags,

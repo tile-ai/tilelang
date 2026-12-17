@@ -9,21 +9,22 @@
 
 #include <tvm/ffi/any.h>
 #include <tvm/ffi/container/array.h>
+#include <tvm/ffi/container/map.h>
 #include <tvm/ffi/string.h>
 #include <tvm/ir/expr.h>
 #include <tvm/ir/prim/expr.h>
 #include <tvm/ir/type.h>
-#include <tvm/runtime/memory_scope.h>
 #include <tvm/tirx/expr.h>
 #include <tvm/tirx/function.h>
+#include <tvm/tirx/op/memory.h>
 #include <tvm/tirx/stmt.h>
 
 #include <cstdint>
 #include <optional>
 #include <string>
 #include <tuple>
-#include <unordered_map>
 
+#include "op/tl_ops.h"
 #include "support/prim_expr_utils.h"
 #include "support/tl_export.h"
 
@@ -132,22 +133,35 @@ inline std::optional<int64_t> TryExtractIntAny(const ffi::Any &val) {
   return tl::TryExtractIntAny(val);
 }
 
-inline std::string GetTensorScopeName(
-    const VarObj *var,
-    const std::unordered_map<const VarObj *, runtime::MemoryScope>
-        &alloc_storage_scope,
-    const char *default_scope = "global") {
-  if (auto it = alloc_storage_scope.find(var);
-      it != alloc_storage_scope.end()) {
-    return std::string(it->second.name());
+inline bool IsHandleTaggedVar(const ffi::Map<Var, ffi::String> &dtype_tags,
+                              const VarObj *var) {
+  if (var == nullptr) {
+    return false;
   }
-  if (const auto *tensor_ty = var->ty.as<tirx::TensorTypeObj>()) {
-    return std::string(tensor_ty->scope.name());
+  auto tag = tl::GetTensorDtypeTag(dtype_tags, ffi::GetRef<Var>(var));
+  return tag.has_value() && tag.value() == tl::kHandleTag;
+}
+
+inline Expr
+UnwrapHandleCarrierReinterpret(const ffi::Map<Var, ffi::String> &dtype_tags,
+                               const Expr &expr) {
+  if (const auto *call = expr.as<CallObj>();
+      call != nullptr && call->op.same_as(tirx::reinterpret_op()) &&
+      call->args.size() == 1U) {
+    if (const auto *prim = call->ty.as<PrimTypeObj>();
+        prim != nullptr && ffi::GetRef<PrimType>(prim) == PrimType::UInt(64)) {
+      const Expr &src = call->args[0];
+      if (src->ty.as<PtrTypeObj>() != nullptr) {
+        return src;
+      }
+      if (const auto *load = src.as<TensorLoadObj>()) {
+        if (IsHandleTaggedVar(dtype_tags, load->source.as<VarObj>())) {
+          return src;
+        }
+      }
+    }
   }
-  if (const auto *ptr_ty = var->ty.as<PtrTypeObj>()) {
-    return std::string(ptr_ty->scope.name());
-  }
-  return default_scope;
+  return expr;
 }
 
 /*! \brief Validate and return the transfer byte width (4, 8, or 16) for a

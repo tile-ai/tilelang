@@ -784,7 +784,7 @@ def test_address_backed_l0_view_remaps_partial_copy_origin(major_mn, pitch, offs
         rf"{instruction}\(.*dst \+ {offset}\)", source
     ), source
     # The remapped data variable must still be defined by the pointer binding.
-    assert re.search(r"__cb__ bfloat16_t \*dst =", source), source
+    assert re.search(r"__cb__ bfloat16_t\s*\*\s*dst\s*=", source), source
 
 
 @pytest.mark.parametrize(

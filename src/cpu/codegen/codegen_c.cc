@@ -197,10 +197,7 @@ void CodeGenTileLangC::PrintFunctionParameters(const tirx::Function &func,
       vty = tensor_ty->DataPtrType();
     }
     if (const auto *ptr = vty.as<PtrTypeObj>()) {
-      auto it = alloc_storage_scope_.find(v.get());
-      if (it != alloc_storage_scope_.end()) {
-        PrintStorageScope(it->second, os);
-      }
+      PrintStorageQualifier(v.get(), os);
       this->PrintType(vty, os);
       if (const auto *prim = ptr->element_type.as<PrimTypeObj>()) {
         RegisterHandleType(v.get(), GetRef<PrimType>(prim));

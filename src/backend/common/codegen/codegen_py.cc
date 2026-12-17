@@ -80,10 +80,13 @@ void CodeGenTileLangPY::RegisterFunction_(const GlobalVar &gvar,
 }
 
 void CodeGenTileLangPY::InitFuncState_(const tirx::Function &f) {
-  (void)f;
-  alloc_storage_scope_.clear();
   handle_data_type_.clear();
   CodeGenSourceBase::ClearFuncState();
+  for (const auto &param : f->params) {
+    if (auto scope = tl::GetVarMemoryScope(param.get())) {
+      alloc_storage_scope_[param.get()] = scope.value();
+    }
+  }
   ReserveKeywordsAsUnique_();
 }
 
@@ -100,16 +103,14 @@ void CodeGenTileLangPY::PrintFunctionSignature_(
   }
   os << ")";
 
-  // Register handle data type and storage scope
+  // Register handle data type
   for (const auto &param : func->params) {
     if (const auto *tensor_ty = param->ty.as<TensorTypeObj>()) {
       RegisterHandleType_(param.get(), tensor_ty->dtype);
-      alloc_storage_scope_[param.get()] = tensor_ty->scope;
     } else if (const auto *ptr = param->ty.as<PtrTypeObj>()) {
       if (const auto *prim = ptr->element_type.as<PrimTypeObj>()) {
         RegisterHandleType_(param.get(), ffi::GetRef<PrimType>(prim));
       }
-      alloc_storage_scope_[param.get()] = ptr->scope;
     }
   }
 }
@@ -499,6 +500,9 @@ void CodeGenTileLangPY::Dispatch_(const BindObj *op) {
       DispatchDeclTensor_(op, call);
       return;
     }
+  }
+  if (const auto *ptr_ty = op->var->ty.as<PtrTypeObj>()) {
+    alloc_storage_scope_[op->var.get()] = ptr_ty->scope;
   }
   std::string value = PrintExpr_(op->value);
   PrintIndent();
