@@ -2,13 +2,12 @@
  * \file vmi_alloc.h
  * \brief Ascend PTO decoding and validation of VMI allocation markers.
  *
- * The marker contract is defined in ascend/transform/attr.h.  A frontend block
- * map, a scoped RegionStmt carrier, and the final alloc_tensor Bind annotation
- * are the three representations of the same TensorVar -> kind metadata.  This
- * header owns the representation-independent parser/contract checks used by
- * early unroll, NormalizePTOAllocMarkers, ImportPTOAllocMarkers and Ascend PTO
- * code generation, plus the whole-function collector used by the normalization,
- * import and code-generation stages.  It must not depend on code generation.
+ * The marker contract is defined in ascend/transform/attr.h.  Explicit VMI
+ * allocations carry `tl.vmi.alloc_kind` directly on their `tirx.alloc_tensor`
+ * Call's `DictAttrs` (`NormalizePTOAllocMarkers` also normalizes any legacy
+ * region-level `Var -> String` maps onto `alloc_tensor` attrs).  This header
+ * owns the parser/contract checks and whole-function collector shared by
+ * NormalizePTOAllocMarkers and Ascend PTO code generation.
  */
 
 #ifndef TVM_TL_ASCEND_TRANSFORM_VMI_ALLOC_H_
@@ -57,15 +56,12 @@ using AllocationList =
  *
  * `kinds` contains only root TensorVars with an active allocation.
  * `allocations` contains every actual allocation/view that shares a marked
- * root TensorVar. `carrier_datas` and `annotation_datas` record which root
- * TensorVars already have a temporary RegionStmt carrier or a final allocation
- * annotation, so a second normalization emits no duplicate marker authority.
+ * root TensorVar. `annotation_datas` records which root TensorVars already
+ * carry the annotation directly on their `tirx.alloc_tensor` Call.
  */
 struct AllocMarkers {
   AllocKindMap kinds;
   AllocationList allocations;
-  std::unordered_set<Var, ffi::ObjectPtrHash, ffi::ObjectPtrEqual>
-      carrier_datas;
   std::unordered_set<Var, ffi::ObjectPtrHash, ffi::ObjectPtrEqual>
       annotation_datas;
 };
@@ -84,70 +80,6 @@ inline ffi::String CheckAllocKind(const ffi::String &kind,
       << "` and `" << tl::attr::kVmiAllocKindDataArray << "` for `"
       << tl::attr::kVmiAllocKind << "`, got `" << kind << "`";
   return kind;
-}
-
-/*!
- * \brief Return true if \p op is a temporary RegionStmt carrier for a single
- *        VMI allocation kind.
- */
-inline bool IsAllocKindCarrier(const RegionStmtObj *op) {
-  if (op == nullptr || !op->op.same_as(tl::region_op::code_block())) {
-    return false;
-  }
-  auto val = op->attrs->dict.Get(tl::attr::kVmiAllocKind);
-  return val.has_value() && (val.value().try_cast<ffi::String>().has_value() ||
-                             val.value().as<StringImmObj>() != nullptr);
-}
-
-/*!
- * \brief Construct a temporary RegionStmt carrier for a VMI allocation kind.
- */
-inline RegionStmt MakeAllocKindCarrier(const Var &data, const ffi::String &kind,
-                                       Stmt body, Location loc = UnknownLoc()) {
-  ffi::Map<ffi::String, ffi::Any> attrs;
-  attrs.Set(tl::attr::kVmiAllocKind,
-            CheckAllocKind(kind, "MakeAllocKindCarrier"));
-  return RegionStmt(tl::region_op::code_block(), {data}, {},
-                    DictAttrs(std::move(attrs)), SeqStmt(std::move(body)), {},
-                    std::move(loc));
-}
-
-/*!
- * \brief Decode one temporary allocation-kind RegionStmt carrier.
- * \param op The RegionStmt node.
- * \param kind Receives the validated allocation kind.
- * \param context Caller description used in diagnostics.
- * \return The allocation TensorVar named by the carrier.
- */
-inline Var DecodeAllocKindCarrier(const RegionStmtObj *op, ffi::String *kind,
-                                  const char *context) {
-  ICHECK(op != nullptr && kind != nullptr &&
-         op->op.same_as(tl::region_op::code_block()))
-      << context << " received an invalid `" << tl::attr::kVmiAllocKind
-      << "` carrier";
-  auto val = op->attrs->dict.Get(tl::attr::kVmiAllocKind);
-  ICHECK(val.has_value()) << context << " expected an `"
-                          << tl::attr::kVmiAllocKind << "` carrier";
-  ffi::String parsed_kind;
-  if (auto s = val.value().try_cast<ffi::String>()) {
-    parsed_kind = s.value();
-  } else if (const auto *imm = val.value().as<StringImmObj>()) {
-    parsed_kind = imm->value;
-  } else {
-    LOG(FATAL) << context << " `" << tl::attr::kVmiAllocKind
-               << "` carrier value must be a string allocation kind, got "
-               << val.value().GetTypeKey();
-  }
-  ICHECK_EQ(op->args.size(), 1U)
-      << context << " `" << tl::attr::kVmiAllocKind
-      << "` carrier must carry exactly 1 TensorVar argument, got "
-      << op->args.size();
-  const auto *data = op->args[0].as<VarObj>();
-  ICHECK(data != nullptr) << context << " `" << tl::attr::kVmiAllocKind
-                          << "` carrier arg must be a Var/TensorVar, got "
-                          << op->args[0].GetTypeKey();
-  *kind = CheckAllocKind(parsed_kind, context);
-  return ffi::GetRef<Var>(data);
 }
 
 /*!
@@ -415,7 +347,6 @@ inline void CollectAllocMarkers(const Stmt &stmt, AllocMarkers *markers,
   ICHECK(markers != nullptr) << context << " received no marker storage";
   markers->kinds.clear();
   markers->allocations.clear();
-  markers->carrier_datas.clear();
   markers->annotation_datas.clear();
 
   AllocationList all_allocations;
@@ -445,13 +376,6 @@ inline void CollectAllocMarkers(const Stmt &stmt, AllocMarkers *markers,
       stmt, [&](const StmtObj *obj) -> ffi::Expected<ffi::WalkResult> {
         if (obj->IsInstance<RegionStmtObj>()) {
           const auto *region = static_cast<const RegionStmtObj *>(obj);
-          if (IsAllocKindCarrier(region)) {
-            ffi::String kind;
-            Var data = DecodeAllocKindCarrier(region, &kind, context);
-            markers->carrier_datas.insert(data);
-            MergeAllocKind(&markers->kinds, data, kind, context);
-            return ffi::WalkResult::Advance();
-          }
           if (auto annotation =
                   region->attrs->dict.Get(tl::attr::kVmiAllocKind)) {
             AllocKindMap parsed;
@@ -484,13 +408,6 @@ inline void CollectAllocMarkers(const Stmt &stmt, AllocMarkers *markers,
         }
         return ffi::WalkResult::Advance();
       });
-
-  for (const Var &data : markers->carrier_datas) {
-    ICHECK(all_allocations.find(data) != all_allocations.end())
-        << context << " found an `" << tl::attr::kVmiAllocKind
-        << "` carrier for TensorVar `" << data->name
-        << "` without an active allocation";
-  }
 
   for (const auto &[data, kind] : markers->kinds) {
     auto allocation = all_allocations.find(data);

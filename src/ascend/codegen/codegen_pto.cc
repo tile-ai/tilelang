@@ -2270,6 +2270,7 @@ void CodeGenTileLangPTO::ResetRngState_() {
 
 void CodeGenTileLangPTO::ResetFunctionState_() {
   integer_address_vars_.clear();
+  decl_tensor_byte_offsets_.clear();
   local_var_buffers_.clear();
   local_var_init_map_.clear();
   dtype_tags_.clear();
@@ -3749,14 +3750,24 @@ CodeGenTileLangPTO::GetLocalPtrExpr(const Expr &expr, const std::string &space,
       << scope;
 
   std::string byte_addr = GetLocalByteAddrForPointer_(
-      expr, index, elem_dtype, "PTO local pointer offset");
+      expr, buffer_var, index, elem_dtype, "PTO local pointer offset");
   return "pto.castptr(" + byte_addr + ", " +
          PointerTypeName(elem_dtype, space) + ")";
 }
 
 std::string CodeGenTileLangPTO::GetLocalByteAddrForPointer_(
-    const Expr &expr, const PrimExpr &index, const PrimType &elem_dtype,
-    const char *label) {
+    const Expr &expr, const VarObj *buffer_var, const PrimExpr &index,
+    const PrimType &elem_dtype, const char *label) {
+  tl::AnalyzerContext analyzer;
+  PrimExpr base_bytes = IntImm::Int64(0);
+  bool has_base_bytes = false;
+  if (buffer_var != nullptr) {
+    if (auto it = decl_tensor_byte_offsets_.find(buffer_var);
+        it != decl_tensor_byte_offsets_.end()) {
+      base_bytes = it->second;
+      has_base_bytes = true;
+    }
+  }
   if (const auto *call = expr.as<CallObj>();
       call != nullptr && call->op.same_as(tirx::ptr_byte_offset_op()) &&
       call->args.size() == 2U) {
@@ -3764,10 +3775,32 @@ std::string CodeGenTileLangPTO::GetLocalByteAddrForPointer_(
     PrimExpr total_bytes = unpacked.has_byte_offset
                                ? unpacked.byte_offset
                                : PrimExpr(IntImm::Int32(0));
-    return GetLocalByteAddrExpr(tl::AnalyzerContext().Simplify(total_bytes),
+    if (!has_base_bytes && unpacked.var.has_value()) {
+      if (auto it = decl_tensor_byte_offsets_.find(unpacked.var.value().get());
+          it != decl_tensor_byte_offsets_.end()) {
+        base_bytes = it->second;
+        has_base_bytes = true;
+      }
+    }
+    if (has_base_bytes) {
+      total_bytes = tl::AddByteOffsets(base_bytes, total_bytes);
+    }
+    return GetLocalByteAddrExpr(analyzer.Simplify(total_bytes),
                                 PrimType::UInt(8), label);
   }
-  return GetLocalByteAddrExpr(index, elem_dtype, label);
+  if (!has_base_bytes) {
+    return GetLocalByteAddrExpr(index, elem_dtype, label);
+  }
+  PrimExpr elem_index = index;
+  if (const auto *ramp = index.as<prim::RampObj>()) {
+    CheckContiguousRampStride(index, "local pointer offset");
+    elem_index = analyzer.Simplify(ramp->base);
+  }
+  PrimExpr rel_bytes =
+      ElementIndexToByteOffsetExpr(elem_index, elem_dtype, label, &analyzer);
+  PrimExpr total_bytes =
+      analyzer.Simplify(tl::AddByteOffsets(base_bytes, rel_bytes));
+  return GetLocalByteAddrExpr(total_bytes, PrimType::UInt(8), label);
 }
 
 std::string CodeGenTileLangPTO::GetE8M0ScalePtrExpr(const Expr &expr) {
@@ -3797,7 +3830,7 @@ std::string CodeGenTileLangPTO::GetE8M0ScalePtrExpr(const Expr &expr) {
       << "PTO E8M0 scale pointer must refer to an L1 allocation, got " << scope;
 
   std::string byte_addr = GetLocalByteAddrForPointer_(
-      expr, index, storage_dtype, "PTO E8M0 scale pointer offset");
+      expr, buffer_var, index, storage_dtype, "PTO E8M0 scale pointer offset");
   return "pto.castptr(" + byte_addr + ", pto.ptr(pto.f8e8m0, \"mat\"))";
 }
 
@@ -4353,8 +4386,9 @@ void CodeGenTileLangPTO::EmitAscendCopyGmToCbuf(const CallObj *op) {
   std::string dst;
   std::string src = RemoveOutermostParentheses(PrintExpr_(op->args[1]));
   if (has_physical) {
-    std::string byte_addr = GetLocalByteAddrExpr(
-        dst_index, dst_dtype, "PTO packed L1 destination offset");
+    std::string byte_addr =
+        GetLocalByteAddrForPointer_(op->args[0], dst_var, dst_index, dst_dtype,
+                                    "PTO packed L1 destination offset");
     dst = "pto.castptr(" + byte_addr + ", " +
           PointerTypeName(transfer_dtype, "mat") + ")";
     if (src_dtype != transfer_dtype) {
@@ -6514,6 +6548,30 @@ void CodeGenTileLangPTO::Dispatch_(const CallObj *op,
                                   : PrimExpr(IntImm::Int32(0));
     tl::AnalyzerContext analyzer;
     total_byte_off = analyzer.Simplify(total_byte_off);
+    std::string scope = "global";
+    if (alloc_storage_scope_.count(buffer_var)) {
+      scope =
+          static_cast<std::string>(alloc_storage_scope_.at(buffer_var).name());
+    } else if (const auto *pt = op->ty.as<PtrTypeObj>()) {
+      scope = static_cast<std::string>(pt->scope.name());
+    }
+    if (scope != "global" && !scope.empty() && scope != "shared" &&
+        scope != "shared.dyn") {
+      auto pto_space_opt = TryScopeToPtoSpace(scope);
+      ICHECK(pto_space_opt.has_value())
+          << "Unsupported storage scope in PTO ptr_byte_offset: " << scope;
+      PrimExpr abs_byte_off = total_byte_off;
+      if (auto it = decl_tensor_byte_offsets_.find(buffer_var);
+          it != decl_tensor_byte_offsets_.end()) {
+        abs_byte_off =
+            analyzer.Simplify(tl::AddByteOffsets(it->second, abs_byte_off));
+      }
+      std::string byte_addr = GetLocalByteAddrExpr(
+          abs_byte_off, PrimType::UInt(8), "PTO ptr_byte_offset");
+      os << "pto.castptr(" << byte_addr << ", "
+         << PointerTypeName(elem_dtype, *pto_space_opt) << ")";
+      return;
+    }
     int64_t elem_bytes = PhysicalElementBytes(elem_dtype);
     ICHECK_GT(elem_bytes, 0);
     if (elem_bytes == 1) {
@@ -6529,29 +6587,12 @@ void CodeGenTileLangPTO::Dispatch_(const CallObj *op,
       return;
     }
     // Non-multiple byte offset fallback: byte-step via ui8 pointer and cast.
-    std::string scope = "global";
-    if (alloc_storage_scope_.count(buffer_var)) {
-      scope =
-          static_cast<std::string>(alloc_storage_scope_.at(buffer_var).name());
-    } else if (const auto *pt = op->ty.as<PtrTypeObj>()) {
-      scope = static_cast<std::string>(pt->scope.name());
-    }
     auto pto_space_opt = TryScopeToPtoSpace(scope);
     ICHECK(pto_space_opt.has_value())
         << "Unsupported storage scope in PTO ptr_byte_offset: " << scope;
     const std::string &pto_space = *pto_space_opt;
-    std::string byte_ptr;
-    if (scope == "global" || scope.empty() || scope == "shared" ||
-        scope == "shared.dyn") {
-      byte_ptr = GetPointerExpr(buffer_var, PrimType::UInt(8), total_byte_off);
-    } else {
-      std::string base = GetVarID(buffer_var);
-      std::string byte_off_str =
-          RemoveOutermostParentheses(PrintExpr_(total_byte_off));
-      byte_ptr = "pto.addptr(pto.castptr(" + base + ", " +
-                 PointerTypeName(PrimType::UInt(8), pto_space) + "), " +
-                 byte_off_str + ")";
-    }
+    std::string byte_ptr =
+        GetPointerExpr(buffer_var, PrimType::UInt(8), total_byte_off);
     os << "pto.castptr(" << byte_ptr << ", "
        << PointerTypeName(elem_dtype, pto_space) << ")";
     return;
@@ -8149,12 +8190,9 @@ void CodeGenTileLangPTO::DispatchDeclTensor_(const BindObj *op,
   tirx::TensorVar buffer = op->var.as_or_throw<tirx::TensorVar>();
   runtime::MemoryScope scope = tensor_ty->scope;
 
-  const VarObj *source = data.as<VarObj>();
-  if (const auto *call = data.as<CallObj>();
-      call && call->op.same_as(tirx::tensor_data_ptr_op()) &&
-      call->args.size() == 1U) {
-    source = call->args[0].as<VarObj>();
-  }
+  tl::UnpackedPointerExpr unpacked = tl::UnpackPointerExpr(data);
+  const VarObj *source =
+      unpacked.var.has_value() ? unpacked.var.value().get() : nullptr;
   if (source != nullptr) {
     Var source_var = ffi::GetRef<Var>(source);
     if (integer_address_vars_.count(source_var)) {
@@ -8170,6 +8208,19 @@ void CodeGenTileLangPTO::DispatchDeclTensor_(const BindObj *op,
         it != vmi_allocations_.end()) {
       vmi_allocations_.emplace(op->var, it->second);
     }
+    tl::AnalyzerContext analyzer;
+    PrimExpr step_byte_off = unpacked.has_byte_offset
+                                 ? analyzer.Simplify(unpacked.byte_offset)
+                                 : PrimExpr(IntImm::Int64(0));
+    PrimExpr total_byte_off = step_byte_off;
+    if (auto it = decl_tensor_byte_offsets_.find(source);
+        it != decl_tensor_byte_offsets_.end()) {
+      total_byte_off =
+          analyzer.Simplify(tl::AddByteOffsets(it->second, step_byte_off));
+    }
+    if (!tl::IsConstInt(total_byte_off, 0)) {
+      decl_tensor_byte_offsets_.insert_or_assign(buffer.get(), total_byte_off);
+    }
     if (var_idmap_.count(source)) {
       ICHECK(!var_idmap_.count(buffer.get()));
       if (auto it = alloc_storage_scope_.find(source);
@@ -8178,27 +8229,85 @@ void CodeGenTileLangPTO::DispatchDeclTensor_(const BindObj *op,
       }
       alloc_storage_scope_[buffer.get()] = scope;
       std::string scope_name(scope.name());
-      if (!integer_address_vars_.count(source_var) &&
-          (scope_name == "shared" || scope_name == "shared.dyn" ||
-           scope_name == "global" || scope_name.empty()) &&
-          NeedsCastptr_(source, tensor_ty->dtype)) {
+      PrimType registered_dtype = tensor_ty->dtype;
+      if (registered_dtype.lanes() > 1 && !IsPackedFp4Pair(registered_dtype)) {
+        registered_dtype = tl::ElementOf(registered_dtype);
+      }
+      if (tl::IsBoolType(registered_dtype)) {
+        registered_dtype = PrimType::Int(8);
+      }
+      const bool has_step_offset = !tl::IsConstInt(step_byte_off, 0);
+      if (integer_address_vars_.count(source_var)) {
+        if (has_step_offset) {
+          std::string vid = AllocVarID(buffer.get());
+          PrintIndent();
+          stream << vid << " = "
+                 << GetLocalByteAddrExpr(total_byte_off, PrimType::UInt(8),
+                                         "PTO decl_tensor offset")
+                 << "\n";
+          RegisterHandleType_(buffer.get(), registered_dtype);
+          return;
+        }
+        var_idmap_[buffer.get()] = GetVarID(source);
+        PrimType alias_dtype = tensor_ty->dtype;
+        if (const auto *tt = source->ty.as<tirx::TensorTypeObj>()) {
+          alias_dtype = tt->dtype;
+        } else if (const auto *pt = source->ty.as<PtrTypeObj>()) {
+          if (auto prim = pt->element_type.as<PrimType>()) {
+            alias_dtype = prim.value();
+          }
+        }
+        RegisterHandleType_(buffer.get(), alias_dtype);
+        return;
+      }
+      if (scope_name == "shared" || scope_name == "shared.dyn" ||
+          scope_name == "global" || scope_name.empty()) {
         std::string pto_space =
             (scope_name == "shared" || scope_name == "shared.dyn") ? "ub"
                                                                    : "gm";
-        std::string vid = AllocVarID(buffer.get());
-        PrintIndent();
-        stream << vid << " = pto.castptr(" << GetVarID(source) << ", "
-               << PointerTypeName(tensor_ty->dtype, pto_space) << ")\n";
-        PrimType registered_dtype = tensor_ty->dtype;
-        if (registered_dtype.lanes() > 1 &&
-            !IsPackedFp4Pair(registered_dtype)) {
-          registered_dtype = tl::ElementOf(registered_dtype);
+        if (has_step_offset) {
+          std::string vid = AllocVarID(buffer.get());
+          std::string ptr_expr;
+          int64_t phys_bits = PhysicalElementBits(registered_dtype);
+          if (phys_bits >= 8 && phys_bits % 8 == 0) {
+            int64_t elem_bytes = phys_bits / 8;
+            if (elem_bytes == 1) {
+              ptr_expr =
+                  GetPointerExpr(source, registered_dtype, step_byte_off);
+            } else {
+              PrimExpr divisor = tl::MakeConst(step_byte_off.ty(), elem_bytes);
+              PrimExpr rem =
+                  analyzer.Simplify(tvm::floormod(step_byte_off, divisor));
+              if (analyzer.CanProveEqual(rem, tl::MakeZero(rem.ty()))) {
+                PrimExpr elem_index =
+                    analyzer.Simplify(tvm::floordiv(step_byte_off, divisor));
+                ptr_expr = GetPointerExpr(source, registered_dtype, elem_index);
+              } else {
+                std::string byte_ptr =
+                    GetPointerExpr(source, PrimType::UInt(8), step_byte_off);
+                ptr_expr = "pto.castptr(" + byte_ptr + ", " +
+                           PointerTypeName(registered_dtype, pto_space) + ")";
+              }
+            }
+          } else {
+            std::string byte_ptr =
+                GetPointerExpr(source, PrimType::UInt(8), step_byte_off);
+            ptr_expr = "pto.castptr(" + byte_ptr + ", " +
+                       PointerTypeName(registered_dtype, pto_space) + ")";
+          }
+          PrintIndent();
+          stream << vid << " = " << ptr_expr << "\n";
+          RegisterHandleType_(buffer.get(), registered_dtype);
+          return;
         }
-        if (tl::IsBoolType(registered_dtype)) {
-          registered_dtype = PrimType::Int(8);
+        if (NeedsCastptr_(source, tensor_ty->dtype)) {
+          std::string vid = AllocVarID(buffer.get());
+          PrintIndent();
+          stream << vid << " = pto.castptr(" << GetVarID(source) << ", "
+                 << PointerTypeName(tensor_ty->dtype, pto_space) << ")\n";
+          RegisterHandleType_(buffer.get(), registered_dtype);
+          return;
         }
-        RegisterHandleType_(buffer.get(), registered_dtype);
-        return;
       }
       var_idmap_[buffer.get()] = GetVarID(source);
       PrimType alias_dtype = tensor_ty->dtype;

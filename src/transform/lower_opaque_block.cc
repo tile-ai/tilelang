@@ -89,7 +89,7 @@ bool IsPreservedCodeBlockAttr(const std::string &key, bool is_code_block) {
   if (is_code_block) {
     return key == tl::kBlockNameAttr || key == "vector_count" ||
            key == "tl.vf_source_index" || key == "tl.simdvf_lanes" ||
-           key == "tl.vf_latency" || key == "tl.vmi.alloc_kind";
+           key == "tl.vf_latency";
   }
   return false;
 }

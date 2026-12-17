@@ -77,21 +77,6 @@ struct MemoryPlan {
   int64_t constant_arena_bytes{0};
 };
 
-inline PrimExpr AddBufferOffset(PrimExpr index, PrimExpr offset) {
-  if (offset.ty().IsScalar()) {
-    if (const auto *ramp = index.as<prim::RampObj>()) {
-      if (ramp->base.ty() == offset.ty()) {
-        if (IsConstInt(offset, 0)) {
-          return index;
-        }
-        return prim::Ramp(ramp->base + offset, ramp->stride, ramp->lanes,
-                          ramp->loc);
-      }
-    }
-  }
-  return std::move(index) + std::move(offset);
-}
-
 inline bool IsDynamicSharedMemory(const VarObj *var) {
   auto scope_opt = GetVarMemoryScope(var);
   if (!scope_opt.has_value()) {
@@ -166,11 +151,6 @@ inline PrimExpr PackedBytesFromElems(PrimExpr elements, int elem_bits) {
   return tvm::floordiv(elements * MakeConst(elements.ty(), elem_bits) +
                            MakeConst(elements.ty(), 7),
                        MakeConst(elements.ty(), 8));
-}
-
-inline PrimExpr PackedElemsFromBytes(PrimExpr bytes, int elem_bits) {
-  return tvm::floordiv(bytes * MakeConst(bytes.ty(), 8),
-                       MakeConst(bytes.ty(), elem_bits));
 }
 
 inline PrimExpr AlignPrimExpr(const PrimExpr &value, int alignment) {
@@ -331,24 +311,6 @@ public:
             }
           }
         }
-      } else if (call->op.same_as(tirx::decl_tensor_op()) &&
-                 !call->args.empty()) {
-        UnpackedPointerExpr unpacked = UnpackPointerExpr(call->args[0]);
-        if (unpacked.var.has_value()) {
-          const Var &src = unpacked.var.value();
-          Var root = tensor_aliases.Get(src).value_or(src);
-          tensor_aliases.Set(op->var, root);
-          PrimExpr total_alias_off = unpacked.has_byte_offset
-                                         ? unpacked.byte_offset
-                                         : MakeConst(PrimType::Int(32), 0);
-          if (auto it = alias_byte_offsets.find(src.get());
-              it != alias_byte_offsets.end()) {
-            total_alias_off = AddByteOffsets(it->second, total_alias_off);
-          }
-          if (!IsConstInt(total_alias_off, 0)) {
-            alias_byte_offsets.insert_or_assign(op->var.get(), total_alias_off);
-          }
-        }
       }
     }
     return tirx::StmtExprVisitor::Visit_(op);
@@ -358,8 +320,6 @@ public:
   std::unordered_map<std::string, AllocationMap> ascend_scope_allocs;
   AllocationOrder dyn_shmem_order;
   std::unordered_map<std::string, AllocationOrder> ascend_scope_order;
-  ffi::Map<Var, Var> tensor_aliases;
-  BufferByteOffsetMap alias_byte_offsets;
 };
 
 inline MemoryPlan BuildSequentialPlan(const AllocationMap &allocations,
@@ -418,16 +378,12 @@ inline MemoryPlan BuildSequentialPlan(const AllocationMap &allocations,
 
 class SharedMemoryRewriter : public tirx::StmtExprMutator {
 public:
-  SharedMemoryRewriter(const AllocationMap &allocations,
-                       ffi::Map<Var, Var> tensor_aliases = {},
-                       bool verbose = false, int align_bytes = 0,
+  SharedMemoryRewriter(const AllocationMap &allocations, bool verbose = false,
+                       int align_bytes = 0,
                        const std::string &merged_name = "buf_dyn_shmem",
                        const std::string &merged_scope = "shared.dyn",
-                       const std::string &target_scope = "",
-                       BufferByteOffsetMap alias_byte_offsets = {})
-      : allocations_(allocations), tensor_aliases_(std::move(tensor_aliases)),
-        alias_byte_offsets_(std::move(alias_byte_offsets)), verbose_(verbose),
-        align_bytes_(align_bytes),
+                       const std::string &target_scope = "")
+      : allocations_(allocations), verbose_(verbose), align_bytes_(align_bytes),
         merged_name_(merged_name.empty() ? "buf_dyn_shmem" : merged_name),
         merged_scope_(merged_scope.empty() ? "shared.dyn" : merged_scope),
         target_scope_(target_scope) {}
@@ -435,12 +391,22 @@ public:
   void SetPlan(MemoryPlan plan) {
     buffer_byte_offsets_ = std::move(plan.byte_offsets);
     merged_alloc_size_ = std::move(plan.total_size);
+    var_remap_.clear();
     if (!allocations_.empty()) {
       runtime::MemoryScope scope = runtime::MemoryScope::Get(merged_scope_);
       tirx::TensorType merged_ty({merged_alloc_size_}, PrimType::UInt(8),
                                  scope);
       merged_buf_var_ = tirx::TensorVar(merged_name_, merged_ty);
-      PrepareTypedViews(scope);
+      for (const auto &[var, orig_tv] : allocations_) {
+        if (orig_tv.scope() != scope) {
+          tirx::TensorType orig_ty = orig_tv.ty();
+          tirx::TensorType new_ty(orig_ty->shape, orig_ty->dtype, scope,
+                                  orig_ty->data_alignment, orig_ty->layout,
+                                  orig_ty->loc);
+          var_remap_.emplace(
+              var, tirx::TensorVar(orig_tv->name, new_ty, orig_tv->loc));
+        }
+      }
     }
   }
 
@@ -455,39 +421,6 @@ public:
 
 private:
   using Parent = tirx::StmtExprMutator;
-
-  void PrepareTypedViews(const runtime::MemoryScope &merged_scope) {
-    typed_view_map_.clear();
-    typed_view_bindings_.clear();
-    std::vector<const VarObj *> sorted_vars;
-    sorted_vars.reserve(allocations_.size());
-    for (const auto &[var, _] : allocations_) {
-      sorted_vars.push_back(var);
-    }
-    std::sort(sorted_vars.begin(), sorted_vars.end(),
-              [](const VarObj *lhs, const VarObj *rhs) {
-                return std::string_view(lhs->name.data(), lhs->name.size()) <
-                       std::string_view(rhs->name.data(), rhs->name.size());
-              });
-    const tirx::TensorVar &merged_buf = merged_buf_var_.value();
-    for (const VarObj *var : sorted_vars) {
-      const tirx::TensorVar &orig = allocations_.at(var);
-      if (orig.dtype() == PrimType::UInt(8)) {
-        typed_view_map_.emplace(var, merged_buf);
-        continue;
-      }
-      PrimExpr view_len = PackedElemsFromBytes(
-          merged_alloc_size_, orig.dtype().bits() * orig.dtype().lanes());
-      tirx::TensorType view_ty({view_len}, orig.dtype(), merged_scope);
-      tirx::TensorVar view_var(orig->name, view_ty, orig->loc);
-      typed_view_map_.emplace(var, view_var);
-      typed_view_bindings_.push_back(
-          Bind(view_var,
-               Call(view_var.ty(), tirx::decl_tensor_op(), {merged_buf.data()},
-                    std::nullopt, {view_var.ty()}, orig->loc),
-               orig->loc));
-    }
-  }
 
   Stmt PrependMergedAllocation(Stmt body) {
     const tirx::TensorVar &merged_buf = merged_buf_var_.value();
@@ -515,9 +448,6 @@ private:
              Call(merged_buf.ty(), tirx::alloc_tensor_op(), {}, std::nullopt,
                   {merged_buf.ty()}, merged_buf->loc),
              merged_buf->loc));
-    for (const Stmt &view_binding : typed_view_bindings_) {
-      sequence.push_back(view_binding);
-    }
     if (const auto *body_seq = body.as<SeqStmtObj>()) {
       for (const Stmt &s : body_seq->seq) {
         sequence.push_back(s);
@@ -546,109 +476,74 @@ private:
   ffi::UnchangedOr<Stmt> Mutate_(const BindObj *op,
                                  ffi::InplaceMode mode) final {
     if (const auto *call = op->value.as<CallObj>()) {
-      if (call->op.same_as(tirx::alloc_tensor_op())) {
-        if (IsAppropriateSharedMemory(op->var.get()) &&
-            IsManagedAllocation(op->var.get())) {
-          return Stmt(Evaluate(MakeConst(PrimType::Int(32), 0), op->loc));
-        }
-        return Parent::Mutate_(op, mode);
+      if (call->op.same_as(tirx::alloc_tensor_op()) &&
+          IsAppropriateSharedMemory(op->var.get()) &&
+          IsManagedAllocation(op->var.get())) {
+        auto offset_it = buffer_byte_offsets_.find(op->var.get());
+        ICHECK(offset_it != buffer_byte_offsets_.end())
+            << "Ascend buffer allocation " << op->var->name
+            << " was collected for merging but was not assigned an offset.";
+        tirx::TensorVar view_tv =
+            GetRemappedTensor(allocations_.at(op->var.get()));
+        PrimExpr byte_off = offset_it->second;
+        Expr ptr_arg = IsConstInt(byte_off, 0)
+                           ? merged_buf_var_.value().data()
+                           : MakePtrByteOffset(view_tv.ty()->DataPtrType(),
+                                               merged_buf_var_.value().data(),
+                                               std::move(byte_off), call->loc);
+        return Stmt(Bind(view_tv,
+                         Call(view_tv.ty(), tirx::decl_tensor_op(),
+                              {std::move(ptr_arg)}, std::nullopt,
+                              {view_tv.ty()}, call->loc),
+                         op->loc));
       }
       if (call->op.same_as(tirx::decl_tensor_op()) && !call->args.empty()) {
-        if (auto src = ExtractPointerRootVar(call->args[0])) {
-          Var root = ResolveRoot(src.value());
-          if (IsAppropriateSharedMemory(root.get()) &&
-              IsManagedAllocation(root.get())) {
-            tirx::TensorVar view_tv = op->var.as_or_throw<tirx::TensorVar>();
-            return Stmt(Bind(view_tv,
-                             Call(view_tv.ty(), tirx::decl_tensor_op(),
-                                  {merged_buf_var_.value().data()},
-                                  std::nullopt, {view_tv.ty()}, call->loc),
-                             op->loc));
+        Expr new_arg =
+            Mutate(call->args[0], mode).ValueOrUnchanged(call->args[0]);
+        if (auto tv_opt = op->var.as<tirx::TensorVar>();
+            tv_opt.has_value() && !var_remap_.empty()) {
+          if (auto root = ExtractPointerRootVar(call->args[0]);
+              root.has_value() && var_remap_.count(root.value().get())) {
+            runtime::MemoryScope scope =
+                runtime::MemoryScope::Get(merged_scope_);
+            const tirx::TensorVar &orig_tv = tv_opt.value();
+            if (orig_tv.scope() != scope) {
+              tirx::TensorType orig_ty = orig_tv.ty();
+              tirx::TensorType new_ty(orig_ty->shape, orig_ty->dtype, scope,
+                                      orig_ty->data_alignment, orig_ty->layout,
+                                      orig_ty->loc);
+              tirx::TensorVar new_tv(orig_tv->name, new_ty, orig_tv->loc);
+              var_remap_.emplace(orig_tv.get(), new_tv);
+              return Stmt(Bind(new_tv,
+                               Call(new_tv.ty(), tirx::decl_tensor_op(),
+                                    {std::move(new_arg)}, call->attrs,
+                                    {new_tv.ty()}, call->loc),
+                               op->loc));
+            }
           }
         }
+        if (new_arg.same_as(call->args[0])) {
+          return ffi::Unchanged();
+        }
+        return Stmt(Bind(op->var,
+                         Call(call->ty, call->op, {std::move(new_arg)},
+                              call->attrs, call->ty_args, call->loc),
+                         op->loc));
       }
     }
-    return Parent::Mutate_(op, mode);
-  }
-
-  ffi::UnchangedOr<PrimExpr> Mutate_(const TensorLoadObj *op,
-                                     ffi::InplaceMode mode) final {
-    auto indices_res =
-        Mutate(op->indices, mode)
-            .as_or_throw<ffi::UnchangedOr<ffi::Array<PrimExpr>>>();
-    tirx::TensorVar tensor = op->source.as_or_throw<tirx::TensorVar>();
-    Var root = ResolveRoot(tensor);
-    if (IsAppropriateSharedMemory(root.get()) &&
-        IsManagedAllocation(root.get())) {
-      ffi::Array<PrimExpr> indices =
-          std::move(indices_res).ValueOrUnchanged(op->indices);
-      ICHECK_EQ(indices.size(), 1U)
-          << "MergeUBAllocations expects flat memory buffers, and is to be run "
-             "after FlattenBuffer";
-      indices.Set(0, AddBufferOffset(indices[0],
-                                     GetBufferOffset(tensor, tensor.dtype())));
-      return PrimExpr(
-          TensorLoad(GetUpdatedTensor(tensor), std::move(indices), op->loc));
-    }
-    if (indices_res.UnchangedOrSameAs(op->indices)) {
-      return ffi::Unchanged();
-    }
-    return PrimExpr(
-        TensorLoad(tensor, std::move(indices_res).ValueUnchecked(), op->loc));
-  }
-
-  ffi::UnchangedOr<Stmt> Mutate_(const TensorStoreObj *op,
-                                 ffi::InplaceMode mode) final {
-    auto value_res = Mutate(op->value, mode);
-    auto indices_res =
-        Mutate(op->indices, mode)
-            .as_or_throw<ffi::UnchangedOr<ffi::Array<PrimExpr>>>();
-    tirx::TensorVar tensor = op->dest.as_or_throw<tirx::TensorVar>();
-    Var root = ResolveRoot(tensor);
-    if (IsAppropriateSharedMemory(root.get()) &&
-        IsManagedAllocation(root.get())) {
-      ffi::Array<PrimExpr> indices =
-          std::move(indices_res).ValueOrUnchanged(op->indices);
-      ICHECK_EQ(indices.size(), 1U)
-          << "MergeUBAllocations expects flat memory buffers, and is to be run "
-             "after FlattenBuffer";
-      indices.Set(0, AddBufferOffset(indices[0],
-                                     GetBufferOffset(tensor, tensor.dtype())));
-      PrimExpr value = std::move(value_res).ValueOrUnchanged(op->value);
-      return Stmt(TensorStore(GetUpdatedTensor(tensor), std::move(indices),
-                              std::move(value), op->loc));
-    }
-    if (value_res.UnchangedOrSameAs(op->value) &&
-        indices_res.UnchangedOrSameAs(op->indices)) {
-      return ffi::Unchanged();
-    }
-    return Stmt(TensorStore(
-        tensor, std::move(indices_res).ValueOrUnchanged(op->indices),
-        std::move(value_res).ValueOrUnchanged(op->value), op->loc));
-  }
-
-  ffi::UnchangedOr<Expr> Mutate_(const TensorRegionObj *op,
-                                 ffi::InplaceMode mode) final {
-    if (auto tv_opt = op->source.as<tirx::TensorVar>()) {
-      const tirx::TensorVar &tensor = tv_opt.value();
-      Var root = ResolveRoot(tensor);
-      if (IsAppropriateSharedMemory(root.get()) &&
-          IsManagedAllocation(root.get())) {
-        ICHECK_EQ(op->region.size(), 1U)
-            << "MergeUBAllocations expects flat memory buffers in TensorRegion";
-        PrimExpr new_begin = Mutate(op->region[0]->begin, mode)
-                                 .ValueOrUnchanged(op->region[0]->begin)
-                                 .as_or_throw<PrimExpr>();
-        PrimExpr new_extent = Mutate(op->region[0]->extent, mode)
-                                  .ValueOrUnchanged(op->region[0]->extent)
-                                  .as_or_throw<PrimExpr>();
-        new_begin = AddBufferOffset(std::move(new_begin),
-                                    GetBufferOffset(tensor, tensor.dtype()));
-        ffi::Array<Range> new_region = {Range::FromMinExtent(
-            std::move(new_begin), std::move(new_extent), op->region[0]->loc)};
-        return Expr(TensorRegion(GetUpdatedTensor(tensor),
-                                 std::move(new_region), op->ty, op->loc));
+    if (!var_remap_.empty() && op->var->ty.as<PtrTypeObj>() != nullptr) {
+      Expr new_val = Mutate(op->value, mode).ValueOrUnchanged(op->value);
+      if (!new_val.same_as(op->value) &&
+          new_val->ty.as<PtrTypeObj>() != nullptr &&
+          !ffi::StructuralEqual()(new_val->ty, op->var->ty)) {
+        Var new_var(op->var->name, new_val->ty, op->var->loc);
+        var_remap_.emplace(op->var.get(), new_var);
+        return Stmt(Bind(std::move(new_var), std::move(new_val), op->loc));
       }
+      if (new_val.same_as(op->value)) {
+        return ffi::Unchanged();
+      }
+      return Stmt(Bind(op->var, std::move(new_val), op->loc));
     }
     return Parent::Mutate_(op, mode);
   }
@@ -658,292 +553,58 @@ private:
     if (def_region_kind() != kTVMFFIDefRegionKindNone) {
       return Parent::Mutate_(op, mode);
     }
-    Var var = ffi::GetRef<Var>(op);
-    Var root = ResolveRoot(var);
-    auto allocation = allocations_.find(root.get());
-    if (allocation == allocations_.end() ||
-        !IsAppropriateSharedMemory(root.get())) {
-      return Parent::Mutate_(op, mode);
+    if (auto it = var_remap_.find(op); it != var_remap_.end()) {
+      return Expr(it->second);
     }
-    ICHECK(HasBufferOffset(root.get()))
-        << "Ascend buffer allocation " << root->name
-        << " was collected for merging but was not assigned an offset.";
-    if (op->ty.as<PtrTypeObj>() != nullptr) {
-      return MakePtrByteOffset(UpdatePtrScope(op->ty),
-                               merged_buf_var_.value().data(),
-                               GetTotalByteOffset(var), op->loc);
-    }
-    // A bare TensorVar in non-call contexts must preserve TensorType; raw
-    // pointer-escaping calls rewrite their TensorVar arguments in
-    // Mutate_(CallObj*).
-    const tirx::TensorVar orig =
-        var.as<tirx::TensorVar>().value_or(allocation->second);
-    return Expr(GetUpdatedTensor(orig));
+    return Parent::Mutate_(op, mode);
   }
 
   ffi::UnchangedOr<Expr> Mutate_(const CallObj *op,
                                  ffi::InplaceMode mode) final {
-    if (op->op.same_as(tirx::masked_load_op()) && op->args.size() >= 3U) {
-      if (auto tv_opt = op->args[0].as<tirx::TensorVar>()) {
-        const tirx::TensorVar &tensor = tv_opt.value();
-        Var root = ResolveRoot(tensor);
-        if (IsAppropriateSharedMemory(root.get()) &&
-            IsManagedAllocation(root.get())) {
-          ICHECK_EQ(op->args.size(), 3U)
-              << "MergeUBAllocations expects flat memory buffers";
-          PrimExpr idx = Mutate(op->args[1], mode)
-                             .ValueOrUnchanged(op->args[1])
-                             .as_or_throw<PrimExpr>();
-          Expr mask = Mutate(op->args[2], mode).ValueOrUnchanged(op->args[2]);
-          idx = AddBufferOffset(std::move(idx),
-                                GetBufferOffset(tensor, tensor.dtype()));
-          return Expr(
-              Call(op->ty, op->op,
-                   {GetUpdatedTensor(tensor), std::move(idx), std::move(mask)},
-                   op->attrs, op->ty_args, op->loc));
-        }
-      }
+    if (var_remap_.empty()) {
       return Parent::Mutate_(op, mode);
     }
-
-    if (op->op.same_as(tirx::masked_store_op()) && op->args.size() >= 4U) {
-      if (auto tv_opt = op->args[0].as<tirx::TensorVar>()) {
-        const tirx::TensorVar &tensor = tv_opt.value();
-        Var root = ResolveRoot(tensor);
-        if (IsAppropriateSharedMemory(root.get()) &&
-            IsManagedAllocation(root.get())) {
-          ICHECK_EQ(op->args.size(), 4U)
-              << "MergeUBAllocations expects flat memory buffers";
-          Expr val = Mutate(op->args[1], mode).ValueOrUnchanged(op->args[1]);
-          PrimExpr idx = Mutate(op->args[2], mode)
-                             .ValueOrUnchanged(op->args[2])
-                             .as_or_throw<PrimExpr>();
-          Expr mask = Mutate(op->args[3], mode).ValueOrUnchanged(op->args[3]);
-          idx = AddBufferOffset(std::move(idx),
-                                GetBufferOffset(tensor, tensor.dtype()));
-          return Expr(Call(op->ty, op->op,
-                           {GetUpdatedTensor(tensor), std::move(val),
-                            std::move(idx), std::move(mask)},
-                           op->attrs, op->ty_args, op->loc));
-        }
-      }
-      return Parent::Mutate_(op, mode);
-    }
-
-    if (op->op.same_as(tirx::tensor_data_ptr_op()) && op->args.size() == 1U) {
-      if (auto var = op->args[0].as<Var>()) {
-        Var root = ResolveRoot(var.value());
-        if (IsAppropriateSharedMemory(root.get()) &&
-            IsManagedAllocation(root.get()) && HasBufferOffset(root.get())) {
-          PrimExpr byte_offset = GetTotalByteOffset(var.value());
-          if (IsConstInt(byte_offset, 0)) {
-            if (var.value().same_as(root)) {
-              auto it = typed_view_map_.find(root.get());
-              if (it != typed_view_map_.end()) {
-                return it->second.data();
-              }
-            }
-            return merged_buf_var_.value().data();
-          }
-          return MakePtrByteOffset(UpdatePtrScope(op->ty),
-                                   merged_buf_var_.value().data(),
-                                   std::move(byte_offset), op->loc);
-        }
-      }
-      return Parent::Mutate_(op, mode);
-    }
-
-    if ((op->op.same_as(tirx::ptr_byte_offset_op()) ||
-         op->op.same_as(tirx::handle_add_byte_offset_op())) &&
-        op->args.size() == 2U) {
-      UnpackedPointerExpr unpacked = UnpackPointerExpr(op->args[0]);
-      if (unpacked.var.has_value()) {
-        Var root = ResolveRoot(unpacked.var.value());
-        if (IsAppropriateSharedMemory(root.get()) &&
-            IsManagedAllocation(root.get())) {
-          ICHECK(HasBufferOffset(root.get()))
-              << "Ascend buffer allocation " << root->name
-              << " was collected for merging but was not assigned an offset.";
-          PrimExpr expr_byte_off = Mutate(op->args[1], mode)
-                                       .ValueOrUnchanged(op->args[1])
-                                       .as_or_throw<PrimExpr>();
-          if (unpacked.has_byte_offset) {
-            PrimExpr inner_off = Mutate(unpacked.byte_offset, mode)
-                                     .ValueOrUnchanged(unpacked.byte_offset);
-            expr_byte_off = AddByteOffsets(inner_off, expr_byte_off);
-          }
-          PrimExpr total_byte_off = AddByteOffsets(
-              GetTotalByteOffset(unpacked.var.value()), expr_byte_off);
-          Type updated_ptr_ty = UpdatePtrScope(op->ty);
-          return MakePtrByteOffset(updated_ptr_ty,
-                                   merged_buf_var_.value().data(),
-                                   std::move(total_byte_off), op->loc);
-        }
-      }
-      return Parent::Mutate_(op, mode);
-    }
-
-    if (op->op.same_as(tl::access_ptr()) && op->args.size() == 3U) {
-      // Form 1: tl.access_ptr(TensorLoad(tv, indices), extent, rw_mask)
-      if (const auto *orig_load = op->args[0].as<TensorLoadObj>()) {
-        auto orig_tv_opt = orig_load->source.as<tirx::TensorVar>();
-        Expr new_base = Mutate(op->args[0], mode).ValueOrUnchanged(op->args[0]);
-        Expr new_extent =
-            Mutate(op->args[1], mode).ValueOrUnchanged(op->args[1]);
-        Expr new_rw = Mutate(op->args[2], mode).ValueOrUnchanged(op->args[2]);
-        Type new_ty = op->ty;
-        if (const auto *new_load = new_base.as<TensorLoadObj>()) {
-          if (auto updated_tv = new_load->source.as<tirx::TensorVar>();
-              updated_tv.has_value() && orig_tv_opt.has_value()) {
-            Var root = ResolveRoot(orig_tv_opt.value());
-            if (IsAppropriateSharedMemory(root.get()) &&
-                IsManagedAllocation(root.get())) {
-              auto orig_elem = GetPtrElementPrimType(op->ty);
-              if (!orig_elem.has_value() ||
-                  orig_elem.value() == updated_tv.value().dtype()) {
-                new_ty = updated_tv.value().ty()->DataPtrType();
-              } else {
-                new_ty = PtrType(orig_elem.value(), updated_tv.value().scope());
-              }
-            }
-          }
-        }
-        if (new_base.same_as(op->args[0]) && new_extent.same_as(op->args[1]) &&
-            new_rw.same_as(op->args[2]) &&
-            ffi::StructuralEqual()(new_ty, op->ty)) {
-          return ffi::Unchanged();
-        }
-        return Expr(Call(
-            std::move(new_ty), op->op,
-            {std::move(new_base), std::move(new_extent), std::move(new_rw)},
-            op->attrs, op->ty_args, op->loc));
-      }
-
-      // Form 2: tl.access_ptr(ptr_byte_offset / tensor_data_ptr, extent,
-      // rw_mask)
-      bool is_managed = false;
-      if (auto base_var = ExtractPointerRootVar(op->args[0])) {
-        Var root = ResolveRoot(base_var.value());
-        is_managed = IsAppropriateSharedMemory(root.get()) &&
-                     IsManagedAllocation(root.get());
-      }
-      Expr new_base = op->args[0];
-      if (auto v = op->args[0].as<Var>(); v.has_value() && is_managed) {
-        Var root = ResolveRoot(v.value());
-        ICHECK(HasBufferOffset(root.get()))
-            << "Ascend buffer allocation " << root->name
-            << " was collected for merging but was not assigned an offset.";
-        new_base = MakePtrByteOffset(
-            UpdatePtrScope(op->ty), merged_buf_var_.value().data(),
-            GetTotalByteOffset(v.value()), op->args[0]->loc);
-      } else {
-        new_base = Mutate(op->args[0], mode).ValueOrUnchanged(op->args[0]);
-      }
-      Expr new_extent = Mutate(op->args[1], mode).ValueOrUnchanged(op->args[1]);
-      Expr new_rw = Mutate(op->args[2], mode).ValueOrUnchanged(op->args[2]);
-      Type new_ty = is_managed ? UpdatePtrScope(op->ty) : op->ty;
-      if (new_base.same_as(op->args[0]) && new_extent.same_as(op->args[1]) &&
-          new_rw.same_as(op->args[2]) &&
-          ffi::StructuralEqual()(new_ty, op->ty)) {
-        return ffi::Unchanged();
-      }
-      return Expr(
-          Call(std::move(new_ty), op->op,
-               {std::move(new_base), std::move(new_extent), std::move(new_rw)},
-               op->attrs, op->ty_args, op->loc));
-    }
-
-    // If a call_extern or opaque builtin passes a merged TensorVar directly as
-    // a pointer argument, materialize its offset pointer here rather than
-    // corrupting TensorType -> PtrType inside Mutate_(VarObj*).
-    bool has_direct_merged_tensor_arg = false;
-    for (const Expr &arg : op->args) {
-      if (auto tv_opt = arg.as<tirx::TensorVar>()) {
-        Var root = ResolveRoot(tv_opt.value());
-        if (IsAppropriateSharedMemory(root.get()) &&
-            IsManagedAllocation(root.get())) {
-          has_direct_merged_tensor_arg = true;
-          break;
-        }
+    bool remapped_ptr_base = false;
+    if (op->ty.as<PtrTypeObj>() != nullptr && !op->args.empty()) {
+      if (auto root = ExtractPointerRootVar(op->args[0]);
+          root.has_value() && var_remap_.count(root.value().get())) {
+        remapped_ptr_base = true;
       }
     }
-    if (has_direct_merged_tensor_arg) {
-      ffi::Array<Expr> new_args;
-      new_args.reserve(op->args.size());
-      for (const Expr &arg : op->args) {
-        if (auto tv_opt = arg.as<tirx::TensorVar>()) {
-          const tirx::TensorVar &orig = tv_opt.value();
-          Var root = ResolveRoot(orig);
-          if (IsAppropriateSharedMemory(root.get()) &&
-              IsManagedAllocation(root.get())) {
-            ICHECK(HasBufferOffset(root.get()))
-                << "Ascend buffer allocation " << root->name
-                << " was collected for merging but was not assigned an offset.";
-            PrimExpr extent = MakeConst(PrimType::Int(32), 1);
-            for (const PrimExpr &dim : orig.shape()) {
-              extent = extent * prim::cast(dim, PrimType::Int(32));
-            }
-            PrimExpr elem_off = GetBufferOffset(orig, orig.dtype());
-            tirx::TensorVar updated = GetUpdatedTensor(orig);
-            new_args.push_back(MakeAccessPtrFromElemOffset(
-                updated, std::move(elem_off), std::move(extent), 3, orig->loc));
-            continue;
-          }
-        }
-        new_args.push_back(Mutate(arg, mode).ValueOrUnchanged(arg));
-      }
-      return Expr(Call(op->ty, op->op, std::move(new_args), op->attrs,
-                       op->ty_args, op->loc));
+    auto res = Parent::Mutate_(op, mode);
+    if (!remapped_ptr_base) {
+      return res;
     }
-
-    return Parent::Mutate_(op, mode);
+    Expr mutated = res.IsUnchanged() ? Expr(ffi::GetRef<Call>(op))
+                                     : std::move(res).ValueUnchecked();
+    const auto *call = mutated.as<CallObj>();
+    if (!call) {
+      return mutated;
+    }
+    Type new_ty = UpdatePtrScope(call->ty);
+    if (ffi::StructuralEqual()(new_ty, call->ty)) {
+      return res.IsUnchanged() ? ffi::UnchangedOr<Expr>(ffi::Unchanged())
+                               : ffi::UnchangedOr<Expr>(std::move(mutated));
+    }
+    return Expr(Call(std::move(new_ty), call->op, call->args, call->attrs,
+                     call->ty_args, call->loc));
   }
 
   Type UpdatePtrScope(const Type &ty) const {
     if (const auto *ptr = ty.as<PtrTypeObj>()) {
       runtime::MemoryScope scope = runtime::MemoryScope::Get(merged_scope_);
-      if (ptr->scope.name() != scope.name()) {
+      if (ptr->scope != scope) {
         return PtrType(ptr->element_type, scope);
       }
     }
     return ty;
   }
 
-  Var ResolveRoot(const Var &var) const {
-    return tensor_aliases_.Get(var).value_or(var);
-  }
-
-  tirx::TensorVar GetUpdatedTensor(const tirx::TensorVar &tensor) const {
-    Var root = ResolveRoot(tensor);
-    if (root.same_as(tensor)) {
-      auto it = typed_view_map_.find(root.get());
-      if (it != typed_view_map_.end()) {
-        return it->second;
-      }
+  tirx::TensorVar GetRemappedTensor(const tirx::TensorVar &tensor) const {
+    if (auto it = var_remap_.find(tensor.get()); it != var_remap_.end()) {
+      return it->second.as_or_throw<tirx::TensorVar>();
     }
     return tensor;
-  }
-
-  PrimExpr GetTotalByteOffset(const Var &buffer_var) const {
-    Var root = ResolveRoot(buffer_var);
-    auto offset = buffer_byte_offsets_.find(root.get());
-    ICHECK(offset != buffer_byte_offsets_.end())
-        << "buffer_var = " << buffer_var->name;
-    PrimExpr total = offset->second;
-    auto alias_it = alias_byte_offsets_.find(buffer_var.get());
-    if (alias_it != alias_byte_offsets_.end()) {
-      total = AddByteOffsets(total, alias_it->second);
-    }
-    return total;
-  }
-
-  PrimExpr GetBufferOffset(const Var &buffer_var, const PrimType &dtype) const {
-    return PackedElemsFromBytes(GetTotalByteOffset(buffer_var),
-                                dtype.bits() * dtype.lanes());
-  }
-
-  bool HasBufferOffset(const VarObj *buffer_var) const {
-    return buffer_byte_offsets_.count(buffer_var);
   }
 
   bool IsManagedAllocation(const VarObj *buffer_var) const {
@@ -957,8 +618,6 @@ private:
   }
 
   AllocationMap allocations_;
-  ffi::Map<Var, Var> tensor_aliases_;
-  BufferByteOffsetMap alias_byte_offsets_;
   bool verbose_{false};
   int align_bytes_{16};
   std::string merged_name_;
@@ -967,8 +626,7 @@ private:
   ffi::Optional<tirx::TensorVar> merged_buf_var_;
   PrimExpr merged_alloc_size_{IntImm::Int32(0)};
   BufferByteOffsetMap buffer_byte_offsets_;
-  std::unordered_map<const VarObj *, tirx::TensorVar> typed_view_map_;
-  std::vector<Stmt> typed_view_bindings_;
+  std::unordered_map<const VarObj *, Var> var_remap_;
   bool allocated_{false};
 };
 
@@ -982,33 +640,32 @@ Stmt MergeAllocations(
   collector->Visit(stmt);
   const bool check_capacity =
       target.has_value() && TargetIsAscend(target.value());
-  auto process_scope = [&](const std::string &scope_key,
-                           const AllocationMap &allocations,
-                           const AllocationOrder &allocation_order,
-                           const std::string &target_scope,
-                           const std::string &merged_name,
-                           const std::string &merged_scope) {
-    if (allocations.empty())
-      return;
-    const bool should_rewrite =
-        rewrite_allocations &&
-        (allocations.size() > 1 || required_scopes.count(scope_key));
-    if (!should_rewrite && !check_capacity)
-      return;
-    MemoryPlan plan = planner(stmt, allocations, allocation_order, target_scope,
-                              align_bytes, verbose);
-    if (check_capacity) {
-      CheckOnChipCapacity(scope_key, plan.total_size, plan.constant_arena_bytes,
-                          target, has_simt_vf);
-    }
-    if (!should_rewrite)
-      return;
-    auto rewriter = ffi::make_object<SharedMemoryRewriter>(
-        allocations, collector->tensor_aliases, verbose, align_bytes,
-        merged_name, merged_scope, target_scope, collector->alias_byte_offsets);
-    rewriter->SetPlan(std::move(plan));
-    stmt = rewriter->Rewrite(std::move(stmt));
-  };
+  auto process_scope =
+      [&](const std::string &scope_key, const AllocationMap &allocations,
+          const AllocationOrder &allocation_order,
+          const std::string &target_scope, const std::string &merged_name,
+          const std::string &merged_scope) {
+        if (allocations.empty())
+          return;
+        const bool should_rewrite =
+            rewrite_allocations &&
+            (allocations.size() > 1 || required_scopes.count(scope_key));
+        if (!should_rewrite && !check_capacity)
+          return;
+        MemoryPlan plan = planner(stmt, allocations, allocation_order,
+                                  target_scope, align_bytes, verbose);
+        if (check_capacity) {
+          CheckOnChipCapacity(scope_key, plan.total_size,
+                              plan.constant_arena_bytes, target, has_simt_vf);
+        }
+        if (!should_rewrite)
+          return;
+        auto rewriter = ffi::make_object<SharedMemoryRewriter>(
+            allocations, verbose, align_bytes, merged_name, merged_scope,
+            target_scope);
+        rewriter->SetPlan(std::move(plan));
+        stmt = rewriter->Rewrite(std::move(stmt));
+      };
 
   process_scope("shared.dyn", collector->dyn_shmem_allocs,
                 collector->dyn_shmem_order, "", "", "");

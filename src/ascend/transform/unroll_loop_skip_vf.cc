@@ -50,7 +50,6 @@
 
 #include "ascend/transform/attr.h"
 #include "ascend/transform/vf_regions.h"
-#include "ascend/transform/vmi_alloc.h"
 #include "support/prim_expr_utils.h"
 #include "transform/common/stmt_attr_utils.h"
 
@@ -64,56 +63,6 @@ namespace {
 
 /*! \brief Context label used in every diagnostic of this pass. */
 constexpr const char *kContext = "UnrollLoopSkipVF";
-
-// Update VMI alloc-kind carrier regions whose args[0] references a TensorVar
-// defined inside the carrier's own body (and therefore renewed after args[0]
-// was visited by RenewStmtDefs).
-class VMIAllocKindCarrierRemapper : public StmtExprMutator {
-public:
-  using StmtExprMutator::Mutate;
-  using StmtExprMutator::Mutate_;
-
-  explicit VMIAllocKindCarrierRemapper(
-      const std::unordered_map<const VarObj *, Var> &remaps)
-      : remaps_(remaps) {}
-
-  UnchangedOr<Stmt> Mutate_(const RegionStmtObj *op,
-                            InplaceMode inplace_mode) final {
-    auto base = StmtExprMutator::Mutate_(op, inplace_mode);
-    RegionStmt reg = std::move(base)
-                         .ValueOrUnchanged(ffi::GetRef<Stmt>(op))
-                         .as_or_throw<RegionStmt>();
-    if (vmi::IsAllocKindCarrier(reg.get()) && !reg->args.empty()) {
-      ffi::String kind;
-      Var carrier_data =
-          vmi::DecodeAllocKindCarrier(reg.get(), &kind, kContext);
-      if (auto it = remaps_.find(carrier_data.get()); it != remaps_.end()) {
-        Array<Expr> new_args = reg->args;
-        new_args.Set(0, it->second);
-        return RegionStmt(reg->op, std::move(new_args), reg->body_params,
-                          reg->attrs, reg->body, reg->result_vars, reg->loc);
-      }
-    }
-    return reg.same_as(ffi::GetRef<Stmt>(op))
-               ? UnchangedOr<Stmt>(ffi::Unchanged())
-               : UnchangedOr<Stmt>(std::move(reg));
-  }
-
-private:
-  const std::unordered_map<const VarObj *, Var> &remaps_;
-};
-
-Stmt RemapVMIAllocKindCarriers(const Stmt &stmt,
-                               const std::vector<std::pair<Var, Var>> &remaps,
-                               size_t start_idx) {
-  std::unordered_map<const VarObj *, Var> map;
-  map.reserve(remaps.size() - start_idx);
-  for (size_t i = start_idx; i < remaps.size(); ++i) {
-    map.insert_or_assign(remaps[i].first.get(), remaps[i].second);
-  }
-  auto mut = ffi::make_object<VMIAllocKindCarrierRemapper>(map);
-  return mut->Mutate(stmt, InplaceMode::kDisallow).ValueOrUnchanged(stmt);
-}
 
 class ExplicitLoopUnroller : public StmtExprMutator {
 public:
@@ -262,14 +211,11 @@ private:
       Stmt body = SubstituteStmtWithCallAttrs(op->body, substitutions);
       size_t mark = var_remaps_.size();
       body = RenewStmtDefs(body, &var_remaps_);
-      if (var_remaps_.size() > mark) {
-        body = RemapVMIAllocKindCarriers(body, var_remaps_, mark);
-        if (out_var_remaps_ != nullptr) {
-          out_var_remaps_->insert(out_var_remaps_->end(),
-                                  var_remaps_.begin() +
-                                      static_cast<ptrdiff_t>(mark),
-                                  var_remaps_.end());
-        }
+      if (var_remaps_.size() > mark && out_var_remaps_ != nullptr) {
+        out_var_remaps_->insert(out_var_remaps_->end(),
+                                var_remaps_.begin() +
+                                    static_cast<ptrdiff_t>(mark),
+                                var_remaps_.end());
       }
       FlattenSeqAppend(body, &unrolled);
     }

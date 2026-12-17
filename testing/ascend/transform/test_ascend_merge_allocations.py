@@ -19,6 +19,35 @@ def _allocs(ir_node):
     ]
 
 
+def _decl_byte_offsets(ir_node):
+    analyzer = tvm_tirx.sym.Analyzer()
+    offsets = {}
+    for b in nodes(ir_node, ir.Bind):
+        if isinstance(b.value, ir.Call) and isinstance(b.value.op, ir.Op) and b.value.op.name == "tirx.decl_tensor":
+            ptr = b.value.args[0]
+            total = 0
+            while isinstance(ptr, ir.Call) and isinstance(ptr.op, ir.Op):
+                if ptr.op.name == "tirx.ptr_byte_offset":
+                    total += int(analyzer.simplify(ptr.args[1]))
+                    ptr = ptr.args[0]
+                elif ptr.op.name == "tirx.tensor_data_ptr":
+                    ptr = ptr.args[0]
+                    break
+                else:
+                    break
+            if isinstance(ptr, ir.Var) and ptr in offsets:
+                total += offsets[ptr]
+            offsets[b.var] = total
+    return offsets
+
+
+def _store_elem_offset(store, decl_offsets):
+    elem_bytes = ir.PrimType(store.dest.dtype).dtype.bits // 8
+    base_bytes = decl_offsets.get(store.dest, 0)
+    assert base_bytes % elem_bytes == 0
+    return base_bytes // elem_bytes + int(tvm_tirx.sym.Analyzer().simplify(store.indices[0]))
+
+
 @pytest.mark.parametrize("disable_reuse", [False, True])
 def test_packer_respects_complete_allocation_conflicts(disable_reuse):
     a, b, c = [tirx.Var(name, tirx.TensorType((size,), "int32", "shared.dyn")) for name, size in [("a", 64), ("b", 32), ("c", 32)]]
@@ -42,7 +71,8 @@ def test_packer_respects_complete_allocation_conflicts(disable_reuse):
     after = transform.MergeUBAllocations(disable_reuse=disable_reuse)(before)
     assert "tl.buffer_alias_map" not in after["main"].attrs
     assert not any(node.attrs is not None and "tl.buffer_alias_map" in node.attrs for node in nodes(after, ir.RegionStmt))
-    offsets = {int(store.value): int(tvm_tirx.sym.Analyzer().simplify(store.indices[0])) for store in nodes(after, ir.TensorStore)}
+    decl_offsets = _decl_byte_offsets(after)
+    offsets = {int(store.value): _store_elem_offset(store, decl_offsets) for store in nodes(after, ir.TensorStore)}
     assert offsets[1] + 32 <= offsets[2] or offsets[2] + 32 <= offsets[1]
     if disable_reuse:
         for left, left_size, right, right_size in [(0, 64, 1, 32), (0, 64, 2, 32)]:
@@ -88,7 +118,8 @@ def test_subcore_ub_allocations_have_independent_address_spaces(disable_reuse):
     after = transform.MergeUBAllocations(disable_reuse=disable_reuse)(
         tvm_tirx.IRModule({"main": tirx.Function([], ir.SeqStmt([launch]), None, ir.DictAttrs({"global_symbol": "main"}))})
     )
-    offsets = {int(store.value): int(tvm_tirx.sym.Analyzer().simplify(store.indices[0])) for store in nodes(after, ir.TensorStore)}
+    decl_offsets = _decl_byte_offsets(after)
+    offsets = {int(store.value): _store_elem_offset(store, decl_offsets) for store in nodes(after, ir.TensorStore)}
     assert set(offsets) == {0, 1, 2}
     (allocation,) = _allocs(after)
     allocated_bytes = int(tvm_tirx.sym.Analyzer().simplify(allocation.var.shape[0])) * ir.PrimType(allocation.var.dtype).dtype.bits // 8
@@ -131,8 +162,9 @@ def test_ss_allocations_remain_disjoint_and_aligned_even_with_alias_contract():
     )
     before = tvm_tirx.IRModule({"main": tirx.Function([], ir.SeqStmt([launch]), None, ir.DictAttrs({"global_symbol": "main"}))})
     after = transform.MergeUBAllocations(disable_reuse=False)(before)
+    decl_offsets = _decl_byte_offsets(after)
     stores = nodes(after, ir.TensorStore)
-    offsets = [int(tvm_tirx.sym.Analyzer().simplify(store.indices[0])) * 4 for store in stores]
+    offsets = [_store_elem_offset(store, decl_offsets) * 4 for store in stores]
     assert sorted(offsets) == [0, 32]
     allocations = _allocs(after)
     assert len(allocations) == 1

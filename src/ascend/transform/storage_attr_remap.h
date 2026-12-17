@@ -283,8 +283,6 @@ RemapAscendStorageAttrs(ffi::Map<ffi::String, ffi::Any> *dict,
                                                  vmap, no_conflict);
   changed |= detail::RemapVarKeyedAttr<ffi::String>(
       dict, "tl.simd_pointer_dtypes", vmap, no_conflict);
-  changed |= detail::RemapVarKeyedAttr<ffi::String>(dict, attr::kVmiAllocKind,
-                                                    vmap, no_conflict);
   changed |= detail::RemapVarKeyedAttr<ffi::Array<PrimExpr>>(
       dict, "barrier_init", vmap, no_conflict);
 

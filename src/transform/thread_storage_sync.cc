@@ -52,10 +52,13 @@
 #include <tvm/tirx/transform.h>
 #include <tvm/tirx/type.h>
 
+#include "transform/thread_storage_sync.h"
+
 #include <algorithm>
 #include <array>
 #include <cstdint>
 #include <exception>
+#include <functional>
 #include <map>
 #include <optional>
 #include <sstream>
@@ -74,6 +77,7 @@
 #include "common/thread_sync_types.h"
 #include "cuda/op/builtin.h"
 #include "op/builtin.h"
+#include "op/tl_ops.h"
 #include "support/analyzer_context.h"
 #include "support/check.h"
 #include "support/prim_expr_utils.h"
@@ -95,6 +99,114 @@ struct ThreadAxis {
 
 bool IsThreadIdxTag(std::string_view tag) {
   return tag == "threadIdx.x" || tag == "threadIdx.y" || tag == "threadIdx.z";
+}
+
+std::pair<PrimExpr, Optional<std::pair<PrimVar, Range>>>
+ScalarizeVectorIndexWithRange(const PrimExpr &expr,
+                              const std::string &var_name) {
+  if (expr.ty().IsScalar()) {
+    return {expr, std::nullopt};
+  }
+  Optional<std::pair<PrimVar, Range>> lane_binding;
+  std::function<Optional<PrimExpr>(const PrimExpr &)> scalarize =
+      [&](const PrimExpr &e) -> Optional<PrimExpr> {
+    if (e.ty().IsScalar()) {
+      return e;
+    }
+    if (const auto *ramp = e.as<prim::RampObj>()) {
+      auto lanes_opt = tl::AsConstInt(ramp->lanes);
+      if (!lanes_opt.has_value() || *lanes_opt <= 0) {
+        return std::nullopt;
+      }
+      PrimType idx_dtype = ramp->base.ty();
+      if (!lane_binding.has_value()) {
+        PrimVar v(var_name, idx_dtype);
+        Range r = Range::FromMinExtent(MakeZero(idx_dtype),
+                                       MakeConst(idx_dtype, *lanes_opt));
+        lane_binding = std::make_pair(v, r);
+      }
+      PrimVar lane_var = lane_binding.value().first;
+      PrimExpr idx_expr = (lane_var.ty() == idx_dtype)
+                              ? PrimExpr(lane_var)
+                              : prim::cast(lane_var, idx_dtype);
+      return ramp->base + idx_expr * ramp->stride;
+    }
+    if (const auto *bc = e.as<prim::BroadcastObj>()) {
+      return bc->value;
+    }
+    if (const auto *cast = e.as<prim::CastObj>()) {
+      if (auto inner = scalarize(cast->value)) {
+        PrimType dst_elem = tl::ElementOf(cast->ty.as_or_throw<PrimType>());
+        return inner.value().ty() == dst_elem
+                   ? inner.value()
+                   : prim::cast(inner.value(), dst_elem);
+      }
+      return std::nullopt;
+    }
+    if (const auto *add = e.as<prim::AddObj>()) {
+      auto lhs = scalarize(add->a);
+      auto rhs = scalarize(add->b);
+      if (lhs.has_value() && rhs.has_value()) {
+        PrimType elem_ty = tl::ElementOf(e.ty());
+        PrimExpr l = lhs.value().ty() == elem_ty
+                         ? lhs.value()
+                         : prim::cast(lhs.value(), elem_ty);
+        PrimExpr r = rhs.value().ty() == elem_ty
+                         ? rhs.value()
+                         : prim::cast(rhs.value(), elem_ty);
+        return l + r;
+      }
+      return std::nullopt;
+    }
+    if (const auto *sub = e.as<prim::SubObj>()) {
+      auto lhs = scalarize(sub->a);
+      auto rhs = scalarize(sub->b);
+      if (lhs.has_value() && rhs.has_value()) {
+        PrimType elem_ty = tl::ElementOf(e.ty());
+        PrimExpr l = lhs.value().ty() == elem_ty
+                         ? lhs.value()
+                         : prim::cast(lhs.value(), elem_ty);
+        PrimExpr r = rhs.value().ty() == elem_ty
+                         ? rhs.value()
+                         : prim::cast(rhs.value(), elem_ty);
+        return l - r;
+      }
+      return std::nullopt;
+    }
+    return std::nullopt;
+  };
+  auto res = scalarize(expr);
+  if (!res.has_value()) {
+    return {expr, std::nullopt};
+  }
+  return {res.value(), lane_binding};
+}
+
+PrimExpr ScalarizeVectorIndex(const PrimExpr &expr, const std::string &var_name,
+                              tl::AnalyzerContext &analyzer) {
+  auto [scalar, binding] = ScalarizeVectorIndexWithRange(expr, var_name);
+  if (binding.has_value()) {
+    analyzer.Bind(binding.value().first, binding.value().second);
+  }
+  return scalar;
+}
+
+sym::IntSet VectorIndexToIntSet(const PrimExpr &physical_index) {
+  if (physical_index.ty().IsScalar()) {
+    return sym::IntSet::SinglePoint(physical_index);
+  }
+  auto [scalar, binding] =
+      ScalarizeVectorIndexWithRange(physical_index, "_vec_lane");
+  if (scalar.ty().IsScalar()) {
+    if (binding.has_value()) {
+      ffi::Map<Var, sym::IntSet> dom_map;
+      dom_map.Set(binding.value().first,
+                  sym::IntSet::FromRange(binding.value().second));
+      return sym::EvalSet(scalar, dom_map);
+    }
+    return sym::IntSet::SinglePoint(scalar);
+  }
+  return sym::IntSet::Vector(physical_index);
 }
 
 bool IsGlobalScope(const MemoryScope &scope) {
@@ -861,36 +973,22 @@ struct TileLangThreadSyncPlanner : public ConstrVisitor {
         !decl_call->args.empty()) {
       ptr_expr = decl_call->args[0];
     }
-    if (const auto *call = ptr_expr.as<CallObj>()) {
-      if ((call->op.same_as(tirx::ptr_byte_offset_op()) ||
-           call->op.same_as(tirx::handle_add_byte_offset_op())) &&
-          call->args.size() == 2U) {
-        auto base = GetBufferDataVar(call->args[0]);
-        if (!base.has_value()) {
-          return;
-        }
-        PrimExpr byte_offset = call->args[1].as_or_throw<PrimExpr>();
-        if (auto base_it =
-                shared_memory_alias_byte_offsets_.find(base.value().get());
-            base_it != shared_memory_alias_byte_offsets_.end()) {
-          PrimExpr base_off = base_it->second;
-          if (base_off.ty() != byte_offset.ty()) {
-            base_off = prim::cast(base_off, byte_offset.ty());
-          }
-          byte_offset = byte_offset + base_off;
-        }
-        shared_memory_alias_byte_offsets_.insert_or_assign(alias_var.get(),
-                                                           byte_offset);
-        return;
-      }
+    UnpackedPointerExpr unpacked = UnpackPointerExpr(ptr_expr);
+    if (!unpacked.var.has_value()) {
+      return;
     }
-    if (auto base = GetBufferDataVar(ptr_expr); base.has_value()) {
-      if (auto base_it =
-              shared_memory_alias_byte_offsets_.find(base.value().get());
-          base_it != shared_memory_alias_byte_offsets_.end()) {
-        shared_memory_alias_byte_offsets_.insert_or_assign(alias_var.get(),
-                                                           base_it->second);
+    auto base_it =
+        shared_memory_alias_byte_offsets_.find(unpacked.var.value().get());
+    if (unpacked.has_byte_offset) {
+      PrimExpr byte_offset = unpacked.byte_offset;
+      if (base_it != shared_memory_alias_byte_offsets_.end()) {
+        byte_offset = AddByteOffsets(base_it->second, byte_offset);
       }
+      shared_memory_alias_byte_offsets_.insert_or_assign(alias_var.get(),
+                                                         byte_offset);
+    } else if (base_it != shared_memory_alias_byte_offsets_.end()) {
+      shared_memory_alias_byte_offsets_.insert_or_assign(alias_var.get(),
+                                                         base_it->second);
     }
   }
 
@@ -991,7 +1089,7 @@ struct TileLangThreadSyncPlanner : public ConstrVisitor {
       PrimExpr physical_index =
           AddAliasElemOffset(tensor.get(), tensor.dtype(), index);
       e.buffer_indices.push_back(physical_index);
-      e.touched.push_back(sym::IntSet::Vector(physical_index));
+      e.touched.push_back(VectorIndexToIntSet(physical_index));
     }
     e.type = type;
     e.scope = scope;
@@ -1351,7 +1449,7 @@ struct TileLangThreadSyncPlanner : public ConstrVisitor {
           for (const PrimExpr &index : load->indices) {
             PrimExpr physical_index =
                 AddAliasElemOffset(tensor.get(), dtype, index);
-            e.touched.push_back(sym::IntSet::Vector(physical_index));
+            e.touched.push_back(VectorIndexToIntSet(physical_index));
           }
           e.is_pointer_access = true;
           e.is_atomic = (atomic_dst_ptr_depth_ > 0);
@@ -1512,6 +1610,8 @@ struct TileLangThreadSyncPlanner : public ConstrVisitor {
           e.buffer = buffer_var;
           if (tv_it != tensor_vars_.end()) {
             e.tensor_var = tv_it->second;
+          } else if (auto tv = buffer_var.as<TensorVar>()) {
+            e.tensor_var = tv.value();
           }
           e.buffer_ranges = std::move(buffer_ranges);
           e.is_pointer_access = true;
@@ -1969,20 +2069,10 @@ private:
       curr_indice_bytes = analyzer.Simplify(
           detail::SubstituteVarsInPrimExpr(curr_indice_bytes, curr_sub));
 
-      if (const auto *prev_ramp = prev_indice_bytes.as<prim::RampObj>()) {
-        PrimType prev_index_dtype = prev_ramp->base.ty();
-        PrimVar prev_idx("prev_idx", prev_index_dtype);
-        analyzer.Bind(prev_idx, Range::FromMinExtent(MakeZero(prev_index_dtype),
-                                                     prev_ramp->lanes));
-        prev_indice_bytes = prev_ramp->base + prev_idx * prev_ramp->stride;
-      }
-      if (const auto *curr_ramp = curr_indice_bytes.as<prim::RampObj>()) {
-        PrimType curr_index_dtype = curr_ramp->base.ty();
-        PrimVar curr_idx("curr_idx", curr_index_dtype);
-        analyzer.Bind(curr_idx, Range::FromMinExtent(MakeZero(curr_index_dtype),
-                                                     curr_ramp->lanes));
-        curr_indice_bytes = curr_ramp->base + curr_idx * curr_ramp->stride;
-      }
+      prev_indice_bytes = analyzer.Simplify(
+          ScalarizeVectorIndex(prev_indice_bytes, "prev_idx", analyzer));
+      curr_indice_bytes = analyzer.Simplify(
+          ScalarizeVectorIndex(curr_indice_bytes, "curr_idx", analyzer));
 
       if (prev_indice_bytes.ty().IsScalar() &&
           curr_indice_bytes.ty().IsScalar()) {
@@ -2064,10 +2154,61 @@ private:
   int warp_size_;
 };
 
+struct RegionScopedThreadSyncMutator : public StmtExprMutator {
+  std::string target_block_name;
+  MemoryScope scope;
+  int warp_size;
+  std::vector<TensorVar> outer_tensors;
+
+  RegionScopedThreadSyncMutator(std::string target_block_name,
+                                MemoryScope scope, int warp_size,
+                                std::vector<TensorVar> params)
+      : target_block_name(std::move(target_block_name)),
+        scope(std::move(scope)), warp_size(warp_size),
+        outer_tensors(std::move(params)) {}
+
+  ffi::UnchangedOr<Stmt> Mutate_(const BindObj *op,
+                                 InplaceMode inplace_mode) final {
+    if (auto tv = op->var.as<TensorVar>()) {
+      outer_tensors.push_back(tv.value());
+    }
+    return StmtExprMutator::Mutate_(op, inplace_mode);
+  }
+
+  ffi::UnchangedOr<Stmt> Mutate_(const RegionStmtObj *op,
+                                 InplaceMode inplace_mode) final {
+    if (op->op.same_as(tl::region_op::code_block()) && op->attrs.defined()) {
+      if (auto name_opt = op->attrs->dict.Get(tl::kBlockNameAttr)) {
+        if (auto name = name_opt.value().try_cast<ffi::String>();
+            name.has_value() && name.value() == target_block_name) {
+          auto planner =
+              ffi::make_object<TileLangThreadSyncPlanner>(scope, warp_size);
+          for (const TensorVar &tv : outer_tensors) {
+            planner->RegisterTensorVar(tv);
+          }
+          Stmt body = op->body;
+          planner->Visit(body);
+          auto inserter = ffi::make_object<ThreadSyncInserter>(
+              scope, planner->syncs_inserted_);
+          body = inserter->Apply(std::move(body));
+          SeqStmt seq = body.as<SeqStmt>().value_or(SeqStmt({std::move(body)}));
+          if (seq.same_as(op->body)) {
+            return ffi::Unchanged();
+          }
+          return Stmt(RegionStmt(op->op, op->args, op->body_params, op->attrs,
+                                 std::move(seq), op->result_vars, op->loc));
+        }
+      }
+    }
+    return StmtExprMutator::Mutate_(op, inplace_mode);
+  }
+};
+
 } // namespace
 
 tirx::Function TileLangThreadSync(tirx::Function func,
-                                  const std::vector<MemoryScope> &sync_scopes) {
+                                  const std::vector<MemoryScope> &sync_scopes,
+                                  const ThreadSyncOptions &opts) {
   if (sync_scopes.empty()) {
     return func;
   }
@@ -2078,6 +2219,19 @@ tirx::Function TileLangThreadSync(tirx::Function func,
         target.value()->GetAttr<int64_t>("thread_warp_size").value_or(32));
   }
   for (const MemoryScope &sync_scope : sync_scopes) {
+    if (!opts.region_block_name.empty()) {
+      std::vector<TensorVar> params;
+      for (const Var &param : func->params) {
+        if (auto tv = param.as<TensorVar>()) {
+          params.push_back(tv.value());
+        }
+      }
+      auto mutator = ffi::make_object<RegionScopedThreadSyncMutator>(
+          opts.region_block_name, sync_scope, warp_size, std::move(params));
+      stmt =
+          mutator->Mutate(stmt, InplaceMode::kDisallow).ValueOrUnchanged(stmt);
+      continue;
+    }
     if (IsStaticSharedScope(sync_scope)) {
       auto wait_inserter =
           ffi::make_object<ThreadSyncAfterWaitGroupInserter>(sync_scope);
@@ -2096,8 +2250,10 @@ tirx::Function TileLangThreadSync(tirx::Function func,
         sync_scope, planner->syncs_inserted_);
     stmt = inserter->Apply(std::move(stmt));
   }
-  func.CopyOnWrite()->body =
-      ThreadPartialSyncRewriter::Rewrite(std::move(stmt), warp_size);
+  if (opts.enable_partial_sync) {
+    stmt = ThreadPartialSyncRewriter::Rewrite(std::move(stmt), warp_size);
+  }
+  func.CopyOnWrite()->body = std::move(stmt);
   return func;
 }
 

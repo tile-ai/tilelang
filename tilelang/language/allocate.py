@@ -53,10 +53,19 @@ def _with_span(buffer: Var) -> Var:
     return buffer
 
 
-def _alloc_tensor_var(shape: ShapeType, dtype: DType, scope: str) -> Var:
+def _alloc_tensor_var(
+    shape: ShapeType,
+    dtype: DType,
+    scope: str,
+    *,
+    annotations: dict | None = None,
+) -> Var:
     """Allocate a TIRx TensorVar with logical dtype tag recording."""
     storage_dtype, tag = split_storage_dtype_and_tag(dtype)
-    res = T_ib.alloc_tensor(ty_args=[tirx.TensorType(shape, storage_dtype, scope=scope)])
+    res = T_ib.alloc_tensor(
+        ty_args=[tirx.TensorType(shape, storage_dtype, scope=scope)],
+        annotations=annotations,
+    )
     tensor = res.value if isinstance(res, AlreadyEmitted) else res
     record_tensor_dtype_tag(tensor, tag)
     return _with_span(tensor)
@@ -85,18 +94,19 @@ def alloc_shared(shape: ShapeType, dtype: DType, scope: str = "shared.dyn") -> V
     return _alloc_tensor_var(shape, dtype, scope=scope)
 
 
-def alloc_local(shape: ShapeType, dtype: DType, scope: str = "local") -> Var:
+def alloc_local(shape: ShapeType, dtype: DType, scope: str = "local", *, annotations: dict | None = None) -> Var:
     """Allocate a local memory buffer for thread-private storage.
 
     Args:
         shape (tuple): The shape of the buffer to allocate
         dtype (DType): The data type of the buffer (e.g., 'float32', 'int32')
         scope (str, optional): The memory scope. Defaults to "local"
+        annotations (dict, optional): Optional ``tirx.alloc_tensor`` annotations.
 
     Returns:
         Var: A TIRx TensorVar allocated in local memory
     """
-    return _alloc_tensor_var(shape, dtype, scope=scope)
+    return _alloc_tensor_var(shape, dtype, scope=scope, annotations=annotations)
 
 
 def alloc_fragment(shape: ShapeType, dtype: DType, scope: str = "local.fragment") -> Var:
@@ -113,7 +123,7 @@ def alloc_fragment(shape: ShapeType, dtype: DType, scope: str = "local.fragment"
     return _alloc_tensor_var(shape, dtype, scope=scope)
 
 
-def alloc_var(dtype: DType, init: Expr | int | float | None = None) -> Var:
+def alloc_var(dtype: DType, init: Expr | int | float | None = None, *, annotations: dict | None = None) -> Var:
     """Allocate a single-element variable buffer in ``local.var`` scope.
 
     Args:
@@ -144,7 +154,7 @@ def alloc_var(dtype: DType, init: Expr | int | float | None = None) -> Var:
     if is_handle:
         dtype = _dtypes.uint64
 
-    buffer = _alloc_tensor_var([1], dtype, scope="local.var")
+    buffer = _alloc_tensor_var([1], dtype, scope="local.var", annotations=annotations)
     if is_handle:
         record_tensor_dtype_tag(buffer, "handle")
     if init is not None:

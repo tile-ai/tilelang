@@ -66,8 +66,34 @@ def _buffer(name, size=512, scope="shared.l1"):
     return tirx.Var(name, tirx.TensorType((size // 4,), "uint32", scope))
 
 
+def _decl_byte_offsets(after):
+    analyzer = tvm_tirx.sym.Analyzer()
+    offsets = {}
+    for b in nodes(after, ir.Bind):
+        if isinstance(b.value, ir.Call) and isinstance(b.value.op, ir.Op) and b.value.op.name == "tirx.decl_tensor":
+            ptr = b.value.args[0]
+            total = 0
+            while isinstance(ptr, ir.Call) and isinstance(ptr.op, ir.Op):
+                if ptr.op.name == "tirx.ptr_byte_offset":
+                    total += int(analyzer.simplify(ptr.args[1]))
+                    ptr = ptr.args[0]
+                elif ptr.op.name == "tirx.tensor_data_ptr":
+                    ptr = ptr.args[0]
+                    break
+                else:
+                    break
+            if isinstance(ptr, ir.Var) and ptr in offsets:
+                total += offsets[ptr]
+            offsets[b.var] = total
+    return offsets
+
+
 def _store_offsets(after):
-    return [int(tvm_tirx.sym.Analyzer().simplify(store.indices[0])) * 4 for store in nodes(after, ir.TensorStore)]
+    decl_offsets = _decl_byte_offsets(after)
+    return [
+        decl_offsets.get(store.dest, 0) + int(tvm_tirx.sym.Analyzer().simplify(store.indices[0])) * 4
+        for store in nodes(after, ir.TensorStore)
+    ]
 
 
 @pytest.mark.parametrize("scope,alignment,capacity", SCOPES)
@@ -261,3 +287,61 @@ def test_ub_placement_honors_released_ub_reserves():
             )
             with pytest.raises(RuntimeError, match="capacity of 253952 bytes"):
                 transform.MergeUBAllocations()(pto_before)
+
+
+def test_pto_codegen_preserves_nonzero_merged_l1_l0_ub_addresses():
+    """PTO codegen preserves non-zero offset-bound decl_tensor bases across L1, L0, and UB."""
+    import tilelang
+
+    @T.prim_func
+    def main(
+        A: T.Tensor((16, 16), "bfloat16"),
+        B: T.Tensor((16, 16), "bfloat16"),
+        C: T.Tensor((16, 16), "float32"),
+    ):
+        with T.Kernel(1):
+            a_l1 = T.alloc_l1((16, 16), "bfloat16")
+            b_l1 = T.alloc_l1((16, 16), "bfloat16")
+            a_l0 = T.alloc_l0a((16, 16), "bfloat16")
+            b_l0 = T.alloc_l0b((16, 16), "bfloat16")
+            c_l0 = T.alloc_l0c((16, 16), "float32")
+            ub0 = T.alloc_shared((16, 16), "float32")
+            ub1 = T.alloc_shared((16, 16), "float32")
+            T.annotate_buffer_versions(
+                {
+                    a_l1: 1,
+                    b_l1: 1,
+                    a_l0: 1,
+                    b_l0: 1,
+                    c_l0: 1,
+                    ub0: 1,
+                    ub1: 1,
+                }
+            )
+            T.annotate_buffer_addresses(
+                {
+                    a_l1: 1024,
+                    b_l1: 4096,
+                    a_l0: 512,
+                    b_l0: 1024,
+                    c_l0: 2048,
+                    ub0: 256,
+                    ub1: 2048,
+                }
+            )
+            T.copy(A, a_l1)
+            T.copy(B, b_l1)
+            T.copy(a_l1, a_l0)
+            T.copy(b_l1, b_l0)
+            T.gemm(a_l0, b_l0, c_l0, transpose_B=True, clear_accum=True)
+            T.copy(c_l0, ub0)
+            T.copy(ub0, C)
+            T.copy(C, ub1)
+            T.copy(ub1, C)
+
+    source = tilelang.lower(main, target="pto").kernel_source
+    assert "pto.const(1024, dtype=pto.int64)" in source, source
+    assert "pto.const(4096, dtype=pto.int64)" in source, source
+    assert "pto.const(512, dtype=pto.int64)" in source, source
+    assert "pto.const(2048, dtype=pto.int64)" in source, source
+    assert "pto.const(256, dtype=pto.int64)" in source, source

@@ -50,6 +50,7 @@
 #include "cuda/op/builtin.h"
 #include "cuda/target_utils.h"
 #include "loop_partition.h"
+#include "lower_tile_op.h"
 #include "op/tl_ops.h"
 #include "support/analyzer_context.h"
 #include "support/check.h"
@@ -217,16 +218,22 @@ public:
   using StmtExprMutator::Mutate;
   using StmtExprMutator::Mutate_;
 
-  explicit RemapBufferRewriter(Map<TensorVar, TensorVar> buffer_remap)
-      : remap_(std::move(buffer_remap)) {}
+  RemapBufferRewriter(Map<TensorVar, TensorVar> buffer_remap,
+                      const LowerTileOpHooks *hooks)
+      : remap_(std::move(buffer_remap)), hooks_(hooks) {
+    for (const auto &[old_tv, new_tv] : remap_) {
+      var_remap_.Set(old_tv, new_tv);
+    }
+  }
 
   static SeqStmt Substitute(const SeqStmt &stmt,
-                            Map<TensorVar, TensorVar> buffer_remap) {
+                            Map<TensorVar, TensorVar> buffer_remap,
+                            const LowerTileOpHooks *hooks) {
     if (buffer_remap.empty()) {
       return stmt;
     }
     auto substituter =
-        ffi::make_object<RemapBufferRewriter>(std::move(buffer_remap));
+        ffi::make_object<RemapBufferRewriter>(std::move(buffer_remap), hooks);
     return substituter->Mutate(stmt, InplaceMode::kDisallow)
         .ValueOrUnchanged(stmt);
   }
@@ -238,6 +245,17 @@ private:
                             .ValueOrUnchanged(GetRef<Stmt>(op))
                             .as_or_throw<RegionStmt>();
     if (!region->attrs.defined()) {
+      return region.get() == op ? UnchangedOr<Stmt>(Unchanged())
+                                : UnchangedOr<Stmt>(std::move(region));
+    }
+
+    if (hooks_ && hooks_->remap_storage_attrs) {
+      Map<String, Any> dict = region->attrs->dict;
+      if (hooks_->remap_storage_attrs(&dict, var_remap_, nullptr, false)) {
+        return RegionStmt(region->op, region->args, region->body_params,
+                          DictAttrs(std::move(dict)), region->body,
+                          region->result_vars, region->loc);
+      }
       return region.get() == op ? UnchangedOr<Stmt>(Unchanged())
                                 : UnchangedOr<Stmt>(std::move(region));
     }
@@ -267,6 +285,8 @@ private:
   }
 
   Map<TensorVar, TensorVar> remap_;
+  Map<Var, Var> var_remap_;
+  const LowerTileOpHooks *hooks_;
 };
 
 /*!
@@ -334,23 +354,32 @@ public:
   using StmtExprMutator::Mutate;
   using StmtExprMutator::Mutate_;
 
-  LowerTileOpPass(AnalyzerContext *analyzer, Target target)
-      : analyzer_(analyzer), target_(std::move(target)) {}
+  LowerTileOpPass(AnalyzerContext *analyzer, Target target,
+                  const LowerTileOpHooks *hooks)
+      : analyzer_(analyzer), target_(std::move(target)), hooks_(hooks) {}
 
-  static tirx::Function Substitute(tirx::Function f) {
+  static tirx::Function Substitute(tirx::Function f,
+                                   const LowerTileOpHooks &hooks) {
     auto target = f->GetAttr<Target>(tvm::attr::kTarget);
     ICHECK(target.has_value())
         << "LowerTileOpPass: Require the target attribute";
 
     AnalyzerContext analyzer;
     auto substituter =
-        ffi::make_object<LowerTileOpPass>(&analyzer, target.value());
+        ffi::make_object<LowerTileOpPass>(&analyzer, target.value(), &hooks);
+
+    if (hooks.on_start) {
+      hooks.on_start(f);
+    }
 
     // Register tensor parameters for lookup and global-layout view binding.
     for (const Var &param : f->params) {
       if (auto tv = param.as<TensorVar>()) {
         substituter->buffer_map_.insert({tv.value(), tv.value()});
         substituter->func_param_tensors_.insert(tv.value().get());
+        if (hooks.on_tensor_bind) {
+          hooks.on_tensor_bind(tv.value(), std::nullopt);
+        }
       }
     }
 
@@ -358,28 +387,43 @@ public:
     if (auto tags_opt = f->GetAttr<Map<Var, String>>(kDtypeTagsAttr)) {
       substituter->dtype_tags_ = tags_opt.value();
     }
-    if (auto raw_cluster = f->attrs->dict.Get("cluster_dims")) {
-      if (auto sz = TryExtractClusterSize(raw_cluster.value())) {
-        substituter->cluster_size_ = *sz;
+    if (f->attrs.defined()) {
+      if (auto raw_cluster = f->attrs->dict.Get("cluster_dims")) {
+        if (auto sz = TryExtractClusterSize(raw_cluster.value())) {
+          substituter->cluster_size_ = *sz;
+        }
       }
     }
+    substituter->PreCollectTensors(f->body);
 
     SeqStmt body = substituter->Mutate(f->body, InplaceMode::kDisallow)
                        .ValueOrUnchanged(f->body);
     for (const auto &[k, v] : substituter->buffer_remap_) {
       substituter->all_buffer_remap_.Set(k, v);
     }
-    body =
-        RemapBufferRewriter::Substitute(body, substituter->all_buffer_remap_);
+    body = RemapBufferRewriter::Substitute(body, substituter->all_buffer_remap_,
+                                           &hooks);
     body = LayoutRemapRewriter::Substitute(body, substituter->layout_remap_);
     f.CopyOnWrite()->body = std::move(body);
 
-    // Keep Function-level tl.dtype_tags synchronized with remapped TensorVars.
-    if (auto tags_opt = f->GetAttr<Map<Var, String>>(kDtypeTagsAttr);
-        tags_opt.has_value() && !substituter->all_buffer_remap_.empty()) {
-      Map<Var, String> remapped_tags =
-          RemapVarKeyedMap(tags_opt.value(), substituter->all_buffer_remap_);
-      f = WithAttr(std::move(f), kDtypeTagsAttr, std::move(remapped_tags));
+    // Keep Function-level attrs synchronized with remapped TensorVars.
+    if (!substituter->all_buffer_remap_.empty() && f->attrs.defined()) {
+      if (hooks.remap_storage_attrs) {
+        Map<Var, Var> storage_remap;
+        for (const auto &[old_tv, new_tv] : substituter->all_buffer_remap_) {
+          storage_remap.Set(old_tv, new_tv);
+        }
+        Map<String, Any> dict = f->attrs->dict;
+        if (hooks.remap_storage_attrs(&dict, storage_remap,
+                                      &substituter->func_param_tensors_,
+                                      /*is_kernel_root=*/false)) {
+          f.CopyOnWrite()->attrs = DictAttrs(std::move(dict));
+        }
+      } else if (auto tags_opt = f->GetAttr<Map<Var, String>>(kDtypeTagsAttr)) {
+        Map<Var, String> remapped_tags =
+            RemapVarKeyedMap(tags_opt.value(), substituter->all_buffer_remap_);
+        f = WithAttr(std::move(f), kDtypeTagsAttr, std::move(remapped_tags));
+      }
     }
 
     // Record whether TMA was actually used as a Function attribute so later
@@ -437,6 +481,14 @@ private:
                                   call->op.same_as(tirx::decl_tensor_op()))) {
             if (auto tv = bind->var.as<TensorVar>()) {
               buffer_map_.insert({tv.value(), tv.value()});
+              if (hooks_->on_tensor_bind) {
+                Optional<Expr> ptr_arg =
+                    (call->op.same_as(tirx::decl_tensor_op()) &&
+                     !call->args.empty())
+                        ? Optional<Expr>(call->args[0])
+                        : std::nullopt;
+                hooks_->on_tensor_bind(tv.value(), ptr_arg);
+              }
             }
           }
           return ffi::WalkResult::Advance();
@@ -491,16 +543,27 @@ private:
       Optional<PrimVar> prev_thread_binding = thread_binding_;
       size_t prev_thread_block_size = thread_block_size_;
       PrimExpr extent = op->args[1].as_or_throw<PrimExpr>();
+      PrimVar bound_var = op->body_params[0].as_or_throw<PrimVar>();
+      PrimVar prev_scope_var{ffi::UnsafeInit{}};
+      Range prev_scope_bounds{ffi::UnsafeInit{}};
+      bool updated_region_scope = false;
 
       if (op->op.same_as(tirx::launch_thread_op())) {
         if (const auto *tag_imm = op->args[0].as<StringImmObj>()) {
           ICHECK_NE(tag_imm->value.size(), 0U);
           if (tag_imm->value == "threadIdx.x") {
-            thread_binding_ = op->body_params[0].as<PrimVar>();
-            auto ext_val = AsConstInt(extent);
-            ICHECK(ext_val.has_value())
-                << "threadIdx.x launch extent must be constant, got " << extent;
-            thread_block_size_ = static_cast<size_t>(*ext_val);
+            thread_binding_ = bound_var;
+            if (auto ext_val = AsConstInt(extent)) {
+              thread_block_size_ = static_cast<size_t>(*ext_val);
+            }
+            if (!region_thread_scope_stack_.empty()) {
+              updated_region_scope = true;
+              prev_scope_var = region_thread_scope_stack_.back().first;
+              prev_scope_bounds = region_thread_scope_stack_.back().second;
+              region_thread_scope_stack_.back().first = bound_var;
+              region_thread_scope_stack_.back().second =
+                  Range::FromMinExtent(MakeZero(extent.ty()), extent);
+            }
           }
         }
       }
@@ -510,6 +573,10 @@ private:
                       Range::FromMinExtent(MakeZero(extent.ty()), extent),
                       /*allow_override=*/true);
       auto res = StmtExprMutator::Mutate_(op, inplace_mode);
+      if (updated_region_scope) {
+        region_thread_scope_stack_.back().first = prev_scope_var;
+        region_thread_scope_stack_.back().second = prev_scope_bounds;
+      }
       thread_binding_ = std::move(prev_thread_binding);
       thread_block_size_ = prev_thread_block_size;
       return res;
@@ -517,14 +584,26 @@ private:
 
     DictAttrs attrs = op->attrs.defined() ? op->attrs : DictAttrs();
     const bool is_kernel_root = IsKernelRootRegion(op);
-    const bool has_region_meta = attrs->dict.count(attr::kLayoutMap) ||
+    if (is_kernel_root && hooks_->validate_kernel_root) {
+      hooks_->validate_kernel_root(op);
+    }
+    std::optional<std::pair<PrimVar, Range>> region_scope;
+    if (hooks_->get_region_thread_scope) {
+      region_scope = hooks_->get_region_thread_scope(op);
+    }
+    const bool has_region_meta = region_scope.has_value() ||
+                                 attrs->dict.count(attr::kLayoutMap) ||
                                  attrs->dict.count(attr::kSafeValueMap) ||
-                                 attrs->dict.count(kDtypeTagsAttr);
+                                 attrs->dict.count(kDtypeTagsAttr) ||
+                                 attrs->dict.count("cluster_dims") ||
+                                 (hooks_->has_backend_region_meta &&
+                                  hooks_->has_backend_region_meta(attrs));
     if (!is_kernel_root && !has_region_meta) {
       return StmtExprMutator::Mutate_(op, inplace_mode);
     }
 
     // Save enclosing scope state.
+    auto scope = analyzer_->WithScope();
     Map<String, Any> previous_block_annotations = block_annotations_;
     Map<Var, PrimExpr> previous_safe_value_map = safe_value_map_;
     Map<Var, String> previous_dtype_tags = dtype_tags_;
@@ -532,6 +611,14 @@ private:
     Map<TensorVar, TensorVar> previous_buffer_remap = buffer_remap_;
     auto previous_buffer_map = buffer_map_;
     int previous_cluster_size = cluster_size_;
+
+    bool pushed_region_scope = false;
+    Optional<PrimVar> saved_thread_var;
+    if (region_scope.has_value()) {
+      saved_thread_var = thread_binding_;
+      region_thread_scope_stack_.push_back(std::move(*region_scope));
+      pushed_region_scope = true;
+    }
 
     if (is_kernel_root) {
       block_annotations_ = attrs->dict;
@@ -556,9 +643,10 @@ private:
     // Merge tl.dtype_tags from region attrs and propagate to
     // block_annotations_.
     if (auto tags_opt = attrs->dict.Get(kDtypeTagsAttr)) {
-      auto region_tags = tags_opt.value().as_or_throw<Map<Var, String>>();
-      for (const auto &[var, tag] : region_tags) {
-        dtype_tags_.Set(var, tag);
+      if (auto region_tags = tags_opt.value().try_cast<Map<Var, String>>()) {
+        for (const auto &[var, tag] : region_tags.value()) {
+          dtype_tags_.Set(var, tag);
+        }
       }
     }
     if (!dtype_tags_.empty()) {
@@ -570,7 +658,17 @@ private:
     DictAttrs new_attrs = attrs;
     bool attrs_updated = false;
     if (auto lm_opt = attrs->dict.Get(attr::kLayoutMap)) {
-      LayoutMap layout_map = lm_opt.value().as_or_throw<LayoutMap>();
+      LayoutMap layout_map;
+      if (auto lm_tv = lm_opt.value().try_cast<LayoutMap>()) {
+        layout_map = lm_tv.value();
+      } else if (auto lm_var = lm_opt.value().try_cast<Map<Var, Layout>>()) {
+        for (const auto &[var, layout] : lm_var.value()) {
+          layout_map.Set(var.as_or_throw<TensorVar>(), layout);
+        }
+      } else {
+        LOG(FATAL) << "Expected kLayoutMap to be Map<TensorVar, Layout>, got "
+                   << lm_opt.value().GetTypeKey();
+      }
       LayoutMap remapped_region_layout_map;
       for (const auto &[buffer, layout] : layout_map) {
         buffer_map_.insert({buffer, buffer});
@@ -596,14 +694,12 @@ private:
       }
     }
 
-    // Extract cluster_size from cluster_dims annotation and manage workspace
-    // collection frames only for kernel_root scopes.
-    if (is_kernel_root) {
-      if (auto cluster_opt = attrs->dict.Get("cluster_dims")) {
-        if (auto sz = TryExtractClusterSize(cluster_opt.value())) {
-          cluster_size_ = *sz;
-        }
+    if (auto cluster_opt = attrs->dict.Get("cluster_dims")) {
+      if (auto sz = TryExtractClusterSize(cluster_opt.value())) {
+        cluster_size_ = *sz;
       }
+    }
+    if (is_kernel_root) {
       workspace_stack_.emplace_back();
     }
 
@@ -664,6 +760,32 @@ private:
       }
     }
 
+    if (hooks_->post_process_region_attrs) {
+      Map<String, Any> dict = new_attrs->dict;
+      if (hooks_->post_process_region_attrs(&dict)) {
+        new_attrs = DictAttrs(std::move(dict));
+        attrs_updated = true;
+      }
+    }
+
+    if (hooks_->remap_storage_attrs && !var_remap_.empty()) {
+      Map<Var, Var> storage_remap;
+      for (const auto &[old_var, new_tv] : var_remap_) {
+        storage_remap.Set(old_var, new_tv);
+      }
+      Map<String, Any> dict = new_attrs->dict;
+      if (hooks_->remap_storage_attrs(&dict, storage_remap,
+                                      &func_param_tensors_, is_kernel_root)) {
+        new_attrs = DictAttrs(std::move(dict));
+        attrs_updated = true;
+      }
+    }
+
+    if (pushed_region_scope) {
+      region_thread_scope_stack_.pop_back();
+      thread_binding_ = saved_thread_var;
+    }
+
     for (const auto &[k, v] : buffer_remap_) {
       all_buffer_remap_.Set(k, v);
     }
@@ -707,13 +829,29 @@ private:
         analyzer_->Simplify(offset.value_or(MakeZero(indices[0].ty())));
     Array<PrimExpr> multi_dim_indices;
     for (int i = static_cast<int>(old_shape.size()) - 1; i >= 0; --i) {
+      PrimExpr dim = old_shape[i];
+      if (dim.ty() != remaining_offset.ty()) {
+        dim = prim::cast(dim, remaining_offset.ty());
+      }
       multi_dim_indices.insert(multi_dim_indices.begin(),
-                               tvm::floormod(remaining_offset, old_shape[i]));
-      remaining_offset = tvm::floordiv(remaining_offset, old_shape[i]);
+                               tvm::floormod(remaining_offset, dim));
+      remaining_offset = tvm::floordiv(remaining_offset, dim);
     }
     for (size_t i = 0; i < indices.size(); ++i) {
-      multi_dim_indices.Set(
-          i, analyzer_->Simplify(indices[i] + multi_dim_indices[i]));
+      PrimExpr idx = indices[i];
+      PrimExpr m = multi_dim_indices[i];
+      if (m.ty() != idx.ty()) {
+        m = prim::cast(m, idx.ty());
+      }
+      multi_dim_indices.Set(i, analyzer_->Simplify(idx + m));
+    }
+    const Array<PrimVar> input_vars = layout->InputVars();
+    for (size_t i = 0; i < multi_dim_indices.size(); ++i) {
+      if (i < input_vars.size() &&
+          multi_dim_indices[i].ty() != input_vars[i].ty()) {
+        multi_dim_indices.Set(
+            i, prim::cast(multi_dim_indices[i], input_vars[i].ty()));
+      }
     }
     return layout->Forward(multi_dim_indices);
   }
@@ -728,6 +866,10 @@ private:
     const auto *ptr = orig_ty.as<PtrTypeObj>();
     if (!ptr) {
       return orig_ty;
+    }
+    if (auto elem = ptr->element_type.as<PrimType>();
+        elem.has_value() && elem->IsVoid()) {
+      return new_tv.ty()->DataPtrType();
     }
     if (ffi::StructuralEqual()(orig_ty, old_tv.ty()->DataPtrType())) {
       return new_tv.ty()->DataPtrType();
@@ -899,14 +1041,30 @@ private:
         Array<PrimExpr> indices = load->indices;
         Array<PrimExpr> old_shape = buf.shape();
 
+        auto mutate_prim = [this](const PrimExpr &e) -> PrimExpr {
+          return this->Mutate(e, InplaceMode::kDisallow).ValueOrUnchanged(e);
+        };
         TensorVar remap_key = FindRemapBuffer(buf).value_or(buf);
         Optional<Layout> layout = FindLayout(remap_key);
-        if (!layout.has_value() || !buffer_map_.count(remap_key)) {
-          return result;
-        }
-        if (buffer_remap_.count(remap_key) &&
-            buffer_remap_[remap_key].same_as(buf) && !remap_key.same_as(buf)) {
-          layout_remap_.Set(buf, layout.value());
+        bool already_remapped = buffer_remap_.count(remap_key) &&
+                                buffer_remap_[remap_key].same_as(buf) &&
+                                !remap_key.same_as(buf);
+        if (already_remapped || !layout.has_value() ||
+            !buffer_map_.count(remap_key)) {
+          if (already_remapped && layout.has_value()) {
+            layout_remap_.Set(buf, layout.value());
+          }
+          if (hooks_->try_rewrite_pitched_access_ptr) {
+            Type ret_ty = access_ptr_call->ty.as<PtrTypeObj>() != nullptr
+                              ? Type(buf.ty()->DataPtrType())
+                              : access_ptr_call->ty;
+            if (auto pitched = hooks_->try_rewrite_pitched_access_ptr(
+                    access_ptr_call, buf, indices, extent, rw_mask, ret_ty,
+                    analyzer_, mutate_prim)) {
+              result.rewritten = true;
+              result.expr = pitched.value();
+            }
+          }
           return result;
         }
 
@@ -939,12 +1097,21 @@ private:
 
         Array<PrimExpr> new_indices = RemapAccessIndices(
             indices, old_shape, new_shape, layout.value(), offset);
-        Array<Expr> new_args = {
-            TensorLoad(new_buffer, std::move(new_indices), load->loc), extent,
-            rw_mask};
         if (buffer_remap_.count(remap_key)) {
           layout_remap_.Set(new_buffer, layout.value());
         }
+        if (hooks_->try_rewrite_pitched_access_ptr) {
+          if (auto pitched = hooks_->try_rewrite_pitched_access_ptr(
+                  access_ptr_call, new_buffer, new_indices, extent, rw_mask,
+                  new_ret_ty, analyzer_, mutate_prim)) {
+            result.rewritten = true;
+            result.expr = pitched.value();
+            return result;
+          }
+        }
+        Array<Expr> new_args = {
+            TensorLoad(new_buffer, std::move(new_indices), load->loc), extent,
+            rw_mask};
         result.rewritten = true;
         result.expr = Call(new_ret_ty, access_ptr_call->op, std::move(new_args),
                            access_ptr_call->attrs, access_ptr_call->ty_args,
@@ -1009,10 +1176,18 @@ private:
         return result;
       }
 
+      PrimType access_dtype =
+          GetPtrElementPrimType(new_ret_ty).value_or(original_buffer.dtype());
+      if (access_dtype.IsVoid()) {
+        access_dtype = original_buffer.dtype();
+      }
+      int buffer_bits =
+          original_buffer.dtype().bits() * original_buffer.dtype().lanes();
+      int access_bits = access_dtype.bits() * access_dtype.lanes();
       PrimExpr elem_offset =
           unpacked.has_byte_offset
-              ? analyzer_->Simplify(ByteOffsetToElemOffset(
-                    unpacked.byte_offset, original_buffer.dtype()))
+              ? analyzer_->Simplify(
+                    ByteOffsetToElemOffset(unpacked.byte_offset, access_dtype))
               : MakeZero(original_buffer.ty()->DefaultIndexType());
       if (offset.has_value()) {
         elem_offset =
@@ -1020,15 +1195,73 @@ private:
       }
       Array<PrimExpr> old_shape = original_buffer.shape();
       Array<PrimExpr> new_shape = new_buffer.shape();
+      Layout access_layout = layout.value();
+      if (access_bits != buffer_bits) {
+        PrimExpr elements = MakeOne(elem_offset.ty());
+        for (const PrimExpr &ext_dim : old_shape) {
+          PrimExpr ext = ext_dim.ty() == elem_offset.ty()
+                             ? ext_dim
+                             : prim::cast(ext_dim, elem_offset.ty());
+          elements = elements * ext;
+        }
+        old_shape = {analyzer_->Simplify(
+            tvm::floordiv(elements * MakeConst(elem_offset.ty(), buffer_bits),
+                          MakeConst(elem_offset.ty(), access_bits)))};
+        access_layout = layout.value()->Reshape(old_shape, analyzer_,
+                                                IntImm::Int32(buffer_bits),
+                                                IntImm::Int32(access_bits));
+        new_shape = access_layout->OutputShape();
+      }
       Array<PrimExpr> zero_indices;
       zero_indices.reserve(old_shape.size());
       for (size_t i = 0; i < old_shape.size(); ++i) {
         zero_indices.push_back(MakeZero(elem_offset.ty()));
       }
       Array<PrimExpr> forward_indices = RemapAccessIndices(
-          zero_indices, old_shape, new_shape, layout.value(), elem_offset);
+          zero_indices, old_shape, new_shape, access_layout, elem_offset);
       if (buffer_remap_.count(remap_key)) {
         layout_remap_.Set(new_buffer, layout.value());
+      }
+
+      auto mutate_prim = [this](const PrimExpr &e) -> PrimExpr {
+        return this->Mutate(e, InplaceMode::kDisallow).ValueOrUnchanged(e);
+      };
+      if (hooks_->try_rewrite_pitched_access_ptr) {
+        if (auto pitched = hooks_->try_rewrite_pitched_access_ptr(
+                access_ptr_call, new_buffer, forward_indices, extent, rw_mask,
+                new_ret_ty, analyzer_, mutate_prim)) {
+          result.rewritten = true;
+          result.expr = pitched.value();
+          return result;
+        }
+      }
+
+      if (access_bits != buffer_bits) {
+        PrimExpr new_offset = MakeZero(elem_offset.ty());
+        PrimExpr stride_offset = MakeOne(elem_offset.ty());
+        for (int i = static_cast<int>(new_shape.size()) - 1; i >= 0; --i) {
+          PrimExpr fi = forward_indices[i];
+          if (fi.ty() != new_offset.ty()) {
+            fi = prim::cast(fi, new_offset.ty());
+          }
+          PrimExpr ns = new_shape[i];
+          if (ns.ty() != stride_offset.ty()) {
+            ns = prim::cast(ns, stride_offset.ty());
+          }
+          new_offset = new_offset + fi * stride_offset;
+          stride_offset = stride_offset * ns;
+        }
+        PrimExpr new_byte_off = analyzer_->Simplify(ElemOffsetToByteOffset(
+            analyzer_->Simplify(new_offset), access_dtype));
+        Expr new_base =
+            MakePtrByteOffset(new_ret_ty, new_buffer.data(),
+                              std::move(new_byte_off), access_ptr_call->loc);
+        result.rewritten = true;
+        result.expr =
+            Call(new_ret_ty, access_ptr_call->op,
+                 {std::move(new_base), extent, rw_mask}, access_ptr_call->attrs,
+                 access_ptr_call->ty_args, access_ptr_call->loc);
+        return result;
       }
 
       TensorLoad new_load(new_buffer, std::move(forward_indices),
@@ -1462,7 +1695,13 @@ private:
       if (call->op.same_as(tirx::alloc_tensor_op())) {
         if (auto tv_opt = op->var.as<TensorVar>()) {
           const TensorVar &buffer = tv_opt.value();
+          if (hooks_->should_drop_alloc && hooks_->should_drop_alloc(buffer)) {
+            return Evaluate(IntImm::Int32(0), op->loc);
+          }
           buffer_map_.insert({buffer, buffer});
+          if (hooks_->on_tensor_bind) {
+            hooks_->on_tensor_bind(buffer, std::nullopt);
+          }
           TensorVar new_buf = RemapOrConvertFragmentTensor(buffer);
           if (!new_buf.same_as(buffer)) {
             return Bind(new_buf,
@@ -1477,6 +1716,12 @@ private:
         if (auto tv_opt = op->var.as<TensorVar>()) {
           const TensorVar &buffer = tv_opt.value();
           buffer_map_.insert({buffer, buffer});
+          if (hooks_->on_tensor_bind) {
+            Optional<Expr> ptr_arg = !call->args.empty()
+                                         ? Optional<Expr>(call->args[0])
+                                         : std::nullopt;
+            hooks_->on_tensor_bind(buffer, ptr_arg);
+          }
           TensorVar new_buf = RemapOrConvertFragmentTensor(buffer);
           Array<Expr> new_args;
           new_args.reserve(call->args.size());
@@ -1560,6 +1805,11 @@ private:
     TileOperator tile_op = ParseOperator(GetRef<Stmt>(op), block_annotations_);
     if (!tile_op.defined()) {
       return StmtExprMutator::Mutate_(op, inplace_mode);
+    }
+
+    if (hooks_->prepare_tile_op) {
+      tile_op =
+          hooks_->prepare_tile_op(std::move(tile_op), analyzer_, buffer_map_);
     }
 
     Range thread_bounds = CurrentThreadBounds();
@@ -1770,10 +2020,16 @@ private:
   }
 
   Range CurrentThreadBounds() const {
+    if (!region_thread_scope_stack_.empty()) {
+      return region_thread_scope_stack_.back().second;
+    }
     return ComputeThreadBounds(thread_binding_, *analyzer_);
   }
 
   PrimExpr CurrentThreadIndex() const {
+    if (!region_thread_scope_stack_.empty()) {
+      return region_thread_scope_stack_.back().first;
+    }
     if (thread_binding_.has_value()) {
       return thread_binding_.value();
     }
@@ -1791,6 +2047,7 @@ private:
 
   AnalyzerContext *analyzer_;
   Target target_;
+  const LowerTileOpHooks *hooks_;
   Map<String, Any> block_annotations_;
   Map<Var, PrimExpr> safe_value_map_;
   Map<Var, String> dtype_tags_;
@@ -1801,6 +2058,7 @@ private:
   // Real threadIdx.x PrimVar of the enclosing launch_thread scope, when one
   // exists. Stays std::nullopt for targets without thread bindings (e.g. CPU).
   Optional<PrimVar> thread_binding_;
+  std::vector<std::pair<PrimVar, Range>> region_thread_scope_stack_;
   size_t thread_block_size_{0};
   int cluster_size_{1};
   std::vector<Array<TensorVar>> workspace_stack_;
@@ -1823,6 +2081,10 @@ private:
 
 } // namespace
 
+tirx::Function RunLowerTileOp(tirx::Function f, const LowerTileOpHooks &hooks) {
+  return LowerTileOpPass::Substitute(std::move(f), hooks);
+}
+
 namespace transform {
 
 using namespace tirx::transform;
@@ -1831,7 +2093,7 @@ tvm::transform::Pass LowerTileOp() {
   auto pass_func = [](tirx::Function f, IRModule m, PassContext ctx) {
     (void)m;
     (void)ctx;
-    return LowerTileOpPass::Substitute(std::move(f));
+    return RunLowerTileOp(std::move(f));
   };
   return tirx::transform::CreateFunctionPass(pass_func, 0, "tl.LowerTileOp");
 }

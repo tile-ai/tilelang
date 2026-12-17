@@ -93,7 +93,6 @@ _MERGE_MAP_ATTR_KEYS = frozenset(
         "tl.buffer_version_mode",
         "tl.ascend_buffer_addresses",
         "tl.l0_sf_bindings",
-        "tl.vmi.alloc_kind",
         "tl.simd_pointer_dtypes",
         "tl.aiv_storage_map",
         "tl.local_var_init",

@@ -246,23 +246,80 @@ def _ptr_position(op_name):
     return 1 if op_name in ("tl.vmi.vstore", "tl.vmi.vscatter") else 0
 
 
-def _lowered_ptr_offset(ptr):
+def _decl_tensor_byte_offset(var, func):
+    """Accumulate enclosing decl_tensor(ptr_byte_offset(...)) base byte offsets for *var*."""
+    decls = {}
+
+    def visit(node):
+        if (
+            isinstance(node, ir.Bind)
+            and isinstance(node.value, ir.Call)
+            and isinstance(node.value.op, ir.Op)
+            and node.value.op.name == "tirx.decl_tensor"
+        ):
+            decls[node.var] = node.value.args[0]
+
+    tvm_ffi.structural_walk(func.body, visit, order="post")
+    total = ir.IntImm("int64", 0)
+    cur = var
+    visited = set()
+    while isinstance(cur, ir.Var) and cur in decls and cur not in visited:
+        visited.add(cur)
+        ptr = decls[cur]
+        while isinstance(ptr, ir.Call) and isinstance(ptr.op, ir.Op):
+            if ptr.op.name == "tirx.ptr_byte_offset":
+                total = total + prim.Cast("int64", ptr.args[1])
+                ptr = ptr.args[0]
+            elif ptr.op.name == "tirx.tensor_data_ptr":
+                ptr = ptr.args[0]
+                break
+            else:
+                break
+        cur = ptr
+    return total
+
+
+def _ptr_base_var(ptr):
+    if isinstance(ptr, ir.Call) and isinstance(ptr.op, ir.Op):
+        if ptr.op.name == "tirx.address_of":
+            return ptr.args[0].source
+        if ptr.op.name == "tirx.ptr_byte_offset":
+            return _ptr_base_var(ptr.args[0])
+        if ptr.op.name == "tirx.tensor_data_ptr":
+            return ptr.args[0]
+    return ptr if isinstance(ptr, ir.Var) else None
+
+
+def _bytes_to_elems(byte_off, dt):
+    bits = dt.bits * dt.lanes
+    if bits % 8 == 0:
+        return prim.floordiv(byte_off, ir.IntImm(byte_off.ty.dtype, bits // 8))
+    return byte_off * ir.IntImm(byte_off.ty.dtype, 8 // bits)
+
+
+def _lowered_ptr_offset(ptr, func=None):
     """Extract the element offset from a lowered native pointer op."""
     assert isinstance(ptr, ir.Call) and isinstance(ptr.op, ir.Op), f"expected native pointer op, got {ptr!r}"
+    dt = None
     if ptr.op.name == "tirx.address_of":
         base = ptr.args[0]
         assert isinstance(base, ir.TensorLoad) and len(base.indices) == 1, ptr
-        return base.indices[0]
-    if ptr.op.name == "tirx.ptr_byte_offset":
+        elem_off = base.indices[0]
+        dt = ir.PrimType(base.source.dtype).dtype
+    elif ptr.op.name == "tirx.ptr_byte_offset":
         dt = ptr.ty.element_type.dtype
-        bits = dt.bits * dt.lanes
-        byte_off = ptr.args[1]
-        if bits % 8 == 0:
-            return prim.floordiv(byte_off, ir.IntImm(byte_off.ty.dtype, bits // 8))
-        return byte_off * ir.IntImm(byte_off.ty.dtype, 8 // bits)
-    if ptr.op.name == "tirx.tensor_data_ptr":
-        return ir.IntImm("int32", 0)
-    raise AssertionError(f"expected tirx.address_of / tirx.ptr_byte_offset / tirx.tensor_data_ptr, got {ptr!r}")
+        elem_off = _bytes_to_elems(ptr.args[1], dt)
+    elif ptr.op.name == "tirx.tensor_data_ptr":
+        elem_off = ir.IntImm("int32", 0)
+        dt = ir.PrimType(ptr.args[0].dtype).dtype
+    else:
+        raise AssertionError(f"expected tirx.address_of / tirx.ptr_byte_offset / tirx.tensor_data_ptr, got {ptr!r}")
+    if func is not None and dt is not None:
+        base_var = _ptr_base_var(ptr)
+        if base_var is not None:
+            base_bytes = _decl_tensor_byte_offset(base_var, func)
+            elem_off = prim.Cast("int64", elem_off) + _bytes_to_elems(base_bytes, dt)
+    return elem_off
 
 
 def _pre_lower_ptr(artifact, op_name):
@@ -299,7 +356,7 @@ def _descriptor(artifact, op_name):
     func, call = _single(artifact, op_name)
     ptr_pos = _ptr_position(op_name)
     ptr = _resolve_binding(call.args[ptr_pos], func)
-    final_offset = _const(_lowered_ptr_offset(ptr))
+    final_offset = _const(_lowered_ptr_offset(ptr, func))
     final_inst_offset = _const(call.args[ptr_pos + 1])
     assert final_offset == desc[0], (final_offset, desc)
     assert final_inst_offset == desc[3], (final_inst_offset, desc)
@@ -1057,9 +1114,10 @@ def _raw_descriptor_in_module(mod, op_name):
                 offset = offset + idx * stride
             offsets = [offset]
         assert len(offsets) == 1
-        desc_offset = _const(offsets[0])
+        base_bytes = _decl_tensor_byte_offset(buf, func)
+        desc_offset = _const(prim.Cast("int64", offsets[0]) + _bytes_to_elems(base_bytes, ir.PrimType(buf.dtype).dtype))
     else:
-        desc_offset = _const(_lowered_ptr_offset(base))
+        desc_offset = _const(_lowered_ptr_offset(base, func))
     return (
         desc_offset,
         _const(ptr.args[1]),

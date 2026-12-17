@@ -37,10 +37,10 @@ constexpr const char *kAscendStage = "tl.ascend_stage";
 // grouping or core-placement semantics.
 constexpr const char *kScheduleUnit = "tl.schedule_unit";
 
-// Allocation category of an explicit VMI register allocation.  Frontend blocks
-// carry a Var -> String map, NormalizePTOAllocMarkers turns it into scoped
-// RegionStmt carriers inside the owning SIMD_VF block, and
-// ImportPTOAllocMarkers transfers each kind to the matching alloc_tensor Bind.
+// Allocation category of an explicit VMI register allocation, attached directly
+// to the `tirx.alloc_tensor` Call's DictAttrs (`NormalizePTOAllocMarkers` also
+// normalizes any legacy region-level Var -> String maps onto the owning
+// `alloc_tensor` Call and validates SIMD_VF ownership).
 // `data` marks a mutable single-register slot, `data_array` marks a statically
 // indexed array of registers.  Parsing and contract checks live in
 // ascend/transform/vmi_alloc.h.

@@ -1055,12 +1055,15 @@ void CodeGenC::DispatchDeclTensor(const BindObj *op,
   }
 
   alloc_storage_scope_[buffer.get()] = scope;
+  if (auto root = tl::ExtractPointerRootVar(data);
+      root.has_value() && IsVolatile(root.value().get())) {
+    MarkVolatile(buffer.get());
+  }
   PtrType pointer_type(PrimType(dtype), scope);
-  // Packed argument decoding may already have established this typed view.
-  const auto *cast = data.as<CallObj>();
+  // Packed argument decoding or offset-bound decl_tensor(ptr_byte_offset(...))
+  // may already produce a pointer expression with the exact target type.
   Expr initializer = data;
-  if (!(cast && cast->op.same_as(tirx::reinterpret_op()) &&
-        ffi::StructuralEqual()(cast->ty, pointer_type))) {
+  if (!ffi::StructuralEqual()(data->ty, pointer_type)) {
     initializer = Call(pointer_type, tirx::reinterpret_op(), {data});
   }
   // An initializer such as stack_alloca emits preparation statements. Emit

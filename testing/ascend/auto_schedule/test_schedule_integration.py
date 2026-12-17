@@ -1401,31 +1401,27 @@ def test_placement_rewrites_extern_storage_pointers(pointer_kind, address, dtype
     ]
     pointer = external.args[1]
     if pointer_kind == "raw":
-        if address == 0:
-            assert pointer.op.name == "tirx.tensor_data_ptr"
-            view_var = pointer.args[0]
-            assert view_var.ty.dtype == dtype
-            (view_bind,) = [b for func in merged.functions.values() for b in nodes(func, ir.Bind) if b.var.same_as(view_var)]
-            assert view_bind.value.op.name == "tirx.decl_tensor"
-            assert view_bind.value.args[0].op.name == "tirx.tensor_data_ptr"
-            assert view_bind.value.args[0].args[0].same_as(allocation)
-        else:
-            assert pointer.op.name == "tirx.ptr_byte_offset"
-            assert pointer.args[0].op.name == "tirx.tensor_data_ptr"
-            assert pointer.args[0].args[0].same_as(allocation)
-            assert int(tvm_tirx.sym.Analyzer().simplify(pointer.args[1])) == address
+        assert pointer.op.name == "tirx.tensor_data_ptr"
+        view_var = pointer.args[0]
+        assert view_var.ty.dtype == dtype
     else:
         assert pointer.op.name == "tl.access_ptr"
         base = pointer.args[0]
         assert isinstance(base, ir.TensorLoad)
         assert isinstance(pointer.ty, ir.PtrType) and pointer.ty.element_type.dtype == dtype
         view_var = base.source
-        if not view_var.same_as(allocation):
-            (view_bind,) = [b for func in merged.functions.values() for b in nodes(func, ir.Bind) if b.var.same_as(view_var)]
-            assert view_bind.value.op.name == "tirx.decl_tensor"
-            assert view_bind.value.args[0].op.name == "tirx.tensor_data_ptr"
-            assert view_bind.value.args[0].args[0].same_as(allocation)
-        assert int(tvm_tirx.sym.Analyzer().simplify(base.indices[0])) * tvm_ffi.dtype(dtype).bits // 8 == address
+        assert int(tvm_tirx.sym.Analyzer().simplify(base.indices[0])) == 0
+    (view_bind,) = [b for func in merged.functions.values() for b in nodes(func, ir.Bind) if b.var.same_as(view_var)]
+    assert view_bind.value.op.name == "tirx.decl_tensor"
+    decl_ptr = view_bind.value.args[0]
+    if address == 0:
+        assert decl_ptr.op.name == "tirx.tensor_data_ptr"
+        assert decl_ptr.args[0].same_as(allocation)
+    else:
+        assert decl_ptr.op.name == "tirx.ptr_byte_offset"
+        assert decl_ptr.args[0].op.name == "tirx.tensor_data_ptr"
+        assert decl_ptr.args[0].args[0].same_as(allocation)
+        assert int(tvm_tirx.sym.Analyzer().simplify(decl_ptr.args[1])) == address
     assert artifact.kernel_source
 
 

@@ -10,7 +10,6 @@ from tvm_tirx import ir, prim, tirx
 from tvm_tirx.ir import Call, Expr, IntImm, PtrType, StringImm, TensorLoad, TensorRegion, Var
 from tvm_tirx.script.ir_builder import IRBuilder, tirx as T_ib
 
-from tilelang.language.annotations import annotate_region
 from tilelang.language.dtypes import TaggedDType, dtype as _dtype, expr_dtype
 from tilelang.language.tir.op import call_intrin as _call_intrin
 from .frame import inside_simdvf as _inside_simdvf
@@ -69,9 +68,12 @@ def alloc_local(shape, vreg_type):
 
     from tilelang.language.allocate import alloc_local as _alloc_local
 
-    buffer = _alloc_local(tuple(normalized_shape), dtype, scope="local")
-    annotate_region({"tl.vmi.alloc_kind": {buffer: "data_array"}})
-    return buffer
+    return _alloc_local(
+        tuple(normalized_shape),
+        dtype,
+        scope="local",
+        annotations={"tl.vmi.alloc_kind": "data_array"},
+    )
 
 
 def alloc_var(dtype, *, size):
@@ -91,9 +93,10 @@ def alloc_var(dtype, *, size):
     elem = _scalar_dtype(dtype, context="T.vmi.alloc_var(...)")
     from tilelang.language.allocate import alloc_var as _alloc_var
 
-    buffer = _alloc_var(f"{elem}x{lanes}")
-    annotate_region({"tl.vmi.alloc_kind": {buffer: "data"}})
-    return buffer
+    return _alloc_var(
+        f"{elem}x{lanes}",
+        annotations={"tl.vmi.alloc_kind": "data"},
+    )
 
 
 def _normalize_lanes(lanes: int, *, context: str) -> int:

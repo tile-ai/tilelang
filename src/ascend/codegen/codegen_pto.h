@@ -197,6 +197,7 @@ private:
   // ownership key because lowering can leave duplicate name hints behind.
   std::unordered_set<const VarObj *> persistent_buffer_vars_;
   std::string GetLocalByteAddrForPointer_(const Expr &expr,
+                                          const VarObj *buffer_var,
                                           const PrimExpr &index,
                                           const PrimType &elem_dtype,
                                           const char *label);
@@ -328,6 +329,10 @@ private:
   // annotations. Vector-side allocations and make_tensor binds hold pointers.
   std::unordered_set<Var, ffi::ObjectPtrHash, ffi::ObjectPtrEqual>
       integer_address_vars_;
+  // Cumulative byte offsets of offset-bound `decl_tensor(ptr_byte_offset(...))`
+  // views relative to their root on-chip allocation (e.g. merged UB/L1/L0
+  // arenas).
+  std::unordered_map<const VarObj *, PrimExpr> decl_tensor_byte_offsets_;
   std::unordered_set<const VarObj *> local_var_buffers_;
   ffi::Map<Var, PrimExpr> local_var_init_map_;
   ffi::Map<Var, ffi::String> dtype_tags_;

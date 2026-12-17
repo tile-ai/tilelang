@@ -111,8 +111,20 @@ def test_ss_multiple_allocations_and_total_capacity(size):
         source = tilelang.lower(main, target="ascend").kernel_source
         assert source.count("(volatile __ssbuf__ uint8_t *)0") == 1
         # Two eight-byte allocations must have separate 32-byte aligned bases.
-        stores = re.findall(r"(?:\)|\b[ab])\[(\d+)\] = \(uint32_t\)([12]);", source)
-        assert {(int(offset), int(value)) for offset, value in stores} == {(0, 1), (1, 1), (8, 2), (9, 2)}
+        bases = {}
+        for name in ("a", "b"):
+            m = re.search(rf"volatile __ssbuf__ uint32_t\*\s+{name}\s*=\s*([^;]+);", source)
+            assert m, source
+            off = re.search(r"\+\s*(\d+)", m.group(1))
+            bases[name] = int(off.group(1)) // 4 if off else 0
+        assert sorted(bases.values()) == [0, 8], bases
+        stores = re.findall(r"\b([ab])\[(\d+)\] = \(uint32_t\)([12]);", source)
+        assert {(bases[name] + int(offset), int(value)) for name, offset, value in stores} == {
+            (0, 1),
+            (1, 1),
+            (8, 2),
+            (9, 2),
+        }
         assert "asc_sync_intra_" not in source
 
 
