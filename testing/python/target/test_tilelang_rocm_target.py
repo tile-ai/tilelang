@@ -235,5 +235,49 @@ def test_rocm_lower_hip_intrin_codegen():
     assert "llvm." not in src
 
 
+@pytest.mark.skipif(
+    not tilelang.testing.rocm_backend_compiled(),
+    reason="Requires the ROCm backend to be built",
+)
+@pytest.mark.parametrize(
+    ("dtype", "expect_volatile"),
+    [("bfloat16", False), ("float16", True), ("int16", True)],
+)
+def test_rocm_allreduce_volatile_only_on_supported_types(dtype, expect_volatile):
+    import tilelang
+    import tilelang.language as T
+
+    @T.prim_func
+    def kernel(A: T.Tensor((8,), dtype), C: T.Tensor((1,), dtype)):
+        with T.Kernel(1, threads=(8,)):
+            tk = T.get_thread_binding(0)
+            v = T.alloc_local((1,), dtype)
+            v[0] = A[tk]
+            Cr = T.alloc_local((1,), dtype)
+            T.evaluate(
+                T.tvm_thread_allreduce(
+                    T.Lambda([dtype, dtype], lambda x, y: (x + y,)),
+                    (T.cast(0, dtype),),
+                    (v[0],),
+                    True,
+                    (Cr[0],),
+                    (tk,),
+                )
+            )
+            C[0] = Cr[0]
+
+    pass_cfg = {
+        tilelang.PassConfigKey.TL_DISABLE_TMA_LOWER: True,
+        tilelang.PassConfigKey.TL_DISABLE_WARP_SPECIALIZED: True,
+    }
+    with tvm_tirx.transform.PassContext(config=pass_cfg):
+        artifact = tilelang.lower(
+            kernel,
+            target={"kind": "rocm", "mcpu": "gfx942"},
+            enable_device_compile=False,
+        )
+    assert ("volatile " in artifact.kernel_source) is expect_volatile
+
+
 if __name__ == "__main__":
     tilelang.testing.main()

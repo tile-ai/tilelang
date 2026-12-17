@@ -115,6 +115,7 @@ protected:
                        std::ostream &os) final; // NOLINT(*)
 
 private:
+  bool SupportsVolatileType(const Type &t) const final;
   void HandleVolatileLoads(const std::string &value, const TensorLoadObj *op,
                            std::ostream &os) final;
   void DispatchAllocTensorCUDA_(const BindObj *op, const CallObj *buffer_call);

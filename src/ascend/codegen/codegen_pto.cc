@@ -261,7 +261,10 @@ std::string WrapTypedConst(const std::string &printed, const PrimType &dtype,
   if (!is_immediate) {
     return printed;
   }
-  return "pto.const(" + printed +
+  // ptodsl's pto.const(...) rejects Python bool literals (True/False).
+  std::string literal =
+      (printed == "True") ? "1" : ((printed == "False") ? "0" : printed);
+  return "pto.const(" + literal +
          ", dtype=" + DataTypeName(tl::ElementOf(dtype)) + ")";
 }
 
@@ -2937,11 +2940,16 @@ std::string CodeGenTileLangPTO::LocalVarStoreValue(const PrimExpr &value,
     return RemoveOutermostParentheses(
         PrintExpr_(UnwrapHandleCarrierReinterpret(dtype_tags_, value)));
   }
-  bool is_literal =
-      value.as<IntImmObj>() != nullptr || value.as<FloatImmObj>() != nullptr;
-  if (dtype.IsScalar() && is_literal) {
-    return "pto.const(" + RemoveOutermostParentheses(PrintExpr_(value)) +
-           ", dtype=" + DataTypeName(dtype) + ")";
+  if (dtype.IsScalar()) {
+    if (const auto *imm = value.as<IntImmObj>()) {
+      // ptodsl's pto.const(...) rejects Python bool literals (True/False).
+      return "pto.const(" + std::to_string(tl::IntImmVal(imm)) +
+             ", dtype=" + DataTypeName(dtype) + ")";
+    }
+    if (value.as<FloatImmObj>() != nullptr) {
+      return "pto.const(" + RemoveOutermostParentheses(PrintExpr_(value)) +
+             ", dtype=" + DataTypeName(dtype) + ")";
+    }
   }
   if (tl::IsBoolType(dtype) || dtype.bits() == 1 || tl::IsIntType(dtype) ||
       tl::IsUIntType(dtype)) {
@@ -8066,7 +8074,12 @@ void CodeGenTileLangPTO::Dispatch_(const prim::SelectObj *op,
   const bool coerce_integer_branches =
       op_ty.IsScalar() && (tl::IsIntType(op_ty) || tl::IsUIntType(op_ty));
   auto print_select_value = [&](const PrimExpr &expr) {
-    if (expr.as<IntImmObj>() != nullptr || expr.as<FloatImmObj>() != nullptr) {
+    if (const auto *imm = expr.as<IntImmObj>()) {
+      os << "pto.const(" << tl::IntImmVal(imm)
+         << ", dtype=" << DataTypeName(op_ty) << ")";
+      return;
+    }
+    if (expr.as<FloatImmObj>() != nullptr) {
       os << "pto.const(" << PrintExpr_(expr)
          << ", dtype=" << DataTypeName(op_ty) << ")";
       return;

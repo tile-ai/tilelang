@@ -1490,7 +1490,10 @@ std::string CodeGenTileLangHIP::GetBufferRef(const PrimType &t,
     return os.str();
   }
 
-  bool is_vol = IsVolatile(buffer_var_node);
+  PrimType buffer_element_dtype = tensor_var.dtype();
+  bool is_vol = IsVolatile(buffer_var_node) &&
+                SupportsVolatileType(buffer_element_dtype) &&
+                SupportsVolatileType(t);
 
   auto ptr_cast = [this, is_vol, mem_scope](const PrimType &pointed_to) {
     std::ostringstream ptr_os;
@@ -1505,8 +1508,6 @@ std::string CodeGenTileLangHIP::GetBufferRef(const PrimType &t,
     ptr_os << "*)";
     return ptr_os.str();
   };
-
-  PrimType buffer_element_dtype = tensor_var.dtype();
 
   std::string buffer_str = vid;
   if (!HandleTypeMatch(buffer_var_node, buffer_element_dtype) || is_vol) {
@@ -1610,7 +1611,7 @@ void CodeGenTileLangHIP::Dispatch_(const CallObj *op, std::ostream &os) {
           idx = analyzer->Simplify(truncdiv(idx, 2));
         }
         std::string vid = is_fp4_packed ? fp4_it->second : GetVarID(buffer_var);
-        bool is_vol = IsVolatile(buffer_var);
+        bool is_vol = IsVolatile(buffer_var) && SupportsVolatileType(dtype);
         bool type_matches =
             !is_fp4_packed && !is_vol && HandleTypeMatch(buffer_var, dtype);
         std::string base_ptr;
@@ -2511,12 +2512,31 @@ void CodeGenTileLangHIP::Dispatch_(const FloatImmObj *op,
   PrintConst(op, os, this);
 }
 
+bool CodeGenTileLangHIP::SupportsVolatileType(const Type &t) const {
+  auto opt_pt = t.as<PrimType>();
+  if (!opt_pt.has_value() || !opt_pt->IsScalar()) {
+    return false;
+  }
+  const PrimType &pt = opt_pt.value();
+  // hip_bfloat16, fp8, fp4, and struct vector types lack volatile copy
+  // constructors/assignment operators; half_t is builtin _Float16.
+  if (pt.MatchesCode(DLDataTypeCode::kDLInt) ||
+      pt.MatchesCode(DLDataTypeCode::kDLUInt)) {
+    return pt.bits() >= 8;
+  }
+  if (pt.MatchesCode(DLDataTypeCode::kDLFloat)) {
+    return pt.bits() >= 16;
+  }
+  return pt.MatchesCode(DLDataTypeCode::kDLBool);
+}
+
 void CodeGenTileLangHIP::HandleVolatileLoads(const std::string &value,
                                              const TensorLoadObj *op,
                                              std::ostream &os) {
   PrimType op_ty = op->ty.as_or_throw<PrimType>();
   const VarObj *buf_var = op->source.as_or_throw<TensorVar>().get();
-  if ((IsFloat16(op_ty) || IsBFloat16(op_ty)) && IsVolatile(buf_var)) {
+  if ((IsFloat16(op_ty) || IsBFloat16(op_ty)) && IsVolatile(buf_var) &&
+      SupportsVolatileType(op_ty)) {
     os << "(";
     PrintType(op_ty, os);
     os << ")(" << value << ")";

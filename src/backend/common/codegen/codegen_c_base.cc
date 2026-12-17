@@ -273,7 +273,11 @@ std::string CodeGenC::GetBufferRef(const PrimType &t, const VarObj *buffer,
   if (alloc_storage_scope_.count(buffer_var)) {
     scope = alloc_storage_scope_.at(buffer_var);
   }
-  bool is_vol = IsVolatile(buffer_var);
+  const PrimType &buffer_element_dtype =
+      ffi::GetRef<Var>(buffer).as_or_throw<TensorVar>().dtype();
+  bool is_vol = IsVolatile(buffer_var) &&
+                SupportsVolatileType(buffer_element_dtype) &&
+                SupportsVolatileType(t);
 
   auto ptr_cast = [this, is_vol, scope](const PrimType &pointed_to) {
     std::ostringstream ptr_os;
@@ -288,9 +292,6 @@ std::string CodeGenC::GetBufferRef(const PrimType &t, const VarObj *buffer,
     ptr_os << "*)";
     return ptr_os.str();
   };
-
-  const PrimType &buffer_element_dtype =
-      ffi::GetRef<Var>(buffer).as_or_throw<TensorVar>().dtype();
 
   std::string buffer_str = vid;
   if (!HandleTypeMatch(buffer_var, buffer_element_dtype) || is_vol) {
@@ -878,7 +879,8 @@ void CodeGenC::Dispatch_(const CallObj *op, std::ostream &os) { // NOLINT(*)
         const auto tv = load->source.as_or_throw<tvm::tirx::TensorVar>();
         const VarObj *data = tv.get();
         if (tv.dtype().bits() >= 8 && pointer_offset_vars_.count(data) &&
-            HandleTypeMatch(data, tv.dtype()) && !IsVolatile(data)) {
+            HandleTypeMatch(data, tv.dtype()) &&
+            !(IsVolatile(data) && SupportsVolatileType(tv.dtype()))) {
           os << "(" << GetVarID(data) << " + ";
           this->PrintExpr(index, os);
           os << ")";
@@ -911,7 +913,8 @@ void CodeGenC::Dispatch_(const CallObj *op, std::ostream &os) { // NOLINT(*)
       const auto &pointer_type = op->ty.as_or_throw<PtrType>();
       bool is_vol = false;
       if (auto root_var = tl::ExtractPointerRootVar(op->args[0])) {
-        is_vol = IsVolatile(root_var.value().get());
+        is_vol = IsVolatile(root_var.value().get()) &&
+                 SupportsVolatileType(pointer_type->element_type);
       }
       const PrimExpr byte_off = op->args[1].as_or_throw<PrimExpr>();
       os << "((";

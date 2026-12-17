@@ -185,6 +185,11 @@ protected:
                       const Type &t) override;
   virtual void ReserveKeywordsAsUnique();
 
+  virtual bool SupportsVolatileType(const Type &t) const {
+    (void)t;
+    return true;
+  }
+
   bool IsVolatile(const VarObj *buf_var) const {
     return volatile_buf_.count(buf_var) != 0;
   }

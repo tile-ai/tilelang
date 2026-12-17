@@ -98,6 +98,7 @@ protected:
                        std::ostream &os) final; // NOLINT(*)
 
 private:
+  bool SupportsVolatileType(const Type &t) const final;
   // Handle volatile loads
   void HandleVolatileLoads(const std::string &value, const TensorLoadObj *op,
                            std::ostream &os) final;

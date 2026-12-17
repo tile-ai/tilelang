@@ -2514,7 +2514,10 @@ std::string CodeGenTileLangCUDA::GetBufferRef(const PrimType &t,
       tl::IsFloat4E2M1UnpackedTag(
           tl::GetTensorDtypeTag(dtype_tags_, tensor_var)) &&
       (scope == "shared" || scope == "shared.dyn");
-  bool is_vol = IsVolatile(buffer_var);
+  PrimType buffer_element_dtype = tensor_var.dtype();
+  bool is_vol = IsVolatile(buffer_var) &&
+                SupportsVolatileType(buffer_element_dtype) &&
+                SupportsVolatileType(t);
 
   auto ptr_cast = [this, is_vol, mem_scope,
                    is_float4_unpacked_shared](const PrimType &pointed_to) {
@@ -2534,8 +2537,6 @@ std::string CodeGenTileLangCUDA::GetBufferRef(const PrimType &t,
     ptr_os << "*)";
     return ptr_os.str();
   };
-
-  PrimType buffer_element_dtype = tensor_var.dtype();
 
   std::string buffer_str = vid;
   if (!HandleTypeMatch(buffer_var, buffer_element_dtype) || is_vol) {
@@ -2736,7 +2737,7 @@ void CodeGenTileLangCUDA::Dispatch_(const CallObj *op, std::ostream &os) {
           idx = analyzer->Simplify(truncdiv(idx, 2));
         }
         std::string vid = is_fp4_packed ? fp4_it->second : GetVarID(buffer_var);
-        bool is_vol = IsVolatile(buffer_var);
+        bool is_vol = IsVolatile(buffer_var) && SupportsVolatileType(dtype);
         bool type_matches =
             !is_fp4_packed && !is_vol && HandleTypeMatch(buffer_var, dtype);
         std::string base_ptr;
@@ -6321,14 +6322,34 @@ int32_t CodeGenTileLangCUDA::GetWmmaFragmentSize(const std::string &scope,
     return 0;
 }
 
+bool CodeGenTileLangCUDA::SupportsVolatileType(const Type &t) const {
+  auto opt_pt = t.as<PrimType>();
+  if (!opt_pt.has_value() || !opt_pt->IsScalar()) {
+    return false;
+  }
+  const PrimType &pt = opt_pt.value();
+  // CUTLASS half_t/bfloat16_t/fp8/fp4 and vector types are C++ structs without
+  // volatile copy constructors or assignment operators; only emit `volatile`
+  // for fundamental scalar C++ types.
+  if (pt.MatchesCode(DLDataTypeCode::kDLInt) ||
+      pt.MatchesCode(DLDataTypeCode::kDLUInt)) {
+    return pt.bits() >= 8;
+  }
+  if (pt.MatchesCode(DLDataTypeCode::kDLFloat)) {
+    return pt.bits() >= 32;
+  }
+  return pt.MatchesCode(DLDataTypeCode::kDLBool);
+}
+
 void CodeGenTileLangCUDA::HandleVolatileLoads(const std::string &value,
                                               const TensorLoadObj *op,
                                               std::ostream &os) {
-  // Cast away volatile qualifier for fp16 types. That is, only loads and
-  // stores are volatile. The loaded objects are not marked as volatile.
+  // CUTLASS half_t/bfloat16_t are excluded by SupportsVolatileType so no
+  // volatile-stripping cast is needed (and such a cast would fail to compile).
   PrimType op_ty = op->ty.as_or_throw<PrimType>();
   const VarObj *buf_var = op->source.as_or_throw<TensorVar>().get();
-  if ((IsFloat16(op_ty) || IsBFloat16(op_ty)) && IsVolatile(buf_var)) {
+  if ((IsFloat16(op_ty) || IsBFloat16(op_ty)) && IsVolatile(buf_var) &&
+      SupportsVolatileType(op_ty)) {
     os << "(";
     PrintType(op_ty, os);
     os << ")(" << value << ")";

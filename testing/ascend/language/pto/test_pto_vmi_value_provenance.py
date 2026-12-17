@@ -1255,6 +1255,43 @@ def test_plain_local_var_and_local_fragment_stores_keep_their_routes():
     )
     assert "plain = pto.const(5, dtype=pto.si32)" in _raw_source(body)
 
+    # Regression test: ptodsl's pto.const(...) rejects Python bool literals
+    # (True/False). Both local.var initializers (kLocalVarInit) and scalar
+    # stores with bool IntImm must emit 0/1 instead of False/True.
+    cond_slot = tirx.Var("__cond_0", tirx.TensorType((1,), "int8", scope="local.var"))
+    bool_slot = tirx.Var("flag", tirx.TensorType((1,), "bool", scope="local.var"))
+    cond_body = ir.SeqStmt(
+        [
+            ir.Bind(
+                cond_slot,
+                ir.Call(
+                    _Op("tirx.alloc_tensor"),
+                    [],
+                    attrs=ir.DictAttrs({"tl.local_var_init": ir.IntImm("bool", 0)}),
+                    ty_args=[cond_slot.ty],
+                    ty=cond_slot.ty,
+                ),
+            ),
+            ir.Bind(
+                bool_slot,
+                ir.Call(
+                    _Op("tirx.alloc_tensor"),
+                    [],
+                    attrs=ir.DictAttrs({"tl.local_var_init": ir.IntImm("bool", 0)}),
+                    ty_args=[bool_slot.ty],
+                    ty=bool_slot.ty,
+                ),
+            ),
+            ir.TensorStore(bool_slot, [0], ir.IntImm("bool", 1)),
+        ]
+    )
+    cond_src = _raw_source(cond_body)
+    assert "pto.const(False" not in cond_src, cond_src
+    assert "pto.const(True" not in cond_src, cond_src
+    assert "tl_cond_0 = pto.const(0, dtype=pto.si8)" in cond_src, cond_src
+    assert "flag = pto.const(0, dtype=pto.i1)" in cond_src, cond_src
+    assert "flag = pto.const(1, dtype=pto.i1)" in cond_src, cond_src
+
     frag = tirx.Var("frag", tirx.TensorType((2,), "int32x64", scope="local.fragment"))
     body = ir.SeqStmt(
         [

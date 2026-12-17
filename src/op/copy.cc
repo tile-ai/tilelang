@@ -667,8 +667,11 @@ Optional<Call> WithTileOpMbarPhase(const Call &call, PrimExpr phase_expr) {
   static const Op &wgmma_gemm_op = Op::Get("tl.tileop.wgmma_gemm");
   static const Op &tcgen05_gemm_op = Op::Get("tl.tileop.tcgen05_gemm");
   static const Op &gemm_bs_op = Op::Get("tl.tileop.gemm_blockscaled");
-  static const Op &tcgen05_gemm_bs_op =
-      Op::Get("tl.tileop.tcgen05_gemm_blockscaled");
+  // tl.tileop.tcgen05_gemm_blockscaled is registered in src/cuda/ and absent
+  // in USE_CUDA=OFF builds (e.g. ROCm-only or Ascend-only builds).
+  const auto *op_obj = call->op.as<OpObj>();
+  const bool is_tcgen05_gemm_bs =
+      op_obj != nullptr && op_obj->name == "tl.tileop.tcgen05_gemm_blockscaled";
 
   Array<Expr> new_args = call->args;
   if (call->op.same_as(copy_op) || call->op.same_as(async_copy_op) ||
@@ -703,8 +706,7 @@ Optional<Call> WithTileOpMbarPhase(const Call &call, PrimExpr phase_expr) {
     }
     ICHECK_EQ(new_args.size(), 13U);
     new_args.push_back(std::move(phase_expr));
-  } else if (call->op.same_as(gemm_bs_op) ||
-             call->op.same_as(tcgen05_gemm_bs_op)) {
+  } else if (call->op.same_as(gemm_bs_op) || is_tcgen05_gemm_bs) {
     if (new_args.size() >= 17U) {
       return std::nullopt;
     }
