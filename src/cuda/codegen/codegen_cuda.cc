@@ -826,11 +826,6 @@ void CodeGenTileLangCUDA::PrintType(const PrimType &t,
 
   int lanes = t.lanes();
 
-  if (t == tl::CuTensorMapType()) {
-    os << "CUtensorMap";
-    return;
-  }
-
   bool fail = false;
   if (IsFloat(t)) {
     switch (t.bits()) {
@@ -5326,7 +5321,7 @@ void CodeGenTileLangCUDA::DispatchAllocTensorCUDA_(const BindObj *op,
         alloc_dtype.IsScalar() &&
         (scope == "local" || scope == "local.fragment");
     if (!is_fp4_scalar_local && !is_int4_scalar_local) {
-      if (scope == "shared" || scope == "shared.tmem") {
+      if (scope == "shared") {
         int align = barrier_alignment_bytes_;
         if (auto it = smem_alignment_map_.find(std::string(buffer->name));
             it != smem_alignment_map_.end() && it->second > align) {
@@ -5358,13 +5353,12 @@ void CodeGenTileLangCUDA::DispatchAllocTensorCUDA_(const BindObj *op,
     bool is_byte_packed_4bit =
         alloc_dtype == PrimType::Int(4) || alloc_dtype == PrimType::UInt(4) ||
         (IsFloat4E2M1FN(alloc_dtype) && alloc_dtype.IsScalar());
-    if (is_byte_packed_4bit && (scope == "shared" || scope == "shared.tmem")) {
+    if (is_byte_packed_4bit && scope == "shared") {
       constant_size = (constant_size + 1) / 2;
-    } else if (alloc_dtype == PrimType::Int(1) &&
-               (scope == "shared" || scope == "shared.tmem")) {
+    } else if (alloc_dtype == PrimType::Int(1) && scope == "shared") {
       constant_size = constant_size / 32;
     }
-    if (scope == "shared" || scope == "shared.tmem") {
+    if (scope == "shared") {
       stream << ' ' << vid << '[' << constant_size << "];\n";
     } else if (scope == "shared.barrier" || scope == "shared.cluster_barrier") {
       auto v_id_mem = vid + "_mem";
@@ -6493,8 +6487,6 @@ void CodeGenTileLangCUDA::PrintFunctionParameters(const tirx::Function &func,
       }
     }
   }
-  const runtime::MemoryScope grid_const_scope =
-      runtime::MemoryScope::Get("grid_constant");
   os << "(";
   for (size_t i = 0; i < func->params.size(); ++i) {
     Var v = func->params[i];
@@ -6509,12 +6501,6 @@ void CodeGenTileLangCUDA::PrintFunctionParameters(const tirx::Function &func,
     if (v->ty.as<tirx::TensorMapTypeObj>() ||
         (ptr && ptr->element_type.as<tirx::TensorMapTypeObj>())) {
       os << "__grid_constant__ const CUtensorMap " << vid;
-      continue;
-    }
-    if (ptr && ptr->scope == grid_const_scope) {
-      os << "__grid_constant__ const ";
-      this->PrintType(ptr->element_type, os);
-      os << ' ' << vid;
       continue;
     }
     if (ptr != nullptr || tt != nullptr) {

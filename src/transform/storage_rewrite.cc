@@ -100,8 +100,7 @@ MemoryAllocProperty GetMemoryAllocProperty(const MemoryScope &scope) {
 bool IsGlobalOrSharedScope(const MemoryScope &scope) {
   std::string_view name(scope.name().data(), scope.name().size());
   return name == "global" || name.rfind("global.", 0) == 0 ||
-         name == "shared" || name.rfind("shared.", 0) == 0 ||
-         name == "grid_constant";
+         name == "shared" || name.rfind("shared.", 0) == 0;
 }
 
 bool IsWarpOrLocalScope(const MemoryScope &scope) {

@@ -26,5 +26,28 @@ def test_same_device_cross_target_call_uses_callee_global_symbol():
     assert call.args[0].value == "actual_callee"
 
 
+def test_cuda_kernel_launch_emits_cuda_launch_fields():
+    import tilelang.language as T
+
+    @T.prim_func
+    def main(A: T.Tensor((128,), T.float32)):
+        with T.Kernel(4, threads=32) as bx:
+            tx = T.get_thread_binding()
+            smem = T.alloc_shared((32,), T.float32, scope="shared.dyn")
+            smem[tx] = A[bx * 32 + tx]
+            A[bx * 32 + tx] = smem[tx]
+
+    target = tvm_tirx.target.Target({"kind": "cuda", "arch": "sm_90"})
+    artifact = tilelang.lower(main, target=target)
+    dev_funcs = list(artifact.device_mod.functions.values())
+    assert len(dev_funcs) == 1
+    dev_fn = dev_funcs[0]
+    assert "tirx.kernel_launch_params" not in dev_fn.attrs
+    launch_fields = [str(f) for f in dev_fn.attrs["cuda.launch_fields"]]
+    assert "grid.x" in launch_fields
+    assert "block.x" in launch_fields
+    assert "dynamic_smem_bytes" in launch_fields
+
+
 if __name__ == "__main__":
     tilelang.testing.main()

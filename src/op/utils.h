@@ -189,7 +189,8 @@ inline bool IsSharedBuffer(const ffi::Optional<tirx::TensorVar> &buffer,
 }
 
 inline bool IsTmemBuffer(const tirx::TensorVar &buffer) {
-  return buffer.defined() && buffer.scope().name() == "shared.tmem";
+  static const auto kTmemScope = runtime::MemoryScope::Get("tmem");
+  return buffer.defined() && buffer.scope() == kTmemScope;
 }
 
 inline bool IsGlobalBuffer(const tirx::TensorVar &buffer) {

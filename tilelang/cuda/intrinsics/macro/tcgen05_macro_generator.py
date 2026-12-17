@@ -481,7 +481,7 @@ class TensorCoreIntrinEmitter(MMAIntrinEmitter):
         Parameters
         ----------
         A_region : BufferRegion
-            Operand A residing in tensor memory (``shared.tmem``).
+            Operand A residing in tensor memory (``tmem``).
         B_region : BufferRegion
             Operand B in shared memory.
         C_region : BufferRegion
@@ -653,7 +653,7 @@ class TensorCoreIntrinEmitter(MMAIntrinEmitter):
         builds the accumulator ``FrgTypeC``; ``is_ts`` selects the TS traits'
         allocation mode when the GEMM's A operand also lives in TMEM.
         """
-        assert is_tensor_memory(tmem_buf), "tmem_buf must reside in tensor memory (shared.tmem)"
+        assert is_tensor_memory(tmem_buf), "tmem_buf must reside in tensor memory (tmem)"
         assert operand in ("A", "C"), f"TCGEN5MMA TMEM operand must be A or C, got {operand}"
         if operand == "A" or is_ts:
             validate_tcgen05_ts_instruction(self.tcgen05_meta, self.a_dtype, self.a_transposed)

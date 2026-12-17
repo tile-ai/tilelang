@@ -931,6 +931,9 @@ private:
       device_attrs.Set(tirx::attr::kKernelLaunchParams.name,
                        launch_params.value());
     }
+    if (auto launch_fields = cur_func_->attrs->dict.Get("cuda.launch_fields")) {
+      device_attrs.Set("cuda.launch_fields", launch_fields.value());
+    }
     std::optional<Any> backend_config;
     if (region != nullptr) {
       backend_config = region->attrs->dict.Get("backend_config");

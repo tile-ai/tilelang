@@ -388,5 +388,22 @@ def test_cluster_dims_accepted_by_default_and_rejected_when_unsupported():
     _materialize(_parallel_kernel(), "c", lower_thread_binding=False, unsupported_annotations=["cluster_dims"])
 
 
+def test_grid_launch_exposes_range_constraint_to_upstream_simplify():
+    @T.prim_func
+    def main(A: T.Tensor((8,), T.int32)):
+        with T.Kernel(8) as bx:
+            if bx >= 0 and bx < 8:
+                A[bx] = 1
+            else:
+                A[0] = 99
+
+    mod = tvm_tirx.IRModule.from_expr(main)
+    simplified = tvm_tirx.tirx.transform.StmtSimplify()(mod)["main"]
+    assert _collect(simplified, ir.If) == []
+    stores = _collect(simplified, ir.TensorStore)
+    assert len(stores) == 1
+    assert int(stores[0].value) == 1
+
+
 if __name__ == "__main__":
     tilelang.testing.main()

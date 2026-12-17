@@ -188,7 +188,7 @@ def CUDAPassPipelineBody(mod: IRModule, target: Target) -> IRModule:
     mod = CUDAPassPipelineBodyPrologue(mod, target)
 
     # @CUDA-specific
-    # Lower the shared.tmem into specific initialization slot
+    # Lower the tmem into specific initialization slot
     mod = tilelang.cuda.transform.LowerSharedTmem()(mod)
 
     # Pipeline barriers are now created at final expanded size by
@@ -279,10 +279,6 @@ def CUDAPassPipelineBody(mod: IRModule, target: Target) -> IRModule:
     mod = tilelang.transform.MakePackedAPI()(mod)
     mod = tilelang.transform.Simplify()(mod)
     mod = tilelang.transform.LowerDeviceKernelLaunch()(mod)
-
-    # @CUDA-specific
-    # Transform threadblock to persistent threadblock
-    mod = tilelang.cuda.transform.PersistThreadblock()(mod)
 
     return mod
 

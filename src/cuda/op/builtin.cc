@@ -15,8 +15,6 @@ namespace tl {
 
 using namespace tirx;
 
-PrimType CuTensorMapType() { return PrimType::UInt(8, 128); }
-
 TVM_FFI_STATIC_INIT_BLOCK() {
   ::tvm::transform::PassContext::RegisterConfigOption<bool>(
       kDisableWarpSpecialized);

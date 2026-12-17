@@ -77,8 +77,8 @@ bool IsExemptScope(const String &scope) {
  * that thread's execution order.
  */
 bool IsCrossThreadScope(const String &scope) {
-  const std::string s = scope;
-  return s.rfind("shared", 0) == 0;
+  std::string_view s(scope.data(), scope.size());
+  return s.rfind("shared", 0) == 0 || s == "tmem";
 }
 
 /*! \brief Parse a call as a tile op, or return null if it cannot be. */

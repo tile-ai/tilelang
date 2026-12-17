@@ -73,7 +73,7 @@ class GemmTCGEN5(GemmBase):
 
     def _assign_layouts(self, mma_emitter: TensorCoreIntrinEmitter, layout_map: dict) -> None:
         if self.A in layout_map:
-            if str(self.A.scope()) == "shared.tmem":
+            if str(self.A.scope()) == "tmem":
                 mma_emitter._assign_a_tmem_layout(layout_map[self.A])
             else:
                 mma_emitter._assign_a_shared_layout(layout_map[self.A])
@@ -158,12 +158,12 @@ class GemmTCGEN5(GemmBase):
         mma_emitter.get_tcgen5_mma_meta(int(self.M), int(self.N), k, disable_2cta=not use_2cta)
         enable_2cta = mma_emitter.tcgen05_meta.enable_2cta
 
-        if str(self.A.scope()) not in {"shared", "shared.dyn", "shared.tmem"}:
+        if str(self.A.scope()) not in {"shared", "shared.dyn", "tmem"}:
             raise ValueError(f"Unsupported A scope for TCGEN5MMA: {self.A.scope()}")
         if str(self.B.scope()) not in {"shared", "shared.dyn"}:
             raise ValueError(f"Unsupported B scope for TCGEN5MMA: {self.B.scope()}")
-        if str(self.C.scope()) != "shared.tmem":
-            raise ValueError(f"TCGEN5MMA expects C in shared.tmem, got {self.C.scope()}")
+        if str(self.C.scope()) != "tmem":
+            raise ValueError(f"TCGEN5MMA expects C in tmem, got {self.C.scope()}")
         if self.wg_wait not in (0, -1):
             raise ValueError("TCGEN5MMA only accepts wg_wait in {0, -1}")
 

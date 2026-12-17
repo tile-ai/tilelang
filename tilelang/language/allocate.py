@@ -264,7 +264,7 @@ def alloc_tmem(shape: ShapeType, dtype: DType) -> Var:
     # dimensions (for example a software-pipeline stage) that repeat the
     # accumulator along TMEM columns.
     assert len(shape) >= 2, "shape must be a 2D or higher tensor for TMEM allocation"
-    return _alloc_tensor_var(shape, dtype, scope="shared.tmem")
+    return _alloc_tensor_var(shape, dtype, scope="tmem")
 
 
 ReducerOp = Literal["sum", "max", "min", "bitand", "bitor", "bitxor"]

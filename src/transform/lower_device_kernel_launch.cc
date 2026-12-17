@@ -3,6 +3,7 @@
  * \brief Lower host-to-device calls to packed kernel launches and attach kernel
  *        launch metadata to device functions.
  */
+#include <tvm/backend/cuda/attr.h>
 #include <tvm/ffi/extra/structural_equal.h>
 #include <tvm/ffi/extra/structural_mutate.h>
 #include <tvm/ffi/reflection/registry.h>
@@ -28,6 +29,7 @@
 #include <utility>
 #include <vector>
 
+#include "common/attr.h"
 #include "common/storage_size.h"
 #include "op/builtin.h"
 #include "support/check.h"
@@ -50,6 +52,22 @@ constexpr const char *kUseRequiredBlockDimension =
 constexpr const char *kClusterDimX = "clusterCtaIdx.x";
 constexpr const char *kClusterDimY = "clusterCtaIdx.y";
 constexpr const char *kClusterDimZ = "clusterCtaIdx.z";
+
+Optional<String> MapThreadTagToCudaLaunchField(const String &tag) {
+  if (tag == "blockIdx.x")
+    return String("grid.x");
+  if (tag == "blockIdx.y")
+    return String("grid.y");
+  if (tag == "blockIdx.z")
+    return String("grid.z");
+  if (tag == "threadIdx.x")
+    return String("block.x");
+  if (tag == "threadIdx.y")
+    return String("block.y");
+  if (tag == "threadIdx.z")
+    return String("block.z");
+  return std::nullopt;
+}
 
 // Whether the target launches only a grid: thread domains stay local to
 // device-side regions and must not become runtime launch dimensions.
@@ -108,6 +126,9 @@ struct KernelInfo {
 
   // Whether the kernel uses grid-wide cooperative synchronization.
   bool use_cooperative_launch{false};
+
+  // Whether launch metadata is encoded with upstream `cuda.launch_fields`.
+  bool use_cuda_launch_fields{false};
 };
 
 /*!
@@ -138,6 +159,10 @@ public:
     if (func->HasNonzeroAttr("use_cooperative_groups")) {
       collector->use_cooperative_launch_ = true;
     }
+    if (func->HasNonzeroAttr(tl::attr::kHasGridSync) ||
+        func->HasNonzeroAttr(tl::attr::kHasTriggerLaunch)) {
+      collector->use_programmatic_dependent_launch_ = true;
+    }
 
     if (auto requested = func->GetAttr(tvm::tirx::attr::kKernelLaunchParams)) {
       for (const String &tag : requested.value()) {
@@ -150,11 +175,69 @@ public:
         }
       }
     }
+    if (auto requested =
+            func->GetAttr(tvm::backend::cuda::attr::kLaunchFields)) {
+      for (const String &field : requested.value()) {
+        if (field == "programmatic_stream_serialization") {
+          collector->use_programmatic_dependent_launch_ = true;
+        } else if (field == "cooperative") {
+          collector->use_cooperative_launch_ = true;
+        }
+      }
+    }
 
     collector->Visit(func->body);
 
     if (auto cluster = ExtractClusterDims(func)) {
       collector->info_.cluster_dims = cluster.value();
+    }
+
+    collector->info_.global_symbol =
+        func->GetAttr(tvm::attr::kGlobalSymbol).value_or(gvar->name_hint);
+    collector->info_.dyn_shmem_size = collector->dyn_shmem_size;
+    collector->info_.thread_extent = collector->thread_extent;
+    collector->info_.use_cooperative_launch =
+        collector->use_cooperative_launch_;
+
+    const bool is_cuda =
+        collector->info_.target->GetTargetDeviceType() == kDLCUDA;
+    collector->info_.use_cuda_launch_fields = is_cuda;
+
+    if (is_cuda) {
+      Array<String> cuda_fields;
+      Array<PrimExpr> cuda_args;
+      if (collector->info_.cluster_dims.has_value()) {
+        auto dims = collector->info_.cluster_dims.value();
+        ICHECK_EQ(dims.size(), 3U) << "cluster_dims must have 3 entries";
+        cuda_fields.push_back(String("cluster.x"));
+        cuda_fields.push_back(String("cluster.y"));
+        cuda_fields.push_back(String("cluster.z"));
+        cuda_args.push_back(PrimExpr(dims[0]));
+        cuda_args.push_back(PrimExpr(dims[1]));
+        cuda_args.push_back(PrimExpr(dims[2]));
+      }
+      for (const String &tag : collector->info_.launch_params) {
+        auto mapped = MapThreadTagToCudaLaunchField(tag);
+        ICHECK(mapped.has_value())
+            << "Unsupported CUDA launch thread tag: " << tag;
+        cuda_fields.push_back(mapped.value());
+        cuda_args.push_back(collector->GetArgument(tag));
+      }
+      if (collector->use_programmatic_dependent_launch_) {
+        cuda_fields.push_back(String("programmatic_stream_serialization"));
+        cuda_args.push_back(IntImm::Int32(1));
+      }
+      if (collector->use_cooperative_launch_) {
+        cuda_fields.push_back(String("cooperative"));
+        cuda_args.push_back(IntImm::Int32(1));
+      }
+      if (collector->dyn_shmem_size.has_value()) {
+        cuda_fields.push_back(String("dynamic_smem_bytes"));
+        cuda_args.push_back(collector->dyn_shmem_size.value());
+      }
+      collector->info_.launch_params = std::move(cuda_fields);
+      collector->info_.launch_args = std::move(cuda_args);
+      return collector->info_;
     }
 
     if (collector->use_programmatic_dependent_launch_) {
@@ -175,9 +258,6 @@ public:
           String(kUseDynamicSharedMemoryTag));
     }
 
-    collector->info_.global_symbol =
-        func->GetAttr(tvm::attr::kGlobalSymbol).value_or(gvar->name_hint);
-
     for (const String &param : collector->info_.launch_params) {
       if (param == kUseProgramaticDependentLaunch ||
           param == kUseCooperativeLaunch ||
@@ -186,10 +266,6 @@ public:
       }
       collector->info_.launch_args.push_back(collector->GetArgument(param));
     }
-    collector->info_.dyn_shmem_size = collector->dyn_shmem_size;
-    collector->info_.thread_extent = collector->thread_extent;
-    collector->info_.use_cooperative_launch =
-        collector->use_cooperative_launch_;
 
     // Prepend cluster dim tags and static values so the runtime can read them
     // from packed-function args at launch time.
@@ -383,13 +459,20 @@ public:
 
       func = WithAttr(std::move(func), tvm::attr::kCallingConv,
                       tvm::CallingConv::kDeviceKernelLaunch);
-      func = WithAttr(std::move(func), tvm::tirx::attr::kKernelLaunchParams,
-                      info.launch_params);
+      if (info.use_cuda_launch_fields) {
+        if (func->GetAttr(tvm::tirx::attr::kKernelLaunchParams).has_value()) {
+          func = WithoutAttr(std::move(func),
+                             tvm::tirx::attr::kKernelLaunchParams);
+        }
+        func =
+            WithAttr(std::move(func), tvm::backend::cuda::attr::kLaunchFields,
+                     info.launch_params);
+      } else {
+        func = WithAttr(std::move(func), tvm::tirx::attr::kKernelLaunchParams,
+                        info.launch_params);
+      }
       func = WithAttr(std::move(func), tvm::attr::kGlobalSymbol,
                       info.global_symbol);
-      if (info.use_cooperative_launch) {
-        func = WithAttr(std::move(func), "use_cooperative_groups", true);
-      }
     }
 
     // Preserve any global_symbol chosen earlier during device splitting.
@@ -399,6 +482,9 @@ public:
     }
 
     const auto &info = device_info_map_.at(gvar.get());
+    if (info.use_cooperative_launch) {
+      func = WithAttr(std::move(func), "use_cooperative_groups", true);
+    }
     Target eff_target = func->GetAttr(tvm::attr::kTarget).value_or(info.target);
     if (LaunchGridOnly(eff_target)) {
       // Grid-only launch: keep blockIdx extents (grid shape) but drop
@@ -535,9 +621,10 @@ private:
     };
     size_t launch_arg_idx = 0;
     for (const String &param : dev_info.launch_params) {
-      if (param == kUseProgramaticDependentLaunch ||
-          param == kUseCooperativeLaunch ||
-          param == kUseRequiredBlockDimension) {
+      if (!dev_info.use_cuda_launch_fields &&
+          (param == kUseProgramaticDependentLaunch ||
+           param == kUseCooperativeLaunch ||
+           param == kUseRequiredBlockDimension)) {
         continue;
       }
       ICHECK_LT(launch_arg_idx, dev_info.launch_args.size());
@@ -547,7 +634,9 @@ private:
               .as_or_throw<PrimExpr>();
       std::string param_str(param);
       if (param_str.rfind("blockIdx.", 0) == 0 ||
-          param_str.rfind("threadIdx.", 0) == 0) {
+          param_str.rfind("threadIdx.", 0) == 0 ||
+          param_str.rfind("grid.", 0) == 0 ||
+          param_str.rfind("block.", 0) == 0) {
         auto const_dim = AsConstInt(subst_arg);
         if (!const_dim.has_value() || *const_dim <= 0) {
           pending_launch_asserts_.push_back(

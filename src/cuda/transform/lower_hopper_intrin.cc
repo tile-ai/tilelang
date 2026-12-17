@@ -226,8 +226,7 @@ public:
           << call->args[2];
       String name = base_var.value()->name;
       Var var(String(std::string(name) + "_desc"),
-              PtrType(CuTensorMapType(),
-                      runtime::MemoryScope::Get("grid_constant")));
+              PtrType(tirx::TensorMapType()));
       desc_map_.emplace(call_ref, var);
       Array<Expr> init_desc_args =
           MakeInitDescArgs(call_ref, var, base_var.value());

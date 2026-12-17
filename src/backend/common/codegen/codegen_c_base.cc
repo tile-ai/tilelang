@@ -456,9 +456,6 @@ void CodeGenC::RegisterHandleTypeFromPointer(const tvm::Var &var,
   const auto *pointer_type = (*value)->ty.as<PtrTypeObj>();
   if (!pointer_type)
     return;
-  if (pointer_type->scope == runtime::MemoryScope::Get("grid_constant")) {
-    return;
-  }
   const auto *value_dtype = pointer_type->element_type.as<PrimTypeObj>();
   if (!value_dtype)
     return;

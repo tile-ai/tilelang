@@ -30,7 +30,6 @@ namespace tl {
 namespace {
 
 static constexpr int kMaxNumGPUs = 32;
-static constexpr uint8_t kDLGridConstantCode = 128;
 
 #define TL_CUDA_DRIVER_CALL(x)                                                 \
   do {                                                                         \
@@ -232,10 +231,9 @@ public:
 
     for (size_t i = 0; i < n_kernel_args; ++i) {
       const DLDataType &dt = meta_.arg_types[i];
-      const bool is_grid_const = (dt.code == kDLGridConstantCode) ||
-                                 (i < meta_.arg_extra_tags.size() &&
-                                  meta_.arg_extra_tags[i] == "tensormap");
-      if (is_grid_const) {
+      const bool is_tensormap = (i < meta_.arg_extra_tags.size() &&
+                                 meta_.arg_extra_tags[i] == "tensormap");
+      if (is_tensormap) {
         // CUtensorMap is passed as an opaque pointer to the 128-byte
         // descriptor.
         void *desc_ptr = args[static_cast<int>(i)].cast<void *>();
@@ -290,7 +288,8 @@ public:
       }
     }
 
-    // Parse launch parameter tags following the kernel arguments.
+    // Parse launch fields / legacy launch parameter tags following the kernel
+    // arguments.
     LaunchConfig cfg;
     size_t arg_cursor = n_kernel_args;
     for (size_t i = 0; i < n_tags; ++i) {
@@ -307,29 +306,34 @@ public:
         break;
       int64_t v = args[static_cast<int>(arg_cursor++)].cast<int64_t>();
       uint32_t u = v > 0 ? static_cast<uint32_t>(v) : 1U;
-      if (tag == "blockIdx.x") {
+      if (tag == "grid.x" || tag == "blockIdx.x") {
         cfg.grid_x = u;
-      } else if (tag == "blockIdx.y") {
+      } else if (tag == "grid.y" || tag == "blockIdx.y") {
         cfg.grid_y = u;
-      } else if (tag == "blockIdx.z") {
+      } else if (tag == "grid.z" || tag == "blockIdx.z") {
         cfg.grid_z = u;
-      } else if (tag == "threadIdx.x") {
+      } else if (tag == "block.x" || tag == "threadIdx.x") {
         cfg.block_x = u;
-      } else if (tag == "threadIdx.y") {
+      } else if (tag == "block.y" || tag == "threadIdx.y") {
         cfg.block_y = u;
-      } else if (tag == "threadIdx.z") {
+      } else if (tag == "block.z" || tag == "threadIdx.z") {
         cfg.block_z = u;
-      } else if (tag == "clusterCtaIdx.x") {
+      } else if (tag == "cluster.x" || tag == "clusterCtaIdx.x") {
         cfg.cluster_x = u;
         cfg.use_cluster = true;
-      } else if (tag == "clusterCtaIdx.y") {
+      } else if (tag == "cluster.y" || tag == "clusterCtaIdx.y") {
         cfg.cluster_y = u;
         cfg.use_cluster = true;
-      } else if (tag == "clusterCtaIdx.z") {
+      } else if (tag == "cluster.z" || tag == "clusterCtaIdx.z") {
         cfg.cluster_z = u;
         cfg.use_cluster = true;
-      } else if (tag == "tirx.use_dyn_shared_memory") {
+      } else if (tag == "dynamic_smem_bytes" ||
+                 tag == "tirx.use_dyn_shared_memory") {
         cfg.dyn_smem_bytes = v > 0 ? static_cast<uint32_t>(v) : 0U;
+      } else if (tag == "cooperative") {
+        cfg.use_cooperative = (v != 0);
+      } else if (tag == "programmatic_stream_serialization") {
+        cfg.use_pdl = (v != 0);
       }
     }
 

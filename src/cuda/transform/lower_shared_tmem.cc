@@ -295,7 +295,7 @@ private:
       return std::nullopt;
     }
     auto tv = bind->var.as<TensorVar>();
-    if (!tv.has_value() || tv.value().scope().name() != "shared.tmem") {
+    if (!tv.has_value() || !IsTmemBuffer(tv.value())) {
       return std::nullopt;
     }
     return tv.value();

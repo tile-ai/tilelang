@@ -53,9 +53,7 @@ PrimExpr MakeTmaLeaderCondition(PrimExpr thread_extent) {
       .as_or_throw<PrimExpr>();
 }
 
-PtrType MakeTmaDescType() {
-  return PtrType(CuTensorMapType(), runtime::MemoryScope::Get("grid_constant"));
-}
+PtrType MakeTmaDescType() { return PtrType(tirx::TensorMapType()); }
 
 Optional<String> ResolveTensorDtypeTag(const TensorVar &tensor,
                                        const Optional<String> &op_tag,

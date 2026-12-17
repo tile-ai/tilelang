@@ -223,8 +223,8 @@ def deallocate_tmem(tmem: Var) -> None:
     """
     if not tirx.is_tensor_var(tmem):
         raise TypeError(f"T.deallocate_tmem expects a TIRx TensorVar, but got {type(tmem)}.")
-    if str(tmem.scope()) != "shared.tmem":
-        raise ValueError(f"T.deallocate_tmem expects a shared.tmem buffer, but got scope={tmem.scope()}.")
+    if str(tmem.scope()) != "tmem":
+        raise ValueError(f"T.deallocate_tmem expects a tmem buffer, but got scope={tmem.scope()}.")
 
     return T_ib.evaluate(call_intrin("handle", ir.Op.get("tl.deallocate_tmem"), tmem))
 

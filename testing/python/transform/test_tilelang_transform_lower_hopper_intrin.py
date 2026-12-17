@@ -70,7 +70,7 @@ def _assert_tma_descriptor_init_after_alloc(func, original_call):
     assert alloc.var.same_as(original_call.args[2].args[0])
     (bind,) = [b for b in collect_nodes(body, ir.Bind) if isinstance(b.value, ir.Call) and b.value.op.same_as(stack_alloca_op)]
     descriptor = bind.var
-    assert str(descriptor.ty.scope) == "grid_constant"
+    assert isinstance(descriptor.ty, ir.PtrType) and isinstance(descriptor.ty.element_type, tirx.TensorMapType)
     init_args = tvm_ffi.convert([ir.StringImm("__tvm_tensormap_create_tiled"), descriptor, *original_call.args])
     (init_call,) = collect_calls(body, op="tirx.call_packed")
     tvm_tirx.ir.assert_structural_equal(init_call.args, init_args)

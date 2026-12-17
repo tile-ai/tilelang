@@ -1280,7 +1280,7 @@ private:
               if (auto tv = bind->var.as<TensorVar>()) {
                 const String &scope = tv.value().scope().name();
                 if (scope == "shared" || scope == "shared.dyn" ||
-                    scope == "shared.tmem" || scope == "shared.barrier") {
+                    scope == "tmem" || scope == "shared.barrier") {
                   hoisted_shared_allocs.push_back(flat_stmts[i]);
                   continue;
                 }

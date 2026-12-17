@@ -435,7 +435,7 @@ def test_sparse_mma_intrinsics_marked_async():
 @tilelang.testing.requires_cuda_compute_version_ge(9, 0)
 def test_shared_barrier_ops_do_not_trigger_fence_proxy():
     @T.prim_func
-    def before(A_desc: T.handle("uint8x128", "grid_constant")):
+    def before(A_desc: T.handle("TensorMap")):
         with T.Kernel(1):
             smem = T.alloc_shared((256,), T.uint8, scope="shared.dyn")
             mbarrier = T.allocate((1,), T.uint64, scope="shared.barrier")
@@ -490,7 +490,7 @@ def test_shared_barrier_ops_do_not_trigger_fence_proxy():
             )
 
     @T.prim_func
-    def after(A_desc: T.handle("uint8x128", "grid_constant")):
+    def after(A_desc: T.handle("TensorMap")):
         with T.Kernel(1):
             smem = T.alloc_shared((256,), T.uint8, scope="shared.dyn")
             mbarrier = T.allocate((1,), T.uint64, scope="shared.barrier")
@@ -556,8 +556,8 @@ def test_regression_0219_fence_no_fence_inserted():
 
     @T.prim_func
     def before(
-        A_desc: T.handle("uint8x128", "grid_constant"),
-        B_desc: T.handle("uint8x128", "grid_constant"),
+        A_desc: T.handle("TensorMap"),
+        B_desc: T.handle("TensorMap"),
         C: T.handle("float16", "global"),
     ):
         T.func_attr(
@@ -704,8 +704,8 @@ def test_regression_0219_fence_no_fence_inserted():
 
     @T.prim_func
     def after(
-        A_desc: T.handle("uint8x128", "grid_constant"),
-        B_desc: T.handle("uint8x128", "grid_constant"),
+        A_desc: T.handle("TensorMap"),
+        B_desc: T.handle("TensorMap"),
         C: T.handle("float16", "global"),
     ):
         T.func_attr(

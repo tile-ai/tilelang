@@ -338,9 +338,8 @@ struct AtomicAdd {
     desc.interleave = static_cast<int>(CU_TENSOR_MAP_INTERLEAVE_NONE);
     shared_tensor = plan.shared_tensor;
 
-    Call create_descriptor(
-        PtrType(CuTensorMapType(), runtime::MemoryScope::Get("grid_constant")),
-        create_tma_descriptor(), desc.EncodeCallArgs());
+    Call create_descriptor(PtrType(tirx::TensorMapType()),
+                           create_tma_descriptor(), desc.EncodeCallArgs());
 
     PrimExpr total_elements = IntImm::Int32(plan.box_size);
 

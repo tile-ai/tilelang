@@ -105,11 +105,6 @@ TL_DLL const Op &max2_nan();
 TL_DLL const Op &min2_nan();
 
 /*!
- * \brief Return the sentinel dtype used for CUDA tensor-map parameters.
- */
-TL_DLL PrimType CuTensorMapType();
-
-/*!
  * \brief tvm intrinsics for TMADescriptor creation for tiled load
  *
  * CuTensorMap* create_tma_descriptor(data_type, rank, global_addr,

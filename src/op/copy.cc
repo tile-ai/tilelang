@@ -340,7 +340,7 @@ LoopVarRanges CopyNode::MakeIterVars() const {
     const String &s = b.scope().name();
     if (s == "local.fragment" || s == "local")
       return 2;
-    if (s == "shared" || s == "shared.dyn" || s == "shared.tmem")
+    if (s == "shared" || s == "shared.dyn" || s == "tmem")
       return 1;
     return 0;
   };

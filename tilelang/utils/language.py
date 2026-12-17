@@ -58,9 +58,9 @@ def is_shared_dynamic(buffer: BufferLikeType) -> bool:
 
 
 def is_tensor_memory(buffer: BufferLikeType) -> bool:
-    """Check if the buffer is in tensor memory scope (e.g., shared.tmem)."""
+    """Check if the buffer is in tensor memory scope (``tmem``)."""
     buffer = _get_buffer(buffer)
-    return str(buffer.scope()).startswith("shared.tmem")
+    return str(buffer.scope()) == "tmem"
 
 
 def is_local(buffer: BufferLikeType) -> bool:

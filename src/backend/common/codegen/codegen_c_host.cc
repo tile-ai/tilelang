@@ -12,6 +12,7 @@
 #include <tvm/ir/module.h>
 #include <tvm/tirx/function.h>
 #include <tvm/tirx/op/abi.h>
+#include <tvm/tirx/type.h>
 
 #include <algorithm>
 #include <cmath>
@@ -53,7 +54,7 @@ inline bool IsOpaqueHostPtr(const PtrTypeObj *ptr) {
   if (ptr == nullptr) {
     return false;
   }
-  if (ptr->scope == runtime::MemoryScope::Get("grid_constant")) {
+  if (ptr->element_type.as<tirx::TensorMapTypeObj>() != nullptr) {
     return true;
   }
   if (const auto *elem = ptr->element_type.as<PrimTypeObj>()) {

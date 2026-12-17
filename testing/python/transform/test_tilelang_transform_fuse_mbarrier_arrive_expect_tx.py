@@ -23,7 +23,7 @@ def _apply(func):
 
 def test_fuse_simple_tma_expect_arrive():
     @T.prim_func
-    def before(A_desc: T.handle("uint8x128", "grid_constant")):
+    def before(A_desc: T.handle("TensorMap")):
         with T.Kernel(1):
             smem = T.alloc_shared((16,), T.uint8)
             mbarrier = T.alloc_barrier(1)
@@ -48,7 +48,7 @@ def test_fuse_simple_tma_expect_arrive():
 
 def test_fuse_requires_same_barrier():
     @T.prim_func
-    def before(A_desc: T.handle("uint8x128", "grid_constant")):
+    def before(A_desc: T.handle("TensorMap")):
         with T.Kernel(1):
             smem = T.alloc_shared((16,), T.uint8)
             mbarrier = T.alloc_barrier([1, 1])
@@ -73,7 +73,7 @@ def test_fuse_requires_same_barrier():
 
 def test_fuse_inside_warp_specialization_scope():
     @T.prim_func
-    def before(A_desc: T.handle("uint8x128", "grid_constant")):
+    def before(A_desc: T.handle("TensorMap")):
         with T.thread_binding(256, "threadIdx.x") as tx:
             smem = T.alloc_shared((32,), T.uint8)
             mbarrier = T.alloc_barrier(1)

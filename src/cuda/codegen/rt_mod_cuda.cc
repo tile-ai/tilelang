@@ -4,6 +4,7 @@
  */
 #include "codegen_cuda.h"
 
+#include <tvm/backend/cuda/attr.h>
 #include <tvm/ffi/cast.h>
 #include <tvm/ffi/extra/module.h>
 #include <tvm/ffi/function.h>
@@ -41,7 +42,6 @@ using namespace ffi;
 
 namespace {
 
-constexpr uint8_t kDLGridConstantCode = 128;
 constexpr const char *kUseDynamicSharedMemoryTag = "tirx.use_dyn_shared_memory";
 constexpr const char *kUseCooperativeLaunchTag = "tirx.use_cooperative_launch";
 constexpr const char *kUseProgramticDependentLaunchTag =
@@ -85,8 +85,6 @@ bool IsCooperativeTag(const ffi::String &tag) {
 }
 
 std::vector<tl::TLKernelMeta> ExtractFuncInfo(const IRModule &mod) {
-  static const auto kGridConstantScope =
-      runtime::MemoryScope::Get("grid_constant");
   std::vector<tl::TLKernelMeta> kernels;
 
   for (auto [gvar, base_func] : mod->functions) {
@@ -103,16 +101,14 @@ std::vector<tl::TLKernelMeta> ExtractFuncInfo(const IRModule &mod) {
         pty = tensor_ty->DataPtrType();
       }
       if (const auto *ptr = pty.as<PtrTypeObj>()) {
-        if (ptr->scope == kGridConstantScope ||
-            ptr->element_type.as<tirx::TensorMapTypeObj>()) {
-          meta.arg_types.push_back(DLDataType{kDLGridConstantCode, 64, 1});
-          meta.arg_extra_tags.push_back(ffi::String("tensormap"));
-          continue;
-        }
         meta.arg_types.push_back(DLDataType{kDLOpaqueHandle, 64, 1});
-        meta.arg_extra_tags.push_back(ffi::String(""));
+        if (ptr->element_type.as<tirx::TensorMapTypeObj>()) {
+          meta.arg_extra_tags.push_back(ffi::String("tensormap"));
+        } else {
+          meta.arg_extra_tags.push_back(ffi::String(""));
+        }
       } else if (pty.as<tirx::TensorMapTypeObj>()) {
-        meta.arg_types.push_back(DLDataType{kDLGridConstantCode, 64, 1});
+        meta.arg_types.push_back(DLDataType{kDLOpaqueHandle, 64, 1});
         meta.arg_extra_tags.push_back(ffi::String("tensormap"));
       } else if (const auto *prim = pty.as<PrimTypeObj>()) {
         DLDataType dt = prim->dtype;
@@ -125,6 +121,14 @@ std::vector<tl::TLKernelMeta> ExtractFuncInfo(const IRModule &mod) {
         meta.arg_types.push_back(DLDataType{kDLOpaqueHandle, 64, 1});
         meta.arg_extra_tags.push_back(ffi::String(""));
       }
+    }
+
+    if (auto opt_fields = f->GetAttr(tvm::backend::cuda::attr::kLaunchFields)) {
+      for (const ffi::String &field : opt_fields.value()) {
+        meta.launch_param_tags.push_back(field);
+      }
+      kernels.push_back(std::move(meta));
+      continue;
     }
 
     bool has_pdl = f->HasNonzeroAttr(tl::attr::kHasGridSync) ||

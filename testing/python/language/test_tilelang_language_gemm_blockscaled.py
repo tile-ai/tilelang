@@ -33,10 +33,10 @@ def _annotations(call: ir.Call) -> dict:
     return {str(k): v for k, v in call.attrs.items()}
 
 
-def _make_blockscaled_op(gemm_api="gemm_blockscaled", *, a_scope="shared", c_scope="shared.tmem", use_2cta=False, **kwargs):
-    ab_dtype = "float8_e4m3fn" if c_scope == "shared.tmem" else "float4_e2m1fn"
-    sf_scope = "shared.tmem" if c_scope == "shared.tmem" else "shared"
-    sf_granularity = 128 if c_scope == "shared.tmem" else 16
+def _make_blockscaled_op(gemm_api="gemm_blockscaled", *, a_scope="shared", c_scope="tmem", use_2cta=False, **kwargs):
+    ab_dtype = "float8_e4m3fn" if c_scope == "tmem" else "float4_e2m1fn"
+    sf_scope = "tmem" if c_scope == "tmem" else "shared"
+    sf_granularity = 128 if c_scope == "tmem" else 16
     a = ir.Var("A", tirx.TensorType((128, 128), ab_dtype, scope=a_scope))
     b = ir.Var("B", tirx.TensorType((128, 128), ab_dtype, scope="shared"))
     c = ir.Var("C", tirx.TensorType((128, 256 if use_2cta else 128), "float32", scope=c_scope))
@@ -64,9 +64,9 @@ def _make_blockscaled_op(gemm_api="gemm_blockscaled", *, a_scope="shared", c_sco
 @pytest.mark.parametrize(
     "gemm_api, arch, c_scope, use_2cta, expected",
     [
-        ("gemm_blockscaled", "sm_100", "shared.tmem", False, "cuda.tcgen05.blockscaled"),
-        ("gemm_blockscaled", "sm_100", "shared.tmem", True, "cuda.tcgen05.blockscaled"),
-        ("tcgen05_gemm_blockscaled", "sm_100", "shared.tmem", False, "cuda.tcgen05.blockscaled"),
+        ("gemm_blockscaled", "sm_100", "tmem", False, "cuda.tcgen05.blockscaled"),
+        ("gemm_blockscaled", "sm_100", "tmem", True, "cuda.tcgen05.blockscaled"),
+        ("tcgen05_gemm_blockscaled", "sm_100", "tmem", False, "cuda.tcgen05.blockscaled"),
         ("gemm_blockscaled", "sm_120", "local.fragment", False, "cuda.mma.blockscaled"),
         ("mma_gemm_blockscaled", "sm_120", "local.fragment", False, "cuda.mma.blockscaled"),
     ],
@@ -85,7 +85,7 @@ def test_blockscaled_instruction_selection(gemm_api, arch, c_scope, use_2cta, ex
     assert issubclass(impl_class, GemmBlockScaledMixin), impl_class
     impl = impl_class(op)
     assert impl.SFARegion.source.name == "SFA" and impl.SFBRegion.source.name == "SFB"
-    assert (impl.sf_a_granularity_k, impl.sf_b_granularity_k) == ((128, 128) if c_scope == "shared.tmem" else (16, 16))
+    assert (impl.sf_a_granularity_k, impl.sf_b_granularity_k) == ((128, 128) if c_scope == "tmem" else (16, 16))
 
 
 @tilelang.testing.requires_cuda
@@ -100,7 +100,7 @@ def test_blockscaled_sm120_selects_fragment_a(gemm_api):
 @pytest.mark.parametrize("gemm_api", ["gemm_blockscaled", "tcgen05_gemm_blockscaled"])
 @pytest.mark.parametrize("use_2cta", [False, True])
 def test_blockscaled_tcgen05_rejects_tmem_a(gemm_api, use_2cta):
-    op = _make_blockscaled_op(gemm_api, a_scope="shared.tmem", use_2cta=use_2cta)
+    op = _make_blockscaled_op(gemm_api, a_scope="tmem", use_2cta=use_2cta)
     with pytest.raises(Exception, match="Block-scaled GEMM requires.*A/B in shared memory"):
         op._select_gemm_instruction(128, tvm_tirx.target.Target({"kind": "cuda", "arch": "sm_100"}))
 

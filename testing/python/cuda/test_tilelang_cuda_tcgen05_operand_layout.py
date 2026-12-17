@@ -76,7 +76,7 @@ def _valid_operand_regions():
         _ranges((0, 0), (32, 64)),
     )
     c_region = _tensor_region(
-        _decl_tensor((256, 128), "float32", scope="shared.tmem"),
+        _decl_tensor((256, 128), "float32", scope="tmem"),
         _ranges((0, 0), (256, 128)),
     )
     return a_region, b_region, c_region
@@ -115,7 +115,7 @@ def test_tcgen05_tmem_atoms_match_cutlass(
 
 
 def test_tcgen05_tmem_fragment_tiles_outer_m_and_n():
-    buffer = _decl_tensor((256, 128), "float32", scope="shared.tmem")
+    buffer = _decl_tensor((256, 128), "float32", scope="tmem")
     fragment = make_tmem_frg(
         buffer,
         1,
@@ -133,7 +133,7 @@ def test_tcgen05_tmem_fragment_tiles_outer_m_and_n():
 
 @pytest.mark.parametrize("dtype", ["float16", "bfloat16"])
 def test_tcgen05_tmem_c_fragment_restrides_values_to_int32_storage(dtype):
-    buffer = _decl_tensor((128, 128), dtype, scope="shared.tmem")
+    buffer = _decl_tensor((128, 128), dtype, scope="tmem")
     fragment = make_tmem_frg_c(buffer, TCGEN05Meta(128, 64, 16, False, False), is_ts=True)
     layout = fragment.to_tilelang()
 
@@ -146,7 +146,7 @@ def test_tcgen05_tmem_c_fragment_restrides_values_to_int32_storage(dtype):
 
 
 def test_tcgen05_tmem_fragment_tiles_leading_batch_modes():
-    buffer = _decl_tensor((2, 2, 128, 64), "float32", scope="shared.tmem")
+    buffer = _decl_tensor((2, 2, 128, 64), "float32", scope="tmem")
     fragment = make_tmem_frg_c(buffer, TCGEN05Meta(128, 64, 16, False, False), is_ts=True)
     layout = fragment.to_tilelang()
 
@@ -159,7 +159,7 @@ def test_tcgen05_tmem_fragment_tiles_leading_batch_modes():
 
 
 def test_tcgen05_tmem_fragment_rejects_unrepresentable_2sm_duplication():
-    buffer = _decl_tensor((64, 128), "bfloat16", scope="shared.tmem")
+    buffer = _decl_tensor((64, 128), "bfloat16", scope="tmem")
     with pytest.raises(ValueError, match=r"duplicated 2SM M64 allocation"):
         make_tmem_frg_a(buffer, TCGEN05Meta(128, 64, 16, False, True))
 
@@ -168,7 +168,7 @@ def test_tcgen05_tmem_m64_dense_fragment_interleaves_half_datapaths():
     # tmem_frg 1SM M64: the ((16,4),N):((1,32),128) atom spreads consecutive
     # M through datapath quarters; INTERLEAVED tiles the second M atom into
     # the odd 16-datapath slots of the same columns.
-    buffer = _decl_tensor((128, 32), "float32", scope="shared.tmem")
+    buffer = _decl_tensor((128, 32), "float32", scope="tmem")
     fragment = make_tmem_frg_c(buffer, TCGEN05Meta(64, 32, 16, False, False), is_ts=False)
     layout = fragment.to_tilelang()
     assert [int(x) for x in layout.map_forward_index([16, 0])] == [32, 0]
@@ -179,7 +179,7 @@ def test_tcgen05_tmem_m64_dense_fragment_interleaves_half_datapaths():
 def test_tcgen05_tmem_ws_c_fragment_matches_cutlass_ws_atom():
     # tmem_frg_ws 1SM M64: (64,(N/2,2)):(1,(128,64)) folds the upper half of N
     # into datapaths 64..127 instead of interleaving M tiles.
-    buffer = _decl_tensor((64, 64), "float32", scope="shared.tmem")
+    buffer = _decl_tensor((64, 64), "float32", scope="tmem")
     fragment = make_tmem_frg_c(buffer, TCGEN05Meta(64, 64, 16, True, False), is_ts=False)
     layout = fragment.to_tilelang()
     assert [int(x) for x in layout.map_forward_index([32, 0])] == [32, 0]
@@ -188,7 +188,7 @@ def test_tcgen05_tmem_ws_c_fragment_matches_cutlass_ws_atom():
 
 
 def test_tcgen05_tmem_ws_c_fragment_requires_ws_metadata():
-    buffer = _decl_tensor((64, 64), "float32", scope="shared.tmem")
+    buffer = _decl_tensor((64, 64), "float32", scope="tmem")
     # A ws=False meta selects the ordinary dense fragment, not Layout E.
     dense = make_tmem_frg_c(buffer, TCGEN05Meta(64, 64, 16, False, False), is_ts=False)
     ws = make_tmem_frg_c(buffer, TCGEN05Meta(64, 64, 16, True, False), is_ts=False)
@@ -220,7 +220,7 @@ def test_tcgen05_tmem_fragment_tilelang_roundtrip(name, shape, dtype, meta, is_t
 
     from tilelang.layout import cute
 
-    buffer = _decl_tensor(shape, dtype, scope="shared.tmem")
+    buffer = _decl_tensor(shape, dtype, scope="tmem")
     fragment = make_tmem_frg_c(buffer, TCGEN05Meta.from_ffi(meta), is_ts=is_ts)
     recovered = cute.Layout.from_tilelang_hierarchical(fragment.to_tilelang())
     assert recovered is not None, f"{name} is not decodable by the CuTe analyzer"
@@ -301,7 +301,7 @@ def test_tcgen05_accumulator_regions_reject_partial_atom_extents(extents, messag
     emitter = _make_emitter()
     a_region, b_region, _ = _valid_operand_regions()
     c_region = _tensor_region(
-        _decl_tensor((256, 128), "float32", scope="shared.tmem"),
+        _decl_tensor((256, 128), "float32", scope="tmem"),
         [tvm_tirx.ir.Range.from_min_extent(0, extent) for extent in extents],
     )
     with pytest.raises(AssertionError, match=message):
@@ -330,7 +330,7 @@ def test_tcgen05_operand_validation_pins_leading_modes():
         _ranges((0, 0), (32, 64)),
     )
     c_region = _tensor_region(
-        _decl_tensor((2, 3, 256, 128), "float32", scope="shared.tmem"),
+        _decl_tensor((2, 3, 256, 128), "float32", scope="tmem"),
         _ranges((1, 1, 128, 64), (1, 1, 128, 64)),
     )
     emitter.validate_tcgen05_operand_regions(a_region, b_region, c_region, is_ts=False)

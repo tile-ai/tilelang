@@ -119,9 +119,9 @@ def test_blockscaled_issue_without_arrive_gets_handoff_fences():
         with T.Kernel(1):
             barrier = T.allocate((1,), T.uint64, scope="shared.barrier")
             desc = T.allocate((1,), T.uint64, scope="local")
-            c = T.allocate((128, 128), T.float32, scope="shared.tmem")
-            sfa = T.allocate((128, 4), T.uint32, scope="shared.tmem")
-            sfb = T.allocate((128, 4), T.uint32, scope="shared.tmem")
+            c = T.allocate((128, 128), T.float32, scope="tmem")
+            sfa = T.allocate((128, 4), T.uint32, scope="tmem")
+            sfb = T.allocate((128, 4), T.uint32, scope="tmem")
             T.mbarrier_wait_parity(barrier[0], 0)
             T.ptx_tcgen05_mma_blockscaled_ss("e4m3", desc.data, 0, desc.data, 0, c.data, 0, 0, 1, sfa.data, 0, sfb.data, 0)
             T.ptx_arrive_barrier(barrier[0])
