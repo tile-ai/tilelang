@@ -94,10 +94,6 @@ def _normalize_copy_regions(
     tirx.BufferRegion | tirx.BufferLoad | tirx.Buffer,
     tirx.BufferRegion | tirx.BufferLoad | tirx.Buffer,
 ]:
-    # If both side are buffers, we should make sure their shapes are equal
-    if isinstance(src, tirx.Buffer) and isinstance(dst, tirx.Buffer):
-        ir.assert_structural_equal(src.shape, dst.shape)
-
     src_extent = get_extent(src)
     dst_extent = get_extent(dst)
 

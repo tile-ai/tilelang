@@ -519,16 +519,22 @@ def test_copy_let_chain_extent():
         tilelang_copy_let_chain_extent(1)
 
 
-def tilelang_copy_symbolic_equal_bare_buffers(dtype=T.float16):
+def tilelang_copy_symbolic_bare_buffers(extra=0, dtype=T.float16):
     n = T.dynamic("n")
 
     @T.prim_func
-    def main(A: T.Tensor((n * 2,), dtype), B: T.Tensor((n + n,), dtype)):
+    def main(A: T.Tensor((n * 2,), dtype), B: T.Tensor((n + n + extra,), dtype)):
         with T.Kernel(1, threads=128):
-            # Structurally different but provably equal shapes.
+            # Structurally different but provably equal shapes when extra == 0.
             T.copy(A, B)
 
     return main
+
+
+def test_copy_symbolic_equal_bare_buffers():
+    tilelang_copy_symbolic_bare_buffers(0)
+    with pytest.raises(ValueError, match=r"equal logical shapes, got source \[n \* 2\] and destination \[n \* 2 \+ 1\]"):
+        tilelang_copy_symbolic_bare_buffers(1)
 
 
 def tilelang_copy_let_bound_scalar(dtype=T.int32):
