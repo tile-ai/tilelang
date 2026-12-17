@@ -281,7 +281,7 @@ mbarrier without any API change.
 | `T.cluster_arrive_relaxed()` | — | Signal cluster barrier arrival (relaxed) |
 | `T.cluster_wait()` | — | Wait for all cluster CTAs to arrive |
 | `T.alloc_cluster_barrier([count])` | `Buffer` | Allocate and initialise an mbarrier for `count` arrivals |
-| `T.mbarrier_arrive(bar)` | — | Signal one arrival on an mbarrier |
+| `T.mbarrier_arrive(bar, cta_id=None)` | — | Signal one arrival on this CTA's mbarrier, or on the one in cluster rank `cta_id` |
 | `T.mbarrier_wait_parity(bar, parity)` | — | Wait until `bar` flips to `parity` |
 
 ---

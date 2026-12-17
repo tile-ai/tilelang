@@ -897,14 +897,18 @@ def barrier_wait(mbarrier: BarrierType, parity: int | Var):
     return mbarrier_wait_parity(mbarrier, parity)
 
 
-def barrier_arrive(mbarrier: BarrierType):
+def barrier_arrive(mbarrier: BarrierType, cta_id: int | Var | None = None):
     """Arrive at a memory barrier.
 
     Args:
         mbarrier: BarrierType
             The memory barrier to arrive at
+        cta_id: int | Var | None
+            The peer CTA rank in cluster to arrive at. (Only valid for cluster barriers)
+            If not provided, will arrive on current CTA's barrier.
+    Current implementation is a sugar syntax for mbarrier_arrive.
     """
-    return mbarrier_arrive(mbarrier)
+    return mbarrier_arrive(mbarrier, cta_id)
 
 
 # Full-warp mask as a proper uint32 TIR constant so the emitted C/C++ source
